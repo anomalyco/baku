@@ -4,12 +4,12 @@ use super::draw::{TileGrid, TriChunk};
 use super::scene::{
     PreparedMesh, PreparedScene, TRI_SMOOTH, TRI_WIRE_0, TRI_WIRE_1, TRI_WIRE_2, TRI_WIRE_ALL,
     affine_row_major_to_mat4, bmesh_view_smooth_normals_validated, face_area, ngon_tri_wire_flags,
-    quad_flip, validate_edges, validate_face,
+    quad_flip, unit_octahedron_mesh, validate_edges, validate_face,
 };
 use super::{Preset, Settings, Shading, View};
 use crate::bmesh::{Face, Mesh};
 use anyhow::{Result, ensure};
-use glam::{Mat3, Mat4, Vec2, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use rayon::prelude::*;
 use std::collections::HashSet;
 
@@ -528,6 +528,15 @@ pub(super) fn prepare_scene(
                 .iter()
                 .map(|cloud| chunk_count(&cloud.mesh).saturating_mul(cloud.transforms.len()))
                 .sum::<usize>(),
+        )
+        .saturating_add(
+            scene
+                .point_clouds
+                .iter()
+                .map(|cloud| {
+                    chunk_count(&unit_octahedron_mesh()).saturating_mul(cloud.points.len())
+                })
+                .sum::<usize>(),
         );
     let grid = TileGrid::new(sample_w, sample_h, est_chunks);
     let mut chunks = Vec::with_capacity(est_chunks);
@@ -546,10 +555,37 @@ pub(super) fn prepare_scene(
         if cloud.transforms.is_empty() {
             continue;
         }
-        for m in &cloud.transforms {
+        for m in cloud.transforms.iter() {
             let transform = cloud.parent * affine_row_major_to_mat4(m);
             let flipped = Mat3::from_mat4(transform).determinant() < 0.0;
             prepare_instance(&cloud.mesh, transform, flipped, view, s, grid, &mut chunks)?;
+        }
+    }
+    if !scene.point_clouds.is_empty() {
+        let octahedron = unit_octahedron_mesh();
+        for cloud in &scene.point_clouds {
+            let parent = cloud.parent;
+            let parent_flipped = Mat3::from_mat4(parent).determinant() < 0.0;
+            for &p in cloud.points.iter() {
+                if !p.iter().all(|v| v.is_finite()) || p[3] <= 0.0 {
+                    continue;
+                }
+                let transform = parent
+                    * Mat4::from_scale_rotation_translation(
+                        Vec3::splat(p[3]),
+                        Quat::IDENTITY,
+                        Vec3::new(p[0], p[1], p[2]),
+                    );
+                prepare_instance(
+                    &octahedron,
+                    transform,
+                    parent_flipped,
+                    view,
+                    s,
+                    grid,
+                    &mut chunks,
+                )?;
+            }
         }
     }
     Ok((chunks, grid))

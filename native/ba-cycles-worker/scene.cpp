@@ -146,6 +146,7 @@ struct PreparedCloudAttribute {
   const NamedAttribute *source;
   ustring instancer;
   ustring object;
+  ustring plain;
 };
 
 struct PreparedCloudAttributes {
@@ -154,6 +155,7 @@ struct PreparedCloudAttributes {
   bool velocity = false;
   ustring velocity_instancer;
   ustring velocity_object;
+  ustring velocity_plain;
 };
 
 PreparedCloudAttributes prepare_cloud_attributes(const InstanceCloudAsset &asset,
@@ -165,12 +167,14 @@ PreparedCloudAttributes prepare_cloud_attributes(const InstanceCloudAsset &asset
   for (const auto &attr : asset.attributes) {
     result.extra.push_back({&attr,
                             ustring(("ba:.cycles.inst." + attr.name).c_str()),
-                            ustring(("ba:.cycles.obj." + attr.name).c_str())});
+                            ustring(("ba:.cycles.obj." + attr.name).c_str()),
+                            ustring(("ba:" + attr.name).c_str())});
   }
   if (asset.flags & 4) {
     result.velocity = true;
     result.velocity_instancer = ustring("ba:.cycles.inst.velocity");
-    result.velocity_object = ustring("ba:velocity");
+    result.velocity_object = ustring("ba:.cycles.obj.velocity");
+    result.velocity_plain = ustring("ba:velocity");
   }
   return result;
 }
@@ -197,6 +201,7 @@ void set_cloud_attributes(Object *object,
     std::array<float, 4> rgba{vx, vy, vz, 0.0f};
     object->attributes.emplace_back(prepared.velocity_instancer, TypeFloat4, 1, rgba.data());
     object->attributes.emplace_back(prepared.velocity_object, TypeFloat4, 1, rgba.data());
+    object->attributes.emplace_back(prepared.velocity_plain, TypeFloat4, 1, rgba.data());
   }
   for (size_t i = 0; i < prepared.extra.size(); ++i) {
     const uint32_t components = prepared.extra[i].source->components;
@@ -219,6 +224,7 @@ void set_cloud_attributes(Object *object,
     }
     object->attributes.emplace_back(prepared.extra[i].instancer, TypeFloat4, 1, rgba.data());
     object->attributes.emplace_back(prepared.extra[i].object, TypeFloat4, 1, rgba.data());
+    object->attributes.emplace_back(prepared.extra[i].plain, TypeFloat4, 1, rgba.data());
   }
 }
 } // namespace
@@ -309,8 +315,6 @@ void sync_instance_cloud(Scene &scene,
       }
     }
   }
-  ccl::array<Transform> motion(motion_active ? parent_motion.size() : 0);
-  ccl::array<Transform> empty_motion;
   const bool visibility_changed = previous.visibility != parent.visibility;
   const bool rays_changed = previous.rays != parent.rays;
   if (visibility_changed || rays_changed)
@@ -382,6 +386,7 @@ void sync_instance_cloud(Scene &scene,
       object->set_visibility(visibility);
       set_cloud_attributes(object, prepared, attr_values, vx, vy, vz);
       if (motion_active) {
+        ccl::array<Transform> inst_motion(parent_motion.size());
         for (size_t s = 0; s < parent_motion.size(); ++s) {
           Matrix shifted = local;
           if (flags_velocity) {
@@ -389,17 +394,18 @@ void sync_instance_cloud(Scene &scene,
             shifted[7] += vy * time_offsets[s];
             shifted[11] += vz * time_offsets[s];
           }
-          motion[s] = parent_motion[s] * transform(shifted);
+          inst_motion[s] = parent_motion[s] * transform(shifted);
         }
-        if (object->get_motion() != motion) {
-          if (object->get_motion().size() != motion.size())
+        if (object->get_motion() != inst_motion) {
+          if (object->get_motion().size() != inst_motion.size())
             motion_resized = true;
-          object->set_motion(motion);
+          object->set_motion(inst_motion);
         }
       } else if (!object->get_motion().empty()) {
         if (object->get_motion().size() != 0)
           motion_resized = true;
-        object->set_motion(empty_motion);
+        ccl::array<Transform> inst_motion;
+        object->set_motion(inst_motion);
       }
       apply_rays(scene, object, parent.rays, false);
       object->tag_update(&scene);
@@ -468,6 +474,7 @@ void sync_instance_cloud(Scene &scene,
       set_cloud_attributes(object, prepared, attr_values, vx, vy, vz);
     if (motion_changed) {
       if (motion_active) {
+        ccl::array<Transform> inst_motion(parent_motion.size());
         for (size_t s = 0; s < parent_motion.size(); ++s) {
           Matrix shifted = local;
           if (asset.flags & 4) {
@@ -475,16 +482,17 @@ void sync_instance_cloud(Scene &scene,
             shifted[7] += vy * time_offsets[s];
             shifted[11] += vz * time_offsets[s];
           }
-          motion[s] = parent_motion[s] * transform(shifted);
+          inst_motion[s] = parent_motion[s] * transform(shifted);
         }
-        if (object->get_motion() != motion) {
-          if (object->get_motion().size() != motion.size())
+        if (object->get_motion() != inst_motion) {
+          if (object->get_motion().size() != inst_motion.size())
             motion_resized = true;
-          object->set_motion(motion);
+          object->set_motion(inst_motion);
         }
       } else if (!object->get_motion().empty()) {
         motion_resized = true;
-        object->set_motion(empty_motion);
+        ccl::array<Transform> inst_motion;
+        object->set_motion(inst_motion);
       }
     }
     object->tag_update(&scene);

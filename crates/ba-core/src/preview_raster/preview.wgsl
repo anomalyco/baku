@@ -27,6 +27,17 @@ struct GpuInstance {
     color: vec4<f32>,
 }
 
+struct CloudMeta {
+    parent_to_view: mat4x4<f32>,
+}
+
+struct CloudInstance {
+    row0: vec4<f32>,
+    row1: vec4<f32>,
+    row2: vec4<f32>,
+    color: vec4<f32>,
+}
+
 // Group 0 (render): per-frame uniforms + instance transforms.
 // Bindings 2..5 are used exclusively by the SSAA resolve compute entry points
 // so every global in this module has a unique (group, binding) pair.
@@ -37,6 +48,11 @@ struct GpuInstance {
 @group(0) @binding(3) var src_depth: texture_depth_2d;
 @group(0) @binding(4) var dst_color: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(5) var dst_depth: texture_storage_2d<r32float, write>;
+
+// Group 0 (cloud render): per-cloud meta + GPU-culled visible instance list.
+@group(0) @binding(6) var<uniform> cloud_meta: CloudMeta;
+@group(0) @binding(7) var<storage, read> cloud_instances: array<CloudInstance>;
+@group(0) @binding(8) var<storage, read> cloud_visible_ids: array<u32>;
 
 // Group 1 (render): per-mesh cached buffers (zero-deindexing vertex pulling).
 @group(1) @binding(0) var<storage, read> positions: array<f32>;
@@ -99,6 +115,90 @@ fn vs_main(
     let z_c = select((far - z) / depth_span, near * (far - z) / depth_span, is_persp);
 
     let raw_n = (inst.normal_to_view * vec4<f32>(local_n, 0.0)).xyz;
+    let nl = length(raw_n);
+    var view_n = vec3<f32>(0.0);
+    if (nl > 0.0) {
+        view_n = raw_n / nl;
+    }
+
+    var out: VertexOutput;
+    out.clip_pos = vec4<f32>(x_c, y_c, z_c, w);
+    out.normal = view_n;
+    out.bary = vec3<f32>(
+        select(0.0, 1.0, k == 0u),
+        select(0.0, 1.0, k == 1u),
+        select(0.0, 1.0, k == 2u),
+    );
+    out.flags = flags;
+    out.color = inst.color;
+    return out;
+}
+
+@vertex
+fn vs_cloud(
+    @builtin(vertex_index) vertex_index: u32,
+    @builtin(instance_index) instance_index: u32,
+) -> VertexOutput {
+    let tri = vertex_index / 3u;
+    let k = vertex_index % 3u;
+    let vi = indices[tri * 3u + k];
+
+    let p_base = vi * 3u;
+    let local_pos = vec3<f32>(positions[p_base], positions[p_base + 1u], positions[p_base + 2u]);
+
+    let word = tri_flags[tri >> 2u];
+    let flags = (word >> ((tri & 3u) * 8u)) & 0xffu;
+
+    let shading = uniforms.mode.z;
+    let use_smooth = (shading == 2u) || (shading != 1u && (flags & 8u) != 0u);
+    var local_n: vec3<f32>;
+    if (use_smooth) {
+        local_n = vec3<f32>(
+            smooth_normals[p_base],
+            smooth_normals[p_base + 1u],
+            smooth_normals[p_base + 2u],
+        );
+    } else {
+        let f_base = tri * 3u;
+        local_n = vec3<f32>(
+            face_normals[f_base],
+            face_normals[f_base + 1u],
+            face_normals[f_base + 2u],
+        );
+    }
+
+    let inst = cloud_instances[cloud_visible_ids[instance_index]];
+    let local_mat = mat4x4<f32>(
+        vec4<f32>(inst.row0.x, inst.row1.x, inst.row2.x, 0.0),
+        vec4<f32>(inst.row0.y, inst.row1.y, inst.row2.y, 0.0),
+        vec4<f32>(inst.row0.z, inst.row1.z, inst.row2.z, 0.0),
+        vec4<f32>(inst.row0.w, inst.row1.w, inst.row2.w, 1.0),
+    );
+    let model_to_view = cloud_meta.parent_to_view * local_mat;
+    let v = (model_to_view * vec4<f32>(local_pos, 1.0)).xyz;
+    let z = -v.z;
+    let near = uniforms.clip_wire.x;
+    let far = uniforms.clip_wire.y;
+    let is_persp = uniforms.mode.x != 0u;
+    let w = select(1.0, z, is_persp);
+    let x_c = v.x * uniforms.scale_shift.x - uniforms.scale_shift.z * w;
+    let y_c = v.y * uniforms.scale_shift.y - uniforms.scale_shift.w * w;
+    let depth_span = far - near;
+    let z_c = select((far - z) / depth_span, near * (far - z) / depth_span, is_persp);
+
+    let m0 = model_to_view[0].xyz;
+    let m1 = model_to_view[1].xyz;
+    let m2 = model_to_view[2].xyz;
+    let c0 = cross(m1, m2);
+    let c1 = cross(m2, m0);
+    let c2 = cross(m0, m1);
+    var nm: mat3x3<f32>;
+    if (abs(dot(m0, c0)) > 1e-12) {
+        nm = mat3x3<f32>(c0, c1, c2);
+    } else {
+        nm = mat3x3<f32>(m0, m1, m2);
+    }
+    let raw_n = nm * local_n;
     let nl = length(raw_n);
     var view_n = vec3<f32>(0.0);
     if (nl > 0.0) {

@@ -12,6 +12,7 @@
 use super::edit::{Edit, Key};
 use super::{Handle, NativeEngine, Result, ShimError};
 use ba_blend::{Blend, Endian, Value};
+use rayon::prelude::*;
 use std::collections::HashSet;
 
 mod attributes;
@@ -180,14 +181,6 @@ fn put_i64(endian: Endian, dst: &mut [u8], value: i64) {
 
 fn put_f32(endian: Endian, dst: &mut [u8], value: f32) {
     put_i32(endian, dst, value.to_bits() as i32);
-}
-
-fn push_f32(endian: Endian, dst: &mut Vec<u8>, value: f32) {
-    let bytes = match endian {
-        Endian::Little => value.to_le_bytes(),
-        Endian::Big => value.to_be_bytes(),
-    };
-    dst.extend_from_slice(&bytes);
 }
 
 fn put_ptr(endian: Endian, pointer_size: usize, dst: &mut [u8], value: u64) -> Result<()> {
@@ -3378,11 +3371,55 @@ fn linear_to_srgb(value: f32) -> f32 {
     }
 }
 
+const PARALLEL_FLOATS: usize = 65_536;
+const PARALLEL_CHUNK: usize = 4096;
+
+fn all_floats(values: &[f32], check: impl Fn(f32) -> bool + Sync) -> bool {
+    if values.len() >= PARALLEL_FLOATS {
+        values
+            .par_chunks(PARALLEL_CHUNK)
+            .all(|chunk| chunk.iter().all(|&value| check(value)))
+    } else {
+        values.iter().all(|&value| check(value))
+    }
+}
+
+fn floats_finite(values: &[f32]) -> bool {
+    all_floats(values, f32::is_finite)
+}
+
+fn floats_finite_non_negative(values: &[f32]) -> bool {
+    all_floats(values, |value| value.is_finite() && value >= 0.0)
+}
+
+fn floats_non_negative(values: &[f32]) -> bool {
+    all_floats(values, |value| value >= 0.0)
+}
+
 fn encode_attribute(
     ty: MeshAttributeType,
     values: MeshAttributeValues<'_>,
     count: usize,
     endian: Endian,
+) -> Result<Vec<u8>> {
+    encode_attribute_impl(ty, values, count, endian, false)
+}
+
+fn encode_attribute_prevalidated(
+    ty: MeshAttributeType,
+    values: MeshAttributeValues<'_>,
+    count: usize,
+    endian: Endian,
+) -> Result<Vec<u8>> {
+    encode_attribute_impl(ty, values, count, endian, true)
+}
+
+fn encode_attribute_impl(
+    ty: MeshAttributeType,
+    values: MeshAttributeValues<'_>,
+    count: usize,
+    endian: Endian,
+    finite_checked: bool,
 ) -> Result<Vec<u8>> {
     let expected = count
         .checked_mul(ty.width())
@@ -3397,7 +3434,7 @@ fn encode_attribute(
         }
     };
     let finite = |values: &[f32]| {
-        if values.iter().all(|value| value.is_finite()) {
+        if finite_checked || floats_finite(values) {
             Ok(())
         } else {
             Err(ShimError::value("non-finite float in buffer"))
@@ -3410,6 +3447,9 @@ fn encode_attribute(
         }
         (MeshAttributeType::Int, MeshAttributeValues::Ints(values)) => {
             sized(values.len())?;
+            if cfg!(target_endian = "little") && matches!(endian, Endian::Little) {
+                return Ok(bytemuck::cast_slice::<i32, u8>(values).to_vec());
+            }
             let mut bytes = vec![0u8; values.len() * 4];
             for (dst, &value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
                 put_i32(endian, dst, value);
@@ -3447,6 +3487,9 @@ fn encode_attribute(
         ) => {
             sized(values.len())?;
             finite(values)?;
+            if cfg!(target_endian = "little") && matches!(endian, Endian::Little) {
+                return Ok(bytemuck::cast_slice::<f32, u8>(values).to_vec());
+            }
             let mut bytes = vec![0u8; values.len() * 4];
             for (dst, &value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
                 put_f32(endian, dst, value);
@@ -3456,6 +3499,50 @@ fn encode_attribute(
         (ty, _) => Err(ShimError::value(format!(
             "buffer kind does not match attribute type {ty:?}"
         ))),
+    }
+}
+
+fn pack_instance_axis_row(
+    transform: &[f32; 12],
+    indices: [usize; 3],
+    endian: Endian,
+    row: &mut [u8],
+) {
+    match endian {
+        Endian::Little => {
+            for (word, index) in row.as_chunks_mut::<4>().0.iter_mut().zip(indices) {
+                *word = transform[index].to_le_bytes();
+            }
+        }
+        Endian::Big => {
+            for (word, index) in row.as_chunks_mut::<4>().0.iter_mut().zip(indices) {
+                *word = transform[index].to_be_bytes();
+            }
+        }
+    }
+}
+
+fn pack_instance_axis(
+    transforms: &[[f32; 12]],
+    indices: [usize; 3],
+    endian: Endian,
+    out: &mut [u8],
+) {
+    if transforms.len() >= PARALLEL_FLOATS {
+        out.par_chunks_mut(PARALLEL_CHUNK * 12)
+            .enumerate()
+            .for_each(|(block, chunk)| {
+                let start = block.saturating_mul(PARALLEL_CHUNK);
+                for (i, row) in chunk.as_chunks_mut::<12>().0.iter_mut().enumerate() {
+                    if let Some(transform) = transforms.get(start + i) {
+                        pack_instance_axis_row(transform, indices, endian, row);
+                    }
+                }
+            });
+    } else {
+        for (transform, row) in transforms.iter().zip(out.as_chunks_mut::<12>().0) {
+            pack_instance_axis_row(transform, indices, endian, row);
+        }
     }
 }
 
@@ -3704,7 +3791,7 @@ fn pointcloud_upsert_attr(
     name: &str,
     ty: MeshAttributeType,
     count: usize,
-    payload: &[u8],
+    payload: Vec<u8>,
 ) -> Result<()> {
     let pc_key = Key::id(pc_old);
     let (attrs_old, attrs_num, slot, superseded) = {
@@ -3768,7 +3855,7 @@ fn pointcloud_upsert_attr(
     let values_old = if payload.is_empty() {
         0
     } else {
-        e.raw(pc_old, payload)?.old
+        e.raw_owned(pc_old, payload)?.old
     };
     let arr_key = e.add(pc_old, "AttributeArray", 1)?;
     {
@@ -4297,6 +4384,18 @@ impl NativeEngine {
         scalars: &[(&str, &[f32])],
         drop_axes: Option<&[[f32; 3]]>,
     ) -> Result<()> {
+        self.pointcloud_upload_impl(h, positions, velocities, scalars, drop_axes, false)
+    }
+
+    fn pointcloud_upload_impl(
+        &mut self,
+        h: Handle,
+        positions: &[[f32; 3]],
+        velocities: &[[f32; 3]],
+        scalars: &[(&str, &[f32])],
+        drop_axes: Option<&[[f32; 3]]>,
+        values_checked: bool,
+    ) -> Result<()> {
         let count = positions.len();
         if count > i32::MAX as usize {
             return Err(ShimError::range("point cloud exceeds Blender point limit"));
@@ -4333,22 +4432,24 @@ impl NativeEngine {
             encoded.push((
                 "position".to_owned(),
                 MeshAttributeType::FloatVector,
-                encode_attribute(
+                encode_attribute_impl(
                     MeshAttributeType::FloatVector,
                     MeshAttributeValues::Floats(positions.as_flattened()),
                     count,
                     endian,
+                    values_checked,
                 )?,
             ));
             if !velocities.is_empty() {
                 encoded.push((
                     "velocity".to_owned(),
                     MeshAttributeType::FloatVector,
-                    encode_attribute(
+                    encode_attribute_impl(
                         MeshAttributeType::FloatVector,
                         MeshAttributeValues::Floats(velocities.as_flattened()),
                         count,
                         endian,
+                        values_checked,
                     )?,
                 ));
             }
@@ -4356,11 +4457,12 @@ impl NativeEngine {
                 encoded.push((
                     "drop_axes".to_owned(),
                     MeshAttributeType::FloatVector,
-                    encode_attribute(
+                    encode_attribute_impl(
                         MeshAttributeType::FloatVector,
                         MeshAttributeValues::Floats(axes.as_flattened()),
                         count,
                         endian,
+                        values_checked,
                     )?,
                 ));
             }
@@ -4371,11 +4473,12 @@ impl NativeEngine {
                 encoded.push((
                     name.to_owned(),
                     MeshAttributeType::Float,
-                    encode_attribute(
+                    encode_attribute_impl(
                         MeshAttributeType::Float,
                         MeshAttributeValues::Floats(values),
                         count,
                         endian,
+                        values_checked,
                     )?,
                 ));
             }
@@ -4456,11 +4559,11 @@ impl NativeEngine {
 
                 let mut entries: Vec<(u64, MeshAttributeType, u64)> =
                     Vec::with_capacity(encoded.len());
-                for (name, ty, payload) in &encoded {
+                for (name, ty, payload) in encoded {
                     let values_old = if payload.is_empty() {
                         0
                     } else {
-                        e.raw(pc_old, payload)?.old
+                        e.raw_owned(pc_old, payload)?.old
                     };
                     let arr_key = e.add(pc_old, "AttributeArray", 1)?;
                     {
@@ -4485,7 +4588,7 @@ impl NativeEngine {
                     let mut name_bytes = name.as_bytes().to_vec();
                     name_bytes.push(0);
                     let name_key = e.raw(pc_old, &name_bytes)?;
-                    entries.push((name_key.old, *ty, arr_key.old));
+                    entries.push((name_key.old, ty, arr_key.old));
                 }
                 let table = e.add(pc_old, "Attribute", entries.len())?;
                 {
@@ -4544,21 +4647,15 @@ impl NativeEngine {
         if positions.len() > i32::MAX as usize {
             return Err(ShimError::range("point cloud exceeds Blender point limit"));
         }
-        if positions
-            .iter()
-            .any(|point| point.iter().any(|value| !value.is_finite()))
-        {
+        if !floats_finite(positions.as_flattened()) {
             return Err(ShimError::value("non-finite point position"));
         }
-        if radii
-            .iter()
-            .any(|radius| !radius.is_finite() || *radius < 0.0)
-        {
+        if !floats_finite_non_negative(radii) {
             return Err(ShimError::value(
                 "point radius must be finite and non-negative",
             ));
         }
-        self.pointcloud_upload(h, positions, &[], &[("radius", radii)], None)
+        self.pointcloud_upload_impl(h, positions, &[], &[("radius", radii)], None, true)
     }
 
     /// Set or replace one POINT-domain attribute on a native `PointCloud`
@@ -4598,10 +4695,10 @@ impl NativeEngine {
             .ok_or_else(|| ShimError::range("point attribute buffer too large"))?;
         let got = match values {
             MeshAttributeValues::Floats(values) => {
-                if values.iter().any(|value| !value.is_finite()) {
+                if !floats_finite(values) {
                     return Err(ShimError::value("non-finite float in buffer"));
                 }
-                if name == "radius" && values.iter().any(|&value| value < 0.0) {
+                if name == "radius" && !floats_non_negative(values) {
                     return Err(ShimError::value("point radius must be non-negative"));
                 }
                 values.len()
@@ -4614,7 +4711,7 @@ impl NativeEngine {
                 "expected {expected} values, got {got}"
             )));
         }
-        let payload = encode_attribute(ty, values, count, endian)?;
+        let payload = encode_attribute_prevalidated(ty, values, count, endian)?;
         if count == 0 {
             return Ok(());
         }
@@ -4622,7 +4719,7 @@ impl NativeEngine {
         let pc_handle = self.handle(Key::id(pc_old))?;
         self.writable(pc_handle)?;
         let name_owned = name.to_owned();
-        self.edit(move |e| pointcloud_upsert_attr(e, pc_old, &name_owned, ty, count, &payload))
+        self.edit(move |e| pointcloud_upsert_attr(e, pc_old, &name_owned, ty, count, payload))
     }
 
     /// Write an instance cloud's local transforms into a native `PointCloud`
@@ -4648,10 +4745,7 @@ impl NativeEngine {
                 "instance cloud exceeds Blender instance limit",
             ));
         }
-        if transforms
-            .iter()
-            .any(|transform| transform.iter().any(|value| !value.is_finite()))
-        {
+        if !floats_finite(transforms.as_flattened()) {
             return Err(ShimError::value("non-finite instance transform"));
         }
         let (pc_old, endian) = self.pointcloud_old(h)?;
@@ -4660,24 +4754,14 @@ impl NativeEngine {
             let bytes = count
                 .checked_mul(12)
                 .ok_or_else(|| ShimError::range("instance cloud too large"))?;
-            let mut position = Vec::with_capacity(bytes);
-            let mut x_axis = Vec::with_capacity(bytes);
-            let mut y_axis = Vec::with_capacity(bytes);
-            let mut z_axis = Vec::with_capacity(bytes);
-            for transform in transforms {
-                for value in [transform[3], transform[7], transform[11]] {
-                    push_f32(endian, &mut position, value);
-                }
-                for value in [transform[0], transform[4], transform[8]] {
-                    push_f32(endian, &mut x_axis, value);
-                }
-                for value in [transform[1], transform[5], transform[9]] {
-                    push_f32(endian, &mut y_axis, value);
-                }
-                for value in [transform[2], transform[6], transform[10]] {
-                    push_f32(endian, &mut z_axis, value);
-                }
-            }
+            let mut position = vec![0u8; bytes];
+            let mut x_axis = vec![0u8; bytes];
+            let mut y_axis = vec![0u8; bytes];
+            let mut z_axis = vec![0u8; bytes];
+            pack_instance_axis(transforms, [3, 7, 11], endian, &mut position);
+            pack_instance_axis(transforms, [0, 4, 8], endian, &mut x_axis);
+            pack_instance_axis(transforms, [1, 5, 9], endian, &mut y_axis);
+            pack_instance_axis(transforms, [2, 6, 10], endian, &mut z_axis);
             encoded.push((
                 "position".to_owned(),
                 MeshAttributeType::FloatVector,

@@ -6,8 +6,33 @@ use crate::{Result, invalid};
 use ba_core::dom::{Handle, Kind, MeshAttributeType, MeshAttributeValues};
 use glam::{Mat3, Quat};
 
+/// Slice lengths at or above this threshold validate geometry/attributes in parallel.
+const PARALLEL_THRESHOLD: usize = 65_536;
+
 fn dom<T>(result: ba_core::dom::Result<T>) -> Result<T> {
     result.map_err(shim_err)
+}
+
+fn all_finite(values: &[f32]) -> bool {
+    if values.len() >= PARALLEL_THRESHOLD {
+        use rayon::prelude::*;
+        values.par_iter().all(|value| value.is_finite())
+    } else {
+        values.iter().all(|value| value.is_finite())
+    }
+}
+
+fn all_finite_non_negative(values: &[f32]) -> bool {
+    if values.len() >= PARALLEL_THRESHOLD {
+        use rayon::prelude::*;
+        values
+            .par_iter()
+            .all(|value| value.is_finite() && *value >= 0.0)
+    } else {
+        values
+            .iter()
+            .all(|value| value.is_finite() && *value >= 0.0)
+    }
 }
 
 /// Blender's XYZ Euler rotation matrix in standard column-vector layout:
@@ -48,7 +73,7 @@ pub(crate) fn compose_transforms(
         return Err(invalid("scale stride must be 0, 1 or 3"));
     }
     let count = positions.len();
-    if positions.iter().flatten().any(|value| !value.is_finite()) {
+    if !all_finite(positions.as_flattened()) {
         return Err(invalid("instance positions must be finite"));
     }
     if !rotations.is_empty() {
@@ -61,7 +86,7 @@ pub(crate) fn compose_transforms(
                 "instance rotations must have one tuple per position",
             ));
         }
-        if rotations.iter().any(|value| !value.is_finite()) {
+        if !all_finite(rotations) {
             return Err(invalid("instance rotations must be finite"));
         }
     }
@@ -75,12 +100,11 @@ pub(crate) fn compose_transforms(
                 "instance scales must have one value or triple per position",
             ));
         }
-        if scales.iter().any(|value| !value.is_finite()) {
+        if !all_finite(scales) {
             return Err(invalid("instance scales must be finite"));
         }
     }
-    let mut transforms = Vec::with_capacity(count);
-    for (index, position) in positions.iter().enumerate() {
+    let compose = |index: usize, position: [f32; 3]| -> Result<[f32; 12]> {
         let rotation = if rotations.is_empty() {
             Mat3::IDENTITY
         } else if rot_mode == 0 {
@@ -119,7 +143,7 @@ pub(crate) fn compose_transforms(
             }
         };
         let columns = rotation.to_cols_array_2d();
-        transforms.push([
+        Ok([
             columns[0][0] * scale[0],
             columns[1][0] * scale[1],
             columns[2][0] * scale[2],
@@ -132,11 +156,22 @@ pub(crate) fn compose_transforms(
             columns[1][2] * scale[1],
             columns[2][2] * scale[2],
             position[2],
-        ]);
-    }
-    if transforms.iter().flatten().any(|value| !value.is_finite()) {
-        return Err(invalid("instance transforms must be finite"));
-    }
+        ])
+    };
+    let transforms: Vec<[f32; 12]> = if count >= PARALLEL_THRESHOLD {
+        use rayon::prelude::*;
+        positions
+            .par_iter()
+            .enumerate()
+            .map(|(index, &position)| compose(index, position))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        positions
+            .iter()
+            .enumerate()
+            .map(|(index, &position)| compose(index, position))
+            .collect::<Result<Vec<_>>>()?
+    };
     Ok(transforms)
 }
 
@@ -165,7 +200,7 @@ pub(crate) fn create_instances(
     if transforms.len() > i32::MAX as usize {
         return Err(invalid("instance count exceeds limit"));
     }
-    if transforms.iter().flatten().any(|value| !value.is_finite()) {
+    if !all_finite(transforms.as_flattened()) {
         return Err(invalid("instance transforms must be finite"));
     }
     let (prototype_object, prototype_mesh) = mesh_prototype(ctx, prototype)?;
@@ -204,10 +239,10 @@ pub(crate) fn create_point_cloud(
     if positions.len() > i32::MAX as usize {
         return Err(invalid("point cloud count exceeds limit"));
     }
-    if positions.iter().flatten().any(|value| !value.is_finite()) {
+    if !all_finite(positions.as_flattened()) {
         return Err(invalid("point positions must be finite"));
     }
-    if radii.iter().any(|value| !value.is_finite() || *value < 0.0) {
+    if !all_finite_non_negative(radii) {
         return Err(invalid("point radii must be finite and non-negative"));
     }
     let mut inner: Option<Result<Handle>> = None;
@@ -255,7 +290,7 @@ pub(crate) fn set_attribute(
     if name.is_empty() {
         return Err(invalid("attribute name must not be empty"));
     }
-    if data.iter().any(|value| !value.is_finite()) {
+    if !all_finite(data) {
         return Err(invalid("nonfinite attribute"));
     }
     let cloud = resolve_point_cloud(ctx, id)?;
@@ -282,12 +317,12 @@ pub(crate) fn set_instance_ids(ctx: &mut EngineCtx<'_>, id: u32, ids: &[u32]) ->
     if ids.len() != count {
         return Err(invalid("instance id count does not match instance count"));
     }
-    let values: Vec<i32> = ids.iter().map(|&value| value as i32).collect();
+    let values = bytemuck::cast_slice::<u32, i32>(ids);
     dom(ctx.engine.pointcloud_set_attribute(
         cloud,
         "random_id",
         MeshAttributeType::Int,
-        MeshAttributeValues::Ints(&values),
+        MeshAttributeValues::Ints(values),
     ))?;
     ctx.mark_edited();
     Ok(())

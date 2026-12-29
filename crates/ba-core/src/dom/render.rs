@@ -179,15 +179,37 @@ struct CachedPolyDigest {
     last_gen: u64,
 }
 
+#[derive(Clone)]
+struct CachedInstanceCloud {
+    entity: ba_scene_graph::Id,
+    geometry: ba_scene_graph::Id,
+    transforms: Arc<[[f32; 12]]>,
+    colors: Option<Arc<[[f32; 4]]>>,
+    last_gen: u64,
+}
+
+#[derive(Clone)]
+struct CachedPointCloud {
+    entity: ba_scene_graph::Id,
+    material: ba_scene_graph::Id,
+    flags: u32,
+    points: Arc<[[f32; 4]]>,
+    colors: Option<Arc<[[f32; 4]]>>,
+    last_gen: u64,
+}
+
 /// Persistent content-addressed cache of [`preview_raster::PreparedMesh`]
 /// keyed by BSG1 `MeshRecord` CAS hashes, volume-only slot mask, and optional
-/// `PreviewPolygons` content digest. Prunes entries unused for more than two
-/// scene generations so a scene of any size stays 100% cached without leaking
-/// stale edits.
+/// `PreviewPolygons` content digest, plus decoded `BAINST01`/`BAPCLD02`
+/// cloud payloads keyed by the asset slab's content hash. Prunes entries
+/// unused for more than two scene generations so a scene of any size stays
+/// 100% cached without leaking stale edits.
 #[derive(Default)]
 pub(super) struct PreviewMeshCache {
     entries: HashMap<preview_raster::MeshKey, CachedPreviewMesh>,
     poly_digests: HashMap<usize, CachedPolyDigest>,
+    instance_clouds: HashMap<preview_raster::MeshKey, CachedInstanceCloud>,
+    point_clouds: HashMap<preview_raster::MeshKey, CachedPointCloud>,
     generation: u64,
     hits: u64,
     misses: u64,
@@ -250,16 +272,54 @@ impl PreviewMeshCache {
         );
     }
 
+    fn get_instance_cloud(
+        &mut self,
+        key: preview_raster::MeshKey,
+        frame_gen: u64,
+    ) -> Option<CachedInstanceCloud> {
+        let entry = self.instance_clouds.get_mut(&key)?;
+        entry.last_gen = frame_gen;
+        Some(entry.clone())
+    }
+
+    fn insert_instance_cloud(
+        &mut self,
+        key: preview_raster::MeshKey,
+        entry: CachedInstanceCloud,
+    ) {
+        self.instance_clouds.insert(key, entry);
+    }
+
+    fn get_point_cloud(
+        &mut self,
+        key: preview_raster::MeshKey,
+        frame_gen: u64,
+    ) -> Option<CachedPointCloud> {
+        let entry = self.point_clouds.get_mut(&key)?;
+        entry.last_gen = frame_gen;
+        Some(entry.clone())
+    }
+
+    fn insert_point_cloud(&mut self, key: preview_raster::MeshKey, entry: CachedPointCloud) {
+        self.point_clouds.insert(key, entry);
+    }
+
     fn end_frame(&mut self, frame_gen: u64) {
         self.entries
             .retain(|_, e| frame_gen.wrapping_sub(e.last_gen) <= 2);
         self.poly_digests
+            .retain(|_, e| frame_gen.wrapping_sub(e.last_gen) <= 2);
+        self.instance_clouds
+            .retain(|_, e| frame_gen.wrapping_sub(e.last_gen) <= 2);
+        self.point_clouds
             .retain(|_, e| frame_gen.wrapping_sub(e.last_gen) <= 2);
     }
 
     fn clear(&mut self) {
         self.entries.clear();
         self.poly_digests.clear();
+        self.instance_clouds.clear();
+        self.point_clouds.clear();
     }
 
     fn stats(&self) -> (u64, u64) {
@@ -340,25 +400,57 @@ fn affine_to_mat4(a: &[f32; 12]) -> Mat4 {
 }
 
 fn decode_f32_le_rows<const N: usize>(bytes: &[u8]) -> Vec<[f32; N]> {
-    bytes
-        .chunks_exact(N * 4)
-        .map(|row| {
-            std::array::from_fn(|i| {
+    let row_bytes = N * 4;
+    let count = bytes.len() / row_bytes;
+    let src = &bytes[..count * row_bytes];
+    let mut out = vec![[0.0f32; N]; count];
+    #[cfg(target_endian = "little")]
+    {
+        if let Ok(rows) = bytemuck::try_cast_slice::<u8, [f32; N]>(src) {
+            out.copy_from_slice(rows);
+        } else {
+            bytemuck::cast_slice_mut::<[f32; N], u8>(&mut out).copy_from_slice(src);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (dst, row) in out.iter_mut().zip(src.chunks_exact(row_bytes)) {
+            *dst = std::array::from_fn(|i| {
                 let o = i * 4;
                 f32::from_le_bytes([row[o], row[o + 1], row[o + 2], row[o + 3]])
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    out
 }
 
-fn decode_f32_le_values(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .copied()
-        .map(f32::from_le_bytes)
-        .collect()
+fn decode_point_cloud_colors(
+    bytes: &[u8],
+    components: usize,
+    count: usize,
+) -> Option<Arc<[[f32; 4]]>> {
+    match components {
+        4 => {
+            let colors = decode_f32_le_rows::<4>(bytes);
+            (colors.len() == count).then(|| Arc::from(colors))
+        }
+        3 => {
+            let rgb = decode_f32_le_rows::<3>(bytes);
+            if rgb.len() != count {
+                return None;
+            }
+            let colors: Vec<[f32; 4]> = if rgb.len() >= 65_536 {
+                use rayon::prelude::*;
+                rgb.par_iter()
+                    .map(|&[r, g, b]| [r, g, b, 1.0])
+                    .collect()
+            } else {
+                rgb.iter().map(|&[r, g, b]| [r, g, b, 1.0]).collect()
+            };
+            Some(Arc::from(colors))
+        }
+        _ => None,
+    }
 }
 
 fn decode_bsg_positions(raw: &[[u8; 12]]) -> Vec<[f32; 3]> {
@@ -538,15 +630,58 @@ fn preview_scene_with_sidecar(
     }
 
     use crate::blend_bridge::pointcloud_instances::{decode_bainst01, decode_bapcld02};
-    for asset_id in crate::scene::ids(snapshot, snapshot.root_record().assets) {
-        let Some(data) = snapshot.asset(asset_id) else {
+    let asset_hashes = snapshot
+        .directory_hashes(snapshot.root_record().assets)
+        .unwrap_or_default();
+    for (_, asset_hash) in asset_hashes {
+        let key = preview_raster::MeshKey(asset_hash);
+        let Some(data) = snapshot.bytes(asset_hash) else {
             continue;
         };
         if data.starts_with(b"BAINST01") {
-            let Some(cloud) = decode_bainst01(data) else {
-                continue;
+            let cached = cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_instance_cloud(key, frame_gen);
+            let (entity_id, geometry, transforms, colors) = match cached {
+                Some(entry) => (
+                    entry.entity,
+                    entry.geometry,
+                    entry.transforms,
+                    entry.colors,
+                ),
+                None => {
+                    let Some(cloud) = decode_bainst01(data) else {
+                        continue;
+                    };
+                    let transforms: Arc<[[f32; 12]]> =
+                        Arc::from(decode_f32_le_rows::<12>(cloud.transforms_le));
+                    if transforms.len() != cloud.count || transforms.is_empty() {
+                        continue;
+                    }
+                    let colors: Option<Arc<[[f32; 4]]>> = cloud
+                        .colors_le
+                        .map(|bytes| Arc::from(decode_f32_le_rows::<4>(bytes)));
+                    if colors.as_ref().is_some_and(|c| c.len() != cloud.count) {
+                        continue;
+                    }
+                    cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert_instance_cloud(
+                            key,
+                            CachedInstanceCloud {
+                                entity: cloud.entity,
+                                geometry: cloud.geometry,
+                                transforms: Arc::clone(&transforms),
+                                colors: colors.clone(),
+                                last_gen: frame_gen,
+                            },
+                        );
+                    (cloud.entity, cloud.geometry, transforms, colors)
+                }
             };
-            let Some(entity) = snapshot.entity(cloud.entity) else {
+            let Some(entity) = snapshot.entity(entity_id) else {
                 continue;
             };
             if entity.visibility & 1 == 0 {
@@ -558,7 +693,7 @@ fn preview_scene_with_sidecar(
             let Some(mesh) = cached_preview_mesh(
                 snapshot,
                 &entity,
-                cloud.geometry,
+                geometry,
                 poly_map.as_ref(),
                 cache,
                 frame_gen,
@@ -567,80 +702,81 @@ fn preview_scene_with_sidecar(
             else {
                 continue;
             };
-            let transforms = decode_f32_le_rows::<12>(cloud.transforms_le);
-            if transforms.len() != cloud.count {
-                continue;
-            }
-            if transforms.iter().flatten().any(|v| !v.is_finite()) {
-                return Err(ShimError::value("non-finite instance transform"));
-            }
-            if transforms.is_empty() {
-                continue;
-            }
-            let colors = cloud.colors_le.map(decode_f32_le_rows::<4>);
-            if colors.as_ref().is_some_and(|c| c.len() != cloud.count) {
-                continue;
-            }
             scene.instance_clouds.push(preview_raster::InstanceCloud {
+                key,
                 mesh,
                 parent: affine_to_mat4(&entity.transform),
                 transforms,
                 colors,
             });
         } else if data.starts_with(b"BAPCLD02") {
-            let Some(pc) = decode_bapcld02(data) else {
+            let cached = cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_point_cloud(key, frame_gen);
+            let (entity_id, material, flags, points, colors) = match cached {
+                Some(entry) => (
+                    entry.entity,
+                    entry.material,
+                    entry.flags,
+                    entry.points,
+                    entry.colors,
+                ),
+                None => {
+                    let Some(pc) = decode_bapcld02(data) else {
+                        continue;
+                    };
+                    let points: Arc<[[f32; 4]]> =
+                        Arc::from(decode_f32_le_rows::<4>(pc.points_le));
+                    if points.len() != pc.count {
+                        continue;
+                    }
+                    let color_attr = pc
+                        .attrs
+                        .iter()
+                        .find(|a| a.name == "color" && matches!(a.components, 3 | 4));
+                    let colors = color_attr.and_then(|attr| {
+                        decode_point_cloud_colors(
+                            attr.values_le,
+                            attr.components as usize,
+                            pc.count,
+                        )
+                    });
+                    cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert_point_cloud(
+                            key,
+                            CachedPointCloud {
+                                entity: pc.entity,
+                                material: pc.material,
+                                flags: pc.flags,
+                                points: Arc::clone(&points),
+                                colors: colors.clone(),
+                                last_gen: frame_gen,
+                            },
+                        );
+                    (pc.entity, pc.material, pc.flags, points, colors)
+                }
+            };
+            let Some(entity) = snapshot.entity(entity_id) else {
                 continue;
             };
-            let Some(entity) = snapshot.entity(pc.entity) else {
-                continue;
-            };
-            if entity.visibility & 1 == 0 || is_vol(pc.material) {
+            if entity.visibility & 1 == 0 || is_vol(material) {
                 continue;
             }
             if !entity.transform.iter().all(|v| v.is_finite()) {
                 return Err(ShimError::value("non-finite BSG1 mesh position"));
             }
-            let points = decode_f32_le_rows::<4>(pc.points_le);
-            if points.len() != pc.count {
-                continue;
-            }
-            if points.iter().flatten().any(|v| !v.is_finite()) {
-                return Err(ShimError::value("non-finite point cloud point"));
-            }
-            let color_attr = pc
-                .attrs
-                .iter()
-                .find(|a| a.name == "color" && matches!(a.components, 3 | 4));
-            let color_values = color_attr.and_then(|attr| {
-                let values = decode_f32_le_values(attr.values_le);
-                let comps = attr.components as usize;
-                (values.len() >= comps * pc.count).then_some((comps, values))
-            });
-            let mut transforms: Vec<[f32; 12]> = Vec::new();
-            let mut colors: Option<Vec<[f32; 4]>> = color_values.as_ref().map(|_| Vec::new());
-            for (i, &[x, y, z, r]) in points.iter().enumerate() {
-                if r <= 0.0 {
-                    continue;
-                }
-                transforms.push([r, 0.0, 0.0, x, 0.0, r, 0.0, y, 0.0, 0.0, r, z]);
-                if let (Some((comps, values)), Some(colors)) = (&color_values, &mut colors) {
-                    let base = i * *comps;
-                    let alpha = if *comps == 4 { values[base + 3] } else { 1.0 };
-                    colors.push([values[base], values[base + 1], values[base + 2], alpha]);
-                }
-            }
-            if transforms.is_empty() {
-                continue;
-            }
-            let parent = if pc.flags & 1 != 0 {
+            let parent = if flags & 1 != 0 {
                 Mat4::IDENTITY
             } else {
                 affine_to_mat4(&entity.transform)
             };
-            scene.instance_clouds.push(preview_raster::InstanceCloud {
-                mesh: preview_raster::unit_octahedron_mesh(),
+            scene.point_clouds.push(preview_raster::PointCloud {
+                key,
                 parent,
-                transforms,
+                points,
                 colors,
             });
         }

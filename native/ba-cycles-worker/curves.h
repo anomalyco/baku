@@ -17,7 +17,7 @@ void sync_particle_pointcloud(ccl::Scene &scene, Reader &r, ccl::PointCloud *&pc
                               uint32_t points);
 void sync_native_pointcloud(ccl::Scene &scene, Reader &r, ccl::PointCloud *&pc,
                             ccl::Shader *shader, bool rebuild, bool shader_changed,
-                            uint32_t flags, uint32_t points);
+                            uint32_t flags, uint32_t points, const Shutter &shutter);
 ccl::Geometry *sync_curves(ccl::Scene &, Store &, Reader &, const std::map<Id, Material> &,
                            ccl::Geometry *, bool);
 }

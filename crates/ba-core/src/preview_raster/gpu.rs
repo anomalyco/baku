@@ -14,17 +14,20 @@ use anyhow::{Context as _, Result, bail, ensure};
 use ba_fluid_gpu::gpu_context::GpuContext;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3};
+use rayon::prelude::*;
 use wgpu::util::DeviceExt;
 
-use super::scene::affine_row_major_to_mat4;
 use super::{
     Frame, GpuCacheStats, MeshKey, PreparedMesh, PreparedScene, Preset, Settings, Shading, View,
 };
 
 const SHADER_SOURCE: &str = include_str!("preview.wgsl");
+const INSTANCE_CULL_SOURCE: &str = include_str!("instance_cull.wgsl");
+const POINTCLOUD_SOURCE: &str = include_str!("pointcloud.wgsl");
 const PIPELINE_CACHE_NAME: &str = "preview";
 const READBACK_TIMEOUT: Duration = Duration::from_secs(30);
-const REQUIRED_STORAGE_BUFFERS: u32 = 6;
+const REQUIRED_STORAGE_BUFFERS: u32 = 7;
+const PARALLEL_PACK_THRESHOLD: usize = 65_536;
 const REQUIRED_STORAGE_TEXTURES: u32 = 2;
 const INITIAL_INSTANCE_CAPACITY: usize = 64;
 const RESOLVE_WORKGROUP: u32 = 8;
@@ -57,10 +60,67 @@ struct GpuInstance {
     color: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuPoint {
+    pos_radius: [f32; 4],
+    color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PointParams {
+    parent_to_view: [[f32; 4]; 4],
+    scale_shift: [f32; 4],
+    clip_params: [f32; 4],
+    sample_size: [f32; 4],
+    counts: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CloudInstance {
+    row0: [f32; 4],
+    row1: [f32; 4],
+    row2: [f32; 4],
+    color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CloudCullParams {
+    parent_to_view: [[f32; 4]; 4],
+    planes: [[f32; 4]; 6],
+    aabb_center: [f32; 4],
+    aabb_extents: [f32; 4],
+    counts: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CloudMeta {
+    parent_to_view: [[f32; 4]; 4],
+}
+
 struct DrawRun {
     key: MeshKey,
     start: u32,
     end: u32,
+}
+
+struct ActiveInstanceCloud {
+    key: MeshKey,
+    mesh: Arc<PreparedMesh>,
+    parent_to_view: Mat4,
+    transforms: Arc<[[f32; 12]]>,
+    colors: Option<Arc<[[f32; 4]]>>,
+}
+
+struct ActivePointCloud {
+    key: MeshKey,
+    parent_to_view: Mat4,
+    points: Arc<[[f32; 4]]>,
+    colors: Option<Arc<[[f32; 4]]>>,
 }
 
 struct CachedGpuMesh {
@@ -72,6 +132,47 @@ struct CachedGpuMesh {
     bind_group: wgpu::BindGroup,
     last_used_frame: u64,
     tri_count: u32,
+}
+
+struct InstanceScratchSlot {
+    params_buf: wgpu::Buffer,
+    indirect_buf: wgpu::Buffer,
+    _visible_ids: wgpu::Buffer,
+    cull_bg: wgpu::BindGroup,
+    render_bg: wgpu::BindGroup,
+}
+
+struct InstanceCloudChunk {
+    data_buf: wgpu::Buffer,
+    count: u32,
+    tri_count: u32,
+    slots: Vec<InstanceScratchSlot>,
+}
+
+struct CachedGpuInstanceCloud {
+    chunks: Vec<InstanceCloudChunk>,
+    last_used_frame: u64,
+}
+
+struct PointScratchSlot {
+    params_buf: wgpu::Buffer,
+    indirect_buf: wgpu::Buffer,
+    _opaque_ids: wgpu::Buffer,
+    _soft_ids: wgpu::Buffer,
+    cull_bg: wgpu::BindGroup,
+    opaque_bg: wgpu::BindGroup,
+    soft_bg: wgpu::BindGroup,
+}
+
+struct PointCloudChunk {
+    data_buf: wgpu::Buffer,
+    count: u32,
+    slots: Vec<PointScratchSlot>,
+}
+
+struct CachedGpuPointCloud {
+    chunks: Vec<PointCloudChunk>,
+    last_used_frame: u64,
 }
 
 struct SsaaTargets {
@@ -103,14 +204,26 @@ struct GpuPreviewState {
     mesh_bgl: wgpu::BindGroupLayout,
     resolve_color_bgl: wgpu::BindGroupLayout,
     resolve_depth_bgl: wgpu::BindGroupLayout,
+    cloud_cull_bgl: wgpu::BindGroupLayout,
+    cloud_frame_bgl: wgpu::BindGroupLayout,
+    point_cull_bgl: wgpu::BindGroupLayout,
+    point_opaque_bgl: wgpu::BindGroupLayout,
+    point_soft_bgl: wgpu::BindGroupLayout,
     render_pipeline: wgpu::RenderPipeline,
+    cloud_render_pipeline: wgpu::RenderPipeline,
+    point_opaque_pipeline: wgpu::RenderPipeline,
+    point_soft_pipeline: wgpu::RenderPipeline,
     resolve_color_pipeline: wgpu::ComputePipeline,
     resolve_depth_pipeline: wgpu::ComputePipeline,
+    cloud_cull_pipeline: wgpu::ComputePipeline,
+    point_cull_pipeline: wgpu::ComputePipeline,
     uniforms_buf: wgpu::Buffer,
     instances_buf: wgpu::Buffer,
     frame_bg: wgpu::BindGroup,
     dummy_storage: wgpu::Buffer,
     meshes: HashMap<MeshKey, CachedGpuMesh>,
+    point_clouds: HashMap<MeshKey, CachedGpuPointCloud>,
+    instance_clouds: HashMap<MeshKey, CachedGpuInstanceCloud>,
     targets: Option<RenderTargets>,
     frame_counter: u64,
     stats: GpuCacheStats,
@@ -230,8 +343,14 @@ pub(super) fn render_scene(
         .checked_mul(factor)
         .context("supersampled frame height exceeds u32")?;
 
-    let (gpu_instances, draws, active_meshes) = collect_visible(scene, view)?;
-    if draws.is_empty() {
+    let VisibleBatch {
+        instances: gpu_instances,
+        draws,
+        active_meshes,
+        instance_clouds,
+        point_clouds,
+    } = collect_visible(scene, view)?;
+    if draws.is_empty() && instance_clouds.is_empty() && point_clouds.is_empty() {
         return empty_frame(settings, need_depth);
     }
 
@@ -266,6 +385,8 @@ pub(super) fn render_scene(
         instances: &gpu_instances,
         draws: &draws,
         active_meshes: &active_meshes,
+        instance_clouds: &instance_clouds,
+        point_clouds: &point_clouds,
     })
 }
 
@@ -280,6 +401,8 @@ struct RenderRequest<'a> {
     instances: &'a [GpuInstance],
     draws: &'a [DrawRun],
     active_meshes: &'a [Arc<PreparedMesh>],
+    instance_clouds: &'a [ActiveInstanceCloud],
+    point_clouds: &'a [ActivePointCloud],
 }
 
 fn empty_frame(settings: &Settings, need_depth: bool) -> Result<Frame> {
@@ -299,7 +422,13 @@ fn empty_frame(settings: &Settings, need_depth: bool) -> Result<Frame> {
     })
 }
 
-type VisibleBatch = (Vec<GpuInstance>, Vec<DrawRun>, Vec<Arc<PreparedMesh>>);
+struct VisibleBatch {
+    instances: Vec<GpuInstance>,
+    draws: Vec<DrawRun>,
+    active_meshes: Vec<Arc<PreparedMesh>>,
+    instance_clouds: Vec<ActiveInstanceCloud>,
+    point_clouds: Vec<ActivePointCloud>,
+}
 
 fn push_visible_instance(
     instances: &mut Vec<GpuInstance>,
@@ -379,36 +508,47 @@ fn collect_visible(scene: &PreparedScene, view: &View) -> Result<VisibleBatch> {
         )?;
     }
 
+    let mut instance_clouds = Vec::new();
     for cloud in &scene.instance_clouds {
         if cloud.mesh.indices.is_empty() || cloud.transforms.is_empty() {
             continue;
         }
         let parent_to_view = view.world_to_view * cloud.parent;
-        for (i, m) in cloud.transforms.iter().enumerate() {
-            let local = affine_row_major_to_mat4(m);
-            let model_to_view = parent_to_view * local;
-            ensure!(model_to_view.is_finite(), "projection overflow");
-            if !aabb_in_frustum(
-                cloud.mesh.bounds_min,
-                cloud.mesh.bounds_max,
-                &model_to_view,
-                view,
-            ) {
-                continue;
-            }
-            push_visible_instance(
-                &mut instances,
-                &mut draws,
-                &mut active_meshes,
-                &mut seen,
-                &cloud.mesh,
-                model_to_view,
-                cloud_color(cloud.colors.as_deref(), i),
-            )?;
+        ensure!(parent_to_view.is_finite(), "projection overflow");
+        if seen.insert(cloud.mesh.key) {
+            active_meshes.push(Arc::clone(&cloud.mesh));
         }
+        instance_clouds.push(ActiveInstanceCloud {
+            key: cloud.key,
+            mesh: Arc::clone(&cloud.mesh),
+            parent_to_view,
+            transforms: Arc::clone(&cloud.transforms),
+            colors: cloud.colors.clone(),
+        });
     }
 
-    Ok((instances, draws, active_meshes))
+    let mut point_clouds = Vec::new();
+    for cloud in &scene.point_clouds {
+        if cloud.points.is_empty() {
+            continue;
+        }
+        let parent_to_view = view.world_to_view * cloud.parent;
+        ensure!(parent_to_view.is_finite(), "projection overflow");
+        point_clouds.push(ActivePointCloud {
+            key: cloud.key,
+            parent_to_view,
+            points: Arc::clone(&cloud.points),
+            colors: cloud.colors.clone(),
+        });
+    }
+
+    Ok(VisibleBatch {
+        instances,
+        draws,
+        active_meshes,
+        instance_clouds,
+        point_clouds,
+    })
 }
 
 fn normal_matrix(model_to_view: Mat4) -> Mat4 {
@@ -485,17 +625,310 @@ fn storage_bgl_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::Bind
     }
 }
 
-fn uniform_bgl_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+fn storage_rw_bgl_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: false },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn uniform_bgl_entry_sized(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    min_size: u64,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility,
         ty: wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Uniform,
             has_dynamic_offset: false,
-            min_binding_size: wgpu::BufferSize::new(size_of::<Uniforms>() as u64),
+            min_binding_size: wgpu::BufferSize::new(min_size),
         },
         count: None,
     }
+}
+
+fn uniform_bgl_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    uniform_bgl_entry_sized(binding, visibility, size_of::<Uniforms>() as u64)
+}
+
+fn create_instance_slot(
+    device: &wgpu::Device,
+    cloud_cull_bgl: &wgpu::BindGroupLayout,
+    cloud_frame_bgl: &wgpu::BindGroupLayout,
+    uniforms_buf: &wgpu::Buffer,
+    data_buf: &wgpu::Buffer,
+    count: u32,
+) -> InstanceScratchSlot {
+    let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("preview.cloud_params"),
+        size: size_of::<CloudCullParams>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("preview.cloud_indirect"),
+        size: size_of::<[u32; 4]>() as u64,
+        usage: wgpu::BufferUsages::INDIRECT
+            | wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let ids_size = u64::from(count) * 4;
+    let visible_ids = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("preview.cloud_visible_ids"),
+        size: ids_size,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let cull_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("preview.cloud_cull_bg"),
+        layout: cloud_cull_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: data_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: visible_ids.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: indirect_buf.as_entire_binding(),
+            },
+        ],
+    });
+    let render_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("preview.cloud_render_bg"),
+        layout: cloud_frame_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniforms_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &params_buf,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(size_of::<CloudMeta>() as u64),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: data_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: visible_ids.as_entire_binding(),
+            },
+        ],
+    });
+    InstanceScratchSlot {
+        params_buf,
+        indirect_buf,
+        _visible_ids: visible_ids,
+        cull_bg,
+        render_bg,
+    }
+}
+
+fn create_point_slot(
+    device: &wgpu::Device,
+    point_cull_bgl: &wgpu::BindGroupLayout,
+    point_opaque_bgl: &wgpu::BindGroupLayout,
+    point_soft_bgl: &wgpu::BindGroupLayout,
+    uniforms_buf: &wgpu::Buffer,
+    data_buf: &wgpu::Buffer,
+    count: u32,
+) -> PointScratchSlot {
+    let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("preview.point_params"),
+        size: size_of::<PointParams>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("preview.point_indirect"),
+        size: size_of::<[u32; 8]>() as u64,
+        usage: wgpu::BufferUsages::INDIRECT
+            | wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let ids_size = u64::from(count) * 4;
+    let opaque_ids = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("preview.point_opaque_ids"),
+        size: ids_size,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let soft_ids = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("preview.point_soft_ids"),
+        size: ids_size,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let cull_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("preview.point_cull_bg"),
+        layout: point_cull_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: data_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: indirect_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: opaque_ids.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: soft_ids.as_entire_binding(),
+            },
+        ],
+    });
+    let opaque_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("preview.point_opaque_bg"),
+        layout: point_opaque_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: data_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: opaque_ids.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: uniforms_buf.as_entire_binding(),
+            },
+        ],
+    });
+    let soft_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("preview.point_soft_bg"),
+        layout: point_soft_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: data_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: soft_ids.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: uniforms_buf.as_entire_binding(),
+            },
+        ],
+    });
+    PointScratchSlot {
+        params_buf,
+        indirect_buf,
+        _opaque_ids: opaque_ids,
+        _soft_ids: soft_ids,
+        cull_bg,
+        opaque_bg,
+        soft_bg,
+    }
+}
+
+fn pack_cloud_instance(m: &[f32; 12], color: [f32; 4]) -> CloudInstance {
+    CloudInstance {
+        row0: [m[0], m[1], m[2], m[3]],
+        row1: [m[4], m[5], m[6], m[7]],
+        row2: [m[8], m[9], m[10], m[11]],
+        color,
+    }
+}
+
+fn pack_gpu_point(p: [f32; 4], color: [f32; 4]) -> GpuPoint {
+    GpuPoint {
+        pos_radius: p,
+        color,
+    }
+}
+
+fn max_column_length(m: &Mat4) -> f32 {
+    let c = m.to_cols_array();
+    let len = |i: usize| (c[i] * c[i] + c[i + 1] * c[i + 1] + c[i + 2] * c[i + 2]).sqrt();
+    len(0).max(len(4)).max(len(8))
+}
+
+fn frustum_planes(view: &View) -> [[f32; 4]; 6] {
+    let sx = view.scale.x;
+    let sy = view.scale.y;
+    let shx = view.shift_ndc.x;
+    let shy = view.shift_ndc.y;
+    let mut planes = [
+        [0.0, 0.0, -1.0, -view.near],
+        [0.0, 0.0, 1.0, view.far],
+        [0.0; 4],
+        [0.0; 4],
+        [0.0; 4],
+        [0.0; 4],
+    ];
+    if view.perspective {
+        planes[2] = [sx, 0.0, shx - 1.0, 0.0];
+        planes[3] = [-sx, 0.0, -(shx + 1.0), 0.0];
+        planes[4] = [0.0, sy, shy - 1.0, 0.0];
+        planes[5] = [0.0, -sy, -(shy + 1.0), 0.0];
+    } else {
+        planes[2] = [sx, 0.0, 0.0, 1.0 - shx];
+        planes[3] = [-sx, 0.0, 0.0, 1.0 + shx];
+        planes[4] = [0.0, sy, 0.0, 1.0 - shy];
+        planes[5] = [0.0, -sy, 0.0, 1.0 + shy];
+    }
+    for plane in &mut planes {
+        let [nx, ny, nz, d] = *plane;
+        let inv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
+        *plane = [nx * inv, ny * inv, nz * inv, d * inv];
+    }
+    planes
+}
+
+fn cloud_dispatch_grid(count: u32, max_wg: u32, what: &str) -> Result<(u32, u32)> {
+    let max_wg = max_wg.max(1);
+    let total_wgs = count.div_ceil(256);
+    let gx = total_wgs.min(max_wg).max(1);
+    let gy = total_wgs.div_ceil(gx);
+    ensure!(
+        gy <= max_wg,
+        "{what} compute dispatch {gx}x{gy} exceeds max_compute_workgroups_per_dimension ({max_wg})"
+    );
+    Ok((gx, gy))
 }
 
 fn texture_bgl_entry(
@@ -737,6 +1170,8 @@ impl GpuPreviewState {
 
         let cache = ctx.pipeline_cache(PIPELINE_CACHE_NAME);
         let shader = ctx.create_shader("preview.raster", SHADER_SOURCE);
+        let instance_cull_shader = ctx.create_shader("preview.instance_cull", INSTANCE_CULL_SOURCE);
+        let pointcloud_shader = ctx.create_shader("preview.pointcloud", POINTCLOUD_SOURCE);
 
         let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("preview.frame_bgl"),
@@ -771,6 +1206,73 @@ impl GpuPreviewState {
                 texture_bgl_entry(3, wgpu::TextureSampleType::Depth),
                 storage_tex_bgl_entry(4, wgpu::TextureFormat::Rgba8Unorm),
                 storage_tex_bgl_entry(5, wgpu::TextureFormat::R32Float),
+            ],
+        });
+
+        let cloud_cull_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("preview.cloud_cull_bgl"),
+            entries: &[
+                uniform_bgl_entry_sized(
+                    0,
+                    wgpu::ShaderStages::COMPUTE,
+                    size_of::<CloudCullParams>() as u64,
+                ),
+                storage_bgl_entry(1, wgpu::ShaderStages::COMPUTE),
+                storage_rw_bgl_entry(2, wgpu::ShaderStages::COMPUTE),
+                storage_rw_bgl_entry(3, wgpu::ShaderStages::COMPUTE),
+            ],
+        });
+        let cloud_frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("preview.cloud_frame_bgl"),
+            entries: &[
+                uniform_bgl_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                uniform_bgl_entry_sized(
+                    6,
+                    wgpu::ShaderStages::VERTEX,
+                    size_of::<CloudMeta>() as u64,
+                ),
+                storage_bgl_entry(7, wgpu::ShaderStages::VERTEX),
+                storage_bgl_entry(8, wgpu::ShaderStages::VERTEX),
+            ],
+        });
+        let point_cull_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("preview.point_cull_bgl"),
+            entries: &[
+                uniform_bgl_entry_sized(
+                    0,
+                    wgpu::ShaderStages::COMPUTE,
+                    size_of::<PointParams>() as u64,
+                ),
+                storage_bgl_entry(1, wgpu::ShaderStages::COMPUTE),
+                storage_rw_bgl_entry(2, wgpu::ShaderStages::COMPUTE),
+                storage_rw_bgl_entry(3, wgpu::ShaderStages::COMPUTE),
+                storage_rw_bgl_entry(4, wgpu::ShaderStages::COMPUTE),
+            ],
+        });
+        let point_opaque_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("preview.point_opaque_bgl"),
+            entries: &[
+                uniform_bgl_entry_sized(
+                    0,
+                    wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    size_of::<PointParams>() as u64,
+                ),
+                storage_bgl_entry(1, wgpu::ShaderStages::VERTEX),
+                storage_bgl_entry(5, wgpu::ShaderStages::VERTEX),
+                uniform_bgl_entry(7, wgpu::ShaderStages::FRAGMENT),
+            ],
+        });
+        let point_soft_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("preview.point_soft_bgl"),
+            entries: &[
+                uniform_bgl_entry_sized(
+                    0,
+                    wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    size_of::<PointParams>() as u64,
+                ),
+                storage_bgl_entry(1, wgpu::ShaderStages::VERTEX),
+                storage_bgl_entry(6, wgpu::ShaderStages::VERTEX),
+                uniform_bgl_entry(7, wgpu::ShaderStages::FRAGMENT),
             ],
         });
 
@@ -849,6 +1351,184 @@ impl GpuPreviewState {
                 cache: cache.as_ref(),
             });
 
+        let cloud_cull_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("preview.cloud_cull_layout"),
+            bind_group_layouts: &[Some(&cloud_cull_bgl)],
+            immediate_size: 0,
+        });
+        let cloud_cull_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("preview.cloud_cull_pipeline"),
+                layout: Some(&cloud_cull_layout),
+                module: &instance_cull_shader,
+                entry_point: Some("cs_cull_instances"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: cache.as_ref(),
+            });
+
+        let point_cull_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("preview.point_cull_layout"),
+            bind_group_layouts: &[Some(&point_cull_bgl)],
+            immediate_size: 0,
+        });
+        let point_cull_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("preview.point_cull_pipeline"),
+                layout: Some(&point_cull_layout),
+                module: &pointcloud_shader,
+                entry_point: Some("cs_cull_points"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: cache.as_ref(),
+            });
+
+        let cloud_render_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("preview.cloud_render_layout"),
+            bind_group_layouts: &[Some(&cloud_frame_bgl), Some(&mesh_bgl)],
+            immediate_size: 0,
+        });
+        let cloud_render_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("preview.cloud_render_pipeline"),
+                layout: Some(&cloud_render_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_cloud"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: cache.as_ref(),
+            });
+
+        let point_opaque_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("preview.point_opaque_layout"),
+            bind_group_layouts: &[Some(&point_opaque_bgl)],
+            immediate_size: 0,
+        });
+        let point_opaque_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("preview.point_opaque_pipeline"),
+                layout: Some(&point_opaque_layout),
+                vertex: wgpu::VertexState {
+                    module: &pointcloud_shader,
+                    entry_point: Some("vs_point_opaque"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &pointcloud_shader,
+                    entry_point: Some("fs_point_opaque"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: cache.as_ref(),
+            });
+
+        let point_soft_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("preview.point_soft_layout"),
+            bind_group_layouts: &[Some(&point_soft_bgl)],
+            immediate_size: 0,
+        });
+        let point_soft_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("preview.point_soft_pipeline"),
+            layout: Some(&point_soft_layout),
+            vertex: wgpu::VertexState {
+                module: &pointcloud_shader,
+                entry_point: Some("vs_point_soft"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &pointcloud_shader,
+                entry_point: Some("fs_point_soft"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::SrcAlpha,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: cache.as_ref(),
+        });
+
         let uniforms_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("preview.uniforms"),
             size: size_of::<Uniforms>() as u64,
@@ -873,14 +1553,26 @@ impl GpuPreviewState {
             mesh_bgl,
             resolve_color_bgl,
             resolve_depth_bgl,
+            cloud_cull_bgl,
+            cloud_frame_bgl,
+            point_cull_bgl,
+            point_opaque_bgl,
+            point_soft_bgl,
             render_pipeline,
+            cloud_render_pipeline,
+            point_opaque_pipeline,
+            point_soft_pipeline,
             resolve_color_pipeline,
             resolve_depth_pipeline,
+            cloud_cull_pipeline,
+            point_cull_pipeline,
             uniforms_buf,
             instances_buf,
             frame_bg,
             dummy_storage,
             meshes: HashMap::new(),
+            point_clouds: HashMap::new(),
+            instance_clouds: HashMap::new(),
             targets: None,
             frame_counter: 0,
             stats: GpuCacheStats::default(),
@@ -895,11 +1587,16 @@ impl GpuPreviewState {
     }
 
     fn evict_unused_meshes(&mut self, current_frame: u64) -> bool {
-        let before = self.meshes.len();
+        let before =
+            self.meshes.len() + self.point_clouds.len() + self.instance_clouds.len();
         self.meshes
             .retain(|_, mesh| mesh.last_used_frame == current_frame);
+        self.point_clouds
+            .retain(|_, cloud| cloud.last_used_frame == current_frame);
+        self.instance_clouds
+            .retain(|_, cloud| cloud.last_used_frame == current_frame);
         self.stats.cached_meshes = self.meshes.len();
-        self.meshes.len() < before
+        self.meshes.len() + self.point_clouds.len() + self.instance_clouds.len() < before
     }
 
     fn run_with_oom_retry<T>(
@@ -1078,6 +1775,300 @@ impl GpuPreviewState {
         }
 
         self.stats.cached_meshes = self.meshes.len();
+        Ok(())
+    }
+
+    fn prepare_instance_clouds(
+        &mut self,
+        active: &[ActiveInstanceCloud],
+        frame_id: u64,
+    ) -> Result<()> {
+        let max_storage = self.max_storage_bytes();
+        let max_per_chunk = ((max_storage / size_of::<CloudInstance>() as u64)
+            .min(u64::from(u32::MAX)) as usize)
+            .max(1);
+
+        for cloud in active {
+            if let Some(entry) = self.instance_clouds.get_mut(&cloud.key) {
+                entry.last_used_frame = frame_id;
+            }
+        }
+
+        let mut occurrences: HashMap<MeshKey, usize> = HashMap::new();
+        for cloud in active {
+            let occurrence = {
+                let slot = occurrences.entry(cloud.key).or_insert(0);
+                let value = *slot;
+                *slot = value + 1;
+                value
+            };
+
+            if self.instance_clouds.contains_key(&cloud.key) {
+                let needs_slot = self
+                    .instance_clouds
+                    .get(&cloud.key)
+                    .is_some_and(|entry| {
+                        entry.chunks.iter().any(|chunk| chunk.slots.len() <= occurrence)
+                    });
+                if needs_slot {
+                    let new_slots = self.run_with_oom_retry(
+                        frame_id,
+                        "instance cloud slot allocation",
+                        |this| {
+                            let Some(entry) = this.instance_clouds.get(&cloud.key) else {
+                                return Vec::new();
+                            };
+                            let device = &this.ctx.device;
+                            entry
+                                .chunks
+                                .iter()
+                                .map(|chunk| {
+                                    create_instance_slot(
+                                        device,
+                                        &this.cloud_cull_bgl,
+                                        &this.cloud_frame_bgl,
+                                        &this.uniforms_buf,
+                                        &chunk.data_buf,
+                                        chunk.count,
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        },
+                    )?;
+                    let entry = self
+                        .instance_clouds
+                        .get_mut(&cloud.key)
+                        .context("pinned instance cloud missing from cache")?;
+                    for (chunk, slot) in entry.chunks.iter_mut().zip(new_slots) {
+                        chunk.slots.push(slot);
+                    }
+                }
+                self.stats.hits += 1;
+                continue;
+            }
+
+            let mesh = &cloud.mesh;
+            let tri_count =
+                u32::try_from(mesh.indices.len()).context("mesh triangle count exceeds u32")?;
+            ensure!(
+                u64::from(tri_count) * 3 <= u64::from(u32::MAX),
+                "mesh vertex pull count exceeds u32"
+            );
+            let transforms = cloud.transforms.as_ref();
+            let colors = cloud.colors.as_deref();
+            let mut packed_chunks = Vec::new();
+            let mut start = 0usize;
+            for chunk in transforms.chunks(max_per_chunk) {
+                let len = chunk.len();
+                let packed: Vec<CloudInstance> = if len >= PARALLEL_PACK_THRESHOLD {
+                    chunk
+                        .par_iter()
+                        .enumerate()
+                        .map(|(j, m)| {
+                            pack_cloud_instance(m, cloud_color(colors, start + j))
+                        })
+                        .collect()
+                } else {
+                    chunk
+                        .iter()
+                        .enumerate()
+                        .map(|(j, m)| {
+                            pack_cloud_instance(m, cloud_color(colors, start + j))
+                        })
+                        .collect()
+                };
+                packed_chunks.push(packed);
+                start += len;
+            }
+            let counts = packed_chunks
+                .iter()
+                .map(|packed| {
+                    u32::try_from(packed.len())
+                        .context("instance cloud chunk count exceeds u32")
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for packed in &packed_chunks {
+                check_storage_size(
+                    packed.len() * size_of::<CloudInstance>(),
+                    max_storage,
+                    "cloud_instances",
+                )?;
+            }
+
+            let cached = self.run_with_oom_retry(frame_id, "instance cloud upload", |this| {
+                let device = &this.ctx.device;
+                let mut chunks = Vec::with_capacity(packed_chunks.len());
+                for (packed, &count) in packed_chunks.iter().zip(&counts) {
+                    let data_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("preview.cloud_instances"),
+                        contents: bytemuck::cast_slice(packed.as_slice()),
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    });
+                    let slot = create_instance_slot(
+                        device,
+                        &this.cloud_cull_bgl,
+                        &this.cloud_frame_bgl,
+                        &this.uniforms_buf,
+                        &data_buf,
+                        count,
+                    );
+                    chunks.push(InstanceCloudChunk {
+                        data_buf,
+                        count,
+                        tri_count,
+                        slots: vec![slot],
+                    });
+                }
+                CachedGpuInstanceCloud {
+                    chunks,
+                    last_used_frame: frame_id,
+                }
+            })?;
+
+            self.instance_clouds.insert(cloud.key, cached);
+            self.stats.uploads += 1;
+        }
+
+        Ok(())
+    }
+
+    fn prepare_point_clouds(
+        &mut self,
+        active: &[ActivePointCloud],
+        frame_id: u64,
+    ) -> Result<()> {
+        let max_storage = self.max_storage_bytes();
+        let max_per_chunk = ((max_storage / size_of::<GpuPoint>() as u64)
+            .min(u64::from(u32::MAX)) as usize)
+            .max(1);
+
+        for cloud in active {
+            if let Some(entry) = self.point_clouds.get_mut(&cloud.key) {
+                entry.last_used_frame = frame_id;
+            }
+        }
+
+        let mut occurrences: HashMap<MeshKey, usize> = HashMap::new();
+        for cloud in active {
+            let occurrence = {
+                let slot = occurrences.entry(cloud.key).or_insert(0);
+                let value = *slot;
+                *slot = value + 1;
+                value
+            };
+
+            if self.point_clouds.contains_key(&cloud.key) {
+                let needs_slot = self.point_clouds.get(&cloud.key).is_some_and(|entry| {
+                    entry.chunks.iter().any(|chunk| chunk.slots.len() <= occurrence)
+                });
+                if needs_slot {
+                    let new_slots = self.run_with_oom_retry(
+                        frame_id,
+                        "point cloud slot allocation",
+                        |this| {
+                            let Some(entry) = this.point_clouds.get(&cloud.key) else {
+                                return Vec::new();
+                            };
+                            let device = &this.ctx.device;
+                            entry
+                                .chunks
+                                .iter()
+                                .map(|chunk| {
+                                    create_point_slot(
+                                        device,
+                                        &this.point_cull_bgl,
+                                        &this.point_opaque_bgl,
+                                        &this.point_soft_bgl,
+                                        &this.uniforms_buf,
+                                        &chunk.data_buf,
+                                        chunk.count,
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        },
+                    )?;
+                    let entry = self
+                        .point_clouds
+                        .get_mut(&cloud.key)
+                        .context("pinned point cloud missing from cache")?;
+                    for (chunk, slot) in entry.chunks.iter_mut().zip(new_slots) {
+                        chunk.slots.push(slot);
+                    }
+                }
+                self.stats.hits += 1;
+                continue;
+            }
+
+            let points = cloud.points.as_ref();
+            let colors = cloud.colors.as_deref();
+            let mut packed_chunks = Vec::new();
+            let mut start = 0usize;
+            for chunk in points.chunks(max_per_chunk) {
+                let len = chunk.len();
+                let packed: Vec<GpuPoint> = if len >= PARALLEL_PACK_THRESHOLD {
+                    chunk
+                        .par_iter()
+                        .enumerate()
+                        .map(|(j, p)| pack_gpu_point(*p, cloud_color(colors, start + j)))
+                        .collect()
+                } else {
+                    chunk
+                        .iter()
+                        .enumerate()
+                        .map(|(j, p)| pack_gpu_point(*p, cloud_color(colors, start + j)))
+                        .collect()
+                };
+                packed_chunks.push(packed);
+                start += len;
+            }
+            let counts = packed_chunks
+                .iter()
+                .map(|packed| {
+                    u32::try_from(packed.len()).context("point cloud chunk count exceeds u32")
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for packed in &packed_chunks {
+                check_storage_size(
+                    packed.len() * size_of::<GpuPoint>(),
+                    max_storage,
+                    "point_cloud",
+                )?;
+            }
+
+            let cached = self.run_with_oom_retry(frame_id, "point cloud upload", |this| {
+                let device = &this.ctx.device;
+                let mut chunks = Vec::with_capacity(packed_chunks.len());
+                for (packed, &count) in packed_chunks.iter().zip(&counts) {
+                    let data_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("preview.point_cloud"),
+                        contents: bytemuck::cast_slice(packed.as_slice()),
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    });
+                    let slot = create_point_slot(
+                        device,
+                        &this.point_cull_bgl,
+                        &this.point_opaque_bgl,
+                        &this.point_soft_bgl,
+                        &this.uniforms_buf,
+                        &data_buf,
+                        count,
+                    );
+                    chunks.push(PointCloudChunk {
+                        data_buf,
+                        count,
+                        slots: vec![slot],
+                    });
+                }
+                CachedGpuPointCloud {
+                    chunks,
+                    last_used_frame: frame_id,
+                }
+            })?;
+
+            self.point_clouds.insert(cloud.key, cached);
+            self.stats.uploads += 1;
+        }
+
         Ok(())
     }
 
@@ -1340,7 +2331,20 @@ impl GpuPreviewState {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let frame_id = self.frame_counter;
 
+        for cloud in req.instance_clouds {
+            if let Some(entry) = self.instance_clouds.get_mut(&cloud.key) {
+                entry.last_used_frame = frame_id;
+            }
+        }
+        for cloud in req.point_clouds {
+            if let Some(entry) = self.point_clouds.get_mut(&cloud.key) {
+                entry.last_used_frame = frame_id;
+            }
+        }
+
         self.prepare_meshes(req.active_meshes, req.settings.shading, frame_id)?;
+        self.prepare_instance_clouds(req.instance_clouds, frame_id)?;
+        self.prepare_point_clouds(req.point_clouds, frame_id)?;
         self.ensure_instances_buf(req.instances.len(), frame_id)?;
         self.ensure_targets(req, frame_id)?;
 
@@ -1373,7 +2377,97 @@ impl GpuPreviewState {
 
         let uniforms = build_uniforms(req);
         queue.write_buffer(&self.uniforms_buf, 0, bytemuck::bytes_of(&uniforms));
-        queue.write_buffer(&self.instances_buf, 0, bytemuck::cast_slice(req.instances));
+        if !req.instances.is_empty() {
+            queue.write_buffer(&self.instances_buf, 0, bytemuck::cast_slice(req.instances));
+        }
+
+        let max_wg = limits.max_compute_workgroups_per_dimension.max(1);
+        let planes = frustum_planes(req.view);
+        let mut occ_map: HashMap<MeshKey, usize> = HashMap::new();
+        for cloud in req.instance_clouds {
+            let entry = self
+                .instance_clouds
+                .get(&cloud.key)
+                .context("cached instance cloud missing during params")?;
+            let occurrence = {
+                let slot = occ_map.entry(cloud.key).or_insert(0);
+                let value = *slot;
+                *slot = value + 1;
+                value
+            };
+            let bounds_min = cloud.mesh.bounds_min;
+            let bounds_max = cloud.mesh.bounds_max;
+            let bounds_finite = bounds_min.is_finite() && bounds_max.is_finite();
+            let center = (bounds_min + bounds_max) * 0.5;
+            let extents = (bounds_max - bounds_min) * 0.5;
+            let parent_to_view = cloud.parent_to_view.to_cols_array_2d();
+            for chunk in &entry.chunks {
+                let slot = chunk
+                    .slots
+                    .get(occurrence)
+                    .context("instance cloud scratch slot missing")?;
+                let (gx, _) = cloud_dispatch_grid(chunk.count, max_wg, "instance cloud")?;
+                let params = CloudCullParams {
+                    parent_to_view,
+                    planes,
+                    aabb_center: [center.x, center.y, center.z, 0.0],
+                    aabb_extents: [extents.x, extents.y, extents.z, 0.0],
+                    counts: [chunk.count, gx, u32::from(bounds_finite), 0],
+                };
+                queue.write_buffer(&slot.params_buf, 0, bytemuck::bytes_of(&params));
+                let indirect = [chunk.tri_count * 3, 0, 0, 0];
+                queue.write_buffer(&slot.indirect_buf, 0, bytemuck::bytes_of(&indirect));
+            }
+        }
+        let sample_size = [
+            req.sample_w as f32,
+            req.sample_h as f32,
+            1.0 / req.sample_w as f32,
+            1.0 / req.sample_h as f32,
+        ];
+        let scale_shift = [
+            req.view.scale.x,
+            req.view.scale.y,
+            req.view.shift_ndc.x,
+            req.view.shift_ndc.y,
+        ];
+        let mut occ_map: HashMap<MeshKey, usize> = HashMap::new();
+        for cloud in req.point_clouds {
+            let entry = self
+                .point_clouds
+                .get(&cloud.key)
+                .context("cached point cloud missing during params")?;
+            let occurrence = {
+                let slot = occ_map.entry(cloud.key).or_insert(0);
+                let value = *slot;
+                *slot = value + 1;
+                value
+            };
+            let radius_scale = max_column_length(&cloud.parent_to_view);
+            let parent_to_view = cloud.parent_to_view.to_cols_array_2d();
+            for chunk in &entry.chunks {
+                let slot = chunk
+                    .slots
+                    .get(occurrence)
+                    .context("point cloud scratch slot missing")?;
+                let (gx, _) = cloud_dispatch_grid(chunk.count, max_wg, "point cloud")?;
+                let params = PointParams {
+                    parent_to_view,
+                    scale_shift,
+                    clip_params: [req.view.near, req.view.far, radius_scale, 0.75],
+                    sample_size,
+                    counts: [
+                        chunk.count,
+                        gx,
+                        u32::from(req.view.perspective),
+                        u32::from(!req.settings.ssaa),
+                    ],
+                };
+                queue.write_buffer(&slot.params_buf, 0, bytemuck::bytes_of(&params));
+                let indirect = [3u32, 0, 0, 0, 3u32, 0, 0, 0];
+                queue.write_buffer(&slot.indirect_buf, 0, bytemuck::bytes_of(&indirect));
+            }
+        }
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("preview.frame"),
@@ -1391,6 +2485,64 @@ impl GpuPreviewState {
         } else {
             wgpu::StoreOp::Discard
         };
+
+        if !req.instance_clouds.is_empty() || !req.point_clouds.is_empty() {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("preview.cull_pass"),
+                timestamp_writes: None,
+            });
+            if !req.instance_clouds.is_empty() {
+                cpass.set_pipeline(&self.cloud_cull_pipeline);
+                let mut cull_occ: HashMap<MeshKey, usize> = HashMap::new();
+                for cloud in req.instance_clouds {
+                    let entry = self
+                        .instance_clouds
+                        .get(&cloud.key)
+                        .context("cached instance cloud missing during cull")?;
+                    let occurrence = {
+                        let slot = cull_occ.entry(cloud.key).or_insert(0);
+                        let value = *slot;
+                        *slot = value + 1;
+                        value
+                    };
+                    for chunk in &entry.chunks {
+                        let slot = chunk
+                            .slots
+                            .get(occurrence)
+                            .context("instance cloud cull slot missing")?;
+                        let (gx, gy) =
+                            cloud_dispatch_grid(chunk.count, max_wg, "instance cloud")?;
+                        cpass.set_bind_group(0, &slot.cull_bg, &[]);
+                        cpass.dispatch_workgroups(gx, gy, 1);
+                    }
+                }
+            }
+            if !req.point_clouds.is_empty() {
+                cpass.set_pipeline(&self.point_cull_pipeline);
+                let mut cull_occ: HashMap<MeshKey, usize> = HashMap::new();
+                for cloud in req.point_clouds {
+                    let entry = self
+                        .point_clouds
+                        .get(&cloud.key)
+                        .context("cached point cloud missing during cull")?;
+                    let occurrence = {
+                        let slot = cull_occ.entry(cloud.key).or_insert(0);
+                        let value = *slot;
+                        *slot = value + 1;
+                        value
+                    };
+                    for chunk in &entry.chunks {
+                        let slot = chunk
+                            .slots
+                            .get(occurrence)
+                            .context("point cloud cull slot missing")?;
+                        let (gx, gy) = cloud_dispatch_grid(chunk.count, max_wg, "point cloud")?;
+                        cpass.set_bind_group(0, &slot.cull_bg, &[]);
+                        cpass.dispatch_workgroups(gx, gy, 1);
+                    }
+                }
+            }
+        }
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1416,15 +2568,92 @@ impl GpuPreviewState {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.render_pipeline);
-            pass.set_bind_group(0, &self.frame_bg, &[]);
-            for run in req.draws {
-                let mesh = self
-                    .meshes
-                    .get(&run.key)
-                    .context("cached mesh missing during draw")?;
-                pass.set_bind_group(1, &mesh.bind_group, &[]);
-                pass.draw(0..mesh.tri_count * 3, run.start..run.end);
+            if !req.draws.is_empty() {
+                pass.set_pipeline(&self.render_pipeline);
+                pass.set_bind_group(0, &self.frame_bg, &[]);
+                for run in req.draws {
+                    let mesh = self
+                        .meshes
+                        .get(&run.key)
+                        .context("cached mesh missing during draw")?;
+                    pass.set_bind_group(1, &mesh.bind_group, &[]);
+                    pass.draw(0..mesh.tri_count * 3, run.start..run.end);
+                }
+            }
+            if !req.instance_clouds.is_empty() {
+                pass.set_pipeline(&self.cloud_render_pipeline);
+                let mut draw_occ: HashMap<MeshKey, usize> = HashMap::new();
+                for cloud in req.instance_clouds {
+                    let mesh = self
+                        .meshes
+                        .get(&cloud.mesh.key)
+                        .context("cached prototype mesh missing during draw")?;
+                    let entry = self
+                        .instance_clouds
+                        .get(&cloud.key)
+                        .context("cached instance cloud missing during draw")?;
+                    let occurrence = {
+                        let slot = draw_occ.entry(cloud.key).or_insert(0);
+                        let value = *slot;
+                        *slot = value + 1;
+                        value
+                    };
+                    pass.set_bind_group(1, &mesh.bind_group, &[]);
+                    for chunk in &entry.chunks {
+                        let slot = chunk
+                            .slots
+                            .get(occurrence)
+                            .context("instance cloud render slot missing")?;
+                        pass.set_bind_group(0, &slot.render_bg, &[]);
+                        pass.draw_indirect(&slot.indirect_buf, 0);
+                    }
+                }
+            }
+            if !req.point_clouds.is_empty() {
+                pass.set_pipeline(&self.point_opaque_pipeline);
+                let mut opaque_occ: HashMap<MeshKey, usize> = HashMap::new();
+                for cloud in req.point_clouds {
+                    let entry = self
+                        .point_clouds
+                        .get(&cloud.key)
+                        .context("cached point cloud missing during opaque draw")?;
+                    let occurrence = {
+                        let slot = opaque_occ.entry(cloud.key).or_insert(0);
+                        let value = *slot;
+                        *slot = value + 1;
+                        value
+                    };
+                    for chunk in &entry.chunks {
+                        let slot = chunk
+                            .slots
+                            .get(occurrence)
+                            .context("point cloud opaque slot missing")?;
+                        pass.set_bind_group(0, &slot.opaque_bg, &[]);
+                        pass.draw_indirect(&slot.indirect_buf, 0);
+                    }
+                }
+                pass.set_pipeline(&self.point_soft_pipeline);
+                let mut soft_occ: HashMap<MeshKey, usize> = HashMap::new();
+                for cloud in req.point_clouds {
+                    let entry = self
+                        .point_clouds
+                        .get(&cloud.key)
+                        .context("cached point cloud missing during soft draw")?;
+                    let occurrence = {
+                        let slot = soft_occ.entry(cloud.key).or_insert(0);
+                        let value = *slot;
+                        *slot = value + 1;
+                        value
+                    };
+                    for chunk in &entry.chunks {
+                        let slot = chunk
+                            .slots
+                            .get(occurrence)
+                            .context("point cloud soft slot missing")?;
+                        pass.set_bind_group(0, &slot.soft_bg, &[]);
+                        pass.draw_indirect(&slot.indirect_buf, 16);
+                    }
+                }
             }
         }
 

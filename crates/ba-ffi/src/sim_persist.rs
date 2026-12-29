@@ -807,6 +807,138 @@ fn clear_existing_mesh(engine: &mut NativeEngine, name: &str) -> Result<()> {
     Ok(())
 }
 
+fn clear_existing_powder(engine: &mut NativeEngine, name: &str) -> Result<()> {
+    let Ok(object) = engine.find(Kind::Object, name) else {
+        return Ok(());
+    };
+    if crate::engine::object_kind_code(engine, object) == crate::engine::BA_OBJ_POINTCLOUD {
+        engine
+            .pointcloud_upload(object, &[], &[], &[], None)
+            .map_err(anyhow::Error::msg)?;
+        return Ok(());
+    }
+    let is_mesh = engine
+        .ptr(object, "data")
+        .ok()
+        .flatten()
+        .is_some_and(|data| engine.kind(data).is_ok_and(|kind| kind == Kind::Mesh));
+    if is_mesh {
+        clear_existing_mesh(engine, name)
+    } else {
+        crate::engine::overlay::remove_object_and_orphan_mesh(engine, name)
+            .map_err(|(_, message)| anyhow::anyhow!(message))
+    }
+}
+
+/// Matches the per-flake shade hash in `crystal::mesh` so native point-cloud
+/// powder evaluates the flake shader with identical attributes.
+fn snow_flake_hash(id: u32, seed: u32) -> u32 {
+    let mut h = seed
+        .wrapping_mul(0x9E37_79B9)
+        .wrapping_add(id.wrapping_mul(0x85EB_CA6B))
+        .wrapping_add(0xC2B2_AE35);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846C_A68B);
+    h ^ (h >> 16)
+}
+
+const POWDER_THINNESS: f32 = 0.4;
+
+fn emit_native_powder(
+    engine: &mut NativeEngine,
+    name: &str,
+    powder: &[AirborneSnow],
+    material_name: &str,
+) -> Result<()> {
+    let mut positions = Vec::with_capacity(powder.len());
+    let mut velocities = Vec::with_capacity(powder.len());
+    let mut radii = Vec::with_capacity(powder.len());
+    let mut mass = Vec::with_capacity(powder.len());
+    let mut age = Vec::with_capacity(powder.len());
+    let mut random = Vec::with_capacity(powder.len());
+    let mut flake_shade = Vec::with_capacity(powder.len());
+    for record in powder {
+        if !record.position.iter().all(|value| value.is_finite())
+            || !record.velocity.iter().all(|value| value.is_finite())
+            || !record.radius.is_finite()
+            || record.radius <= 0.0
+            || !record.mass.is_finite()
+            || !record.age.is_finite()
+        {
+            continue;
+        }
+        let kind = record.kind as usize;
+        if kind != AirKind::Powder as usize {
+            continue;
+        }
+        let hash = snow_flake_hash(record.id, record.seed);
+        let flake_random = ((hash >> 8) & 0x00FF_FFFF) as f32 / 16_777_216.0;
+        let fade = 1.0 / (1.0 + record.age.max(0.0) * 0.12);
+        positions.push(record.position);
+        velocities.push(record.velocity);
+        radii.push(record.radius);
+        mass.push(record.mass);
+        age.push(record.age);
+        random.push(flake_random);
+        flake_shade.push([kind as f32 / 4.0, flake_random, fade, POWDER_THINNESS]);
+    }
+    if positions.is_empty() {
+        return clear_existing_powder(engine, name);
+    }
+    let object = match engine.find(Kind::Object, name) {
+        Ok(object)
+            if crate::engine::object_kind_code(engine, object)
+                == crate::engine::BA_OBJ_POINTCLOUD =>
+        {
+            object
+        }
+        Ok(_) => {
+            crate::engine::overlay::remove_object_and_orphan_mesh(engine, name)
+                .map_err(|(_, message)| anyhow::anyhow!(message))?;
+            let cloud = engine
+                .create(Kind::PointCloud, name)
+                .map_err(anyhow::Error::msg)?;
+            engine
+                .create_object(name, Some(cloud))
+                .map_err(anyhow::Error::msg)?
+        }
+        Err(_) => {
+            let cloud = engine
+                .create(Kind::PointCloud, name)
+                .map_err(anyhow::Error::msg)?;
+            engine
+                .create_object(name, Some(cloud))
+                .map_err(anyhow::Error::msg)?
+        }
+    };
+    engine
+        .pointcloud_upload(
+            object,
+            &positions,
+            &velocities,
+            &[
+                ("radius", radii.as_slice()),
+                ("mass", mass.as_slice()),
+                ("age", age.as_slice()),
+                ("random", random.as_slice()),
+            ],
+            None,
+        )
+        .map_err(anyhow::Error::msg)?;
+    engine
+        .pointcloud_set_attribute(
+            object,
+            "flake_shade",
+            MeshAttributeType::FloatColor,
+            MeshAttributeValues::Floats(flake_shade.as_flattened()),
+        )
+        .map_err(anyhow::Error::msg)?;
+    assign_material_if_present(engine, object, material_name)?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn upload_tri_mesh(
     engine: &mut NativeEngine,
@@ -998,10 +1130,11 @@ pub fn apply_snow_frame_to_engine(
     };
 
     emit_air(engine, "Flakes", &flakes, spec.flake_material)?;
-    if spec.show_powder_mesh {
-        emit_air(engine, "Powder", &powder, spec.powder_material)?;
+    let powder_name = format!("Snow.{}.Powder", spec.index);
+    if spec.show_powder_mesh && !powder.is_empty() {
+        emit_native_powder(engine, &powder_name, &powder, spec.powder_material)?;
     } else {
-        clear_existing_mesh(engine, &format!("Snow.{}.Powder", spec.index))?;
+        clear_existing_powder(engine, &powder_name)?;
     }
 
     if spec.mist_density > 0.0
@@ -1392,5 +1525,203 @@ mod tests {
             .foreach_get_floats(snow_mesh, "attributes", "custom_normal", 3)
             .unwrap();
         assert_eq!(snow_norms, [1.0, 0.0, 0.0].repeat(5));
+    }
+
+    #[test]
+    fn snow_powder_emits_native_pointcloud_bapcld02_with_velocities() {
+        use ba_snow_gpu::SnowMesh;
+        let powder_positions = [[1.0f32, 2.0, 3.0], [-0.5f32, 0.75, 4.0]];
+        let powder_velocities = [[3.0f32, -1.5, 0.25], [-2.0f32, 0.5, -0.125]];
+        let powder_radii = [0.02f32, 0.004];
+        let powder = [
+            AirborneSnow {
+                position: powder_positions[0],
+                radius: powder_radii[0],
+                velocity: powder_velocities[0],
+                kind: AirKind::Powder as u32,
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                mass: 5e-7,
+                age: 0.25,
+                id: 7,
+                seed: 41,
+            },
+            AirborneSnow {
+                position: powder_positions[1],
+                radius: powder_radii[1],
+                velocity: powder_velocities[1],
+                kind: AirKind::Powder as u32,
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                mass: 2.5e-7,
+                age: 1.5,
+                id: 9,
+                seed: 77,
+            },
+        ];
+        let flake = AirborneSnow {
+            position: [0.0, 0.0, 5.0],
+            radius: 0.01,
+            velocity: [0.0, 0.0, -0.4],
+            kind: AirKind::Dendrite as u32,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            mass: 1e-6,
+            age: 0.5,
+            id: 3,
+            seed: 11,
+        };
+        let empty_mesh = || SnowMesh {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            indices: Vec::new(),
+            surface: Vec::new(),
+            velocities: Vec::new(),
+            stain: Vec::new(),
+            glaze: Vec::new(),
+        };
+        let frame = SnowFrame {
+            frame: 0,
+            mesh: empty_mesh(),
+            air: vec![powder[0], flake, powder[1]],
+        };
+        let spec = SnowBindSpec {
+            index: 0,
+            target_object: "",
+            fps: 24.0,
+            show_powder_mesh: true,
+            mist_density: 0.0,
+            mist_cell: 0.1,
+            snow_material: "",
+            flake_material: "",
+            powder_material: "",
+        };
+        let mut engine = NativeEngine::new().unwrap();
+        apply_snow_frame_to_engine(&mut engine, &spec, &frame, None).unwrap();
+        assert!(engine.find(Kind::Object, "Snow.0.Flakes").is_ok());
+        let object = engine.find(Kind::Object, "Snow.0.Powder").unwrap();
+        assert_eq!(
+            crate::engine::object_kind_code(&engine, object),
+            crate::engine::BA_OBJ_POINTCLOUD
+        );
+        assert_eq!(engine.pointcloud_point_count(object).unwrap(), 2);
+        let names = engine.pointcloud_attribute_names(object).unwrap();
+        for expected in ["position", "velocity", "radius", "random", "flake_shade"] {
+            assert!(
+                names.iter().any(|name| name == expected),
+                "missing {expected} in {names:?}"
+            );
+        }
+        let data_handle = engine.ptr(object, "data").unwrap().unwrap();
+        let point_data =
+            ba_blend::strands::read_pointcloud_data(engine.document(), data_handle.old()).unwrap();
+        let flake_shade = point_data
+            .attrs
+            .iter()
+            .find_map(|(name, values)| match (name.as_str(), values) {
+                ("flake_shade", ba_blend::strands::PointAttrValues::Float4(values)) => {
+                    Some(values.as_slice())
+                }
+                _ => None,
+            })
+            .expect("flake_shade attribute");
+        let expected_shade = |record: &AirborneSnow| {
+            let hash = snow_flake_hash(record.id, record.seed);
+            let random = ((hash >> 8) & 0x00FF_FFFF) as f32 / 16_777_216.0;
+            let fade = 1.0 / (1.0 + record.age.max(0.0) * 0.12);
+            [1.0, random, fade, 0.4]
+        };
+        assert_eq!(flake_shade.len(), 2);
+        for (got, record) in flake_shade.iter().zip(&powder) {
+            let want = expected_shade(record);
+            for k in 0..4 {
+                assert_eq!(got[k].to_bits(), want[k].to_bits());
+            }
+        }
+
+        engine.frame_set(0).unwrap();
+        let snap = engine.snapshot();
+        let root = snap.root_record();
+        let entity = engine.object_entity_id("Snow.0.Powder").unwrap();
+        let asset = ba_core::scene::ids(&snap, root.assets)
+            .filter_map(|id| snap.asset(id))
+            .find(|bytes| bytes.starts_with(b"BAPCLD02"))
+            .expect("BAPCLD02 asset");
+        assert_eq!(&asset[..8], b"BAPCLD02");
+        let mut at = 8usize;
+        assert_eq!(&asset[at..at + 16], &entity[..]);
+        at += 16;
+        at += 16;
+        let flags = u32::from_le_bytes(asset[at..at + 4].try_into().unwrap());
+        at += 4;
+        assert_ne!(flags & 4, 0, "BAPCLD02 velocity flag");
+        let count = u32::from_le_bytes(asset[at..at + 4].try_into().unwrap());
+        at += 4;
+        assert_eq!(count, 2);
+        let mut positions = Vec::new();
+        let mut radii = Vec::new();
+        for _ in 0..count {
+            let x = f32::from_le_bytes(asset[at..at + 4].try_into().unwrap());
+            let y = f32::from_le_bytes(asset[at + 4..at + 8].try_into().unwrap());
+            let z = f32::from_le_bytes(asset[at + 8..at + 12].try_into().unwrap());
+            let radius = f32::from_le_bytes(asset[at + 12..at + 16].try_into().unwrap());
+            positions.push([x, y, z]);
+            radii.push(radius);
+            at += 16;
+        }
+        let mut random = Vec::new();
+        if flags & 2 != 0 {
+            for _ in 0..count {
+                random.push(f32::from_le_bytes(asset[at..at + 4].try_into().unwrap()));
+                at += 4;
+            }
+        }
+        let mut velocities = Vec::new();
+        for _ in 0..count {
+            let x = f32::from_le_bytes(asset[at..at + 4].try_into().unwrap());
+            let y = f32::from_le_bytes(asset[at + 4..at + 8].try_into().unwrap());
+            let z = f32::from_le_bytes(asset[at + 8..at + 12].try_into().unwrap());
+            velocities.push([x, y, z]);
+            at += 12;
+        }
+        let attr_count = u32::from_le_bytes(asset[at..at + 4].try_into().unwrap());
+        at += 4;
+        for _ in 0..attr_count {
+            let name_len =
+                u32::from_le_bytes(asset[at..at + 4].try_into().unwrap()) as usize;
+            at += 4 + name_len;
+            let components =
+                u32::from_le_bytes(asset[at..at + 4].try_into().unwrap()) as usize;
+            at += 4;
+            at += count as usize * components * 4;
+        }
+        assert_eq!(at, asset.len(), "trailing bytes in BAPCLD02");
+        for (got, want) in positions.iter().zip(powder_positions) {
+            for k in 0..3 {
+                assert_eq!(got[k].to_bits(), want[k].to_bits());
+            }
+        }
+        for (got, want) in radii.iter().zip(powder_radii) {
+            assert_eq!(got.to_bits(), want.to_bits());
+        }
+        for (got, want) in velocities.iter().zip(powder_velocities) {
+            for k in 0..3 {
+                assert_eq!(got[k].to_bits(), want[k].to_bits());
+            }
+        }
+        assert_eq!(random.len(), 2);
+        for (got, record) in random.iter().zip(&powder) {
+            let hash = snow_flake_hash(record.id, record.seed);
+            let want = ((hash >> 8) & 0x00FF_FFFF) as f32 / 16_777_216.0;
+            assert_eq!(got.to_bits(), want.to_bits());
+        }
+
+        let cleared = SnowFrame {
+            frame: 1,
+            mesh: empty_mesh(),
+            air: Vec::new(),
+        };
+        apply_snow_frame_to_engine(&mut engine, &spec, &cleared, None).unwrap();
+        if let Ok(object) = engine.find(Kind::Object, "Snow.0.Powder") {
+            assert_eq!(engine.pointcloud_point_count(object).unwrap(), 0);
+            assert!(engine.pointcloud_attribute_names(object).unwrap().is_empty());
+        }
     }
 }

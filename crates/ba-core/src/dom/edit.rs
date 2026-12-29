@@ -129,14 +129,7 @@ impl<'a> Edit<'a> {
         self.added_blocks.contains_key(&Key::id(id)) || self.file.get(id).is_some()
     }
 
-    fn insert(
-        &mut self,
-        owner: Option<u64>,
-        code: [u8; 4],
-        sdna: usize,
-        count: usize,
-        len: usize,
-    ) -> Result<Key> {
+    fn validate_insert(&self, owner: Option<u64>, count: usize, len: usize) -> Result<()> {
         if let Some(id) = owner
             && !self.exists_id(id)
         {
@@ -145,11 +138,21 @@ impl<'a> Edit<'a> {
         if i64::try_from(len).is_err() || i64::try_from(count).is_err() || count == 0 {
             return Err(ShimError::range("invalid block size"));
         }
-        let mut payload = Vec::new();
-        payload
-            .try_reserve_exact(len)
-            .map_err(|_| ShimError::range("out of memory allocating block"))?;
-        payload.resize(len, 0);
+        Ok(())
+    }
+
+    fn insert_payload(
+        &mut self,
+        owner: Option<u64>,
+        code: [u8; 4],
+        sdna: usize,
+        count: usize,
+        len: usize,
+        payload: Vec<u8>,
+    ) -> Result<Key> {
+        if payload.len() != len {
+            return Err(ShimError::range("invalid block size"));
+        }
         let old = self.next;
         self.next = old
             .checked_add(8)
@@ -168,6 +171,23 @@ impl<'a> Edit<'a> {
         self.added.push(key);
         self.changed.insert(key, payload);
         Ok(key)
+    }
+
+    fn insert(
+        &mut self,
+        owner: Option<u64>,
+        code: [u8; 4],
+        sdna: usize,
+        count: usize,
+        len: usize,
+    ) -> Result<Key> {
+        self.validate_insert(owner, count, len)?;
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(len)
+            .map_err(|_| ShimError::range("out of memory allocating block"))?;
+        payload.resize(len, 0);
+        self.insert_payload(owner, code, sdna, count, len, payload)
     }
 
     /// Insert an existing ID block payload with the next allocated address.
@@ -243,6 +263,23 @@ impl<'a> Edit<'a> {
         let key = self.insert(Some(owner), *b"DATA", 0, 1, padded)?;
         self.bytes_mut(key)?[..bytes.len()].copy_from_slice(bytes);
         Ok(key)
+    }
+
+    /// Insert a raw DATA block, moving `payload` without a second copy.
+    pub fn raw_owned(&mut self, owner: u64, mut payload: Vec<u8>) -> Result<Key> {
+        let padded = payload
+            .len()
+            .checked_next_multiple_of(4)
+            .ok_or_else(|| ShimError::range("block size overflow"))?;
+        self.validate_insert(Some(owner), 1, padded)?;
+        if padded != payload.len() {
+            let extra = padded - payload.len();
+            payload
+                .try_reserve_exact(extra)
+                .map_err(|_| ShimError::range("out of memory allocating block"))?;
+            payload.resize(padded, 0);
+        }
+        self.insert_payload(Some(owner), *b"DATA", 0, 1, padded, payload)
     }
 
     pub fn delete(&mut self, key: Key) -> Result<()> {

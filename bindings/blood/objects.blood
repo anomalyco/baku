@@ -182,6 +182,18 @@ pub fn Scene.point_cloud(s: Scene, name: str, positions: [f32], radii: [f32]) ->
     }
     Obj { scene: s, id }
 }
+/// Set linear RGBA color per point on a point cloud.
+pub fn Obj.point_colors(o: Obj, rgba: [f32]) -> Obj needs { Baku } fails { BaError } {
+    o.attribute("color", .Point, 4u32, rgba)?
+}
+/// Set local-space velocity (m/s) per point on a point cloud for motion blur.
+pub fn Obj.point_velocities(o: Obj, velocities: [f32]) -> Obj needs { Baku } fails { BaError } {
+    o.attribute("velocity", .Point, 3u32, velocities)?
+}
+/// Set one random value per point on a point cloud.
+pub fn Obj.point_random(o: Obj, values: [f32]) -> Obj needs { Baku } fails { BaError } {
+    o.attribute("random", .Point, 1u32, values)?
+}
 
 
 @repr(C) pub struct Cloth {

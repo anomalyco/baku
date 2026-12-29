@@ -10,9 +10,17 @@ use ba_blend::scene::ObjectType;
 use ba_blend::strands::{PointAttrValues, read_pointcloud_data};
 use ba_blend::{Blend, Value};
 use ba_scene_graph::{Id, MaterialGraph, Scene, wire};
+use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 type MeshBindings = HashMap<u64, BTreeMap<Id, Vec<Id>>>;
+
+pub const BAPCLD02_FLAG_WORLD_SPACE: u32 = 1;
+pub const BAPCLD02_FLAG_RANDOM: u32 = 1 << 1;
+pub const BAPCLD02_FLAG_VELOCITY: u32 = 1 << 2;
+
+const PARALLEL_FLOATS: usize = 65_536;
+const PARALLEL_CHUNK: usize = 4096;
 
 pub(crate) struct DecodedAttr<'a> {
     #[allow(dead_code)]
@@ -55,6 +63,8 @@ pub(crate) struct DecodedPointCloud<'a> {
     #[allow(dead_code)]
     pub random_le: Option<&'a [u8]>,
     #[allow(dead_code)]
+    pub velocities_le: Option<&'a [u8]>,
+    #[allow(dead_code)]
     pub attrs: Vec<DecodedAttr<'a>>,
 }
 
@@ -72,22 +82,40 @@ fn take_u32(cursor: &mut &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(raw))
 }
 
+fn finite_f32_bits(bits: u32) -> bool {
+    (bits & 0x7f80_0000) != 0x7f80_0000
+}
+
 fn floats_finite(bytes: &[u8]) -> bool {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .all(|chunk| f32::from_le_bytes(*chunk).is_finite())
+    let check = |chunk: &[u8]| {
+        chunk
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|word| finite_f32_bits(u32::from_le_bytes(*word)))
+    };
+    if bytes.len() / 4 >= PARALLEL_FLOATS {
+        bytes.par_chunks(PARALLEL_CHUNK * 4).all(check)
+    } else {
+        check(bytes)
+    }
 }
 
 fn points_valid(bytes: &[u8]) -> bool {
-    bytes.as_chunks::<16>().0.iter().all(|row| {
-        let x = f32::from_le_bytes(row[0..4].try_into().unwrap());
-        let y = f32::from_le_bytes(row[4..8].try_into().unwrap());
-        let z = f32::from_le_bytes(row[8..12].try_into().unwrap());
-        let radius = f32::from_le_bytes(row[12..16].try_into().unwrap());
-        x.is_finite() && y.is_finite() && z.is_finite() && radius.is_finite() && radius >= 0.0
-    })
+    let check = |chunk: &[u8]| {
+        chunk.as_chunks::<16>().0.iter().all(|row| {
+            let x = f32::from_le_bytes(row[0..4].try_into().unwrap());
+            let y = f32::from_le_bytes(row[4..8].try_into().unwrap());
+            let z = f32::from_le_bytes(row[8..12].try_into().unwrap());
+            let radius = f32::from_le_bytes(row[12..16].try_into().unwrap());
+            x.is_finite() && y.is_finite() && z.is_finite() && radius.is_finite() && radius >= 0.0
+        })
+    };
+    if bytes.len() / 16 >= PARALLEL_FLOATS {
+        bytes.par_chunks(PARALLEL_CHUNK * 16).all(check)
+    } else {
+        check(bytes)
+    }
 }
 
 fn decode_attrs<'a>(
@@ -195,7 +223,8 @@ pub(crate) fn decode_bapcld02(data: &[u8]) -> Option<DecodedPointCloud<'_>> {
     let entity: Id = take(&mut rest, 16)?.try_into().ok()?;
     let material: Id = take(&mut rest, 16)?.try_into().ok()?;
     let flags = take_u32(&mut rest)?;
-    if flags & !0x3 != 0 {
+    let known = BAPCLD02_FLAG_WORLD_SPACE | BAPCLD02_FLAG_RANDOM | BAPCLD02_FLAG_VELOCITY;
+    if flags & !known != 0 {
         return None;
     }
     let count = take_u32(&mut rest)?;
@@ -207,8 +236,17 @@ pub(crate) fn decode_bapcld02(data: &[u8]) -> Option<DecodedPointCloud<'_>> {
     if !points_valid(points_le) {
         return None;
     }
-    let random_le = if flags & 2 != 0 {
+    let random_le = if flags & BAPCLD02_FLAG_RANDOM != 0 {
         let bytes = take(&mut rest, count.checked_mul(4)?)?;
+        if !floats_finite(bytes) {
+            return None;
+        }
+        Some(bytes)
+    } else {
+        None
+    };
+    let velocities_le = if flags & BAPCLD02_FLAG_VELOCITY != 0 {
+        let bytes = take(&mut rest, count.checked_mul(12)?)?;
         if !floats_finite(bytes) {
             return None;
         }
@@ -228,14 +266,176 @@ pub(crate) fn decode_bapcld02(data: &[u8]) -> Option<DecodedPointCloud<'_>> {
         count,
         points_le,
         random_le,
+        velocities_le,
         attrs,
     })
 }
 
-fn push_f32(out: &mut Vec<u8>, value: f32) {
-    // BSG1 requires canonical +0.0 (rejects 0x8000_0000 negative zero).
-    let canonical = if value == 0.0 { 0.0 } else { value };
-    out.extend_from_slice(&canonical.to_le_bytes());
+fn next_block<'a>(out: &'a mut [u8], offset: &mut usize, len: usize) -> Option<&'a mut [u8]> {
+    let end = offset.checked_add(len)?;
+    let block = out.get_mut(*offset..end)?;
+    *offset = end;
+    Some(block)
+}
+
+fn canonicalize_finite_le_chunk(chunk: &mut [u8]) -> bool {
+    for word in chunk.as_chunks_mut::<4>().0 {
+        let bits = u32::from_le_bytes(*word);
+        if !finite_f32_bits(bits) {
+            return false;
+        }
+        if bits == 0x8000_0000 {
+            *word = 0u32.to_le_bytes();
+        }
+    }
+    true
+}
+
+/// Write finite IEEE-754 floats little-endian, canonicalizing negative zero.
+fn write_f32_le(values: &[f32], dst: &mut [u8]) -> bool {
+    if dst.len() != values.len().saturating_mul(4) {
+        return false;
+    }
+    #[cfg(target_endian = "little")]
+    {
+        dst.copy_from_slice(bytemuck::cast_slice::<f32, u8>(values));
+        if values.len() >= PARALLEL_FLOATS {
+            dst.par_chunks_mut(PARALLEL_CHUNK * 4)
+                .all(canonicalize_finite_le_chunk)
+        } else {
+            canonicalize_finite_le_chunk(dst)
+        }
+    }
+    #[cfg(target_endian = "big")]
+    {
+        values
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+            .all(|(&value, word)| {
+                let bits = value.to_bits();
+                if !finite_f32_bits(bits) {
+                    return false;
+                }
+                *word = if bits == 0x8000_0000 { 0 } else { bits }.to_le_bytes();
+                true
+            })
+    }
+}
+
+#[cfg(all(test, target_endian = "little"))]
+fn write_points_le(points: &[[f32; 4]], dst: &mut [u8]) -> bool {
+    if dst.len() != points.len().saturating_mul(16) {
+        return false;
+    }
+    dst.copy_from_slice(bytemuck::cast_slice::<[f32; 4], u8>(points));
+    let check = |chunk: &mut [u8]| {
+        for row in chunk.as_chunks_mut::<16>().0 {
+            for word in row.as_chunks_mut::<4>().0.iter_mut() {
+                let bits = u32::from_le_bytes(*word);
+                if !finite_f32_bits(bits) {
+                    return false;
+                }
+                if bits == 0x8000_0000 {
+                    *word = 0u32.to_le_bytes();
+                }
+            }
+            let radius = f32::from_le_bytes(row[12..16].try_into().unwrap());
+            if radius < 0.0 {
+                return false;
+            }
+        }
+        true
+    };
+    if points.len() >= PARALLEL_FLOATS {
+        dst.par_chunks_mut(PARALLEL_CHUNK * 16).all(check)
+    } else {
+        check(dst)
+    }
+}
+
+#[cfg(target_endian = "big")]
+fn write_points_le(points: &[[f32; 4]], dst: &mut [u8]) -> bool {
+    if dst.len() != points.len().saturating_mul(16) {
+        return false;
+    }
+    for (point, row) in points.iter().zip(dst.as_chunks_mut::<16>().0.iter_mut()) {
+        if point[3] < 0.0 {
+            return false;
+        }
+        for (word, &value) in row.as_chunks_mut::<4>().0.iter_mut().zip(point) {
+            let bits = value.to_bits();
+            if !finite_f32_bits(bits) {
+                return false;
+            }
+            *word = if bits == 0x8000_0000 { 0 } else { bits }.to_le_bytes();
+        }
+    }
+    true
+}
+
+fn write_split_points_chunk(positions: &[[f32; 3]], radii: &[f32], dst: &mut [u8]) -> bool {
+    if positions.len() != radii.len() || dst.len() != positions.len().saturating_mul(16) {
+        return false;
+    }
+    for ((position, &radius), row) in positions
+        .iter()
+        .zip(radii)
+        .zip(dst.as_chunks_mut::<16>().0.iter_mut())
+    {
+        if radius < 0.0 {
+            return false;
+        }
+        let values = [position[0], position[1], position[2], radius];
+        for (word, value) in row.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+            let bits = value.to_bits();
+            if !finite_f32_bits(bits) {
+                return false;
+            }
+            *word = if bits == 0x8000_0000 { 0 } else { bits }.to_le_bytes();
+        }
+    }
+    true
+}
+
+/// Interleave positions and radii as [x, y, z, r] rows like write_points_le.
+fn write_split_points_le(positions: &[[f32; 3]], radii: &[f32], dst: &mut [u8]) -> bool {
+    if positions.len() != radii.len() || dst.len() != positions.len().saturating_mul(16) {
+        return false;
+    }
+    if positions.len() >= PARALLEL_FLOATS {
+        dst.par_chunks_mut(PARALLEL_CHUNK * 16)
+            .enumerate()
+            .all(|(block, chunk)| {
+                let start = block.saturating_mul(PARALLEL_CHUNK);
+                let rows = chunk.len() / 16;
+                let end = start.saturating_add(rows);
+                let (Some(pos), Some(rad)) =
+                    (positions.get(start..end), radii.get(start..end))
+                else {
+                    return false;
+                };
+                write_split_points_chunk(pos, rad, chunk)
+            })
+    } else {
+        write_split_points_chunk(positions, radii, dst)
+    }
+}
+
+fn write_u32_le(values: &[u32], dst: &mut [u8]) -> bool {
+    if dst.len() != values.len().saturating_mul(4) {
+        return false;
+    }
+    #[cfg(target_endian = "little")]
+    {
+        dst.copy_from_slice(bytemuck::cast_slice::<u32, u8>(values));
+    }
+    #[cfg(target_endian = "big")]
+    {
+        for (word, &value) in dst.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+            *word = value.to_le_bytes();
+        }
+    }
+    true
 }
 
 fn attrs_validate(attrs: &[(&str, u32, &[f32])], count: usize) -> Option<usize> {
@@ -246,7 +446,7 @@ fn attrs_validate(attrs: &[(&str, u32, &[f32])], count: usize) -> Option<usize> 
         }
         let name_len = u32::try_from(name.len()).ok()?;
         let expected = count.checked_mul(components as usize)?;
-        if values.len() != expected || values.iter().any(|value| !value.is_finite()) {
+        if values.len() != expected {
             return None;
         }
         len = len
@@ -258,16 +458,42 @@ fn attrs_validate(attrs: &[(&str, u32, &[f32])], count: usize) -> Option<usize> 
     Some(len)
 }
 
-fn write_attrs(out: &mut Vec<u8>, attrs: &[(&str, u32, &[f32])]) {
-    out.extend_from_slice(&(attrs.len() as u32).to_le_bytes());
-    for &(name, components, values) in attrs {
-        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(&components.to_le_bytes());
-        for &value in values {
-            push_f32(out, value);
-        }
+fn write_attrs(dst: &mut [u8], attrs: &[(&str, u32, &[f32])]) -> bool {
+    let mut cursor = 0usize;
+    let write_bytes = |dst: &mut [u8], cursor: &mut usize, bytes: &[u8]| -> bool {
+        let Some(end) = cursor.checked_add(bytes.len()) else {
+            return false;
+        };
+        let Some(slot) = dst.get_mut(*cursor..end) else {
+            return false;
+        };
+        slot.copy_from_slice(bytes);
+        *cursor = end;
+        true
+    };
+    if !write_bytes(dst, &mut cursor, &(attrs.len() as u32).to_le_bytes()) {
+        return false;
     }
+    for &(name, components, values) in attrs {
+        if !write_bytes(dst, &mut cursor, &(name.len() as u32).to_le_bytes()) {
+            return false;
+        }
+        if !write_bytes(dst, &mut cursor, name.as_bytes()) {
+            return false;
+        }
+        if !write_bytes(dst, &mut cursor, &components.to_le_bytes()) {
+            return false;
+        }
+        let end = cursor.saturating_add(values.len().saturating_mul(4));
+        let Some(slot) = dst.get_mut(cursor..end) else {
+            return false;
+        };
+        if !write_f32_le(values, slot) {
+            return false;
+        }
+        cursor = end;
+    }
+    cursor == dst.len()
 }
 
 pub(crate) fn encode_bainst01(
@@ -287,23 +513,6 @@ pub(crate) fn encode_bainst01(
         || colors.is_some_and(|colors| colors.len() != count)
         || velocities.is_some_and(|velocities| velocities.len() != count)
     {
-        return None;
-    }
-    if transforms
-        .iter()
-        .any(|transform| transform.iter().any(|value| !value.is_finite()))
-    {
-        return None;
-    }
-    if colors.is_some_and(|colors| {
-        colors
-            .iter()
-            .any(|color| color.iter().any(|value| !value.is_finite()))
-    }) || velocities.is_some_and(|velocities| {
-        velocities
-            .iter()
-            .any(|velocity| velocity.iter().any(|value| !value.is_finite()))
-    }) {
         return None;
     }
     let mut flags = 0u32;
@@ -335,97 +544,228 @@ pub(crate) fn encode_bainst01(
     }
     total = total.checked_add(attrs_len)?;
 
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(b"BAINST01");
-    out.extend_from_slice(&entity);
-    out.extend_from_slice(&geometry);
-    out.extend_from_slice(&flags.to_le_bytes());
-    out.extend_from_slice(&(count as u32).to_le_bytes());
-    for transform in transforms {
-        for &value in transform {
-            push_f32(&mut out, value);
-        }
+    let mut out = vec![0u8; total];
+    out.get_mut(..8)?.copy_from_slice(b"BAINST01");
+    out.get_mut(8..24)?.copy_from_slice(&entity);
+    out.get_mut(24..40)?.copy_from_slice(&geometry);
+    out.get_mut(40..44)?.copy_from_slice(&flags.to_le_bytes());
+    out.get_mut(44..48)?
+        .copy_from_slice(&u32::try_from(count).ok()?.to_le_bytes());
+    let mut offset = 48usize;
+    let transforms_len = count.checked_mul(48)?;
+    if !write_f32_le(
+        transforms.as_flattened(),
+        next_block(out.as_mut_slice(), &mut offset, transforms_len)?,
+    ) {
+        return None;
     }
     if let Some(ids) = random_ids {
-        for &id in ids {
-            out.extend_from_slice(&id.to_le_bytes());
+        let len = count.checked_mul(4)?;
+        if !write_u32_le(ids, next_block(out.as_mut_slice(), &mut offset, len)?) {
+            return None;
         }
     }
     if let Some(colors) = colors {
-        for color in colors {
-            for &value in color {
-                push_f32(&mut out, value);
-            }
+        let len = count.checked_mul(16)?;
+        if !write_f32_le(
+            colors.as_flattened(),
+            next_block(out.as_mut_slice(), &mut offset, len)?,
+        ) {
+            return None;
         }
     }
     if let Some(velocities) = velocities {
-        for velocity in velocities {
-            for &value in velocity {
-                push_f32(&mut out, value);
-            }
+        let len = count.checked_mul(12)?;
+        if !write_f32_le(
+            velocities.as_flattened(),
+            next_block(out.as_mut_slice(), &mut offset, len)?,
+        ) {
+            return None;
         }
     }
-    if !attrs.is_empty() {
-        write_attrs(&mut out, attrs);
+    if !attrs.is_empty()
+        && !write_attrs(
+            next_block(out.as_mut_slice(), &mut offset, attrs_len)?,
+            attrs,
+        )
+    {
+        return None;
+    }
+    if offset != out.len() {
+        return None;
     }
     Some(out)
 }
 
+#[cfg(test)]
 pub(crate) fn encode_bapcld02(
     entity: Id,
     material: Id,
     world_space: bool,
     points: &[[f32; 4]],
     random: Option<&[f32]>,
+    velocities: Option<&[[f32; 3]]>,
     attrs: &[(&str, u32, &[f32])],
 ) -> Option<Vec<u8>> {
     let count = points.len();
     if count == 0 || count > i32::MAX as usize {
         return None;
     }
-    if random.is_some_and(|random| random.len() != count) {
-        return None;
-    }
-    if points
-        .iter()
-        .any(|point| point.iter().any(|value| !value.is_finite()) || point[3] < 0.0)
+    if random.is_some_and(|random| random.len() != count)
+        || velocities.is_some_and(|velocities| velocities.len() != count)
     {
-        return None;
-    }
-    if random.is_some_and(|random| random.iter().any(|value| !value.is_finite())) {
         return None;
     }
     let attrs_len = attrs_validate(attrs, count)?;
     let mut flags = 0u32;
     if world_space {
-        flags |= 1;
+        flags |= BAPCLD02_FLAG_WORLD_SPACE;
     }
     if random.is_some() {
-        flags |= 2;
+        flags |= BAPCLD02_FLAG_RANDOM;
+    }
+    if velocities.is_some() {
+        flags |= BAPCLD02_FLAG_VELOCITY;
     }
     let mut total = 48usize;
     total = total.checked_add(count.checked_mul(16)?)?;
-    if flags & 2 != 0 {
+    if flags & BAPCLD02_FLAG_RANDOM != 0 {
         total = total.checked_add(count.checked_mul(4)?)?;
     }
+    if flags & BAPCLD02_FLAG_VELOCITY != 0 {
+        total = total.checked_add(count.checked_mul(12)?)?;
+    }
     total = total.checked_add(attrs_len)?;
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(b"BAPCLD02");
-    out.extend_from_slice(&entity);
-    out.extend_from_slice(&material);
-    out.extend_from_slice(&flags.to_le_bytes());
-    out.extend_from_slice(&(count as u32).to_le_bytes());
-    for point in points {
-        for &value in point {
-            push_f32(&mut out, value);
-        }
+
+    let mut out = vec![0u8; total];
+    out.get_mut(..8)?.copy_from_slice(b"BAPCLD02");
+    out.get_mut(8..24)?.copy_from_slice(&entity);
+    out.get_mut(24..40)?.copy_from_slice(&material);
+    out.get_mut(40..44)?.copy_from_slice(&flags.to_le_bytes());
+    out.get_mut(44..48)?
+        .copy_from_slice(&u32::try_from(count).ok()?.to_le_bytes());
+    let mut offset = 48usize;
+    let points_len = count.checked_mul(16)?;
+    if !write_points_le(
+        points,
+        next_block(out.as_mut_slice(), &mut offset, points_len)?,
+    ) {
+        return None;
     }
     if let Some(random) = random {
-        for &value in random {
-            push_f32(&mut out, value);
+        let len = count.checked_mul(4)?;
+        if !write_f32_le(
+            random,
+            next_block(out.as_mut_slice(), &mut offset, len)?,
+        ) {
+            return None;
         }
     }
-    write_attrs(&mut out, attrs);
+    if let Some(velocities) = velocities {
+        let len = count.checked_mul(12)?;
+        if !write_f32_le(
+            velocities.as_flattened(),
+            next_block(out.as_mut_slice(), &mut offset, len)?,
+        ) {
+            return None;
+        }
+    }
+    if !write_attrs(
+        next_block(out.as_mut_slice(), &mut offset, attrs_len)?,
+        attrs,
+    ) {
+        return None;
+    }
+    if offset != out.len() {
+        return None;
+    }
+    Some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_bapcld02_split(
+    entity: Id,
+    material: Id,
+    world_space: bool,
+    positions: &[[f32; 3]],
+    radii: &[f32],
+    random: Option<&[f32]>,
+    velocities: Option<&[[f32; 3]]>,
+    attrs: &[(&str, u32, &[f32])],
+) -> Option<Vec<u8>> {
+    let count = positions.len();
+    if count == 0 || count > i32::MAX as usize || radii.len() != count {
+        return None;
+    }
+    if random.is_some_and(|random| random.len() != count)
+        || velocities.is_some_and(|velocities| velocities.len() != count)
+    {
+        return None;
+    }
+    let attrs_len = attrs_validate(attrs, count)?;
+    let mut flags = 0u32;
+    if world_space {
+        flags |= BAPCLD02_FLAG_WORLD_SPACE;
+    }
+    if random.is_some() {
+        flags |= BAPCLD02_FLAG_RANDOM;
+    }
+    if velocities.is_some() {
+        flags |= BAPCLD02_FLAG_VELOCITY;
+    }
+    let mut total = 48usize;
+    total = total.checked_add(count.checked_mul(16)?)?;
+    if flags & BAPCLD02_FLAG_RANDOM != 0 {
+        total = total.checked_add(count.checked_mul(4)?)?;
+    }
+    if flags & BAPCLD02_FLAG_VELOCITY != 0 {
+        total = total.checked_add(count.checked_mul(12)?)?;
+    }
+    total = total.checked_add(attrs_len)?;
+
+    let mut out = vec![0u8; total];
+    out.get_mut(..8)?.copy_from_slice(b"BAPCLD02");
+    out.get_mut(8..24)?.copy_from_slice(&entity);
+    out.get_mut(24..40)?.copy_from_slice(&material);
+    out.get_mut(40..44)?.copy_from_slice(&flags.to_le_bytes());
+    out.get_mut(44..48)?
+        .copy_from_slice(&u32::try_from(count).ok()?.to_le_bytes());
+    let mut offset = 48usize;
+    let points_len = count.checked_mul(16)?;
+    if !write_split_points_le(
+        positions,
+        radii,
+        next_block(out.as_mut_slice(), &mut offset, points_len)?,
+    ) {
+        return None;
+    }
+    if let Some(random) = random {
+        let len = count.checked_mul(4)?;
+        if !write_f32_le(
+            random,
+            next_block(out.as_mut_slice(), &mut offset, len)?,
+        ) {
+            return None;
+        }
+    }
+    if let Some(velocities) = velocities {
+        let len = count.checked_mul(12)?;
+        if !write_f32_le(
+            velocities.as_flattened(),
+            next_block(out.as_mut_slice(), &mut offset, len)?,
+        ) {
+            return None;
+        }
+    }
+    if !write_attrs(
+        next_block(out.as_mut_slice(), &mut offset, attrs_len)?,
+        attrs,
+    ) {
+        return None;
+    }
+    if offset != out.len() {
+        return None;
+    }
     Some(out)
 }
 
@@ -669,12 +1009,44 @@ fn extra_attrs<'a>(
 }
 
 fn stage_asset(scene: &mut Scene, data: Vec<u8>) {
+    // slab_hash already switches to blake3 update_rayon for large payloads.
     let hash = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
     scene
         .assets
         .0
         .entry(hash[..16].try_into().expect("16-byte hash"))
         .or_insert(data);
+}
+
+fn fill_bainst_transforms(
+    start: usize,
+    positions: &[[f32; 3]],
+    x_axis: &[[f32; 3]],
+    y_axis: &[[f32; 3]],
+    z_axis: &[[f32; 3]],
+    out: &mut [[f32; 12]],
+) {
+    for (i, row) in out.iter_mut().enumerate() {
+        let index = start + i;
+        let position = positions[index];
+        let x = x_axis[index];
+        let y = y_axis[index];
+        let z = z_axis[index];
+        *row = [
+            x[0],
+            y[0],
+            z[0],
+            position[0],
+            x[1],
+            y[1],
+            z[1],
+            position[1],
+            x[2],
+            y[2],
+            z[2],
+            position[2],
+        ];
+    }
 }
 
 /// Stage `BAINST01` and `BAPCLD02` assets for every point cloud object.
@@ -722,43 +1094,61 @@ pub(crate) fn stage(
             else {
                 continue;
             };
-            let transforms: Vec<[f32; 12]> = data
+            let transform_count = data
                 .positions
-                .iter()
-                .zip(x_axis)
-                .zip(y_axis)
-                .zip(z_axis)
-                .map(|(((position, x), y), z)| {
-                    [
-                        x[0],
-                        y[0],
-                        z[0],
-                        position[0],
-                        x[1],
-                        y[1],
-                        z[1],
-                        position[1],
-                        x[2],
-                        y[2],
-                        z[2],
-                        position[2],
-                    ]
-                })
-                .collect();
+                .len()
+                .min(x_axis.len())
+                .min(y_axis.len())
+                .min(z_axis.len());
+            let mut transforms = vec![[0.0f32; 12]; transform_count];
+            if transform_count >= PARALLEL_FLOATS {
+                transforms
+                    .par_chunks_mut(PARALLEL_CHUNK)
+                    .enumerate()
+                    .for_each(|(block, chunk)| {
+                        fill_bainst_transforms(
+                            block.saturating_mul(PARALLEL_CHUNK),
+                            &data.positions,
+                            x_axis,
+                            y_axis,
+                            z_axis,
+                            chunk,
+                        );
+                    });
+            } else {
+                fill_bainst_transforms(
+                    0,
+                    &data.positions,
+                    x_axis,
+                    y_axis,
+                    z_axis,
+                    &mut transforms,
+                );
+            }
             let random_ids = find_attr(&data.attrs, "random_id").and_then(|values| match values {
-                PointAttrValues::Int(values) => {
-                    Some(values.iter().map(|&value| value as u32).collect::<Vec<_>>())
-                }
+                PointAttrValues::Int(values) => Some(if values.len() >= PARALLEL_FLOATS {
+                    values
+                        .par_iter()
+                        .map(|&value| value as u32)
+                        .collect::<Vec<_>>()
+                } else {
+                    values.iter().map(|&value| value as u32).collect::<Vec<_>>()
+                }),
                 _ => None,
             });
             let color_attr = find_attr(&data.attrs, "color");
             let colors_owned: Option<Vec<[f32; 4]>> = match color_attr {
-                Some(PointAttrValues::Float3(values)) => Some(
+                Some(PointAttrValues::Float3(values)) => Some(if values.len() >= PARALLEL_FLOATS {
+                    values
+                        .par_iter()
+                        .map(|value| [value[0], value[1], value[2], 1.0])
+                        .collect()
+                } else {
                     values
                         .iter()
                         .map(|value| [value[0], value[1], value[2], 1.0])
-                        .collect(),
-                ),
+                        .collect()
+                }),
                 _ => None,
             };
             let colors: Option<&[[f32; 4]]> = match color_attr {
@@ -789,19 +1179,41 @@ pub(crate) fn stage(
                 .map(|slot| key(namespace, b"MA", slot.material))
                 .unwrap_or_else(|| key(namespace, b"MA", 0));
             ensure_materials(scene, &[material]);
-            let points: Vec<[f32; 4]> = data
-                .positions
-                .iter()
-                .zip(&data.radii)
-                .map(|(position, &radius)| [position[0], position[1], position[2], radius.max(0.0)])
-                .collect();
             let random: Option<&[f32]> = match find_attr(&data.attrs, "random") {
                 Some(PointAttrValues::Float(values)) => Some(values.as_slice()),
                 _ => None,
             };
-            let extras = extra_attrs(&data.attrs, &["position", "radius", "random"]);
-            if let Some(bytes) = encode_bapcld02(entity, material, false, &points, random, &extras)
-            {
+            let velocities: Option<&[[f32; 3]]> = match find_attr(&data.attrs, "velocity") {
+                Some(PointAttrValues::Float3(values)) => Some(values.as_slice()),
+                _ => None,
+            };
+            let excluded: &[&str] = if velocities.is_some() {
+                &["position", "radius", "random", "velocity"]
+            } else {
+                &["position", "radius", "random"]
+            };
+            let extras = extra_attrs(&data.attrs, excluded);
+            let clamped_radii;
+            let radii: &[f32] = if data.radii.iter().any(|&radius| radius < 0.0) {
+                clamped_radii = data
+                    .radii
+                    .iter()
+                    .map(|&radius| radius.max(0.0))
+                    .collect::<Vec<_>>();
+                &clamped_radii
+            } else {
+                data.radii.as_slice()
+            };
+            if let Some(bytes) = encode_bapcld02_split(
+                entity,
+                material,
+                false,
+                &data.positions,
+                radii,
+                random,
+                velocities,
+                &extras,
+            ) {
                 stage_asset(scene, bytes);
             }
         }
@@ -898,8 +1310,9 @@ mod tests {
         let random = [0.5f32, 0.25];
         let color = [[1.0f32, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.5]];
         let attrs = [("color", 4u32, color.as_flattened())];
-        let bytes = encode_bapcld02(entity, material, false, &points, Some(&random), &attrs)
-            .expect("encode bapcld02");
+        let bytes =
+            encode_bapcld02(entity, material, false, &points, Some(&random), None, &attrs)
+                .expect("encode bapcld02");
         let decoded = decode_bapcld02(&bytes).expect("decode bapcld02");
         assert_eq!(decoded.entity, entity);
         assert_eq!(decoded.material, material);
@@ -918,7 +1331,7 @@ mod tests {
         assert_eq!(decoded.attrs.len(), 1);
         assert_eq!(decoded.attrs[0].name, "color");
         assert_eq!(decoded.attrs[0].components, 4);
-        let world = encode_bapcld02(entity, material, true, &points, None, &[])
+        let world = encode_bapcld02(entity, material, true, &points, None, None, &[])
             .expect("encode world space");
         let decoded = decode_bapcld02(&world).expect("decode world space");
         assert_eq!(decoded.flags, 1);
@@ -975,7 +1388,7 @@ mod tests {
         assert!(decode_bainst01(&bad_value).is_none());
 
         let points = [[0.0f32, 0.0, 0.0, 1.0]];
-        let bapcld = encode_bapcld02(entity, geometry, false, &points, None, &[])
+        let bapcld = encode_bapcld02(entity, geometry, false, &points, None, None, &[])
             .expect("encode pointcloud");
         assert!(decode_bapcld02(&bapcld).is_some());
         let mut trailing = bapcld.clone();
@@ -985,7 +1398,7 @@ mod tests {
         truncated.pop();
         assert!(decode_bapcld02(&truncated).is_none());
         let mut unknown = bapcld.clone();
-        unknown[40..44].copy_from_slice(&4u32.to_le_bytes());
+        unknown[40..44].copy_from_slice(&8u32.to_le_bytes());
         assert!(decode_bapcld02(&unknown).is_none());
         let mut negative_radius = bapcld.clone();
         negative_radius[60..64].copy_from_slice(&(-1.0f32).to_le_bytes());
@@ -1025,6 +1438,7 @@ mod tests {
             false,
             &[[-0.0, 0.0, -0.0, -0.0]],
             Some(&[-0.0]),
+            None,
             &[("w", 1, &neg_attr)],
         )
         .expect("encode neg zero pc");
@@ -1039,5 +1453,322 @@ mod tests {
         {
             assert_ne!(u32::from_le_bytes(*chunk), 0x8000_0000);
         }
+    }
+
+    #[test]
+    fn bapcld02_velocity_flags_and_split_roundtrip() {
+        let entity = id(7);
+        let material = id(8);
+        let positions = [[1.0f32, 2.0, 3.0], [-0.0, 0.0, -0.0], [4.0, -5.0, 6.0]];
+        let radii = [0.5f32, 0.0, 1.5];
+        let points: Vec<[f32; 4]> = positions
+            .iter()
+            .zip(radii)
+            .map(|(p, r)| [p[0], p[1], p[2], r])
+            .collect();
+        let random = [0.25f32, -0.0, 0.75];
+        let velocities = [
+            [-0.0f32, 1.0, 2.0],
+            [3.0, -0.0, 5.0],
+            [6.0, 7.0, -8.0],
+        ];
+        let weight = [-0.0f32, 0.5, 1.0];
+        let attrs = [("weight", 1u32, weight.as_slice())];
+        let bytes = encode_bapcld02(
+            entity,
+            material,
+            false,
+            &points,
+            Some(&random),
+            Some(&velocities),
+            &attrs,
+        )
+        .expect("encode velocity");
+        let decoded = decode_bapcld02(&bytes).expect("decode velocity");
+        assert_eq!(
+            decoded.flags,
+            BAPCLD02_FLAG_RANDOM | BAPCLD02_FLAG_VELOCITY
+        );
+        assert_eq!(decoded.count, 3);
+        let expected_velocity: Vec<u8> = velocities
+            .iter()
+            .flatten()
+            .flat_map(|&value| {
+                let canonical = if value == 0.0 { 0.0 } else { value };
+                canonical.to_le_bytes()
+            })
+            .collect();
+        assert_eq!(decoded.velocities_le, Some(expected_velocity.as_slice()));
+        for bytes in [
+            decoded.points_le,
+            decoded.random_le.expect("random"),
+            decoded.velocities_le.expect("velocity"),
+            decoded.attrs[0].values_le,
+        ] {
+            for word in bytes.as_chunks::<4>().0 {
+                assert_ne!(u32::from_le_bytes(*word), 0x8000_0000);
+            }
+        }
+
+        let split = encode_bapcld02_split(
+            entity,
+            material,
+            false,
+            &positions,
+            &radii,
+            None,
+            Some(&velocities),
+            &[],
+        )
+        .expect("split velocity");
+        let decoded = decode_bapcld02(&split).expect("decode split velocity");
+        assert_eq!(decoded.flags, BAPCLD02_FLAG_VELOCITY);
+        assert_eq!(decoded.count, 3);
+        assert!(decoded.random_le.is_none());
+        assert!(decoded.attrs.is_empty());
+        assert_eq!(decoded.velocities_le, Some(expected_velocity.as_slice()));
+        for word in decoded.points_le.as_chunks::<4>().0 {
+            assert_ne!(u32::from_le_bytes(*word), 0x8000_0000);
+        }
+
+        let split_all = encode_bapcld02_split(
+            entity,
+            material,
+            true,
+            &positions,
+            &radii,
+            Some(&random),
+            Some(&velocities),
+            &attrs,
+        )
+        .expect("split all velocity");
+        let decoded = decode_bapcld02(&split_all).expect("decode split all velocity");
+        assert_eq!(
+            decoded.flags,
+            BAPCLD02_FLAG_WORLD_SPACE | BAPCLD02_FLAG_RANDOM | BAPCLD02_FLAG_VELOCITY
+        );
+        assert_eq!(decoded.attrs.len(), 1);
+        assert_eq!(decoded.attrs[0].name, "weight");
+        assert_eq!(decoded.random_le.expect("random").len(), 3 * 4);
+        assert_eq!(decoded.velocities_le, Some(expected_velocity.as_slice()));
+    }
+
+    #[test]
+    fn bapcld02_legacy_flags_decode_without_velocity() {
+        let entity = id(9);
+        let material = id(10);
+        let points = [[1.0f32, 2.0, 3.0, 0.25]];
+        let random = [0.5f32];
+        for (world_space, with_random, expected_flags) in
+            [(false, false, 0u32), (true, false, 1), (false, true, 2), (true, true, 3)]
+        {
+            let random = with_random.then_some(random.as_slice());
+            let bytes = encode_bapcld02(
+                entity, material, world_space, &points, random, None, &[],
+            )
+            .expect("encode legacy");
+            let decoded = decode_bapcld02(&bytes).expect("decode legacy");
+            assert_eq!(decoded.flags, expected_flags);
+            assert!(decoded.velocities_le.is_none());
+        }
+    }
+
+    #[test]
+    fn bapcld02_rejects_unknown_flags_and_bad_velocity() {
+        let entity = id(11);
+        let material = id(12);
+        let points = [[0.0f32, 0.0, 0.0, 1.0]; 2];
+        let base = encode_bapcld02(entity, material, false, &points, None, None, &[])
+            .expect("encode base");
+        let mut unknown = base.clone();
+        unknown[40..44].copy_from_slice(&8u32.to_le_bytes());
+        assert!(decode_bapcld02(&unknown).is_none());
+        let mut missing = base;
+        missing[40..44].copy_from_slice(&BAPCLD02_FLAG_VELOCITY.to_le_bytes());
+        assert!(decode_bapcld02(&missing).is_none());
+
+        let velocities = [[1.0f32, 2.0, 3.0], [4.0, 5.0, 6.0]];
+        let encoded =
+            encode_bapcld02(entity, material, false, &points, None, Some(&velocities), &[])
+                .expect("encode velocity");
+        let decoded = decode_bapcld02(&encoded).expect("decode velocity");
+        assert_eq!(decoded.flags & BAPCLD02_FLAG_VELOCITY, 4);
+        let velocity_start = 48 + 2 * 16;
+        let mut nan = encoded.clone();
+        nan[velocity_start..velocity_start + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(decode_bapcld02(&nan).is_none());
+        let mut inf = encoded;
+        inf[velocity_start + 4..velocity_start + 8].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        assert!(decode_bapcld02(&inf).is_none());
+
+        assert!(
+            encode_bapcld02(
+                entity,
+                material,
+                false,
+                &points,
+                None,
+                Some(&[[0.0f32, 0.0, 0.0]]),
+                &[]
+            )
+            .is_none()
+        );
+        assert!(
+            encode_bapcld02(
+                entity,
+                material,
+                false,
+                &points,
+                None,
+                Some(&[[f32::NAN, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+                &[]
+            )
+            .is_none()
+        );
+        assert!(
+            encode_bapcld02(
+                entity,
+                material,
+                false,
+                &points,
+                None,
+                Some(&[[f32::INFINITY, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+                &[]
+            )
+            .is_none()
+        );
+        let positions = [[0.0f32; 3]; 2];
+        let radii = [1.0f32, 1.0];
+        assert!(
+            encode_bapcld02_split(
+                entity,
+                material,
+                false,
+                &positions,
+                &radii,
+                None,
+                Some(&[[0.0f32, 0.0, 0.0]]),
+                &[]
+            )
+            .is_none()
+        );
+        assert!(
+            encode_bapcld02_split(
+                entity,
+                material,
+                false,
+                &positions,
+                &[1.0f32],
+                None,
+                None,
+                &[]
+            )
+            .is_none()
+        );
+        assert!(
+            encode_bapcld02_split(
+                entity,
+                material,
+                false,
+                &positions,
+                &[-1.0f32, 1.0],
+                None,
+                None,
+                &[]
+            )
+            .is_none()
+        );
+        assert!(
+            encode_bapcld02_split(
+                entity,
+                material,
+                false,
+                &positions,
+                &radii,
+                None,
+                Some(&[[f32::NAN, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+                &[]
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn bapcld02_large_parallel_roundtrip() {
+        let count = 70_000usize;
+        let entity = id(13);
+        let material = id(14);
+        let mut positions: Vec<[f32; 3]> = (0..count)
+            .map(|i| [i as f32 * 0.5, -(i as f32), 1.25])
+            .collect();
+        positions[0][0] = -0.0;
+        let mut radii = vec![0.25f32; count];
+        radii[count - 1] = 0.0;
+        let random: Vec<f32> = (0..count).map(|i| (i % 17) as f32 / 17.0).collect();
+        let velocities: Vec<[f32; 3]> = (0..count)
+            .map(|i| [i as f32, -0.0, (i % 5) as f32])
+            .collect();
+        let weights = vec![0.5f32; count];
+        let attrs = [("weight", 1u32, weights.as_slice())];
+        let bytes = encode_bapcld02_split(
+            entity,
+            material,
+            true,
+            &positions,
+            &radii,
+            Some(&random),
+            Some(&velocities),
+            &attrs,
+        )
+        .expect("large split");
+        let decoded = decode_bapcld02(&bytes).expect("large decode");
+        assert_eq!(decoded.count, count);
+        assert_eq!(
+            decoded.flags,
+            BAPCLD02_FLAG_WORLD_SPACE | BAPCLD02_FLAG_RANDOM | BAPCLD02_FLAG_VELOCITY
+        );
+        assert_eq!(
+            u32::from_le_bytes(decoded.points_le[0..4].try_into().unwrap()),
+            0
+        );
+        let velocities_bytes = decoded.velocities_le.expect("velocities");
+        assert_eq!(velocities_bytes.len(), count * 12);
+        assert_eq!(
+            u32::from_le_bytes(velocities_bytes[4..8].try_into().unwrap()),
+            0
+        );
+        let last_row = &velocities_bytes[(count - 1) * 12..];
+        let last_z = f32::from_le_bytes(last_row[8..12].try_into().unwrap());
+        assert_eq!(last_z, ((count - 1) % 5) as f32);
+        let last_radius =
+            f32::from_le_bytes(decoded.points_le[(count - 1) * 16 + 12..count * 16].try_into().unwrap());
+        assert_eq!(last_radius, 0.0);
+        assert_eq!(decoded.attrs[0].values_le.len(), count * 4);
+
+        let points: Vec<[f32; 4]> = positions
+            .iter()
+            .zip(&radii)
+            .map(|(p, &radius)| [p[0], p[1], p[2], radius])
+            .collect();
+        let encoded = encode_bapcld02(
+            entity,
+            material,
+            false,
+            &points,
+            Some(&random),
+            Some(&velocities),
+            &[],
+        )
+        .expect("large points");
+        let decoded = decode_bapcld02(&encoded).expect("large points decode");
+        assert_eq!(decoded.count, count);
+        assert_eq!(
+            decoded.flags,
+            BAPCLD02_FLAG_RANDOM | BAPCLD02_FLAG_VELOCITY
+        );
+        assert_eq!(
+            decoded.velocities_le.expect("velocities").len(),
+            count * 12
+        );
     }
 }

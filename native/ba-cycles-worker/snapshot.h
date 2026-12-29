@@ -289,7 +289,7 @@ static NativePointCloudAsset parse_native_pointcloud(Hash hash, Bytes data)
   asset.material = r.id();
   asset.flags = r.u32();
   asset.points = r.u32();
-  require(!(asset.flags & ~3u), "unsupported native pointcloud flags");
+  require(!(asset.flags & ~7u), "unsupported native pointcloud flags");
   require(asset.points && asset.points <= INT32_MAX, "invalid native pointcloud count");
   asset.body = r.bytes;
   Reader scan{r.bytes};
@@ -298,6 +298,9 @@ static NativePointCloudAsset parse_native_pointcloud(Hash hash, Bytes data)
               "truncated native pointcloud points");
   if (asset.flags & 2)
     take_floats(scan, count, "truncated native pointcloud random");
+  if (asset.flags & 4)
+    take_floats(scan, checked_mul(count, 3, "native pointcloud size overflow"),
+                "truncated native pointcloud velocity");
   const auto attributes = scan.u32();
   for (uint32_t i = 0; i < attributes; ++i)
     read_named_attribute(scan, uint32_t(count), "invalid native pointcloud attribute");
@@ -484,7 +487,8 @@ struct Sync {
     ccl::PointCloud *node = nullptr;
     ccl::Object *object = nullptr;
     Instance pose{};
-    bool has_object = false, active = false;
+    Shutter shutter{};
+    bool has_object = false, has_shutter = false, active = false;
   };
   std::map<Id, NativePointCloud> native_pointclouds;
   struct InstanceCloud {
@@ -1621,18 +1625,24 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     auto &slot = sync.native_pointclouds[asset.entity];
     require(!slot.active, "duplicate native pointcloud entity");
     slot.active = true;
+    const bool shutter_changed =
+        (asset.flags & 4u) != 0 && (!slot.has_shutter || !(slot.shutter == shutter));
     const bool rebuild = !slot.node || slot.hash != asset.hash || slot.entity != asset.entity ||
-                         slot.material != asset.material;
+                         slot.material != asset.material || shutter_changed;
     const bool shader_changed = !slot.node || changes.shaders || slot.material != asset.material;
     if (rebuild || shader_changed) {
       auto mat = materials.find(asset.material);
       require(mat != materials.end(), "missing native pointcloud material");
       Reader r{asset.body};
       sync_native_pointcloud(scene, r, slot.node, mat->second.shader, rebuild, shader_changed,
-                             asset.flags, asset.points);
+                             asset.flags, asset.points, shutter);
       slot.hash = asset.hash;
       slot.entity = asset.entity;
       slot.material = asset.material;
+      if (rebuild) {
+        slot.shutter = shutter;
+        slot.has_shutter = true;
+      }
       ++changes.meshes;
     }
     Instance pose{};

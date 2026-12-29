@@ -132,9 +132,14 @@ fn pointcloud_evaluated_mesh(
         .filter_map(|id| snapshot.asset(id))
         .filter_map(decode_bapcld02)
         .find(|cloud| cloud.entity == record.id)?;
-    let mut positions = Vec::new();
-    let mut triangles = Vec::new();
-    for row in cloud.points_le.as_chunks::<16>().0 {
+    let rows = cloud.points_le.as_chunks::<16>().0;
+    let active = rows
+        .iter()
+        .filter(|row| f32::from_le_bytes(row[12..16].try_into().unwrap()) > 0.0)
+        .count();
+    let mut positions = Vec::with_capacity(active.checked_mul(6)?);
+    let mut triangles = Vec::with_capacity(active.checked_mul(8)?);
+    for row in rows {
         let x = f32::from_le_bytes(row[0..4].try_into().unwrap());
         let y = f32::from_le_bytes(row[4..8].try_into().unwrap());
         let z = f32::from_le_bytes(row[8..12].try_into().unwrap());
