@@ -1913,6 +1913,21 @@ impl Home {
                     self.0.changed.notify_waiters();
                     continue;
                 }
+                Message::Cache {
+                    offer,
+                    used,
+                    budget,
+                } if crate::wire::metered(link.conn.alpn()) && offer == [0; 16] => {
+                    {
+                        let mut s = self.lock();
+                        if let Some(p) = s.peers.get_mut(&peer).filter(|p| p.owner == owner) {
+                            p.meter.used = used;
+                            p.meter.budget = budget;
+                        }
+                    }
+                    self.0.changed.notify_waiters();
+                    continue;
+                }
                 Message::Ready {
                     lane: 0,
                     caps_rev: 1,
@@ -4844,6 +4859,7 @@ impl Home {
                                     }
                                     _ => bail!("unrequested remote run input"),
                                 }
+                                let mut window_bytes = 0u64;
                                 traffic
                                     .send_window(
                                         link,
@@ -4853,9 +4869,10 @@ impl Home {
                                         &indices,
                                         |index| {
                                             let data = bundle.leaf(kind, index)?;
-                                            if kind == Kind::Input {
+                                            let meter = if kind == Kind::Input {
                                                 let sent = data.len() as u64;
                                                 uploaded_bytes += sent;
+                                                window_bytes += sent;
                                                 self.0
                                                     .remote_run_input_bytes_sent
                                                     .fetch_add(
@@ -4873,12 +4890,28 @@ impl Home {
                                                         std::sync::atomic::Ordering::Relaxed,
                                                     );
                                                 }
-                                            }
-                                            Ok((data, None))
+                                                Some(self.track(owner, "scene_upload", sent))
+                                            } else {
+                                                None
+                                            };
+                                            Ok((data, meter))
                                         },
                                     )
                                     .await?;
                                 if kind == Kind::Input {
+                                    if window_bytes > 0 {
+                                        {
+                                            let mut s = self.lock();
+                                            if let Some(p) = s
+                                                .peers
+                                                .get_mut(&peer)
+                                                .filter(|p| p.owner == owner)
+                                            {
+                                                p.input += window_bytes;
+                                            }
+                                        }
+                                        self.0.changed.notify_waiters();
+                                    }
                                     for &index in &indices {
                                         let chunk = &bundle.manifest.chunks[index as usize];
                                         staged_to_peer.push(chunk.blake3);
@@ -4954,33 +4987,69 @@ impl Home {
                                     p.peer_bytes += bytes;
                                 }
                             }
+                            Message::Cache {
+                                offer: o,
+                                used,
+                                budget,
+                            } if o == offer => {
+                                {
+                                    let mut s = self.lock();
+                                    if let Some(p) = s
+                                        .peers
+                                        .get_mut(&peer)
+                                        .filter(|p| p.owner == owner)
+                                    {
+                                        p.meter.used = used;
+                                        p.meter.budget = budget;
+                                    }
+                                }
+                                self.0.changed.notify_waiters();
+                            }
                             Message::Progress {
                                 attempt,
                                 stage,
                                 elapsed_ms,
                                 ..
                             } if attempt == offer => {
-                                if stage >= 1 && !input_synced {
+                                let next_state =
+                                    ba_protocol::farm::remote_run::RemoteRunStage::from_code(stage)
+                                        .map(ba_protocol::farm::remote_run::RemoteRunStage::worker_state);
+                                let sync_now = stage >= 1 && !input_synced;
+                                if sync_now {
                                     input_synced = true;
+                                }
+                                let mut state_changed = false;
+                                if sync_now || next_state.is_some() {
+                                    let mut s = self.lock();
+                                    if let Some(p) = s
+                                        .peers
+                                        .get_mut(&peer)
+                                        .filter(|p| p.owner == owner)
                                     {
-                                        let mut s = self.lock();
-                                        if let Some(p) = s
-                                            .peers
-                                            .get_mut(&peer)
-                                            .filter(|p| p.owner == owner)
-                                        {
+                                        if sync_now {
                                             for hash in staged_to_peer.drain(..) {
                                                 p.cached_chunks.insert(hash);
                                             }
                                             for chunk in &bundle.manifest.chunks {
                                                 p.cached_chunks.insert(chunk.blake3);
                                             }
-                                        } else {
-                                            staged_to_peer.clear();
                                         }
+                                        if let Some(st) = next_state
+                                            && p.state != st
+                                        {
+                                            p.state = st;
+                                            state_changed = true;
+                                        }
+                                    } else if sync_now {
+                                        staged_to_peer.clear();
                                     }
+                                }
+                                if sync_now {
                                     inflight_guard.release();
                                     seed_revokers.clear();
+                                }
+                                if state_changed {
+                                    self.0.changed.notify_waiters();
                                 }
                                 let _ = tx.send(RemoteRunEvent::Progress {
                                     stage,

@@ -1563,10 +1563,59 @@ async fn slow_remote_run_streams_progress_heartbeats() -> Result<()> {
     let (bundle, _len) = build_bundle(rig.dir.path(), "slow", &spec)?;
     let permit = rig.mint_permit(&[&pod]).await?;
     let started = Instant::now();
+    let pod_id = pod.worker.id().to_string();
+    let initial_snap = rig.home.snapshot();
+    let initial_budget = initial_snap["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == pod_id)
+        .and_then(|w| w["cache_budget_bytes"].as_u64())
+        .unwrap_or(0);
+    assert!(
+        initial_budget > 0,
+        "connected worker must report non-zero cache_budget_bytes before any render: {initial_snap}"
+    );
     let handle = rig
         .home
         .start_cloud_remote_run(SESSION, None, &permit, &spec, &bundle)?;
+    let poll_home = rig.home.clone();
+    let poll_pod_id = pod_id.clone();
+    let poll_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let poll_flag = poll_stop.clone();
+    let sampler = tokio::spawn(async move {
+        let mut seen_states = BTreeSet::new();
+        let mut max_input = 0u64;
+        while !poll_flag.load(std::sync::atomic::Ordering::Acquire) {
+            let snap = poll_home.snapshot();
+            if let Some(w) = snap["workers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|w| w["id"] == poll_pod_id)
+            {
+                if let Some(st) = w["state"].as_str() {
+                    seen_states.insert(st.to_owned());
+                }
+                max_input = max_input.max(w["input_bytes_sent"].as_u64().unwrap_or(0));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        (seen_states, max_input)
+    });
     let (result, progress) = drive_remote_run(handle).await?;
+    poll_stop.store(true, std::sync::atomic::Ordering::Release);
+    let (seen_states, max_input) = sampler.await?;
+    assert!(
+        seen_states.contains("compiling")
+            && seen_states.contains("executing")
+            && seen_states.contains("sealing"),
+        "expected live remote_run worker states (compiling/executing/sealing), got {seen_states:?}"
+    );
+    assert!(
+        max_input > 0,
+        "expected live non-zero peer input_bytes_sent during remote_run, got {max_input}"
+    );
     let elapsed = started.elapsed();
     let pin = ok_pin(result)?;
     let acct = rig.home.bake_accounting();

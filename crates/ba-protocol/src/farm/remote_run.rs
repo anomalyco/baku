@@ -110,6 +110,28 @@ impl RemoteRunStage {
             Self::Pulling => "pulling",
         }
     }
+
+    /// Worker `state` label surfaced in `ba status` and farm telemetry while a
+    /// remote run is executing this stage.
+    pub const fn worker_state(self) -> &'static str {
+        match self {
+            Self::Uploading => "staging",
+            Self::Unpacking => "unpacking",
+            Self::Compiling => "compiling",
+            Self::Executing => "executing",
+            Self::Packing => "sealing",
+            Self::IndexingCas => "indexing",
+            Self::Pulling => "pulling",
+        }
+    }
+
+    /// True for non-`"staging"` worker state labels emitted during a remote run.
+    pub fn is_active_worker_state(state: &str) -> bool {
+        matches!(
+            state,
+            "unpacking" | "compiling" | "executing" | "sealing" | "indexing" | "pulling"
+        )
+    }
 }
 
 /// How the remote Blood entry point is provided inside a `BRRB0001` bundle.

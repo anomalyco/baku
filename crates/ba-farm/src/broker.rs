@@ -1129,6 +1129,7 @@ impl Assignment {
     fn state(&self, availability: &'static str) -> &'static str {
         match availability {
             "staging" | "reconnecting" | "unavailable" | "yielded" => availability,
+            s if ba_protocol::farm::remote_run::RemoteRunStage::is_active_worker_state(s) => s,
             _ if self.calibrating => "calibrating",
             _ if !self.frames.is_empty() => "rendering",
             "reserved" => "idle",

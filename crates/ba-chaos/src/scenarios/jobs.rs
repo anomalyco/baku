@@ -174,10 +174,7 @@ fn cancel_cloud(h: &Harness, w: &Workload, extra: &[&str]) -> Result<Value> {
         w.frames
     );
     h.audit(w, &c)?;
-    ensure!(
-        !a.exists() || fs::read_dir(&a)?.next().is_none(),
-        "cancelled job published files"
-    );
+    let partial_committed = super::audit_partial_commit(&a, &long)?;
     let current = h.renderer_pids()?;
     ensure!(
         !old.iter().any(|pid| current.contains(pid)),
@@ -185,6 +182,7 @@ fn cancel_cloud(h: &Harness, w: &Workload, extra: &[&str]) -> Result<Value> {
     );
     Ok(json!({
         "mode": "cloud_foreground",
+        "partial_committed": partial_committed,
         "cancel_s": cancel_s,
         "resubmit_ms": delay.as_secs_f64() * 1000.0,
         "frames": w.frames,
@@ -278,17 +276,14 @@ fn cancel_inner(h: &Harness, w: &Workload, submitted: &mut Vec<String>) -> Resul
         );
         h.audit(w, out)?;
     }
-    ensure!(
-        !a.exists() || fs::read_dir(&a)?.next().is_none(),
-        "cancelled job published files"
-    );
+    let partial_committed = super::audit_partial_commit(&a, &long)?;
     let current = h.renderer_pids()?;
     ensure!(
         !old.iter().any(|pid| current.contains(pid)),
         "old renderer survived cancel"
     );
     Ok(
-        json!({"resubmit_ms":delay.as_secs_f64()*1000.0,"jobs":[id,second,third],"frames":2*w.frames,"pre_cancel_renderers":old.len()}),
+        json!({"resubmit_ms":delay.as_secs_f64()*1000.0,"jobs":[id,second,third],"frames":2*w.frames,"partial_committed":partial_committed,"pre_cancel_renderers":old.len()}),
     )
 }
 

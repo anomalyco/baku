@@ -55,10 +55,22 @@ struct QueuedPacket {
     payload: Vec<u8>,
 }
 
+#[derive(Default)]
+struct Faults {
+    /// Drop rate in parts per thousand (0..=1000).
+    loss_permille: AtomicU64,
+    /// Maximum added one-way jitter in microseconds.
+    jitter_us: AtomicU64,
+    /// When true, drop 100% of packets in both directions (link cut).
+    cut: AtomicBool,
+    dropped: AtomicU64,
+}
+
 pub struct UdpDelayProxy {
     listen_addr: SocketAddr,
     upstream_ports: [u16; UPSTREAM_SLOTS],
     stop: Arc<AtomicBool>,
+    faults: Arc<Faults>,
     packets_up: Arc<AtomicU64>,
     packets_down: Arc<AtomicU64>,
     bytes_up: Arc<AtomicU64>,
@@ -94,12 +106,14 @@ impl UdpDelayProxy {
         }
 
         let stop = Arc::new(AtomicBool::new(false));
+        let faults = Arc::new(Faults::default());
         let packets_up = Arc::new(AtomicU64::new(0));
         let packets_down = Arc::new(AtomicU64::new(0));
         let bytes_up = Arc::new(AtomicU64::new(0));
         let bytes_down = Arc::new(AtomicU64::new(0));
 
         let stop_bg = Arc::clone(&stop);
+        let faults_bg = Arc::clone(&faults);
         let p_up = Arc::clone(&packets_up);
         let p_down = Arc::clone(&packets_down);
         let b_up = Arc::clone(&bytes_up);
@@ -114,6 +128,7 @@ impl UdpDelayProxy {
                     one_way_delay,
                     uplink_bytes_per_sec,
                     &stop_bg,
+                    &faults_bg,
                     (&p_up, &p_down, &b_up, &b_down),
                 );
             })
@@ -123,12 +138,32 @@ impl UdpDelayProxy {
             listen_addr,
             upstream_ports,
             stop,
+            faults,
             packets_up,
             packets_down,
             bytes_up,
             bytes_down,
             worker: Some(worker),
         })
+    }
+
+    pub fn set_loss_permille(&self, permille: u64) {
+        self.faults
+            .loss_permille
+            .store(permille.min(1000), Ordering::Release);
+    }
+
+    pub fn set_jitter(&self, max_jitter: Duration) {
+        let us = u64::try_from(max_jitter.as_micros()).unwrap_or(u64::MAX);
+        self.faults.jitter_us.store(us, Ordering::Release);
+    }
+
+    pub fn set_cut(&self, cut: bool) {
+        self.faults.cut.store(cut, Ordering::Release);
+    }
+
+    pub fn packets_dropped(&self) -> u64 {
+        self.faults.dropped.load(Ordering::Acquire)
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -165,12 +200,44 @@ impl Drop for UdpDelayProxy {
     }
 }
 
+fn next_rng(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+fn should_drop(faults: &Faults, rng: &mut u64) -> bool {
+    if faults.cut.load(Ordering::Acquire) {
+        faults.dropped.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    let loss = faults.loss_permille.load(Ordering::Acquire);
+    if loss > 0 && (next_rng(rng) % 1000) < loss {
+        faults.dropped.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
+fn sample_jitter(faults: &Faults, rng: &mut u64) -> Duration {
+    let max_us = faults.jitter_us.load(Ordering::Acquire);
+    if max_us == 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_micros(next_rng(rng) % (max_us + 1))
+    }
+}
+
 fn run_loop(
     front: UdpSocket,
     pool: Vec<UdpSocket>,
     one_way_delay: Duration,
     uplink_bps: Option<u64>,
     stop: &AtomicBool,
+    faults: &Faults,
     counters: (&AtomicU64, &AtomicU64, &AtomicU64, &AtomicU64),
 ) {
     let (packets_up, packets_down, bytes_up, bytes_down) = counters;
@@ -180,6 +247,7 @@ fn run_loop(
     let mut up_queue: VecDeque<QueuedPacket> = VecDeque::new();
     let mut down_queue: VecDeque<QueuedPacket> = VecDeque::new();
     let mut next_uplink_slot = Instant::now();
+    let mut rng = 0x517c_c1b7_2722_0a95u64;
     let mut buf = [0u8; 65536];
 
     while !stop.load(Ordering::Acquire) {
@@ -200,7 +268,10 @@ fn run_loop(
                         }
                     };
                     slot_to_client[slot] = Some(client);
-                    let base_ready = Instant::now() + one_way_delay;
+                    if should_drop(faults, &mut rng) {
+                        continue;
+                    }
+                    let base_ready = Instant::now() + one_way_delay + sample_jitter(faults, &mut rng);
                     let deliver_at = if let Some(rate) = uplink_bps.filter(|&r| r > 0) {
                         let serial_ns = ((len as u128) * 1_000_000_000u128) / u128::from(rate);
                         let serial =
@@ -233,8 +304,13 @@ fn run_loop(
                     Ok(len) => {
                         did_work = true;
                         if let Some(client) = slot_to_client[slot] {
+                            if should_drop(faults, &mut rng) {
+                                continue;
+                            }
                             down_queue.push_back(QueuedPacket {
-                                deliver_at: Instant::now() + one_way_delay,
+                                deliver_at: Instant::now()
+                                    + one_way_delay
+                                    + sample_jitter(faults, &mut rng),
                                 slot,
                                 client,
                                 payload: buf[..len].to_vec(),

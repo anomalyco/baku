@@ -168,7 +168,9 @@ impl Members {
                 });
             }
             if p.state != "idle" {
-                let reason = if matches!(p.state, "rendering" | "staging" | "warming" | "yielded") {
+                let reason = if matches!(p.state, "rendering" | "staging" | "warming" | "yielded")
+                    || ba_protocol::farm::remote_run::RemoteRunStage::is_active_worker_state(p.state)
+                {
                     "worker_busy"
                 } else {
                     "worker_unavailable"
@@ -544,6 +546,7 @@ impl Home {
             // receipts or rendering rebound work before advertising Ready.
             Some(p) if p.conn.open() => {
                 if matches!(p.state, "staging" | "reserved")
+                    || ba_protocol::farm::remote_run::RemoteRunStage::is_active_worker_state(p.state)
                     || p.outbox_frames != 0
                     || s.assignments().contains_key(&p.owner)
                 {

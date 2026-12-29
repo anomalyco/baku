@@ -945,6 +945,13 @@ impl<R: Renderer> Worker<R> {
                 cluster_id: locality.cluster_id,
             })
             .await?;
+            let stats = self.cache.stats().await;
+            link.send(Message::Cache {
+                offer: [0; 16],
+                used: stats.bytes,
+                budget: stats.budget,
+            })
+            .await?;
         }
         {
             let home_addr = self
@@ -3728,6 +3735,15 @@ impl<R: Renderer> Worker<R> {
                 percentage: out.meta.percentage.max(1),
                 samples: out.meta.samples.max(1),
             };
+            let indexing = ba_protocol::farm::remote_run::RemoteRunStage::IndexingCas;
+            self.status.lock().unwrap().state = indexing.worker_state();
+            link.send(Message::Progress {
+                attempt: offer,
+                stage: indexing.code(),
+                ordinal: 0,
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            })
+            .await?;
             let sealed_path = out.sealed_scene_path.clone();
             let mmap = await_staging_step(
                 link,
@@ -4225,6 +4241,11 @@ impl<R: Renderer> Worker<R> {
                     last_elapsed = elapsed;
                     if stage != current_stage {
                         current_stage = stage;
+                        if let Some(st) =
+                            ba_protocol::farm::remote_run::RemoteRunStage::from_code(stage)
+                        {
+                            self.status.lock().unwrap().state = st.worker_state();
+                        }
                         link.send(Message::Progress {
                             attempt: offer,
                             stage: current_stage,
@@ -4270,6 +4291,15 @@ impl<R: Renderer> Worker<R> {
                 Err(err) => RemoteRunResult::Err(err),
             },
         };
+        if crate::wire::metered(link.conn.alpn()) {
+            let stats = self.cache.stats().await;
+            link.send(Message::Cache {
+                offer,
+                used: stats.bytes,
+                budget: stats.budget,
+            })
+            .await?;
+        }
         self.send_remote_result(link, run, offer, result).await?;
         Ok(())
     }

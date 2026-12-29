@@ -504,6 +504,9 @@ pub(crate) fn peer_state_from_str(state: &str, quarantined: bool) -> u32 {
     match state {
         "idle" | "reserved" => BA_FARM_PEER_IDLE,
         "rendering" | "busy" | "staging" | "calibrating" => BA_FARM_PEER_BUSY,
+        s if ba_protocol::farm::remote_run::RemoteRunStage::is_active_worker_state(s) => {
+            BA_FARM_PEER_BUSY
+        }
         "offline" | "disconnected" => BA_FARM_PEER_OFFLINE,
         "failed" | "unavailable" | "quarantined" => BA_FARM_PEER_QUARANTINED,
         "warming" | "pending" => BA_FARM_PEER_WARMING,
