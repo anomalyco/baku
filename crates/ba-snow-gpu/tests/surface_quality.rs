@@ -625,3 +625,103 @@ fn steep_bank_holds_snow_smoothly_with_configured_slope_limit() {
         "unexpected steep bank depth: {max_over}"
     );
 }
+
+#[test]
+fn damaged_thin_flaps_and_sparse_bridges_are_pruned_while_intact_and_bulk_survive() {
+    if !gpu() {
+        return;
+    }
+    let cell = 0.02f32;
+    let sp = cell * 0.5;
+    let mk_solver = || {
+        SnowSolver::new(SnowConfig {
+            cell,
+            min: [-0.4, -0.4, -0.4],
+            max: [0.4, 0.4, 0.4],
+            ..Default::default()
+        })
+        .expect("solver")
+    };
+    let pt = |x: f32, y: f32, z: f32, damage: f32| ba_snow_gpu::SnowParticle {
+        position: [x, y, z],
+        fill: 1.0,
+        velocity: [0.0; 3],
+        material: 0,
+        compaction: 0.0,
+        damage,
+        overburden: 0.0,
+        reserved: 0,
+    };
+
+    // 1. Two sparse damaged particles at +-0.5 cells must not centroid-bridge
+    //    into a phantom surface lobe.
+    let mut s = mk_solver();
+    s.add(&[pt(-0.5 * cell, 0.0, 0.0, 0.95), pt(0.5 * cell, 0.0, 0.0, 0.95)], false)
+        .expect("add bridge pair");
+    let m = s.mesh().expect("mesh bridge pair");
+    assert!(
+        m.indices.is_empty(),
+        "sparse damaged pair bridged into {} tris",
+        m.indices.len() / 3
+    );
+
+    // 2. A single-layer heavily damaged sheared film must be pruned so it
+    //    cannot form torn
+    //    Swiss-cheese flaps. A full 2-layer (min_sheet = 2 * spacing = 1 cell)
+    //    intact sheet (matching feathered cover skirts) must survive.
+    let mut thin_dmg = Vec::new();
+    let mut thin_intact = Vec::new();
+    for iy in -6..6 {
+        for ix in -6..6 {
+            let x = (ix as f32 + 0.5) * sp;
+            let y = (iy as f32 + 0.5) * sp;
+            thin_dmg.push(pt(x, y, 0.5 * sp, 0.95));
+            thin_intact.push(pt(x, y, 0.5 * sp, 0.0));
+            thin_intact.push(pt(x, y, 1.5 * sp, 0.0));
+        }
+    }
+    let mut s = mk_solver();
+    s.add(&thin_dmg, false).expect("add thin damaged sheet");
+    let m = s.mesh().expect("mesh thin damaged sheet");
+    assert!(
+        m.indices.is_empty(),
+        "1-cell damaged sheet left {} tris",
+        m.indices.len() / 3
+    );
+
+    // 3. The identical 1-cell-thick sheet when intact (e.g. a feathered cover
+    //    skirt) must survive as a closed, non-degenerate mesh.
+    let mut s = mk_solver();
+    s.add(&thin_intact, false).expect("add thin intact sheet");
+    let m = s.mesh().expect("mesh thin intact sheet");
+    assert_closed_non_degenerate(&m, "thin_intact_sheet");
+    assert!(
+        m.indices.len() >= 300,
+        "intact 1-cell sheet eroded unexpectedly: {} tris",
+        m.indices.len() / 3
+    );
+
+    // 4. A coherent 3-cell-thick (6-layer) damaged clod must survive cleanly.
+    let mut clod = Vec::new();
+    for iz in -3..3 {
+        for iy in -3..3 {
+            for ix in -3..3 {
+                clod.push(pt(
+                    (ix as f32 + 0.5) * sp,
+                    (iy as f32 + 0.5) * sp,
+                    (iz as f32 + 0.5) * sp,
+                    0.95,
+                ));
+            }
+        }
+    }
+    let mut s = mk_solver();
+    s.add(&clod, false).expect("add damaged clod");
+    let m = s.mesh().expect("mesh damaged clod");
+    assert_closed_non_degenerate(&m, "damaged_3cell_clod");
+    assert!(
+        m.indices.len() >= 120,
+        "3-cell damaged clod vanished: {} tris",
+        m.indices.len() / 3
+    );
+}

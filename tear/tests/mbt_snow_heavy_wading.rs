@@ -971,6 +971,100 @@ fn luma(pixel: &image::Rgb<u8>) -> f64 {
         / 255.0
 }
 
+fn assert_no_torn_low_coverage_flaps(frame: &SnowFrame, cell: f32) {
+    let m = &frame.mesh;
+    let lifted_z = SNOW_TOP + 1.5 * cell;
+    // Exposure = 1 - near / 24 within r = 1.2 cells; > 0.75 means fewer than 6
+    // supporting particles (isolated sheared wisp rather than a vertex spanning
+    // a B18-closed 1-cell pinhole in a coherent mound).
+    let high_exp_lifted = m
+        .positions
+        .iter()
+        .zip(&m.surface)
+        .filter(|(p, sf)| p[2] > lifted_z && sf[1] > 0.25 && sf[3] > 0.75)
+        .count();
+    assert_eq!(
+        high_exp_lifted, 0,
+        "frame {}: found {high_exp_lifted} sparse high-exposure damaged vertices clinging above z={lifted_z:.3}",
+        frame.frame
+    );
+
+    let nv = m.positions.len();
+    let nt = m.indices.len() / 3;
+    let mut v2t: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    for t in 0..nt {
+        for k in 0..3 {
+            v2t[m.indices[3 * t + k] as usize].push(t);
+        }
+    }
+    let mut vis = vec![false; nt];
+    let mut stack = Vec::new();
+    let mut comps = Vec::new();
+    for t0 in 0..nt {
+        if vis[t0] {
+            continue;
+        }
+        vis[t0] = true;
+        stack.push(t0);
+        let mut tris = 0usize;
+        let mut vol6 = 0.0_f64;
+        let mut area = 0.0_f64;
+        let mut z_sum = 0.0_f64;
+        while let Some(t) = stack.pop() {
+            tris += 1;
+            let idx = [m.indices[3 * t], m.indices[3 * t + 1], m.indices[3 * t + 2]];
+            let p0 = Vec3::from(m.positions[idx[0] as usize]);
+            let p1 = Vec3::from(m.positions[idx[1] as usize]);
+            let p2 = Vec3::from(m.positions[idx[2] as usize]);
+            area += 0.5 * (p1 - p0).cross(p2 - p0).length() as f64;
+            vol6 += p0.as_dvec3().dot(p1.as_dvec3().cross(p2.as_dvec3()));
+            z_sum += ((p0.z + p1.z + p2.z) / 3.0) as f64;
+            for &vi in &idx {
+                for &nt2 in &v2t[vi as usize] {
+                    if !vis[nt2] {
+                        vis[nt2] = true;
+                        stack.push(nt2);
+                    }
+                }
+            }
+        }
+        let thick_cells = if area > 1e-12 {
+            (2.0 * (vol6 / 6.0).abs() / area) / cell as f64
+        } else {
+            0.0
+        };
+        comps.push((tris, thick_cells, z_sum / tris.max(1) as f64));
+    }
+    comps.sort_by(|a, b| b.0.cmp(&a.0));
+    // For a flat sheet 2V/A equals thickness t, whereas for a solid sphere of
+    // diameter D it equals D/3 (so a 1.5-cell round clod has 2V/A = 0.50 dx).
+    // Flag detached lifted sheets with 2V/A < 0.45 dx.
+    let torn_lifted: Vec<_> = comps
+        .iter()
+        .skip(1)
+        .filter(|&&(tris, thick, mean_z)| tris >= 160 && thick < 0.45 && mean_z > lifted_z as f64)
+        .copied()
+        .collect();
+    assert!(
+        torn_lifted.is_empty(),
+        "frame {}: found detached thin lifted flaps (tris, thick_dx, mean_z): {torn_lifted:?}",
+        frame.frame
+    );
+}
+
+fn lower_half_luma(img: &image::RgbImage) -> f64 {
+    let (w, h) = img.dimensions();
+    let y0 = h / 2;
+    let mut sum = 0.0_f64;
+    let mut n = 0usize;
+    for y in y0..h {
+        for x in 0..w {
+            sum += luma(img.get_pixel(x, y));
+            n += 1;
+        }
+    }
+    sum / n.max(1) as f64
+}
 fn luma_stats(img: &image::RgbImage) -> (f64, f64, f64) {
     let mut sum = 0.0_f64;
     let mut sum2 = 0.0_f64;
@@ -1209,13 +1303,22 @@ fn heavy_layered_snow_wading_48_frames_cling_persist_and_optix_render() {
         let vram = snow.vram_stats();
         let peak_vram = vram.peak;
         assert!(
-            peak_vram < 2 * 1024 * 1024 * 1024,
-            "snow wading peak VRAM {peak_vram} bytes >= 2 GiB"
+            peak_vram <= 96 * 1024 * 1024,
+            "snow wading peak VRAM {:.1} MiB exceeded 96 MiB regression budget",
+            peak_vram as f64 / (1024.0 * 1024.0)
+        );
+        let median_frame_ms = median(&frame_ms);
+        assert!(
+            median_frame_ms <= 30.0,
+            "snow wading median remesh {median_frame_ms:.1} ms exceeded 30 ms regression budget"
         );
 
         let frame36 = retained.get(&36).expect("frame 36 retained");
         let frame48 = retained.get(&48).expect("frame 48 retained");
-        let _frame20 = retained.get(&20).expect("frame 20 retained");
+        let frame20_ref = retained.get(&20).expect("frame 20 retained");
+        for key in [frame20_ref, frame36, frame48] {
+            assert_no_torn_low_coverage_flaps(key, 0.03);
+        }
 
         for &f in &[20u32, 36, 48] {
             let stored = retained.get(&f).expect("stored key frame");
@@ -1551,6 +1654,61 @@ fn heavy_layered_snow_wading_48_frames_cling_persist_and_optix_render() {
         assert!(
             mae > 0.005,
             "inter-frame render MAE {mae:.5} <= 0.005 (no visible wading motion or snow contact)"
+        );
+
+        // Optical invariant on the real OPTIX Snow.Look pipeline: heavily
+        // compacted, fractured, pendular-moist dry snow (S_w = 0.08) stays
+        // bright without gray-goo albedo collapse, while genuinely wet slush
+        // (S_w = 0.75) darkens realistically.
+        let worker = worker.as_ref().unwrap();
+        let mut probe_luma = Vec::new();
+        for (tag, state) in [
+            ("dry_powder", [0.0f32, 0.0, 0.0, 0.0]),
+            ("compacted_dry", [0.75, 0.95, 0.08, 0.0]),
+            ("wet_slush", [0.50, 0.20, 0.75, 0.0]),
+        ] {
+            let mut probe = frame48.clone();
+            probe.mesh.surface.fill(state);
+            let mut eng = NativeEngine::new().expect("probe engine");
+            eng.file_open(&blend_path).expect("open wade.blend");
+            let persisted = read_persisted_sim_sources(&eng)
+                .expect("read BASIMSRC")
+                .expect("BASIMSRC present");
+            let spec = SnowBindSpec {
+                index: 0,
+                target_object: "",
+                fps: 24.0,
+                show_powder_mesh: true,
+                mist_density: 0.0,
+                mist_cell: 0.0,
+                snow_material: "Snow.Look",
+                flake_material: "Snow.Look",
+                powder_material: "Snow.Look",
+                contact_targets: &persisted.snow[0].contact_targets,
+            };
+            apply_snow_frame_to_engine(&mut eng, &spec, &probe, None).expect("apply probe");
+            eng.frame_set(48).expect("frame 48");
+            let pdir = tmp.path().join(format!("optics_{tag}"));
+            fs::create_dir_all(&pdir).expect("create probe dir");
+            export_bsg1_and_check_cling(&mut eng, &pdir, &probe, 48);
+            let (img, _, _) = render_cycles_frame(worker, &pdir, "probe.png");
+            probe_luma.push((tag, lower_half_luma(&img)));
+        }
+        let dry_y = probe_luma[0].1;
+        let packed_y = probe_luma[1].1;
+        let wet_y = probe_luma[2].1;
+        eprintln!(
+            "SNOW_OPTICS_PROBE dry_powder={dry_y:.4} compacted_dry={packed_y:.4} (ratio={:.3}) wet_slush={wet_y:.4} (ratio={:.3})",
+            packed_y / dry_y,
+            wet_y / dry_y
+        );
+        assert!(
+            packed_y >= dry_y * 0.90,
+            "compacted dry snow darkened too much: {packed_y:.4} vs dry {dry_y:.4}"
+        );
+        assert!(
+            wet_y <= dry_y * 0.78,
+            "wet slush did not darken realistically: {wet_y:.4} vs dry {dry_y:.4}"
         );
     }
 }

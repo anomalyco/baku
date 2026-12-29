@@ -474,6 +474,11 @@ BUILD (declare after all solids are keyed; frame n matches film frame n):
     + snow_stain_fac 0..1), snow_wet (0..1 darkening/roughness/coat), snow_grit (0..1 dirt + bump).
     For a separate editable copy with custom grain/sparkle: s.snow_material("Snow", 1.0, 0.03).
     Never hand-write slow un-gated SSS snow shaders from scratch.
+  Rendering & resolution (prevent muddy gray snow):
+    Multi-bounce light: set s.render_settings(baku.RenderSettings { diffuse_bounces: 8, max_bounces: 12 })?
+    (keep diffuse_bounces >= 8, max_bounces >= 10); low counts like 2 starve ~0.95-albedo snow crevices into dark gray mud.
+    Cell resolution: use cell: 0.008..0.014 for close-up wading and footprints (0.006..0.008 for hero macro tracks/treads);
+    coarse cell >= 0.020 produces chunky blobs in close-ups.
   Solved snow renders directly in s.render, render.frame, render.contact_sheet, render.sequence, farm renders, and reopened .blend saves (no per-frame snow_materialize needed). Omit cache for an automatic session .bsnow cache (saved to blendcache_<name>/snow on session.save), or set cache: "path" for an explicit shared folder; leave look alone for the built-in snow shader.
 
 LAYERED DEEP SNOW, POWDER EJECTA & CLOTH/BOOT CLINGING:

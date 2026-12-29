@@ -1891,7 +1891,12 @@ impl SnowSolver {
         self.record(
             &mut encoder,
             "splat",
-            &[("mesh.splat", Mesh(0)), ("mesh.relax", Mesh(0))],
+            &[
+                ("mesh.splat", Mesh(0)),
+                ("mesh.close", Mesh(0)),
+                ("mesh.open", Mesh(0)),
+                ("mesh.relax", Mesh(0)),
+            ],
             0,
         );
         self.record(
@@ -2000,7 +2005,12 @@ impl SnowSolver {
         self.record(
             &mut encoder,
             "splat",
-            &[("mesh.splat", Mesh(0)), ("mesh.relax", Mesh(0))],
+            &[
+                ("mesh.splat", Mesh(0)),
+                ("mesh.close", Mesh(0)),
+                ("mesh.open", Mesh(0)),
+                ("mesh.relax", Mesh(0)),
+            ],
             0,
         );
         self.record(

@@ -1740,7 +1740,7 @@ pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
         b.link_named(stain, "Color", stain_albedo, "Color1")?;
         b.link_named(deep_stain, "Vector", stain_albedo, "Color2")?;
         // Refractive-index-matching clear-water damp undertone from snow_state.b (S_w).
-        let wet_state = b.map_range("LINEAR", true, [0.035, 0.88, 0.0, 1.0], -1500.0, 980.0)?;
+        let wet_state = b.map_range("LINEAR", true, r::WET_STATE_RANGE, -1500.0, 980.0)?;
         b.link_named(separate, "Blue", wet_state, "Value")?;
         let wet_dark_fac = b.map_range("LINEAR", true, [0.0, 0.62, 0.0, 0.88], -1250.0, 980.0)?;
         b.link_named(wet_state, "Result", wet_dark_fac, "Value")?;
@@ -1772,7 +1772,7 @@ pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
         let coarse_strength = b.map_range(
             "LINEAR",
             true,
-            [0.0, 1.0, 0.24 * r::GRAIN, 0.14 * r::GRAIN],
+            [0.0, 1.0, 0.20 * r::GRAIN, 0.12 * r::GRAIN],
             -1300.0,
             20.0,
         )?;
@@ -1782,7 +1782,7 @@ pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
         b.link_named(glaze_inv, "Result", coarse_gated, "Value_001")?;
         let coarse_bump = b.bump(-800.0, 20.0)?;
         b.link_named(coarse_gated, "Value", coarse_bump, "Strength")?;
-        b.scalar(coarse_bump, "Distance", 0.0018)?;
+        b.scalar(coarse_bump, "Distance", 0.0010)?;
         b.link_named(coarse, "Distance", coarse_bump, "Height")?;
         b.link_named(ripple_bump, "Normal", coarse_bump, "Normal")?;
 
@@ -1791,7 +1791,7 @@ pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
         let dry_grain = b.map_range(
             "LINEAR",
             true,
-            [0.0, 1.0, 0.45 * r::GRAIN, 0.28 * r::GRAIN],
+            [0.0, 1.0, 0.28 * r::GRAIN, 0.20 * r::GRAIN],
             -1300.0,
             -180.0,
         )?;
@@ -1799,7 +1799,7 @@ pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
         let wet_grain = b.map_range(
             "LINEAR",
             true,
-            [0.04, 0.55, 0.0, 0.90 * r::GRAIN],
+            [0.04, 0.55, 0.0, 0.65 * r::GRAIN],
             -1300.0,
             -300.0,
         )?;
@@ -1812,7 +1812,7 @@ pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
         b.link_named(glaze_inv, "Result", grain_gated, "Value_001")?;
         let grain_bump = b.bump(-660.0, -180.0)?;
         b.link_named(grain_gated, "Value", grain_bump, "Strength")?;
-        b.scalar(grain_bump, "Distance", 0.0016)?;
+        b.scalar(grain_bump, "Distance", 0.00055)?;
         b.link_named(grain_vor, "Distance", grain_bump, "Height")?;
         b.link_named(coarse_bump, "Normal", grain_bump, "Normal")?;
 

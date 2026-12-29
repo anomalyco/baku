@@ -501,20 +501,22 @@ priv fn build_snow_look(s: Scene, opts: SnowLookOptions) -> Mat needs { Baku } f
     let pos = g.geometry()?
     let pack_attr = g.attribute("snow_pack")?.vec("missing", [0.0, 0.0, 0.0])?.float("missing_alpha", 0.0)?
     let pack_base = g.math("maximum")?.input("value1", rgb, "r")?.input("value2", pack_attr, "fac")?
-    let packed = g.map_range(0.03, 0.45, 0.0, 1.0, true)?.input("value", pack_base, "value")?
+    let packed = g.map_range(0.05, 0.75, 0.0, 1.0, true)?.input("value", pack_base, "value")?
 
     let tint = g.color_ramp([
-        RampStop { pos: 0.0, color: [0.97 * tr, 0.985 * tg, 1.0 * tb, 1.0] },
-        RampStop { pos: 0.45, color: [0.86 * tr, 0.92 * tg, 0.98 * tb, 1.0] },
-        RampStop { pos: 1.0, color: [0.66 * tr, 0.77 * tg, 0.91 * tb, 1.0] },
+        RampStop { pos: 0.0, color: [0.97 * tr, 0.985 * tg, 0.995 * tb, 1.0] },
+        RampStop { pos: 0.45, color: [0.945 * tr, 0.97 * tg, 0.99 * tb, 1.0] },
+        RampStop { pos: 1.0, color: [0.90 * tr, 0.945 * tg, 0.98 * tb, 1.0] },
     ])?.input("fac", packed, "result")?
     let patch = g.noise(3.0, 4.0, 0.55)?.input("vector", pos, "position")?
-    let mottled = g.map_range(0.3, 0.7, 0.95, 1.0, true)?.input("value", patch, "fac")?
+    let mottled = g.map_range(0.3, 0.7, 0.97, 1.0, true)?.input("value", patch, "fac")?
     let tinted = g.vector_math("scale")?.input("vector1", tint, "color")?.input("scale", mottled, "result")?
 
     // Clods, wind-sculpted crust ripples, coarse and fine grain, crystals.
-    let clod = g.noise(55.0 * gscale, 5.0, 0.62)?.input("vector", pos, "position")?
-    let fine = g.noise(420.0 * gscale, 6.0, 0.78)?.input("vector", pos, "position")?
+    // Bump strengths stay clamped to <= 1.0 because Cycles does not clamp bump
+    // strength above 1.0 and would extrapolate normals below the horizon.
+    let clod = g.noise(55.0 * gscale, 3.0, 0.5)?.input("vector", pos, "position")?
+    let fine = g.noise(420.0 * gscale, 5.0, 0.7)?.input("vector", pos, "position")?
     let ripple_pos = g.vector_math("multiply")?.input("vector1", pos, "position")?.vec("vector2", [1.0, 2.4, 1.0])?
     let ripple = g.noise(11.0 * gscale, 4.0, 0.55)?.input("vector", ripple_pos, "vector")?
     let clod_off = g.vector_math("scale")?.input("vector1", clod, "color")?.float("scale", 0.004)?
@@ -522,17 +524,19 @@ priv fn build_snow_look(s: Scene, opts: SnowLookOptions) -> Mat needs { Baku } f
     let coarse_vor = g.voronoi(320.0 * gscale, "f1")?.input("vector", coarse_pos, "vector")?
     let slush_noise = g.noise(145.0 * gscale, 10.0, 0.82)?.input("vector", pos, "position")?
     let grain_vor = g.voronoi(900.0 * gscale, "f1")?.input("vector", pos, "position")?
-    let micro_coarse = g.map_range(0.05, 0.55, 0.78, 1.0, true)?.input("value", coarse_vor, "distance")?
-    let micro_grain = g.map_range(0.05, 0.48, 0.86, 1.0, true)?.input("value", grain_vor, "distance")?
-    let micro_ao = g.math("multiply")?.input("value1", micro_coarse, "result")?.input("value2", micro_grain, "result")?
-    let color = g.vector_math("scale")?.input("vector1", tinted, "vector")?.input("scale", micro_ao, "value")?
-    let torn = g.map_range(0.15, 0.85, 0.55 * grain, 1.35 * grain, true)?.input("value", rgb, "g")?
-    let rasp = g.map_range(0.15, 0.85, 0.75 * grain, 1.15 * grain, true)?.input("value", rgb, "g")?
-    let b1 = g.bump(1.0, 0.0065)?.input("strength", torn, "result")?.input("height", clod, "fac")?
-    let b2 = g.bump(1.0, 0.0028)?.input("strength", rasp, "result")?.input("height", fine, "fac")?.input("normal", b1, "normal")?
+    let grain_ao = g.map_range(0.05, 0.75, 1.0, 0.975, true)?.input("value", coarse_vor, "distance")?
+    let color = g.vector_math("scale")?.input("vector1", tinted, "vector")?.input("scale", grain_ao, "result")?
+    let clod_lo = if 0.35 * grain > 1.0 { 1.0 } else { 0.35 * grain }
+    let clod_hi = if 0.72 * grain > 1.0 { 1.0 } else { 0.72 * grain }
+    let fine_lo = if 0.35 * grain > 1.0 { 1.0 } else { 0.35 * grain }
+    let fine_hi = if 0.60 * grain > 1.0 { 1.0 } else { 0.60 * grain }
+    let torn = g.map_range(0.15, 0.85, clod_lo, clod_hi, true)?.input("value", rgb, "g")?
+    let rasp = g.map_range(0.15, 0.85, fine_lo, fine_hi, true)?.input("value", rgb, "g")?
+    let b1 = g.bump(1.0, 0.005)?.input("strength", torn, "result")?.input("height", clod, "fac")?
+    let b2 = g.bump(1.0, 0.0012)?.input("strength", rasp, "result")?.input("height", fine, "fac")?.input("normal", b1, "normal")?
 
-    let rough = g.map_range(0.0, 1.0, 0.86 * rscale, 0.56 * rscale, true)?.input("value", packed, "result")?
-    let depth = g.map_range(0.0, 1.0, 0.009 * dscale, 0.002 * dscale, true)?.input("value", packed, "result")?
+    let rough = g.map_range(0.0, 1.0, 0.86 * rscale, 0.72 * rscale, true)?.input("value", packed, "result")?
+    let depth = g.map_range(0.0, 1.0, 0.008 * dscale, 0.002 * dscale, true)?.input("value", packed, "result")?
     // Multi-phase porous snow / wet-snow / stained-slush / refrozen-glaze optics.
     // All missing attributes default to 0 (and stain alpha is gated by length(color))
     // so ordinary static meshes always render as bright crisp white dry snow.
@@ -556,10 +560,10 @@ priv fn build_snow_look(s: Scene, opts: SnowLookOptions) -> Mat needs { Baku } f
     let slush_jitter = g.map_range(0.28, 0.72, -0.11, 0.11, true)?.input("value", slush_noise, "fac")?
     let total_jitter = g.math("add")?.input("value1", grain_jitter, "result")?.input("value2", slush_jitter, "result")?
 
-    let wet_state = g.map_range(0.035, 0.88, 0.0, 1.0, true)?.input("value", rgb, "b")?
+    let wet_state = g.map_range(0.10, 0.88, 0.0, 1.0, true)?.input("value", rgb, "b")?
     let wet_base = g.math("maximum")?.input("value1", wet_state, "result")?.input("value2", wet_extra, "result")?
     let wet_raw = g.math("add")?.input("value1", wet_base, "value")?.input("value2", total_jitter, "value")?
-    let wet_gate = g.map_range(0.01, 0.10, 0.0, 1.0, true)?.input("value", wet_base, "value")?
+    let wet_gate = g.map_range(0.02, 0.14, 0.0, 1.0, true)?.input("value", wet_base, "value")?
     let wet_eff = g.math("multiply")?.input("value1", wet_raw, "value")?.input("value2", wet_gate, "result")?
 
     let stain_raw = g.math("add")?.input("value1", stain_safe, "value")?.input("value2", total_jitter, "value")?
@@ -568,19 +572,26 @@ priv fn build_snow_look(s: Scene, opts: SnowLookOptions) -> Mat needs { Baku } f
     let wet_or_stain = g.math("maximum")?.input("value1", wet_eff, "value")?.input("value2", stain_eff, "value")?
 
     let compacted = g.math("maximum")?.input("value1", packed, "result")?.input("value2", wet_or_stain, "value")?
-    let ripple_str = g.map_range(0.0, 1.0, 0.28 * grain, 0.10 * grain, true)?.input("value", compacted, "value")?
+    let rip_lo = if 0.28 * grain > 1.0 { 1.0 } else { 0.28 * grain }
+    let rip_hi = if 0.10 * grain > 1.0 { 1.0 } else { 0.10 * grain }
+    let ripple_str = g.map_range(0.0, 1.0, rip_lo, rip_hi, true)?.input("value", compacted, "value")?
     let b_ripple = g.bump(1.0, 0.006)?.input("strength", ripple_str, "result")?.input("height", ripple, "fac")?.input("normal", b2, "normal")?
-    let coarse_raw = g.map_range(0.0, 1.0, 0.24 * grain, 0.14 * grain, true)?.input("value", packed, "result")?
+    let crs_lo = if 0.20 * grain > 1.0 { 1.0 } else { 0.20 * grain }
+    let crs_hi = if 0.12 * grain > 1.0 { 1.0 } else { 0.12 * grain }
+    let coarse_raw = g.map_range(0.0, 1.0, crs_lo, crs_hi, true)?.input("value", packed, "result")?
     let coarse_str = g.math("multiply")?.input("value1", coarse_raw, "result")?.input("value2", glaze_inv, "result")?
-    let b_coarse = g.bump(1.0, 0.0018)?.input("strength", coarse_str, "value")?.input("height", coarse_vor, "distance")?.input("normal", b_ripple, "normal")?
-    let dry_grain_str = g.map_range(0.0, 1.0, 0.45 * grain, 0.28 * grain, true)?.input("value", packed, "result")?
-    let wet_grain_str = g.map_range(0.04, 0.55, 0.0, 0.90 * grain, true)?.input("value", wet_or_stain, "value")?
+    let b_coarse = g.bump(1.0, 0.0010)?.input("strength", coarse_str, "value")?.input("height", coarse_vor, "distance")?.input("normal", b_ripple, "normal")?
+    let dg_lo = if 0.28 * grain > 1.0 { 1.0 } else { 0.28 * grain }
+    let dg_hi = if 0.20 * grain > 1.0 { 1.0 } else { 0.20 * grain }
+    let wg_hi = if 0.65 * grain > 1.0 { 1.0 } else { 0.65 * grain }
+    let dry_grain_str = g.map_range(0.0, 1.0, dg_lo, dg_hi, true)?.input("value", packed, "result")?
+    let wet_grain_str = g.map_range(0.04, 0.55, 0.0, wg_hi, true)?.input("value", wet_or_stain, "value")?
     let grain_bump_max = g.math("maximum")?.input("value1", dry_grain_str, "result")?.input("value2", wet_grain_str, "result")?
     let grain_bump_str = g.math("multiply")?.input("value1", grain_bump_max, "value")?.input("value2", glaze_inv, "result")?
-    let b3 = g.bump(1.0, 0.0016)?.input("strength", grain_bump_str, "value")?.input("height", grain_vor, "distance")?.input("normal", b_coarse, "normal")?
-    let pit_bump_raw = g.map_range(0.05, 0.60, 0.0, 1.15, true)?.input("value", wet_or_stain, "value")?
+    let b3 = g.bump(1.0, 0.00055)?.input("strength", grain_bump_str, "value")?.input("height", grain_vor, "distance")?.input("normal", b_coarse, "normal")?
+    let pit_bump_raw = g.map_range(0.05, 0.60, 0.0, 0.75, true)?.input("value", wet_or_stain, "value")?
     let pit_bump_str = g.math("multiply")?.input("value1", pit_bump_raw, "result")?.input("value2", glaze_inv, "result")?
-    let b4 = g.bump(1.0, 0.0075)?.input("strength", pit_bump_str, "value")?.input("height", slush_noise, "fac")?.input("normal", b3, "normal")?
+    let b4 = g.bump(1.0, 0.0030)?.input("strength", pit_bump_str, "value")?.input("height", slush_noise, "fac")?.input("normal", b3, "normal")?
     let grit_bump_str = g.map_range(0.0, 1.0, 0.0, 0.95, true)?.input("value", grit, "result")?
     let b5 = g.bump(1.0, 0.0045)?.input("strength", grit_bump_str, "result")?.input("height", grain_vor, "distance")?.input("normal", b4, "normal")?
     let coat_bump_str = g.map_range(0.0, 1.0, 0.90, 0.0, true)?.input("value", glaze_sep, "r")?
@@ -629,10 +640,13 @@ priv fn build_snow_look(s: Scene, opts: SnowLookOptions) -> Mat needs { Baku } f
     let stain_sss_scaled = g.vector_math("scale")?.input("vector1", stain, "color")?.float("scale", 2.2)?
     let stain_sss = g.vector_math("add")?.input("vector1", stain_sss_scaled, "vector")?.vec("vector2", [0.02, 0.02, 0.02])?
     let sss_fac = g.map_range(0.01, 0.25, 0.0, 1.0, true)?.input("value", stain_safe, "value")?
-    let final_sss = g.mix_color("mix", 0.0)?.input("fac", sss_fac, "result")?.vec("a", [0.48, 0.74, 1.0])?.input("b", stain_sss, "vector")?
+    let final_sss = g.mix_color("mix", 0.0)?.input("fac", sss_fac, "result")?.vec("a", [0.88, 0.95, 1.0])?.input("b", stain_sss, "vector")?
     let surface_mask = g.math("maximum")?.input("value1", wet_or_stain, "value")?.input("value2", grit, "result")?
     let lp = g.light_path()?
-    let sss_weight = g.map_range(0.0, 0.85, 0.28, 0.10, true)?.input("value", surface_mask, "value")?
+    let wet_sss_damp = g.map_range(0.0, 0.85, 0.0, 0.75, true)?.input("value", surface_mask, "value")?
+    let thin_sss_damp = g.map_range(0.18, 0.55, 0.0, 1.0, true)?.input("value", state, "alpha")?
+    let sss_damp = g.math("maximum")?.input("value1", wet_sss_damp, "result")?.input("value2", thin_sss_damp, "result")?
+    let sss_weight = g.map_range(0.0, 1.0, 0.85, 0.0, true)?.input("value", sss_damp, "value")?
     let sss_gated = g.math("multiply")?.input("value1", sss_weight, "result")?.input("value2", lp, "is_camera_ray")?
     let depth_scale = g.map_range(0.05, 0.65, 1.0, 0.14, true)?.input("value", surface_mask, "value")?
     let final_depth = g.math("multiply")?.input("value1", depth, "result")?.input("value2", depth_scale, "result")?
@@ -644,7 +658,7 @@ priv fn build_snow_look(s: Scene, opts: SnowLookOptions) -> Mat needs { Baku } f
         .float("coat_ior", 1.333)?
         .float("diffuse_roughness", 0.75)?
         .float("subsurface_ior", 1.31)?
-        .float("subsurface_anisotropy", 0.65)?
+        .float("subsurface_anisotropy", 0.0)?
         .float("sheen_roughness", 0.65)?
         .vec("sheen_tint", [0.96, 0.98, 1.0])?
         .input("sheen_weight", sheen_weight, "result")?
