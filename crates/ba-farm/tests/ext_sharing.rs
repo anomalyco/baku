@@ -733,6 +733,19 @@ library = "private_rig"
 
 #[test]
 fn public_http_release_from_provenance_and_toml_config_resolves_automatically() -> Result<()> {
+    const CHILD_ENV: &str = "BA_TEST_EXT_PUBLIC_HTTP_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg("public_http_release_from_provenance_and_toml_config_resolves_automatically")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .env("BAKU_EXT_ALLOW_LOOPBACK", "1")
+            .status()?;
+        assert!(status.success(), "child test process failed: {status}");
+        return Ok(());
+    }
+
     let dir = tempfile::tempdir()?;
     let src_dir = dir.path().join("pub_ext");
     std::fs::create_dir_all(src_dir.join("assets"))?;

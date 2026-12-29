@@ -505,9 +505,10 @@ fn worker_forward_session(
         staged.as_file_mut().flush()?;
     }
 
-    // Pack any locally resolvable required native v2 extensions so Home can
+    // Pack only locally resolvable required native v2 extensions so Home can
     // distribute them via single-upload + P2P even if Home lacks the peer's
-    // local extension directory.
+    // local extension directory. URL extension sources stay in
+    // spec.extensions.sources as tiny specs and are never fetched here.
     let mut ext_bundles = Vec::new();
     if !spec.extensions.required.is_empty() && !spec.extensions.bake_actors {
         let target = std::env::var("BAKU_CLOUD_TARGET")
@@ -524,11 +525,11 @@ fn worker_forward_session(
             extra_sources: spec.extensions.sources.clone(),
             ..Default::default()
         };
-        if let Ok(mut resolved) =
-            ba_farm::ext::resolve_for_targets(&spec.extensions.required, &[caps], &opts)
-            && let Some(list) = resolved.pop()
+        if let Ok(mut plans) =
+            ba_farm::ext::resolve_plan_for_targets(&spec.extensions.required, &[caps], &opts)
+            && let Some(plan) = plans.pop()
         {
-            for bundle in list {
+            for bundle in plan.local_bundles {
                 ext_bundles.push(SubmitExtBundle {
                     id: bundle.id.clone(),
                     target: bundle.target.clone(),

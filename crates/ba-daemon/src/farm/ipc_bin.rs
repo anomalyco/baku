@@ -1057,13 +1057,13 @@ pub(super) fn handle_worker_forward_bfi1(
                     extra_sources: req.spec.extensions.sources.clone(),
                     ..Default::default()
                 };
-                if let Ok(mut resolved) = ba_farm::ext::resolve_for_targets(
+                if let Ok(mut plans) = ba_farm::ext::resolve_plan_for_targets(
                     &req.spec.extensions.required,
                     &[caps],
                     &opts,
-                ) && let Some(list) = resolved.pop()
+                ) && let Some(plan) = plans.pop()
                 {
-                    for b in list {
+                    for b in plan.local_bundles {
                         ext_bundles.push(SubmitExtBundle {
                             id: b.id.clone(),
                             target: b.target.clone(),

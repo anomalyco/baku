@@ -1125,8 +1125,22 @@ pub fn pack_input_bundle(input: PackInput<'_>) -> Result<PackedInputSummary, Com
             });
         }
     }
+    // Explicit `@source` overrides must stay source-tagged and not be shadowed
+    // by a locally installed target binary discovered during session augmentation.
+    let source_tagged: BTreeSet<&str> = spec
+        .extensions
+        .sources
+        .iter()
+        .filter(|s| s.target.as_deref() == Some("source"))
+        .map(|s| s.id.as_str())
+        .collect();
+    let augment_required: Vec<ExtRequirement> = required
+        .iter()
+        .filter(|r| !source_tagged.contains(r.id.as_str()))
+        .cloned()
+        .collect();
     let sources = crate::handlers::render::farm::augment_ext_sources_from_session(
-        &required,
+        &augment_required,
         &spec.extensions.sources,
         Some(root.as_path()),
     );

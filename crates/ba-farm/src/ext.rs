@@ -20,14 +20,19 @@ pub use ba_protocol::farm::ext::{
     MissingExt, find_blood_binary, format_missing_error, format_missing_hint, host_target_triple,
     is_blood_available,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
+    net::{IpAddr, ToSocketAddrs},
     ops::Range,
     path::{Component, Path, PathBuf},
     process::Command,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -41,6 +46,434 @@ const ENVELOPE_VERSION: u32 = 1;
 
 /// Optional base URL for a public/studio extension registry.
 pub const ENV_EXT_REGISTRY_URL: &str = "BAKU_EXT_REGISTRY_URL";
+
+/// Set to `1` or `true` to permit loopback extension fetch URLs (tests).
+pub const ENV_EXT_ALLOW_LOOPBACK: &str = "BAKU_EXT_ALLOW_LOOPBACK";
+
+static HOME_EXT_HTTP_FETCH_COUNT: AtomicU64 = AtomicU64::new(0);
+static WORKER_EXT_HTTP_FETCH_COUNT: AtomicU64 = AtomicU64::new(0);
+static BLOOD_COMPILE_COUNT: AtomicU64 = AtomicU64::new(0);
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Always-on telemetry: actual HTTP GET requests sent by extension resolution.
+pub fn ext_http_fetch_counts() -> (u64, u64) {
+    (
+        HOME_EXT_HTTP_FETCH_COUNT.load(Ordering::Relaxed),
+        WORKER_EXT_HTTP_FETCH_COUNT.load(Ordering::Relaxed),
+    )
+}
+
+/// Always-on telemetry: number of `blood build` invocations.
+pub fn blood_compile_count() -> u64 {
+    BLOOD_COMPILE_COUNT.load(Ordering::Relaxed)
+}
+
+/// Whether loopback extension fetch targets are permitted by the environment.
+pub fn env_allow_loopback() -> bool {
+    std::env::var(ENV_EXT_ALLOW_LOOPBACK)
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Optional content digests pinned for a downloaded extension artifact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpectedDigest {
+    pub sha256: Option<Hash>,
+    pub blake3: Option<Hash>,
+}
+
+fn decode_integrity_hash(name: &str, value: &str, raw: &str) -> Result<Hash> {
+    if value.len() != 64 {
+        bail!("invalid {name} integrity pin '{value}' in '{raw}': expected 64 hex characters");
+    }
+    let bytes = hex::decode(value)
+        .with_context(|| format!("invalid {name} hex integrity pin '{value}' in '{raw}'"))?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid {name} integrity pin length in '{raw}'"))
+}
+
+/// Split `url#fragment` integrity parameters from an extension URL.
+pub fn parse_url_integrity(raw: &str) -> Result<(&str, ExpectedDigest)> {
+    let Some((url, fragment)) = raw.split_once('#') else {
+        return Ok((raw, ExpectedDigest::default()));
+    };
+    let mut digest = ExpectedDigest::default();
+    for part in fragment.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        if part == "sha256" || part == "blake3" {
+            bail!("integrity fragment parameter '{part}' is missing '=<64 hex chars>' in '{raw}'");
+        }
+        if let Some(value) = part.strip_prefix("sha256=") {
+            if digest.sha256.is_some() {
+                bail!("duplicate sha256 integrity pin in '{raw}'");
+            }
+            digest.sha256 = Some(decode_integrity_hash("sha256", value, raw)?);
+        } else if let Some(value) = part.strip_prefix("blake3=") {
+            if digest.blake3.is_some() {
+                bail!("duplicate blake3 integrity pin in '{raw}'");
+            }
+            digest.blake3 = Some(decode_integrity_hash("blake3", value, raw)?);
+        }
+    }
+    Ok((url, digest))
+}
+
+fn merge_expected(a: ExpectedDigest, b: ExpectedDigest, label: &str) -> Result<ExpectedDigest> {
+    let merge = |name: &str, x: Option<Hash>, y: Option<Hash>| -> Result<Option<Hash>> {
+        match (x, y) {
+            (Some(x), Some(y)) if x != y => bail!(
+                "{label}: conflicting {name} integrity pins: {} vs {}",
+                hex::encode(x),
+                hex::encode(y)
+            ),
+            (Some(x), _) => Ok(Some(x)),
+            (None, Some(y)) => Ok(Some(y)),
+            (None, None) => Ok(None),
+        }
+    };
+    Ok(ExpectedDigest {
+        sha256: merge("sha256", a.sha256, b.sha256)?,
+        blake3: merge("blake3", a.blake3, b.blake3)?,
+    })
+}
+
+/// Stream-verify a file against any pinned SHA-256 / BLAKE3 digests.
+fn verify_file_digest(path: &Path, expected: ExpectedDigest, url_label: &str) -> Result<()> {
+    if expected.sha256.is_none() && expected.blake3.is_none() {
+        return Ok(());
+    }
+    use sha2::Digest;
+    let mut file = File::open(path).with_context(|| {
+        format!(
+            "opening downloaded extension {url_label} at {}",
+            path.display()
+        )
+    })?;
+    let mut sha = expected.sha256.map(|_| sha2::Sha256::new());
+    let mut b3 = expected.blake3.map(|_| blake3::Hasher::new());
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        if let Some(hasher) = &mut sha {
+            hasher.update(&buf[..n]);
+        }
+        if let Some(hasher) = &mut b3 {
+            hasher.update(&buf[..n]);
+        }
+    }
+    if let (Some(expected_sha), Some(hasher)) = (expected.sha256, sha) {
+        let actual: Hash = hasher.finalize().into();
+        if actual != expected_sha {
+            bail!(
+                "extension {url_label} sha256 digest mismatch: expected {}, got {}",
+                hex::encode(expected_sha),
+                hex::encode(actual)
+            );
+        }
+    }
+    if let (Some(expected_blake3), Some(hasher)) = (expected.blake3, b3) {
+        let actual = *hasher.finalize().as_bytes();
+        if actual != expected_blake3 {
+            bail!(
+                "extension {url_label} blake3 digest mismatch: expected {}, got {}",
+                hex::encode(expected_blake3),
+                hex::encode(actual)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Detect a URL scheme prefix (`scheme://...`, `data:`, `javascript:`).
+pub fn has_url_scheme(spec: &str) -> Option<&str> {
+    if let Some((scheme, _)) = spec.split_once("://") {
+        let mut chars = scheme.chars();
+        if let Some(first) = chars.next()
+            && first.is_ascii_alphabetic()
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        {
+            return Some(scheme);
+        }
+    }
+    for prefix in ["data:", "javascript:"] {
+        if let Some(head) = spec.get(..prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
+        {
+            return Some(&head[..head.len() - 1]);
+        }
+    }
+    None
+}
+
+enum SourceKind<'a> {
+    Local(&'a str),
+    HttpUrl,
+    Unsupported(&'a str),
+}
+
+fn classify_source_spec(spec: &str) -> SourceKind<'_> {
+    if let Some(path) = spec.strip_prefix("file://") {
+        return SourceKind::Local(path);
+    }
+    if let Some(scheme) = has_url_scheme(spec) {
+        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            return SourceKind::HttpUrl;
+        }
+        return SourceKind::Unsupported(scheme);
+    }
+    SourceKind::Local(spec)
+}
+
+struct ParsedHttpUrl<'a> {
+    host: &'a str,
+    port: u16,
+}
+
+fn parse_http_url_syntax(url: &str) -> Result<ParsedHttpUrl<'_>> {
+    ensure!(!url.is_empty(), "extension URL is empty");
+    ensure!(
+        !url.chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\0'),
+        "extension URL contains control or whitespace characters: {url:?}"
+    );
+    let Some((scheme, rest)) = url.split_once("://") else {
+        bail!(
+            "unsupported extension URL scheme (only http:// and https:// are allowed): {url}"
+        );
+    };
+    let is_https = if scheme.eq_ignore_ascii_case("https") {
+        true
+    } else if scheme.eq_ignore_ascii_case("http") {
+        false
+    } else {
+        bail!(
+            "unsupported extension URL scheme '{scheme}' (only http:// and https:// are allowed): {url}"
+        );
+    };
+    let authority_end = rest
+        .find(['/', '?', '#'])
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    ensure!(!authority.is_empty(), "extension URL has empty host: {url}");
+    ensure!(
+        !authority.contains('@'),
+        "extension URL must not contain userinfo: {url}"
+    );
+    let (host, port_str) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some(close) = after_bracket.find(']') else {
+            bail!("invalid bracketed IPv6 extension URL authority: {url}");
+        };
+        let host = &after_bracket[..close];
+        ensure!(!host.is_empty(), "extension URL has empty host: {url}");
+        host.parse::<std::net::Ipv6Addr>()
+            .with_context(|| format!("invalid IPv6 host '{host}' in extension URL"))?;
+        let remainder = &after_bracket[close + 1..];
+        let port_str = if remainder.is_empty() {
+            None
+        } else if let Some(port) = remainder.strip_prefix(':') {
+            Some(port)
+        } else {
+            bail!("invalid extension URL authority: {url}");
+        };
+        (host, port_str)
+    } else {
+        let (host, port_str) = match authority.split_once(':') {
+            Some((host, port)) => {
+                ensure!(
+                    !port.contains(':'),
+                    "invalid unbracketed IPv6 extension URL authority: {url}"
+                );
+                (host, Some(port))
+            }
+            None => (authority, None),
+        };
+        ensure!(!host.is_empty(), "extension URL has empty host: {url}");
+        (host, port_str)
+    };
+    let port = match port_str {
+        Some(port) => {
+            ensure!(
+                !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
+                "invalid port '{port}' in extension URL: {url}"
+            );
+            let port: u16 = port
+                .parse()
+                .with_context(|| format!("invalid port '{port}' in extension URL"))?;
+            ensure!(port > 0, "port must be greater than zero in extension URL: {url}");
+            port
+        }
+        None if is_https => 443,
+        None => 80,
+    };
+    Ok(ParsedHttpUrl { host, port })
+}
+
+fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> Option<&'static str> {
+    match ip {
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(IpAddr::V4(v4), allow_loopback);
+            }
+            let segments = v6.segments();
+            if segments == [0, 0, 0, 0, 0, 0, 0, 1] {
+                return if allow_loopback {
+                    None
+                } else {
+                    Some("loopback address")
+                };
+            }
+            if segments == [0; 8] {
+                return Some("unspecified address");
+            }
+            if (segments[0] & 0xff00) == 0xff00 {
+                return Some("multicast address");
+            }
+            if (segments[0] & 0xffc0) == 0xfe80 {
+                return Some("link-local address");
+            }
+            if (segments[0] & 0xfe00) == 0xfc00 {
+                return Some("unique local address");
+            }
+            None
+        }
+        IpAddr::V4(v4) => {
+            let [a, b, c, d] = v4.octets();
+            if a == 127 {
+                return if allow_loopback {
+                    None
+                } else {
+                    Some("loopback address")
+                };
+            }
+            if a == 169 && b == 254 {
+                return Some("link-local address");
+            }
+            if a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168) {
+                return Some("private address");
+            }
+            if a == 100 && (64..=127).contains(&b) {
+                return Some("carrier-grade NAT address");
+            }
+            if a == 0 {
+                return Some("unspecified address");
+            }
+            if (a & 0xf0) == 0xe0 {
+                return Some("multicast address");
+            }
+            if [a, b, c, d] == [255, 255, 255, 255] {
+                return Some("broadcast address");
+            }
+            None
+        }
+    }
+}
+
+fn is_metadata_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("metadata.google.internal")
+        || host
+            .strip_suffix('.')
+            .is_some_and(|h| h.eq_ignore_ascii_case("metadata.google.internal"))
+}
+
+/// Validate URL syntax and integrity pins without DNS or network I/O.
+pub fn validate_ext_url_syntax(url: &str) -> Result<(&str, ExpectedDigest)> {
+    ensure!(!url.is_empty(), "extension URL is empty");
+    ensure!(
+        !url.chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\0'),
+        "extension URL contains control or whitespace characters: {url:?}"
+    );
+    let (clean_url, digest) = parse_url_integrity(url)?;
+    let _ = parse_http_url_syntax(clean_url)?;
+    Ok((clean_url, digest))
+}
+
+/// Validate an extension fetch URL, rejecting unsupported schemes and SSRF
+/// targets (including any resolved address that is blocked).
+pub fn validate_ext_fetch_url(url: &str, allow_loopback: bool) -> Result<()> {
+    let parsed = parse_http_url_syntax(url)?;
+    let host = parsed.host;
+    ensure!(
+        !is_metadata_host(host),
+        "SSRF blocked: extension URL host '{host}' is a cloud metadata endpoint"
+    );
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if let Some(reason) = is_blocked_ip(ip, allow_loopback) {
+            bail!("SSRF blocked: extension URL host '{host}' is {reason}");
+        }
+        return Ok(());
+    }
+    let addrs = (host, parsed.port)
+        .to_socket_addrs()
+        .with_context(|| format!("resolving extension URL host '{host}'"))?;
+    let addrs: Vec<_> = addrs.collect();
+    ensure!(
+        !addrs.is_empty(),
+        "extension URL host '{host}' resolved to no addresses"
+    );
+    for addr in addrs {
+        if let Some(reason) = is_blocked_ip(addr.ip(), allow_loopback) {
+            bail!(
+                "SSRF blocked: extension URL host '{host}' resolves to {} ({reason})",
+                addr.ip()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn is_https_url(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+fn is_plain_http_url(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+}
+
+fn resolve_redirect_url(current: &str, location: &str) -> Result<String> {
+    let location = location.trim();
+    if location.is_empty() {
+        bail!("redirect Location header is empty");
+    }
+    if location.starts_with("//") {
+        let scheme_end = current.find("://").context("current URL missing scheme")?;
+        return Ok(format!("{}:{}", &current[..scheme_end], location));
+    }
+    if has_url_scheme(location).is_some() {
+        return Ok(location.to_owned());
+    }
+    let scheme_end = current.find("://").context("current URL missing scheme")?;
+    let after_scheme = &current[scheme_end + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let origin = &current[..scheme_end + 3 + authority_end];
+    if location.starts_with('/') {
+        return Ok(format!("{origin}{location}"));
+    }
+    let path_only = after_scheme[authority_end..]
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    if location.starts_with('?') {
+        return Ok(format!("{origin}{path_only}{location}"));
+    }
+    let base_path = if path_only.is_empty() { "/" } else { path_only };
+    let dir = match base_path.rfind('/') {
+        Some(i) => &base_path[..=i],
+        None => "/",
+    };
+    Ok(format!("{origin}{dir}{location}"))
+}
 
 /// Whether a [`PackedBundle`] carries a prebuilt native library or Blood source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -989,24 +1422,39 @@ pub fn compile_blood_source(ext_dir: &Path) -> Result<PathBuf> {
 }
 
 /// Locate a Blood compiler, honoring `BLOOD_BIN` before the shared
-/// `BLOOD`/`PATH` lookup.
+/// `BLOOD`/`PATH` lookup and the standard `/opt/blood/blood` install.
 fn locate_blood_binary() -> Option<PathBuf> {
+    let executable_file = |p: &Path| -> bool {
+        let Ok(meta) = fs::metadata(p) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    };
     if let Some(explicit) = std::env::var_os("BLOOD_BIN").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(explicit);
-        if let Ok(meta) = fs::metadata(&p)
-            && meta.is_file()
-        {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if meta.permissions().mode() & 0o111 == 0 {
-                    return find_blood_binary();
-                }
-            }
+        if executable_file(&p) {
             return Some(p);
         }
     }
-    find_blood_binary()
+    if let Some(found) = find_blood_binary() {
+        return Some(found);
+    }
+    let fallback = PathBuf::from("/opt/blood/blood");
+    if executable_file(&fallback) {
+        return Some(fallback);
+    }
+    None
 }
 
 fn compile_blood_source_in(ext_dir: &Path, cache_root: Option<&Path>) -> Result<PathBuf> {
@@ -1044,6 +1492,9 @@ fn compile_blood_source_in(ext_dir: &Path, cache_root: Option<&Path>) -> Result<
         fs::create_dir_all(parent)?;
     }
     let mut cmd = Command::new(&blood);
+    if std::env::var_os("BLOOD_TOOLCHAIN").is_none() {
+        cmd.env("BLOOD_TOOLCHAIN", "local");
+    }
     cmd.args(["--no-color", "build"]);
     if entry.file_name().and_then(|n| n.to_str()) == Some("package.blood") {
         cmd.current_dir(entry.parent().unwrap_or(&root));
@@ -1082,6 +1533,7 @@ fn compile_blood_source_in(ext_dir: &Path, cache_root: Option<&Path>) -> Result<
             cmd.env("BLOOD_CACHE_DIR", blood_cache);
         }
     }
+    BLOOD_COMPILE_COUNT.fetch_add(1, Ordering::Relaxed);
     let output = cmd.output().with_context(|| {
         format!(
             "spawning `{}` to build extension '{}'",
@@ -1282,13 +1734,21 @@ pub fn strip_and_install_envelope_with_bundles(
             parsed.id == id && parsed.blake3 == blake3,
             "BAEXTE01 bundle identity mismatch for '{id}'"
         );
+        let prebuilt_dir = cached_ext_dir(cache_root, &id, &blake3);
         let installed = if let Some(dest) = find_cached_ext_dir(cache_root, &id, &blake3) {
             dest
         } else {
             unpack_and_cache(cache_root, &id, blake3, parsed.bytes.as_slice())?
         };
+        let outgoing = if parsed.kind == ExtBundleKind::Source || installed != prebuilt_dir {
+            let compiled = pack_binary_dir(&installed, &host_target_triple(), true)
+                .with_context(|| format!("repacking compiled extension '{id}' for siblings"))?;
+            Arc::new(compiled)
+        } else {
+            Arc::new(parsed)
+        };
         dirs.push(installed);
-        bundles.push(Arc::new(parsed));
+        bundles.push(outgoing);
     }
     drop(file);
 
@@ -1350,6 +1810,65 @@ impl Default for ResolveOptions {
     }
 }
 
+/// One remote URL candidate for a required extension, resolved on a worker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteExtCandidate {
+    pub url: String,
+    pub is_git: bool,
+    pub target_hint: Option<String>,
+    pub version: String,
+    pub commit: String,
+    pub expected_sha256: Option<Hash>,
+    pub expected_blake3: Option<Hash>,
+}
+
+/// Deferred worker-side fetch plan for one extension on one target triple.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteExtSpec {
+    pub id: String,
+    pub target: String,
+    pub candidates: Vec<RemoteExtCandidate>,
+}
+
+/// Extensions to ship locally and/or fetch on a worker for one target.
+#[derive(Clone, Debug, Default)]
+pub struct ResolvedTargetExts {
+    pub local_bundles: Vec<Arc<PackedBundle>>,
+    pub remote_specs: Vec<RemoteExtSpec>,
+}
+
+/// Encode a deferred remote extension spec as canonical postcard bytes.
+pub fn encode_remote_ext_spec(spec: &RemoteExtSpec) -> Result<Vec<u8>> {
+    postcard::to_allocvec(spec).context("encode remote extension spec")
+}
+
+/// Decode and validate canonical deferred remote extension spec bytes.
+pub fn decode_remote_ext_spec(bytes: &[u8]) -> Result<RemoteExtSpec> {
+    let spec: RemoteExtSpec =
+        postcard::from_bytes(bytes).context("decode remote extension spec")?;
+    ensure!(!spec.id.is_empty(), "remote extension spec has empty id");
+    ensure!(!spec.target.is_empty(), "remote extension spec has empty target");
+    ensure!(
+        !spec.candidates.is_empty(),
+        "remote extension spec has no candidates"
+    );
+    ensure!(
+        encode_remote_ext_spec(&spec)?.as_slice() == bytes,
+        "remote extension spec is not canonical"
+    );
+    for candidate in &spec.candidates {
+        validate_ext_url_syntax(&candidate.url)
+            .with_context(|| format!("validating remote extension URL {}", candidate.url))?;
+    }
+    Ok(spec)
+}
+
+/// Stable BLAKE3 identity of a canonical deferred remote extension spec.
+pub fn canonical_remote_ext_key(spec: &RemoteExtSpec) -> Hash {
+    let bytes = encode_remote_ext_spec(spec).expect("remote extension spec encoding is infallible");
+    *blake3::hash(&bytes).as_bytes()
+}
+
 fn discover_local_manifests(opts: &ResolveOptions) -> Vec<NativeExtManifest> {
     if opts.use_default_search_dirs {
         let cwd = std::env::current_dir().ok();
@@ -1396,7 +1915,7 @@ pub fn preflight_targets(
         extra_sources: sources.to_vec(),
         ..ResolveOptions::default()
     };
-    resolve_for_targets(required, targets, &opts).map(|_| ())
+    resolve_plan_for_targets(required, targets, &opts).map(|_| ())
 }
 
 /// Resolve every required extension for every worker in `targets` using the
@@ -1555,6 +2074,613 @@ pub fn resolve_for_targets(
     Ok(per_worker)
 }
 
+#[derive(Clone)]
+enum ResolvedExt {
+    Local(Arc<PackedBundle>),
+    Remote(RemoteExtSpec),
+}
+
+/// Resolve every required extension for every worker into local bundles to
+/// ship plus deferred remote specs fetched by workers. Performs zero network
+/// HTTP/git I/O on Home.
+pub fn resolve_plan_for_targets(
+    required: &[ExtRequirement],
+    targets: &[ExtCaps],
+    opts: &ResolveOptions,
+) -> std::result::Result<Vec<ResolvedTargetExts>, MissingExtensionsError> {
+    let mut per_worker: Vec<ResolvedTargetExts> = (0..targets.len())
+        .map(|_| ResolvedTargetExts::default())
+        .collect();
+    if required.is_empty() || targets.is_empty() {
+        return Ok(per_worker);
+    }
+
+    let local_manifests = discover_local_manifests(opts);
+    let mut configured = Vec::new();
+    if let Some(cfg_path) = &opts.config_path
+        && let Ok(cfg) = ExtSourcesConfig::load_from(cfg_path)
+    {
+        configured.extend(cfg.sources);
+    }
+
+    let mut memo: BTreeMap<(String, String, bool), ResolvedExt> = BTreeMap::new();
+    let mut digest_memo: BTreeMap<(String, String), Option<Hash>> = BTreeMap::new();
+    let mut missing: Vec<MissingExt> = Vec::new();
+    let host_target = host_target_triple();
+
+    for req in required {
+        let mut failed_targets = BTreeSet::new();
+        let mut failed_tried = Vec::new();
+        let local_manifest = local_manifests.iter().find(|m| m.id == req.id);
+        let has_authoritative = local_manifest.is_some()
+            || opts.extra_sources.iter().any(|s| s.id == req.id)
+            || configured.iter().any(|s| s.id == req.id);
+
+        for (wi, caps) in targets.iter().enumerate() {
+            let worker_installed = caps.installed.iter().find(|e| e.id == req.id);
+            // Step 1a: worker-only preinstalled extension (no session/Home source to compare).
+            if !has_authoritative && worker_installed.is_some() {
+                continue;
+            }
+            let target = if caps.target.trim().is_empty() {
+                "unknown"
+            } else {
+                caps.target.trim()
+            };
+            // Step 1b: streaming `(id, blake3)` check against the winning local
+            // directory before allocating/packing the full `BAEXTB01` bundle.
+            if worker_installed.is_some() && target != "unknown" {
+                let dkey = (req.id.clone(), target.to_owned());
+                let expected = *digest_memo.entry(dkey).or_insert_with(|| {
+                    authoritative_local_binary_digest(
+                        &req.id,
+                        target,
+                        &host_target,
+                        local_manifest,
+                        &configured,
+                        opts,
+                    )
+                });
+                if let Some(digest) = expected
+                    && caps.has_extension_digest(&req.id, &digest)
+                {
+                    continue;
+                }
+            }
+            let key = (req.id.clone(), target.to_owned(), caps.has_blood);
+            if let Some(resolved) = memo.get(&key) {
+                match resolved {
+                    ResolvedExt::Local(bundle) => {
+                        if bundle.kind == ExtBundleKind::Binary
+                            && caps.has_extension_digest(&req.id, &bundle.blake3)
+                        {
+                            continue;
+                        }
+                        per_worker[wi].local_bundles.push(bundle.clone());
+                    }
+                    ResolvedExt::Remote(spec) => {
+                        per_worker[wi].remote_specs.push(spec.clone());
+                    }
+                }
+                continue;
+            }
+            let mut tried = Vec::new();
+            if let Some(inst) = worker_installed {
+                tried.push(format!(
+                    "worker ({target}): installed v{} (blake3 {}) does not match or could not be verified against Home/session build",
+                    inst.version,
+                    &hex::encode(inst.blake3)[..12]
+                ));
+            } else {
+                tried.push(format!("worker ({target}): not installed"));
+            }
+            if target == "unknown" {
+                tried.push("worker did not advertise a target triple".to_owned());
+                failed_targets.insert(target.to_owned());
+                for t in tried {
+                    if !failed_tried.contains(&t) {
+                        failed_tried.push(t);
+                    }
+                }
+                continue;
+            }
+
+            let resolved = resolve_plan_one(
+                req,
+                target,
+                caps.has_blood,
+                local_manifest,
+                &configured,
+                opts,
+                &mut tried,
+            );
+            match resolved {
+                Some(ResolvedExt::Local(bundle)) => {
+                    let already_exact = bundle.kind == ExtBundleKind::Binary
+                        && caps.has_extension_digest(&req.id, &bundle.blake3);
+                    memo.insert(key, ResolvedExt::Local(bundle.clone()));
+                    if !already_exact {
+                        per_worker[wi].local_bundles.push(bundle);
+                    }
+                }
+                Some(ResolvedExt::Remote(spec)) => {
+                    memo.insert(key, ResolvedExt::Remote(spec.clone()));
+                    per_worker[wi].remote_specs.push(spec);
+                }
+                None => {
+                    failed_targets.insert(target.to_owned());
+                    for t in tried {
+                        if !failed_tried.contains(&t) {
+                            failed_tried.push(t);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !failed_targets.is_empty() {
+            missing.push(MissingExt {
+                id: req.id.clone(),
+                targets: failed_targets.into_iter().collect(),
+                tried: failed_tried,
+            });
+        }
+    }
+
+    if !missing.is_empty() {
+        return Err(MissingExtensionsError { missing });
+    }
+    Ok(per_worker)
+}
+
+enum PlanSourceOutcome {
+    Local(PackedBundle),
+    Remote(Vec<RemoteExtCandidate>),
+    None,
+    Fatal,
+}
+
+fn remote_candidate_from_url(
+    raw_url: &str,
+    force_git: bool,
+    hint: Option<&str>,
+    version: Option<&str>,
+    commit: Option<&str>,
+    base_expected: ExpectedDigest,
+) -> Result<RemoteExtCandidate> {
+    let (clean_url, digest) = validate_ext_url_syntax(raw_url)?;
+    let expected = merge_expected(digest, base_expected, clean_url)?;
+    Ok(RemoteExtCandidate {
+        url: clean_url.to_owned(),
+        is_git: force_git || clean_url.ends_with(".git"),
+        target_hint: hint.map(str::to_owned),
+        version: version.unwrap_or("").to_owned(),
+        commit: commit.unwrap_or("").to_owned(),
+        expected_sha256: expected.sha256,
+        expected_blake3: expected.blake3,
+    })
+}
+
+fn resolve_plan_sources(
+    id: &str,
+    sources: &[ExtSource],
+    target: &str,
+    has_blood: bool,
+    opts: &ResolveOptions,
+    tried: &mut Vec<String>,
+) -> PlanSourceOutcome {
+    let matching: Vec<&ExtSource> = sources.iter().filter(|s| s.id == id).collect();
+    let ordered = matching
+        .iter()
+        .filter(|s| s.target.as_deref() == Some(target))
+        .chain(matching.iter().filter(|s| s.target.is_none()))
+        .chain(matching.iter().filter(|s| s.target.as_deref() == Some("source")));
+    let mut candidates = Vec::new();
+    for src in ordered {
+        let hint = src.target.as_deref();
+        match classify_source_spec(&src.source) {
+            SourceKind::Local(path) => {
+                if !candidates.is_empty() {
+                    continue;
+                }
+                if let Some(bundle) =
+                    try_local_path(id, Path::new(path), hint, target, has_blood, opts, tried)
+                {
+                    return PlanSourceOutcome::Local(bundle);
+                }
+            }
+            SourceKind::Unsupported(scheme) => {
+                tried.push(format!(
+                    "source {}: unsupported extension URL scheme '{scheme}' (only http://, https://, and file:// are supported)",
+                    src.source
+                ));
+                return PlanSourceOutcome::Fatal;
+            }
+            SourceKind::HttpUrl => {
+                if !opts.allow_network {
+                    tried.push(format!("url {}: skipped (offline mode)", src.source));
+                    continue;
+                }
+                let candidate = match remote_candidate_from_url(
+                    &src.source,
+                    false,
+                    hint,
+                    None,
+                    None,
+                    ExpectedDigest::default(),
+                ) {
+                    Ok(candidate) => candidate,
+                    Err(err) => {
+                        tried.push(format!("url {}: {err}", src.source));
+                        return PlanSourceOutcome::Fatal;
+                    }
+                };
+                if hint == Some("source") && !has_blood {
+                    tried.push(format!(
+                        "url {}: Blood source requires `blood` compiler on worker ({target})",
+                        src.source
+                    ));
+                    continue;
+                }
+                candidates.push(candidate);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        PlanSourceOutcome::None
+    } else {
+        PlanSourceOutcome::Remote(candidates)
+    }
+}
+
+enum ProvSpecOutcome {
+    Continue,
+    Local(PackedBundle),
+    Fatal,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_prov_spec(
+    id: &str,
+    spec: &str,
+    hint: Option<&str>,
+    target: &str,
+    has_blood: bool,
+    version: Option<&str>,
+    commit: Option<&str>,
+    force_git: bool,
+    base_expected: ExpectedDigest,
+    opts: &ResolveOptions,
+    tried: &mut Vec<String>,
+    remote_candidates: &mut Vec<RemoteExtCandidate>,
+) -> ProvSpecOutcome {
+    match classify_source_spec(spec) {
+        SourceKind::Local(path) => {
+            if force_git {
+                tried.push(format!(
+                    "git {spec}: unsupported extension URL scheme (only http:// and https:// git repositories are supported)"
+                ));
+                return ProvSpecOutcome::Fatal;
+            }
+            if !remote_candidates.is_empty() {
+                return ProvSpecOutcome::Continue;
+            }
+            match try_local_path(id, Path::new(path), hint, target, has_blood, opts, tried) {
+                Some(bundle) => ProvSpecOutcome::Local(bundle),
+                None => ProvSpecOutcome::Continue,
+            }
+        }
+        SourceKind::Unsupported(scheme) => {
+            if force_git {
+                tried.push(format!(
+                    "git {spec}: unsupported extension URL scheme '{scheme}' (only http:// and https:// git repositories are supported)"
+                ));
+            } else {
+                tried.push(format!(
+                    "source {spec}: unsupported extension URL scheme '{scheme}' (only http:// and https:// are supported)"
+                ));
+            }
+            ProvSpecOutcome::Fatal
+        }
+        SourceKind::HttpUrl => {
+            if !opts.allow_network {
+                let what = if force_git { "git" } else { "url" };
+                tried.push(format!("{what} {spec}: skipped (offline mode)"));
+                return ProvSpecOutcome::Continue;
+            }
+            let candidate = match remote_candidate_from_url(
+                spec,
+                force_git,
+                hint,
+                version,
+                commit,
+                base_expected,
+            ) {
+                Ok(candidate) => candidate,
+                Err(err) => {
+                    tried.push(format!("url {spec}: {err}"));
+                    return ProvSpecOutcome::Fatal;
+                }
+            };
+            if hint == Some("source") && !has_blood {
+                tried.push(format!(
+                    "url {spec}: Blood source requires `blood` compiler on worker ({target})"
+                ));
+                return ProvSpecOutcome::Continue;
+            }
+            remote_candidates.push(candidate);
+            ProvSpecOutcome::Continue
+        }
+    }
+}
+
+fn resolve_plan_one(
+    req: &ExtRequirement,
+    target: &str,
+    has_blood: bool,
+    local_manifest: Option<&NativeExtManifest>,
+    configured: &[ExtSource],
+    opts: &ResolveOptions,
+    tried: &mut Vec<String>,
+) -> Option<ResolvedExt> {
+    let host_target = host_target_triple();
+
+    match resolve_plan_sources(
+        &req.id,
+        &opts.extra_sources,
+        target,
+        has_blood,
+        opts,
+        tried,
+    ) {
+        PlanSourceOutcome::Local(bundle) => return Some(ResolvedExt::Local(Arc::new(bundle))),
+        PlanSourceOutcome::Remote(candidates) => {
+            return Some(ResolvedExt::Remote(RemoteExtSpec {
+                id: req.id.clone(),
+                target: target.to_owned(),
+                candidates,
+            }));
+        }
+        PlanSourceOutcome::Fatal => return None,
+        PlanSourceOutcome::None => {}
+    }
+
+    if let Some(m) = local_manifest {
+        let allow_generic = target == host_target;
+        match pack_binary_dir(&m.root_dir, target, allow_generic) {
+            Ok(b) => return Some(ResolvedExt::Local(Arc::new(b))),
+            Err(e) => tried.push(format!(
+                "home local extension {} (host {host_target}): {e}",
+                m.root_dir.display()
+            )),
+        }
+    } else {
+        tried.push(format!("home local extensions: '{}' not found", req.id));
+    }
+
+    match resolve_plan_sources(&req.id, configured, target, has_blood, opts, tried) {
+        PlanSourceOutcome::Local(bundle) => return Some(ResolvedExt::Local(Arc::new(bundle))),
+        PlanSourceOutcome::Remote(candidates) => {
+            return Some(ResolvedExt::Remote(RemoteExtSpec {
+                id: req.id.clone(),
+                target: target.to_owned(),
+                candidates,
+            }));
+        }
+        PlanSourceOutcome::Fatal => return None,
+        PlanSourceOutcome::None => {}
+    }
+
+    if let Some(m) = local_manifest
+        && blood_entry_for_dir(&m.root_dir, m).is_some()
+    {
+        if has_blood {
+            match pack_source_dir(&m.root_dir) {
+                Ok(b) => return Some(ResolvedExt::Local(Arc::new(b))),
+                Err(e) => tried.push(format!(
+                    "home local Blood source {}: {e}",
+                    m.root_dir.display()
+                )),
+            }
+        } else {
+            tried.push(format!(
+                "home local Blood source {}: worker ({target}) has no `blood` compiler installed",
+                m.root_dir.display()
+            ));
+        }
+    }
+
+    let mut prov = req.provenance.clone().unwrap_or_else(|| ExtProvenance {
+        id: req.id.clone(),
+        ..Default::default()
+    });
+    if let Some(m) = local_manifest {
+        if prov.version.is_empty() {
+            prov.version.clone_from(&m.version);
+        }
+        if prov.source.is_empty() {
+            prov.source = m
+                .source
+                .clone()
+                .or_else(|| m.homepage.clone())
+                .unwrap_or_default();
+        }
+        if prov.repository.is_empty() {
+            prov.repository = m.repository.clone().unwrap_or_default();
+        }
+        if prov.commit.is_empty() {
+            prov.commit = m.commit.clone().unwrap_or_default();
+        }
+        for (k, v) in &m.releases {
+            prov.releases.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    let version_opt = (!prov.version.is_empty()).then_some(prov.version.as_str());
+    let commit_opt = (!prov.commit.is_empty()).then_some(prov.commit.as_str());
+    let base_expected = ExpectedDigest {
+        sha256: None,
+        blake3: prov.blake3,
+    };
+    let mut remote_candidates = Vec::new();
+
+    if let Some(url) = prov.releases.get(target) {
+        match collect_prov_spec(
+            &req.id,
+            url,
+            Some(target),
+            target,
+            has_blood,
+            version_opt,
+            commit_opt,
+            false,
+            base_expected,
+            opts,
+            tried,
+            &mut remote_candidates,
+        ) {
+            ProvSpecOutcome::Local(bundle) => return Some(ResolvedExt::Local(Arc::new(bundle))),
+            ProvSpecOutcome::Fatal => return None,
+            ProvSpecOutcome::Continue => {}
+        }
+    }
+    if let Some(url) = prov.releases.get("source") {
+        match collect_prov_spec(
+            &req.id,
+            url,
+            Some("source"),
+            target,
+            has_blood,
+            version_opt,
+            commit_opt,
+            false,
+            base_expected,
+            opts,
+            tried,
+            &mut remote_candidates,
+        ) {
+            ProvSpecOutcome::Local(bundle) => return Some(ResolvedExt::Local(Arc::new(bundle))),
+            ProvSpecOutcome::Fatal => return None,
+            ProvSpecOutcome::Continue => {}
+        }
+    }
+    if !prov.source.is_empty() {
+        let outcome = collect_prov_spec(
+            &req.id,
+            &prov.source,
+            None,
+            target,
+            has_blood,
+            version_opt,
+            commit_opt,
+            false,
+            base_expected,
+            opts,
+            tried,
+            &mut remote_candidates,
+        );
+        match outcome {
+            ProvSpecOutcome::Local(bundle) => return Some(ResolvedExt::Local(Arc::new(bundle))),
+            ProvSpecOutcome::Fatal => return None,
+            ProvSpecOutcome::Continue => {}
+        }
+    }
+    if !prov.repository.is_empty() {
+        for candidate in github_release_candidates(&prov.repository, &req.id, version_opt, target) {
+            match collect_prov_spec(
+                &req.id,
+                &candidate,
+                Some(target),
+                target,
+                has_blood,
+                version_opt,
+                commit_opt,
+                false,
+                base_expected,
+                opts,
+                tried,
+                &mut remote_candidates,
+            ) {
+                ProvSpecOutcome::Local(bundle) => return Some(ResolvedExt::Local(Arc::new(bundle))),
+                ProvSpecOutcome::Fatal => return None,
+                ProvSpecOutcome::Continue => {}
+            }
+        }
+        let outcome = collect_prov_spec(
+            &req.id,
+            &prov.repository,
+            None,
+            target,
+            has_blood,
+            version_opt,
+            commit_opt,
+            true,
+            base_expected,
+            opts,
+            tried,
+            &mut remote_candidates,
+        );
+        match outcome {
+            ProvSpecOutcome::Local(bundle) => return Some(ResolvedExt::Local(Arc::new(bundle))),
+            ProvSpecOutcome::Fatal => return None,
+            ProvSpecOutcome::Continue => {}
+        }
+    }
+    if let Some(base) = std::env::var(ENV_EXT_REGISTRY_URL)
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        let ver = version_opt.unwrap_or("latest");
+        let candidates = [
+            (
+                format!("{base}/{}/{ver}/{target}.baext", req.id),
+                Some(target),
+            ),
+            (
+                format!("{base}/{}/{ver}/{target}.tar.gz", req.id),
+                Some(target),
+            ),
+            (
+                format!("{base}/{}/{ver}/{target}.tar.zst", req.id),
+                Some(target),
+            ),
+            (format!("{base}/{}/{target}.baext", req.id), Some(target)),
+            (
+                format!("{base}/{}/{ver}/source.baext", req.id),
+                Some("source"),
+            ),
+        ];
+        for (url, hint) in candidates {
+            match collect_prov_spec(
+                &req.id,
+                &url,
+                hint,
+                target,
+                has_blood,
+                version_opt,
+                commit_opt,
+                false,
+                base_expected,
+                opts,
+                tried,
+                &mut remote_candidates,
+            ) {
+                ProvSpecOutcome::Local(bundle) => return Some(ResolvedExt::Local(Arc::new(bundle))),
+                ProvSpecOutcome::Fatal => return None,
+                ProvSpecOutcome::Continue => {}
+            }
+        }
+    }
+    if !remote_candidates.is_empty() {
+        return Some(ResolvedExt::Remote(RemoteExtSpec {
+            id: req.id.clone(),
+            target: target.to_owned(),
+            candidates: remote_candidates,
+        }));
+    }
+    None
+}
+
 /// Streaming fast-path returning the `BAEXTB01` digest of the highest-precedence
 /// local directory source for `(id, target)` when unambiguous. Returns `None`
 /// for URLs, archives, source-only overrides, or errors so callers fall through
@@ -1653,6 +2779,7 @@ fn resolve_one(
                 has_blood,
                 None,
                 None,
+                None,
                 opts,
                 tried,
             ) {
@@ -1746,6 +2873,7 @@ fn resolve_one(
             has_blood,
             version_opt,
             commit_opt,
+            prov.blake3,
             opts,
             tried,
         )
@@ -1761,6 +2889,7 @@ fn resolve_one(
             has_blood,
             version_opt,
             commit_opt,
+            prov.blake3,
             opts,
             tried,
         )
@@ -1776,6 +2905,7 @@ fn resolve_one(
             has_blood,
             version_opt,
             commit_opt,
+            prov.blake3,
             opts,
             tried,
         )
@@ -1792,6 +2922,7 @@ fn resolve_one(
                 has_blood,
                 version_opt,
                 commit_opt,
+                prov.blake3,
                 opts,
                 tried,
             ) {
@@ -1803,12 +2934,24 @@ fn resolve_one(
             &prov.repository,
             target,
             has_blood,
+            env_allow_loopback(),
             version_opt,
             commit_opt,
             opts,
             tried,
         ) {
-            return Some(b);
+            if let Some(expected) = prov.blake3
+                && b.blake3 != expected
+            {
+                tried.push(format!(
+                    "git {}: blake3 mismatch: expected {}, got {}",
+                    prov.repository,
+                    hex::encode(expected),
+                    hex::encode(b.blake3)
+                ));
+            } else {
+                return Some(b);
+            }
         }
     }
     if let Some(base) = std::env::var(ENV_EXT_REGISTRY_URL)
@@ -1826,6 +2969,10 @@ fn resolve_one(
                 format!("{base}/{}/{ver}/{target}.tar.gz", req.id),
                 Some(target),
             ),
+            (
+                format!("{base}/{}/{ver}/{target}.tar.zst", req.id),
+                Some(target),
+            ),
             (format!("{base}/{}/{target}.baext", req.id), Some(target)),
             (
                 format!("{base}/{}/{ver}/source.baext", req.id),
@@ -1841,6 +2988,7 @@ fn resolve_one(
                 has_blood,
                 version_opt,
                 commit_opt,
+                prov.blake3,
                 opts,
                 tried,
             ) {
@@ -1880,6 +3028,7 @@ fn github_release_candidates(
         for name in &names {
             urls.push(format!("{clean}/releases/{tag}/{name}-{target}.baext"));
             urls.push(format!("{clean}/releases/{tag}/{name}-{target}.tar.gz"));
+            urls.push(format!("{clean}/releases/{tag}/{name}-{target}.tar.zst"));
         }
     }
     urls
@@ -1894,37 +3043,66 @@ fn try_source_spec(
     has_blood: bool,
     version: Option<&str>,
     commit: Option<&str>,
+    expected_blake3: Option<Hash>,
     opts: &ResolveOptions,
     tried: &mut Vec<String>,
 ) -> Option<PackedBundle> {
-    if let Some(file_path) = spec.strip_prefix("file://") {
-        return try_local_path(
-            id,
-            Path::new(file_path),
-            hint,
-            target,
-            has_blood,
-            opts,
-            tried,
-        );
-    }
-    if spec.starts_with("http://") || spec.starts_with("https://") {
-        if !opts.allow_network {
-            tried.push(format!("url {spec}: skipped (offline mode)"));
-            return None;
+    match classify_source_spec(spec) {
+        SourceKind::Local(path) => {
+            try_local_path(id, Path::new(path), hint, target, has_blood, opts, tried)
         }
-        if spec.ends_with(".git") {
-            return try_git_source(id, spec, target, has_blood, version, commit, opts, tried);
+        SourceKind::Unsupported(scheme) => {
+            tried.push(format!(
+                "source {spec}: unsupported extension URL scheme '{scheme}' (only http://, https://, and file:// are supported)"
+            ));
+            None
         }
-        match fetch_url_cached(spec, &opts.fetch_cache) {
-            Ok(path) => try_local_path(id, &path, hint, target, has_blood, opts, tried),
-            Err(e) => {
-                tried.push(format!("url {spec}: {e}"));
-                None
+        SourceKind::HttpUrl => {
+            if !opts.allow_network {
+                tried.push(format!("url {spec}: skipped (offline mode)"));
+                return None;
+            }
+            if spec.ends_with(".git") {
+                let bundle = try_git_source(
+                    id,
+                    spec,
+                    target,
+                    has_blood,
+                    env_allow_loopback(),
+                    version,
+                    commit,
+                    opts,
+                    tried,
+                )?;
+                if let Some(expected) = expected_blake3
+                    && bundle.blake3 != expected
+                {
+                    tried.push(format!(
+                        "url {spec}: blake3 digest mismatch: expected {}, got {}",
+                        hex::encode(expected),
+                        hex::encode(bundle.blake3)
+                    ));
+                    return None;
+                }
+                return Some(bundle);
+            }
+            match fetch_url_cached_verified(
+                spec,
+                ExpectedDigest {
+                    sha256: None,
+                    blake3: expected_blake3,
+                },
+                &opts.fetch_cache,
+                env_allow_loopback(),
+                true,
+            ) {
+                Ok(path) => try_local_path(id, &path, hint, target, has_blood, opts, tried),
+                Err(e) => {
+                    tried.push(format!("url {spec}: {e}"));
+                    None
+                }
             }
         }
-    } else {
-        try_local_path(id, Path::new(spec), hint, target, has_blood, opts, tried)
     }
 }
 
@@ -2098,89 +3276,273 @@ fn try_extension_dir(
     None
 }
 
-fn fetch_url_cached(url: &str, cache_root: &Path) -> Result<PathBuf> {
-    fs::create_dir_all(cache_root)?;
-    let key = hex::encode(blake3::hash(url.as_bytes()).as_bytes());
-    let suffix = if url.ends_with(".baext") {
+#[derive(Debug)]
+enum FetchError {
+    Fatal(anyhow::Error),
+    Retryable(anyhow::Error),
+}
+
+impl FetchError {
+    fn fatal(err: anyhow::Error) -> Self {
+        Self::Fatal(err)
+    }
+
+    fn retryable(err: anyhow::Error) -> Self {
+        Self::Retryable(err)
+    }
+
+    fn is_fatal(&self) -> bool {
+        matches!(self, Self::Fatal(_))
+    }
+
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Fatal(err) | Self::Retryable(err) => err,
+        }
+    }
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fatal(err) | Self::Retryable(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for FetchError {}
+
+fn create_unique_temp_file(
+    cache_root: &Path,
+    prefix: &str,
+    suffix: &str,
+) -> Result<(PathBuf, File)> {
+    fs::create_dir_all(cache_root).with_context(|| format!("creating {}", cache_root.display()))?;
+    loop {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = cache_root.join(format!("{prefix}-{}-{seq}{suffix}", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+        }
+    }
+}
+
+fn create_unique_temp_dir(cache_root: &Path, prefix: &str) -> Result<PathBuf> {
+    fs::create_dir_all(cache_root).with_context(|| format!("creating {}", cache_root.display()))?;
+    loop {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = cache_root.join(format!("{prefix}-{}-{seq}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+        }
+    }
+}
+
+fn fetch_url_cached_verified(
+    raw_url: &str,
+    extra_expected: ExpectedDigest,
+    cache_root: &Path,
+    allow_loopback: bool,
+    caller_is_home: bool,
+) -> std::result::Result<PathBuf, FetchError> {
+    let (clean_url, frag_expected) =
+        parse_url_integrity(raw_url).map_err(FetchError::fatal)?;
+    let expected =
+        merge_expected(frag_expected, extra_expected, clean_url).map_err(FetchError::fatal)?;
+    validate_ext_fetch_url(clean_url, allow_loopback).map_err(FetchError::fatal)?;
+
+    let mut key_hasher = blake3::Hasher::new();
+    key_hasher.update(clean_url.as_bytes());
+    if let Some(digest) = expected.sha256 {
+        key_hasher.update(&digest);
+    }
+    if let Some(digest) = expected.blake3 {
+        key_hasher.update(&digest);
+    }
+    let key = hex::encode(key_hasher.finalize().as_bytes());
+    let path_part = clean_url.split('?').next().unwrap_or(clean_url);
+    let lower = path_part.to_ascii_lowercase();
+    let suffix = if lower.ends_with(".baext") {
         ".baext"
-    } else if url.ends_with(".tar.gz") || url.ends_with(".tgz") {
+    } else if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
+        ".tar.zst"
+    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
         ".tar.gz"
-    } else if url.ends_with(".tar") {
+    } else if lower.ends_with(".tar") {
         ".tar"
     } else {
         ".bin"
     };
     let dest = cache_root.join(format!("{key}{suffix}"));
     if dest.is_file() {
+        if let Err(err) = verify_file_digest(&dest, expected, clean_url) {
+            let _ = fs::remove_file(&dest);
+            return Err(FetchError::fatal(err));
+        }
         return Ok(dest);
     }
+
     let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(60)))
-        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .max_redirects(0)
+        .http_status_as_error(false)
         .build();
     let agent: ureq::Agent = config.into();
-    let mut resp = agent
-        .get(url)
-        .call()
-        .with_context(|| format!("GET {url}"))?;
-    let mut reader = resp.body_mut().as_reader();
-    let tmp = cache_root.join(format!(".dl-{key}-{}.tmp", std::process::id()));
-    let mut out = File::create(&tmp)?;
-    if let Err(e) = std::io::copy(&mut reader, &mut out) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("downloading {url}"));
+    let mut current_url = clean_url.to_owned();
+    let mut redirects = 0u32;
+    loop {
+        if caller_is_home {
+            HOME_EXT_HTTP_FETCH_COUNT.fetch_add(1, Ordering::Relaxed);
+        } else {
+            WORKER_EXT_HTTP_FETCH_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut resp = match agent.get(current_url.as_str()).call() {
+            Ok(resp) => resp,
+            Err(err) => {
+                return Err(FetchError::retryable(anyhow::anyhow!(
+                    "GET {current_url}: {err}"
+                )));
+            }
+        };
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let Some(location) = resp
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+            else {
+                return Err(FetchError::fatal(anyhow::anyhow!(
+                    "GET {current_url}: redirect ({status}) without Location header"
+                )));
+            };
+            if redirects >= 10 {
+                return Err(FetchError::fatal(anyhow::anyhow!(
+                    "GET {current_url}: too many redirects (max 10)"
+                )));
+            }
+            redirects += 1;
+            let next_url = resolve_redirect_url(&current_url, &location)
+                .with_context(|| format!("resolving redirect from {current_url}"))
+                .map_err(FetchError::fatal)?;
+            if is_https_url(&current_url) && is_plain_http_url(&next_url) {
+                return Err(FetchError::fatal(anyhow::anyhow!(
+                    "refusing extension redirect downgrade from https to http: {current_url} -> {next_url}"
+                )));
+            }
+            validate_ext_fetch_url(&next_url, allow_loopback).map_err(FetchError::fatal)?;
+            current_url = next_url;
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            let err = anyhow::anyhow!("GET {current_url}: HTTP status {status}");
+            return Err(if status == 404 || status == 410 {
+                FetchError::retryable(err)
+            } else {
+                FetchError::fatal(err)
+            });
+        }
+        let (tmp, mut out) = create_unique_temp_file(cache_root, &format!(".dl-{key}"), ".tmp")
+            .map_err(FetchError::retryable)?;
+        let copy_result = (|| -> Result<()> {
+            let mut reader = resp.body_mut().as_reader();
+            std::io::copy(&mut reader, &mut out)
+                .with_context(|| format!("downloading {current_url}"))?;
+            out.flush()
+                .with_context(|| format!("flushing {current_url}"))?;
+            out.sync_all()
+                .with_context(|| format!("syncing {current_url}"))?;
+            Ok(())
+        })();
+        drop(out);
+        if let Err(err) = copy_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(FetchError::retryable(err));
+        }
+        if let Err(err) = verify_file_digest(&tmp, expected, clean_url) {
+            let _ = fs::remove_file(&tmp);
+            return Err(FetchError::fatal(err));
+        }
+        if let Err(err) = fs::rename(&tmp, &dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(FetchError::retryable(anyhow::anyhow!(
+                "caching {clean_url} to {}: {err}",
+                dest.display()
+            )));
+        }
+        return Ok(dest);
     }
-    out.flush()?;
-    drop(out);
-    fs::rename(&tmp, &dest)?;
-    Ok(dest)
+}
+
+enum ArchiveFormat {
+    Tar,
+    Gzip,
+    Zstd,
 }
 
 fn extract_tar_cached(archive_path: &Path, cache_root: &Path) -> Result<PathBuf> {
-    let (key, is_gzip) = {
-        use std::io::Read;
+    let (key, format) = {
         let mut file = fs::File::open(archive_path)?;
         let mut hasher = blake3::Hasher::new();
         let mut buf = [0u8; 64 * 1024];
-        let mut magic = [0u8; 2];
+        let mut magic = [0u8; 4];
         let mut magic_len = 0usize;
         loop {
             let n = file.read(&mut buf)?;
             if n == 0 {
                 break;
             }
-            if magic_len < 2 {
-                let take = (2 - magic_len).min(n);
+            if magic_len < 4 {
+                let take = (4 - magic_len).min(n);
                 magic[magic_len..magic_len + take].copy_from_slice(&buf[..take]);
                 magic_len += take;
             }
             hasher.update(&buf[..n]);
         }
-        (
-            hex::encode(hasher.finalize().as_bytes()),
-            magic_len == 2 && magic == [0x1f, 0x8b],
-        )
+        let format = if magic_len >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+            ArchiveFormat::Gzip
+        } else if magic_len == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
+            ArchiveFormat::Zstd
+        } else {
+            ArchiveFormat::Tar
+        };
+        (hex::encode(hasher.finalize().as_bytes()), format)
     };
     let dest = cache_root.join(format!("unpacked-{key}"));
     if dest.join(".ready").is_file() {
         return Ok(dest);
     }
     fs::create_dir_all(cache_root)?;
-    let tmp = cache_root.join(format!(".unpack-{key}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp)?;
-    let reader = std::io::BufReader::with_capacity(64 * 1024, fs::File::open(archive_path)?);
-    let res = if is_gzip {
-        let dec = flate2::read::GzDecoder::new(reader);
-        tar::Archive::new(dec).unpack(&tmp)
-    } else {
-        tar::Archive::new(reader).unpack(&tmp)
-    };
+    let tmp = create_unique_temp_dir(cache_root, &format!(".unpack-{key}"))?;
+    let res = (|| -> Result<()> {
+        let reader = std::io::BufReader::with_capacity(64 * 1024, fs::File::open(archive_path)?);
+        match format {
+            ArchiveFormat::Gzip => {
+                let dec = flate2::read::GzDecoder::new(reader);
+                unpack_tar_strict(dec, &tmp)?;
+            }
+            ArchiveFormat::Zstd => {
+                let dec = ruzstd::decoding::StreamingDecoder::new(reader).map_err(|e| {
+                    anyhow::anyhow!(
+                        "initializing zstd decoder for {}: {e}",
+                        archive_path.display()
+                    )
+                })?;
+                unpack_tar_strict(dec, &tmp)?;
+            }
+            ArchiveFormat::Tar => unpack_tar_strict(reader, &tmp)?,
+        }
+        fs::write(tmp.join(".ready"), b"1")?;
+        Ok(())
+    })();
     if let Err(e) = res {
         let _ = fs::remove_dir_all(&tmp);
-        return Err(e).with_context(|| format!("extracting {}", archive_path.display()));
+        return Err(e.context(format!("extracting {}", archive_path.display())));
     }
-    fs::write(tmp.join(".ready"), b"1")?;
     if fs::rename(&tmp, &dest).is_err() {
         let _ = fs::remove_dir_all(&tmp);
         ensure!(
@@ -2191,17 +3553,378 @@ fn extract_tar_cached(archive_path: &Path, cache_root: &Path) -> Result<PathBuf>
     Ok(dest)
 }
 
+fn unpack_tar_strict<R: Read>(reader: R, dest: &Path) -> Result<()> {
+    let mut archive = tar::Archive::new(reader);
+    let mut seen = BTreeSet::new();
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let entry_type = entry.header().entry_type();
+        if !matches!(
+            entry_type,
+            tar::EntryType::Regular | tar::EntryType::Directory
+        ) {
+            let raw = entry.path_bytes();
+            let path = String::from_utf8_lossy(&raw);
+            bail!(
+                "tar entry '{path}' has forbidden entry type {entry_type:?} (only regular files and directories are allowed)"
+            );
+        }
+        let is_dir = entry_type == tar::EntryType::Directory;
+        let raw_bytes = entry.path_bytes().into_owned();
+        let raw_path = match String::from_utf8(raw_bytes) {
+            Ok(path) => path,
+            Err(err) => bail!(
+                "tar entry path is not valid UTF-8: '{}'",
+                String::from_utf8_lossy(err.as_bytes())
+            ),
+        };
+        if raw_path.starts_with('/') {
+            bail!("absolute archive entry path '{raw_path}'");
+        }
+        let mut rel = raw_path.as_str();
+        if is_dir {
+            rel = rel.trim_end_matches('/');
+        }
+        if let Some(stripped) = rel.strip_prefix("./") {
+            rel = stripped;
+        }
+        if rel.is_empty() || rel == "." {
+            if is_dir {
+                continue;
+            }
+            bail!("invalid archive entry path '{raw_path}'");
+        }
+        let rel_path = validate_rel_path(rel)
+            .with_context(|| format!("invalid archive entry path '{raw_path}'"))?;
+        if is_dir {
+            fs::create_dir_all(dest.join(&rel_path))?;
+            continue;
+        }
+        if !seen.insert(rel_path.clone()) {
+            bail!("duplicate archive entry path '{raw_path}'");
+        }
+        let out_path = dest.join(&rel_path);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        #[cfg(unix)]
+        let executable = entry
+            .header()
+            .mode()
+            .map(|mode| mode & 0o111 != 0)
+            .unwrap_or(false);
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out_path)
+            .with_context(|| format!("creating archive entry {}", out_path.display()))?;
+        std::io::copy(&mut entry, &mut out)
+            .with_context(|| format!("extracting archive entry {raw_path}"))?;
+        out.flush()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm = if executable { 0o755 } else { 0o644 };
+            fs::set_permissions(&out_path, fs::Permissions::from_mode(perm))?;
+        }
+    }
+    Ok(())
+}
+
+fn file_starts_with(path: &Path, magic: &[u8]) -> Result<bool> {
+    let mut file =
+        File::open(path).with_context(|| format!("opening downloaded extension {}", path.display()))?;
+    let mut buf = vec![0u8; magic.len()];
+    let mut read = 0usize;
+    while read < magic.len() {
+        let n = file.read(&mut buf[read..])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        read += n;
+    }
+    Ok(buf.as_slice() == magic)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
+    for entry in fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            bail!(
+                "unpacked extension archive contains unsupported symlink {}",
+                entry.path().display()
+            );
+        }
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if file_type.is_file() {
+            fs::copy(&from, &to)
+                .with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
+        } else {
+            bail!(
+                "unpacked extension archive contains unsupported entry {}",
+                from.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn install_bundle_and_pack(
+    cache_root: &Path,
+    id: &str,
+    bundle: PackedBundle,
+) -> Result<(PathBuf, Arc<PackedBundle>)> {
+    let host_target = host_target_triple();
+    let prebuilt_dir = cached_ext_dir(cache_root, id, &bundle.blake3);
+    let dir = unpack_and_cache(cache_root, id, bundle.blake3, bundle.bytes.as_slice())
+        .with_context(|| format!("installing extension '{id}' bundle"))?;
+    if bundle.kind == ExtBundleKind::Binary && bundle.target == host_target && dir == prebuilt_dir
+    {
+        return Ok((dir, Arc::new(bundle)));
+    }
+    let compiled = pack_binary_dir(&dir, &host_target, true)
+        .with_context(|| format!("repacking compiled extension '{id}' for '{host_target}'"))?;
+    let installed = unpack_and_cache(cache_root, id, compiled.blake3, compiled.bytes.as_slice())
+        .with_context(|| format!("installing compiled extension '{id}' bundle"))?;
+    Ok((installed, Arc::new(compiled)))
+}
+
+/// Fetch, verify, and build one deferred remote extension spec on a worker pod.
+pub fn fetch_and_build_remote_ext(
+    spec: &RemoteExtSpec,
+    cache_root: &Path,
+    allow_loopback: bool,
+) -> Result<(PathBuf, Arc<PackedBundle>)> {
+    ensure!(!spec.id.is_empty(), "remote extension spec has empty id");
+    ensure!(
+        !spec.candidates.is_empty(),
+        "remote extension '{}' has no candidates",
+        spec.id
+    );
+    let fetch_cache = cache_root.join("ext-fetch");
+    let host_target = host_target_triple();
+    let mut last_error: Option<String> = None;
+
+    for candidate in &spec.candidates {
+        if candidate.is_git {
+            validate_ext_fetch_url(&candidate.url, allow_loopback)
+                .with_context(|| format!("validating git extension URL {}", candidate.url))?;
+            ensure!(
+                candidate.expected_sha256.is_none(),
+                "extension '{}': sha256 pin is only supported for archive/bundle URLs, not git repositories ({})",
+                spec.id,
+                candidate.url
+            );
+            let opts = ResolveOptions {
+                extra_search_dirs: Vec::new(),
+                use_default_search_dirs: false,
+                extra_sources: Vec::new(),
+                config_path: None,
+                fetch_cache: fetch_cache.clone(),
+                allow_network: true,
+            };
+            let mut tried = Vec::new();
+            let version = (!candidate.version.is_empty()).then_some(candidate.version.as_str());
+            let commit = (!candidate.commit.is_empty()).then_some(candidate.commit.as_str());
+            let has_blood = locate_blood_binary().is_some();
+            let Some(bundle) = try_git_source(
+                &spec.id,
+                &candidate.url,
+                &spec.target,
+                has_blood,
+                allow_loopback,
+                version,
+                commit,
+                &opts,
+                &mut tried,
+            ) else {
+                last_error = Some(format!(
+                    "git {}: {}",
+                    candidate.url,
+                    tried.join("; ")
+                ));
+                continue;
+            };
+            if let Some(expected) = candidate.expected_blake3
+                && bundle.blake3 != expected
+            {
+                bail!(
+                    "extension '{}': git source {} blake3 digest mismatch: expected {}, got {}",
+                    spec.id,
+                    candidate.url,
+                    hex::encode(expected),
+                    hex::encode(bundle.blake3)
+                );
+            }
+            return install_bundle_and_pack(cache_root, &spec.id, bundle);
+        }
+
+        let fetched = match fetch_url_cached_verified(
+            &candidate.url,
+            ExpectedDigest {
+                sha256: candidate.expected_sha256,
+                blake3: candidate.expected_blake3,
+            },
+            &fetch_cache,
+            allow_loopback,
+            false,
+        ) {
+            Ok(path) => path,
+            Err(err) => {
+                if err.is_fatal() {
+                    return Err(err.into_anyhow());
+                }
+                last_error = Some(err.to_string());
+                continue;
+            }
+        };
+
+        if file_starts_with(&fetched, BUNDLE_MAGIC)? {
+            let bytes = fs::read(&fetched)
+                .with_context(|| format!("reading downloaded extension {}", fetched.display()))?;
+            let bundle = parse_bundle(bytes)
+                .with_context(|| format!("parsing extension bundle from {}", candidate.url))?;
+            ensure!(
+                bundle.id == spec.id,
+                "extension '{}': bundle from {} declares id '{}'",
+                spec.id,
+                candidate.url,
+                bundle.id
+            );
+            return install_bundle_and_pack(cache_root, &spec.id, bundle);
+        }
+
+        let unpacked = extract_tar_cached(&fetched, &fetch_cache)
+            .with_context(|| format!("extracting extension archive from {}", candidate.url))?;
+        let ext_root = find_extension_root(&unpacked, &spec.id).with_context(|| {
+            format!(
+                "extension '{}': no extension.toml for '{}' in archive from {}",
+                spec.id, spec.id, candidate.url
+            )
+        })?;
+        let manifest_path = ext_root.join("extension.toml");
+        let manifest = parse_manifest_toml(&manifest_path)
+            .with_context(|| format!("parsing {}", manifest_path.display()))?;
+        ensure!(
+            manifest.id == spec.id,
+            "extension '{}': archive from {} declares extension.toml id '{}'",
+            spec.id,
+            candidate.url,
+            manifest.id
+        );
+        ensure_supported_manifest_abi(&manifest)?;
+
+        let work_dir = create_unique_temp_dir(cache_root, &format!(".ext-work-{}", safe_id_dir(&spec.id)))?;
+        let built = (|| -> Result<(PathBuf, Arc<PackedBundle>)> {
+            copy_dir_recursive(&ext_root, &work_dir)?;
+            let mut prebuilt_note = None;
+            let mut prebuilt = None;
+            if candidate.target_hint.as_deref() != Some("source") {
+                let lib = resolve_library_path_for_target(
+                    &work_dir,
+                    &manifest.library_name,
+                    &host_target,
+                    true,
+                )
+                .with_context(|| {
+                    format!("locating extension library in archive from {}", candidate.url)
+                })?;
+                if let Some(lib) = lib {
+                    match probe_shared_library(&lib) {
+                        Ok(()) => {
+                            prebuilt = Some(pack_binary_dir(&work_dir, &host_target, true)?);
+                        }
+                        Err(err) => {
+                            prebuilt_note = Some(format!(
+                                "library {} failed load probe: {err}",
+                                lib.display()
+                            ));
+                        }
+                    }
+                }
+            }
+            let packed = match prebuilt {
+                Some(packed) => packed,
+                None => {
+                    if blood_entry_for_dir(&work_dir, &manifest).is_some() {
+                        remove_prebuilt_libraries(&work_dir, &manifest, &host_target);
+                        let built_lib = compile_blood_source_in(&work_dir, Some(cache_root))?;
+                        probe_shared_library(&built_lib).map_err(anyhow::Error::msg)?;
+                        pack_binary_dir(&work_dir, &host_target, true)?
+                    } else if let Some(note) = prebuilt_note {
+                        bail!(
+                            "extension '{}': archive from {} contains no matching loadable binary for '{host_target}' ({note}) and no Blood source to compile",
+                            spec.id,
+                            candidate.url
+                        );
+                    } else {
+                        bail!(
+                            "extension '{}': archive from {} contains no matching loadable binary for '{host_target}' and no Blood source to compile",
+                            spec.id,
+                            candidate.url
+                        );
+                    }
+                }
+            };
+            let installed =
+                unpack_and_cache(cache_root, &spec.id, packed.blake3, packed.bytes.as_slice())?;
+            Ok((installed, Arc::new(packed)))
+        })();
+        let _ = fs::remove_dir_all(&work_dir);
+        let (installed, packed) = built?;
+        return Ok((installed, packed));
+    }
+
+    if let Some(err) = last_error {
+        bail!(
+            "failed to fetch extension '{}' from {} candidate(s): {err}",
+            spec.id,
+            spec.candidates.len()
+        );
+    }
+    bail!(
+        "failed to fetch extension '{}': no candidates succeeded",
+        spec.id
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_git_source(
     id: &str,
     repo: &str,
     target: &str,
     has_blood: bool,
+    allow_loopback: bool,
     version: Option<&str>,
     commit: Option<&str>,
     opts: &ResolveOptions,
     tried: &mut Vec<String>,
 ) -> Option<PackedBundle> {
+    match classify_source_spec(repo) {
+        SourceKind::HttpUrl => {
+            if let Err(err) = validate_ext_fetch_url(repo, allow_loopback) {
+                tried.push(format!("git {repo}: {err}"));
+                return None;
+            }
+        }
+        SourceKind::Local(_) => {
+            tried.push(format!(
+                "git {repo}: unsupported extension URL scheme (only http:// and https:// git repositories are supported)"
+            ));
+            return None;
+        }
+        SourceKind::Unsupported(scheme) => {
+            tried.push(format!(
+                "git {repo}: unsupported extension URL scheme '{scheme}' (only http:// and https:// git repositories are supported)"
+            ));
+            return None;
+        }
+    }
     if !opts.allow_network {
         tried.push(format!("git {repo}: skipped (offline mode)"));
         return None;

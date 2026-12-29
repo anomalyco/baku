@@ -66,6 +66,31 @@ fn blake3_of(data: &[u8]) -> Hash {
     *blake3::hash(data).as_bytes()
 }
 
+fn take_bundle_slice<'a>(data: &'a [u8], cursor: &mut usize, n: usize) -> Result<&'a [u8]> {
+    let end = cursor
+        .checked_add(n)
+        .context("BRRB0001 bundle offset overflow")?;
+    let slice = data
+        .get(*cursor..end)
+        .context("truncated BRRB0001 input bundle")?;
+    *cursor = end;
+    Ok(slice)
+}
+
+fn read_bundle_u32(data: &[u8], cursor: &mut usize) -> Result<u32> {
+    let bytes: [u8; 4] = take_bundle_slice(data, cursor, 4)?
+        .try_into()
+        .context("invalid BRRB0001 u32 field")?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_bundle_u64(data: &[u8], cursor: &mut usize) -> Result<u64> {
+    let bytes: [u8; 8] = take_bundle_slice(data, cursor, 8)?
+        .try_into()
+        .context("invalid BRRB0001 u64 field")?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
 /// One ordered leaf of a manifest: its length and both digests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, std::hash::Hash, Serialize, Deserialize)]
 pub struct Chunk {
@@ -203,6 +228,114 @@ impl Manifest {
             bail!("recipe is not renderable");
         }
         let chunks: Vec<Chunk> = data.chunks(CHUNK_SIZE as usize).map(Chunk::new).collect();
+        let digest = if chunks.len() == 1 {
+            chunks[0].sha256
+        } else {
+            sha256(data)
+        };
+        Self::projected(chunks, data.len() as u64, digest, recipe, false)
+    }
+
+    /// Freeze a `BRRB0001` remote-run input bundle (or fall back to
+    /// [`Manifest::from_output_bytes`] for non-bundle bytes) while keeping
+    /// every input file's first leaf independently aligned.
+    pub fn from_input_bundle_bytes(data: &[u8], recipe: Recipe) -> Result<Self> {
+        use ba_protocol::farm::remote_run::{BUNDLE_MAGIC, BUNDLE_VERSION};
+        if data.is_empty() {
+            bail!("cannot describe an empty payload");
+        }
+        if data.len() as u64 > MAX_DATA {
+            bail!("payload is {} bytes (max {MAX_DATA})", data.len());
+        }
+        if recipe.dimensions().is_none() {
+            bail!("recipe is not renderable");
+        }
+        if !data.starts_with(BUNDLE_MAGIC) {
+            return Self::from_output_bytes(data, recipe);
+        }
+
+        let mut cursor = 0usize;
+        let magic = take_bundle_slice(data, &mut cursor, BUNDLE_MAGIC.len())?;
+        anyhow::ensure!(magic == &BUNDLE_MAGIC[..], "invalid BRRB0001 magic");
+        let version = read_bundle_u32(data, &mut cursor)?;
+        anyhow::ensure!(
+            version == BUNDLE_VERSION,
+            "unsupported BRRB0001 bundle version {version}"
+        );
+        let spec_len = usize::try_from(read_bundle_u32(data, &mut cursor)?)
+            .context("BRRB0001 spec length overflow")?;
+        let _spec = take_bundle_slice(data, &mut cursor, spec_len)?;
+        let file_count = usize::try_from(read_bundle_u32(data, &mut cursor)?)
+            .context("BRRB0001 file count overflow")?;
+        let header_end = cursor;
+        let header = &data[..header_end];
+
+        let mut entries = Vec::new();
+        for _ in 0..file_count {
+            let entry_start = cursor;
+            let rel_len = usize::try_from(read_bundle_u32(data, &mut cursor)?)
+                .context("BRRB0001 path length overflow")?;
+            let _rel = take_bundle_slice(data, &mut cursor, rel_len)?;
+            let file_len = usize::try_from(read_bundle_u64(data, &mut cursor)?)
+                .context("BRRB0001 file length overflow")?;
+            let _digest = take_bundle_slice(data, &mut cursor, 32)?;
+            let _file = take_bundle_slice(data, &mut cursor, file_len)?;
+            entries.push((entry_start, cursor));
+        }
+        anyhow::ensure!(
+            cursor == data.len(),
+            "trailing or truncated bytes in BRRB0001 input bundle"
+        );
+
+        let chunk_size = CHUNK_SIZE as usize;
+        let mut chunks = Vec::new();
+        for part in header.chunks(chunk_size) {
+            chunks.push(Chunk::new(part));
+        }
+        let coalesce_small = file_count > MAX_TAILS;
+        if !coalesce_small {
+            for (start, end) in &entries {
+                for part in data[*start..*end].chunks(chunk_size) {
+                    chunks.push(Chunk::new(part));
+                }
+            }
+        } else {
+            const SMALL_ENTRY: usize = 64 * 1024;
+            let mut pending: Option<(usize, usize)> = None;
+            for (start, end) in entries {
+                let len = end - start;
+                if len >= SMALL_ENTRY {
+                    if let Some((pending_start, pending_end)) = pending.take() {
+                        for part in data[pending_start..pending_end].chunks(chunk_size) {
+                            chunks.push(Chunk::new(part));
+                        }
+                    }
+                    for part in data[start..end].chunks(chunk_size) {
+                        chunks.push(Chunk::new(part));
+                    }
+                } else {
+                    match pending {
+                        Some((pending_start, pending_end))
+                            if pending_end - pending_start + len > chunk_size =>
+                        {
+                            for part in data[pending_start..pending_end].chunks(chunk_size) {
+                                chunks.push(Chunk::new(part));
+                            }
+                            pending = Some((start, end));
+                        }
+                        Some((pending_start, _)) => {
+                            pending = Some((pending_start, end));
+                        }
+                        None => pending = Some((start, end)),
+                    }
+                }
+            }
+            if let Some((pending_start, pending_end)) = pending {
+                for part in data[pending_start..pending_end].chunks(chunk_size) {
+                    chunks.push(Chunk::new(part));
+                }
+            }
+        }
         let digest = if chunks.len() == 1 {
             chunks[0].sha256
         } else {
@@ -813,5 +946,69 @@ mod tests {
         assert!(Manifest::decode(&m.encode().unwrap()).is_ok());
         m.len -= 1;
         rejected(&m);
+    }
+
+    fn input_bundle(spec: &[u8], files: &[(&str, &[u8])]) -> Vec<u8> {
+        use ba_protocol::farm::remote_run::{BUNDLE_MAGIC, BUNDLE_VERSION};
+        let mut out = Vec::new();
+        out.extend_from_slice(BUNDLE_MAGIC);
+        out.extend_from_slice(&BUNDLE_VERSION.to_le_bytes());
+        out.extend_from_slice(&(spec.len() as u32).to_le_bytes());
+        out.extend_from_slice(spec);
+        out.extend_from_slice(&(files.len() as u32).to_le_bytes());
+        for (rel, data) in files {
+            out.extend_from_slice(&(rel.len() as u32).to_le_bytes());
+            out.extend_from_slice(rel.as_bytes());
+            out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            out.extend_from_slice(blake3::hash(data).as_bytes());
+            out.extend_from_slice(data);
+        }
+        out
+    }
+
+    #[test]
+    fn input_bundle_keeps_large_asset_chunks_stable() -> Result<()> {
+        let shared = payload(5 << 20);
+        let a_shot = b"pub fn a_shot() -> i32 { 1 }";
+        let b_shot = b"pub fn b_shot() -> i32 { 2_222_222 }";
+        let bytes_a = input_bundle(
+            b"spec-a",
+            &[
+                ("scripts/a_shot.blood", &a_shot[..]),
+                ("assets/shared.bin", shared.as_slice()),
+            ],
+        );
+        let bytes_b = input_bundle(
+            b"spec-b-with-a-different-length",
+            &[
+                ("scripts/b_shot.blood", &b_shot[..]),
+                ("assets/shared.bin", shared.as_slice()),
+            ],
+        );
+        let manifest_a = Manifest::from_input_bundle_bytes(&bytes_a, recipe(8))?;
+        let manifest_b = Manifest::from_input_bundle_bytes(&bytes_b, recipe(8))?;
+        assert_ne!(manifest_a.chunks[0], manifest_b.chunks[0]);
+        assert_ne!(manifest_a.chunks[1], manifest_b.chunks[1]);
+        let shared_rel = "assets/shared.bin";
+        let mut shared_entry = Vec::new();
+        shared_entry.extend_from_slice(&(shared_rel.len() as u32).to_le_bytes());
+        shared_entry.extend_from_slice(shared_rel.as_bytes());
+        shared_entry.extend_from_slice(&(shared.len() as u64).to_le_bytes());
+        shared_entry.extend_from_slice(blake3::hash(&shared).as_bytes());
+        shared_entry.extend_from_slice(&shared);
+        let expected: Vec<Chunk> = shared_entry
+            .chunks(CHUNK_SIZE as usize)
+            .map(Chunk::new)
+            .collect();
+        assert_eq!(&manifest_a.chunks[2..], expected.as_slice());
+        assert_eq!(&manifest_b.chunks[2..], expected.as_slice());
+
+        let encoded_a = manifest_a.encode()?;
+        let decoded_a = Manifest::decode(&encoded_a)?;
+        decoded_a.verify(&bytes_a)?;
+        let encoded_b = manifest_b.encode()?;
+        let decoded_b = Manifest::decode(&encoded_b)?;
+        decoded_b.verify(&bytes_b)?;
+        Ok(())
     }
 }

@@ -14,6 +14,12 @@ Author 3D scenes in Blood 0.0.23 with `use baku;` (Z-up, meters, XYZ Euler radia
 3. **One Continuous Scene per Beat (`s.shot`):** Keep connected cuts on one timeline and switch angles with `s.shot(baku.Shot { frame, name, camera })?` (dedicated camera per cut; `.glide()` for smooth motion).
 4. **Built-in GPU Physics, `ba edit` & Farm:** `s.snow()` + `s.snow_look()`, `s.liquid(baku.Fluid { look: baku.liquid(.Water|.ArterialBlood|...), ... })` (`material: .None` for Beer-Lambert optics), `s.couple_snow_liquid(true)`, `o.hair`, `o.cloth`/`s.wardrobe`, `o.soft_body`, `ba edit` (`--project .`), and `ba farm` / `ba worker`.
 
+## Cloud Farm & Extensions
+
+- **URL extensions (fetch once, compile once, P2P fan-out):** `ba run --cloud-only --ext-source <id>=https://.../ext.tar.zst#sha256=<64hex>` or register once with `ba farm ext add <id> --source https://... [--sha256 <64hex>] [--blake3 <64hex>]`. Supports `.baext`, `.tar`, `.tar.gz`, `.tar.zst`, `.git`, `<id>@<target>=...`, `#sha256=`/`#blake3=`, and `$BAKU_EXT_REGISTRY_URL`. One worker pod per target triple downloads and verifies it (0 bytes through Home), compiles it natively with Blood when source-only, and fans it out to sibling pods via P2P.
+- **Local extensions & shared assets:** local `--ext-source` directories and shared project assets in `ba run --cloud-only` are chunked on file boundaries and uploaded at most once from Home; parallel or subsequent shots (including separate `--session s1` / `--session s2`) pull cached BLAKE3 chunks pod-to-pod via P2P.
+- **Keep the default shared `BAKU_RUNTIME_DIR`** across sessions so they share the singleton Home broker, remote extension cache, and pod-to-pod CAS pool.
+
 ## Quick Start (Warm Incremental Loop)
 
 ```sh
