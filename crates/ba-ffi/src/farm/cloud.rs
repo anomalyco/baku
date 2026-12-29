@@ -389,6 +389,9 @@ impl CloudController {
                     if let Some(rp) = raw_peers.iter().find(|p| p.id == peer_bytes) {
                         entry.record.state = match rp.state {
                             "rendering" | "staging" | "calibrating" => BA_FARM_POD_BUSY,
+                            s if ba_protocol::farm::remote_run::RemoteRunStage::is_active_worker_state(s) => {
+                                BA_FARM_POD_BUSY
+                            }
                             "idle" => BA_FARM_POD_IDLE,
                             "draining" => BA_FARM_POD_RETIRING,
                             _ => entry.record.state,

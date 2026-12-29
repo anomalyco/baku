@@ -305,16 +305,30 @@ pub(super) fn permit(g: &Globals, ids: &str, manual: bool, cloud_only: bool) -> 
         ids.len() <= ba_protocol::farm::MAX_PEERS * 33 && ids.split(',').all(hex_id),
         "expected public invite ID(s)"
     );
-    if manual {
+    let ready_ids;
+    let active_ids = if manual {
         // The invite-only path has no provider lease to wait on. In the
         // gap between the last receipt and Ready the grant is still busy.
-        await_ready(g, ids.split(','))?;
-    }
+        let requested: Vec<String> = ids.split(',').map(str::to_owned).collect();
+        let outcome = await_ready(g, &requested)?;
+        if !outcome.dead.is_empty() {
+            eprintln!(
+                "warning: dropping {} unavailable cloud worker(s), continuing with {}: {}",
+                outcome.dead.len(),
+                outcome.ready.len(),
+                format_dead(&outcome.dead)
+            );
+        }
+        ready_ids = outcome.ready.join(",");
+        ready_ids.as_str()
+    } else {
+        ids
+    };
     let session = g.session_name();
     let id = if cloud_only {
-        admin(g, &["permit", &session, ids, "--cloud-only"])?
+        admin(g, &["permit", &session, active_ids, "--cloud-only"])?
     } else {
-        admin(g, &["permit", &session, ids])?
+        admin(g, &["permit", &session, active_ids])?
     };
     ensure!(hex_id(&id), "invalid operation permit");
     Ok(id)
@@ -1147,7 +1161,7 @@ pub(super) fn watch(g: &Globals, name: &str) -> Result<()> {
 /// staging or publication. Hard expiry always wins. Drop starts the warm clock.
 pub(crate) struct Lease<'a> {
     globals: &'a Globals,
-    selection: &'a Selection,
+    provider: String,
     pub(super) ids: Vec<String>,
     pub(super) presets: Vec<String>,
     claims: Vec<File>,
@@ -1158,9 +1172,9 @@ pub(crate) struct Lease<'a> {
 impl Lease<'_> {
     pub(super) fn summary(&self) -> Value {
         let mut out = json!({
-            "provider": self.selection.provider,
+            "provider": self.provider,
             "created": self.created.len(),
-            "reused": self.ids.len() - self.created.len(),
+            "reused": self.ids.len().saturating_sub(self.created.len()),
             "invites": self.ids,
         });
         if !self.presets.is_empty() {
@@ -1168,8 +1182,45 @@ impl Lease<'_> {
         }
         out
     }
+    fn drop_dead(&mut self, dead: &[(String, String)]) {
+        if dead.is_empty() {
+            return;
+        }
+        let is_dead = |id: &str| dead.iter().any(|(d, _)| d == id);
+        let mut i = 0;
+        while i < self.ids.len() {
+            if is_dead(&self.ids[i]) {
+                self.ids.remove(i);
+                if i < self.claims.len() {
+                    self.claims.remove(i);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        let Ok((c, mut store)) = registry::open(&self.provider, true) else {
+            eprintln!(
+                "warning: could not open provider '{}' ledger to retire dropped worker(s); run ba farm reconcile",
+                self.provider
+            );
+            return;
+        };
+        let tags: Vec<String> = store
+            .ledger
+            .instances
+            .iter()
+            .filter(|row| is_dead(&row.invite))
+            .map(|row| row.tag.clone())
+            .collect();
+        self.created.retain(|tag| !tags.contains(tag));
+        for tag in tags {
+            if let Err(err) = retire(self.globals, &mut store, &c, &tag) {
+                eprintln!("warning: failed to retire dropped cloud worker {tag}: {err:#}");
+            }
+        }
+    }
     fn finish(&self) -> Result<()> {
-        let (c, mut store) = registry::open(&self.selection.provider, true)?;
+        let (c, mut store) = registry::open(&self.provider, true)?;
         let now = now_secs();
         let mut tags = Vec::new();
         for row in &mut store.ledger.instances {
@@ -1207,19 +1258,27 @@ impl Drop for Lease<'_> {
     }
 }
 
-pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Result<Lease<'a>> {
-    acquire_inner(g, s, render, None)
+pub(super) fn acquire<'a>(g: &'a Globals, s: &Selection, render: bool) -> Result<Lease<'a>> {
+    acquire_inner(g, s, render, None, false)
+}
+
+/// Best-effort acquisition used when scaling out extra render workers after a
+/// single-pod `remote_run` has already succeeded: keeps whatever subset of
+/// `s.count` can be provisioned (including 0) instead of aborting the batch.
+pub(super) fn acquire_partial<'a>(g: &'a Globals, s: &Selection, render: bool) -> Result<Lease<'a>> {
+    acquire_inner(g, s, render, None, true)
 }
 
 fn acquire_inner<'a>(
     g: &'a Globals,
-    s: &'a Selection,
+    s: &Selection,
     render: bool,
     cancel: Option<&std::sync::atomic::AtomicBool>,
+    allow_partial: bool,
 ) -> Result<Lease<'a>> {
     let mut lease = Lease {
         globals: g,
-        selection: s,
+        provider: s.provider.clone(),
         ids: Vec::new(),
         presets: Vec::new(),
         claims: Vec::new(),
@@ -1231,7 +1290,7 @@ fn acquire_inner<'a>(
     {
         // Declared after the lease so rollback always runs after this lock is released.
         let (c, mut store) = registry::open(&s.provider, true)?;
-        if let Err(error) = preflight(s, &session, &c, &store) {
+        if !allow_partial && let Err(error) = preflight(s, &session, &c, &store) {
             // A different session's revoked or expired row can fill the
             // last slot. Settle it before retrying admission. Never subtract
             // it speculatively, or contact a provider for a healthy full pool.
@@ -1510,6 +1569,9 @@ fn acquire_inner<'a>(
                         if let Some(ticket) = batch.pending.pop() {
                             admin(g, &["revoke", &ticket.id])?;
                         }
+                        if allow_partial {
+                            break;
+                        }
                         if ordered_presets.len() > 1 {
                             let summary = attempts_log
                                 .iter()
@@ -1531,6 +1593,15 @@ fn acquire_inner<'a>(
                     .map(|(p, e)| format!("{p}: {e}"))
                     .collect::<Vec<_>>()
                     .join("; ");
+                if allow_partial {
+                    eprintln!(
+                        "warning: partial cloud scale-out for provider '{}' ({}/{}): {summary}",
+                        s.provider,
+                        lease.ids.len(),
+                        s.count
+                    );
+                    break;
+                }
                 if ordered_presets.len() > 1 {
                     bail!(
                         "all requested presets exhausted for provider '{}': {summary}",
@@ -1542,7 +1613,20 @@ fn acquire_inner<'a>(
         }
         lease.presets = provisioned_presets;
     }
-    await_ready_cancellable(g, lease.ids.iter().map(String::as_str), cancel)?;
+    if lease.ids.is_empty() && allow_partial {
+        lease.committed = true;
+        return Ok(lease);
+    }
+    let outcome = await_ready_cancellable(g, &lease.ids, cancel)?;
+    if !outcome.dead.is_empty() {
+        eprintln!(
+            "warning: dropping {} unavailable cloud worker(s), continuing with {}: {}",
+            outcome.dead.len(),
+            outcome.ready.len(),
+            format_dead(&outcome.dead)
+        );
+        lease.drop_dead(&outcome.dead);
+    }
     lease.committed = true;
     Ok(lease)
 }
@@ -1575,7 +1659,7 @@ pub(super) fn hold_lease(g: &Globals, s: &Selection) -> Result<()> {
         Some(img) => img.clone(),
         None => registry::open(&s.provider, false)?.0.image,
     };
-    let mut lease = acquire_inner(g, s, true, Some(&cancel))?;
+    let mut lease = acquire_inner(g, s, true, Some(&cancel), false)?;
     let reused = lease.ids.len().saturating_sub(lease.created.len());
     {
         let mut out = std::io::stdout().lock();
@@ -1590,37 +1674,87 @@ pub(super) fn hold_lease(g: &Globals, s: &Selection) -> Result<()> {
     res
 }
 
-fn await_ready<'a>(g: &Globals, ids: impl Iterator<Item = &'a str> + Clone) -> Result<()> {
+#[derive(Debug, PartialEq, Eq)]
+struct ReadyOutcome {
+    ready: Vec<String>,
+    dead: Vec<(String, String)>,
+}
+
+fn format_dead(dead: &[(String, String)]) -> String {
+    dead.iter()
+        .map(|(id, reason)| format!("{id} ({reason})"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn await_ready(g: &Globals, ids: &[String]) -> Result<ReadyOutcome> {
     await_ready_cancellable(g, ids, None)
 }
 
-fn await_ready_cancellable<'a>(
+fn await_ready_cancellable(
     g: &Globals,
-    ids: impl Iterator<Item = &'a str> + Clone,
+    ids: &[String],
     cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<()> {
+) -> Result<ReadyOutcome> {
     let started = Instant::now();
+    await_ready_with(
+        ids,
+        cancel,
+        Duration::from_secs(BOOT_S),
+        || started.elapsed(),
+        |id| inspect(g, id),
+        thread::sleep,
+    )
+}
+
+fn await_ready_with(
+    ids: &[String],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    timeout: Duration,
+    mut elapsed: impl FnMut() -> Duration,
+    mut inspect_fn: impl FnMut(&str) -> Result<String>,
+    mut sleep_fn: impl FnMut(Duration),
+) -> Result<ReadyOutcome> {
+    let mut dead: Vec<(String, String)> = Vec::new();
     loop {
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
             bail!("cloud lease cancelled while waiting for worker readiness");
         }
-        let mut ready = true;
-        for id in ids.clone() {
-            let state = inspect(g, id)?;
+        let mut ready = Vec::new();
+        let mut pending = Vec::new();
+        for id in ids {
+            if dead.iter().any(|(d, _)| d == id) {
+                continue;
+            }
+            let state = inspect_fn(id)?;
             match state.as_str() {
-                "idle" => (),
-                state if reuse::rank(state).is_some() => ready = false,
-                _ => bail!("cloud worker disappeared or became unavailable"),
+                "idle" => ready.push(id.clone()),
+                s if reuse::rank(s).is_some() => pending.push((id.clone(), s.to_owned())),
+                other => dead.push((id.clone(), format!("state={other}"))),
             }
         }
-        if ready {
-            return Ok(());
+        if pending.is_empty() {
+            if !ready.is_empty() {
+                return Ok(ReadyOutcome { ready, dead });
+            }
+            bail!(
+                "all cloud workers disappeared or became unavailable: {}",
+                format_dead(&dead)
+            );
         }
-        ensure!(
-            started.elapsed() < Duration::from_secs(BOOT_S),
-            "cloud worker readiness timed out; check relay, ABI, GPU and sandbox"
-        );
-        thread::sleep(Duration::from_millis(350));
+        if elapsed() >= timeout {
+            for (id, state) in pending {
+                dead.push((id, format!("timed out in state={state}")));
+            }
+            if !ready.is_empty() {
+                return Ok(ReadyOutcome { ready, dead });
+            }
+            bail!(
+                "cloud worker readiness timed out; check relay, ABI, GPU and sandbox ({})",
+                format_dead(&dead)
+            );
+        }
+        sleep_fn(Duration::from_millis(350));
     }
 }
 
@@ -2274,5 +2408,92 @@ mod tests {
         assert!(store.ledger.instances.is_empty());
         assert!(provider.terminated.load(Ordering::SeqCst));
         assert_eq!(broker.revoked.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn await_ready_drops_single_dead_pod_and_keeps_healthy_peers() {
+        let ids: Vec<String> = ["pod-0", "pod-1", "pod-2", "pod-3"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let mut polls: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let outcome = await_ready_with(
+            &ids,
+            None,
+            Duration::from_secs(BOOT_S),
+            || Duration::from_secs(1),
+            |id| {
+                let n = polls.entry(id.to_owned()).or_insert(0);
+                *n += 1;
+                let state = match (id, *n) {
+                    ("pod-2", _) => "gone",
+                    ("pod-3", 1) => "pending",
+                    _ => "idle",
+                };
+                Ok(state.to_owned())
+            },
+            |_| {},
+        )
+        .expect("3 healthy pods should succeed");
+        assert_eq!(outcome.ready, vec!["pod-0", "pod-1", "pod-3"]);
+        assert_eq!(outcome.dead, vec![("pod-2".to_owned(), "state=gone".to_owned())]);
+        assert_eq!(polls["pod-2"], 1, "dead pod must not be re-polled");
+    }
+
+    #[test]
+    fn await_ready_fails_with_all_ids_when_every_pod_disappears() {
+        let ids: Vec<String> = ["pod-0", "pod-1", "pod-2", "pod-3"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let err = await_ready_with(
+            &ids,
+            None,
+            Duration::from_secs(BOOT_S),
+            || Duration::from_secs(1),
+            |_| Ok("gone".to_owned()),
+            |_| {},
+        )
+        .expect_err("all 4 dead pods must fail");
+        let msg = err.to_string();
+        for id in &ids {
+            assert!(msg.contains(id), "missing {id} in {msg}");
+        }
+        assert!(msg.contains("state=gone"), "missing reason in {msg}");
+    }
+
+    #[test]
+    fn await_ready_timeout_keeps_ready_subset_and_fails_when_none_ready() {
+        let ids: Vec<String> = ["pod-0", "pod-1", "pod-2", "pod-3"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let outcome = await_ready_with(
+            &ids,
+            None,
+            Duration::from_secs(BOOT_S),
+            || Duration::from_secs(BOOT_S),
+            |id| Ok(if id == "pod-1" { "pending" } else { "idle" }.to_owned()),
+            |_| {},
+        )
+        .expect("3 idle pods should survive 1 stuck pod at timeout");
+        assert_eq!(outcome.ready, vec!["pod-0", "pod-2", "pod-3"]);
+        assert_eq!(
+            outcome.dead,
+            vec![("pod-1".to_owned(), "timed out in state=pending".to_owned())]
+        );
+
+        let err = await_ready_with(
+            &ids,
+            None,
+            Duration::from_secs(BOOT_S),
+            || Duration::from_secs(BOOT_S),
+            |id| Ok(if id == "pod-0" { "gone" } else { "pending" }.to_owned()),
+            |_| {},
+        )
+        .expect_err("0 idle pods at timeout must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("pod-0 (state=gone)"), "{msg}");
+        assert!(msg.contains("pod-1 (timed out in state=pending)"), "{msg}");
     }
 }

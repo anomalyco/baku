@@ -1624,7 +1624,7 @@ fn is_transient_worker_state(state: &str) -> bool {
     matches!(
         state,
         "rendering" | "staging" | "reserved" | "yielded" | "warming" | "calibrating" | "reconnecting"
-    )
+    ) || ba_protocol::farm::remote_run::RemoteRunStage::is_active_worker_state(state)
 }
 
 fn is_retryable_worker_reason(reason: &str) -> bool {

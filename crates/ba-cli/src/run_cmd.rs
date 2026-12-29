@@ -1381,7 +1381,7 @@ fn exec_remote_blood(
 
     // Two-step build-only `--session` runs keep Pod 0 warm by default (`retire_on_drop = false`).
     let retire_on_drop = wants_render || !explicit_session;
-    let cloud_handle = match &cloud_args {
+    let mut cloud_handle = match &cloud_args {
         Some(ca) => Some(
             ca.acquire(&scoped_globals, retire_on_drop)
                 .map_err(|e| CliError::new("INVALID_STATE", format!("{e:#}")))?,
@@ -1412,8 +1412,10 @@ fn exec_remote_blood(
         bundle_path: bundle_path.to_string_lossy().into_owned(),
         result_path: result_path.to_string_lossy().into_owned(),
     };
-    match crate::cloud::bku1_session_call(&scoped_globals, &call)
-        .map_err(|e| CliError::new("INTERNAL_ERROR", format!("{e:#}")))?
+    let progress_guard = RemoteRunProgress::start(&scoped_globals);
+    let remote_resp = crate::cloud::bku1_session_call(&scoped_globals, &call);
+    drop(progress_guard);
+    match remote_resp.map_err(|e| CliError::new("INTERNAL_ERROR", format!("{e:#}")))?
     {
         BinResp::RemoteRun { .. } => {}
         BinResp::Error {
@@ -1609,6 +1611,9 @@ fn exec_remote_blood(
         if !worker_sel.is_empty() {
             params.insert("worker".into(), json!(worker_sel));
         }
+        if let Some(h) = cloud_handle.as_mut() {
+            h.scale_out(&scoped_globals, retire_on_drop);
+        }
         let req_id = match &cloud_handle {
             Some(h) => Some(
                 h.mint_permit(&scoped_globals, None)
@@ -1680,6 +1685,70 @@ fn exec_remote_blood(
         out["sequence"] = s;
     }
     Ok(out)
+}
+
+#[cfg(feature = "farm")]
+struct RemoteRunProgress {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(feature = "farm")]
+impl RemoteRunProgress {
+    fn start(g: &Globals) -> Self {
+        use std::io::IsTerminal;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        if !std::io::stderr().is_terminal() {
+            return Self { stop, handle: None };
+        }
+        let root = session::runtime_root(g);
+        let flag = stop.clone();
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let mut last_stage = String::new();
+            while !flag.load(Ordering::Acquire) {
+                if let Some(snap) = ba_supervisor::farm::snapshot(&root, true)
+                    && let Some(workers) = snap["workers"].as_array()
+                    && let Some(w) = workers.iter().find(|w| {
+                        w["id"] != "home"
+                            && w["state"].as_str().is_some_and(|st| {
+                                st == "staging"
+                                    || ba_protocol::farm::remote_run::RemoteRunStage::is_active_worker_state(st)
+                            })
+                    })
+                    && let Some(stage) = w["state"].as_str()
+                    && stage != last_stage
+                {
+                    last_stage = stage.to_owned();
+                    let uploaded_mb = w["input_bytes_sent"].as_u64().unwrap_or(0) / (1024 * 1024);
+                    eprintln!(
+                        "[ba] remote_run stage={stage} elapsed={}s uploaded={uploaded_mb}MB",
+                        started.elapsed().as_secs()
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+#[cfg(feature = "farm")]
+impl Drop for RemoteRunProgress {
+    fn drop(&mut self) {
+        self.stop
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 #[cfg(feature = "farm")]

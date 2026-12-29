@@ -120,18 +120,79 @@ pub(super) fn psnr(a: &Path, b: &Path, frames: u32) -> Result<f64> {
     Ok(10.0 * (255.0 * 255.0 * n as f64 / sum).log10())
 }
 
+/// Verify the #685 streaming atomic frame-commit contract for a cancelled or
+/// interrupted sequence output directory: zero `.part` temp files, strictly
+/// fewer than `total_frames` committed PNGs, every committed PNG valid at the
+/// requested dimensions, and a valid `BARS0001` `.baku-farm-resume.bin` sidecar
+/// whenever any verified frame was committed.
+pub(super) fn audit_partial_commit(dir: &Path, w: &Workload) -> Result<usize> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut pngs = 0usize;
+    let mut has_sidecar = false;
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        ensure!(
+            !name.ends_with(".part"),
+            "partial output leaked uncommitted temp file {}",
+            path.display()
+        );
+        if name == ".baku-farm-resume.bin" {
+            let raw = fs::read(&path)?;
+            ensure!(
+                raw.len() >= 44 && &raw[..8] == b"BARS0001",
+                "invalid BARS0001 resume sidecar at {}",
+                path.display()
+            );
+            has_sidecar = true;
+        } else if path.extension().is_some_and(|e| e == "png") {
+            let data = fs::read(&path)?;
+            let img = image::load_from_memory_with_format(&data, image::ImageFormat::Png)
+                .with_context(|| format!("corrupt partial PNG {}", path.display()))?;
+            ensure!(
+                (img.width(), img.height()) == (w.width, w.height),
+                "partial PNG {} wrong dimensions",
+                path.display()
+            );
+            pngs += 1;
+        } else {
+            anyhow::bail!("unexpected file in partial output: {}", path.display());
+        }
+    }
+    ensure!(
+        pngs < w.frames as usize,
+        "partial output committed all {pngs}/{} frames",
+        w.frames
+    );
+    if pngs > 0 {
+        ensure!(
+            has_sidecar,
+            "partial output committed {pngs} PNGs without BARS0001 resume sidecar"
+        );
+    }
+    Ok(pngs)
+}
+
 pub fn crash(h: &Harness, w: &Workload, flags: &[&str]) -> Result<Value> {
     let first = h.root.join("interrupted");
+    // Size the crash target so a fast many-core host cannot finish all frames
+    // between the first `verified > 0` watch sample and `stop_broker(KILL)`.
+    let mut long = w.clone();
+    long.frames = long.frames.max(64);
     let mut stream = watch::subscribe_poll(h)?;
     let _initial = watch::initial_snapshot(&mut stream)?;
-    let mut render = h.render(w, &first, flags)?;
+    let mut render = h.render(&long, &first, flags)?;
     loop {
         h.check()?;
         if let Some(state) = stream.next().context("watch ended")??
-            && state
-                .jobs
-                .first()
-                .is_some_and(|j| j.stage == "render" && j.in_flight > 0 && j.verified > 0)
+            && state.jobs.first().is_some_and(|j| {
+                j.total == long.frames && j.stage == "render" && j.in_flight > 0 && j.verified > 0
+            })
             && (flags.is_empty()
                 || state
                     .nodes
@@ -152,20 +213,14 @@ pub fn crash(h: &Harness, w: &Workload, flags: &[&str]) -> Result<Value> {
     }
     drop(stream);
     process::stop_broker(&h.rt, "KILL")?;
-    ensure!(
-        render.wait().is_err(),
-        "interrupted render reported success"
-    );
-    ensure!(
-        !first.exists()
-            || !fs::read_dir(&first)?
-                .flatten()
-                .any(|f| f.path().extension().is_some_and(|e| e == "png")),
-        "interrupted job leaked frames"
-    );
+    let render_res = render.wait();
+    // Always restart the Home broker before returning so subsequent scenarios
+    // never inherit a dead broker.
     let start = Instant::now();
     let snapshot = h.resume_home_broker()?;
     h.ready()?;
+    ensure!(render_res.is_err(), "interrupted render reported success");
+    let _partial_pngs = audit_partial_commit(&first, &long)?;
     ensure!(
         snapshot.active_pods == 0,
         "cloud capacity remained after restart"

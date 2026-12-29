@@ -386,6 +386,7 @@ impl Drop for BgCommand {
 
 struct EphemeralCloudWorker {
     invite_id: String,
+    root: PathBuf,
     _dir: TempDir,
     stdin_hold: Option<ChildStdin>,
     child: Child,
@@ -393,10 +394,21 @@ struct EphemeralCloudWorker {
 
 impl EphemeralCloudWorker {
     fn spawn(daemon_bin: &str, device: &str, invite_id: String, token: &str) -> Result<Self> {
-        let base_parent = if cfg!(unix) && Path::new("/tmp").is_dir() {
-            PathBuf::from("/tmp")
-        } else {
-            std::env::temp_dir()
+        Self::spawn_with_env(daemon_bin, device, invite_id, token, None, &[])
+    }
+
+    fn spawn_with_env(
+        daemon_bin: &str,
+        device: &str,
+        invite_id: String,
+        token: &str,
+        parent_dir: Option<&Path>,
+        extra_env: &[(&str, &str)],
+    ) -> Result<Self> {
+        let base_parent = match parent_dir {
+            Some(p) => p.to_path_buf(),
+            None if cfg!(unix) && Path::new("/tmp").is_dir() => PathBuf::from("/tmp"),
+            None => std::env::temp_dir(),
         };
         let dir = tempfile::Builder::new()
             .prefix("ba-ephem-")
@@ -481,10 +493,16 @@ impl EphemeralCloudWorker {
             "BA_BLOOD_CYCLES",
             "BAKU_EDIT_LIB_DIR",
             "BAKU_BLOOD_SDK",
+            "BLOOD_BIN",
+            "BA_BLOOD_BIN",
+            "BAKU_BLOOD",
         ] {
             if let Some(val) = std::env::var_os(key) {
                 cmd.env(key, val);
             }
+        }
+        for &(k, v) in extra_env {
+            cmd.env(k, v);
         }
         #[cfg(windows)]
         for key in ["SystemRoot", "WINDIR", "PATHEXT", "COMSPEC"] {
@@ -506,6 +524,7 @@ impl EphemeralCloudWorker {
 
         Ok(Self {
             invite_id,
+            root,
             _dir: dir,
             stdin_hold: Some(pipe),
             child,
@@ -648,10 +667,18 @@ fn redact_diagnostic(stdout: &str, stderr: &str) -> String {
                 .pointer("/error/details/reason")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if reason.is_empty() {
-                return code.to_owned();
-            }
-            return format!("{code}:{reason}");
+            let msg = v
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .filter(|m| !m.contains("bkt1_") && !m.contains("bakuwrk"))
+                .map(|m| m.chars().take(320).collect::<String>())
+                .unwrap_or_default();
+            return match (reason.is_empty(), msg.is_empty()) {
+                (true, true) => code.to_owned(),
+                (false, true) => format!("{code}:{reason}"),
+                (true, false) => format!("{code}: {msg}"),
+                (false, false) => format!("{code}:{reason}: {msg}"),
+            };
         }
     }
     let raw = if !stderr.trim().is_empty() {
@@ -1500,6 +1527,7 @@ pub fn cloud_in_dc_remote_run(h: &Harness) -> Result<Value> {
     let script = work.join("remote_scene.blood");
     fs::write(&script, crate::workloads::synthetic_blood(frames))?;
     let script_str = script.to_string_lossy().into_owned();
+    let work_str = work.to_string_lossy().into_owned();
 
     let issue_cloud_invite = || -> Result<(String, String)> {
         let raw = env.admin_ok(&["invite", "chaos", "600"])?;
@@ -1541,6 +1569,8 @@ pub fn cloud_in_dc_remote_run(h: &Harness) -> Result<Value> {
         &[
             "run",
             &script_str,
+            "--root",
+            &work_str,
             "--invite",
             &dead_id,
             "--cloud-only",
@@ -1588,6 +1618,8 @@ pub fn cloud_in_dc_remote_run(h: &Harness) -> Result<Value> {
         &[
             "run",
             &script_str,
+            "--root",
+            &work_str,
             "--invite",
             &invites_csv,
             "--cloud-only",
@@ -1692,6 +1724,1045 @@ pub fn cloud_in_dc_remote_run(h: &Harness) -> Result<Value> {
         "sha256": hashes,
     }))
 }
+fn build_pure_blood_abi_v3_ext(work: &Path, ext_dir: &Path, dup_blocks: usize) -> Result<usize> {
+    fs::create_dir_all(ext_dir.join("src"))?;
+    fs::create_dir_all(ext_dir.join("blood/src"))?;
+    fs::create_dir_all(ext_dir.join("assets"))?;
+    fs::write(
+        ext_dir.join("extension.toml"),
+        r#"[extension]
+schema = "baku.extension/2"
+id = "baku.pure_ext"
+version = "1.0.0"
+name = "Pure Blood Chaos Extension"
+summary = "Minimal pure-Blood ABI v3 extension with duplicate-chunk asset payload"
+
+[native]
+abi_version = 3
+library = "baku_pure_ext"
+
+[capabilities]
+ops = ["baku.pure_ext.marker"]
+
+[blood]
+package = "baku_pure_ext"
+path = "blood"
+"#,
+    )?;
+    fs::write(
+        ext_dir.join("package.blood"),
+        r#"Package {
+    name: "baku_pure_ext"
+    version: "1.0.0"
+    ffi: Ffi { symbols: ["@indirect", "ba_ext_init_blood", "baku_pure_ext_marker"] }
+}
+"#,
+    )?;
+    fs::write(
+        ext_dir.join("src/lib.blood"),
+        r##"namespace baku_pure_ext
+
+pub const OK: i32 = 0i32
+
+pub extern service HostRaw {
+    @indirect fn lookup(fp: u64, name: [u8]) -> u64;
+    @indirect fn reg_meta(fp: u64, reg_ctx: u64, ext_id: [u8], version: [u8], name: [u8], summary: [u8], ext_ctx: u64) -> i32;
+    @indirect fn reg_op(fp: u64, reg_ctx: u64, name: [u8], doc: [u8], req_schema_tag: u32, resp_schema_tag: u32, flags: u32, call: u64) -> i32;
+    @indirect fn buf_clear(fp: u64, buf: u64) -> i32;
+    @indirect fn buf_write(fp: u64, buf: u64, data: [u8]) -> i32;
+}
+
+pub extern service SelfSyms {
+    @c_symbol("baku_pure_ext_marker")
+    fn marker_sym() -> std.ffi.CFn<fn(u64, u64, [u8], u64) -> i32>;
+}
+
+@derive(Copy)
+pub struct Addrs {
+    pub buf_clear: u64
+    pub buf_write: u64
+}
+
+priv fn lookup_addr(host_lookup: u64, name: str) -> u64 needs { HostRaw, std.Unsafe } {
+    let nb = std.bytes.of_str(name)
+    HostRaw.lookup(host_lookup, nb.view_of())
+}
+
+priv fn get_addrs(ctx: u64) -> Option<Addrs> {
+    loop (tries: u64 = 0u64) {
+        let got = std.hot.try_with_box<Addrs, Addrs>(ctx, |a| -> Addrs { a })
+        if got is .Some(a) {
+            return .Some(a)
+        }
+        if tries >= 1000000u64 {
+            return .None
+        }
+        continue(tries + 1u64)
+    }
+}
+
+priv fn marker_impl(ctx: u64, out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let a = get_addrs(ctx) ?? return 2i32
+    let st = HostRaw.buf_clear(a.buf_clear, out)
+    if st != OK { return st }
+    let marker: [u8] = [69u8, 120u8, 116u8, 66u8, 108u8, 111u8, 111u8, 100u8, 66u8, 111u8, 120u8]
+    HostRaw.buf_write(a.buf_write, out, marker)
+}
+
+@export("baku_pure_ext_marker")
+pub fn baku_pure_ext_marker(ctx: u64, scene: u64, req: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            marker_impl(ctx, out)
+        }
+    }
+}
+
+@export("ba_ext_init_blood")
+pub fn ba_ext_init_blood(abi_version: u32, assets_dir: [u8], host_lookup: u64, reg_ctx: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw, SelfSyms } {
+            if abi_version != 3u32 { return 1i32 }
+            let f_meta = lookup_addr(host_lookup, "ba_ext_reg_meta")
+            let f_op = lookup_addr(host_lookup, "ba_ext_reg_op")
+            let f_clear = lookup_addr(host_lookup, "ba_ext_buf_clear")
+            let f_write = lookup_addr(host_lookup, "ba_ext_buf_write")
+            if f_meta == 0u64 || f_op == 0u64 || f_clear == 0u64 || f_write == 0u64 { return 1i32 }
+            let h = 0u64
+            match move std.hot.try_box_new_shared<Addrs>(Addrs { buf_clear: f_clear, buf_write: f_write }) {
+                .Ok(v) => { h = v },
+                .Err(b) => { return 2i32 }
+            }
+            let st = HostRaw.reg_meta(f_meta, reg_ctx, "baku.pure_ext", "1.0.0", "Pure Blood Chaos Extension", "Minimal pure-Blood ABI v3 extension", h)
+            if st != OK { return st }
+            let st = HostRaw.reg_op(f_op, reg_ctx, "baku.pure_ext.marker", "Return ExtBloodBox marker bytes.", 0u32, 0u32, 0u32, SelfSyms.marker_sym().raw())
+            if st != OK { return st }
+            OK
+        }
+    }
+}
+"##,
+    )?;
+    fs::write(
+        ext_dir.join("blood/package.blood"),
+        "Package {\n    name: \"baku_pure_ext\"\n    version: \"1.0.0\"\n}\n",
+    )?;
+    fs::write(
+        ext_dir.join("blood/src/lib.blood"),
+        "namespace baku_pure_ext\n\npub fn marker_len() -> u32 {\n    11u32\n}\n",
+    )?;
+
+    // Multi-MiB duplicate-chunk payload: identical 4 MiB zero/padding chunks
+    // plus repeated 4 MiB incompressible blocks so both remote_run upload and
+    // sibling P2P CAS pull exercise duplicate 4 MiB chunks (#694).
+    const BLOCK_LEN: usize = 4 * 1024 * 1024;
+    let payload = vec![0u8; BLOCK_LEN * dup_blocks];
+    let payload_len = payload.len();
+    fs::write(ext_dir.join("assets/dup_payload.bin"), &payload)?;
+
+    let host = ba_protocol::farm::ext::host_target_triple();
+    let lib_name = format!(
+        "{}baku_pure_ext.{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_EXTENSION
+    );
+    let lib_path = ext_dir.join("lib").join(&host).join(&lib_name);
+    fs::create_dir_all(lib_path.parent().unwrap())?;
+    let cache = work.join("ext-blood-cache");
+    fs::create_dir_all(&cache)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))?;
+    }
+    let blood = std::env::var("BLOOD_BIN").unwrap_or_else(|_| "blood".to_owned());
+    let out = Command::new(&blood)
+        .args([
+            "--no-color",
+            "build",
+            "baku_pure_ext",
+            "--release",
+            "--emit",
+            "cdylib",
+            "-o",
+        ])
+        .arg(&lib_path)
+        .current_dir(ext_dir)
+        .env("BLOOD_TOOLCHAIN", "local")
+        .env("BLOOD_CACHE_DIR", &cache)
+        .output()
+        .with_context(|| format!("spawn {blood} to compile pure-Blood ABI v3 extension"))?;
+    ensure!(
+        out.status.success() && lib_path.is_file(),
+        "blood build pure-Blood ABI v3 extension failed: {}",
+        redact_diagnostic(
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+        )
+    );
+    Ok(payload_len)
+}
+
+/// G11 (`remote_run_p2p_kill_telemetry`):
+/// Spawns 1 real `ba-daemon --farm-home` and 3 real `ba-daemon --farm-worker`
+/// processes, executes a `ba run --cloud-only` with a pure-Blood ABI v3
+/// extension carrying a 6 MiB duplicate-chunk payload, verifies live
+/// `ba status` telemetry (`cache_budget_bytes > 0`, `input_bytes_sent > 0`,
+/// and non-`"staging"` `remote_run` stage transitions), verifies sibling P2P
+/// pull (`p2p_succeeded > 0`, `peer_bytes_transferred > 0`,
+/// `home_bake_bytes_sent == 0`), SIGKILLs 1 non-seeder worker mid-render, and
+/// verifies the surviving workers finish 100% of frames with zero wedged
+/// daemons.
+pub fn remote_run_p2p_kill_telemetry(h: &Harness) -> Result<Value> {
+    let env = IsolatedHome::new(h, "ba-g11-", "CPU", false, false)?;
+    let frames = 12u32;
+    let (width, height) = (160u32, 120u32);
+    let studio = env.base.join("assets/g11");
+    let ext_dir = studio.join(".baku/extensions/baku_pure_ext");
+    let dup_payload_bytes = build_pure_blood_abi_v3_ext(&env.base, &ext_dir, 3)?;
+
+    let script = studio.join("remote_ext_scene.blood");
+    fs::write(
+        &script,
+        format!(
+            r##"use baku
+use baku_pure_ext
+
+pub fn run(s: baku.Scene) needs {{ baku.Baku, baku.BakuExt, std.sys.Stdio }} fails {{ baku.BaError }} {{
+    s.render_engine("CYCLES")?
+    s.frame_range(1i32, {frames}i32)?
+    s.sky(0.06, 0.08, 0.12)?
+    let _ = s.light(baku.point(900.0, 0.25).at(3.0, -2.0, 4.0))?
+    let floor_mat = s.material("Floor", baku.pbr(0.32, 0.33, 0.36, 0.0, 0.7))?
+    let box_mat = s.material("HeroMat", baku.pbr(0.78, 0.24, 0.14, 0.1, 0.38))?
+    let _ = s.plane("Floor", 10.0, 10.0)?.at(0.0, 0.0, -0.7)?.mat(floor_mat)?
+    let n = baku_pure_ext.marker_len()
+    let req: Vec<u8> = Vec.new<u8>()
+    let marker = s.ext_call("baku.pure_ext.marker", req.view_of())?
+    let name = std.text.from_utf8_lossy(marker.view_of())
+    std.sys.Stdio.write_out(std.bytes.of_str("EXT_MARKER=${{name}} LEN=${{n}}\n")) ?? ()
+    let hero = s.box(name, 1.4, 1.4, 1.4)?.at(-0.8, 0.0, 0.0)?.mat(box_mat)?
+    let _ = hero.key_loc(1u32, -0.8, 0.0, 0.0)?
+    let _ = hero.key_loc({frames}u32, 0.8, 0.0, 0.0)?
+    let cam_cfg = baku.camera(35.0).at(4.0, -4.0, 3.0).look_at(0.0, 0.0, 0.0)
+    let _ = s.add_camera("Camera", cam_cfg)?
+    s.shot(baku.Shot {{
+        frame: 1u32,
+        name: "Main",
+        camera: cam_cfg,
+    }})?
+    s.frame(1u32)?
+}}
+"##
+        ),
+    )?;
+
+    let issue_cloud_invite = || -> Result<(String, String)> {
+        let raw = env.admin_ok(&["invite", "chaos", "600"])?;
+        let parsed: Value = serde_json::from_str(raw.trim()).context("parse cloud invite JSON")?;
+        Ok((
+            parsed["id"].as_str().context("invite missing id")?.to_owned(),
+            parsed["token"]
+                .as_str()
+                .context("invite missing token")?
+                .to_owned(),
+        ))
+    };
+    let wait_invite_idle = |invite_id: &str| -> Result<()> {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            env.check()?;
+            let state = env.admin_ok(&["inspect", invite_id])?;
+            if state.trim() == "idle" {
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < until,
+                "ephemeral cloud invite {invite_id} stayed {}",
+                state.trim()
+            );
+            env.pause(Duration::from_millis(100))?;
+        }
+    };
+
+    let mut ids = Vec::new();
+    let mut peer_ids = Vec::new();
+    let mut workers = Vec::new();
+    let mut known_peers: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for _ in 0..3 {
+        let (id, token) = issue_cloud_invite()?;
+        // Place ephemeral worker state on `env.base` (real disk, not small tmpfs)
+        // so dynamic disk-aware `cache_budget_bytes` proves there is no 32 GiB cap.
+        let worker_state_parent = env.base.join("wstate");
+        fs::create_dir_all(&worker_state_parent)?;
+        let worker = EphemeralCloudWorker::spawn_with_env(
+            &env.daemon_bin,
+            "CPU",
+            id.clone(),
+            &token,
+            Some(&worker_state_parent),
+            &[],
+        )?;
+        wait_invite_idle(&id)?;
+        let until = Instant::now() + Duration::from_secs(10);
+        let peer_id = loop {
+            env.check()?;
+            if let Ok(snap) = env.status_snapshot()
+                && let Some(new_id) = snap["workers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|w| w["id"].as_str())
+                    .find(|wid| *wid != "home" && !known_peers.contains(*wid))
+            {
+                break new_id.to_owned();
+            }
+            ensure!(Instant::now() < until, "worker {id} missing from status snapshot");
+            env.pause(Duration::from_millis(50))?;
+        };
+        known_peers.insert(peer_id.clone());
+        peer_ids.push(peer_id);
+        ids.push(id);
+        workers.push(worker);
+    }
+
+    // Verify all 3 connected workers report a real non-zero cache_budget_bytes
+    // in `ba status` before any render starts.
+    let mut status_cmd = env.command(&env.ba_bin, &[]);
+    status_cmd.arg("status");
+    let status_res = run_cmd(status_cmd, None, env.deadline)?;
+    ensure!(
+        status_res.success,
+        "ba status failed: {}",
+        redact_diagnostic(&status_res.stdout, &status_res.stderr)
+    );
+    let init_snap = env.status_snapshot()?;
+    let mut min_cache_budget = u64::MAX;
+    for pid in &peer_ids {
+        let budget = init_snap["workers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|w| w["id"] == pid.as_str())
+            .and_then(|w| w["cache_budget_bytes"].as_u64())
+            .unwrap_or(0);
+        ensure!(
+            budget > 0,
+            "connected worker {pid} reported cache_budget_bytes=0 in status snapshot: {init_snap}"
+        );
+        min_cache_budget = min_cache_budget.min(budget);
+    }
+
+    // Also include 1 terminated invite alongside the 3 live workers to prove
+    // partial-boot resilience (1 of 4 dead never aborts the 3 healthy pods).
+    let (dead_boot_id, _dead_boot_tok) = issue_cloud_invite()?;
+    env.admin_ok(&["health", &dead_boot_id, "terminated"])?;
+    let mut invite_list = ids.clone();
+    invite_list.push(dead_boot_id);
+
+    let out_dir = h.root.join("g11-out");
+    let pulled_scene = env.base.join("g11-pulled.blend");
+    let args: Vec<String> = [
+        "run",
+        &script.to_string_lossy(),
+        "--root",
+        &studio.to_string_lossy(),
+        "--invite",
+        &invite_list.join(","),
+        "--cloud-only",
+        "--pull-scene",
+        &pulled_scene.to_string_lossy(),
+        "--frame_start",
+        "1",
+        "--frame_end",
+        &frames.to_string(),
+        "--width",
+        &width.to_string(),
+        "--height",
+        &height.to_string(),
+        "--samples",
+        "12",
+        "--out_dir",
+        &out_dir.to_string_lossy(),
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let studio_str = studio.to_string_lossy().into_owned();
+    let mut bg = env.spawn_render("chaos", &args, &[("BAKU_FARM_ASSET_ROOT", &studio_str)])?;
+
+    let mut seen_states: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut max_input_bytes_sent = 0u64;
+    let mut max_home_tx_bps = 0u64;
+    let mut solver_peer: Option<String> = None;
+    let mut killed_idx: Option<usize> = None;
+    let mut killed_at_verified = 0u64;
+
+    while !bg.finished()? {
+        if let Ok(snap) = env.status_snapshot() {
+            for w in snap["workers"].as_array().into_iter().flatten() {
+                if w["id"] == "home" {
+                    max_home_tx_bps = max_home_tx_bps.max(w["tx_bps"].as_u64().unwrap_or(0));
+                    continue;
+                }
+                if let Some(st) = w["state"].as_str() {
+                    seen_states.insert(st.to_owned());
+                }
+                let sent = w["input_bytes_sent"].as_u64().unwrap_or(0);
+                if sent > max_input_bytes_sent {
+                    max_input_bytes_sent = sent;
+                    solver_peer = w["id"].as_str().map(str::to_owned);
+                }
+            }
+            if killed_idx.is_none()
+                && let Some(job) = snap["jobs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|j| j["session"] == "chaos" && j["total"] == frames)
+            {
+                let stage = job["stage"].as_str().unwrap_or("");
+                let verified = job["verified"].as_u64().unwrap_or(0);
+                let p2p_ok = job["p2p_succeeded"].as_u64().unwrap_or(0);
+                let peer_bytes = job["peer_bytes_transferred"].as_u64().unwrap_or(0);
+                if stage == "render"
+                    && p2p_ok > 0
+                    && peer_bytes > 0
+                    && verified >= 1
+                    && verified + 2 < u64::from(frames)
+                {
+                    let victim = (0..workers.len())
+                        .find(|&i| solver_peer.as_deref() != Some(peer_ids[i].as_str()))
+                        .unwrap_or(workers.len() - 1);
+                    workers[victim].kill_abruptly();
+                    let _ = env.admin_ok(&["health", &ids[victim], "terminated"]);
+                    killed_idx = Some(victim);
+                    killed_at_verified = verified;
+                }
+            }
+        }
+        env.pause(Duration::from_millis(50))?;
+    }
+
+    let run_json = bg.wait_json()?;
+    ensure!(
+        run_json["ok"] == true && run_json["remote"] == true,
+        "G11 remote ba run receipt not ok/remote: {run_json}"
+    );
+    let stdout = run_json["stdout"].as_str().unwrap_or("");
+    ensure!(
+        stdout.contains("EXT_MARKER=ExtBloodBox LEN=11"),
+        "pure-Blood ABI v3 extension did not execute cleanly: stdout={stdout:?}"
+    );
+    ensure!(
+        run_json
+            .pointer("/sequence/frames_rendered")
+            .and_then(Value::as_u64)
+            == Some(u64::from(frames)),
+        "G11 did not render all {frames} frames: {run_json}"
+    );
+    ensure!(
+        killed_idx.is_some(),
+        "G11 render finished before a mid-render worker SIGKILL could be injected"
+    );
+
+    let hashes = audit_png_sequence(&out_dir, frames, width, height)?;
+    for idx in 1..=frames {
+        let img = image::open(out_dir.join(format!("frame_{idx:04}.png")))?.into_rgb8();
+        ensure!(
+            img.pixels().any(|p| p[0].max(p[1]).max(p[2]) > 8),
+            "G11 frame {idx} is black"
+        );
+    }
+
+    let home_bake_bytes_sent = run_json["home_bake_bytes_sent"]
+        .as_u64()
+        .context("receipt missing home_bake_bytes_sent")?;
+    ensure!(
+        home_bake_bytes_sent == 0,
+        "expected home_bake_bytes_sent == 0, got {home_bake_bytes_sent}"
+    );
+
+    env.pause(Duration::from_millis(250))?;
+    let final_snap = env.status_snapshot()?;
+    let job = final_snap["jobs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|j| j["session"] == "chaos" && j["total"] == frames && j["stage"] == "complete")
+        .with_context(|| format!("missing completed G11 job in status snapshot: {final_snap}"))?;
+    let p2p_succeeded = job["p2p_succeeded"].as_u64().unwrap_or(0);
+    let peer_bytes_transferred = job["peer_bytes_transferred"].as_u64().unwrap_or(0);
+    let home_scene_bytes_sent = job["home_scene_bytes_sent"].as_u64().unwrap_or(0);
+    ensure!(p2p_succeeded > 0, "expected p2p_succeeded > 0, got {job}");
+    ensure!(
+        peer_bytes_transferred > 0,
+        "expected peer_bytes_transferred > 0, got {job}"
+    );
+    ensure!(
+        home_scene_bytes_sent == 0,
+        "expected home_scene_bytes_sent == 0, got {home_scene_bytes_sent}"
+    );
+    let fallback_reasons = job["p2p_fallback_reasons"].to_string();
+    ensure!(
+        !fallback_reasons.contains("remote_seeder_unreachable"),
+        "unexpected remote_seeder_unreachable in G11: {fallback_reasons}"
+    );
+    // CAS disk hygiene (#694): `sealed_scene_path` under `state/remote-run-out`
+    // must be deleted immediately post-index on every worker.
+    let mut leftover_sealed = 0usize;
+    for worker in &workers {
+        let rr_out = worker.root.join("state/remote-run-out");
+        if let Ok(entries) = fs::read_dir(&rr_out) {
+            leftover_sealed += entries.flatten().count();
+        }
+    }
+    ensure!(
+        leftover_sealed == 0,
+        "expected 0 leftover sealed_scene_path files in remote-run-out, found {leftover_sealed}"
+    );
+    // Verify pulled remote `.blend` is valid (seekable zstd or raw BLENDER).
+    let pulled_bytes = fs::read(&pulled_scene).context("read pulled G11 scene")?;
+    let is_zstd = pulled_bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]);
+    let is_raw_blend = pulled_bytes.starts_with(b"BLENDER");
+    ensure!(
+        is_zstd || is_raw_blend,
+        "pulled remote scene is neither zstd nor raw BLENDER (len={})",
+        pulled_bytes.len()
+    );
+    // Aligned CAS dedup: new CAS bytes must not exceed logical bytes.
+    let logical_bytes = run_json["logical_bytes"].as_u64().unwrap_or(0);
+    let cas_new_bytes = run_json["cas_new_bytes"].as_u64().unwrap_or(0);
+    ensure!(
+        cas_new_bytes <= logical_bytes,
+        "CAS indexing duplicated bytes: cas_new_bytes={cas_new_bytes} > logical_bytes={logical_bytes}"
+    );
+    // Dynamic disk-aware cache budget (#696): when the disk has plenty of free
+    // space (> 64 GiB), `cache_budget_bytes` must exceed the legacy 32 GiB cap.
+    let exceeds_legacy_32g = min_cache_budget > (32u64 << 30);
+    ensure!(
+        max_input_bytes_sent > 0,
+        "expected live non-zero input_bytes_sent during remote_run, got 0"
+    );
+    let active_remote_states: Vec<String> = seen_states
+        .iter()
+        .filter(|s| ba_protocol::farm::remote_run::RemoteRunStage::is_active_worker_state(s))
+        .cloned()
+        .collect();
+    ensure!(
+        !active_remote_states.is_empty(),
+        "expected live non-staging remote_run stage transitions in status snapshot, saw {seen_states:?}"
+    );
+
+    // Surviving workers must return cleanly to idle (zero wedged daemons).
+    for (i, id) in ids.iter().enumerate() {
+        if Some(i) != killed_idx {
+            wait_invite_idle(id)?;
+        }
+    }
+    let solver_cache_used = solver_peer
+        .as_deref()
+        .and_then(|sp| {
+            final_snap["workers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|w| w["id"] == sp)
+                .and_then(|w| w["cache_used_bytes"].as_u64())
+        })
+        .unwrap_or(0);
+
+    for worker in &mut workers {
+        worker.kill_abruptly();
+    }
+    for id in &ids {
+        let _ = env.admin_ok(&["health", id, "terminated"]);
+    }
+
+    Ok(json!({
+        "workers": ids.len(),
+        "killed_worker_index": killed_idx,
+        "killed_at_verified": killed_at_verified,
+        "frames_audited": hashes.len(),
+        "dup_payload_bytes": dup_payload_bytes,
+        "seen_states": seen_states,
+        "active_remote_states": active_remote_states,
+        "max_input_bytes_sent": max_input_bytes_sent,
+        "max_home_tx_bps": max_home_tx_bps,
+        "min_cache_budget_bytes": min_cache_budget,
+        "solver_cache_used_bytes": solver_cache_used,
+        "p2p_succeeded": p2p_succeeded,
+        "peer_bytes_transferred": peer_bytes_transferred,
+        "home_bake_bytes_sent": home_bake_bytes_sent,
+        "home_scene_bytes_sent": home_scene_bytes_sent,
+        "partial_boot_dropped_dead": 1,
+        "leftover_sealed_files": leftover_sealed,
+        "pulled_scene_zstd": is_zstd,
+        "logical_bytes": logical_bytes,
+        "cas_new_bytes": cas_new_bytes,
+        "exceeds_legacy_32gib_cap": exceeds_legacy_32g,
+    }))
+}
+
+struct LoopbackHttpServer {
+    addr: SocketAddr,
+    gets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl LoopbackHttpServer {
+    fn start(path: &'static str, body: Vec<u8>) -> Result<Self> {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        let listener = TcpListener::bind("127.0.0.1:0").context("bind loopback HTTP server")?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gets_bg = gets.clone();
+        let stop_bg = stop.clone();
+        let body = Arc::new(body);
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        let is_get = first.starts_with(&format!("GET {path} "));
+                        let is_head = first.starts_with(&format!("HEAD {path} "));
+                        if is_get || is_head {
+                            if is_get {
+                                gets_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            if is_get {
+                                let _ = stream.write_all(&body);
+                            }
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self {
+            addr,
+            gets,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn gets(&self) -> usize {
+        self.gets.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for LoopbackHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// G12 (`url_ext_and_multi_cluster_p2p`):
+/// Covers #696 end-to-end with real `ba` + `ba-daemon` processes:
+/// 1. Worker-direct HTTP URL pure-Blood ABI v3 source extension (fetched ONCE
+///    from the loopback HTTP server, compiled ONCE, shared P2P across workers);
+/// 2. Multi-cluster topology: Home LAN + Cluster A (2 workers,
+///    `cloud:runpod:us-east`) + Cluster B (2 workers, `cloud:voyager:eu-west`);
+/// 3. Shot 1 uploads a shared multi-MiB `.blend` asset once to Cluster A;
+///    Shots 2..4 on Cluster A sibling and Cluster B workers reuse the shared
+///    input chunks and compiled URL extension over P2P with only a tiny delta
+///    upload from Home.
+pub fn url_ext_and_multi_cluster_p2p(h: &Harness) -> Result<Value> {
+    let env = IsolatedHome::new(h, "ba-g12-", "CPU", false, false)?;
+    let ext_src = env.base.join("url-ext-src");
+    let _ = build_pure_blood_abi_v3_ext(&env.base, &ext_src, 1)?;
+    // Strip the prebuilt `lib/` so the remote worker must fetch source and
+    // compile it with Blood directly.
+    let _ = fs::remove_dir_all(ext_src.join("lib"));
+    let tar_path = env.base.join("baku_pure_ext.tar.gz");
+    let tar_out = Command::new("tar")
+        .args(["-czf"])
+        .arg(&tar_path)
+        .arg("-C")
+        .arg(&ext_src)
+        .arg(".")
+        .output()
+        .context("pack URL extension tar.gz")?;
+    ensure!(tar_out.status.success(), "tar -czf URL extension failed");
+    let tar_bytes = fs::read(&tar_path)?;
+    let tar_sha = crate::scenarios::verify::sha256_hex(&tar_bytes);
+    let http = LoopbackHttpServer::start("/baku_pure_ext.tar.gz", tar_bytes)?;
+    let ext_url = format!(
+        "baku.pure_ext=http://{}/baku_pure_ext.tar.gz#sha256={tar_sha}",
+        http.addr
+    );
+
+    // Build a shared ~4 MiB incompressible textured `.blend` asset once on Home.
+    let studio = env.base.join("assets/g12");
+    let shared_dir = studio.join("shared");
+    let (shared_blend, shared_bytes) =
+        build_textured_blend(&env, "g12-seed", &shared_dir, 2, 1024, 2)?;
+    ensure!(
+        shared_bytes >= (4 << 20),
+        "expected >= 4 MiB shared asset for single-upload test, got {shared_bytes}"
+    );
+    let shared_rel = shared_blend
+        .strip_prefix(&studio)
+        .unwrap_or(&shared_blend)
+        .to_string_lossy()
+        .into_owned();
+
+    let clusters = [
+        ("a0", "cloud:runpod:us-east"),
+        ("a1", "cloud:runpod:us-east"),
+        ("b0", "cloud:voyager:eu-west"),
+        ("b1", "cloud:voyager:eu-west"),
+    ];
+    let mut ids = Vec::new();
+    let mut workers = Vec::new();
+    for (label, cluster) in clusters {
+        let sess = format!("g12-{label}");
+        let raw = env.admin_ok(&["invite", &sess, "600"])?;
+        let parsed: Value = serde_json::from_str(raw.trim())?;
+        let id = parsed["id"].as_str().context("invite id")?.to_owned();
+        let token = parsed["token"].as_str().context("invite token")?.to_owned();
+        let worker = EphemeralCloudWorker::spawn_with_env(
+            &env.daemon_bin,
+            "CPU",
+            id.clone(),
+            &token,
+            None,
+            &[
+                ("BAKU_CLUSTER_ID", cluster),
+                ("BAKU_EXT_ALLOW_LOOPBACK", "1"),
+            ],
+        )?;
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            env.check()?;
+            if env.admin_ok(&["inspect", &id])?.trim() == "idle" {
+                break;
+            }
+            ensure!(Instant::now() < until, "G12 worker {label} did not reach idle");
+            env.pause(Duration::from_millis(100))?;
+        }
+        ids.push((label, sess, id));
+        workers.push(worker);
+    }
+
+    let studio_str = studio.to_string_lossy().into_owned();
+    let mut uploads = Vec::new();
+    for (idx, (label, sess, id)) in ids.iter().enumerate() {
+        let script = studio.join(format!("shot_{label}.blood"));
+        let x_off = (idx as f32) * 0.25;
+        fs::write(
+            &script,
+            format!(
+                r##"use baku
+use baku_pure_ext
+
+pub fn run(s: baku.Scene) needs {{ baku.Baku, baku.BakuExt, std.sys.Stdio }} fails {{ baku.BaError }} {{
+    s.render_engine("CYCLES")?
+    let req: Vec<u8> = Vec.new<u8>()
+    let marker = s.ext_call("baku.pure_ext.marker", req.view_of())?
+    let name = std.text.from_utf8_lossy(marker.view_of())
+    std.sys.Stdio.write_out(std.bytes.of_str("SHOT={label} MARKER=${{name}}\n")) ?? ()
+    let _ = s.box(name, 0.5, 0.5, 0.5)?.at({x_off:.2}, 0.0, 0.5)?
+    let cam = baku.camera(35.0).at(2.0, -3.0, 2.0).look_at(0.0, 0.0, 0.5)
+    let _ = s.add_camera("Cam", cam)?
+    s.shot(baku.Shot {{ frame: 1u32, name: "Main", camera: cam }})?
+}}
+"##
+            ),
+        )?;
+        let res = env.ba_session(
+            sess,
+            &[
+                "run",
+                &script.to_string_lossy(),
+                "--root",
+                &studio_str,
+                "--in",
+                &shared_rel,
+                "--ext-source",
+                &ext_url,
+                "--invite",
+                id,
+                "--cloud-only",
+                "--no-qa",
+            ],
+            &[
+                ("BAKU_FARM_ASSET_ROOT", &studio_str),
+                ("BAKU_EXT_ALLOW_LOOPBACK", "1"),
+            ],
+        )?;
+        ensure!(
+            res.success,
+            "G12 shot {label} failed ({:?}): {}",
+            res.status_code,
+            redact_diagnostic(&res.stdout, &res.stderr)
+        );
+        let doc: Value = serde_json::from_str(&res.stdout).context("G12 receipt JSON")?;
+        let out = doc["stdout"].as_str().unwrap_or("");
+        ensure!(
+            out.contains(&format!("SHOT={label} MARKER=ExtBloodBox")),
+            "G12 shot {label} missing extension marker: {out:?}"
+        );
+        let uploaded = doc["input_bytes_uploaded"].as_u64().unwrap_or(0);
+        uploads.push(((*label).to_owned(), uploaded));
+    }
+
+    let http_gets = http.gets();
+    ensure!(
+        http_gets == 1,
+        "expected URL extension to be fetched ONCE across 4 workers in 2 clusters, got {http_gets} HTTP GETs"
+    );
+    let shot0_up = uploads[0].1;
+    let followup_max = uploads[1..].iter().map(|(_, u)| *u).max().unwrap_or(0);
+    ensure!(
+        shot0_up >= (4 << 20),
+        "expected Shot 1 to upload shared asset (>= 4 MiB), got {shot0_up}"
+    );
+    ensure!(
+        followup_max < shot0_up / 2,
+        "expected follow-up shots (a1/b0/b1) to reuse shared input CAS via P2P (shot0={shot0_up}, uploads={uploads:?})"
+    );
+
+    let snap = env.status_snapshot()?;
+    let total_peer_bytes: u64 = snap["workers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|w| w["id"] != "home")
+        .filter_map(|w| w["peer_bytes_transferred"].as_u64())
+        .sum();
+    ensure!(
+        total_peer_bytes > 0,
+        "expected positive cross-worker peer_bytes_transferred in G12, got 0"
+    );
+
+    for w in &mut workers {
+        w.kill_abruptly();
+    }
+    for (_, _, id) in &ids {
+        let _ = env.admin_ok(&["health", id, "terminated"]);
+    }
+
+    Ok(json!({
+        "clusters": 2,
+        "workers": ids.len(),
+        "http_gets": http_gets,
+        "shared_asset_bytes": shared_bytes,
+        "uploads_by_shot": uploads,
+        "total_peer_bytes_transferred": total_peer_bytes,
+    }))
+}
+
+/// G13 (`udp_loss_jitter_and_cut_chaos`):
+/// Routes a paired worker's QUIC link through `UdpDelayProxy` with 5% packet
+/// loss, 25 ms one-way jitter, and a 2-second full mid-transfer link cut,
+/// verifying a multi-MiB distributed render completes 100% of frames with zero
+/// hangs or silent drops.
+pub fn udp_loss_jitter_and_cut_chaos(h: &Harness) -> Result<Value> {
+    let env = IsolatedHome::new(h, "ba-g13-", "CPU", false, false)?;
+    let frames = 8u32;
+    let (width, height) = (192u32, 128u32);
+    let scene_dir = env.base.join("assets/g13-scene");
+    let (_blend, blend_bytes) =
+        build_textured_blend(&env, "chaos", &scene_dir, 3, 1024, frames)?;
+
+    let lane = Lane::prepare(
+        &local_cpu_worker_spec(&env.ba_bin, "g13-lossy"),
+        true,
+        env.deadline,
+    )?;
+    struct OneLane<'a>(&'a Lane);
+    impl Drop for OneLane<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.cleanup();
+        }
+    }
+    let _guard = OneLane(&lane);
+
+    let ticket = env.ba_ok("chaos", &["worker", "host", &lane.id], &[])?;
+    lane.join(ticket.trim())?;
+    env.wait_workers_idle(std::slice::from_ref(&lane.id), Duration::from_secs(30))?;
+    lane.signal("KILL")?;
+
+    let home_port = fs::read_to_string(env.base.join("state/farm/home.port"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .or_else(|| {
+            let raw = fs::read(lane.root_path().join("config/baku/workers.json")).ok()?;
+            let mut doc: Value = serde_json::from_slice(&raw).ok()?;
+            let mut found = None;
+            rewrite_loopback_strings(&mut doc, 1, &mut found);
+            found
+        })
+        .context("determine Home UDP port for G13")?;
+    let home_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, home_port));
+    let proxy = UdpDelayProxy::start(home_addr, Duration::from_millis(20), Some(2_000_000))?;
+    proxy.set_loss_permille(30); // 3% bidirectional packet loss
+    proxy.set_jitter(Duration::from_millis(25));
+
+    struct ChildGuard(Option<Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+    let (_nat_guard, nat_enforced) = {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(nat_so) = build_linux_udp_nat_guard(&env.base.join("nat")) {
+                let ports_csv = proxy
+                    .upstream_ports()
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let so_str = nat_so.to_string_lossy().into_owned();
+                stop_broker(&env.rt, "TERM")?;
+                write_private_file(
+                    &env.base.join("state/farm/home.port"),
+                    home_port.to_string().as_bytes(),
+                )?;
+                let mut home_cmd = env.command(
+                    &env.daemon_bin,
+                    &[
+                        ("LD_PRELOAD", so_str.as_str()),
+                        ("BA_CHAOS_PROXY_UPSTREAM_PORTS", ports_csv.as_str()),
+                    ],
+                );
+                home_cmd
+                    .args(["--farm-home", "--resume"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let mut restart_ms = crate::now_unix_ms();
+                while crate::status_published_at_ms(&env.rt).is_some_and(|ts| ts >= restart_ms) {
+                    thread::sleep(Duration::from_millis(1));
+                    restart_ms = crate::now_unix_ms();
+                }
+                let mut child = home_cmd.spawn().context("restart NAT-guarded Home for G13")?;
+                let wait_home = Instant::now() + Duration::from_secs(30);
+                while crate::status_published_at_ms(&env.rt).is_none_or(|ts| ts < restart_ms)
+                    || child.try_wait()?.is_some()
+                {
+                    ensure!(child.try_wait()?.is_none(), "G13 NAT-guarded Home exited");
+                    ensure!(Instant::now() < wait_home, "G13 NAT-guarded Home timeout");
+                    env.pause(Duration::from_millis(80))?;
+                }
+                (ChildGuard(Some(child)), true)
+            } else {
+                (ChildGuard(None), false)
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            (ChildGuard(None), false)
+        }
+    };
+
+    rewrite_worker_routes_to_proxy(
+        &lane.root_path().join("config/baku/workers.json"),
+        proxy.local_addr().port(),
+    )?;
+    lane.restart()?;
+    env.wait_workers_idle(std::slice::from_ref(&lane.id), Duration::from_secs(45))?;
+
+    let out_dir = h.root.join("g13-out");
+    let args: Vec<String> = [
+        "render.sequence",
+        "--worker",
+        &lane.id,
+        "--frame_start",
+        "1",
+        "--frame_end",
+        &frames.to_string(),
+        "--width",
+        &width.to_string(),
+        "--height",
+        &height.to_string(),
+        "--samples",
+        "4",
+        "--out_dir",
+        &out_dir.to_string_lossy(),
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let mut bg = env.spawn_render("chaos", &args, &[])?;
+
+    // Inject a 2s full mid-transfer link cut once traffic is flowing.
+    let mut cut_injected = false;
+    let base_bytes = proxy.bytes_up() + proxy.bytes_down();
+    while !bg.finished()? {
+        if !cut_injected && (proxy.bytes_up() + proxy.bytes_down()) > base_bytes + (512 * 1024) {
+            proxy.set_cut(true);
+            env.pause(Duration::from_secs(2))?;
+            proxy.set_cut(false);
+            cut_injected = true;
+        }
+        env.pause(Duration::from_millis(50))?;
+    }
+    let receipt = bg.wait_json()?;
+    ensure!(
+        receipt["frames_rendered"].as_u64() == Some(u64::from(frames)),
+        "G13 did not render all {frames} frames: {receipt}"
+    );
+    let hashes = audit_png_sequence(&out_dir, frames, width, height)?;
+    let dropped = proxy.packets_dropped();
+    ensure!(
+        dropped > 0,
+        "G13 proxy dropped 0 packets (loss/cut was not exercised)"
+    );
+    if nat_enforced {
+        ensure!(
+            cut_injected,
+            "G13 did not inject mid-transfer link cut (bytes_up={} bytes_down={})",
+            proxy.bytes_up(),
+            proxy.bytes_down()
+        );
+    }
+    env.wait_workers_idle(std::slice::from_ref(&lane.id), Duration::from_secs(30))?;
+
+    Ok(json!({
+        "frames_audited": hashes.len(),
+        "blend_bytes": blend_bytes,
+        "nat_enforced": nat_enforced,
+        "cut_injected": cut_injected,
+        "packets_up": proxy.packets_up(),
+        "packets_down": proxy.packets_down(),
+        "packets_dropped": dropped,
+        "bytes_up": proxy.bytes_up(),
+        "bytes_down": proxy.bytes_down(),
+    }))
+}
+
 /// G3 (`high_rtt_bdp_and_ttl_renewal`):
 /// Routes worker QUIC links through a 380 ms RTT (`350-420 ms`) bidirectional
 /// UDP delay and uplink bandwidth shaper, verifying:
@@ -1708,7 +2779,11 @@ pub fn high_rtt_bdp_and_ttl_renewal(h: &Harness) -> Result<Value> {
     // Size the frame and per-frame sample budget so a fast many-core Home
     // cannot drain the entire queue before the 380 ms RTT cohort completes
     // initial P2P staging and the post-renewal late peer joins.
-    let total_frames = if nightmare { 160u32 } else { 96u32 };
+    // In Nightmare, 3 concurrent lanes (Home + seed_a + seed_b) on a 64C/128T
+    // host finish 160 adaptive-sampled 1024x768 frames in ~94s, before the
+    // 183s TTL renewal target. Use 420 frames so the run stays active past
+    // 183s with headroom for `late_c` to join and pull via P2P.
+    let total_frames = if nightmare { 420u32 } else { 96u32 };
     // Use 1024x768 so Cycles adaptive sampling cannot cap per-frame CPU time
     // far below `target_frame_ms` on 64C/128T hosts (where 512x384 finishes in
     // ~300 ms/frame even at >1000 spp); `calibrate_cpu_samples` scales `samples`

@@ -343,6 +343,7 @@ impl Flags {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Selection {
     provider: String,
     preset: String,
@@ -1158,17 +1159,99 @@ pub(crate) fn split_run_flags(
 /// `--pull-scene`, and optional one-shot render steps of a single `ba run`.
 pub(crate) enum RunCloudHandle<'a> {
     Local {
-        _lease: Option<pool::Lease<'a>>,
+        leases: Vec<pool::Lease<'a>>,
+        pending_extra: Option<Selection>,
         ids: String,
         manual: bool,
         cloud_only: bool,
     },
     Forward {
         selection: ba_protocol::farm::cloud_broker::CloudSelection,
+        target_count: u32,
     },
 }
 
-impl RunCloudHandle<'_> {
+/// Split a `ba run` cloud count into `(initial_solve_count, deferred_render_extra)`.
+/// `--cloud-only` remote runs lease 1 pod for the single-pod build/solve and
+/// defer the remaining `count - 1` pods until `render.sequence` fans out.
+pub(crate) fn staged_run_counts(cloud_only: bool, count: u32) -> (u32, u32) {
+    if cloud_only && count > 1 {
+        (1, count - 1)
+    } else {
+        (count, 0)
+    }
+}
+
+/// Merge best-effort scale-out invite IDs into the active comma-separated set.
+/// Partial or failed scale-out preserves the already-ready solver worker(s).
+fn merge_scale_out<T>(
+    ids: &mut String,
+    requested: u32,
+    outcome: Result<(T, Vec<String>)>,
+) -> Option<T> {
+    let existing = ids.split(',').filter(|s| !s.is_empty()).count();
+    match outcome {
+        Ok((lease, extra_ids)) if !extra_ids.is_empty() => {
+            if !ids.is_empty() {
+                ids.push(',');
+            }
+            ids.push_str(&extra_ids.join(","));
+            if (extra_ids.len() as u32) < requested {
+                eprintln!(
+                    "warning: cloud scale-out added {}/{requested} extra worker(s); rendering on {} worker(s)",
+                    extra_ids.len(),
+                    existing + extra_ids.len()
+                );
+            }
+            Some(lease)
+        }
+        Ok(_) => {
+            eprintln!(
+                "warning: cloud scale-out added 0/{requested} extra worker(s); continuing render on {existing} ready worker(s)"
+            );
+            None
+        }
+        Err(err) => {
+            eprintln!(
+                "warning: cloud scale-out failed for {requested} extra worker(s) ({err:#}); continuing render on {existing} ready worker(s)"
+            );
+            None
+        }
+    }
+}
+
+impl<'a> RunCloudHandle<'a> {
+    /// Lease any deferred `count - 1` workers right before `render.sequence`.
+    /// Never aborts a completed solve if the provider returns fewer (or 0) extra pods.
+    pub(crate) fn scale_out(&mut self, g: &'a Globals, retire_on_drop: bool) {
+        match self {
+            Self::Local {
+                leases,
+                pending_extra,
+                ids,
+                ..
+            } => {
+                let Some(extra_sel) = pending_extra.take() else {
+                    return;
+                };
+                let requested = extra_sel.count;
+                let outcome = pool::acquire_partial(g, &extra_sel, retire_on_drop).map(|l| {
+                    let extra_ids = l.ids.clone();
+                    (l, extra_ids)
+                });
+                if let Some(lease) = merge_scale_out(ids, requested, outcome) {
+                    leases.push(lease);
+                }
+            }
+            Self::Forward {
+                selection,
+                target_count,
+            } => {
+                selection.count = *target_count;
+            }
+        }
+    }
+
     pub(crate) fn mint_permit(&self, g: &Globals, keep_warm_override: Option<u64>) -> Result<String> {
         match self {
             Self::Local {
@@ -1184,7 +1267,7 @@ impl RunCloudHandle<'_> {
                     format!("cloud:{p}")
                 })
             }
-            Self::Forward { selection } => {
+            Self::Forward { selection, .. } => {
                 let mut sel = selection.clone();
                 if let Some(kw) = keep_warm_override {
                     sel.keep_warm_s = Some(kw);
@@ -1269,10 +1352,11 @@ impl RunCloudArgs {
                 "paired Home {home_hex} cloud provider '{}' has no API key loaded in the Home broker; start or restart Home's broker with its configured BAKU_*_API_KEY set",
                 summary.name
             );
+            let (initial_count, _) = staged_run_counts(true, s.count);
             let wire_sel = ba_protocol::farm::cloud_broker::CloudSelection {
                 provider: s.provider.clone(),
                 preset: s.preset.clone(),
-                count: s.count,
+                count: initial_count,
                 image: s.image.clone(),
                 keep_warm_s: if retire_on_drop {
                     s.keep
@@ -1287,22 +1371,34 @@ impl RunCloudArgs {
             };
             return Ok(RunCloudHandle::Forward {
                 selection: wire_sel,
+                target_count: s.count,
             });
         }
-        let lease = self
-            .selection
-            .as_ref()
-            .map(|s| pool::acquire(g, s, retire_on_drop))
-            .transpose()?;
-        let ids = if let Some(l) = &lease {
-            l.ids.join(",")
+        let (leases, pending_extra, ids, manual) = if let Some(s) = &self.selection {
+            let (initial_count, extra_count) = staged_run_counts(self.cloud_only, s.count);
+            let mut initial_sel = s.clone();
+            initial_sel.count = initial_count;
+            let lease = pool::acquire(g, &initial_sel, retire_on_drop)?;
+            let ids = lease.ids.join(",");
+            let pending_extra = (extra_count > 0).then(|| {
+                let mut extra_sel = s.clone();
+                extra_sel.count = extra_count;
+                extra_sel
+            });
+            (vec![lease], pending_extra, ids, false)
         } else {
-            self.manual_invite.clone().context("missing --invite")?
+            (
+                Vec::new(),
+                None,
+                self.manual_invite.clone().context("missing --invite")?,
+                true,
+            )
         };
         Ok(RunCloudHandle::Local {
-            manual: lease.is_none(),
-            _lease: lease,
+            leases,
+            pending_extra,
             ids,
+            manual,
             cloud_only: self.cloud_only,
         })
     }
@@ -1442,5 +1538,71 @@ mod tests {
         let (cloud2, _) = split_run_flags(&g, &omit_args, true).unwrap();
         let cloud2 = cloud2.expect("cloud args");
         assert_eq!(cloud2.preset_name(), "");
+    }
+
+    #[test]
+    fn staged_scale_out_leases_one_for_solve_and_tolerates_partial_or_zero_extra() {
+        assert_eq!(staged_run_counts(true, 4), (1, 3));
+        assert_eq!(staged_run_counts(true, 1), (1, 0));
+        assert_eq!(staged_run_counts(false, 4), (4, 0));
+
+        // Full scale-out: 1 solver + 3 extra = 4.
+        let mut ids = "pod-0".to_owned();
+        let kept = merge_scale_out(
+            &mut ids,
+            3,
+            Ok((
+                "extra-lease",
+                vec!["pod-1".into(), "pod-2".into(), "pod-3".into()],
+            )),
+        );
+        assert_eq!(kept, Some("extra-lease"));
+        assert_eq!(ids, "pod-0,pod-1,pod-2,pod-3");
+
+        // Partial scale-out: 1 solver + 2 of 3 extra = 3.
+        let mut ids = "pod-0".to_owned();
+        let kept = merge_scale_out(
+            &mut ids,
+            3,
+            Ok(("partial-lease", vec!["pod-1".into(), "pod-2".into()])),
+        );
+        assert_eq!(kept, Some("partial-lease"));
+        assert_eq!(ids, "pod-0,pod-1,pod-2");
+
+        // Zero extra pods: keep rendering on solver pod.
+        let mut ids = "pod-0".to_owned();
+        let kept = merge_scale_out(&mut ids, 3, Ok(("empty", Vec::new())));
+        assert_eq!(kept, None);
+        assert_eq!(ids, "pod-0");
+
+        // Provider error during scale-out: keep rendering on solver pod.
+        let mut ids = "pod-0".to_owned();
+        let kept: Option<&str> =
+            merge_scale_out(&mut ids, 3, Err(anyhow::anyhow!("no GPU capacity")));
+        assert_eq!(kept, None);
+        assert_eq!(ids, "pod-0");
+
+        // Forwarded handle starts at 1 for solve and expands to target_count on scale_out.
+        let g = Globals::default();
+        let mut fwd = RunCloudHandle::Forward {
+            selection: ba_protocol::farm::cloud_broker::CloudSelection {
+                provider: "studio".into(),
+                preset: "rtx4090".into(),
+                count: 1,
+                image: None,
+                keep_warm_s: None,
+                max_usd_micro: None,
+                cloud_only: true,
+                region: None,
+                volume_id: None,
+                volume_mount: None,
+            },
+            target_count: 4,
+        };
+        fwd.scale_out(&g, true);
+        match fwd {
+            RunCloudHandle::Forward { selection, .. } => assert_eq!(selection.count, 4),
+            _ => unreachable!(),
+        }
     }
 }

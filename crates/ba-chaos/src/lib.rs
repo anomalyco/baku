@@ -385,7 +385,8 @@ impl Harness {
             }
             return Ok(());
         }
-        self.resume_home_broker().map(|_| ())
+        self.resume_home_broker()?;
+        self.ready()
     }
     fn status(&self) -> Result<Value> {
         let mut doc: Value = serde_json::from_slice(&fs::read(self.rt.join("farm/status.json"))?)?;
@@ -793,6 +794,27 @@ fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
         r.record(
             "G10-cloud_in_dc_remote_run",
             scenarios::swarm_cloud::cloud_in_dc_remote_run(h),
+        );
+    }
+    if selected("G11") {
+        h.check()?;
+        r.record(
+            "G11-remote_run_p2p_kill_telemetry",
+            scenarios::swarm_cloud::remote_run_p2p_kill_telemetry(h),
+        );
+    }
+    if selected("G12") {
+        h.check()?;
+        r.record(
+            "G12-url_ext_and_multi_cluster_p2p",
+            scenarios::swarm_cloud::url_ext_and_multi_cluster_p2p(h),
+        );
+    }
+    if selected("G13") {
+        h.check()?;
+        r.record(
+            "G13-udp_loss_jitter_and_cut_chaos",
+            scenarios::swarm_cloud::udp_loss_jitter_and_cut_chaos(h),
         );
     }
     if selected("H1") {
