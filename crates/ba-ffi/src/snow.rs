@@ -25,27 +25,48 @@ pub mod snow_recipe {
     pub const GRAIN: f32 = 1.0;
     /// Share of ice facets that can flash.
     pub const SPARKLE: f32 = 0.018;
-    pub const PACKED_RANGE: [f32; 4] = [0.03, 0.45, 0.0, 1.0];
+    /// Log-compaction range mapped to [0, 1] (0.05..0.75 spans settled snow to
+    /// heavily boot-packed ~550 kg/m^3, well below pore close-off at ~830 kg/m^3).
+    pub const PACKED_RANGE: [f32; 4] = [0.05, 0.75, 0.0, 1.0];
     pub const TINT_POS: [f32; 3] = [0.0, 0.45, 1.0];
+    /// Physical dry-snow diffuse albedo (Bohren & Barkstrom 1974; Wiscombe &
+    /// Warren 1980; Warren & Brandt 2008; Picard et al. 2016): visible albedo
+    /// is independent of density below pore close-off and drops only mildly
+    /// with grain coarsening (r_eff ~50-100 um -> 200 um -> 500-800 um), with
+    /// subtle red-biased ice absorption. Only liquid water or grit darkens snow.
     pub const TINT_COLORS: [[f32; 4]; 3] = [
-        [0.97, 0.985, 1.0, 1.0],
-        [0.86, 0.92, 0.98, 1.0],
-        [0.66, 0.77, 0.91, 1.0],
+        [0.97, 0.985, 0.995, 1.0],
+        [0.945, 0.97, 0.99, 1.0],
+        [0.90, 0.945, 0.98, 1.0],
     ];
     pub const PATCH_NOISE: [f32; 3] = [3.0, 4.0, 0.55];
-    pub const MOTTLE_RANGE: [f32; 4] = [0.3, 0.7, 0.95, 1.0];
-    pub const CLOD_NOISE: [f32; 3] = [55.0, 5.0, 0.62];
-    pub const FINE_NOISE: [f32; 3] = [420.0, 6.0, 0.78];
+    pub const MOTTLE_RANGE: [f32; 4] = [0.3, 0.7, 0.97, 1.0];
+    pub const CLOD_NOISE: [f32; 3] = [55.0, 3.0, 0.5];
+    pub const FINE_NOISE: [f32; 3] = [420.0, 5.0, 0.7];
     /// Relief of whole and of broken snow, then its height in metres.
-    pub const CLOD_BUMP: [f32; 3] = [0.55, 1.35, 0.0065];
-    pub const FINE_BUMP: [f32; 3] = [0.75, 1.15, 0.0028];
+    /// Strengths stay strictly <= 1.0 because Cycles' bump node does not clamp
+    /// strength above 1.0 and would extrapolate normals below the horizon;
+    /// distances keep RMS micro-slopes crisp (~0.1-0.25) without diffuse loss.
+    pub const CLOD_BUMP: [f32; 3] = [0.35, 0.72, 0.005];
+    pub const FINE_BUMP: [f32; 3] = [0.35, 0.60, 0.0012];
     pub const BROKEN_RANGE: [f32; 2] = [0.15, 0.85];
-    pub const ROUGH_RANGE: [f32; 4] = [0.0, 1.0, 0.86, 0.56];
-    pub const DEPTH_RANGE: [f32; 4] = [0.0, 1.0, 0.009, 0.002];
-    pub const SUBSURFACE_WEIGHT: f32 = 0.28;
-    pub const SUBSURFACE_RADIUS: [f32; 3] = [0.48, 0.74, 1.0];
+    /// Dry compacted snow stays matte; only liquid water and glaze drop roughness.
+    pub const ROUGH_RANGE: [f32; 4] = [0.0, 1.0, 0.86, 0.72];
+    /// Pore-water saturation onset (pendular-to-funicular transition ~0.10,
+    /// Denoth 1982 / Colbeck 1982) so moist 0.05-0.08 packed snow stays bright.
+    pub const WET_STATE_RANGE: [f32; 4] = [0.10, 0.88, 0.0, 1.0];
+    /// Camera-ray-gated isotropic Random-Walk SSS (metres): 8 mm in loose
+    /// powder down to 2 mm in compacted snow matches the physical transport
+    /// mean free path l* (Warren et al. 2006: ~4-8 mm at 130 kg/m^3, ~2-3.5 mm
+    /// at 300 kg/m^3) with g = 0.0 so l_tr = d directly. Near-neutral radius
+    /// reflects wavelength-independent geometric scattering (Q_ext = 2) and
+    /// avoids the warm-beige inverse-color fringe on thin clods over dark
+    /// colliders. Thin/exposed rims gate weight to 0 via `snow_state.a`.
+    pub const DEPTH_RANGE: [f32; 4] = [0.0, 1.0, 0.008, 0.002];
+    pub const SUBSURFACE_WEIGHT: f32 = 0.85;
+    pub const SUBSURFACE_RADIUS: [f32; 3] = [0.88, 0.95, 1.0];
     pub const SUBSURFACE_IOR: f32 = 1.31;
-    pub const SUBSURFACE_ANISOTROPY: f32 = 0.65;
+    pub const SUBSURFACE_ANISOTROPY: f32 = 0.0;
     pub const DIFFUSE_ROUGHNESS: f32 = 0.75;
     pub const SPECULAR: f32 = 0.30;
     pub const IOR: f32 = 1.31;
@@ -1255,7 +1276,7 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::set(&mut g, coarse_vor, "scale", F32(r::COARSE_GRAIN_SCALE))?;
     shader::set(&mut g, coarse_vor, "feature", Enum("f1".into()))?;
     shader::link(&mut g, coarse_coord, "vector", coarse_vor, "vector")?;
-    let grain_ao = map_range(&mut g, [0.05, 0.75, 1.0, 0.95])?;
+    let grain_ao = map_range(&mut g, [0.05, 0.75, 1.0, 0.975])?;
     shader::link(&mut g, coarse_vor, "distance", grain_ao, "value")?;
     let mottled = map_range(&mut g, r::MOTTLE_RANGE)?;
     shader::link(&mut g, patch, "fac", mottled, "value")?;
@@ -1283,7 +1304,12 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     let fine = noise(&mut g, r::FINE_NOISE)?;
     let ripple_strength = map_range(
         &mut g,
-        [0.0, 0.8, 0.28 * grain, 0.10 * grain],
+        [
+            0.0,
+            0.8,
+            (0.28 * grain).clamp(0.0, 1.0),
+            (0.10 * grain).clamp(0.0, 1.0),
+        ],
     )?;
     let crust_base = math2(&mut g, "maximum")?;
     shader::link(&mut g, rgb, "g", crust_base, "value1")?;
@@ -1299,8 +1325,8 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
         [
             r::BROKEN_RANGE[0],
             r::BROKEN_RANGE[1],
-            r::CLOD_BUMP[0] * grain,
-            r::CLOD_BUMP[1] * grain,
+            (r::CLOD_BUMP[0] * grain).clamp(0.0, 1.0),
+            (r::CLOD_BUMP[1] * grain).clamp(0.0, 1.0),
         ],
     )?;
     shader::link(&mut g, rgb, "g", torn, "value")?;
@@ -1314,8 +1340,8 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
         [
             r::BROKEN_RANGE[0],
             r::BROKEN_RANGE[1],
-            r::FINE_BUMP[0] * grain,
-            r::FINE_BUMP[1] * grain,
+            (r::FINE_BUMP[0] * grain).clamp(0.0, 1.0),
+            (r::FINE_BUMP[1] * grain).clamp(0.0, 1.0),
         ],
     )?;
     shader::link(&mut g, rgb, "g", rasp, "value")?;
@@ -1419,9 +1445,9 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::link(&mut g, grain_jitter, "result", total_jitter, "value1")?;
     shader::link(&mut g, slush_jitter, "result", total_jitter, "value2")?;
 
-    // Effective pore saturation S_w above dry-packed baseline (0.035 -> 0.0),
+    // Effective pore saturation S_w above the pendular-regime threshold (0.10),
     // combined with optional static-mesh `snow_wet` point attribute.
-    let wet_state = map_range(&mut g, [0.035, 0.88, 0.0, 1.0])?;
+    let wet_state = map_range(&mut g, r::WET_STATE_RANGE)?;
     shader::link(&mut g, rgb, "b", wet_state, "value")?;
     let wet_base = math2(&mut g, "maximum")?;
     shader::link(&mut g, wet_state, "result", wet_base, "value1")?;
@@ -1429,7 +1455,7 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     let wet_raw = math2(&mut g, "add")?;
     shader::link(&mut g, wet_base, "value", wet_raw, "value1")?;
     shader::link(&mut g, total_jitter, "value", wet_raw, "value2")?;
-    let wet_gate = map_range(&mut g, [0.01, 0.10, 0.0, 1.0])?;
+    let wet_gate = map_range(&mut g, [0.02, 0.14, 0.0, 1.0])?;
     shader::link(&mut g, wet_base, "value", wet_gate, "value")?;
     let wet_eff = math2(&mut g, "multiply")?;
     shader::link(&mut g, wet_raw, "value", wet_eff, "value1")?;
@@ -1450,22 +1476,39 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::link(&mut g, stain_eff, "value", wet_or_stain, "value2")?;
 
     // Coarse ~3.1 mm granular crystal bump (fades under refrozen glaze).
-    let coarse_str_raw = map_range(&mut g, [0.0, 1.0, 0.24 * grain, 0.14 * grain])?;
+    let coarse_str_raw = map_range(
+        &mut g,
+        [
+            0.0,
+            1.0,
+            (0.20 * grain).clamp(0.0, 1.0),
+            (0.12 * grain).clamp(0.0, 1.0),
+        ],
+    )?;
     shader::link(&mut g, packed, "result", coarse_str_raw, "value")?;
     let coarse_str = math2(&mut g, "multiply")?;
     shader::link(&mut g, coarse_str_raw, "result", coarse_str, "value1")?;
     shader::link(&mut g, glaze_inv, "result", coarse_str, "value2")?;
     let b_coarse = shader::add(&mut g, "bump")?;
     shader::link(&mut g, coarse_str, "value", b_coarse, "strength")?;
-    shader::set(&mut g, b_coarse, "distance", F32(0.0018))?;
+    shader::set(&mut g, b_coarse, "distance", F32(0.0010))?;
     shader::link(&mut g, coarse_vor, "distance", b_coarse, "height")?;
     shader::link(&mut g, b2, "normal", b_coarse, "normal")?;
 
     // Fine 1.1 mm Voronoi crystal-facet bump: always on for dry snow too,
-    // wet/stained snow and compacted snow carry the stronger relief.
-    let dry_grain_str = map_range(&mut g, [0.0, 1.0, 0.45 * grain, 0.28 * grain])?;
+    // scaled to physical sub-millimetre relief so normals stay above the
+    // geometric horizon (no diffuse darkening); wet/stained snow is rougher.
+    let dry_grain_str = map_range(
+        &mut g,
+        [
+            0.0,
+            1.0,
+            (0.28 * grain).clamp(0.0, 1.0),
+            (0.20 * grain).clamp(0.0, 1.0),
+        ],
+    )?;
     shader::link(&mut g, packed, "result", dry_grain_str, "value")?;
-    let wet_grain_str = map_range(&mut g, [0.04, 0.55, 0.0, 0.90 * grain])?;
+    let wet_grain_str = map_range(&mut g, [0.04, 0.55, 0.0, (0.65 * grain).clamp(0.0, 1.0)])?;
     shader::link(&mut g, wet_or_stain, "value", wet_grain_str, "value")?;
     let grain_bump_max = math2(&mut g, "maximum")?;
     shader::link(&mut g, dry_grain_str, "result", grain_bump_max, "value1")?;
@@ -1475,18 +1518,18 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::link(&mut g, glaze_inv, "result", grain_bump_str, "value2")?;
     let b3 = shader::add(&mut g, "bump")?;
     shader::link(&mut g, grain_bump_str, "value", b3, "strength")?;
-    shader::set(&mut g, b3, "distance", F32(0.0016))?;
+    shader::set(&mut g, b3, "distance", F32(0.00055))?;
     shader::link(&mut g, grain_vor, "distance", b3, "height")?;
     shader::link(&mut g, b_coarse, "normal", b3, "normal")?;
 
-    let pit_bump_raw = map_range(&mut g, [0.05, 0.60, 0.0, 1.15])?;
+    let pit_bump_raw = map_range(&mut g, [0.05, 0.60, 0.0, 0.75])?;
     shader::link(&mut g, wet_or_stain, "value", pit_bump_raw, "value")?;
     let pit_bump_str = math2(&mut g, "multiply")?;
     shader::link(&mut g, pit_bump_raw, "result", pit_bump_str, "value1")?;
     shader::link(&mut g, glaze_inv, "result", pit_bump_str, "value2")?;
     let b4 = shader::add(&mut g, "bump")?;
     shader::link(&mut g, pit_bump_str, "value", b4, "strength")?;
-    shader::set(&mut g, b4, "distance", F32(0.0075))?;
+    shader::set(&mut g, b4, "distance", F32(0.0030))?;
     shader::link(&mut g, slush_noise, "fac", b4, "height")?;
     shader::link(&mut g, b3, "normal", b4, "normal")?;
 
@@ -1648,12 +1691,21 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::link(&mut g, wet_or_stain, "value", surface_mask, "value1")?;
     shader::link(&mut g, grit, "result", surface_mask, "value2")?;
 
-    // Gate Random-Walk SSS by Light Path -> Is Camera Ray: full translucent
-    // blue SSS on primary camera rays, fast 0.0 diffuse bounce on secondary rays
-    // so vast snow fields do not pay multi-bounce random-walk overhead.
+    // Gate Random-Walk SSS by local exposure/thinness (`snow_state.a`, 0 on
+    // bulk snow and -> 1 on sparse/thin edges and small clods) so random-walk
+    // rays cannot exit a shadowed backface against a dark collider and turn
+    // thin rims gray, and by Light Path -> Is Camera Ray for fast bounces.
+    // Wet/stained bulk snow tapers to ~0.22 SSS at full saturation.
     let light_path = shader::add(&mut g, "light_path")?;
-    let sss_weight = map_range(&mut g, [0.0, 0.85, r::SUBSURFACE_WEIGHT, 0.10])?;
-    shader::link(&mut g, surface_mask, "value", sss_weight, "value")?;
+    let wet_sss_damp = map_range(&mut g, [0.0, 0.85, 0.0, 0.75])?;
+    shader::link(&mut g, surface_mask, "value", wet_sss_damp, "value")?;
+    let thin_sss_damp = map_range(&mut g, [0.18, 0.55, 0.0, 1.0])?;
+    shader::link(&mut g, state, "alpha", thin_sss_damp, "value")?;
+    let sss_damp = math2(&mut g, "maximum")?;
+    shader::link(&mut g, wet_sss_damp, "result", sss_damp, "value1")?;
+    shader::link(&mut g, thin_sss_damp, "result", sss_damp, "value2")?;
+    let sss_weight = map_range(&mut g, [0.0, 1.0, r::SUBSURFACE_WEIGHT, 0.0])?;
+    shader::link(&mut g, sss_damp, "value", sss_weight, "value")?;
     let sss_gated = math2(&mut g, "multiply")?;
     shader::link(&mut g, sss_weight, "result", sss_gated, "value1")?;
     shader::link(&mut g, light_path, "is_camera_ray", sss_gated, "value2")?;
@@ -4390,7 +4442,7 @@ mod tests {
         );
         assert_eq!(
             graph.nodes.values().filter(|n| n.ty == "map_range").count(),
-            56
+            58
         );
         assert_eq!(graph.nodes.values().filter(|n| n.ty == "bump").count(), 8);
         assert_eq!(
@@ -4451,17 +4503,28 @@ mod tests {
             .and_then(|l| graph.nodes.get(&l.src))
             .expect("subsurface_weight must be driven by a map_range node");
         assert_eq!(sss_weight.ty, "map_range");
-        for key in ["to_min", "to_max"] {
-            match sss_weight.params.get(key) {
-                Some(ba_scene_graph::shader::Value::F32(value)) => {
-                    assert!(
-                        *value <= 0.35,
-                        "dry snow subsurface weight {key} must stay <= 0.35, got {value}"
-                    );
-                }
-                other => panic!("subsurface weight {key} must be a float, got {other:?}"),
-            }
-        }
+        assert_eq!(
+            sss_weight.params.get("to_min"),
+            Some(&ba_scene_graph::shader::Value::F32(
+                snow_recipe::SUBSURFACE_WEIGHT
+            ))
+        );
+        assert_eq!(
+            sss_weight.params.get("to_max"),
+            Some(&ba_scene_graph::shader::Value::F32(0.0)),
+            "thin/exposed snow edges must gate subsurface_weight down to 0.0"
+        );
+        assert!(
+            graph.links.iter().any(|l| {
+                l.out == "alpha"
+                    && graph.nodes[&l.src].ty == "attribute"
+                    && graph.nodes[&l.src].params.get("attribute")
+                        == Some(&ba_scene_graph::shader::Value::Str(
+                            ".cycles.attr.snow_state".to_owned(),
+                        ))
+            }),
+            "snow_state.alpha must drive thin-edge subsurface damping"
+        );
         let principled = &graph.nodes[&1];
         assert_eq!(
             principled.params.get("diffuse_roughness"),
@@ -4544,6 +4607,52 @@ mod tests {
         );
         let (bytes, strings) = flake.encode().unwrap();
         ba_scene_graph::shader::validate(&bytes, &strings).unwrap();
+    }
+
+    #[test]
+    fn snow_recipe_dry_optics_stay_bright_matte_and_bump_strength_is_bounded() {
+        // Dry snow albedo remains bright and subtly cool-blue across compaction.
+        for (i, c) in snow_recipe::TINT_COLORS.iter().enumerate() {
+            let y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+            assert!(y >= 0.90, "dry snow stop {i} luma {y:.3} < 0.90");
+            assert!(c[0] >= 0.88, "dry snow stop {i} red {:.3} < 0.88", c[0]);
+            assert!(
+                c[2] >= c[1] && c[1] >= c[0],
+                "dry snow stop {i} must preserve red-biased ice absorption: {c:?}"
+            );
+        }
+        const {
+            assert!(snow_recipe::ROUGH_RANGE[2] >= 0.80);
+            assert!(snow_recipe::ROUGH_RANGE[3] >= 0.70);
+            assert!(
+                snow_recipe::SUBSURFACE_WEIGHT >= 0.80 && snow_recipe::SUBSURFACE_WEIGHT <= 1.0
+            );
+            // Pendular-regime moist packed snow (0.05..0.08) stays above the darkening floor.
+            assert!(snow_recipe::WET_STATE_RANGE[0] >= 0.08);
+            assert!(snow_recipe::WET_STATE_RANGE[0] <= 0.12);
+        }
+        // Even with extreme caller grain, every bump strength stays in [0, 1] so
+        // Cycles never extrapolates shading normals below the geometric horizon.
+        let mut d = Document::default();
+        let g = built_snow_graph(&mut d, 5.0, snow_recipe::SPARKLE).unwrap();
+        for (id, node) in &g.nodes {
+            if node.ty != "bump" {
+                continue;
+            }
+            if let Some(link) = g.links.iter().find(|l| l.dst == *id && l.inlet == "strength") {
+                let src = &g.nodes[&link.src];
+                if src.ty == "map_range" {
+                    for key in ["to_min", "to_max"] {
+                        if let Some(ba_scene_graph::shader::Value::F32(v)) = src.params.get(key) {
+                            assert!(
+                                (0.0..=1.0).contains(v),
+                                "bump {id} strength {key}={v} exceeds [0, 1]"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

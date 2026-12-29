@@ -827,8 +827,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     let tuned = lower_snow_material(&custom_blend, "SnowLookTuned");
     assert_snow_graph_invariants(&tuned);
     for value in [
-        1.1f32, 2.7, 1.5, 2.3, 137.5, 1050.0, 362.5, 2250.0, 0.95, 0.954, 1.2, 0.43, 0.28,
-        0.00225, 0.0005,
+        0.7f32, 1.0, 137.5, 1050.0, 362.5, 2250.0, 0.95, 0.954, 1.2, 0.43, 0.36, 0.002, 0.0005,
     ] {
         assert!(
             snow_graph_has_f32(&tuned, value),

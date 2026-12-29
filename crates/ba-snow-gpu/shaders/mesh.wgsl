@@ -129,7 +129,9 @@ fn cell_range(b: vec3<u32>, c: vec3<i32>) -> vec2<u32> {
 }
 
 const SPLAT: f32 = 65536.0;
-var<workgroup> blend: array<array<atomic<i32>, 6>, 512>; // offset * mass, mass, coverage, damage * mass
+// 512 * 7 * 4 = 14,336 B (within the 16 KiB default WebGPU workgroup limit):
+// offset * mass (3), mass, coverage, damage * mass, |offset|^2 * mass.
+var<workgroup> blend: array<array<atomic<i32>, 7>, 512>;
 
 @compute @workgroup_size(128)
 fn splat(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
@@ -140,9 +142,10 @@ fn splat(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) 
     let c = vec3<i32>(vec3(i % 6u, (i / 6u) % 6u, i / 36u)) - 1;
     let range = cell_range(b, c);
     for (var n = range.x; n < range.y; n++) {
+      let attr = bitcast<u32>(strain_b[n].w);
+      if (attr == DEAD) { continue; }
       // Samples sit at half-cell steps from (0.5, 0.5, 0.5) in the block.
       let p = (local_of(place[n].xyz, b) - 0.5) * 2.0;
-      let attr = bitcast<u32>(strain_b[n].w);
       let size = mix(1.0, crumb_of(attr), smoothstep(0.08, 0.55, strain_a[n].w));
       let fill = max(fill_of(attr), 0.05) * size * size * size;
       let lo = max(vec3<i32>(ceil(p - 2.0 * SUPPORT)), vec3(0));
@@ -151,17 +154,20 @@ fn splat(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) 
         for (var y = lo.y; y <= hi.y; y++) {
           for (var x = lo.x; x <= hi.x; x++) {
             let d = (p - vec3<f32>(vec3(x, y, z))) * 0.5;
-            let s = 1.0 - dot(d, d) / (SUPPORT * SUPPORT);
+            let d2 = dot(d, d);
+            let s = 1.0 - d2 / (SUPPORT * SUPPORT);
             if (s <= 0.0) { continue; }
             let w = s * s * s;
-            let q = vec4<i32>(round(vec4(d, 1.0) * w * fill * SPLAT));
+            let wm = w * fill;
+            let q = vec4<i32>(round(vec4(d, 1.0) * wm * SPLAT));
             let at = u32(x + 8 * (y + 8 * z));
             atomicAdd(&blend[at][0], q.x);
             atomicAdd(&blend[at][1], q.y);
             atomicAdd(&blend[at][2], q.z);
             atomicAdd(&blend[at][3], q.w);
             atomicAdd(&blend[at][4], i32(round(w * SPLAT)));
-            atomicAdd(&blend[at][5], i32(round(clamp(strain_a[n].w, 0.0, 1.0) * w * fill * SPLAT)));
+            atomicAdd(&blend[at][5], i32(round(clamp(strain_a[n].w, 0.0, 1.0) * wm * SPLAT)));
+            atomicAdd(&blend[at][6], i32(round(d2 * wm * SPLAT)));
           }
         }
       }
@@ -169,27 +175,236 @@ fn splat(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) 
   }
   workgroupBarrier();
   for (var i = li; i < 512u; i += WG) {
-    let w = f32(atomicLoad(&blend[i][3]));
-    var phi = AIR;
+    let w_raw = f32(atomicLoad(&blend[i][3]));
+    let w_mass = w_raw / SPLAT;
     let cover = f32(atomicLoad(&blend[i][4])) / SPLAT;
-    if (w > 0.5) {
-      let c = vec3(f32(atomicLoad(&blend[i][0])), f32(atomicLoad(&blend[i][1])), f32(atomicLoad(&blend[i][2]))) / w;
+    var phi = AIR;
+    var dmg = 0.0;
+    if (w_mass > 1e-3 && cover > 1e-3) {
+      let c = vec3(f32(atomicLoad(&blend[i][0])), f32(atomicLoad(&blend[i][1])), f32(atomicLoad(&blend[i][2]))) / w_raw;
+      dmg = clamp(f32(atomicLoad(&blend[i][5])) / w_raw, 0.0, 1.0);
       // A lone light point is a small crumb; the same point inside a sheet
       // still has to close the sheet.
-      let crumb = pow(clamp(w / (cover * SPLAT), 0.02, 1.7), 0.3333);
-      phi = length(c) - RADIUS * mix(crumb, 1.0, smoothstep(1.0, 2.6, cover));
+      let crumb = pow(clamp(w_mass / cover, 0.02, 1.7), 0.3333);
+      // Suppress Zhu-Bridson (2005) concave centroid-bridging: sparse points on
+      // opposite sides of an empty sample yield |c| -> 0 with high weighted
+      // variance E[|d|^2] - |c|^2. Intact 8-ppc surfaces (cover >= 1.35 at
+      // z = +0.25, 2.96 at z = 0) keep bridge = 1.0.
+      let var_d = max(f32(atomicLoad(&blend[i][6])) / w_raw - dot(c, c), 0.0);
+      let sparse = 1.0 - smoothstep(0.5, 1.25, cover);
+      let bridge = 1.0 - smoothstep(0.10, 0.30, var_d) * sparse;
+      // Taper isolated, heavily damaged low-coverage wisps so lone sheared
+      // grains do not inflate into 1-voxel mesh crumbs (handled by powder/cling).
+      let wisp = mix(1.0, smoothstep(0.35, 1.15, cover), smoothstep(0.10, 0.35, dmg));
+      let r = RADIUS * mix(crumb, 1.0, smoothstep(1.0, 2.6, cover)) * bridge * wisp;
+      phi = length(c) - r;
     }
-    let dmg = select(0.0, clamp(f32(atomicLoad(&blend[i][5])) / max(w, 1e-6), 0.0, 1.0), w > 0.5);
-    rough[slot * 512u + i] = vec2(phi, bitcast<f32>(pack2x16float(vec2(min(cover, 64.0), dmg))));
+    let idx = slot * 512u + i;
+    rough[idx] = vec2(phi, bitcast<f32>(pack2x16float(vec2(min(cover, 64.0), dmg))));
+    field[idx] = phi;
   }
 }
 
-// Evens out the bumps of single points where snow is supported by its
-// neighbours. Lone crumbs keep their shape and a flat surface stays flat.
-var<workgroup> padded: array<vec2<f32>, 1000>;
+// Seam-free B18 (19-point, |d|_1 <= 2) alternating morphological filter
+// (close_field then open_field) on damaged bricks, running BEFORE `relax` so
+// freshly opened clod edges are smoothly rounded instead of voxel-staircased.
+// Intact bricks exit immediately with zero halo loads and zero writes.
+//   1. `close_field` (dilate then erode, rough.x -> field): heals <= 1.0-cell
+//      (1-2 sample) pinholes, slots, and internal voids inside damaged mounds
+//      with exact 0.000-cell bias on flat planes and zero thickening of thin
+//      flaps, so the subsequent opening never enlarges pinholes into holes.
+//   2. `open_field` (erode then dilate, field -> rough.x): exact 0.000-cell
+//      bias on flat planes of any orientation; removes <= 1.0-cell (1-2 sample)
+//      sheared flaps, webs, and islands while keeping >= 1.5-cell slabs/clods.
+// Shared memory per pass: 1728*4 + 1000*4 + 4 = 10,916 B (<= 16 KiB).
+// Zero extra VRAM (ping-pongs existing `rough.x` and `field`).
+var<workgroup> phi12: array<f32, 1728>;
+var<workgroup> e10: array<f32, 1000>;
+var<workgroup> any_dmg: atomic<u32>;
 const BAND: f32 = 0.5;
 // Averaging pulls a flat surface in by this much, cells.
 const SETTLE: f32 = 0.065;
+
+fn b18_min12(at: u32) -> f32 {
+  var m = phi12[at];
+  m = min(m, min(phi12[at - 1u], phi12[at + 1u]));
+  m = min(m, min(phi12[at - 12u], phi12[at + 12u]));
+  m = min(m, min(phi12[at - 144u], phi12[at + 144u]));
+  m = min(m, min(phi12[at - 13u], phi12[at + 13u]));
+  m = min(m, min(phi12[at - 11u], phi12[at + 11u]));
+  m = min(m, min(phi12[at - 145u], phi12[at + 145u]));
+  m = min(m, min(phi12[at - 143u], phi12[at + 143u]));
+  m = min(m, min(phi12[at - 156u], phi12[at + 156u]));
+  m = min(m, min(phi12[at - 132u], phi12[at + 132u]));
+  return clamp(m, -BAND, BAND);
+}
+
+fn b18_max12(at: u32) -> f32 {
+  var m = phi12[at];
+  m = max(m, max(phi12[at - 1u], phi12[at + 1u]));
+  m = max(m, max(phi12[at - 12u], phi12[at + 12u]));
+  m = max(m, max(phi12[at - 144u], phi12[at + 144u]));
+  m = max(m, max(phi12[at - 13u], phi12[at + 13u]));
+  m = max(m, max(phi12[at - 11u], phi12[at + 11u]));
+  m = max(m, max(phi12[at - 145u], phi12[at + 145u]));
+  m = max(m, max(phi12[at - 143u], phi12[at + 143u]));
+  m = max(m, max(phi12[at - 156u], phi12[at + 156u]));
+  m = max(m, max(phi12[at - 132u], phi12[at + 132u]));
+  return clamp(m, -BAND, BAND);
+}
+
+fn b18_min10(at: u32) -> f32 {
+  var m = e10[at];
+  m = min(m, min(e10[at - 1u], e10[at + 1u]));
+  m = min(m, min(e10[at - 10u], e10[at + 10u]));
+  m = min(m, min(e10[at - 100u], e10[at + 100u]));
+  m = min(m, min(e10[at - 11u], e10[at + 11u]));
+  m = min(m, min(e10[at - 9u], e10[at + 9u]));
+  m = min(m, min(e10[at - 101u], e10[at + 101u]));
+  m = min(m, min(e10[at - 99u], e10[at + 99u]));
+  m = min(m, min(e10[at - 110u], e10[at + 110u]));
+  m = min(m, min(e10[at - 90u], e10[at + 90u]));
+  return m;
+}
+
+fn b18_max10(at: u32) -> f32 {
+  var m = e10[at];
+  m = max(m, max(e10[at - 1u], e10[at + 1u]));
+  m = max(m, max(e10[at - 10u], e10[at + 10u]));
+  m = max(m, max(e10[at - 100u], e10[at + 100u]));
+  m = max(m, max(e10[at - 11u], e10[at + 11u]));
+  m = max(m, max(e10[at - 9u], e10[at + 9u]));
+  m = max(m, max(e10[at - 101u], e10[at + 101u]));
+  m = max(m, max(e10[at - 99u], e10[at + 99u]));
+  m = max(m, max(e10[at - 110u], e10[at + 110u]));
+  m = max(m, max(e10[at - 90u], e10[at + 90u]));
+  return m;
+}
+
+@compute @workgroup_size(128)
+fn close_field(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let slot = wg.x + wg.y * ROW;
+  if (slot >= brick_count()) { return; }
+  for (var i = li; i < 512u; i += WG) {
+    let cd = unpack2x16float(bitcast<u32>(rough[slot * 512u + i].y));
+    if (cd.y > 0.05) { atomicStore(&any_dmg, 1u); }
+  }
+  workgroupBarrier();
+  if (atomicLoad(&any_dmg) == 0u) { return; }
+
+  let b = unpage(keys[slot], frame.pages.xyz);
+  for (var i = li; i < 1728u; i += WG) {
+    let n = vec3(i % 12u, (i / 12u) % 12u, i / 144u) + 6u;
+    let near = atomicLoad(&bricks[page_of(b + (n >> vec3(3u)) - 1u, frame.pages.xyz)]);
+    var v = AIR;
+    if ((near & INSIDE_BIT) != 0u) {
+      v = -RADIUS;
+    } else if (near != 0u && near <= brick_capacity()) {
+      let l = n & vec3(7u);
+      v = rough[(near - 1u) * 512u + l.x + 8u * (l.y + 8u * l.z)].x;
+    }
+    phi12[i] = v;
+  }
+  workgroupBarrier();
+  for (var j = li; j < 1000u; j += WG) {
+    let ex = j % 10u;
+    let ey = (j / 10u) % 10u;
+    let ez = j / 100u;
+    let at12 = (ex + 1u) + 12u * (ey + 1u) + 144u * (ez + 1u);
+    e10[j] = select(b18_min12(at12), -BAND, phi12[at12] <= -BAND);
+  }
+  workgroupBarrier();
+  for (var i = li; i < 512u; i += WG) {
+    let ix = i & 7u;
+    let iy = (i >> 3u) & 7u;
+    let iz = i >> 6u;
+    let idx = slot * 512u + i;
+    let raw = rough[idx];
+    let dmg = unpack2x16float(bitcast<u32>(raw.y)).y;
+    let closed = b18_max10((ix + 1u) + 10u * (iy + 1u) + 100u * (iz + 1u));
+    if (closed < raw.x && (dmg > 0.05 || (raw.x >= 0.0 && closed < 0.0))) {
+      // Gate closing to dense bulk snow (5x5x5 = 125 half-cell neighbourhood,
+      // already in phi12): a >= 1.5-cell mound wall with a 2x2 hole holds
+      // >= 63 negative samples, whereas sparse falling crumb trails/columns
+      // hold <= 36 and must not be bridged into a solid tube.
+      let base12 = ix + 12u * iy + 144u * iz;
+      var neg125 = 0u;
+      for (var dz = 0u; dz < 5u; dz++) {
+        for (var dy = 0u; dy < 5u; dy++) {
+          let row = base12 + 12u * dy + 144u * dz;
+          neg125 += u32(phi12[row] < 0.0) + u32(phi12[row + 1u] < 0.0)
+                  + u32(phi12[row + 2u] < 0.0) + u32(phi12[row + 3u] < 0.0)
+                  + u32(phi12[row + 4u] < 0.0);
+        }
+      }
+      let bulk = smoothstep(42.0, 58.0, f32(neg125));
+      if (bulk > 0.0) {
+        let w = select(1.0, smoothstep(0.05, 0.25, dmg), dmg > 0.05) * bulk;
+        field[idx] = mix(raw.x, closed, w);
+      }
+    }
+  }
+}
+
+@compute @workgroup_size(128)
+fn open_field(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let slot = wg.x + wg.y * ROW;
+  if (slot >= brick_count()) { return; }
+  for (var i = li; i < 512u; i += WG) {
+    let cd = unpack2x16float(bitcast<u32>(rough[slot * 512u + i].y));
+    if (cd.y > 0.05) { atomicStore(&any_dmg, 1u); }
+  }
+  workgroupBarrier();
+  if (atomicLoad(&any_dmg) == 0u) { return; }
+
+  let b = unpage(keys[slot], frame.pages.xyz);
+  for (var i = li; i < 1728u; i += WG) {
+    let n = vec3(i % 12u, (i / 12u) % 12u, i / 144u) + 6u;
+    let near = atomicLoad(&bricks[page_of(b + (n >> vec3(3u)) - 1u, frame.pages.xyz)]);
+    var v = AIR;
+    if ((near & INSIDE_BIT) != 0u) {
+      v = -RADIUS;
+    } else if (near != 0u && near <= brick_capacity()) {
+      let l = n & vec3(7u);
+      v = field[(near - 1u) * 512u + l.x + 8u * (l.y + 8u * l.z)];
+    }
+    phi12[i] = v;
+  }
+  workgroupBarrier();
+  for (var j = li; j < 1000u; j += WG) {
+    let ex = j % 10u;
+    let ey = (j / 10u) % 10u;
+    let ez = j / 100u;
+    let at12 = (ex + 1u) + 12u * (ey + 1u) + 144u * (ez + 1u);
+    e10[j] = select(b18_max12(at12), BAND, phi12[at12] >= BAND);
+  }
+  workgroupBarrier();
+  for (var i = li; i < 512u; i += WG) {
+    let ix = i & 7u;
+    let iy = (i >> 3u) & 7u;
+    let iz = i >> 6u;
+    let idx = slot * 512u + i;
+    let raw = rough[idx];
+    let cd = unpack2x16float(bitcast<u32>(raw.y));
+    let dmg = cd.y;
+    let closed_own = phi12[(ix + 2u) + 12u * (iy + 2u) + 144u * (iz + 2u)];
+    let was_closed = raw.x >= 0.0 && closed_own < 0.0;
+    if (dmg > 0.05 || was_closed) {
+      let opened = b18_min10((ix + 1u) + 10u * (iy + 1u) + 100u * (iz + 1u));
+      let open_w = select(smoothstep(0.05, 0.25, dmg), 1.0, was_closed);
+      let out_phi = mix(closed_own, max(closed_own, opened), open_w);
+      var out_y = raw.y;
+      if (was_closed && out_phi < 0.0) {
+        out_y = bitcast<f32>(pack2x16float(vec2(max(cd.x, 2.2), max(dmg, 0.5))));
+      }
+      rough[idx] = vec2(out_phi, out_y);
+    }
+  }
+}
+
+// Evens out the bumps of single points and rounds freshly opened clod edges
+// where snow is supported by its neighbours; a flat surface stays flat.
+var<workgroup> padded: array<vec2<f32>, 1000>;
 @compute @workgroup_size(128)
 fn relax(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let slot = wg.x + wg.y * ROW;
@@ -224,7 +439,7 @@ fn relax(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) 
       }
       let band_w = 1.0 - smoothstep(0.38, BAND, abs(phi));
       let intact = 1.0 - smoothstep(0.06, 0.35, dmg);
-      let relax_w = mix(0.32, 0.9, intact);
+      let relax_w = mix(0.85, 0.9, intact);
       phi = mix(phi, sum - SETTLE, relax_w * band_w * smoothstep(0.7, 2.2, cover));
     }
     field[slot * 512u + i] = phi;

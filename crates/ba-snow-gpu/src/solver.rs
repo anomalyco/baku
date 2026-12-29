@@ -3196,6 +3196,9 @@ impl SnowSolver {
                 .ctx
                 .read_buffer_typed::<[f32; 4]>(&self.buffers[&Motion(p)], n)?;
             for ((x, a), (b, v)) in place.iter().zip(&a).zip(b.iter().zip(&motion)) {
+                if b[3].to_bits() == u32::MAX {
+                    continue;
+                }
                 out.push(self.unpack_particle(x, a, b, [v[0], v[1], v[2]]));
             }
         }
@@ -3683,9 +3686,20 @@ fn passes(ctx: &GpuContext, substep: &wgpu::BindGroupLayout) -> HashMap<&'static
             full_pages,
             bins,
             brick_keys,
+            field,
             (18, RoughField, W),
             totals,
         ],
+    );
+    mesh_pass(
+        "mesh.close",
+        "close_field",
+        &[f, bricks, brick_keys, field, totals, (18, RoughField, W)],
+    );
+    mesh_pass(
+        "mesh.open",
+        "open_field",
+        &[f, bricks, brick_keys, field, totals, (18, RoughField, W)],
     );
     mesh_pass(
         "mesh.relax",

@@ -231,7 +231,7 @@ fn shed(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   let fill = fill_of(attr);
   let damage = strain_a[i].w;
   stream = mix_bits(i ^ mix_bits(sky.count.z ^ mix_bits(sky.count.w + 13u)));
-  let alone = share < 0.2 && damage > 0.25;
+  let alone = share < 0.28 && damage > 0.25;
   var want = sky.shed.y * sky.time.x * max(speed / sky.shed.x - 1.0, 0.0) * clamp(1.6 - 2.0 * share, 0.0, 1.0) * (0.15 + 0.85 * damage) * (0.65 + 0.85 * dryness);
   if (alone) { want = 8.0; }
   let n = min(u32(want + dice()), 24u);
