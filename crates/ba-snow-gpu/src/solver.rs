@@ -3686,20 +3686,9 @@ fn passes(ctx: &GpuContext, substep: &wgpu::BindGroupLayout) -> HashMap<&'static
             full_pages,
             bins,
             brick_keys,
-            field,
             (18, RoughField, W),
             totals,
         ],
-    );
-    mesh_pass(
-        "mesh.close",
-        "close_field",
-        &[f, bricks, brick_keys, field, totals, (18, RoughField, W)],
-    );
-    mesh_pass(
-        "mesh.open",
-        "open_field",
-        &[f, bricks, brick_keys, field, totals, (18, RoughField, W)],
     );
     mesh_pass(
         "mesh.relax",

@@ -583,7 +583,12 @@ fn snow_feather_paging_matches_resident_and_releases_scratch() {
     );
 }
 
-fn lower_snow_material(path: &std::path::Path, name: &str) -> ba_scene_graph::MaterialGraph {
+struct LoweredSnow {
+    graph: ba_scene_graph::MaterialGraph,
+    scene: ba_scene_graph::Scene,
+}
+
+fn lower_snow_material(path: &std::path::Path, name: &str) -> LoweredSnow {
     let bytes = std::fs::read(path).expect("read saved blend");
     let blend = ba_blend::Blend::parse(&bytes).expect("parse saved blend");
     let material = blend
@@ -591,102 +596,139 @@ fn lower_snow_material(path: &std::path::Path, name: &str) -> ba_scene_graph::Ma
         .find(|m| m.name == name)
         .unwrap_or_else(|| panic!("material {name} missing from saved blend"));
     let mut scene = ba_scene_graph::Scene::default();
-    ba_core::blend_bridge::material_graph(&blend, &material, &mut scene, std::path::Path::new("."))
-        .expect("lower material graph")
+    let graph = ba_core::blend_bridge::material_graph(
+        &blend,
+        &material,
+        &mut scene,
+        std::path::Path::new("."),
+    )
+    .expect("lower material graph");
+    LoweredSnow { graph, scene }
 }
 
-fn snow_graph_has_attr(graph: &ba_scene_graph::MaterialGraph, name: &str) -> bool {
-    use ba_scene_graph::shader::Value as V;
-    let raw = name.strip_prefix(".cycles.attr.").unwrap_or(name);
-    graph.nodes.values().any(|n| {
-        n.ty == "attribute"
-            && matches!(
-                n.params.get("attribute"),
-                Some(V::Str(s)) if s == name || s == raw
-            )
-    })
+/// One surface state a snow look has to shade.
+#[derive(Clone, Copy, Default, Debug)]
+struct SnowState {
+    /// Compaction, damage, wetness, exposure.
+    state: [f32; 4],
+    stain: [f32; 4],
+    glaze: f32,
+    grit: f32,
+    distance: f32,
 }
 
-fn snow_graph_has_f32(graph: &ba_scene_graph::MaterialGraph, needle: f32) -> bool {
-    use ba_scene_graph::shader::Value as V;
-    graph.nodes.values().any(|n| {
-        n.params.values().any(|v| match v {
-            V::F32(x) => (x - needle).abs() <= 2e-4 * needle.abs().max(1.0),
-            _ => false,
-        })
-    })
-}
-
-fn assert_snow_graph_invariants(graph: &ba_scene_graph::MaterialGraph) -> Vec<u32> {
-    use ba_scene_graph::shader::Value as V;
-
-    assert!(!graph.nodes.values().any(|n| n.ty == "mix_closure"));
-    for attr in [
-        ".cycles.attr.snow_state",
-        ".cycles.attr.snow_stain",
-        "snow_stain_fac",
-        "snow_pack",
-        "snow_wet",
-        "snow_grit",
-        ".cycles.attr.snow_glaze",
-    ] {
-        assert!(
-            snow_graph_has_attr(graph, attr),
-            "snow graph missing zero-default attribute {attr}"
-        );
+impl SnowState {
+    fn all() -> Vec<Self> {
+        let mut out = Vec::new();
+        for state in [
+            [0.0, 0.0, 0.05, 0.0],
+            [0.02, 0.9, 0.05, 0.95],
+            [0.5, 0.6, 0.05, 0.1],
+            [0.2, 0.4, 0.45, 0.2],
+            [0.1, 0.8, 0.95, 0.3],
+        ] {
+            for (stain, glaze, grit) in [
+                ([0.0; 4], 0.0, 0.0),
+                ([0.42, 0.02, 0.01, 0.7], 0.0, 0.0),
+                ([0.0; 4], 0.8, 0.0),
+                ([0.0; 4], 0.0, 0.6),
+            ] {
+                for distance in [1.0, 7.0, 60.0] {
+                    out.push(Self { state, stain, glaze, grit, distance });
+                }
+            }
+        }
+        out
     }
-    assert!(graph.nodes.values().any(|n| n.ty == "glossy_bsdf"));
-    assert!(graph.nodes.values().any(|n| n.ty == "camera_info"));
-    assert!(graph.nodes.values().any(|n| n.ty == "light_path"));
-    let (&bsdf_id, _) = graph
-        .nodes
-        .iter()
-        .find(|(_, n)| n.ty == "principled_bsdf")
-        .expect("snow graph needs a Principled BSDF");
-    let sss_link = graph
-        .links
-        .iter()
-        .find(|l| l.dst == bsdf_id && l.inlet == "subsurface_weight")
-        .expect("subsurface_weight must be linked");
-    let sss_gate = &graph.nodes[&sss_link.src];
-    assert_eq!(sss_gate.ty, "math");
-    assert_eq!(
-        sss_gate.params.get("math_type"),
-        Some(&V::Enum("multiply".to_owned()))
-    );
-    assert!(
-        graph.links.iter().any(|l| l.dst == sss_link.src
-            && l.out == "is_camera_ray"
-            && graph.nodes[&l.src].ty == "light_path"),
-        "subsurface_weight must be gated by light_path.is_camera_ray"
-    );
-    assert!(
-        graph
-            .links
+}
+
+/// What the snow body and its ice facets receive for `at`.
+#[derive(Debug)]
+struct Shaded {
+    body: [[f32; 4]; 7],
+    /// Share of the light the facets mirror.
+    sparkle: f32,
+    /// Bump strengths.
+    relief: Vec<f32>,
+    /// Share of sunlight let through to snow 0.1 m behind.
+    through: f32,
+}
+
+impl LoweredSnow {
+    fn shade(&self, at: SnowState) -> Shaded {
+        use ba_scene_graph::shader::probe::Ray;
+        let seen = ba_scene_graph::shader::probe::Probe {
+            graph: &self.graph,
+            attribute: &|name| match name {
+                "snow_state" => Some(at.state),
+                "snow_stain" => Some(at.stain),
+                "snow_glaze" => Some([at.glaze; 4]),
+                "snow_grit" => Some([at.grit; 4]),
+                _ => None,
+            },
+            ramp: &|hash| self.scene.resources.bytes(*hash).map(<[u8]>::to_vec),
+            position: [0.31, -0.12, 0.24],
+            normal: [0.0, 0.0, 1.0],
+            view_distance: at.distance,
+            ray: Ray::Camera,
+        };
+        let probe = |ray| ba_scene_graph::shader::probe::Probe { ray, ..seen };
+        let only = |ty: &str| {
+            let mut ids = self.graph.nodes.iter().filter(|(_, n)| n.ty == ty);
+            let (&id, _) = ids.next().unwrap_or_else(|| panic!("no {ty}"));
+            assert!(ids.next().is_none(), "more than one {ty}");
+            id
+        };
+        let body = only("principled_bsdf");
+        let source = |node: u32, inlet: &str| {
+            let mut links = self.graph.links.iter();
+            links.find(|l| l.dst == node && l.inlet == inlet).unwrap().src
+        };
+        let veil = source(0, "surface");
+        let mut relief: Vec<f32> = self
+            .graph
+            .nodes
             .iter()
-            .any(|l| l.out == "view_distance" && graph.nodes[&l.src].ty == "camera_info"),
-        "sparkle must use camera view_distance"
-    );
-    assert!(
-        graph
-            .links
-            .iter()
-            .any(|l| l.dst == 0 && l.inlet == "surface" && graph.nodes[&l.src].ty == "add_closure"),
-        "snow output must be an additive glossy closure"
-    );
-    graph
-        .nodes
-        .iter()
-        .filter_map(|(&id, n)| {
-            (n.ty == "map_range"
-                && matches!(n.params.get("to_max"), Some(V::F32(v)) if (v - 0.6).abs() < 1e-4))
-            .then_some(id)
-        })
-        .collect()
+            .filter(|(_, n)| n.ty == "bump")
+            .map(|(&id, _)| seen.input(id, "strength").unwrap()[0])
+            .collect();
+        relief.sort_by(f32::total_cmp);
+        Shaded {
+            body: [
+                "base_color",
+                "roughness",
+                "coat",
+                "coat_roughness",
+                "subsurface_weight",
+                "subsurface_scale",
+                "subsurface_radius",
+            ]
+            .map(|inlet| seen.input(body, inlet).unwrap_or_else(|| panic!("no {inlet}"))),
+            sparkle: seen.input(source(veil, "closure1"), "fac").unwrap()[0],
+            through: probe(Ray::Shadow(0.1)).input(veil, "fac").unwrap()[0],
+            relief,
+        }
+    }
+
+    /// Holds for every tuning of the look.
+    fn assert_sound(&self) {
+        self.graph.encode().expect("graph encodes");
+        for at in SnowState::all() {
+            let s = self.shade(at);
+            assert!(s.body.iter().flatten().all(|v| v.is_finite() && *v >= 0.0), "{at:?} {s:?}");
+            assert!(s.relief.iter().all(|r| (0.0..=1.0).contains(r)), "{at:?} {s:?}");
+            assert!((0.0..=1.0).contains(&s.sparkle), "{at:?} {s:?}");
+            assert!((0.0..1.0).contains(&s.through), "{at:?} {s:?}");
+        }
+    }
+}
+
+fn close(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 2e-3 * a.abs().max(b.abs()).max(0.1)
 }
 
 #[test]
-fn snow_look_default_graph_invariants() {
+fn snow_look_is_shared_and_glows_down_to_the_smallest_crumb() {
     use ba_core::dom::NativeEngine;
     use ba_ffi::{BaStatus, ba_scene_snow_look, with_engine_scene};
 
@@ -709,33 +751,19 @@ fn snow_look_default_graph_invariants() {
     assert_eq!(first, second, "built-in Snow.Look must be shared");
     engine.file_save(&path, false, false).unwrap();
 
-    let default = lower_snow_material(&path, "Snow.Look");
-    assert_snow_graph_invariants(&default);
-    for value in [1250.0f32, 220.0, 42.0, 0.13, 1.31, 0.982, 0.986] {
-        assert!(
-            snow_graph_has_f32(&default, value),
-            "default Snow.Look missing constant {value}"
-        );
-    }
-    let default_bands: Vec<_> = default
-        .nodes
-        .values()
-        .filter(|n| {
-            use ba_scene_graph::shader::Value as V;
-            n.ty == "map_range"
-                && matches!(n.params.get("from_min"), Some(V::F32(v)) if (v - 0.982).abs() < 1e-4)
-                && matches!(n.params.get("from_max"), Some(V::F32(v)) if (v - 0.986).abs() < 1e-4)
-        })
-        .collect();
-    assert_eq!(
-        default_bands.len(),
-        3,
-        "default Snow.Look must have three sparkle distance bands"
-    );
-    for band in default_bands {
-        use ba_scene_graph::shader::Value as V;
-        assert_eq!(band.params.get("to_max"), Some(&V::F32(0.6)));
-    }
+    let look = lower_snow_material(&path, "Snow.Look");
+    look.assert_sound();
+    let shade = |state| look.shade(SnowState { state, distance: 1.0, ..Default::default() });
+    let [fresh, crumb, pressed] =
+        [[0.0, 0.0, 0.05, 0.0], [0.0, 0.9, 0.05, 0.95], [0.5, 0.0, 0.05, 0.0]].map(shade);
+    // The smallest crumb glows like the bank it broke from.
+    assert_eq!(fresh.body, crumb.body);
+    assert_eq!(fresh.body[4][0], 1.0);
+    assert!(crumb.relief.iter().sum::<f32>() > fresh.relief.iter().sum::<f32>() + 0.6);
+    // Pressed snow is glossier, bluer and lets less light through.
+    assert!(fresh.body[1][0] - pressed.body[1][0] > 0.35);
+    assert!(pressed.body[5][0] < 0.2 * fresh.body[5][0]);
+    assert!(pressed.body[0][2] - pressed.body[0][0] > 0.15);
 }
 
 #[test]
@@ -774,11 +802,11 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
         String::from_utf8_lossy(&output.stderr)
     );
     let default = lower_snow_material(&blend, "Snow.Look");
-    assert_snow_graph_invariants(&default);
+    default.assert_sound();
 }
 
 #[test]
-fn snow_look_ex_parameter_boundaries_and_graph_invariants() {
+fn snow_look_options_match_the_built_in_look_and_scale_it() {
     let tmp = tempfile::tempdir().unwrap();
     let custom_blend = tmp.path().join("custom_snow_look.blend");
     let source = r#"use baku;
@@ -794,6 +822,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
         roughness_scale: 0.5,
         sss_scale: 0.25,
     })?
+    let plain = s.snow_look_ex(baku.SnowLookOptions { name: "SnowLookPlain" })?
     let clamped = s.snow_look_ex(baku.SnowLookOptions {
         name: "SnowLookClamped",
         grain: -1.0,
@@ -806,6 +835,8 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     assert tuned.id != shared.id
     assert clamped.id != shared.id
     assert tuned.id != clamped.id
+    let _ = s.sphere("SharedSphere", 0.3, 8)?.at(-0.8, 0.0, 0.3)?.mat(shared)?
+    let _ = s.sphere("PlainSphere", 0.3, 8)?.at(-1.6, 0.0, 0.3)?.mat(plain)?
     let _ = s.sphere("TunedSphere", 0.3, 8)?.at(0.0, 0.0, 0.3)?.mat(tuned)?
     let _ = s.sphere("ClampedSphere", 0.3, 8)?.at(0.8, 0.0, 0.3)?.mat(clamped)?
     s.lint()?
@@ -824,64 +855,33 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let tuned = lower_snow_material(&custom_blend, "SnowLookTuned");
-    assert_snow_graph_invariants(&tuned);
-    for value in [
-        0.7f32, 1.0, 137.5, 1050.0, 362.5, 2250.0, 0.95, 0.954, 1.2, 0.43, 0.36, 0.002, 0.0005,
-    ] {
-        assert!(
-            snow_graph_has_f32(&tuned, value),
-            "tuned snow_look_ex missing mapped value {value}"
-        );
+    let [shared, plain, tuned, clamped] =
+        ["Snow.Look", "SnowLookPlain", "SnowLookTuned", "SnowLookClamped"]
+            .map(|name| lower_snow_material(&custom_blend, name));
+    for look in [&shared, &plain, &tuned, &clamped] {
+        look.assert_sound();
     }
-    let tuned_bands: Vec<_> = tuned
-        .nodes
-        .values()
-        .filter(|n| {
-            use ba_scene_graph::shader::Value as V;
-            n.ty == "map_range"
-                && matches!(n.params.get("from_min"), Some(V::F32(v)) if (v - 0.95).abs() < 1e-4)
-                && matches!(n.params.get("from_max"), Some(V::F32(v)) if (v - 0.954).abs() < 1e-4)
-        })
-        .collect();
-    assert_eq!(
-        tuned_bands.len(),
-        3,
-        "expected three sparkle distance bands"
-    );
-    for band in tuned_bands {
-        use ba_scene_graph::shader::Value as V;
-        assert_eq!(band.params.get("to_max"), Some(&V::F32(1.2)));
-        assert_eq!(band.params.get("to_min"), Some(&V::F32(0.0)));
+    // The Blood copy with default options is the built-in look.
+    for at in SnowState::all() {
+        let (a, b) = (shared.shade(at), plain.shade(at));
+        for (x, y) in a.body.iter().flatten().zip(b.body.iter().flatten()) {
+            assert!(close(*x, *y), "{at:?}\n{a:?}\n{b:?}");
+        }
+        assert!(close(a.sparkle, b.sparkle), "{at:?}\n{a:?}\n{b:?}");
+        assert!(close(a.through, b.through), "{at:?}\n{a:?}\n{b:?}");
+        assert_eq!(a.relief.len(), b.relief.len());
+        assert!(a.relief.iter().zip(&b.relief).all(|(x, y)| close(*x, *y)), "{at:?}\n{a:?}\n{b:?}");
     }
-
-    let clamped = lower_snow_material(&custom_blend, "SnowLookClamped");
-    assert_snow_graph_invariants(&clamped);
-    for value in [0.055f32, 0.42, 0.145, 0.9, 0.01, 0.014] {
-        assert!(
-            snow_graph_has_f32(&clamped, value),
-            "clamped snow_look_ex missing boundary value {value}"
-        );
+    let dry = SnowState { state: [0.0, 0.5, 0.0, 0.0], distance: 1.0, ..Default::default() };
+    let [base, tuned, clamped] = [plain, tuned, clamped].map(|look| look.shade(dry));
+    for (k, tint) in [0.25, 0.5, 0.75].into_iter().enumerate() {
+        assert!(close(tuned.body[0][k], tint * base.body[0][k]));
     }
-    let clamped_bands: Vec<_> = clamped
-        .nodes
-        .values()
-        .filter(|n| {
-            use ba_scene_graph::shader::Value as V;
-            n.ty == "map_range"
-                && matches!(n.params.get("from_min"), Some(V::F32(v)) if (v - 0.01).abs() < 1e-4)
-                && matches!(n.params.get("from_max"), Some(V::F32(v)) if (v - 0.014).abs() < 1e-4)
-        })
-        .collect();
-    assert_eq!(
-        clamped_bands.len(),
-        3,
-        "expected three clamped sparkle bands"
-    );
-    for band in clamped_bands {
-        use ba_scene_graph::shader::Value as V;
-        assert_eq!(band.params.get("to_max"), Some(&V::F32(0.0)));
-    }
+    assert!(close(tuned.body[1][0], 0.5 * base.body[1][0]));
+    assert!(close(tuned.body[5][0], 0.25 * base.body[5][0]));
+    assert!(tuned.relief.iter().sum::<f32>() > base.relief.iter().sum::<f32>());
+    assert_eq!(clamped.body[5][0], 0.0);
+    assert_eq!(clamped.sparkle, 0.0);
 }
 
 fn run_snow_blood_script(

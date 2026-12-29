@@ -866,7 +866,7 @@ fn overlay_cling_material_id(
     }
 }
 
-fn encode_overlay_bapcld02(
+pub(crate) fn encode_overlay_bapcld02(
     entity: ba_scene_graph::Id,
     material: ba_scene_graph::Id,
     positions: &[[f32; 3]],
@@ -910,28 +910,20 @@ fn encode_overlay_bapcld02(
     out.extend_from_slice(&material);
     out.extend_from_slice(&flags.to_le_bytes());
     out.extend_from_slice(&u32::try_from(count).ok()?.to_le_bytes());
-    for (position, radius) in positions.iter().zip(radii) {
-        for value in position {
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-        out.extend_from_slice(&radius.to_le_bytes());
+    // The wire format has no negative zero.
+    let mut put = |value: f32| out.extend_from_slice(&crate::scene::color_bytes(value));
+    for (position, &radius) in positions.iter().zip(radii) {
+        position.iter().for_each(|&value| put(value));
+        put(radius);
     }
-    for value in random {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-    for velocity in velocities {
-        for value in velocity {
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-    }
+    random.iter().for_each(|&value| put(value));
+    velocities.as_flattened().iter().for_each(|&value| put(value));
     out.extend_from_slice(&u32::try_from(attrs.len()).ok()?.to_le_bytes());
     for (name, components, values) in attrs {
         out.extend_from_slice(&u32::try_from(name.len()).ok()?.to_le_bytes());
         out.extend_from_slice(name.as_bytes());
         out.extend_from_slice(&components.to_le_bytes());
-        for value in *values {
-            out.extend_from_slice(&value.to_le_bytes());
-        }
+        crate::scene::append_f32_bytes(&mut out, values);
     }
     Some(out)
 }
@@ -1389,38 +1381,39 @@ fn append_overlay_snow(
     crate::snow::apply_overlay_motion(scene, &motion_entries)
         .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
     if !solid_feedback.is_empty() {
-        for (target_name, contacts) in &solid_feedback {
-            if contacts.is_empty() {
+        for item in &solid_feedback {
+            if item.contacts.is_empty() {
                 continue;
             }
-            let mut matched = Vec::new();
-            for (&eid, entity) in &scene.entities {
-                if scene.resources.bytes(entity.name) == Some(target_name.as_bytes()) {
-                    matched.push((eid, entity.geometry));
-                }
-            }
+            // Names are interned, so equal names share one id.
+            let name = scene
+                .resources
+                .string(&item.part.object_name)
+                .map_err(|error| (BaStatus::Engine, error.to_string()))?;
+            let matched: Vec<_> = scene
+                .entities
+                .iter()
+                .filter(|(_, entity)| entity.name == name)
+                .map(|(&eid, entity)| (eid, entity.geometry))
+                .collect();
             for (eid, gid) in matched {
                 let Some(mesh) = scene.meshes.get(&gid) else {
                     continue;
                 };
-                if mesh.positions.len() != contacts.len() {
+                if mesh.positions.len() != item.contacts.len() {
                     continue;
                 }
                 let hashes = crate::scene::compute_mesh_hashes(mesh);
-                let pack: Vec<[f32; 4]> = contacts
-                    .iter()
-                    .map(|c| [c.snow_pack, c.snow_pack, c.snow_pack, 1.0])
-                    .collect();
-                let wet: Vec<[f32; 4]> = contacts
-                    .iter()
-                    .map(|c| [c.snow_wet, c.snow_wet, c.snow_wet, 1.0])
-                    .collect();
-                let stain: Vec<[f32; 4]> = contacts.iter().map(|c| c.snow_stain).collect();
-                for (label, values) in [
-                    (".cycles.attr.snow_pack", &pack),
-                    (".cycles.attr.snow_wet", &wet),
-                    (".cycles.attr.snow_stain", &stain),
-                ] {
+                let attributes = item.attributes();
+                // `s.snow_apply_contact` leaves its own frame's snow on the
+                // mesh. The renderer takes whichever copy it meets first, so
+                // the stored one has to go before this frame's goes in.
+                crate::scene::drop_entity_attributes(
+                    &mut scene.assets,
+                    eid,
+                    &attributes.each_ref().map(|(label, _)| *label),
+                );
+                for (label, values) in &attributes {
                     crate::scene::mesh_attribute_for_entity(
                         &mut scene.assets,
                         mesh,

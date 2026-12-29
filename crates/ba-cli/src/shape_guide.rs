@@ -128,7 +128,7 @@ SNOW (baku.Snow — native GPU MPM snow):
   Build and key all solid meshes first, then call `s.snow(baku.Snow { ... })?` last.
   Presets: baku.snow_powder(), baku.snow_packed(), baku.snow_slush(), baku.snow_crust().
   Solids:  baku.SnowSolid.mesh(obj).with_grip(0.35, 60.0) | .deforming_mesh(obj) | .actor(actor) | .plane_z(0.0) | .box(...) | .sphere(...) | .capsule(...)
-  Look:    let snow_mat = s.snow_look()?  // shared camera-ray-SSS-gated Snow.Look for static terrain/banks/boughs
+  Look:    let snow_mat = s.snow_look()?  // shared Snow.Look for static terrain/banks/boughs
            // alias: baku.snow_material(s); custom copy: s.snow_material("Snow", 1.0, 0.03)
            // optional zero-default point attrs: snow_stain (RGBA), snow_stain_fac, snow_wet, snow_grit
   Stats:   s.snow_stats(idx), s.snow_contact(idx, solid_idx), s.snow_vertex_contact(idx, solid_idx), s.snow_apply_contact(idx, frame)
@@ -468,12 +468,11 @@ BUILD (declare after all solids are keyed; frame n matches film frame n):
   Shared look (static terrain, banks & boughs):
     let snow_mat = s.snow_look()?   // or baku.snow_material(s); creates/reuses built-in "Snow.Look"
     let _ = ground.mat(snow_mat)?   // matches ba-snow-gpu seamlessly in one call
-    Snow.Look gates Random-Walk SSS to camera rays (fast diffuse bounces) and uses additive
-    multi-scale distance-aware sparkle (Add Shader, no dark specks, survives OIDN).
+    Snow.Look glows with Random-Walk SSS down to the smallest crumb, breaks into coarser grain
+    where it cracked, and glints from single ice facets that widen with view distance.
     Optional zero-default point attributes on static meshes: snow_stain (RGBA, or RGB w/ alpha 0
     + snow_stain_fac 0..1), snow_wet (0..1 darkening/roughness/coat), snow_grit (0..1 dirt + bump).
     For a separate editable copy with custom grain/sparkle: s.snow_material("Snow", 1.0, 0.03).
-    Never hand-write slow un-gated SSS snow shaders from scratch.
   Rendering & resolution (prevent muddy gray snow):
     Multi-bounce light: set s.render_settings(baku.RenderSettings { diffuse_bounces: 8, max_bounces: 12 })?
     (keep diffuse_bounces >= 8, max_bounces >= 10); low counts like 2 starve ~0.95-albedo snow crevices into dark gray mud.
@@ -503,6 +502,7 @@ LAYERED DEEP SNOW, POWDER EJECTA & CLOTH/BOOT CLINGING:
   let snow_mat = s.snow_look()?
   s.snow_apply_contact(idx, frame)?  // per-frame feedback; saved .bsnow replays automatically on .blend reopen
   // Contact targets and s.snow_apply_contact automatically frost, dampen, and stain any object's material via Baku's universal contact shader (no custom shader hook required in extensions or scripts).
+  // The snow holds to the cloth through the snow_rest attribute (rest position + crease depth), so it gathers in folds and never swims.
 
 SNOW-LIQUID COUPLING (two-way GPU, auto-enabled when snow and liquid overlap):
   s.couple_snow_liquid(true)?

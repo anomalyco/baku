@@ -621,7 +621,7 @@ fn persist_sim_sources_inner(
     let mut out = PersistedSimSources::default();
 
     for (i, sn_arc) in doc.film.snow.iter().enumerate() {
-        let (dir, look, fps, last_frame, contact_targets) = {
+        let (dir, look, fps, last_frame, contact_targets, contact_rest) = {
             let mut sn = sn_arc
                 .lock()
                 .map_err(|_| anyhow::anyhow!("snow source poisoned"))?;
@@ -641,6 +641,7 @@ fn persist_sim_sources_inner(
                 dir = target_dir;
             }
             let mut contact_targets = Vec::new();
+            let mut contact_rest = Vec::new();
             for (collider_idx, parts) in sn.feedback_targets().iter().enumerate() {
                 let Ok(collider_index) = u32::try_from(collider_idx) else {
                     continue;
@@ -652,6 +653,13 @@ fn persist_sim_sources_inner(
                     ) else {
                         continue;
                     };
+                    let end = part.vertex_offset.saturating_add(part.vertex_count);
+                    contact_rest.push(
+                        sn.contact_rest(collider_idx)
+                            .get(part.vertex_offset..end)
+                            .unwrap_or_default()
+                            .to_vec(),
+                    );
                     contact_targets.push(PersistedContactTarget {
                         collider_index,
                         object_name: part.object_name.clone(),
@@ -660,7 +668,7 @@ fn persist_sim_sources_inner(
                     });
                 }
             }
-            (dir, sn.look(), sn.fps(), sn.last_frame(), contact_targets)
+            (dir, sn.look(), sn.fps(), sn.last_frame(), contact_targets, contact_rest)
         };
         let (snow_material, c1) =
             ensure_overlay_material(engine, overlay, look.snow_material, "Snow")?;
@@ -669,8 +677,9 @@ fn persist_sim_sources_inner(
         let (powder_material, c3) =
             ensure_overlay_material(engine, overlay, look.powder_material, "Snow.Powder")?;
         changed |= c1 || c2 || c3;
-        for target in &contact_targets {
+        for (target, rest) in contact_targets.iter().zip(&contact_rest) {
             if let Ok(object) = engine.find(Kind::Object, &target.object_name) {
+                changed |= ensure_contact_rest(engine, object, rest)?;
                 changed |= snow::splice_snow_contact_object_materials(engine, object)
                     .map_err(anyhow::Error::msg)?;
             }
@@ -1024,6 +1033,58 @@ fn ensure_native_cling_material(engine: &mut NativeEngine) -> Option<String> {
     Some(name.to_owned())
 }
 
+/// Give a mesh that carries snow its `snow_rest` anchor, once. Without a
+/// solved rest pose its stored shape stands in. Returns whether it was added.
+fn ensure_contact_rest(
+    engine: &mut NativeEngine,
+    object: Handle,
+    rest: &[[f32; 4]],
+) -> Result<bool> {
+    let Some(data) = engine.ptr(object, "data").map_err(anyhow::Error::msg)? else {
+        return Ok(false);
+    };
+    let Ok(geometry) = engine.mesh_geometry(data) else {
+        return Ok(false);
+    };
+    let stored = {
+        let mesh = engine.value(data).map_err(anyhow::Error::msg)?;
+        let count = usize::try_from(mesh.int("attribute_storage.dna_attributes_num")).unwrap_or(0);
+        mesh.array("attribute_storage.dna_attributes")
+            .take(count)
+            .any(|attribute| attribute.string("name") == "snow_rest")
+    };
+    if stored || geometry.positions.is_empty() {
+        return Ok(false);
+    }
+    let own;
+    let rest = if rest.len() == geometry.positions.len() {
+        rest
+    } else {
+        let mut triangles = Vec::new();
+        for face in geometry.face_offsets.windows(2) {
+            let corners = geometry
+                .corner_verts
+                .get(face[0].max(0) as usize..face[1].max(0) as usize)
+                .unwrap_or_default();
+            for pair in corners.windows(2).skip(1) {
+                triangles.push([corners[0], pair[0], pair[1]].map(|v| v as u32));
+            }
+        }
+        own = ba_snow_gpu::contact_rest(&geometry.positions, &triangles);
+        &own
+    };
+    engine
+        .mesh_attribute_set(
+            data,
+            "snow_rest",
+            MeshAttributeDomain::Point,
+            MeshAttributeType::FloatColor,
+            MeshAttributeValues::Floats(rest.as_flattened()),
+        )
+        .map_err(anyhow::Error::msg)?;
+    Ok(true)
+}
+
 fn emit_native_cling(
     engine: &mut NativeEngine,
     name: &str,
@@ -1352,6 +1413,7 @@ pub fn apply_snow_frame_to_engine(
         if geometry.positions.len() != count {
             continue;
         }
+        ensure_contact_rest(engine, object, &[])?;
         let pack: Vec<f32> = contacts.iter().map(|c| c.snow_pack).collect();
         let wet: Vec<f32> = contacts.iter().map(|c| c.snow_wet).collect();
         let stain: Vec<[f32; 4]> = contacts.iter().map(|c| c.snow_stain).collect();

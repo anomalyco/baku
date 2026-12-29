@@ -1131,8 +1131,7 @@ fn smooth_surface_bilateral(mesh: &mut SnowMesh, adj: &Adjacency, cell: f32) {
         .surface
         .iter()
         .map(|s| {
-            (1.0 - smoothstep(0.06, 0.32, s[1]))
-                * (1.0 - 0.65 * smoothstep(0.20, 0.60, s[0]))
+            (1.0 - smoothstep(0.02, 0.10, s[1])) * (1.0 - smoothstep(0.06, 0.25, s[0]))
         })
         .collect();
 
@@ -1891,12 +1890,7 @@ impl SnowSolver {
         self.record(
             &mut encoder,
             "splat",
-            &[
-                ("mesh.splat", Mesh(0)),
-                ("mesh.close", Mesh(0)),
-                ("mesh.open", Mesh(0)),
-                ("mesh.relax", Mesh(0)),
-            ],
+            &[("mesh.splat", Mesh(0)), ("mesh.relax", Mesh(0))],
             0,
         );
         self.record(
@@ -2005,12 +1999,7 @@ impl SnowSolver {
         self.record(
             &mut encoder,
             "splat",
-            &[
-                ("mesh.splat", Mesh(0)),
-                ("mesh.close", Mesh(0)),
-                ("mesh.open", Mesh(0)),
-                ("mesh.relax", Mesh(0)),
-            ],
+            &[("mesh.splat", Mesh(0)), ("mesh.relax", Mesh(0))],
             0,
         );
         self.record(
