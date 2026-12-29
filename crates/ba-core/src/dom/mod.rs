@@ -1684,6 +1684,8 @@ impl NativeEngine {
         if reset_dom {
             self.doc.cache.reset();
             checkpoint.document.cache.reset();
+            self.doc.eval_cache.clear();
+            checkpoint.document.eval_cache.clear();
         }
         if reset_ids {
             self.doc.file.blend().reset_indexes();

@@ -33,7 +33,7 @@ pub(super) fn costs() -> Costs {
                     instance_id,
                     provider: provider.clone(),
                     preset: row.preset,
-                    hourly: row.rate_micro,
+                    hourly: row.actual_rate_micro.unwrap_or(row.rate_micro),
                     ttl: row.keep_warm_until.saturating_sub(now),
                     retiring: row.retiring,
                 },

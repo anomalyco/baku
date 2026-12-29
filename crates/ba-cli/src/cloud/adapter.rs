@@ -35,7 +35,11 @@ pub(super) struct Client<'a> {
 }
 
 pub(super) enum Creation {
-    Accepted { id: String, observed_live: bool },
+    Accepted {
+        id: String,
+        observed_live: bool,
+        rate_micro: Option<u64>,
+    },
     Refused { code: u16, detail: Option<String> },
 }
 
@@ -1141,9 +1145,10 @@ impl Resource {
 }
 
 impl Adapter {
-    fn created(&self, row: &Value, launch: &Launch<'_>) -> Result<String> {
+    fn created(&self, row: &Value, launch: &Launch<'_>) -> Result<(String, Option<u64>)> {
         let id = self.resource.id(row)?;
         let preset = launch.preset;
+        let mut echoed_rate = None;
         if let Some(echo) = &self.create.echo {
             ensure!(
                 self.resource.live(row, launch.namespace, launch.tag)?
@@ -1155,10 +1160,9 @@ impl Adapter {
                 ensure!(text(row, path)? == preset.cloud, BAD_OWNER);
             }
             if let Some(path) = &echo.price_usd {
-                ceiling(
-                    preset,
-                    Unit::UsdPerHour.hourly(row.pointer(path).context(BAD_PRICE)?)?,
-                )?;
+                let rate = Unit::UsdPerHour.hourly(row.pointer(path).context(BAD_PRICE)?)?;
+                ceiling(preset, rate)?;
+                echoed_rate = Some(rate);
             }
         } else {
             // Asynchronous receipt: no owner fields yet. Never treat an
@@ -1172,7 +1176,7 @@ impl Adapter {
                 ensure!(text(row, &self.resource.tag)? == launch.tag, BAD_OWNER);
             }
         }
-        Ok(id.to_owned())
+        Ok((id.to_owned(), echoed_rate))
     }
 
     fn discovered(&self, root: &Value, namespace: &str, tag: &str) -> Result<Vec<String>> {
@@ -1473,10 +1477,14 @@ impl Client<'_> {
         let body = create.body.render(launch, now)?;
         let (code, row) = self.send("POST", &path, Some(&body))?;
         match code {
-            200..=202 => Ok(Creation::Accepted {
-                id: self.adapter.created(&row, launch)?,
-                observed_live: create.echo.is_some(),
-            }),
+            200..=202 => {
+                let (id, rate_micro) = self.adapter.created(&row, launch)?;
+                Ok(Creation::Accepted {
+                    id,
+                    observed_live: create.echo.is_some(),
+                    rate_micro,
+                })
+            }
             // Only an explicit refusal of this fresh POST is final. A
             // timeout (including HTTP 408) or malformed success is not.
             400 | 403 | 404 | 409 | 422 => Ok(Creation::Refused {
@@ -1849,7 +1857,10 @@ mod tests {
         let (a, p) = fixture(RUN);
         let mut pod = json!({"id":"pod","name":TAG,"status":"RUNNING",
             "gpu":{"id":p.gpu,"count":1},"cloud":"SECURE","cost":1.20});
-        assert_eq!(a.created(&pod, &launch(&p)).unwrap(), "pod");
+        assert_eq!(
+            a.created(&pod, &launch(&p)).unwrap(),
+            ("pod".to_owned(), Some(1_200_000))
+        );
         pod["cost"] = json!(9);
         assert!(a.created(&pod, &launch(&p)).is_err());
         let mut page = json!({"pods":[pod,

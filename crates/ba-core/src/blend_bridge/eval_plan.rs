@@ -2408,6 +2408,10 @@ pub(super) fn lower_frame_incremental(
     cached.base_scene.subframe = subframe;
     cached.frame_bits = fb;
     cached.subframe_bits = sb;
+    // Incremental frame patching mutates `base_scene` without recomputing
+    // full-scene `worlds_hash`/`skins_hash`; invalidate them so a later
+    // `authored_rev` miss at the original frame cannot reuse this frame.
+    cached.pose_hashes_valid = false;
     if cam_changed {
         cached.base_scene.render.camera = cur_cam_id;
     }

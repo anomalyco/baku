@@ -8770,6 +8770,8 @@ fn render_sequence_remote(
         worker.device.backend().to_owned()
     } else if farm.mixed {
         "MIXED".to_owned()
+    } else if let Some(remote) = farm.remote_device {
+        remote.backend().to_owned()
     } else {
         device
     };
@@ -9978,6 +9980,8 @@ fn render_sequence_inner(
                 worker.device.backend().to_owned()
             } else if f.mixed {
                 "MIXED".to_owned()
+            } else if let Some(remote) = f.remote_device {
+                remote.backend().to_owned()
             } else {
                 device
             }
@@ -12056,6 +12060,73 @@ mod tests {
         for f in 1..=3 {
             assert!(out_dir.join(format!("frame_{f:04}.png")).is_file());
         }
+    }
+
+    #[test]
+    fn warm_session_render_sequence_twice_keeps_frame_one() {
+        let (mut eng, mut state, mut cfg, specs, reg, dir) = factory_render_session();
+        let cube = eng.find(ba_core::dom::Kind::Object, "Cube").unwrap();
+        eng.rna_set_any_json("objects['Cube'].location", "[0.0, 0.0, 0.0]")
+            .unwrap();
+        eng.keyframe_insert(cube, "location", -1, Some(1.0))
+            .unwrap();
+        eng.rna_set_any_json("objects['Cube'].location", "[50.0, 0.0, 0.0]")
+            .unwrap();
+        eng.keyframe_insert(cube, "location", -1, Some(3.0))
+            .unwrap();
+        eng.frame_set(1).unwrap();
+        eng.flush_deferred().unwrap();
+
+        let blend_path = dir.path().join("anim.blend");
+        eng.file_save(&blend_path, false, false).unwrap();
+
+        let mut run_seq = |eng: &mut NativeEngine, name: &str| -> (Vec<u8>, Vec<u8>) {
+            let out_dir = dir.path().join(name);
+            let res = reg
+                .dispatch(
+                    "render.sequence",
+                    &json!({
+                        "out_dir": out_dir,
+                        "frame_start": 1,
+                        "frame_end": 3,
+                        "width": 64,
+                        "height": 48,
+                        "detail": true
+                    }),
+                    eng,
+                    &mut state,
+                    &mut cfg,
+                    &specs,
+                )
+                .unwrap();
+            assert_eq!(res["frames_rendered"], 3);
+            let f1 = std::fs::read(out_dir.join("frame_0001.png")).unwrap();
+            let f3 = std::fs::read(out_dir.join("frame_0003.png")).unwrap();
+            (f1, f3)
+        };
+
+        let (run1_f1, run1_f3) = run_seq(&mut eng, "run1");
+        assert_ne!(run1_f1, run1_f3, "frame 1 and frame 3 must visibly differ");
+
+        // Second `render.sequence` on the same warm session after checkpoint restore.
+        let (run2_f1, run2_f3) = run_seq(&mut eng, "run2");
+        assert_eq!(run2_f1, run1_f1, "run2 frame 1 must match run1 frame 1");
+        assert_ne!(run2_f1, run1_f3, "run2 frame 1 must not be run1 frame 3");
+        assert_eq!(run2_f3, run1_f3);
+
+        // Warm daemon-replica reload path: step incrementally to frame 3 without
+        // restoring, then reload the frame-1 `.blend` copy sharing `EvalCache`.
+        eng.frame_set(3).unwrap();
+        eng.flush_deferred().unwrap();
+        assert_eq!(eng.snapshot().root_record().frame, 3);
+        eng.file_open_copy_with_home(&blend_path, Some(&blend_path))
+            .unwrap();
+        assert_eq!(eng.frame(), 1);
+        let (run3_f1, _) = run_seq(&mut eng, "run3");
+        assert_eq!(
+            run3_f1, run1_f1,
+            "reloaded warm session frame 1 must match run1 frame 1, not frame 3"
+        );
     }
 
     #[test]

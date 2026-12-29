@@ -279,8 +279,9 @@ impl Manifest {
             let file_len = usize::try_from(read_bundle_u64(data, &mut cursor)?)
                 .context("BRRB0001 file length overflow")?;
             let _digest = take_bundle_slice(data, &mut cursor, 32)?;
+            let payload_start = cursor;
             let _file = take_bundle_slice(data, &mut cursor, file_len)?;
-            entries.push((entry_start, cursor));
+            entries.push((entry_start, payload_start, cursor));
         }
         anyhow::ensure!(
             cursor == data.len(),
@@ -289,38 +290,55 @@ impl Manifest {
 
         let chunk_size = CHUNK_SIZE as usize;
         let mut chunks = Vec::new();
+        let push_range = |chunks: &mut Vec<Chunk>, start: usize, end: usize| {
+            for part in data[start..end].chunks(chunk_size) {
+                chunks.push(Chunk::new(part));
+            }
+        };
         for part in header.chunks(chunk_size) {
             chunks.push(Chunk::new(part));
         }
-        let coalesce_small = file_count > MAX_TAILS;
+        let aligned_count = entries
+            .iter()
+            .filter(|&&(_, payload_start, end)| end - payload_start >= chunk_size)
+            .count();
+        let coalesce_small = 1usize
+            .saturating_add(file_count)
+            .saturating_add(aligned_count)
+            > MAX_TAILS;
         if !coalesce_small {
-            for (start, end) in &entries {
-                for part in data[*start..*end].chunks(chunk_size) {
-                    chunks.push(Chunk::new(part));
+            for &(start, payload_start, end) in &entries {
+                if end - payload_start >= chunk_size {
+                    // Keep multi-chunk file payloads aligned at byte 0 of their
+                    // own 4 MiB leaves so duplicate blocks deduplicate cleanly.
+                    push_range(&mut chunks, start, payload_start);
+                    push_range(&mut chunks, payload_start, end);
+                } else {
+                    push_range(&mut chunks, start, end);
                 }
             }
         } else {
             const SMALL_ENTRY: usize = 64 * 1024;
             let mut pending: Option<(usize, usize)> = None;
-            for (start, end) in entries {
+            for (start, payload_start, end) in entries {
                 let len = end - start;
-                if len >= SMALL_ENTRY {
+                if end - payload_start >= chunk_size {
+                    // Coalesce the contiguous entry header with any pending
+                    // small entries so the payload still begins on a chunk boundary.
+                    let hdr_start = pending.take().map_or(start, |(ps, _)| ps);
+                    push_range(&mut chunks, hdr_start, payload_start);
+                    push_range(&mut chunks, payload_start, end);
+                } else if len >= SMALL_ENTRY {
                     if let Some((pending_start, pending_end)) = pending.take() {
-                        for part in data[pending_start..pending_end].chunks(chunk_size) {
-                            chunks.push(Chunk::new(part));
-                        }
+                        push_range(&mut chunks, pending_start, pending_end);
                     }
-                    for part in data[start..end].chunks(chunk_size) {
-                        chunks.push(Chunk::new(part));
-                    }
+                    push_range(&mut chunks, start, end);
                 } else {
                     match pending {
                         Some((pending_start, pending_end))
                             if pending_end - pending_start + len > chunk_size =>
                         {
-                            for part in data[pending_start..pending_end].chunks(chunk_size) {
-                                chunks.push(Chunk::new(part));
-                            }
+                            push_range(&mut chunks, pending_start, pending_end);
                             pending = Some((start, end));
                         }
                         Some((pending_start, _)) => {
@@ -331,9 +349,7 @@ impl Manifest {
                 }
             }
             if let Some((pending_start, pending_end)) = pending {
-                for part in data[pending_start..pending_end].chunks(chunk_size) {
-                    chunks.push(Chunk::new(part));
-                }
+                push_range(&mut chunks, pending_start, pending_end);
             }
         }
         let digest = if chunks.len() == 1 {
@@ -996,16 +1012,13 @@ mod tests {
         assert_ne!(manifest_a.chunks[0], manifest_b.chunks[0]);
         assert_ne!(manifest_a.chunks[1], manifest_b.chunks[1]);
         let shared_rel = "assets/shared.bin";
-        let mut shared_entry = Vec::new();
-        shared_entry.extend_from_slice(&(shared_rel.len() as u32).to_le_bytes());
-        shared_entry.extend_from_slice(shared_rel.as_bytes());
-        shared_entry.extend_from_slice(&(shared.len() as u64).to_le_bytes());
-        shared_entry.extend_from_slice(blake3::hash(&shared).as_bytes());
-        shared_entry.extend_from_slice(&shared);
-        let expected: Vec<Chunk> = shared_entry
-            .chunks(CHUNK_SIZE as usize)
-            .map(Chunk::new)
-            .collect();
+        let mut shared_header = Vec::new();
+        shared_header.extend_from_slice(&(shared_rel.len() as u32).to_le_bytes());
+        shared_header.extend_from_slice(shared_rel.as_bytes());
+        shared_header.extend_from_slice(&(shared.len() as u64).to_le_bytes());
+        shared_header.extend_from_slice(blake3::hash(&shared).as_bytes());
+        let mut expected = vec![Chunk::new(&shared_header)];
+        expected.extend(shared.chunks(CHUNK_SIZE as usize).map(Chunk::new));
         assert_eq!(&manifest_a.chunks[2..], expected.as_slice());
         assert_eq!(&manifest_b.chunks[2..], expected.as_slice());
 
@@ -1015,6 +1028,29 @@ mod tests {
         let encoded_b = manifest_b.encode()?;
         let decoded_b = Manifest::decode(&encoded_b)?;
         decoded_b.verify(&bytes_b)?;
+        Ok(())
+    }
+
+    #[test]
+    fn input_bundle_aligns_payload_for_duplicate_4mib_block_dedup() -> Result<()> {
+        let block_len = CHUNK_SIZE as usize;
+        let a = vec![0x11u8; block_len];
+        let b = vec![0x22u8; block_len];
+        let c = vec![0x33u8; block_len];
+        let mut file = Vec::with_capacity(6 * block_len);
+        for blk in [&a, &b, &c, &a, &b, &c] {
+            file.extend_from_slice(blk);
+        }
+        let bundle = input_bundle(b"spec", &[("assets/blocks.bin", file.as_slice())]);
+        let manifest = Manifest::from_input_bundle_bytes(&bundle, recipe(8))?;
+        // [bundle header, entry header, A, B, C, A, B, C]
+        let payload_chunks = &manifest.chunks[2..];
+        assert_eq!(payload_chunks.len(), 6);
+        let unique_payload: std::collections::BTreeSet<Hash> =
+            payload_chunks.iter().map(|ch| ch.blake3).collect();
+        assert_eq!(unique_payload.len(), 3);
+        let decoded = Manifest::decode(&manifest.encode()?)?;
+        decoded.verify(&bundle)?;
         Ok(())
     }
 }

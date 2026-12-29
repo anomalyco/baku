@@ -263,13 +263,23 @@ struct Flags {
 
 impl Flags {
     fn split(args: &[String], render: bool) -> Result<(Self, Vec<String>)> {
+        Self::split_with(args, render, render)
+    }
+
+    fn split_with(
+        args: &[String],
+        render: bool,
+        json_value: bool,
+    ) -> Result<(Self, Vec<String>)> {
         let mut flags = Self::default();
         let mut rest = Vec::new();
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
             if render && arg == "--json" {
                 rest.push(arg.clone());
-                rest.push(iter.next().context("missing JSON argument")?.clone());
+                if json_value {
+                    rest.push(iter.next().context("missing JSON argument")?.clone());
+                }
                 continue;
             }
             if render && arg == "--" {
@@ -1073,7 +1083,7 @@ pub(crate) fn split_run_flags(
     }
     // Preserve `--preset workbench|wireframe` for local/invite runs without `--provider`.
     let (mut flags, mut rest) = if has_provider {
-        Flags::split(args, true)?
+        Flags::split_with(args, true, false)?
     } else {
         let mut filtered = Vec::with_capacity(args.len());
         let mut kept_preset = Vec::new();
@@ -1097,7 +1107,7 @@ pub(crate) fn split_run_flags(
             }
             filtered.push(a.clone());
         }
-        let (f, mut r) = Flags::split(&filtered, true)?;
+        let (f, mut r) = Flags::split_with(&filtered, true, false)?;
         // Re-insert kept_preset before any `--`.
         let pos = r.iter().position(|x| x == "--").unwrap_or(r.len());
         r.splice(pos..pos, kept_preset);
@@ -1538,6 +1548,31 @@ mod tests {
         let (cloud2, _) = split_run_flags(&g, &omit_args, true).unwrap();
         let cloud2 = cloud2.expect("cloud args");
         assert_eq!(cloud2.preset_name(), "");
+
+        // `ba run` treats `--json` as a boolean flag (must not swallow the next flag or fail at end).
+        let json_before = [
+            "scene.blood",
+            "--json",
+            "--provider",
+            "studio",
+            "--cloud-only",
+        ]
+        .map(String::from);
+        let (cloud3, rest3) = split_run_flags(&g, &json_before, true).unwrap();
+        assert!(cloud3.expect("cloud args").cloud_only);
+        assert_eq!(rest3, ["scene.blood", "--json"]);
+
+        let json_trailing = [
+            "scene.blood",
+            "--provider",
+            "studio",
+            "--cloud-only",
+            "--json",
+        ]
+        .map(String::from);
+        let (cloud4, rest4) = split_run_flags(&g, &json_trailing, true).unwrap();
+        assert!(cloud4.expect("cloud args").cloud_only);
+        assert_eq!(rest4, ["scene.blood", "--json"]);
     }
 
     #[test]

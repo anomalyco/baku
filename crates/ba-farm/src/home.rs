@@ -641,7 +641,7 @@ impl Home {
                 entry.1.clone_from(&label);
             }
         }
-        if !self.can_register_cohort(cohort, cloud.is_some()) {
+        if !self.can_register_cohort(cohort) {
             s.reason = Some("abi_mismatch");
             if let Some(id) = cloud {
                 s.reject_cloud_grant(id, "abi_mismatch");
@@ -776,6 +776,9 @@ impl Home {
                 reconnecting_owner: None,
             },
         );
+        if let Some(id) = cloud {
+            s.mark_cloud_registered(id);
+        }
         self.0.changed.notify_waiters();
         Ok(true)
     }
@@ -3031,16 +3034,13 @@ impl Home {
                                     })
                             });
                         let r = state.runs.get_mut(&run).unwrap();
-                        if r.scheduler.is_done(0) {
-                            break;
-                        }
-                        if r.calibration_leader.is_none() || !leader_alive {
-                            r.calibration_leader = Some(o.owner.peer);
-                            o.calibrate = false;
-                            break;
-                        }
-                        if r.calibration_leader == Some(o.owner.peer) {
-                            o.calibrate = false;
+                        if let Some(calibrate) = resolve_skip_home_calibration(
+                            &mut r.calibration_leader,
+                            o.owner.peer,
+                            leader_alive,
+                            r.scheduler.is_done(0),
+                        ) {
+                            o.calibrate = calibrate;
                             break;
                         }
                     } else if state.runs[&run].local_count > 0 {
@@ -5730,4 +5730,54 @@ fn native_handshake_never_redeems_an_ephemeral_invite() -> Result<()> {
     assert!(home.authenticate(peer, pair.clone(), vec![], true).is_err());
     assert!(home.authenticate(peer, pair, vec![], false)?.1.is_some());
     Ok(())
+}
+
+/// Decide whether a `skip_home` worker should proceed past the calibration gate
+/// (`Some(calibrate)`) or keep waiting for ordinal 0 (`None`).
+fn resolve_skip_home_calibration(
+    leader: &mut Option<Hash>,
+    peer: Hash,
+    leader_alive: bool,
+    frame0_done: bool,
+) -> Option<bool> {
+    // Check the leader before `frame0_done` so a re-offered calibration leader
+    // never re-renders frame 0 to compare against itself.
+    if *leader == Some(peer) {
+        return Some(false);
+    }
+    if frame0_done {
+        return Some(true);
+    }
+    if leader.is_none() || !leader_alive {
+        *leader = Some(peer);
+        return Some(false);
+    }
+    None
+}
+
+#[test]
+fn calibration_leader_does_not_recalibrate_against_itself_on_reoffer() {
+    let leader_peer = [1u8; 32];
+    let sibling_peer = [2u8; 32];
+    let mut leader = None;
+    // First worker claims leadership and skips self-calibration.
+    assert_eq!(
+        resolve_skip_home_calibration(&mut leader, leader_peer, false, false),
+        Some(false)
+    );
+    assert_eq!(leader, Some(leader_peer));
+    // Sibling waits while frame 0 is still in flight on the live leader.
+    assert_eq!(
+        resolve_skip_home_calibration(&mut leader, sibling_peer, true, false),
+        None
+    );
+    // Once frame 0 is done, a re-offered leader skips calibration; a sibling calibrates.
+    assert_eq!(
+        resolve_skip_home_calibration(&mut leader, leader_peer, true, true),
+        Some(false)
+    );
+    assert_eq!(
+        resolve_skip_home_calibration(&mut leader, sibling_peer, true, true),
+        Some(true)
+    );
 }
