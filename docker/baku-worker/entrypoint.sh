@@ -107,6 +107,38 @@ if [ "${BAKU_FARM_CACHE_GB+x}" = x ] && [ -n "$BAKU_FARM_CACHE_GB" ]; then
         *) cache_gb="$BAKU_FARM_CACHE_GB" ;;
     esac
 fi
+cluster_id=""
+if [ "${BAKU_CLUSTER_ID+x}" = x ] && [ -n "$BAKU_CLUSTER_ID" ]; then
+    [ "${#BAKU_CLUSTER_ID}" -le 128 ] || exit 64
+    case "$BAKU_CLUSTER_ID" in
+        *[!A-Za-z0-9._:-]*) exit 64 ;;
+        *) cluster_id="$BAKU_CLUSTER_ID" ;;
+    esac
+fi
+cloud_provider=""
+if [ "${BAKU_CLOUD_PROVIDER+x}" = x ] && [ -n "$BAKU_CLOUD_PROVIDER" ]; then
+    [ "${#BAKU_CLOUD_PROVIDER}" -le 128 ] || exit 64
+    case "$BAKU_CLOUD_PROVIDER" in
+        *[!A-Za-z0-9._:-]*) exit 64 ;;
+        *) cloud_provider="$BAKU_CLOUD_PROVIDER" ;;
+    esac
+fi
+cloud_region=""
+if [ "${BAKU_CLOUD_REGION+x}" = x ] && [ -n "$BAKU_CLOUD_REGION" ]; then
+    [ "${#BAKU_CLOUD_REGION}" -le 128 ] || exit 64
+    case "$BAKU_CLOUD_REGION" in
+        *[!A-Za-z0-9._:-]*) exit 64 ;;
+        *) cloud_region="$BAKU_CLOUD_REGION" ;;
+    esac
+fi
+runpod_dc_id=""
+if [ "${RUNPOD_DC_ID+x}" = x ] && [ -n "$RUNPOD_DC_ID" ]; then
+    [ "${#RUNPOD_DC_ID}" -le 128 ] || exit 64
+    case "$RUNPOD_DC_ID" in
+        *[!A-Za-z0-9._:-]*) exit 64 ;;
+        *) runpod_dc_id="$RUNPOD_DC_ID" ;;
+    esac
+fi
 test -r /home/baku/.config/baku/farm-policy.json
 exec /usr/bin/env -i PATH=/opt/baku/bin:/opt/blood:/usr/bin:/bin HOME=/home/baku \
     XDG_CONFIG_HOME=/home/baku/.config XDG_CACHE_HOME=/home/baku/.cache \
@@ -116,4 +148,8 @@ exec /usr/bin/env -i PATH=/opt/baku/bin:/opt/blood:/usr/bin:/bin HOME=/home/baku
     ${cycles_worker_bin:+BA_CYCLES_WORKER="$cycles_worker_bin"} \
     ${shared_cache:+BAKU_SHARED_CACHE_DIR="$shared_cache"} \
     ${cache_gb:+BAKU_FARM_CACHE_GB="$cache_gb"} \
+    ${cluster_id:+BAKU_CLUSTER_ID="$cluster_id"} \
+    ${cloud_provider:+BAKU_CLOUD_PROVIDER="$cloud_provider"} \
+    ${cloud_region:+BAKU_CLOUD_REGION="$cloud_region"} \
+    ${runpod_dc_id:+RUNPOD_DC_ID="$runpod_dc_id"} \
     /opt/baku/bin/ba worker join --token --ephemeral

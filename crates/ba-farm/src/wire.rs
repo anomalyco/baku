@@ -544,6 +544,52 @@ pub enum Message {
         attempt: Id,
         manifest_sha256: Hash,
     },
+    /// Home -> designated worker: fetch a URL extension directly, verify,
+    /// compile Blood source if needed, pack BAEXTB01 into CAS, and attach to `offer`.
+    ExtFetch {
+        req_id: Id,
+        offer: Id,
+        spec: Vec<u8>,
+    },
+    /// Worker -> Home: compiled/verified BAEXTB01 is pinned in worker CAS.
+    ExtReady {
+        req_id: Id,
+        id: String,
+        version: String,
+        target: String,
+        blake3: Hash,
+        len: u64,
+        manifest_descriptor: Vec<u8>,
+    },
+    /// Home -> sibling worker: ensure extension is cached locally (pulling via
+    /// the `SeedChunks` grant for `run` if missing) and attach to `offer`.
+    ExtStage {
+        run: Id,
+        req_id: Id,
+        offer: Id,
+        id: String,
+        blake3: Hash,
+        len: u64,
+        manifest_descriptor: Vec<u8>,
+    },
+    /// Worker -> Home: extension is installed and attached to the offer.
+    ExtStaged {
+        req_id: Id,
+        blake3: Hash,
+        peer_bytes: u64,
+    },
+    /// Home -> worker (intercepted in link.rs): install an independent
+    /// Home-signed P2P grant over an explicit chunk list (for cross-run CAS
+    /// input sharing and compiled extension fan-out).
+    SeedChunks {
+        run: Id,
+        grant: Vec<u8>,
+        chunks: Vec<u8>,
+    },
+    /// Canonical cluster locality announced by a peer.
+    Locality {
+        cluster_id: String,
+    },
     Capacity {
         offer: Id,
         quota: bool,
@@ -709,6 +755,12 @@ impl Message {
             Self::OfferRemote { .. } => 46,
             Self::SimSlice { .. } => 47,
             Self::SimSlicePrepared { .. } => 48,
+            Self::ExtFetch { .. } => 49,
+            Self::ExtReady { .. } => 50,
+            Self::ExtStage { .. } => 51,
+            Self::ExtStaged { .. } => 52,
+            Self::SeedChunks { .. } => 53,
+            Self::Locality { .. } => 54,
         }
     }
 
@@ -768,6 +820,12 @@ pub fn tag_name(tag: u8) -> Option<&'static str> {
         46 => "OfferRemote",
         47 => "SimSlice",
         48 => "SimSlicePrepared",
+        49 => "ExtFetch",
+        50 => "ExtReady",
+        51 => "ExtStage",
+        52 => "ExtStaged",
+        53 => "SeedChunks",
+        54 => "Locality",
         _ => return None,
     })
 }
@@ -1177,6 +1235,76 @@ fn validate(msg: &Message) -> Result<()> {
                 bail!("remote run result without bytes");
             }
         }
+        Message::ExtFetch { spec, .. } => {
+            if spec.is_empty() || spec.len() > MAX_BULK_NODE as usize {
+                bail!("ext fetch with invalid spec of {} bytes", spec.len());
+            }
+        }
+        Message::ExtReady {
+            id,
+            target,
+            len,
+            manifest_descriptor,
+            ..
+        } => {
+            if id.is_empty() || target.is_empty() {
+                bail!("ext ready with an empty extension identity");
+            }
+            if *len == 0 || *len > ba_protocol::farm::MAX_SCENE_BYTES {
+                bail!("ext ready with invalid length {len}");
+            }
+            if manifest_descriptor.is_empty() || manifest_descriptor.len() > MAX_BULK_NODE as usize
+            {
+                bail!(
+                    "ext ready with invalid manifest descriptor of {} bytes",
+                    manifest_descriptor.len()
+                );
+            }
+        }
+        Message::ExtStage {
+            id,
+            len,
+            manifest_descriptor,
+            ..
+        } => {
+            if id.is_empty() {
+                bail!("ext stage with an empty extension id");
+            }
+            if *len == 0 || *len > ba_protocol::farm::MAX_SCENE_BYTES {
+                bail!("ext stage with invalid length {len}");
+            }
+            if manifest_descriptor.is_empty() || manifest_descriptor.len() > MAX_BULK_NODE as usize
+            {
+                bail!(
+                    "ext stage with invalid manifest descriptor of {} bytes",
+                    manifest_descriptor.len()
+                );
+            }
+        }
+        Message::ExtStaged { peer_bytes, .. } => {
+            if *peer_bytes > ba_protocol::farm::MAX_SCENE_BYTES {
+                bail!("ext staged peer bytes {peer_bytes} exceed the scene limit");
+            }
+        }
+        Message::SeedChunks { grant, chunks, .. } => {
+            if grant.is_empty() || grant.len() > MAX_GRANT {
+                bail!("seed chunks with invalid grant of {} bytes", grant.len());
+            }
+            if chunks.is_empty() || chunks.len() > MAX_BULK_NODE as usize {
+                bail!(
+                    "seed chunks with invalid chunks of {} bytes",
+                    chunks.len()
+                );
+            }
+        }
+        Message::Locality { cluster_id } => {
+            let parsed =
+                crate::locality::Locality::parse(cluster_id).context("invalid cluster locality")?;
+            ensure!(
+                parsed.cluster_id == *cluster_id,
+                "non-canonical cluster locality"
+            );
+        }
         Message::Need { indices, .. } | Message::Receive { indices, .. } => {
             if indices.is_empty() || indices.len() > MAX_INDICES {
                 bail!("request lists {} indices, cap {MAX_INDICES}", indices.len());
@@ -1542,6 +1670,68 @@ fn encode_body(msg: &Message) -> Result<Vec<u8>> {
             e.raw(attempt);
             e.raw(manifest_sha256);
         }
+        Message::ExtFetch {
+            req_id,
+            offer,
+            spec,
+        } => {
+            e.raw(req_id);
+            e.raw(offer);
+            e.bytes(spec);
+        }
+        Message::ExtReady {
+            req_id,
+            id,
+            version,
+            target,
+            blake3,
+            len,
+            manifest_descriptor,
+        } => {
+            e.raw(req_id);
+            e.bytes(id.as_bytes());
+            e.bytes(version.as_bytes());
+            e.bytes(target.as_bytes());
+            e.raw(blake3);
+            e.u64v(*len);
+            e.bytes(manifest_descriptor);
+        }
+        Message::ExtStage {
+            run,
+            req_id,
+            offer,
+            id,
+            blake3,
+            len,
+            manifest_descriptor,
+        } => {
+            e.raw(run);
+            e.raw(req_id);
+            e.raw(offer);
+            e.bytes(id.as_bytes());
+            e.raw(blake3);
+            e.u64v(*len);
+            e.bytes(manifest_descriptor);
+        }
+        Message::ExtStaged {
+            req_id,
+            blake3,
+            peer_bytes,
+        } => {
+            e.raw(req_id);
+            e.raw(blake3);
+            e.u64v(*peer_bytes);
+        }
+        Message::SeedChunks {
+            run,
+            grant,
+            chunks,
+        } => {
+            e.raw(run);
+            e.bytes(grant);
+            e.bytes(chunks);
+        }
+        Message::Locality { cluster_id } => e.bytes(cluster_id.as_bytes()),
         Message::RemoteRun {
             run,
             offer,
@@ -1875,6 +2065,42 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<Message> {
             offer: d.id()?,
             attempt: d.id()?,
             manifest_sha256: d.hash()?,
+        },
+        49 => Message::ExtFetch {
+            req_id: d.id()?,
+            offer: d.id()?,
+            spec: d.bytes(MAX_BULK_NODE as usize)?,
+        },
+        50 => Message::ExtReady {
+            req_id: d.id()?,
+            id: String::from_utf8(d.bytes(MAX_CONTROL_FRAME)?)?,
+            version: String::from_utf8(d.bytes(MAX_CONTROL_FRAME)?)?,
+            target: String::from_utf8(d.bytes(MAX_CONTROL_FRAME)?)?,
+            blake3: d.hash()?,
+            len: d.u64v()?,
+            manifest_descriptor: d.bytes(MAX_BULK_NODE as usize)?,
+        },
+        51 => Message::ExtStage {
+            run: d.id()?,
+            req_id: d.id()?,
+            offer: d.id()?,
+            id: String::from_utf8(d.bytes(MAX_CONTROL_FRAME)?)?,
+            blake3: d.hash()?,
+            len: d.u64v()?,
+            manifest_descriptor: d.bytes(MAX_BULK_NODE as usize)?,
+        },
+        52 => Message::ExtStaged {
+            req_id: d.id()?,
+            blake3: d.hash()?,
+            peer_bytes: d.u64v()?,
+        },
+        53 => Message::SeedChunks {
+            run: d.id()?,
+            grant: d.bytes(MAX_GRANT)?,
+            chunks: d.bytes(MAX_BULK_NODE as usize)?,
+        },
+        54 => Message::Locality {
+            cluster_id: String::from_utf8(d.bytes(crate::locality::MAX_CLUSTER_ID_LEN)?)?,
         },
         10 => Message::Ready {
             lane: d.byte()?,
@@ -2526,6 +2752,42 @@ mod tests {
                 attempt: id(21),
                 manifest_sha256: hash(10),
             },
+            Message::ExtFetch {
+                req_id: id(50),
+                offer: id(9),
+                spec: vec![1, 2, 3, 4],
+            },
+            Message::ExtReady {
+                req_id: id(50),
+                id: "baku.test_ext".into(),
+                version: "1.0.0".into(),
+                target: "linux-x86_64".into(),
+                blake3: hash(51),
+                len: 4_096,
+                manifest_descriptor: vec![5; 64],
+            },
+            Message::ExtStage {
+                run: id(8),
+                req_id: id(50),
+                offer: id(9),
+                id: "baku.test_ext".into(),
+                blake3: hash(51),
+                len: 4_096,
+                manifest_descriptor: vec![5; 64],
+            },
+            Message::ExtStaged {
+                req_id: id(50),
+                blake3: hash(51),
+                peer_bytes: 4_096,
+            },
+            Message::SeedChunks {
+                run: id(52),
+                grant: vec![6; 128],
+                chunks: vec![7; 128],
+            },
+            Message::Locality {
+                cluster_id: "cloud:runpod:us-ks-2".into(),
+            },
             Message::Decline {
                 offer: id(12),
                 reason: AbiMismatch,
@@ -2721,10 +2983,10 @@ mod tests {
             seen.push(tag);
         }
         seen.sort_unstable();
-        assert_eq!(seen, (1..=48).filter(|tag| *tag != 9).collect::<Vec<u8>>());
+        assert_eq!(seen, (1..=54).filter(|tag| *tag != 9).collect::<Vec<u8>>());
         assert_eq!(tag_name(0), None);
         assert_eq!(tag_name(9), None);
-        assert_eq!(tag_name(49), None);
+        assert_eq!(tag_name(55), None);
     }
 
     #[test]

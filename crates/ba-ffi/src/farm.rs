@@ -1166,7 +1166,7 @@ pub fn active_child_pids(farm: BaFarm) -> Vec<u32> {
 fn store_config(budget_bytes: u64, shared_dir: Option<String>) -> StoreConfig {
     let mut cfg = StoreConfig::default();
     if budget_bytes > 0 {
-        cfg.budget = budget_bytes.max(u64::from(ba_farm::manifest::CHUNK_SIZE));
+        cfg.budget = Some(budget_bytes.max(u64::from(ba_farm::manifest::CHUNK_SIZE)));
     }
     if let Some(dir) = shared_dir {
         cfg.shared_cache_dir = Some(PathBuf::from(dir));

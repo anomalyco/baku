@@ -9,6 +9,7 @@ use crate::{
     },
     invite::Invite,
     journal::{Journal, Receipt},
+    locality::{Locality, SourceTier, source_tier},
     leases::{Lease, Owner, attempt_prefix, attempt_sequence},
     manifest::Manifest,
     png, random,
@@ -25,7 +26,7 @@ use ba_protocol::farm::remote_run::{
 use iroh::{EndpointAddr, EndpointId, endpoint::Connection};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
@@ -121,8 +122,13 @@ fn unknown_adapters_cannot_match_even_each_other() {
 pub struct BakeAccounting {
     pub home_bake_bytes_sent: u64,
     pub home_bake_bytes_recv: u64,
+    pub home_ext_bytes_sent: u64,
     pub remote_run_input_bytes_sent: u64,
     pub pod_to_pod_bytes: u64,
+    pub home_cloud_bytes_sent: u64,
+    pub home_lan_bytes_sent: u64,
+    pub intra_cluster_p2p_bytes: u64,
+    pub cross_dc_p2p_bytes: u64,
 }
 
 /// Streaming events from an in-DC remote `ba run`.
@@ -167,6 +173,7 @@ pub(crate) enum RemoteOpKind {
     Run {
         bundle: Arc<Bundle>,
         spec: RemoteRunSpec,
+        remote_exts: Vec<crate::ext::RemoteExtSpec>,
     },
     Pull {
         pin: RemoteScenePin,
@@ -193,6 +200,7 @@ pub(crate) struct SelectedRemoteRun {
     pub offer: Id,
     pub bundle: Arc<Bundle>,
     pub spec: RemoteRunSpec,
+    pub remote_exts: Vec<crate::ext::RemoteExtSpec>,
     pub tx: mpsc::UnboundedSender<RemoteRunEvent>,
     pub cancel: CancellationToken,
 }
@@ -298,6 +306,15 @@ impl Bundle {
 
     pub fn is_remote(&self) -> bool {
         matches!(self.scene, SceneBacking::Remote { .. })
+    }
+
+    pub(crate) fn is_ext_payload_leaf(&self, index: u32) -> bool {
+        let Some(tail) = self.ext_tail.as_ref() else {
+            return false;
+        };
+        let scene_chunks = self.manifest.chunks.len() - tail.chunks.len();
+        let idx = index as usize;
+        idx >= scene_chunks && (idx - scene_chunks) < tail.bundle_chunk_count
     }
 
     pub fn remote_seeders(&self) -> &[EndpointId] {
@@ -493,6 +510,7 @@ pub(crate) struct Run {
     pub direct: Option<Owner>,
     pub bundle: Arc<Bundle>,
     pub ext_bundles: BTreeMap<EndpointId, Vec<Arc<crate::ext::PackedBundle>>>,
+    pub remote_ext_specs: BTreeMap<EndpointId, Vec<crate::ext::RemoteExtSpec>>,
     pub slices: Option<Arc<crate::slices::Index>>,
     pub remote_slices: Option<Arc<RemoteSlices>>,
     pub swarm: crate::swarm::Plan,
@@ -810,6 +828,7 @@ pub(crate) struct Peer {
     pub native: Option<crate::bsg::Capabilities>,
     pub ext_caps: crate::ext::ExtCaps,
     pub cloud: Option<Id>,
+    pub(crate) locality: Locality,
     pub meter: telemetry::Meter,
     pub hostname: String,
     pub label: String,
@@ -824,6 +843,7 @@ pub(crate) struct Peer {
     pub last_scene: Option<Hash>,
     pub route: Option<EndpointAddr>,
     pub grant_sender: Option<crate::link::LinkGrantSender>,
+    pub cached_chunks: HashSet<Hash>,
     pub peer_bytes: u64,
     pub relay_peer: Option<Hash>,
     pub outbox_frames: u32,
@@ -841,10 +861,46 @@ pub(crate) struct RetiredRun {
     pub last_attempt_sequence: u64,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteExtFailure {
+    pub message: String,
+    pub retryable: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CachedRemoteExt {
+    pub id: String,
+    pub version: String,
+    pub target: String,
+    pub blake3: Hash,
+    pub len: u64,
+    pub manifest: Manifest,
+    pub manifest_descriptor: Vec<u8>,
+    pub seeders: BTreeMap<EndpointId, Owner>,
+}
+
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum RemoteExtEntry {
+    Building {
+        builder: EndpointId,
+        builder_owner: Owner,
+        rx: tokio::sync::watch::Receiver<
+            Option<std::result::Result<CachedRemoteExt, RemoteExtFailure>>,
+        >,
+    },
+    Ready(CachedRemoteExt),
+}
+
+pub(crate) type InflightInputEntry = (Id, EndpointId, Locality, Arc<Notify>);
+
 pub(crate) struct State {
     pub trust: Trust,
     cloud: cloud::Pool,
     pub peers: BTreeMap<EndpointId, Peer>,
+    pub remote_exts: BTreeMap<Hash, RemoteExtEntry>,
+    pub p2p_edges: BTreeMap<(Hash, Hash), u64>,
+    pub inflight_ext_cluster_pulls: HashMap<(Hash, String), (EndpointId, Arc<Notify>)>,
+    pub inflight_input_chunks: HashMap<Hash, Vec<InflightInputEntry>>,
     /// Last authenticated `(hostname, label)` seen for each admitted LAN peer
     /// so `roster()` can still recognize a briefly disconnected peer by name.
     pub known_names: BTreeMap<EndpointId, (String, String)>,
@@ -963,9 +1019,26 @@ impl State {
         }
     }
 
+    pub(crate) fn drop_remote_ext_seeder(&mut self, key: Hash, peer: EndpointId, owner: Owner) {
+        if let Some(RemoteExtEntry::Ready(entry)) = self.remote_exts.get_mut(&key)
+            && entry.seeders.get(&peer) == Some(&owner)
+        {
+            entry.seeders.remove(&peer);
+        }
+    }
+
+    pub(crate) fn forget_remote_ext_peer(&mut self, peer: EndpointId) {
+        for entry in self.remote_exts.values_mut() {
+            if let RemoteExtEntry::Ready(entry) = entry {
+                entry.seeders.remove(&peer);
+            }
+        }
+    }
+
     fn fence(&mut self, peer: EndpointId, code: u32, reason: &[u8]) {
         self.fail_remote_ops(peer, None, &String::from_utf8_lossy(reason));
         if let Some(p) = self.peers.remove(&peer) {
+            self.forget_remote_ext_peer(peer);
             for run in self.runs.values_mut() {
                 run.swarm.leave(p.owner);
                 run.release(p.owner);
@@ -987,6 +1060,7 @@ impl State {
         let cloud = p.cloud;
         let owner = p.reconnecting_owner.unwrap_or(p.owner);
         self.peers.remove(&peer);
+        self.forget_remote_ext_peer(peer);
         self.fail_remote_ops(peer, None, reason);
         for run in self.runs.values_mut() {
             let has_surviving_peer = run.direct.is_none()
@@ -1088,8 +1162,13 @@ pub(crate) struct Shared {
     pub ext_resolve_opts: Option<crate::ext::ResolveOptions>,
     pub home_bake_bytes_sent: AtomicU64,
     pub home_bake_bytes_recv: AtomicU64,
+    pub home_ext_bytes_sent: AtomicU64,
     pub remote_run_input_bytes_sent: AtomicU64,
     pub pod_to_pod_bytes: AtomicU64,
+    pub home_cloud_bytes_sent: AtomicU64,
+    pub home_lan_bytes_sent: AtomicU64,
+    pub intra_cluster_p2p_bytes: AtomicU64,
+    pub cross_dc_p2p_bytes: AtomicU64,
     #[cfg(test)]
     pub staging_idle: Option<Duration>,
     #[cfg(feature = "test-hooks")]
@@ -1139,6 +1218,10 @@ impl Home {
                 trust,
                 cloud: cloud::Pool::default(),
                 peers: BTreeMap::new(),
+                remote_exts: BTreeMap::new(),
+                p2p_edges: BTreeMap::new(),
+                inflight_ext_cluster_pulls: HashMap::new(),
+                inflight_input_chunks: HashMap::new(),
                 known_names: BTreeMap::new(),
                 handshakes: BTreeSet::new(),
                 uploads: 0,
@@ -1173,8 +1256,13 @@ impl Home {
             ext_resolve_opts: None,
             home_bake_bytes_sent: AtomicU64::new(0),
             home_bake_bytes_recv: AtomicU64::new(0),
+            home_ext_bytes_sent: AtomicU64::new(0),
             remote_run_input_bytes_sent: AtomicU64::new(0),
             pod_to_pod_bytes: AtomicU64::new(0),
+            home_cloud_bytes_sent: AtomicU64::new(0),
+            home_lan_bytes_sent: AtomicU64::new(0),
+            intra_cluster_p2p_bytes: AtomicU64::new(0),
+            cross_dc_p2p_bytes: AtomicU64::new(0),
             #[cfg(test)]
             staging_idle: None,
             #[cfg(feature = "test-hooks")]
@@ -2202,8 +2290,8 @@ impl Home {
             );
         };
         let chosen_caps = s.peers[&chosen].ext_caps.clone();
-        let resolved_bundles = if spec.extensions.required.is_empty() {
-            Vec::new()
+        let (resolved_bundles, remote_exts) = if spec.extensions.required.is_empty() {
+            (Vec::new(), Vec::new())
         } else {
             let opts = self.ext_resolve_options(&spec.extensions.sources);
             let multi = spec.keep_session || cohort_len > 1;
@@ -2216,7 +2304,7 @@ impl Home {
             } else {
                 vec![chosen_caps.clone()]
             };
-            match crate::ext::resolve_for_targets(
+            let plan = match crate::ext::resolve_plan_for_targets(
                 &spec.extensions.required,
                 &caps_list,
                 &opts,
@@ -2229,7 +2317,7 @@ impl Home {
                             real_caps.push(p.ext_caps.clone());
                         }
                     }
-                    crate::ext::resolve_for_targets(
+                    crate::ext::resolve_plan_for_targets(
                         &spec.extensions.required,
                         &real_caps,
                         &opts,
@@ -2239,7 +2327,8 @@ impl Home {
                     .unwrap_or_default()
                 }
                 Err(err) => return Err(anyhow::Error::new(err)),
-            }
+            };
+            (plan.local_bundles, plan.remote_specs)
         };
         let file = std::fs::File::open(bundle_path)
             .with_context(|| format!("opening remote-run bundle {}", bundle_path.display()))?;
@@ -2258,7 +2347,7 @@ impl Home {
             percentage: 100,
             samples: 1,
         };
-        let manifest = Manifest::from_output_bytes(&mmap, dummy)?;
+        let manifest = Manifest::from_input_bundle_bytes(&mmap, dummy)?;
         let descriptor = manifest.encode()?;
         let digest = sha256(&descriptor);
         let mut bundle = Arc::new(Bundle {
@@ -2289,6 +2378,7 @@ impl Home {
                 kind: RemoteOpKind::Run {
                     bundle,
                     spec: spec.clone(),
+                    remote_exts,
                 },
                 state: RemoteOpState::Pending,
                 cancel: cancel.clone(),
@@ -2482,11 +2572,13 @@ impl Home {
         } else {
             (None, None)
         };
+        let mut remote_ext_specs: BTreeMap<EndpointId, Vec<crate::ext::RemoteExtSpec>> =
+            BTreeMap::new();
         if !pin.meta.has_ext_envelope
             && !spec.extensions.bake_actors
             && !spec.extensions.required.is_empty()
         {
-            let candidates: Vec<crate::ext::ExtCaps> = s
+            let candidates: Vec<(EndpointId, crate::ext::ExtCaps)> = s
                 .peers
                 .iter()
                 .filter(|(pid, p)| {
@@ -2505,15 +2597,24 @@ impl Home {
                                 .is_some_and(|g| s.trust.allowed(**pid, g)),
                         }
                 })
-                .map(|(_, p)| p.ext_caps.clone())
+                .map(|(pid, p)| (*pid, p.ext_caps.clone()))
                 .collect();
+            let caps: Vec<crate::ext::ExtCaps> =
+                candidates.iter().map(|(_, c)| c.clone()).collect();
             let opts = self.ext_resolve_options(&spec.extensions.sources);
             let resolved =
-                crate::ext::resolve_for_targets(&spec.extensions.required, &candidates, &opts)?;
+                crate::ext::resolve_plan_for_targets(&spec.extensions.required, &caps, &opts)?;
             ensure!(
-                resolved.iter().all(|v| v.is_empty()),
+                resolved.iter().all(|v| v.local_bundles.is_empty()),
                 "remote-seeded render requires extensions already installed on every candidate worker (bundled in the pinned manifest or pre-installed with matching BLAKE3); re-run `ba run ... --cloud-only` to bundle extensions into the remote scene"
             );
+            remote_ext_specs = candidates
+                .into_iter()
+                .zip(resolved)
+                .filter_map(|((pid, _), plan)| {
+                    (!plan.remote_specs.is_empty()).then_some((pid, plan.remote_specs))
+                })
+                .collect();
         }
         if let (Some(worker_ep), Some(g), Some(w)) = (direct_worker, access.lan, waiter) {
             s.bind_waiter_run(worker_ep, g, &spec.session, w, id, now);
@@ -2540,6 +2641,7 @@ impl Home {
                 sample_bytes: 0,
                 max_sample_bytes: 0,
                 ext_bundles: BTreeMap::new(),
+                remote_ext_specs,
                 bundle: Arc::new(Bundle {
                     view: None,
                     ext_tail: None,
@@ -2773,6 +2875,7 @@ impl Home {
                 sample_bytes: 0,
                 max_sample_bytes: 0,
                 ext_bundles: BTreeMap::new(),
+                remote_ext_specs: BTreeMap::new(),
                 bundle: Arc::new(Bundle {
                     view: None,
                     ext_tail: None,
@@ -3308,7 +3411,7 @@ impl Home {
                 .context("empty run")?;
             (None, None, queue(first))
         };
-        let ext_bundles = if ocio.is_none()
+        let (ext_bundles, remote_ext_specs) = if ocio.is_none()
             && !spec.extensions.bake_actors
             && !spec.extensions.required.is_empty()
         {
@@ -3336,14 +3439,18 @@ impl Home {
                 candidates.iter().map(|(_, c)| c.clone()).collect();
             let opts = self.ext_resolve_options(&spec.extensions.sources);
             let resolved =
-                crate::ext::resolve_for_targets(&spec.extensions.required, &caps, &opts)?;
-            candidates
-                .into_iter()
-                .zip(resolved)
-                .map(|((pid, _), bundles)| (pid, bundles))
-                .collect()
+                crate::ext::resolve_plan_for_targets(&spec.extensions.required, &caps, &opts)?;
+            let mut ext_bundles: BTreeMap<EndpointId, Vec<Arc<crate::ext::PackedBundle>>> =
+                BTreeMap::new();
+            let mut remote_ext_specs: BTreeMap<EndpointId, Vec<crate::ext::RemoteExtSpec>> =
+                BTreeMap::new();
+            for ((pid, _), plan) in candidates.into_iter().zip(resolved) {
+                ext_bundles.insert(pid, plan.local_bundles);
+                remote_ext_specs.insert(pid, plan.remote_specs);
+            }
+            (ext_bundles, remote_ext_specs)
         } else {
-            BTreeMap::new()
+            (BTreeMap::new(), BTreeMap::new())
         };
         if let (Some(worker_ep), Some(g), Some(w)) = (direct_worker, lan_gen, waiter) {
             s.bind_waiter_run(worker_ep, g, &spec.session, w, id, now);
@@ -3367,6 +3474,7 @@ impl Home {
                 sample_bytes: 0,
                 max_sample_bytes: 0,
                 ext_bundles,
+                remote_ext_specs,
                 bundle: Arc::new(Bundle {
                     view: None,
                     ext_tail: None,
@@ -3481,10 +3589,13 @@ impl Home {
                         p.health_status = HealthStatus::Unknown;
                         p.grace_deadline = Some(deadline);
                         p.reconnecting_owner = Some(owner);
+                        p.cached_chunks.clear();
                     }
+                    s.forget_remote_ext_peer(id);
                     true
                 } else {
                     s.peers.remove(&id);
+                    s.forget_remote_ext_peer(id);
                     let state = &mut *s;
                     for run in state.runs.values_mut() {
                         let has_surviving_peer = run.direct.is_none()
@@ -4677,6 +4788,7 @@ impl State {
             .collect();
         for id in stale {
             self.peers.remove(&id);
+            self.forget_remote_ext_peer(id);
         }
     }
 }
@@ -4721,11 +4833,52 @@ impl Home {
         BakeAccounting {
             home_bake_bytes_sent: self.0.home_bake_bytes_sent.load(Ordering::Relaxed),
             home_bake_bytes_recv: self.0.home_bake_bytes_recv.load(Ordering::Relaxed),
+            home_ext_bytes_sent: self.0.home_ext_bytes_sent.load(Ordering::Relaxed),
             remote_run_input_bytes_sent: self
                 .0
                 .remote_run_input_bytes_sent
                 .load(Ordering::Relaxed),
             pod_to_pod_bytes: self.0.pod_to_pod_bytes.load(Ordering::Relaxed),
+            home_cloud_bytes_sent: self.0.home_cloud_bytes_sent.load(Ordering::Relaxed),
+            home_lan_bytes_sent: self.0.home_lan_bytes_sent.load(Ordering::Relaxed),
+            intra_cluster_p2p_bytes: self.0.intra_cluster_p2p_bytes.load(Ordering::Relaxed),
+            cross_dc_p2p_bytes: self.0.cross_dc_p2p_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn p2p_edges(&self) -> BTreeMap<(Hash, Hash), u64> {
+        self.lock().p2p_edges.clone()
+    }
+
+    pub(crate) fn record_p2p_edge(&self, s: &mut State, source: Hash, dest: Hash, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        *s.p2p_edges.entry((source, dest)).or_insert(0) += bytes;
+        let (Ok(src_id), Ok(dst_id)) = (
+            EndpointId::from_bytes(&source),
+            EndpointId::from_bytes(&dest),
+        ) else {
+            return;
+        };
+        let (Some(src_loc), Some(dst_loc)) = (
+            s.peers.get(&src_id).map(|p| &p.locality),
+            s.peers.get(&dst_id).map(|p| &p.locality),
+        ) else {
+            return;
+        };
+        match source_tier(dst_loc, src_loc) {
+            SourceTier::SameCluster => {
+                self.0
+                    .intra_cluster_p2p_bytes
+                    .fetch_add(bytes, Ordering::Relaxed);
+            }
+            SourceTier::CrossDc => {
+                self.0
+                    .cross_dc_p2p_bytes
+                    .fetch_add(bytes, Ordering::Relaxed);
+            }
+            SourceTier::CrossLanWan => {}
         }
     }
 
@@ -4803,12 +4956,17 @@ impl Home {
             let op = s.remote_ops.get_mut(&id).context("missing remote op")?;
             op.state = RemoteOpState::Running;
             match &op.kind {
-                RemoteOpKind::Run { bundle, spec } => match &op.sink {
+                RemoteOpKind::Run {
+                    bundle,
+                    spec,
+                    remote_exts,
+                } => match &op.sink {
                     RemoteOpSink::Run(tx) => SelectedRemoteOp::Run(SelectedRemoteRun {
                         id: op.id,
                         offer: op.offer,
                         bundle: bundle.clone(),
                         spec: spec.clone(),
+                        remote_exts: remote_exts.clone(),
                         tx: tx.clone(),
                         cancel: op.cancel.clone(),
                     }),
@@ -5018,6 +5176,7 @@ mod publication_tests {
             scene_label: String::new(),
             direct: None,
             ext_bundles: BTreeMap::new(),
+            remote_ext_specs: BTreeMap::new(),
             bundle: Arc::new(Bundle {
                 view: None,
                 ext_tail: None,

@@ -31,14 +31,30 @@ ba farm provider add NAME (--builtin runpod|shadeform|huggingface | --file FILE 
   [--funding-project PROJECT] [--funding-cap-usd USD] [--namespace NAME]
   [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--volume-id ID --volume-mount PATH]
   [--max-instances N --max-usd-per-hour USD --max-total-usd USD --idle-shutdown-s S --max-lifetime-s S]
-ba farm ext add ID --source PATH|URL [--target TRIPLE|source]
+ba farm ext add ID --source PATH|URL [--target TRIPLE|source] [--sha256 HEX] [--blake3 HEX]
 ba farm ext list
 ba farm ext rm ID [--target TRIPLE|source]
+  URL sources (.baext, .tar, .tar.gz, .tar.zst, .git) are fetched directly by one worker pod
+  per target triple (0 bytes through Home), verified against optional #sha256=/--sha256 or
+  #blake3=/--blake3 (64 hex chars), compiled natively with Blood on the pod when source-only,
+  and fanned out pod-to-pod via P2P to sibling pods.
 ba farm up --provider NAME [--preset P1,P2,...] --count N [--image IMAGE] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--ext-source ID=PATH|URL] [--require-extensions] [--keep-warm 10m] [--max-usd USD] [--dry-run]
 ba farm status|reconcile|down --provider NAME
 ba run <script|dir|-> --provider NAME [--preset P1,P2,...] [--count N] --cloud-only [--session S] [--frame_start A --frame_end B --out_dir DIR | --render FILE] [--pull-scene FILE.blend] [--ext-source ID=PATH|URL] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--keep-warm 10m] [--max-usd USD] [-- k=v ...]
 ba render.sequence --provider NAME [--preset P1,P2,...] --count N [--cloud-image IMAGE] [--cloud-only] [--force-cloud] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--ext-source ID=PATH|URL] [--require-extensions | --bake-actors] [--keep-warm 10m] [--max-usd USD] [--dry-run] --out_dir DIR
 ba render.frame --provider NAME [--preset P1,P2,...] [--count 1] --cloud-only --frame N --path FILE
+
+Extensions (`ba run --cloud-only --ext-source <ID>=<URL|PATH>`, repeatable; also `ba farm up` / `ba render.sequence`):
+  Supports <ID>@<TARGET>=..., #sha256=<64hex>, #blake3=<64hex>, .baext, .tar.zst, .tar.gz,
+  .tar, .git, and $BAKU_EXT_REGISTRY_URL for automatic resolution. URL extensions are
+  fetched directly by one worker pod per target triple (0 bytes through Home), compiled
+  natively on-pod via Blood when source-only, and fanned out P2P to sibling pods.
+  Local --ext-source directories and shared project assets in `ba run --cloud-only` are
+  chunked on file boundaries and uploaded at most once from Home; subsequent or parallel
+  shots on other pods (including separate --session s1 / --session s2 sharing the default
+  BAKU_RUNTIME_DIR Home broker) pull cached BLAKE3 chunks pod-to-pod via P2P. Keep
+  BAKU_RUNTIME_DIR shared (the default) across sessions so they share the singleton Home
+  broker, remote extension cache, and pod-to-pod CAS pool.
 Set relay:true in farm-policy.json. Re-running provider add updates NAME in place.
 ";
 
@@ -439,7 +455,14 @@ fn farm(g: &Globals, args: &[String]) -> Result<Option<Value>> {
             Ok(None)
         }
         [verb, rest @ ..] if verb == "provider" => registry::manage(g, rest).map(Some),
-        [verb, rest @ ..] if verb == "ext" => ext::manage(rest).map(Some),
+        [verb, rest @ ..] if verb == "ext" => {
+            if rest.iter().any(|a| a == "-h" || a == "--help") {
+                output::print_text(ext::HELP);
+                Ok(None)
+            } else {
+                ext::manage(rest).map(Some)
+            }
+        }
         [verb, rest @ ..] => {
             let (mut f, _) = Flags::split(rest, false)?;
             if verb == "__lease" {

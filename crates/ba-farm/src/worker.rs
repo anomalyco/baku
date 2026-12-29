@@ -28,6 +28,8 @@ use std::{
 };
 use tokio::time::{sleep_until, timeout};
 
+const MAX_P2P_IN_FLIGHT: usize = 8;
+
 pub(crate) fn render_refusal(
     reason: Reason,
     diagnostic: Option<&RenderChildDiagnostic>,
@@ -191,6 +193,7 @@ pub struct Worker<R> {
     #[cfg(test)]
     ext_install_delay: Duration,
     hostname: String,
+    locality: Option<crate::locality::Locality>,
     ext_caps_override: Option<crate::ext::ExtCaps>,
     net: Network,
     endpoint: Endpoint,
@@ -209,6 +212,9 @@ pub struct Worker<R> {
     probe_retry: bool,
     upgrading: Box<dyn Fn() -> bool + Send + Sync>,
     status: Mutex<Status>,
+    allow_loopback_ext_fetch: bool,
+    pinned_exts: tokio::sync::Mutex<BTreeMap<Hash, Vec<crate::manifest::Chunk>>>,
+    pending_offer_exts: tokio::sync::Mutex<BTreeMap<Id, Vec<StagedExt>>>,
     pinned_remote: tokio::sync::Mutex<BTreeMap<String, Vec<crate::manifest::Chunk>>>,
 }
 
@@ -231,6 +237,14 @@ struct StagedRemoteInput {
     ext_bundles: Vec<Arc<crate::ext::PackedBundle>>,
     input_bytes_uploaded: u64,
     input_cache_hit_bytes: u64,
+}
+
+struct StagedExt {
+    id: String,
+    blake3: Hash,
+    dir: PathBuf,
+    manifest: Manifest,
+    bundle: Option<Arc<crate::ext::PackedBundle>>,
 }
 
 struct SceneWriter {
@@ -353,6 +367,7 @@ impl<R: Renderer> Worker<R> {
             #[cfg(test)]
             ext_install_delay: Duration::ZERO,
             hostname: String::new(),
+            locality: None,
             ext_caps_override: None,
             net,
             endpoint,
@@ -363,6 +378,9 @@ impl<R: Renderer> Worker<R> {
             runtime_bytes: 0,
             probe_retry: false,
             upgrading: Box::new(|| false),
+            allow_loopback_ext_fetch: crate::ext::env_allow_loopback(),
+            pinned_exts: tokio::sync::Mutex::new(BTreeMap::new()),
+            pending_offer_exts: tokio::sync::Mutex::new(BTreeMap::new()),
             pinned_remote: tokio::sync::Mutex::new(BTreeMap::new()),
             cache: Arc::new(cache),
             outbox,
@@ -471,9 +489,20 @@ impl<R: Renderer> Worker<R> {
         self.sync_outbox_count();
     }
 
+    pub fn with_locality(mut self, locality: crate::locality::Locality) -> Self {
+        self.locality = Some(locality);
+        self
+    }
+
     /// Override the extension & target-triple capabilities advertised on connect.
     pub fn with_ext_caps(mut self, caps: crate::ext::ExtCaps) -> Self {
         self.ext_caps_override = Some(caps);
+        self
+    }
+
+    /// Allow worker-side deferred URL extension fetches to reach loopback hosts.
+    pub fn with_allow_loopback_ext_fetch(mut self, allow: bool) -> Self {
+        self.allow_loopback_ext_fetch = allow;
         self
     }
 
@@ -908,6 +937,14 @@ impl<R: Renderer> Worker<R> {
                 .filter(|h| h.len() <= crate::wire::MAX_ROUTE_HINTS)
                 .unwrap_or_default();
             link.send(Message::Routes { route_hints }).await?;
+            let locality = self
+                .locality
+                .clone()
+                .unwrap_or_else(|| crate::locality::Locality::from_env_or_default(ephemeral));
+            link.send(Message::Locality {
+                cluster_id: locality.cluster_id,
+            })
+            .await?;
         }
         {
             let home_addr = self
@@ -927,6 +964,13 @@ impl<R: Renderer> Worker<R> {
                     revoke_svc.clear_mesh_grant(run);
                 }),
             );
+        }
+        self.swarm.set_local_id(self.endpoint.id());
+        {
+            let swarm_seed = self.swarm.clone();
+            link.set_seed_chunks_hook(Arc::new(move |ctx, run, grant, chunks| {
+                let _ = swarm_seed.install_seed_chunks(ctx, run, &grant, &chunks);
+            }));
         }
         if !ephemeral {
             link.multiplex(&self.trust.lock().unwrap(), false);
@@ -1169,6 +1213,44 @@ impl<R: Renderer> Worker<R> {
                     previous = None;
                     continue;
                 }
+                Message::ExtFetch {
+                    req_id,
+                    offer,
+                    spec,
+                } => {
+                    ensure!(
+                        link.conn.alpn() == crate::wire::METERED_ALPN,
+                        "ExtFetch requires METERED_ALPN"
+                    );
+                    self.handle_ext_fetch(link, req_id, offer, spec).await?;
+                    continue;
+                }
+                Message::ExtStage {
+                    run,
+                    req_id,
+                    offer,
+                    id,
+                    blake3,
+                    len,
+                    manifest_descriptor,
+                } => {
+                    ensure!(
+                        link.conn.alpn() == crate::wire::METERED_ALPN,
+                        "ExtStage requires METERED_ALPN"
+                    );
+                    self.handle_ext_stage(
+                        link,
+                        run,
+                        req_id,
+                        offer,
+                        id,
+                        blake3,
+                        len,
+                        manifest_descriptor,
+                    )
+                    .await?;
+                    continue;
+                }
                 _ => bail!("expected offer"),
             };
             let grant = link.take_offer_swarm(run)?;
@@ -1188,6 +1270,7 @@ impl<R: Renderer> Worker<R> {
                 return Ok(());
             }
             if self.renderer.busy() {
+                self.pending_offer_exts.lock().await.remove(&offer);
                 link.send(Message::Decline {
                     offer,
                     reason: Reason::LocalPriority,
@@ -1248,6 +1331,356 @@ impl<R: Renderer> Worker<R> {
         }
     }
 
+    async fn send_ext_failed(
+        &self,
+        link: &Link,
+        req_id: Id,
+        offer: Id,
+        err: &anyhow::Error,
+    ) -> Result<()> {
+        self.pending_offer_exts.lock().await.remove(&offer);
+        let detail = format!("extension staging failed: {err:#}");
+        let max_bytes = crate::wire::MAX_CONTROL_FRAME.saturating_sub(1024);
+        let bounded = if detail.len() > max_bytes {
+            let mut end = max_bytes;
+            while end > 0 && !detail.is_char_boundary(end) {
+                end -= 1;
+            }
+            &detail[..end]
+        } else {
+            detail.as_str()
+        };
+        let diagnostic = RenderChildDiagnostic::new(None, None, bounded.as_bytes());
+        link.send(Message::FailedDiagnostic {
+            attempt: req_id,
+            reason: Reason::Failed,
+            diagnostic,
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn handle_ext_fetch(
+        &self,
+        link: &Link,
+        req_id: Id,
+        offer: Id,
+        spec_bytes: Vec<u8>,
+    ) -> Result<()> {
+        let staging_beat = self.staging_heartbeat_interval();
+        let result: Result<()> = async {
+            let spec = crate::ext::decode_remote_ext_spec(&spec_bytes)?;
+            let cache_root = self.spool.clone();
+            let allow_loopback = self.allow_loopback_ext_fetch;
+            let (dir, packed) = await_staging_step(
+                link,
+                req_id,
+                0,
+                staging_beat,
+                tokio::task::spawn_blocking(move || {
+                    crate::ext::fetch_and_build_remote_ext(&spec, &cache_root, allow_loopback)
+                }),
+            )
+            .await???;
+            let dummy = Recipe {
+                product: Product::Sequence,
+                device: self.cohort.device,
+                width: 64,
+                height: 64,
+                percentage: 100,
+                samples: 1,
+            };
+            let manifest = Manifest::from_output_bytes(packed.bytes.as_slice(), dummy)?;
+            let manifest_descriptor = manifest.encode()?;
+            let mut seen = HashSet::new();
+            let mut offset = 0usize;
+            for chunk in &manifest.chunks {
+                let end = offset
+                    .checked_add(chunk.len as usize)
+                    .context("extension chunk offset overflow")?;
+                let slice = packed
+                    .bytes
+                    .get(offset..end)
+                    .context("extension chunk offset out of bounds")?;
+                if seen.insert(*chunk) {
+                    self.cache.put_staged(chunk, slice).await?;
+                }
+                offset = end;
+            }
+            ensure!(
+                offset == packed.bytes.len(),
+                "extension manifest length mismatch"
+            );
+            if !self.pinned_exts.lock().await.contains_key(&packed.blake3) {
+                let chunks = unique_chunks(&manifest.chunks);
+                for chunk in &chunks {
+                    self.cache.pin(chunk).await?;
+                }
+                self.pinned_exts.lock().await.insert(packed.blake3, chunks);
+            }
+            await_staging_step(link, req_id, 1, staging_beat, self.cache.sync()).await??;
+            self.swarm.set_pinned_ext(packed.blake3, &manifest.chunks);
+            self.pending_offer_exts
+                .lock()
+                .await
+                .entry(offer)
+                .or_default()
+                .push(StagedExt {
+                    id: packed.id.clone(),
+                    blake3: packed.blake3,
+                    dir,
+                    manifest,
+                    bundle: Some(packed.clone()),
+                });
+            link.send(Message::ExtReady {
+                req_id,
+                id: packed.id.clone(),
+                version: packed.version.clone(),
+                target: packed.target.clone(),
+                blake3: packed.blake3,
+                len: packed.bytes.len() as u64,
+                manifest_descriptor,
+            })
+            .await?;
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if link.conn.close_reason().is_some() {
+                    Err(err)
+                } else {
+                    self.send_ext_failed(link, req_id, offer, &err).await?;
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_ext_stage(
+        &self,
+        link: &Link,
+        run: Id,
+        req_id: Id,
+        offer: Id,
+        id: String,
+        blake3: Hash,
+        len: u64,
+        manifest_descriptor: Vec<u8>,
+    ) -> Result<()> {
+        let staging_beat = self.staging_heartbeat_interval();
+        let started = tokio::time::Instant::now();
+        let result: Result<u64> = async {
+            let manifest = Manifest::decode(&manifest_descriptor)?;
+            ensure!(
+                manifest.bsg1_ocio().is_none() && manifest.len == len,
+                "invalid extension manifest"
+            );
+            if let Some(dir) = crate::ext::find_cached_ext_dir(&self.spool, &id, &blake3) {
+                self.pending_offer_exts
+                    .lock()
+                    .await
+                    .entry(offer)
+                    .or_default()
+                    .push(StagedExt {
+                        id,
+                        blake3,
+                        dir,
+                        manifest,
+                        bundle: None,
+                    });
+                return Ok(0);
+            }
+            let mut unique_index =
+                std::collections::HashMap::<crate::manifest::Chunk, usize>::new();
+            let mut unique_chunks: Vec<crate::manifest::Chunk> = Vec::new();
+            let mut unique: Vec<(u32, crate::manifest::Chunk, Vec<usize>)> = Vec::new();
+            let mut offset_cursor = 0u64;
+            for (i, &chunk) in manifest.chunks.iter().enumerate() {
+                let offset = usize::try_from(offset_cursor)
+                    .context("extension offset exceeds address space")?;
+                if let Some(&slot) = unique_index.get(&chunk) {
+                    unique[slot].2.push(offset);
+                } else {
+                    let slot = unique.len();
+                    unique_index.insert(chunk, slot);
+                    unique_chunks.push(chunk);
+                    unique.push((i as u32, chunk, vec![offset]));
+                }
+                offset_cursor = offset_cursor
+                    .checked_add(u64::from(chunk.len))
+                    .context("manifest offset overflow")?;
+            }
+            ensure!(offset_cursor == len, "manifest length mismatch");
+            let mut buf = vec![
+                0u8;
+                usize::try_from(len).context("extension length exceeds address space")?
+            ];
+            let mut misses = Vec::new();
+            for (index, chunk, offsets) in unique {
+                if let Some((bytes, _)) = self.cache.get_staged(&chunk).await? {
+                    scatter_chunk(&mut buf, &offsets, &bytes)?;
+                } else {
+                    misses.push((index, chunk, offsets));
+                }
+            }
+            let mut peer_bytes = 0u64;
+            if !misses.is_empty() {
+                let sessions: Vec<Arc<crate::swarm::Session>> = self
+                    .swarm
+                    .seed_sessions_for_run(run)
+                    .into_iter()
+                    .map(Arc::new)
+                    .collect();
+                ensure!(
+                    !sessions.is_empty(),
+                    "extension '{id}': SeedFailure (no P2P seed session installed)"
+                );
+                let mut pending = misses;
+                let mut tasks = tokio::task::JoinSet::new();
+                let ep = self.endpoint.clone();
+                let net = self.net;
+                let mut beat = tokio::time::interval(staging_beat);
+                beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                beat.tick().await;
+                loop {
+                    while tasks.len() < MAX_P2P_IN_FLIGHT
+                        && let Some((index, chunk, offsets)) = pending.pop()
+                    {
+                        let session = sessions
+                            .iter()
+                            .find(|s| s.has_leaf(&chunk.blake3) && !s.primary(&chunk))
+                            .or_else(|| sessions.iter().find(|s| s.has_leaf(&chunk.blake3)))
+                            .cloned()
+                            .with_context(|| {
+                                format!(
+                                    "extension '{id}': SeedFailure (no P2P seed session has a leaf)"
+                                )
+                            })?;
+                        let ep = ep.clone();
+                        tasks.spawn(async move {
+                            let fetched = session.fetch(&ep, net, chunk).await;
+                            (index, chunk, offsets, fetched)
+                        });
+                    }
+                    if tasks.is_empty() {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = link.conn.closed() => bail!("home closed during extension staging"),
+                        _ = beat.tick() => {
+                            link.send(Message::Progress {
+                                attempt: req_id,
+                                stage: 0,
+                                ordinal: 0,
+                                elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
+                            })
+                            .await?;
+                        }
+                        done = tasks.join_next() => {
+                            let Some(joined) = done else { break };
+                            let (index, chunk, offsets, fetched) =
+                                joined.context("extension seed task panicked")?;
+                            let bytes = match fetched {
+                                Ok((bytes, _source, _rtt_us)) => bytes,
+                                Err(reason) => bail!(
+                                    "extension '{id}': SeedFailure fetching chunk {index}: {}",
+                                    reason.name()
+                                ),
+                            };
+                            ensure!(
+                                bytes.len() == chunk.len as usize,
+                                "extension '{id}': fetched chunk length mismatch"
+                            );
+                            self.cache.put_staged(&chunk, &bytes).await?;
+                            scatter_chunk(&mut buf, &offsets, &bytes)?;
+                            peer_bytes += u64::from(chunk.len);
+                        }
+                    }
+                }
+            }
+            manifest.verify(&buf)?;
+            ensure!(
+                *blake3::hash(&buf).as_bytes() == blake3,
+                "extension '{id}' bundle BLAKE3 mismatch"
+            );
+            if !self.pinned_exts.lock().await.contains_key(&blake3) {
+                for chunk in &unique_chunks {
+                    self.cache.pin(chunk).await?;
+                }
+                self.pinned_exts
+                    .lock()
+                    .await
+                    .insert(blake3, unique_chunks);
+            }
+            await_staging_step(link, req_id, 1, staging_beat, self.cache.sync()).await??;
+            self.swarm.set_pinned_ext(blake3, &manifest.chunks);
+            let cache_root = self.spool.clone();
+            let parse_id = id.clone();
+            let (dir, parsed) = await_staging_step(
+                link,
+                req_id,
+                1,
+                staging_beat,
+                tokio::task::spawn_blocking(
+                    move || -> Result<(PathBuf, Arc<crate::ext::PackedBundle>)> {
+                        let parsed = crate::ext::parse_bundle(buf)?;
+                        ensure!(
+                            parsed.id == parse_id && parsed.blake3 == blake3,
+                            "extension '{parse_id}' bundle identity mismatch"
+                        );
+                        let dir = crate::ext::unpack_and_cache(
+                            &cache_root,
+                            &parse_id,
+                            blake3,
+                            parsed.bytes.as_slice(),
+                        )?;
+                        Ok((dir, Arc::new(parsed)))
+                    },
+                ),
+            )
+            .await???;
+            self.status.lock().unwrap().peer_bytes += peer_bytes;
+            self.pending_offer_exts
+                .lock()
+                .await
+                .entry(offer)
+                .or_default()
+                .push(StagedExt {
+                    id,
+                    blake3,
+                    dir,
+                    manifest,
+                    bundle: Some(parsed),
+                });
+            Ok(peer_bytes)
+        }
+        .await;
+        match result {
+            Ok(peer_bytes) => {
+                link.send(Message::ExtStaged {
+                    req_id,
+                    blake3,
+                    peer_bytes,
+                })
+                .await?;
+                Ok(())
+            }
+            Err(err) => {
+                if link.conn.close_reason().is_some() {
+                    Err(err)
+                } else {
+                    self.send_ext_failed(link, req_id, offer, &err).await?;
+                    Ok(())
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn stage(
         &self,
@@ -1260,6 +1693,12 @@ impl<R: Renderer> Worker<R> {
         home_has_input: bool,
     ) -> Result<Option<Work>> {
         let offer = scope.offer;
+        let pre_staged_exts = {
+            let mut pending = self.pending_offer_exts.lock().await;
+            let staged = pending.remove(&offer).unwrap_or_default();
+            pending.clear();
+            staged
+        };
         self.status.lock().unwrap().refusal = None;
         let Ok(free) = fs2::available_space(&self.spool) else {
             self.status.lock().unwrap().refusal = Some(json!({"reason":"cache_unavailable"}));
@@ -1537,7 +1976,6 @@ impl<R: Renderer> Worker<R> {
             IoError(String),
         }
 
-        const MAX_P2P_IN_FLIGHT: usize = 8;
         let (p2p_tx, mut p2p_rx) = tokio::sync::mpsc::channel::<P2pEvent>(MAX_P2P_IN_FLIGHT);
         let p2p_cancel = CancellationToken::new();
         let p2p_task = if let Some(session) = swarm.clone()
@@ -2413,7 +2851,7 @@ impl<R: Renderer> Worker<R> {
             })
             .await?;
         }
-        let ext_dirs = if native.is_none() {
+        let mut ext_dirs = if native.is_none() {
             let staged_path = path.to_path_buf();
             let cache_root = self.spool.clone();
             #[cfg(test)]
@@ -2455,6 +2893,11 @@ impl<R: Renderer> Worker<R> {
         } else {
             Vec::new()
         };
+        for ext in pre_staged_exts {
+            if !ext_dirs.contains(&ext.dir) {
+                ext_dirs.push(ext.dir);
+            }
+        }
         let mut status = self.status.lock().unwrap();
         status.input += traffic.input;
         status.peer_bytes += peer_bytes;
@@ -2881,6 +3324,12 @@ impl<R: Renderer> Worker<R> {
         staging_beat: Duration,
         started: tokio::time::Instant,
     ) -> Result<StagedRemoteInput> {
+        let pre_staged_exts = {
+            let mut pending = self.pending_offer_exts.lock().await;
+            let staged = pending.remove(&offer).unwrap_or_default();
+            pending.clear();
+            staged
+        };
         let mut traffic = Traffic::default();
         let scope = Scope {
             run,
@@ -2962,6 +3411,102 @@ impl<R: Renderer> Worker<R> {
                 misses.push((index, chunk, Arc::new(offsets)));
             }
         }
+        let mut peer_bytes = 0u64;
+        let seed_sessions: Vec<Arc<crate::swarm::Session>> = self
+            .swarm
+            .seed_sessions_for_run(run)
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        if !misses.is_empty() && !seed_sessions.is_empty() {
+            let mut pending = Vec::new();
+            let mut home_misses = Vec::new();
+            for item in misses {
+                let chunk = item.1;
+                if seed_sessions.iter().any(|s| s.has_leaf(&chunk.blake3)) {
+                    pending.push(item);
+                } else {
+                    home_misses.push(item);
+                }
+            }
+            let mut tasks = tokio::task::JoinSet::new();
+            let ep = self.endpoint.clone();
+            let net = self.net;
+            let mut beat = tokio::time::interval(staging_beat);
+            beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            beat.tick().await;
+            loop {
+                while tasks.len() < MAX_P2P_IN_FLIGHT
+                    && let Some((index, chunk, offsets)) = pending.pop()
+                {
+                    let session = seed_sessions
+                        .iter()
+                        .find(|s| s.has_leaf(&chunk.blake3) && !s.primary(&chunk))
+                        .or_else(|| seed_sessions.iter().find(|s| s.has_leaf(&chunk.blake3)))
+                        .cloned()
+                        .context("remote run P2P seed session missing chunk leaf")?;
+                    let ep = ep.clone();
+                    tasks.spawn(async move {
+                        let fetched = session.fetch(&ep, net, chunk).await;
+                        (index, chunk, offsets, session, fetched)
+                    });
+                }
+                if tasks.is_empty() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = link.conn.closed() => bail!("home closed during remote run staging"),
+                    _ = beat.tick() => {
+                        if last_beat.elapsed() >= staging_beat {
+                            link.send(Message::Progress {
+                                attempt: offer,
+                                stage: 0,
+                                ordinal: 0,
+                                elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
+                            })
+                            .await?;
+                            last_beat = tokio::time::Instant::now();
+                        }
+                    }
+                    done = tasks.join_next() => {
+                        let Some(joined) = done else { break };
+                        let (index, chunk, offsets, session, fetched) =
+                            joined.context("remote run seed task panicked")?;
+                        match fetched {
+                            Ok((bytes, source, rtt_us)) => {
+                                self.cache.put_staged(&chunk, &bytes).await?;
+                                let w = writer.clone();
+                                let o = offsets;
+                                tokio::task::spawn_blocking(move || w.write_offsets(&o, &bytes))
+                                    .await??;
+                                self.swarm.publish_chunk(run, chunk);
+                                session.publish(chunk);
+                                peer_bytes += u64::from(chunk.len);
+                                link.send(Message::Seeded {
+                                    offer,
+                                    source,
+                                    index,
+                                    rtt_us,
+                                })
+                                .await?;
+                            }
+                            Err(reason) => {
+                                link.send(Message::SeedFallback {
+                                    offer,
+                                    index,
+                                    reason,
+                                })
+                                .await?;
+                                home_misses.push((index, chunk, offsets));
+                            }
+                        }
+                    }
+                }
+            }
+            misses = home_misses;
+        }
         let mut pos = 0usize;
         while pos < misses.len() {
             ensure!(
@@ -3031,9 +3576,24 @@ impl<R: Renderer> Worker<R> {
         )
         .await???;
         await_staging_step(link, offer, 0, staging_beat, self.cache.sync()).await??;
+        if peer_bytes > 0 {
+            self.status.lock().unwrap().peer_bytes += peer_bytes;
+            link.send(Message::PeerBytes {
+                offer,
+                bytes: peer_bytes,
+            })
+            .await?;
+        }
+        link.send(Message::Progress {
+            attempt: offer,
+            stage: 1,
+            ordinal: 0,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        })
+        .await?;
         let staged_path = path.to_path_buf();
         let cache_root = self.spool.clone();
-        let (ext_dirs, ext_bundles) = await_staging_step(
+        let (mut ext_dirs, mut ext_bundles) = await_staging_step(
             link,
             offer,
             1,
@@ -3043,6 +3603,75 @@ impl<R: Renderer> Worker<R> {
             }),
         )
         .await???;
+        for staged in pre_staged_exts {
+            let StagedExt {
+                id,
+                blake3,
+                dir,
+                manifest,
+                bundle,
+            } = staged;
+            if !ext_dirs.contains(&dir) {
+                ext_dirs.push(dir.clone());
+            }
+            let bundle = if let Some(bundle) = bundle {
+                bundle
+            } else {
+                let reassembled = async {
+                    let len = usize::try_from(manifest.len)
+                        .context("extension length exceeds address space")?;
+                    let mut bytes = vec![0u8; len];
+                    let mut offset = 0usize;
+                    for chunk in &manifest.chunks {
+                        let Some((data, _)) = self.cache.get_staged(chunk).await? else {
+                            bail!("extension '{id}' chunk missing from cache");
+                        };
+                        let end = offset
+                            .checked_add(data.len())
+                            .context("extension chunk offset overflow")?;
+                        let slot = bytes
+                            .get_mut(offset..end)
+                            .context("extension chunk offset out of bounds")?;
+                        slot.copy_from_slice(&data);
+                        offset = end;
+                    }
+                    ensure!(offset == len, "extension '{id}' manifest length mismatch");
+                    let parsed = crate::ext::parse_bundle(bytes)?;
+                    ensure!(
+                        parsed.id == id && parsed.blake3 == blake3,
+                        "cached extension '{id}' bundle identity mismatch"
+                    );
+                    Ok::<_, anyhow::Error>(Arc::new(parsed))
+                }
+                .await;
+                match reassembled {
+                    Ok(bundle) => bundle,
+                    Err(_) => {
+                        let packed = await_staging_step(
+                            link,
+                            offer,
+                            1,
+                            staging_beat,
+                            tokio::task::spawn_blocking(move || {
+                                crate::ext::pack_binary_dir(
+                                    &dir,
+                                    &crate::ext::host_target_triple(),
+                                    true,
+                                )
+                            }),
+                        )
+                        .await???;
+                        Arc::new(packed)
+                    }
+                }
+            };
+            if !ext_bundles
+                .iter()
+                .any(|b| b.id == bundle.id && b.blake3 == bundle.blake3)
+            {
+                ext_bundles.push(bundle);
+            }
+        }
         Ok(StagedRemoteInput {
             path,
             ext_dirs,
@@ -6474,6 +7103,28 @@ enum MeshRenderResult {
     Yielded,
 }
 
+fn unique_chunks(chunks: &[crate::manifest::Chunk]) -> Vec<crate::manifest::Chunk> {
+    let mut seen = HashSet::new();
+    chunks.iter().copied().filter(|c| seen.insert(*c)).collect()
+}
+
+fn scatter_chunk(buf: &mut [u8], offsets: &[usize], bytes: &[u8]) -> Result<()> {
+    for &offset in offsets {
+        let end = offset
+            .checked_add(bytes.len())
+            .context("extension chunk offset overflow")?;
+        let slot = buf
+            .get_mut(offset..end)
+            .context("extension chunk offset out of bounds")?;
+        ensure!(
+            slot.len() == bytes.len(),
+            "extension chunk length mismatch"
+        );
+        slot.copy_from_slice(bytes);
+    }
+    Ok(())
+}
+
 async fn send_failed_diagnostic(link: &Link, offer: Id, detail: &str) -> Result<()> {
     let max_bytes = crate::wire::MAX_CONTROL_FRAME.saturating_sub(1024);
     let bounded = if detail.len() > max_bytes {
@@ -6657,9 +7308,9 @@ mod tests {
     #[test]
     fn cold_runtime_can_exhaust_disk_even_when_scene_fits() {
         let (scene, free, runtime) = (200 << 20, 1024 << 20, 900 << 20);
-        assert!(capacity(scene, None, free, 0, crate::store::DEFAULT_BUDGET).is_none());
+        assert!(capacity(scene, None, free, 0, 32 << 30).is_none());
         let (quota, required, available) =
-            capacity(scene, None, free, runtime, crate::store::DEFAULT_BUDGET).unwrap();
+            capacity(scene, None, free, runtime, 32 << 30).unwrap();
         assert!(!quota && required >= 1300 << 20 && available == free);
     }
 
@@ -6667,7 +7318,7 @@ mod tests {
     fn quota_and_filesystem_are_distinct_byte_limits() {
         let size = 2_801_826_229;
         let (quota, required, available) =
-            capacity(size, None, 500, 0, crate::store::DEFAULT_BUDGET).unwrap();
+            capacity(size, None, 500, 0, 32 << 30).unwrap();
         assert!(!quota);
         let copies = if cfg!(any(windows, target_os = "macos")) {
             3
@@ -6686,10 +7337,10 @@ mod tests {
                 Some(size - 1),
                 u64::MAX,
                 0,
-                crate::store::DEFAULT_BUDGET
+                32 << 30
             ),
             Some((true, size, size - 1))
         );
-        assert!(capacity(size, Some(size), required, 0, crate::store::DEFAULT_BUDGET).is_none());
+        assert!(capacity(size, Some(size), required, 0, 32 << 30).is_none());
     }
 }

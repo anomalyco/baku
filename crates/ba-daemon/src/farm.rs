@@ -169,6 +169,7 @@ struct Policy {
     device: Option<String>,
     max_scene_bytes: Option<u64>,
     cache_budget_gb: Option<u64>,
+    cluster_id: Option<String>,
 }
 
 impl Policy {
@@ -190,9 +191,19 @@ impl Policy {
                 (1..=2048).contains(&gb),
                 "farm cache budget must be 1..=2048 GiB"
             );
-            config.budget = gb << 30;
+            config.budget = Some(gb << 30);
         }
         Ok(config)
+    }
+
+    fn locality(&self) -> Result<Option<ba_farm::Locality>> {
+        let raw = std::env::var(ba_farm::locality::ENV_CLUSTER_ID)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .or_else(|| self.cluster_id.clone());
+        raw.as_deref()
+            .map(ba_farm::Locality::parse)
+            .transpose()
     }
 
     fn load(dir: &Path) -> Result<Self> {
@@ -709,7 +720,7 @@ async fn bind_worker(
     #[cfg(not(windows))]
     let runtime_bytes = 0;
     let device = launcher.device;
-    Ok(Worker::bind_with_cache(
+    let mut worker = Worker::bind_with_cache(
         trust,
         policy.network(),
         cache,
@@ -719,7 +730,11 @@ async fn bind_worker(
     )
     .await?
     .with_runtime_bytes(runtime_bytes)
-    .with_scene_quota(policy.max_scene_bytes))
+    .with_scene_quota(policy.max_scene_bytes);
+    if let Some(locality) = policy.locality()? {
+        worker = worker.with_locality(locality);
+    }
+    Ok(worker)
 }
 
 // Once the last grant is revoked, stop advertising the retiring broker
@@ -1569,8 +1584,9 @@ pub fn entry_with_args(args: &[String]) -> Result<()> {
 #[test]
 fn worker_cache_budget_has_a_bounded_environment_override() -> Result<()> {
     let policy: Policy = serde_json::from_str(r#"{"cache_budget_gb":7}"#)?;
-    assert_eq!(policy.cache_config(None)?.budget, 7 << 30);
-    assert_eq!(policy.cache_config(Some("15".into()))?.budget, 15 << 30);
+    assert_eq!(policy.cache_config(None)?.budget, Some(7 << 30));
+    assert_eq!(policy.cache_config(Some("15".into()))?.budget, Some(15 << 30));
+    assert_eq!(Policy::default().cache_config(None)?.budget, None);
     for invalid in ["", "-1", "0", "2049", "1.5"] {
         assert!(policy.cache_config(Some(invalid.into())).is_err());
     }

@@ -3,25 +3,31 @@
 use crate::{
     CancellationToken, Hash, Id, Unit,
     broker::{
-        Bundle, Cohort, Home, Peer, PeerLink, PullSceneEvent, RemoteRunEvent, SceneBacking,
-        SelectedRemoteOp, SelectedRemotePull, SelectedRemoteRun, State,
+        Bundle, CachedRemoteExt, Cohort, Home, Peer, PeerLink, PullSceneEvent,
+        RemoteExtEntry, RemoteExtFailure, RemoteRunEvent, SceneBacking, SelectedRemoteOp,
+        SelectedRemotePull, SelectedRemoteRun, State,
     },
     endpoint::{ALPN, Network},
     leases::{Lease, Owner},
     link::{BEAT, HEARTBEAT_MS, HELLO, Hello, LEASE_MS, Link},
-    manifest::Manifest,
+    locality::{Locality, SourceTier, source_tier},
+    manifest::{Chunk, Manifest},
     random,
     transfer::{Expected, Scope, Traffic},
     wire::{Kind, Message, Reason},
 };
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{
-    EndpointAddr, EndpointId,
+    EndpointAddr, EndpointId, SecretKey,
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler, Router},
 };
 use iroh_tickets::{Ticket, endpoint::EndpointTicket};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{io::AsyncWriteExt, time::timeout};
 
 #[cfg(feature = "test-hooks")]
@@ -235,10 +241,176 @@ struct Offer {
     scope: Scope,
     bundle: Arc<Bundle>,
     ext_bundles: Vec<Arc<crate::ext::PackedBundle>>,
+    remote_ext_specs: Vec<crate::ext::RemoteExtSpec>,
     cancel: CancellationToken,
     owner: Owner,
     peer: EndpointId,
     profile: Hash,
+}
+
+type ExtBuildResult = std::result::Result<CachedRemoteExt, RemoteExtFailure>;
+type RemoteExtWatch = tokio::sync::watch::Receiver<Option<ExtBuildResult>>;
+type RemoteExtWatchTx = tokio::sync::watch::Sender<Option<ExtBuildResult>>;
+type RemoteExtSeeder = (
+    EndpointId,
+    Owner,
+    EndpointAddr,
+    crate::link::LinkGrantSender,
+);
+type InputSeederPlan = Vec<(
+    EndpointId,
+    Owner,
+    EndpointAddr,
+    crate::link::LinkGrantSender,
+    Vec<Chunk>,
+)>;
+
+enum ExtEnsureOutcome {
+    Ok,
+    Rejected(String),
+    Cancelled,
+}
+
+enum ExtStageEnd {
+    Staged { blake3: Hash, peer_bytes: u64 },
+    Failed(String),
+    Cancelled,
+}
+
+struct ExtBuildGuard {
+    home: Home,
+    key: Hash,
+    peer: EndpointId,
+    owner: Owner,
+    tx: RemoteExtWatchTx,
+    completed: bool,
+}
+
+impl Drop for ExtBuildGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        {
+            let mut s = self.home.lock();
+            let mine = matches!(
+                s.remote_exts.get(&self.key),
+                Some(RemoteExtEntry::Building {
+                    builder,
+                    builder_owner,
+                    ..
+                }) if *builder == self.peer && *builder_owner == self.owner
+            );
+            if mine {
+                s.remote_exts.remove(&self.key);
+            }
+        }
+        self.home.0.changed.notify_waiters();
+        let _ = self.tx.send(Some(Err(RemoteExtFailure {
+            message: "extension builder disconnected".into(),
+            retryable: true,
+        })));
+    }
+}
+
+struct InflightInputGuard {
+    home: Home,
+    run: Id,
+    entries: Vec<(Hash, Arc<tokio::sync::Notify>)>,
+    active: bool,
+}
+
+struct ExtClusterPullGuard {
+    home: Home,
+    key: Hash,
+    cluster_id: String,
+    puller: EndpointId,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for ExtClusterPullGuard {
+    fn drop(&mut self) {
+        {
+            let mut s = self.home.lock();
+            let key = (self.key, self.cluster_id.clone());
+            if s.inflight_ext_cluster_pulls
+                .get(&key)
+                .is_some_and(|(puller, _)| *puller == self.puller)
+            {
+                s.inflight_ext_cluster_pulls.remove(&key);
+            }
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+fn sync_swarm_localities(s: &mut State, run: Id) {
+    let peers = &s.peers;
+    let runs = &mut s.runs;
+    let Some(run) = runs.get_mut(&run) else {
+        return;
+    };
+    let localities: Vec<(Owner, Locality)> = run
+        .swarm
+        .participants
+        .iter()
+        .filter_map(|(&owner, addr)| {
+            peers
+                .get(&addr.id)
+                .map(|p| (owner, p.locality.clone()))
+        })
+        .collect();
+    for (owner, loc) in localities {
+        run.swarm.set_locality(owner, loc);
+    }
+}
+
+impl InflightInputGuard {
+    fn release(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        {
+            let mut s = self.home.lock();
+            for (hash, _) in &self.entries {
+                let empty = if let Some(entries) = s.inflight_input_chunks.get_mut(hash) {
+                    entries.retain(|(rid, _, _, _)| *rid != self.run);
+                    entries.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    s.inflight_input_chunks.remove(hash);
+                }
+            }
+        }
+        let mut notified: Vec<&Arc<tokio::sync::Notify>> = Vec::new();
+        for (_, notify) in &self.entries {
+            if !notified.iter().any(|n| Arc::ptr_eq(*n, notify)) {
+                notify.notify_waiters();
+                notified.push(notify);
+            }
+        }
+        self.home.0.changed.notify_waiters();
+    }
+}
+
+impl Drop for InflightInputGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum DrivePrepare {
+    Wait(std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>),
+    Ready {
+        seeder_plan: InputSeederPlan,
+        peer_addr: Option<EndpointAddr>,
+        secret: SecretKey,
+        inflight: Vec<(Hash, Arc<tokio::sync::Notify>)>,
+    },
 }
 
 impl Home {
@@ -495,6 +667,12 @@ impl Home {
         let mut preserved_hostname = hostname;
         let mut preserved_label = label;
         let mut preserved_ext_caps = ext_caps;
+        let mut preserved_locality = if cloud.is_some() {
+            Locality::default_cloud()
+        } else {
+            Locality::lan()
+        };
+        s.forget_remote_ext_peer(peer);
         if let Some(old) = s.peers.remove(&peer) {
             let old_owner = if old.state == "reconnecting" {
                 old.reconnecting_owner.unwrap_or(old.owner)
@@ -519,6 +697,9 @@ impl Home {
                 preserved_input = old.input;
                 preserved_last_scene = old.last_scene;
                 preserved_peer_bytes = old.peer_bytes;
+                if old.cloud.is_some() == cloud.is_some() {
+                    preserved_locality.clone_from(&old.locality);
+                }
                 if preserved_ext_caps.target.is_empty() {
                     preserved_ext_caps = old.ext_caps;
                 }
@@ -572,6 +753,7 @@ impl Home {
                 ext_caps: preserved_ext_caps,
                 meter: Default::default(),
                 cloud,
+                locality: preserved_locality,
                 hostname: preserved_hostname,
                 label: preserved_label,
                 owner,
@@ -585,6 +767,7 @@ impl Home {
                 last_scene: preserved_last_scene,
                 route: preserved_route,
                 grant_sender: None,
+                cached_chunks: Default::default(),
                 peer_bytes: preserved_peer_bytes,
                 relay_peer,
                 outbox_frames: 0,
@@ -662,6 +845,7 @@ impl Home {
                             }
                         }
                     }
+                    sync_swarm_localities(&mut s, id);
                 }
             }
             let r = &s.runs[&id];
@@ -701,30 +885,35 @@ impl Home {
                     && !self.exact(cohort, r.spec.recipe.device)
                     && r.spec.calibration != ba_protocol::farm::Calibration::Off
             };
-            let ext_bundles = if r.bundle.is_remote() && r.ext_bundles.is_empty() {
-                Vec::new()
+            let (ext_bundles, remote_ext_specs) = if r.bundle.is_remote()
+                && r.ext_bundles.is_empty()
+                && r.remote_ext_specs.is_empty()
+            {
+                (Vec::new(), Vec::new())
             } else if r.bundle.manifest.bsg1_ocio().is_none()
                 && !r.spec.extensions.bake_actors
                 && !r.spec.extensions.required.is_empty()
             {
-                if let Some(cached) = r.ext_bundles.get(&peer) {
-                    cached.clone()
+                if r.ext_bundles.contains_key(&peer) {
+                    (
+                        r.ext_bundles[&peer].clone(),
+                        r.remote_ext_specs.get(&peer).cloned().unwrap_or_default(),
+                    )
                 } else {
                     let opts = self.ext_resolve_options(&r.spec.extensions.sources);
                     let peer_caps = [lane.ext_caps.clone()];
-                    match crate::ext::resolve_for_targets(
+                    match crate::ext::resolve_plan_for_targets(
                         &r.spec.extensions.required,
                         &peer_caps,
                         &opts,
                     ) {
                         Ok(mut list) => {
-                            let resolved = list.pop().unwrap_or_default();
-                            s.runs
-                                .get_mut(&id)
-                                .expect("active run")
-                                .ext_bundles
-                                .insert(peer, resolved.clone());
-                            resolved
+                            let plan = list.pop().unwrap_or_default();
+                            let run = s.runs.get_mut(&id).expect("active run");
+                            run.ext_bundles.insert(peer, plan.local_bundles.clone());
+                            run.remote_ext_specs
+                                .insert(peer, plan.remote_specs.clone());
+                            (plan.local_bundles, plan.remote_specs)
                         }
                         Err(err) => {
                             let run = s.runs.get_mut(&id).expect("active run");
@@ -741,8 +930,22 @@ impl Home {
                     }
                 }
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
+            if !remote_ext_specs.is_empty()
+                && !crate::broker::peer_metered(&s.peers[&peer].conn)
+            {
+                let run = s.runs.get_mut(&id).expect("active run");
+                run.declined.insert(owner.peer);
+                run.refusal.get_or_insert_with(|| {
+                    serde_json::json!({
+                        "reason": "missing_extension",
+                        "worker": peer.to_string(),
+                        "detail": "URL extension fetch requires METERED_ALPN worker",
+                    })
+                });
+                continue;
+            }
             let r = &s.runs[&id];
             let lane = &s.peers[&peer];
             let mut offer = Offer {
@@ -761,6 +964,7 @@ impl Home {
                 },
                 bundle: r.bundle.for_device(cohort.device)?,
                 ext_bundles,
+                remote_ext_specs,
                 cancel: r.cancel.clone(),
                 owner,
                 peer,
@@ -791,6 +995,7 @@ impl Home {
                 }
                 s.runs.get_mut(&id).unwrap().swarm.join(owner, route);
             }
+            sync_swarm_localities(&mut s, id);
             s.remember_lane(id, peer);
             {
                 let p = s.peers.get_mut(&peer).context("fenced")?;
@@ -805,6 +1010,647 @@ impl Home {
             return Ok(Some(offer));
         }
         Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ensure_remote_exts_for_peer(
+        &self,
+        link: &mut Link,
+        peer: EndpointId,
+        owner: Owner,
+        offer: Id,
+        render_run: Option<Id>,
+        specs: &[crate::ext::RemoteExtSpec],
+        cancel: &CancellationToken,
+    ) -> Result<ExtEnsureOutcome> {
+        #[allow(clippy::large_enum_variant)]
+        enum ExtAction {
+            Stage(CachedRemoteExt),
+            Wait(RemoteExtWatch),
+            Build(RemoteExtWatchTx),
+            WaitDc,
+        }
+        #[allow(clippy::large_enum_variant)]
+        enum ExtStagePrep {
+            Wait(std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>),
+            Ready {
+                candidates: Vec<(SourceTier, RemoteExtSeeder)>,
+                peer_addr: EndpointAddr,
+                secret: SecretKey,
+                cluster_guard: Option<ExtClusterPullGuard>,
+            },
+        }
+        #[allow(clippy::large_enum_variant)]
+        enum ExtFetchEnd {
+            Ready(CachedRemoteExt),
+            Rejected(String),
+            Cancelled,
+        }
+        #[allow(clippy::large_enum_variant)]
+        enum PruneAction {
+            Stage(CachedRemoteExt),
+            Wait(RemoteExtWatch),
+            Empty,
+        }
+        for spec in specs {
+            if link.conn.alpn() != crate::wire::METERED_ALPN {
+                return Ok(ExtEnsureOutcome::Rejected(
+                    "URL extension fetch requires METERED_ALPN worker".to_owned(),
+                ));
+            }
+            let key = crate::ext::canonical_remote_ext_key(spec);
+            let mut waited_for_dc = false;
+            'resolve: loop {
+                let action = {
+                    let mut s = self.lock();
+                    let peer_loc = s
+                        .peers
+                        .get(&peer)
+                        .map(|p| p.locality.clone())
+                        .unwrap_or_default();
+                    let live_seeders: Vec<(EndpointId, Owner)> = s
+                        .peers
+                        .iter()
+                        .filter(|(_, p)| p.conn.open() && p.grant_sender.is_some())
+                        .map(|(id, p)| (*id, p.owner))
+                        .collect();
+                    let pre = match s.remote_exts.get_mut(&key) {
+                        Some(RemoteExtEntry::Ready(cached)) => {
+                            cached
+                                .seeders
+                                .retain(|sid, sowner| live_seeders.contains(&(*sid, *sowner)));
+                            if cached.seeders.is_empty() {
+                                PruneAction::Empty
+                            } else {
+                                PruneAction::Stage(cached.clone())
+                            }
+                        }
+                        Some(RemoteExtEntry::Building { rx, .. }) => {
+                            PruneAction::Wait(rx.clone())
+                        }
+                        None => PruneAction::Empty,
+                    };
+                    let prefer_remote_builder = matches!(&pre, PruneAction::Empty)
+                        && peer_loc.is_lan()
+                        && !waited_for_dc
+                        && render_run.is_some()
+                        && s.peers.iter().any(|(sid, p)| {
+                            *sid != peer
+                                && p.conn.open()
+                                && crate::broker::peer_metered(&p.conn)
+                                && p.locality.is_remote()
+                                && p.ext_caps.target == spec.target
+                                && p.ext_caps.has_blood
+                                && matches!(p.state, "idle" | "staging")
+                        });
+                    if prefer_remote_builder {
+                        waited_for_dc = true;
+                        s.remote_exts.remove(&key);
+                        ExtAction::WaitDc
+                    } else {
+                        match pre {
+                            PruneAction::Stage(cached) => ExtAction::Stage(cached),
+                            PruneAction::Wait(rx) => ExtAction::Wait(rx),
+                            PruneAction::Empty => {
+                                s.remote_exts.remove(&key);
+                                let (tx, rx) =
+                                    tokio::sync::watch::channel::<Option<ExtBuildResult>>(None);
+                                s.remote_exts.insert(
+                                    key,
+                                    RemoteExtEntry::Building {
+                                        builder: peer,
+                                        builder_owner: owner,
+                                        rx,
+                                    },
+                                );
+                                self.0.changed.notify_waiters();
+                                ExtAction::Build(tx)
+                            }
+                        }
+                    }
+                };
+                match action {
+                    ExtAction::WaitDc => {
+                        let changed = self.0.changed.notified();
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                return Ok(ExtEnsureOutcome::Cancelled);
+                            }
+                            _ = link.conn.closed() => bail!("disconnected"),
+                            _ = timeout(Duration::from_millis(200), changed) => {}
+                        }
+                        continue 'resolve;
+                    }
+                    ExtAction::Wait(mut rx) => {
+                        'wait: loop {
+                            let current = rx.borrow().clone();
+                            match current {
+                                Some(Ok(_)) => break 'wait,
+                                Some(Err(f)) if f.retryable => break 'wait,
+                                Some(Err(f)) => {
+                                    return Ok(ExtEnsureOutcome::Rejected(f.message));
+                                }
+                                None => {}
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {
+                                    return Ok(ExtEnsureOutcome::Cancelled);
+                                }
+                                _ = link.conn.closed() => bail!("disconnected"),
+                                res = rx.changed() => {
+                                    if res.is_err() {
+                                        break 'wait;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ExtAction::Build(tx) => {
+                        let mut guard = ExtBuildGuard {
+                            home: self.clone(),
+                            key,
+                            peer,
+                            owner,
+                            tx,
+                            completed: false,
+                        };
+                        let spec_bytes = crate::ext::encode_remote_ext_spec(spec)?;
+                        let req_id = random();
+                        link.send(Message::ExtFetch {
+                            req_id,
+                            offer,
+                            spec: spec_bytes,
+                        })
+                        .await?;
+                        let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                        let fetch_progress = progress.clone();
+                        let work = async {
+                            loop {
+                                let message = tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => {
+                                        return Ok::<_, anyhow::Error>(ExtFetchEnd::Cancelled);
+                                    }
+                                    msg = link.recv() => msg?.1,
+                                };
+                                fetch_progress
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                match message {
+                                    Message::Progress { attempt, .. } if attempt == req_id => {}
+                                    Message::ExtReady {
+                                        req_id: r,
+                                        id,
+                                        version,
+                                        target,
+                                        blake3,
+                                        len,
+                                        manifest_descriptor,
+                                    } if r == req_id => {
+                                        ensure!(id == spec.id, "remote extension id mismatch");
+                                        ensure!(len > 0, "empty remote extension bundle");
+                                        let manifest = Manifest::decode(&manifest_descriptor)?;
+                                        ensure!(
+                                            manifest.len == len,
+                                            "remote extension manifest length mismatch"
+                                        );
+                                        ensure!(
+                                            manifest.bsg1_ocio().is_none(),
+                                            "remote extension manifest has native OCIO"
+                                        );
+                                        let cached = CachedRemoteExt {
+                                            id,
+                                            version,
+                                            target,
+                                            blake3,
+                                            len,
+                                            manifest,
+                                            manifest_descriptor,
+                                            seeders: BTreeMap::from([(peer, owner)]),
+                                        };
+                                        return Ok(ExtFetchEnd::Ready(cached));
+                                    }
+                                    Message::FailedDiagnostic {
+                                        attempt,
+                                        reason,
+                                        diagnostic,
+                                    } if attempt == req_id => {
+                                        let detail = diagnostic.detail();
+                                        let text = if detail.is_empty() {
+                                            format!("remote worker failed: {reason:?}")
+                                        } else {
+                                            detail
+                                        };
+                                        return Ok(ExtFetchEnd::Rejected(text));
+                                    }
+                                    Message::Failed { attempt, reason } if attempt == req_id => {
+                                        return Ok(ExtFetchEnd::Rejected(format!(
+                                            "remote extension fetch failed: {reason:?}"
+                                        )));
+                                    }
+                                    other => {
+                                        bail!("unexpected message during ExtFetch: {other:?}");
+                                    }
+                                }
+                            }
+                        };
+                        let end = transfer_with_progress(
+                            work,
+                            &progress,
+                            |_| Ok(()),
+                            STAGING_IDLE,
+                        )
+                        .await?;
+                        match end {
+                            ExtFetchEnd::Cancelled => {
+                                return Ok(ExtEnsureOutcome::Cancelled);
+                            }
+                            ExtFetchEnd::Rejected(msg) => {
+                                {
+                                    let mut s = self.lock();
+                                    let mine = matches!(
+                                        s.remote_exts.get(&key),
+                                        Some(RemoteExtEntry::Building {
+                                            builder,
+                                            builder_owner,
+                                            ..
+                                        }) if *builder == peer && *builder_owner == owner
+                                    );
+                                    if mine {
+                                        s.remote_exts.remove(&key);
+                                    }
+                                }
+                                guard.completed = true;
+                                let _ = guard.tx.send(Some(Err(RemoteExtFailure {
+                                    message: msg.clone(),
+                                    retryable: false,
+                                })));
+                                self.0.changed.notify_waiters();
+                                return Ok(ExtEnsureOutcome::Rejected(msg));
+                            }
+                            ExtFetchEnd::Ready(cached) => {
+                                {
+                                    let mut s = self.lock();
+                                    s.remote_exts
+                                        .insert(key, RemoteExtEntry::Ready(cached.clone()));
+                                    if let Some(p) =
+                                        s.peers.get_mut(&peer).filter(|p| p.owner == owner)
+                                    {
+                                        for chunk in &cached.manifest.chunks {
+                                            p.cached_chunks.insert(chunk.blake3);
+                                        }
+                                    }
+                                }
+                                guard.completed = true;
+                                let _ = guard.tx.send(Some(Ok(cached)));
+                                self.0.changed.notify_waiters();
+                                break 'resolve;
+                            }
+                        }
+                    }
+                    ExtAction::Stage(cached) => {
+                        if cached.seeders.get(&peer) == Some(&owner) {
+                            let req_id = random();
+                            let seed_run = random();
+                            link.send(Message::ExtStage {
+                                run: seed_run,
+                                req_id,
+                                offer,
+                                id: cached.id.clone(),
+                                blake3: cached.blake3,
+                                len: cached.len,
+                                manifest_descriptor: cached.manifest_descriptor.clone(),
+                            })
+                            .await?;
+                            match await_ext_stage(link, req_id, cancel).await? {
+                                ExtStageEnd::Staged { blake3, peer_bytes } => {
+                                    ensure!(
+                                        blake3 == cached.blake3,
+                                        "remote extension staging hash mismatch for {} {} ({})",
+                                        cached.id,
+                                        cached.version,
+                                        cached.target
+                                    );
+                                    self.record_ext_staged(
+                                        key,
+                                        peer,
+                                        peer,
+                                        owner,
+                                        &cached,
+                                        render_run,
+                                        peer_bytes,
+                                    );
+                                    break 'resolve;
+                                }
+                                ExtStageEnd::Cancelled => {
+                                    return Ok(ExtEnsureOutcome::Cancelled);
+                                }
+                                ExtStageEnd::Failed(_) => {
+                                    let mut s = self.lock();
+                                    s.drop_remote_ext_seeder(key, peer, owner);
+                                    drop(s);
+                                    self.0.changed.notify_waiters();
+                                    continue 'resolve;
+                                }
+                            }
+                        }
+                        let prep = {
+                            let mut s = self.lock();
+                            let peer_ok = s
+                                .peers
+                                .get(&peer)
+                                .is_some_and(|p| p.owner == owner && p.conn.open());
+                            if !peer_ok {
+                                bail!("fenced");
+                            }
+                            let peer_loc = s
+                                .peers
+                                .get(&peer)
+                                .map(|p| p.locality.clone())
+                                .unwrap_or_default();
+                            let mut candidates: Vec<(SourceTier, RemoteExtSeeder)> = Vec::new();
+                            let mut drop_seeders: Vec<(EndpointId, Owner)> = Vec::new();
+                            for (&sid, &sowner) in &cached.seeders {
+                                if sid == peer {
+                                    continue;
+                                }
+                                let Some(p) = s.peers.get(&sid) else {
+                                    drop_seeders.push((sid, sowner));
+                                    continue;
+                                };
+                                if p.owner != sowner
+                                    || !p.conn.open()
+                                    || p.grant_sender.is_none()
+                                {
+                                    drop_seeders.push((sid, sowner));
+                                    continue;
+                                }
+                                let Some(route) =
+                                    effective_peer_route(sid, &p.route, &p.conn)
+                                else {
+                                    drop_seeders.push((sid, sowner));
+                                    continue;
+                                };
+                                let Some(sender) = p.grant_sender.clone() else {
+                                    drop_seeders.push((sid, sowner));
+                                    continue;
+                                };
+                                let tier = source_tier(&peer_loc, &p.locality);
+                                candidates.push((tier, (sid, sowner, route, sender)));
+                            }
+                            candidates.sort_by_key(|(tier, candidate)| (*tier, candidate.0));
+                            let has_same_cluster = candidates
+                                .iter()
+                                .any(|(tier, _)| matches!(tier, SourceTier::SameCluster));
+                            let Some(peer_addr) = s
+                                .peers
+                                .get(&peer)
+                                .filter(|p| p.owner == owner)
+                                .and_then(|p| effective_peer_route(peer, &p.route, &p.conn))
+                            else {
+                                return Ok(ExtEnsureOutcome::Rejected(
+                                    "worker has no route for P2P extension transfer"
+                                        .to_owned(),
+                                ));
+                            };
+                            for (_, (sid, _, route, _)) in &candidates {
+                                if let Some(p) = s.peers.get_mut(sid) {
+                                    p.route = Some(route.clone());
+                                }
+                            }
+                            if let Some(p) = s.peers.get_mut(&peer) {
+                                p.route = Some(peer_addr.clone());
+                            }
+                            for (sid, sowner) in drop_seeders {
+                                s.drop_remote_ext_seeder(key, sid, sowner);
+                            }
+                            let secret = s.trust.key();
+                            let wait = if !has_same_cluster
+                                && let Some((puller, notify)) = s
+                                    .inflight_ext_cluster_pulls
+                                    .get(&(key, peer_loc.cluster_id.clone()))
+                                && *puller != peer
+                                && s.peers.get(puller).is_some_and(|p| p.conn.open())
+                            {
+                                let mut fut = Box::pin(notify.clone().notified_owned());
+                                fut.as_mut().enable();
+                                Some(fut)
+                            } else {
+                                None
+                            };
+                            if let Some(fut) = wait {
+                                ExtStagePrep::Wait(fut)
+                            } else {
+                                let cluster_guard = if has_same_cluster {
+                                    None
+                                } else {
+                                    let notify = Arc::new(tokio::sync::Notify::new());
+                                    s.inflight_ext_cluster_pulls.insert(
+                                        (key, peer_loc.cluster_id.clone()),
+                                        (peer, notify.clone()),
+                                    );
+                                    Some(ExtClusterPullGuard {
+                                        home: self.clone(),
+                                        key,
+                                        cluster_id: peer_loc.cluster_id.clone(),
+                                        puller: peer,
+                                        notify,
+                                    })
+                                };
+                                ExtStagePrep::Ready {
+                                    candidates,
+                                    peer_addr,
+                                    secret,
+                                    cluster_guard,
+                                }
+                            }
+                        };
+                        let (candidates, peer_addr, secret, _cluster_guard) = match prep {
+                            ExtStagePrep::Wait(mut fut) => {
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => {
+                                        return Ok(ExtEnsureOutcome::Cancelled);
+                                    }
+                                    _ = link.conn.closed() => bail!("disconnected"),
+                                    _ = &mut fut => {}
+                                }
+                                continue 'resolve;
+                            }
+                            ExtStagePrep::Ready {
+                                candidates,
+                                peer_addr,
+                                secret,
+                                cluster_guard,
+                            } => (candidates, peer_addr, secret, cluster_guard),
+                        };
+                        if candidates.is_empty() {
+                            let mut s = self.lock();
+                            let remove = s.remote_exts.get(&key).is_some_and(|entry| match entry {
+                                RemoteExtEntry::Ready(entry) => entry.seeders.is_empty(),
+                                _ => false,
+                            });
+                            if remove {
+                                s.remote_exts.remove(&key);
+                            }
+                            drop(s);
+                            self.0.changed.notify_waiters();
+                            continue 'resolve;
+                        }
+                        let mut attempted = false;
+                        let mut last_err: Option<String> = None;
+                        let mut staged = false;
+                        for (_, (sid, sowner, saddr, ssender)) in candidates {
+                            let seed_run = random();
+                            let Some((grant, chunks_bytes, scope)) =
+                                crate::swarm::sign_seed_chunks_grant(
+                                    seed_run,
+                                    &[
+                                        (saddr, sowner.epoch),
+                                        (peer_addr.clone(), owner.epoch),
+                                    ],
+                                    &cached.manifest.chunks,
+                                    sid,
+                                    &secret,
+                                )?
+                            else {
+                                let mut s = self.lock();
+                                s.drop_remote_ext_seeder(key, sid, sowner);
+                                continue;
+                            };
+                            let relay = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                            let Ok(r_seeder) = ssender.grant_seed_chunks(
+                                seed_run,
+                                grant.clone(),
+                                chunks_bytes.clone(),
+                                relay.clone(),
+                                scope.clone(),
+                            ) else {
+                                let mut s = self.lock();
+                                s.drop_remote_ext_seeder(key, sid, sowner);
+                                continue;
+                            };
+                            let r_peer =
+                                link.grant_seed_chunks(seed_run, grant, chunks_bytes, relay, scope)?;
+                            let req_id = random();
+                            link.send(Message::ExtStage {
+                                run: seed_run,
+                                req_id,
+                                offer,
+                                id: cached.id.clone(),
+                                blake3: cached.blake3,
+                                len: cached.len,
+                                manifest_descriptor: cached.manifest_descriptor.clone(),
+                            })
+                            .await?;
+                            attempted = true;
+                            match await_ext_stage(link, req_id, cancel).await? {
+                                ExtStageEnd::Cancelled => {
+                                    drop(r_peer);
+                                    drop(r_seeder);
+                                    return Ok(ExtEnsureOutcome::Cancelled);
+                                }
+                                ExtStageEnd::Staged { blake3, peer_bytes } => {
+                                    ensure!(
+                                        blake3 == cached.blake3,
+                                        "remote extension staging hash mismatch for {} {} ({})",
+                                        cached.id,
+                                        cached.version,
+                                        cached.target
+                                    );
+                                    self.record_ext_staged(
+                                        key,
+                                        sid,
+                                        peer,
+                                        owner,
+                                        &cached,
+                                        render_run,
+                                        peer_bytes,
+                                    );
+                                    drop(r_peer);
+                                    drop(r_seeder);
+                                    staged = true;
+                                    break;
+                                }
+                                ExtStageEnd::Failed(msg) => {
+                                    {
+                                        let mut s = self.lock();
+                                        s.drop_remote_ext_seeder(key, sid, sowner);
+                                    }
+                                    self.0.changed.notify_waiters();
+                                    last_err = Some(msg);
+                                    drop(r_peer);
+                                    drop(r_seeder);
+                                }
+                            }
+                        }
+                        if staged {
+                            break 'resolve;
+                        }
+                        if attempted {
+                            let mut s = self.lock();
+                            let empty = match s.remote_exts.get(&key) {
+                                Some(RemoteExtEntry::Ready(entry)) => entry.seeders.is_empty(),
+                                _ => true,
+                            };
+                            if empty {
+                                if matches!(
+                                    s.remote_exts.get(&key),
+                                    Some(RemoteExtEntry::Ready(_))
+                                ) {
+                                    s.remote_exts.remove(&key);
+                                }
+                                drop(s);
+                                self.0.changed.notify_waiters();
+                                let message = match last_err {
+                                    Some(message) => message,
+                                    None => "remote extension seeding failed".to_owned(),
+                                };
+                                return Ok(ExtEnsureOutcome::Rejected(message));
+                            }
+                            drop(s);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(ExtEnsureOutcome::Ok)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_ext_staged(
+        &self,
+        key: Hash,
+        source: EndpointId,
+        peer: EndpointId,
+        owner: Owner,
+        cached: &CachedRemoteExt,
+        render_run: Option<Id>,
+        peer_bytes: u64,
+    ) {
+        {
+            let mut s = self.lock();
+            if let Some(RemoteExtEntry::Ready(entry)) = s.remote_exts.get_mut(&key) {
+                entry.seeders.insert(peer, owner);
+            }
+            if let Some(p) = s.peers.get_mut(&peer).filter(|p| p.owner == owner) {
+                p.peer_bytes += peer_bytes;
+                for chunk in &cached.manifest.chunks {
+                    p.cached_chunks.insert(chunk.blake3);
+                }
+            }
+            self.record_p2p_edge(&mut s, *source.as_bytes(), *peer.as_bytes(), peer_bytes);
+            if let Some(rid) = render_run
+                && let Some(r) = s.runs.get_mut(&rid)
+            {
+                r.peer_bytes += peer_bytes;
+            }
+        }
+        self.0
+            .pod_to_pod_bytes
+            .fetch_add(peer_bytes, std::sync::atomic::Ordering::Relaxed);
+        self.0.changed.notify_waiters();
     }
 
     async fn conversation(&self, link: &mut Link, owner: Owner, cohort: Cohort) -> Result<()> {
@@ -849,6 +1695,48 @@ impl Home {
             if ready == Some(true)
                 && let Some(mut offer) = self.select(peer, owner, cohort)?
             {
+                if !offer.remote_ext_specs.is_empty() {
+                    let outcome = self
+                        .ensure_remote_exts_for_peer(
+                            link,
+                            peer,
+                            owner,
+                            offer.scope.offer,
+                            Some(offer.scope.run),
+                            &offer.remote_ext_specs,
+                            &offer.cancel,
+                        )
+                        .await?;
+                    match outcome {
+                        ExtEnsureOutcome::Ok => {}
+                        ExtEnsureOutcome::Rejected(msg) => {
+                            self.release(&offer, Reason::Failed, None);
+                            {
+                                let mut s = self.lock();
+                                if let Some(r) = s.runs.get_mut(&offer.scope.run) {
+                                    r.declined.insert(owner.peer);
+                                    r.refusal = Some(serde_json::json!({
+                                        "reason": "missing_extension",
+                                        "worker": peer.to_string(),
+                                        "detail": msg,
+                                    }));
+                                }
+                                if let Some(p) =
+                                    s.peers.get_mut(&peer).filter(|p| p.owner == owner)
+                                {
+                                    p.state = "idle";
+                                    p.meter.run = None;
+                                    p.reason = None;
+                                    p.refusal = None;
+                                }
+                            }
+                            self.0.changed.notify_waiters();
+                            ready = Some(true);
+                            continue;
+                        }
+                        ExtEnsureOutcome::Cancelled => return Ok(()),
+                    }
+                }
                 let cancelled = offer.cancel.clone();
                 let stopped = tokio::select! {
                     biased;
@@ -1007,6 +1895,22 @@ impl Home {
                         })
                         .await?;
                     }
+                    continue;
+                }
+                Message::Locality { cluster_id } => {
+                    let loc = Locality::parse(&cluster_id)?;
+                    {
+                        let mut s = self.lock();
+                        if let Some(p) = s.peers.get_mut(&peer).filter(|p| p.owner == owner) {
+                            p.locality.clone_from(&loc);
+                        }
+                        for r in s.runs.values_mut() {
+                            if r.swarm.participants.contains_key(&owner) {
+                                r.swarm.set_locality(owner, loc.clone());
+                            }
+                        }
+                    }
+                    self.0.changed.notify_waiters();
                     continue;
                 }
                 Message::Ready {
@@ -1943,6 +2847,17 @@ impl Home {
                 a,
             )
         };
+        let home_seeded_mixed = !run.bundle.is_remote()
+            && run
+                .swarm
+                .participants
+                .values()
+                .any(|a| s.peers.get(&a.id).is_some_and(|p| p.locality.is_remote()));
+        let producer_reachable = |a: &EndpointAddr| {
+            reachable(a)
+                && (!home_seeded_mixed
+                    || s.peers.get(&a.id).is_some_and(|p| p.locality.is_remote()))
+        };
         let remote_producer = run
             .bundle
             .remote_seeders()
@@ -1959,7 +2874,7 @@ impl Home {
                 .participants
                 .values()
                 .find(|a| {
-                    reachable(a)
+                    producer_reachable(a)
                         && s.peers
                             .get(&a.id)
                             .is_some_and(|p| p.last_scene == Some(o.source))
@@ -1972,10 +2887,11 @@ impl Home {
                     .iter()
                     .filter(|stager| **stager != o.owner)
                     .filter_map(|stager| run.swarm.participants.get(stager))
-                    .find(|a| reachable(a))
+                    .find(|a| producer_reachable(a))
                     .map(|a| a.id)
             });
         let key = s.trust.key();
+        sync_swarm_localities(&mut s, o.scope.run);
         let run = s.runs.get_mut(&o.scope.run).unwrap();
         let granted = run.swarm.send(
             link,
@@ -2328,6 +3244,7 @@ impl Home {
                         })
                     };
                     let key = s.trust.key();
+                    sync_swarm_localities(&mut s, o.scope.run);
                     if let Some(run_mut) = s.runs.get_mut(&o.scope.run) {
                         let _ = run_mut.swarm.send(
                             link,
@@ -2413,6 +3330,7 @@ impl Home {
                             seeded += len;
                             let mut s = self.lock();
                             self.authorize(&s, o)?;
+                            self.record_p2p_edge(&mut s, source, o.owner.peer, len);
                             let plan = &mut s.runs.get_mut(&o.scope.run).unwrap().swarm;
                             let relayed = plan
                                 .scope
@@ -2872,6 +3790,10 @@ impl Home {
             bail!("remote-seeded bundle has no local bytes on home");
         }
         let data = o.bundle.leaf(kind, index)?;
+        let is_remote_peer = state
+            .peers
+            .get(&o.peer)
+            .is_some_and(|p| p.locality.is_remote());
         // Charge at the authorized handoff even if the worker disappears
         // before Prepared. All transports use this same accounting boundary.
         let run = state.runs.get_mut(&o.scope.run).context("closed")?;
@@ -2880,6 +3802,20 @@ impl Home {
             run.home_scene_bytes_sent += data.len() as u64;
             self.0
                 .home_bake_bytes_sent
+                .fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            if is_remote_peer {
+                self.0
+                    .home_cloud_bytes_sent
+                    .fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.0
+                    .home_lan_bytes_sent
+                    .fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if kind == Kind::Input && o.bundle.is_ext_payload_leaf(index) {
+            self.0
+                .home_ext_bytes_sent
                 .fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(data)
@@ -2925,6 +3861,9 @@ impl Home {
         // All projections of one source share the blend, indexes and
         // linked masters. Private samples are still priced per lease.
         p.last_scene = Some(o.source);
+        for chunk in &o.bundle.manifest.chunks {
+            p.cached_chunks.insert(chunk.blake3);
+        }
         Ok(())
     }
 
@@ -3082,6 +4021,7 @@ impl Home {
                     if let Some(p) = s.peers.get_mut(&o.peer) {
                         p.peer_bytes += len;
                     }
+                    self.record_p2p_edge(&mut s, source, o.owner.peer, len);
                     // A seeder may already have left. Never add a new identity
                     // on the strength of a worker-supplied observation.
                     if s.runs[&o.scope.run]
@@ -3503,6 +4443,7 @@ impl Home {
             offer,
             bundle,
             spec: _spec,
+            remote_exts,
             tx,
             cancel,
         } = sel;
@@ -3512,6 +4453,39 @@ impl Home {
             let _ = tx.send(RemoteRunEvent::Failed("cancelled".to_owned()));
             return Ok(true);
         }
+        if !remote_exts.is_empty() {
+            match self
+                .ensure_remote_exts_for_peer(
+                    link,
+                    peer,
+                    owner,
+                    offer,
+                    None,
+                    &remote_exts,
+                    &cancel,
+                )
+                .await?
+            {
+                ExtEnsureOutcome::Ok => {}
+                ExtEnsureOutcome::Rejected(msg) => {
+                    let _ = self.credit(peer, owner, Some(true));
+                    self.finish_remote_op(run);
+                    let _ = tx.send(RemoteRunEvent::Failed(msg));
+                    return Ok(true);
+                }
+                ExtEnsureOutcome::Cancelled => {
+                    self.finish_remote_op(run);
+                    let _ = tx.send(RemoteRunEvent::Failed("cancelled".to_owned()));
+                    bail!("cancelled during remote extension staging");
+                }
+            }
+        }
+        let peer_is_remote = self
+            .lock()
+            .peers
+            .get(&peer)
+            .map(|p| p.locality.is_remote())
+            .unwrap_or_default();
         let mut traffic = Traffic {
             #[cfg(feature = "test-hooks")]
             uplink: self.0.uplink.lock().unwrap().clone(),
@@ -3522,6 +4496,295 @@ impl Home {
         let logical_bytes = bundle.manifest.len;
         let work_cancel = cancel.clone();
         let mut uploaded_bytes = 0u64;
+        let mut unique_chunks: BTreeMap<Hash, Chunk> = BTreeMap::new();
+        for chunk in &bundle.manifest.chunks {
+            unique_chunks.entry(chunk.blake3).or_insert(*chunk);
+        }
+        let (seeder_plan, peer_addr, secret, mut inflight_guard) = loop {
+            let prepare = {
+                let mut s = self.lock();
+                let mut waiting: BTreeMap<Id, Arc<tokio::sync::Notify>> = BTreeMap::new();
+                let peer_loc = s
+                    .peers
+                    .get(&peer)
+                    .map(|p| p.locality.clone())
+                    .unwrap_or_default();
+                for hash in unique_chunks.keys() {
+                    let peer_has = s
+                        .peers
+                        .get(&peer)
+                        .is_some_and(|p| p.owner == owner && p.cached_chunks.contains(hash));
+                    if peer_has {
+                        continue;
+                    }
+                    let has_same_cluster = s.peers.iter().any(|(sid, p)| {
+                        *sid != peer
+                            && p.conn.open()
+                            && p.grant_sender.is_some()
+                            && p.locality.same_cluster(&peer_loc)
+                            && p.cached_chunks.contains(hash)
+                    });
+                    if has_same_cluster {
+                        continue;
+                    }
+                    let Some(entries) = s.inflight_input_chunks.get(hash) else {
+                        continue;
+                    };
+                    if let Some((uploader_run, _, _, notify)) = entries.iter().find(|entry| {
+                        entry.1 != peer
+                            && entry.2.same_cluster(&peer_loc)
+                            && s.peers
+                                .get(&entry.1)
+                                .is_some_and(|p| p.conn.open())
+                    }) {
+                        waiting
+                            .entry(*uploader_run)
+                            .or_insert_with(|| notify.clone());
+                        continue;
+                    }
+                    if !peer_loc.is_remote() {
+                        continue;
+                    }
+                    let has_any_remote = s.peers.iter().any(|(sid, p)| {
+                        *sid != peer
+                            && p.conn.open()
+                            && p.grant_sender.is_some()
+                            && p.locality.is_remote()
+                            && p.cached_chunks.contains(hash)
+                    });
+                    if has_any_remote {
+                        continue;
+                    }
+                    if let Some((uploader_run, _, _, notify)) =
+                        entries.iter().find(|entry| {
+                            entry.1 != peer
+                                && entry.2.is_remote()
+                                && s.peers
+                                    .get(&entry.1)
+                                    .is_some_and(|p| p.conn.open())
+                        })
+                    {
+                        waiting
+                            .entry(*uploader_run)
+                            .or_insert_with(|| notify.clone());
+                    }
+                }
+                if let Some(notify) = waiting.into_values().next() {
+                    let mut fut = Box::pin(notify.notified_owned());
+                    fut.as_mut().enable();
+                    DrivePrepare::Wait(fut)
+                } else {
+                    let peer_addr = s
+                        .peers
+                        .get(&peer)
+                        .filter(|p| p.owner == owner && p.conn.open())
+                        .and_then(|p| effective_peer_route(peer, &p.route, &p.conn));
+                    let mut remaining: BTreeMap<Hash, Chunk> = BTreeMap::new();
+                    for (hash, chunk) in &unique_chunks {
+                        let peer_has = s
+                            .peers
+                            .get(&peer)
+                            .is_some_and(|p| p.owner == owner && p.cached_chunks.contains(hash));
+                        if !peer_has {
+                            remaining.insert(*hash, *chunk);
+                        }
+                    }
+                    let mut seeder_plan = Vec::new();
+                    let mut cross_dc_hashes: Vec<Hash> = Vec::new();
+                    if let Some(peer_addr_ref) = peer_addr.as_ref() {
+                        let mut siblings: Vec<RemoteExtSeeder> = Vec::new();
+                        for (&sid, p) in &s.peers {
+                            if sid == peer
+                                || !p.conn.open()
+                                || !crate::broker::peer_metered(&p.conn)
+                            {
+                                continue;
+                            }
+                            let Some(sender) = p.grant_sender.clone() else {
+                                continue;
+                            };
+                            let Some(route) =
+                                effective_peer_route(sid, &p.route, &p.conn)
+                            else {
+                                continue;
+                            };
+                            siblings.push((sid, p.owner, route, sender));
+                        }
+                        for (sid, _, route, _) in &siblings {
+                            if let Some(p) = s.peers.get_mut(sid) {
+                                p.route = Some(route.clone());
+                            }
+                        }
+                        for pass in 0..2 {
+                            if pass == 1 && !peer_loc.is_remote() {
+                                break;
+                            }
+                            while !remaining.is_empty() {
+                                let mut best: Option<(EndpointId, Owner, usize)> = None;
+                                for (sid, sowner, _, _) in &siblings {
+                                    let Some(p) = s.peers.get(sid) else {
+                                        continue;
+                                    };
+                                    if p.owner != *sowner || !p.conn.open() {
+                                        continue;
+                                    }
+                                    let eligible = if pass == 0 {
+                                        p.locality.same_cluster(&peer_loc)
+                                    } else {
+                                        p.locality.is_remote()
+                                            && !p.locality.same_cluster(&peer_loc)
+                                    };
+                                    if !eligible {
+                                        continue;
+                                    }
+                                    let count = remaining
+                                        .keys()
+                                        .filter(|hash| p.cached_chunks.contains(*hash))
+                                        .count();
+                                    if count == 0 {
+                                        continue;
+                                    }
+                                    let better = match &best {
+                                        None => true,
+                                        Some((best_id, _, best_count)) => {
+                                            count > *best_count
+                                                || (count == *best_count && *sid < *best_id)
+                                        }
+                                    };
+                                    if better {
+                                        best = Some((*sid, *sowner, count));
+                                    }
+                                }
+                                let Some((best_id, best_owner, _)) = best else {
+                                    break;
+                                };
+                                let Some(sibling) =
+                                    siblings.iter().find(|entry| entry.0 == best_id)
+                                else {
+                                    break;
+                                };
+                                let matched_hashes: Vec<Hash> = remaining
+                                    .keys()
+                                    .filter(|hash| {
+                                        s.peers
+                                            .get(&best_id)
+                                            .is_some_and(|p| p.cached_chunks.contains(*hash))
+                                    })
+                                    .copied()
+                                    .collect();
+                                if pass == 1 {
+                                    cross_dc_hashes.extend(matched_hashes.iter().copied());
+                                }
+                                let matched_chunks: Vec<Chunk> = matched_hashes
+                                    .iter()
+                                    .filter_map(|hash| remaining.remove(hash))
+                                    .collect();
+                                seeder_plan.push((
+                                    best_id,
+                                    best_owner,
+                                    sibling.2.clone(),
+                                    sibling.3.clone(),
+                                    matched_chunks,
+                                ));
+                            }
+                        }
+                        if let Some(p) = s.peers.get_mut(&peer) {
+                            p.route = Some(peer_addr_ref.clone());
+                        }
+                    }
+                    let mut inflight = Vec::new();
+                    if !remaining.is_empty() || !cross_dc_hashes.is_empty() {
+                        let staging_done = Arc::new(tokio::sync::Notify::new());
+                        let entry = (run, peer, peer_loc.clone(), staging_done.clone());
+                        for hash in remaining
+                            .keys()
+                            .copied()
+                            .chain(cross_dc_hashes.iter().copied())
+                        {
+                            s.inflight_input_chunks
+                                .entry(hash)
+                                .or_default()
+                                .push(entry.clone());
+                            inflight.push((hash, staging_done.clone()));
+                        }
+                    }
+                    let secret = s.trust.key();
+                    DrivePrepare::Ready {
+                        seeder_plan,
+                        peer_addr,
+                        secret,
+                        inflight,
+                    }
+                }
+            };
+            match prepare {
+                DrivePrepare::Wait(mut fut) => {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            self.finish_remote_op(run);
+                            let _ = tx.send(RemoteRunEvent::Failed("cancelled".to_owned()));
+                            bail!("cancelled during remote input staging");
+                        }
+                        _ = link.conn.closed() => bail!("disconnected"),
+                        _ = &mut fut => {}
+                    }
+                }
+                DrivePrepare::Ready {
+                    seeder_plan,
+                    peer_addr,
+                    secret,
+                    inflight,
+                } => {
+                    break (
+                        seeder_plan,
+                        peer_addr,
+                        secret,
+                        InflightInputGuard {
+                            home: self.clone(),
+                            run,
+                            entries: inflight,
+                            active: true,
+                        },
+                    );
+                }
+            }
+        };
+        let mut seed_revokers = Vec::new();
+        if let Some(peer_addr) = peer_addr.as_ref() {
+            for (sid, sowner, saddr, ssender, matched_chunks) in &seeder_plan {
+                let Some((grant, chunks_bytes, scope)) = crate::swarm::sign_seed_chunks_grant(
+                    run,
+                    &[
+                        (saddr.clone(), sowner.epoch),
+                        (peer_addr.clone(), owner.epoch),
+                    ],
+                    matched_chunks,
+                    *sid,
+                    &secret,
+                )?
+                else {
+                    continue;
+                };
+                let relay = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                if let Ok(r_seeder) = ssender.grant_seed_chunks(
+                    run,
+                    grant.clone(),
+                    chunks_bytes.clone(),
+                    relay.clone(),
+                    scope.clone(),
+                ) && let Ok(r_peer) =
+                    link.grant_seed_chunks(run, grant, chunks_bytes, relay, scope)
+                {
+                    seed_revokers.push(r_seeder);
+                    seed_revokers.push(r_peer);
+                }
+            }
+        }
+        let mut staged_to_peer: Vec<Hash> = Vec::new();
+        let mut seeded_indices: BTreeSet<u32> = BTreeSet::new();
+        let mut peer_bytes_reported = false;
+        let mut input_synced = false;
         enum DriveEnd {
             Result(ba_protocol::farm::remote_run::RemoteRunResult),
             FailedDiagnostic(String),
@@ -3591,18 +4854,105 @@ impl Home {
                                         |index| {
                                             let data = bundle.leaf(kind, index)?;
                                             if kind == Kind::Input {
-                                                uploaded_bytes += data.len() as u64;
+                                                let sent = data.len() as u64;
+                                                uploaded_bytes += sent;
                                                 self.0
                                                     .remote_run_input_bytes_sent
                                                     .fetch_add(
-                                                        data.len() as u64,
+                                                        sent,
                                                         std::sync::atomic::Ordering::Relaxed,
                                                     );
+                                                if peer_is_remote {
+                                                    self.0.home_cloud_bytes_sent.fetch_add(
+                                                        sent,
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    );
+                                                } else {
+                                                    self.0.home_lan_bytes_sent.fetch_add(
+                                                        sent,
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    );
+                                                }
                                             }
                                             Ok((data, None))
                                         },
                                     )
                                     .await?;
+                                if kind == Kind::Input {
+                                    for &index in &indices {
+                                        let chunk = &bundle.manifest.chunks[index as usize];
+                                        staged_to_peer.push(chunk.blake3);
+                                        if bundle.is_ext_payload_leaf(index) {
+                                            self.0.home_ext_bytes_sent.fetch_add(
+                                                chunk.len as u64,
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            Message::Seeded {
+                                offer: o,
+                                source,
+                                index,
+                                rtt_us: _,
+                            } if o == offer => {
+                                ensure!(
+                                    (index as usize) < bundle.manifest.chunks.len()
+                                        && seeded_indices.insert(index),
+                                    "invalid remote run seed receipt"
+                                );
+                                let chunk = &bundle.manifest.chunks[index as usize];
+                                {
+                                    let mut s = self.lock();
+                                    self.record_p2p_edge(
+                                        &mut s,
+                                        source,
+                                        *peer.as_bytes(),
+                                        u64::from(chunk.len),
+                                    );
+                                }
+                                staged_to_peer.push(chunk.blake3);
+                            }
+                            Message::SeedFallback {
+                                offer: o,
+                                index,
+                                reason: _,
+                            } if o == offer => {
+                                ensure!(
+                                    (index as usize) < bundle.manifest.chunks.len(),
+                                    "invalid remote run seed fallback"
+                                );
+                                let blake3 = bundle.manifest.chunks[index as usize].blake3;
+                                let mut s = self.lock();
+                                for (sid, sowner, _, _, matched_chunks) in &seeder_plan {
+                                    if matched_chunks.iter().any(|c| c.blake3 == blake3)
+                                        && let Some(p) = s
+                                            .peers
+                                            .get_mut(sid)
+                                            .filter(|p| p.owner == *sowner)
+                                    {
+                                        p.cached_chunks.remove(&blake3);
+                                    }
+                                }
+                            }
+                            Message::PeerBytes { offer: o, bytes } if o == offer => {
+                                ensure!(
+                                    !peer_bytes_reported,
+                                    "duplicate remote run peer byte receipt"
+                                );
+                                peer_bytes_reported = true;
+                                self.0
+                                    .pod_to_pod_bytes
+                                    .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                                let mut s = self.lock();
+                                if let Some(p) = s
+                                    .peers
+                                    .get_mut(&peer)
+                                    .filter(|p| p.owner == owner)
+                                {
+                                    p.peer_bytes += bytes;
+                                }
                             }
                             Message::Progress {
                                 attempt,
@@ -3610,6 +4960,28 @@ impl Home {
                                 elapsed_ms,
                                 ..
                             } if attempt == offer => {
+                                if stage >= 1 && !input_synced {
+                                    input_synced = true;
+                                    {
+                                        let mut s = self.lock();
+                                        if let Some(p) = s
+                                            .peers
+                                            .get_mut(&peer)
+                                            .filter(|p| p.owner == owner)
+                                        {
+                                            for hash in staged_to_peer.drain(..) {
+                                                p.cached_chunks.insert(hash);
+                                            }
+                                            for chunk in &bundle.manifest.chunks {
+                                                p.cached_chunks.insert(chunk.blake3);
+                                            }
+                                        } else {
+                                            staged_to_peer.clear();
+                                        }
+                                    }
+                                    inflight_guard.release();
+                                    seed_revokers.clear();
+                                }
                                 let _ = tx.send(RemoteRunEvent::Progress {
                                     stage,
                                     uploaded_bytes,
@@ -3699,6 +5071,25 @@ impl Home {
                                         &result_bytes,
                                     )
                                     .map_err(anyhow::Error::msg)?;
+                                {
+                                    let mut s = self.lock();
+                                    if let Some(p) = s
+                                        .peers
+                                        .get_mut(&peer)
+                                        .filter(|p| p.owner == owner)
+                                    {
+                                        for hash in staged_to_peer.drain(..) {
+                                            p.cached_chunks.insert(hash);
+                                        }
+                                        for chunk in &bundle.manifest.chunks {
+                                            p.cached_chunks.insert(chunk.blake3);
+                                        }
+                                    } else {
+                                        staged_to_peer.clear();
+                                    }
+                                }
+                                inflight_guard.release();
+                                seed_revokers.clear();
                                 return Ok(DriveEnd::Result(result));
                             }
                             other => bail!("expected remote run message, got {other:?}"),
@@ -3708,6 +5099,8 @@ impl Home {
             }
         };
         let end = transfer_with_progress(work, &progress, |_| Ok(()), STAGING_IDLE).await?;
+        inflight_guard.release();
+        seed_revokers.clear();
         match end {
             DriveEnd::Result(result) => {
                 if let ba_protocol::farm::remote_run::RemoteRunResult::Ok(ref ok) = result {
@@ -4018,6 +5411,57 @@ const STAGING_IDLE: Duration = Duration::from_secs(180);
 /// Idle silence watchdog for a remote worker rendering a frame with zero
 /// `Message::Progress` heartbeats.
 const RENDER_IDLE: Duration = Duration::from_secs(600);
+
+async fn await_ext_stage(
+    link: &mut Link,
+    req_id: Id,
+    cancel: &CancellationToken,
+) -> Result<ExtStageEnd> {
+    let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let stage_progress = progress.clone();
+    let work = async {
+        loop {
+            let message = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Ok::<_, anyhow::Error>(ExtStageEnd::Cancelled);
+                }
+                msg = link.recv() => msg?.1,
+            };
+            stage_progress.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match message {
+                Message::Progress { attempt, .. } if attempt == req_id => {}
+                Message::ExtStaged {
+                    req_id: r,
+                    blake3,
+                    peer_bytes,
+                } if r == req_id => {
+                    return Ok(ExtStageEnd::Staged { blake3, peer_bytes });
+                }
+                Message::FailedDiagnostic {
+                    attempt,
+                    reason,
+                    diagnostic,
+                } if attempt == req_id => {
+                    let detail = diagnostic.detail();
+                    let text = if detail.is_empty() {
+                        format!("remote extension staging failed: {reason:?}")
+                    } else {
+                        detail
+                    };
+                    return Ok(ExtStageEnd::Failed(text));
+                }
+                Message::Failed { attempt, reason } if attempt == req_id => {
+                    return Ok(ExtStageEnd::Failed(format!(
+                        "remote extension staging failed: {reason:?}"
+                    )));
+                }
+                other => bail!("unexpected message during ExtStage: {other:?}"),
+            }
+        }
+    };
+    transfer_with_progress(work, &progress, |_| Ok(()), STAGING_IDLE).await
+}
 
 /// Run `work` while renewing leases on `BEAT`, failing only when `progress`
 /// stops advancing for a full `idle` window (zero wall-clock cap on active

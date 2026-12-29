@@ -778,7 +778,12 @@ Usage: ba run <program.blood | dir/ | -> [options] [-- key=val ...]
                              Compile & solve on a cloud pod, seed bakes pod-to-pod in the DC, return frames + CAS hashes
     --worker W | --remote-run  Compile & solve on a targeted or idle paired worker
     --pull-scene FILE.blend  Explicitly download the baked remote .blend (+ BASIM001) to Home
-    --ext-source ID=PATH|URL Share an extension bundle with the remote run (repeatable; or --bake-actors)
+    --ext-source ID=URL|PATH Share an extension source with the run (repeatable; or --bake-actors).
+                             Supports ID@TARGET=..., #sha256=64hex, #blake3=64hex, .baext, .tar.zst,
+                             .tar.gz, .tar, .git, and $BAKU_EXT_REGISTRY_URL. URL sources are fetched
+                             directly by one worker pod per target triple (0 bytes through Home), compiled
+                             natively on-pod via Blood when source-only, and fanned out P2P to sibling pods.
+                             Local extension dirs/assets upload once from Home and share via BLAKE3 P2P.
     --no-qa                  Omit inline QA from output
 
   Cloud-only in-DC build, bake & render (see `ba guide farm` for provider setup & options):
@@ -890,12 +895,31 @@ CLOUD & MIXED RENDERS (local CLI only)
     ba worker join --token --ephemeral                       # reads BAKU_JOIN_TOKEN or private stdin pipe
 
 AUTOMATIC SINGLE-UPLOAD + P2P EXTENSION SHARING
-  Scenes, caches, and required native v2 extensions upload once and distribute P2P across workers.
-  Saved .blend files carry self-describing extension provenance verified at farm preflight.
-    ba farm ext add ID --source PATH|URL [--target TRIPLE|source]
+  Scenes, caches, local extensions, and required native v2 extensions upload at most once from Home
+  and distribute P2P across workers. Saved .blend files carry self-describing extension provenance
+  verified at farm preflight.
+    ba farm ext add ID --source PATH|URL [--target TRIPLE|source] [--sha256 HEX] [--blake3 HEX]
     ba farm ext list
     ba farm ext rm ID [--target TRIPLE|source]
-  Per-run override: repeatable --ext-source ID=PATH|URL (or ID@TARGET=PATH|URL) on `ba farm up` / `ba render.sequence`.
+  URL extension sources (.baext, .tar.zst, .tar.gz, .tar, .git) are fetched directly by ONE worker
+  pod per target triple (0 bytes through Home), verified against optional #sha256=/--sha256 or
+  #blake3=/--blake3 (64 ASCII hex chars; --sha256/--blake3 require an http:// or https:// --source),
+  compiled natively with Blood on the pod when source-only, and fanned out pod-to-pod via P2P to all
+  sibling pods. $BAKU_EXT_REGISTRY_URL is also consulted for automatic resolution.
+  Per-run override: repeatable `ba run --cloud-only --ext-source <ID>=<URL|PATH>` (also on `ba farm up`
+  and `ba render.sequence`; supports `<ID>@<TARGET>=...`, `#sha256=<64hex>`, and `#blake3=<64hex>`).
+  Local --ext-source directories and shared project assets in `ba run --cloud-only` are chunked on
+  file boundaries and uploaded at most once from Home; subsequent or parallel shots on other pods
+  (including separate `--session s1` / `--session s2` sharing the default BAKU_RUNTIME_DIR Home
+  broker) pull cached BLAKE3 chunks pod-to-pod via P2P. Keep BAKU_RUNTIME_DIR shared (the default)
+  across `--session s1` and `--session s2` so they share the singleton Home broker, remote extension
+  cache, and pod-to-pod CAS pool.
+  Multi-cluster locality: set BAKU_CLUSTER_ID (e.g. lan, cloud:runpod:us-east, cloud:voyager:eu-west,
+  or BAKU_CLOUD_PROVIDER + BAKU_CLOUD_REGION) or "cluster_id" in farm-policy.json for hierarchical
+  fan-out (intra-cluster first, DC-to-DC via one gateway per cluster second, at most 1x upload from
+  Home's WAN). Dynamic CAS budget: workers size their chunk cache to min(70% of available disk,
+  disk - 4 GiB headroom) with no fixed 32 GiB cap; override with cache_budget_gb in farm-policy.json
+  or BAKU_FARM_CACHE_GB.
   --require-extensions (default) requires live native v2 extensions on workers; --bake-actors opts into baking evaluated actor geometry instead.
   BA_EXTENSIONS_DIR is read only when a session starts; start or restart a named session to load a different extension build.
 
