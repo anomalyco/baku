@@ -1436,6 +1436,21 @@ fn append_overlay_snow(
                     )
                     .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
                 }
+                let slot_ids = mesh.slots.clone();
+                for mat_id in slot_ids {
+                    let mat_name = engine_materials
+                        .iter()
+                        .find_map(|(name, &id)| (id == mat_id).then_some(name.as_str()))
+                        .unwrap_or("");
+                    if crate::snow::is_builtin_snow_material(mat_name) {
+                        continue;
+                    }
+                    if let Some(graph) = scene.materials.get_mut(&mat_id) {
+                        crate::snow::splice_snow_contact_shader(graph, mat_name)
+                            .map_err(|msg| (BaStatus::Engine, msg))?;
+                        crate::snow::rewrite_snow_contact_attr_labels(graph);
+                    }
+                }
                 added = true;
             }
         }

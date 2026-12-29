@@ -1916,6 +1916,724 @@ pub(crate) fn cling_material_graph() -> Result<MaterialGraph> {
     Ok(g)
 }
 
+/// Idempotency marker stored on the outer `ShaderNodeMixShader` label of any
+/// material wrapped by Baku's universal snow-contact shader.
+pub const SNOW_CONTACT_MARKER: &str = "baku_snow_contact";
+
+/// Returns `true` for built-in snow materials that already shade `snow_pack`,
+/// `snow_wet`, and `snow_stain` directly and must never be wrapped.
+pub fn is_builtin_snow_material(name: &str) -> bool {
+    const PREFIXES: [&str; 5] = [
+        snow_recipe::SNOW_MATERIAL,
+        snow_recipe::CLING_MATERIAL,
+        snow_recipe::FLAKE_MATERIAL,
+        "Snow.Powder",
+        "BA Snow",
+    ];
+    PREFIXES.iter().any(|&base| {
+        name == base
+            || name
+                .strip_prefix(base)
+                .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PrincipledDampPins {
+    pub base_color_mul: u32,
+    pub rough_mul: u32,
+    pub coat_max: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SnowContactPins {
+    pub outer_gate: u32,
+    pub frosted_mix: u32,
+    pub principled: Option<PrincipledDampPins>,
+    pub closure_damp: Option<u32>,
+}
+
+/// Append the universal snow-contact shading nodes into `g` and return the
+/// splice pins to connect against the existing surface root.
+///
+/// When `snow_pack == 0 && snow_wet == 0`, `outer_gate` receives `fac == 0.0`
+/// (from `max(pack, wet) > 0.0`) so the underlying closure is left untouched
+/// and the snow/AO branch is skipped.
+fn append_snow_contact_layer(
+    g: &mut MaterialGraph,
+    is_principled: bool,
+) -> Result<SnowContactPins> {
+    use ba_scene_graph::shader::Value::*;
+    use snow_recipe as r;
+
+    let map_range = |g: &mut MaterialGraph, range: [f32; 4]| -> Result<u32> {
+        let id = shader::add(g, "map_range")?;
+        shader::set(g, id, "from_min", F32(range[0]))?;
+        shader::set(g, id, "from_max", F32(range[1]))?;
+        shader::set(g, id, "to_min", F32(range[2]))?;
+        shader::set(g, id, "to_max", F32(range[3]))?;
+        shader::set(g, id, "clamp", Bool(true))?;
+        Ok(id)
+    };
+    let math2 = |g: &mut MaterialGraph, op: &str| -> Result<u32> {
+        let id = shader::add(g, "math")?;
+        shader::set(g, id, "math_type", Enum(op.into()))?;
+        Ok(id)
+    };
+    let vmath = |g: &mut MaterialGraph, op: &str| -> Result<u32> {
+        let id = shader::add(g, "vector_math")?;
+        shader::set(g, id, "math_type", Enum(op.into()))?;
+        Ok(id)
+    };
+    let attr = |g: &mut MaterialGraph, name: &str| -> Result<u32> {
+        let id = shader::add(g, "attribute")?;
+        shader::set(g, id, "attribute", Str(name.into()))?;
+        shader::set(g, id, "missing", F3([0.0, 0.0, 0.0]))?;
+        shader::set(g, id, "missing_alpha", F32(0.0))?;
+        Ok(id)
+    };
+    let noise3 = |g: &mut MaterialGraph, pos: u32, params: [f32; 3]| -> Result<u32> {
+        let id = shader::add(g, "noise_texture")?;
+        shader::set(g, id, "scale", F32(params[0]))?;
+        shader::set(g, id, "detail", F32(params[1]))?;
+        shader::set(g, id, "roughness", F32(params[2]))?;
+        shader::link(g, pos, "position", id, "vector")?;
+        Ok(id)
+    };
+
+    // Per-vertex contact attributes (strictly zero when absent).
+    let pack_attr = attr(g, "snow_pack")?;
+    let wet_attr = attr(g, "snow_wet")?;
+    let stain_attr = attr(g, "snow_stain")?;
+
+    let pack = map_range(g, [0.0, 1.0, 0.0, 1.0])?;
+    shader::link(g, pack_attr, "fac", pack, "value")?;
+    let wet = map_range(g, [0.0, 1.0, 0.0, 1.0])?;
+    shader::link(g, wet_attr, "fac", wet, "value")?;
+
+    // Exact zero-contact gate: 0.0 when snow_pack == 0 && snow_wet == 0.
+    let contact_any = math2(g, "maximum")?;
+    shader::link(g, pack, "result", contact_any, "value1")?;
+    shader::link(g, wet, "result", contact_any, "value2")?;
+    let contact_gate = math2(g, "greater_than")?;
+    shader::link(g, contact_any, "value", contact_gate, "value1")?;
+    shader::set(g, contact_gate, "value2", F32(0.0))?;
+
+    // Fail-safe stain guard: length(stain.color) == 0 forces 0 even if a
+    // backend defaults missing attribute alpha to 1.0.
+    let stain_len = vmath(g, "length")?;
+    shader::link(g, stain_attr, "color", stain_len, "vector1")?;
+    let stain_present = map_range(g, [0.005, 0.03, 0.0, 1.0])?;
+    shader::link(g, stain_len, "value", stain_present, "value")?;
+    let stain_safe = math2(g, "multiply")?;
+    shader::set(g, stain_safe, "use_clamp", Bool(true))?;
+    shader::link(g, stain_attr, "alpha", stain_safe, "value1")?;
+    shader::link(g, stain_present, "result", stain_safe, "value2")?;
+
+    // Wetness + subtle wicking halo around packed snow (0.0 when clean).
+    let wick = map_range(g, [0.0, 0.35, 0.0, 0.45])?;
+    shader::link(g, pack, "result", wick, "value")?;
+    let wet_eff = math2(g, "maximum")?;
+    shader::link(g, wet, "result", wet_eff, "value1")?;
+    shader::link(g, wick, "result", wet_eff, "value2")?;
+
+    // World-space multi-scale 3D noise + local AO cavity + upward-normal bias.
+    let geom = shader::add(g, "geometry")?;
+    let macro_noise = noise3(g, geom, [26.0, 4.0, 0.60])?;
+    let clod_noise = noise3(g, geom, r::CLOD_NOISE)?;
+    let fine_noise = noise3(g, geom, r::FINE_NOISE)?;
+
+    let macro_w = math2(g, "multiply")?;
+    shader::link(g, macro_noise, "fac", macro_w, "value1")?;
+    shader::set(g, macro_w, "value2", F32(0.65))?;
+    let fine_w = math2(g, "multiply")?;
+    shader::link(g, fine_noise, "fac", fine_w, "value1")?;
+    shader::set(g, fine_w, "value2", F32(0.35))?;
+    let patch_mix = math2(g, "add")?;
+    shader::link(g, macro_w, "value", patch_mix, "value1")?;
+    shader::link(g, fine_w, "value", patch_mix, "value2")?;
+    let patch_jitter = map_range(g, [0.25, 0.75, -0.28, 0.28])?;
+    shader::link(g, patch_mix, "value", patch_jitter, "value")?;
+
+    let ao = shader::add(g, "ambient_occlusion")?;
+    shader::set(g, ao, "distance", F32(0.04))?;
+    shader::set(g, ao, "samples", I32(4))?;
+    shader::set(g, ao, "only_local", Bool(true))?;
+    let cavity = map_range(g, [0.25, 0.95, 0.22, 0.0])?;
+    shader::link(g, ao, "ao", cavity, "value")?;
+
+    let up_dot = vmath(g, "dot_product")?;
+    shader::link(g, geom, "normal", up_dot, "vector1")?;
+    shader::set(g, up_dot, "vector2", F3([0.0, 0.0, 1.0]))?;
+    let up_bias = map_range(g, [-0.6, 0.8, -0.10, 0.14])?;
+    shader::link(g, up_dot, "value", up_bias, "value")?;
+
+    let bias_a = math2(g, "add")?;
+    shader::link(g, pack, "result", bias_a, "value1")?;
+    shader::link(g, patch_jitter, "result", bias_a, "value2")?;
+    let bias_b = math2(g, "add")?;
+    shader::link(g, cavity, "result", bias_b, "value1")?;
+    shader::link(g, up_bias, "result", bias_b, "value2")?;
+    let pack_biased = math2(g, "add")?;
+    shader::link(g, bias_a, "value", pack_biased, "value1")?;
+    shader::link(g, bias_b, "value", pack_biased, "value2")?;
+
+    let raw_mask = map_range(g, [0.24, 0.52, 0.0, 1.0])?;
+    shader::link(g, pack_biased, "value", raw_mask, "value")?;
+    // Envelope keeps snow_mask strictly 0 when snow_pack == 0 (even in creases).
+    let pack_env = map_range(g, [0.0, 0.12, 0.0, 1.0])?;
+    shader::link(g, pack, "result", pack_env, "value")?;
+    let snow_mask = math2(g, "multiply")?;
+    shader::link(g, raw_mask, "result", snow_mask, "value1")?;
+    shader::link(g, pack_env, "result", snow_mask, "value2")?;
+
+    // Bright matte granular packed snow matching Snow.Look's physical optics.
+    let c0 = r::TINT_COLORS[0];
+    let c2 = r::TINT_COLORS[2];
+    let snow_tint = shader::add(g, "mix")?;
+    shader::set(g, snow_tint, "mix_type", Enum("mix".into()))?;
+    shader::set(g, snow_tint, "use_clamp", Bool(true))?;
+    shader::set(g, snow_tint, "color1", F3([c0[0], c0[1], c0[2]]))?;
+    shader::set(g, snow_tint, "color2", F3([c2[0], c2[1], c2[2]]))?;
+    shader::link(g, pack, "result", snow_tint, "fac")?;
+
+    let snow_wet_fac = map_range(g, r::WET_STATE_RANGE)?;
+    shader::link(g, wet, "result", snow_wet_fac, "value")?;
+    let snow_wet_scale = map_range(g, [0.0, 1.0, 1.0, 0.78])?;
+    shader::link(g, snow_wet_fac, "result", snow_wet_scale, "value")?;
+    let snow_damp_col = vmath(g, "scale")?;
+    shader::link(g, snow_tint, "color", snow_damp_col, "vector1")?;
+    shader::link(g, snow_wet_scale, "result", snow_damp_col, "scale")?;
+
+    // Gate stain tint linearly with alpha so interpolated boundaries fade
+    // cleanly into white snow instead of dipping through a dark premul edge.
+    let stain_fac = map_range(g, [0.0, 0.85, 0.0, 0.95])?;
+    shader::link(g, stain_safe, "value", stain_fac, "value")?;
+    let snow_col = shader::add(g, "mix")?;
+    shader::set(g, snow_col, "mix_type", Enum("mix".into()))?;
+    shader::set(g, snow_col, "use_clamp", Bool(true))?;
+    shader::link(g, stain_fac, "result", snow_col, "fac")?;
+    shader::link(g, snow_damp_col, "vector", snow_col, "color1")?;
+    shader::link(g, stain_attr, "color", snow_col, "color2")?;
+
+    let snow_dry_rough = map_range(g, [0.0, 1.0, 0.89, 0.83])?;
+    shader::link(g, pack, "result", snow_dry_rough, "value")?;
+    let snow_wet_rough = map_range(g, [0.0, 1.0, 1.0, 0.68])?;
+    shader::link(g, snow_wet_fac, "result", snow_wet_rough, "value")?;
+    let snow_rough = math2(g, "multiply")?;
+    shader::link(g, snow_dry_rough, "result", snow_rough, "value1")?;
+    shader::link(g, snow_wet_rough, "result", snow_rough, "value2")?;
+
+    // Crisp clod + micro-grain bump (strengths strictly <= 1.0 for Cycles 5.3).
+    let b_clod = shader::add(g, "bump")?;
+    shader::set(g, b_clod, "strength", F32(0.45))?;
+    shader::set(g, b_clod, "distance", F32(r::CLOD_BUMP[2]))?;
+    shader::link(g, clod_noise, "fac", b_clod, "height")?;
+    let b_fine = shader::add(g, "bump")?;
+    shader::set(g, b_fine, "strength", F32(0.50))?;
+    shader::set(g, b_fine, "distance", F32(r::FINE_BUMP[2]))?;
+    shader::link(g, fine_noise, "fac", b_fine, "height")?;
+    shader::link(g, b_clod, "normal", b_fine, "normal")?;
+
+    // Dampen downy white sheen and dry-crystal sparkle when wet or stained,
+    // matching Snow.Look so pigmented snow stays rich instead of chalky/glittery.
+    let wet_or_stain = math2(g, "maximum")?;
+    shader::link(g, snow_wet_fac, "result", wet_or_stain, "value1")?;
+    shader::link(g, stain_safe, "value", wet_or_stain, "value2")?;
+    let sheen_w = map_range(g, [0.0, 0.6, 0.35, 0.04])?;
+    shader::link(g, wet_or_stain, "value", sheen_w, "value")?;
+
+    let snow_bsdf = shader::add(g, "principled_bsdf")?;
+    shader::set(g, snow_bsdf, "ior", F32(r::IOR))?;
+    shader::set(g, snow_bsdf, "coat_ior", F32(1.333))?;
+    shader::set(g, snow_bsdf, "specular_ior_level", F32(r::SPECULAR))?;
+    shader::set(g, snow_bsdf, "diffuse_roughness", F32(r::DIFFUSE_ROUGHNESS))?;
+    shader::link(g, sheen_w, "result", snow_bsdf, "sheen_weight")?;
+    shader::set(g, snow_bsdf, "sheen_roughness", F32(r::SHEEN_ROUGHNESS))?;
+    shader::set(g, snow_bsdf, "sheen_tint", F3(r::SHEEN_TINT))?;
+    shader::set(g, snow_bsdf, "subsurface_weight", F32(0.0))?;
+    shader::link(g, snow_col, "color", snow_bsdf, "base_color")?;
+    shader::link(g, snow_rough, "value", snow_bsdf, "roughness")?;
+    shader::link(g, b_fine, "normal", snow_bsdf, "normal")?;
+
+    // Sparse camera-ray-gated additive Voronoi ice-crystal sparkle (dry snow).
+    let cells = shader::add(g, "voronoi_texture")?;
+    shader::set(g, cells, "scale", F32(480.0))?;
+    shader::set(g, cells, "feature", Enum("f1".into()))?;
+    shader::link(g, geom, "position", cells, "vector")?;
+    let chance = shader::add(g, "separate_color")?;
+    shader::link(g, cells, "color", chance, "color")?;
+    let lit = map_range(
+        g,
+        [
+            1.0 - r::SPARKLE,
+            1.0 - r::SPARKLE + r::SPARKLE_WIDTH,
+            r::SPARKLE_TO[0],
+            r::SPARKLE_TO[1],
+        ],
+    )?;
+    shader::link(g, chance, "b", lit, "value")?;
+    let dry_sparkle = map_range(g, [0.0, 0.35, 1.0, 0.0])?;
+    shader::link(g, wet_or_stain, "value", dry_sparkle, "value")?;
+    let lit_dry = math2(g, "multiply")?;
+    shader::link(g, lit, "result", lit_dry, "value1")?;
+    shader::link(g, dry_sparkle, "result", lit_dry, "value2")?;
+    let lp = shader::add(g, "light_path")?;
+    let lit_cam = math2(g, "multiply")?;
+    shader::link(g, lit_dry, "value", lit_cam, "value1")?;
+    shader::link(g, lp, "is_camera_ray", lit_cam, "value2")?;
+    let tilt = vmath(g, "subtract")?;
+    shader::link(g, cells, "color", tilt, "vector1")?;
+    shader::set(g, tilt, "vector2", F3(r::TILT_CENTER))?;
+    let wide = vmath(g, "scale")?;
+    shader::link(g, tilt, "vector", wide, "vector1")?;
+    shader::set(g, wide, "scale", F32(r::FACET_SCALE))?;
+    let facing = vmath(g, "add")?;
+    shader::link(g, wide, "vector", facing, "vector1")?;
+    shader::link(g, geom, "normal", facing, "vector2")?;
+    let facet = vmath(g, "normalize")?;
+    shader::link(g, facing, "vector", facet, "vector1")?;
+    let mirror_col = vmath(g, "scale")?;
+    shader::set(g, mirror_col, "vector1", F3(r::MIRROR_COLOR))?;
+    shader::link(g, lit_cam, "value", mirror_col, "scale")?;
+    let mirror = shader::add(g, "glossy_bsdf")?;
+    shader::link(g, mirror_col, "vector", mirror, "color")?;
+    shader::set(g, mirror, "roughness", F32(r::MIRROR_ROUGHNESS))?;
+    shader::link(g, facet, "vector", mirror, "normal")?;
+    let snow_closure = shader::add(g, "add_shader")?;
+    shader::link(g, snow_bsdf, "BSDF", snow_closure, "closure1")?;
+    shader::link(g, mirror, "BSDF", snow_closure, "closure2")?;
+
+    let frosted_mix = shader::add(g, "mix_shader")?;
+    shader::link(g, snow_mask, "value", frosted_mix, "fac")?;
+    shader::link(g, snow_closure, "closure", frosted_mix, "closure2")?;
+
+    let (principled, closure_damp) = if is_principled {
+        // Direct Principled BSDF dampness modulation (exact identity at wet_eff == 0).
+        let damp_scale = map_range(g, [0.0, 0.75, 1.0, 0.60])?;
+        shader::link(g, wet_eff, "value", damp_scale, "value")?;
+        let base_color_mul = vmath(g, "scale")?;
+        shader::link(g, damp_scale, "result", base_color_mul, "scale")?;
+
+        let rough_scale = map_range(g, [0.0, 1.0, 1.0, 0.68])?;
+        shader::link(g, wet_eff, "value", rough_scale, "value")?;
+        let rough_mul = math2(g, "multiply")?;
+        shader::link(g, rough_scale, "result", rough_mul, "value2")?;
+
+        let wet_coat = map_range(g, [0.12, 1.0, 0.0, 0.28])?;
+        shader::link(g, wet_eff, "value", wet_coat, "value")?;
+        let coat_max = math2(g, "maximum")?;
+        shader::link(g, wet_coat, "result", coat_max, "value2")?;
+        (
+            Some(PrincipledDampPins {
+                base_color_mul,
+                rough_mul,
+                coat_max,
+            }),
+            None,
+        )
+    } else {
+        // Energy-conserving damp attenuation + subtle wet Fresnel coat (IOR 1.333)
+        // for arbitrary non-Principled closure graphs (MixShader/Diffuse/Glossy/etc.).
+        let damp_fac = map_range(g, [0.0, 0.75, 0.0, 0.38])?;
+        shader::link(g, wet_eff, "value", damp_fac, "value")?;
+        let damp_absorb = shader::add(g, "diffuse_bsdf")?;
+        shader::set(g, damp_absorb, "color", F3([0.0, 0.0, 0.0]))?;
+        shader::set(g, damp_absorb, "roughness", F32(1.0))?;
+        let damp_mix = shader::add(g, "mix_shader")?;
+        shader::link(g, damp_fac, "result", damp_mix, "fac")?;
+        shader::link(g, damp_absorb, "BSDF", damp_mix, "closure2")?;
+
+        let wet_fresnel = shader::add(g, "fresnel")?;
+        shader::set(g, wet_fresnel, "IOR", F32(1.333))?;
+        let wet_coat_w = map_range(g, [0.12, 1.0, 0.0, 0.35])?;
+        shader::link(g, wet_eff, "value", wet_coat_w, "value")?;
+        let wet_coat_fac = math2(g, "multiply")?;
+        shader::link(g, wet_fresnel, "fac", wet_coat_fac, "value1")?;
+        shader::link(g, wet_coat_w, "result", wet_coat_fac, "value2")?;
+        let wet_glossy = shader::add(g, "glossy_bsdf")?;
+        shader::set(g, wet_glossy, "color", F3([1.0, 1.0, 1.0]))?;
+        shader::set(g, wet_glossy, "roughness", F32(0.12))?;
+        let wet_coat_mix = shader::add(g, "mix_shader")?;
+        shader::link(g, wet_coat_fac, "value", wet_coat_mix, "fac")?;
+        shader::link(g, damp_mix, "closure", wet_coat_mix, "closure1")?;
+        shader::link(g, wet_glossy, "BSDF", wet_coat_mix, "closure2")?;
+        shader::link(g, wet_coat_mix, "closure", frosted_mix, "closure1")?;
+        (None, Some(damp_mix))
+    };
+
+    let outer_gate = shader::add(g, "mix_shader")?;
+    shader::link(g, contact_gate, "value", outer_gate, "fac")?;
+    shader::link(g, frosted_mix, "closure", outer_gate, "closure2")?;
+
+    Ok(SnowContactPins {
+        outer_gate,
+        frosted_mix,
+        principled,
+        closure_damp,
+    })
+}
+
+pub(crate) fn build_snow_contact_fragment(
+    is_principled: bool,
+) -> Result<(MaterialGraph, SnowContactPins)> {
+    let mut g = MaterialGraph {
+        nodes: std::collections::BTreeMap::new(),
+        links: Vec::new(),
+    };
+    let pins = append_snow_contact_layer(&mut g, is_principled)?;
+    Ok((g, pins))
+}
+
+fn is_snow_attr_source(graph: &MaterialGraph, node_id: u32, expected: &str) -> bool {
+    use ba_scene_graph::shader::Value::Str;
+    let Some(node) = graph.nodes.get(&node_id) else {
+        return false;
+    };
+    let target = if node.ty == "map_range" {
+        let Some(link) = graph
+            .links
+            .iter()
+            .find(|l| l.dst == node_id && l.inlet == "value")
+        else {
+            return false;
+        };
+        match graph.nodes.get(&link.src) {
+            Some(src) => src,
+            None => return false,
+        }
+    } else {
+        node
+    };
+    if target.ty != "attribute" {
+        return false;
+    }
+    matches!(
+        target.params.get("attribute"),
+        Some(Str(name)) if name.strip_prefix(".cycles.attr.").unwrap_or(name) == expected
+    )
+}
+
+/// Returns `true` if `graph` already carries Baku's universal snow-contact
+/// outer gate (or an explicit `baku_snow_contact` attribute marker).
+pub fn has_snow_contact_shader(graph: &MaterialGraph) -> bool {
+    use ba_scene_graph::shader::Value::{Enum, F32, Str};
+    if graph.nodes.values().any(|n| {
+        n.ty == "attribute"
+            && matches!(n.params.get("attribute"), Some(Str(s)) if s == SNOW_CONTACT_MARKER)
+    }) {
+        return true;
+    }
+    let Some(surf) = graph
+        .links
+        .iter()
+        .find(|l| l.dst == 0 && l.inlet == "surface")
+    else {
+        return false;
+    };
+    if !graph
+        .nodes
+        .get(&surf.src)
+        .is_some_and(|n| n.ty == "mix_closure")
+    {
+        return false;
+    }
+    let Some(fac_link) = graph
+        .links
+        .iter()
+        .find(|l| l.dst == surf.src && l.inlet == "fac")
+    else {
+        return false;
+    };
+    let Some(gt) = graph.nodes.get(&fac_link.src) else {
+        return false;
+    };
+    if gt.ty != "math"
+        || !matches!(gt.params.get("math_type"), Some(Enum(op)) if op == "greater_than")
+        || gt.params.get("value2") != Some(&F32(0.0))
+    {
+        return false;
+    }
+    let Some(max_link) = graph
+        .links
+        .iter()
+        .find(|l| l.dst == fac_link.src && l.inlet == "value1")
+    else {
+        return false;
+    };
+    let Some(max_node) = graph.nodes.get(&max_link.src) else {
+        return false;
+    };
+    if max_node.ty != "math"
+        || !matches!(max_node.params.get("math_type"), Some(Enum(op)) if op == "maximum")
+    {
+        return false;
+    }
+    let v1 = graph
+        .links
+        .iter()
+        .find(|l| l.dst == max_link.src && l.inlet == "value1")
+        .map(|l| l.src);
+    let v2 = graph
+        .links
+        .iter()
+        .find(|l| l.dst == max_link.src && l.inlet == "value2")
+        .map(|l| l.src);
+    match (v1, v2) {
+        (Some(a), Some(b)) => {
+            (is_snow_attr_source(graph, a, "snow_pack")
+                && is_snow_attr_source(graph, b, "snow_wet"))
+                || (is_snow_attr_source(graph, a, "snow_wet")
+                    && is_snow_attr_source(graph, b, "snow_pack"))
+        }
+        _ => false,
+    }
+}
+
+/// Rewrite unprefixed `snow_pack` / `snow_wet` / `snow_stain` attribute names
+/// in an exported BSG1 `MaterialGraph` to `.cycles.attr.*` so live overlay
+/// `solid_feedback` streams bind even before `s.snow_apply_contact` is called.
+pub(crate) fn rewrite_snow_contact_attr_labels(graph: &mut MaterialGraph) {
+    use ba_scene_graph::shader::Value::Str;
+    for node in graph.nodes.values_mut() {
+        if node.ty != "attribute" {
+            continue;
+        }
+        let Some(Str(name)) = node.params.get("attribute") else {
+            continue;
+        };
+        if matches!(name.as_str(), "snow_pack" | "snow_wet" | "snow_stain") {
+            let prefixed = format!(".cycles.attr.{name}");
+            node.params.insert("attribute", Str(prefixed));
+        }
+    }
+}
+
+fn splice_snow_contact_graph_inner(graph: &mut MaterialGraph, mat_name: &str) -> Result<bool> {
+    use ba_scene_graph::shader::Value::{F3, F32};
+    if is_builtin_snow_material(mat_name) || has_snow_contact_shader(graph) {
+        return Ok(false);
+    }
+    let Some((orig_src, orig_out)) = graph
+        .links
+        .iter()
+        .find(|l| l.dst == 0 && l.inlet == "surface")
+        .map(|l| (l.src, l.out))
+    else {
+        return Ok(false);
+    };
+    let is_principled = graph
+        .nodes
+        .get(&orig_src)
+        .is_some_and(|n| n.ty == "principled_bsdf");
+    let pins = append_snow_contact_layer(graph, is_principled)?;
+
+    if let Some(p) = pins.principled {
+        let bc_link = graph
+            .links
+            .iter()
+            .find(|l| l.dst == orig_src && l.inlet == "base_color")
+            .map(|l| (l.src, l.out));
+        if let Some((s, o)) = bc_link {
+            shader::link(graph, s, o, p.base_color_mul, "vector1")?;
+        } else {
+            let col = match graph
+                .nodes
+                .get(&orig_src)
+                .and_then(|n| n.params.get("base_color"))
+            {
+                Some(F3(c)) => *c,
+                _ => [0.8; 3],
+            };
+            shader::set(graph, p.base_color_mul, "vector1", F3(col))?;
+        }
+        shader::link(graph, p.base_color_mul, "vector", orig_src, "base_color")?;
+
+        let r_link = graph
+            .links
+            .iter()
+            .find(|l| l.dst == orig_src && l.inlet == "roughness")
+            .map(|l| (l.src, l.out));
+        if let Some((s, o)) = r_link {
+            shader::link(graph, s, o, p.rough_mul, "value1")?;
+        } else {
+            let val = match graph
+                .nodes
+                .get(&orig_src)
+                .and_then(|n| n.params.get("roughness"))
+            {
+                Some(F32(v)) => *v,
+                _ => 0.5,
+            };
+            shader::set(graph, p.rough_mul, "value1", F32(val))?;
+        }
+        shader::link(graph, p.rough_mul, "value", orig_src, "roughness")?;
+
+        let c_link = graph
+            .links
+            .iter()
+            .find(|l| l.dst == orig_src && l.inlet == "coat")
+            .map(|l| (l.src, l.out));
+        if let Some((s, o)) = c_link {
+            shader::link(graph, s, o, p.coat_max, "value1")?;
+        } else {
+            let val = match graph
+                .nodes
+                .get(&orig_src)
+                .and_then(|n| n.params.get("coat"))
+            {
+                Some(F32(v)) => *v,
+                _ => 0.0,
+            };
+            shader::set(graph, p.coat_max, "value1", F32(val))?;
+            if val <= 0.0 {
+                let ior_linked = graph
+                    .links
+                    .iter()
+                    .any(|l| l.dst == orig_src && l.inlet == "coat_ior");
+                if !ior_linked {
+                    shader::set(graph, orig_src, "coat_ior", F32(1.333))?;
+                }
+                let cr_linked = graph
+                    .links
+                    .iter()
+                    .any(|l| l.dst == orig_src && l.inlet == "coat_roughness");
+                if !cr_linked {
+                    shader::set(graph, orig_src, "coat_roughness", F32(0.14))?;
+                }
+            }
+        }
+        shader::link(graph, p.coat_max, "value", orig_src, "coat")?;
+        shader::link(graph, orig_src, orig_out, pins.frosted_mix, "closure1")?;
+    } else if let Some(damp_mix) = pins.closure_damp {
+        shader::link(graph, orig_src, orig_out, damp_mix, "closure1")?;
+    }
+
+    shader::link(graph, orig_src, orig_out, pins.outer_gate, "closure1")?;
+    shader::link(graph, pins.outer_gate, "closure", 0, "surface")?;
+    Ok(true)
+}
+
+/// Idempotently splice Baku's universal snow-contact surface layer (`snow_pack`,
+/// `snow_wet`, `snow_stain`) onto any BSG1 `MaterialGraph`. Returns `Ok(true)`
+/// if the graph was modified, or `Ok(false)` if skipped (built-in snow material,
+/// already spliced, or no surface link).
+pub fn splice_snow_contact_shader(
+    graph: &mut MaterialGraph,
+    mat_name: &str,
+) -> std::result::Result<bool, String> {
+    splice_snow_contact_graph_inner(graph, mat_name).map_err(|(_, msg)| msg)
+}
+
+/// Returns `true` if a `NativeEngine` material already carries the
+/// [`SNOW_CONTACT_MARKER`] splice node.
+pub fn has_snow_contact_engine_material(
+    eng: &ba_core::dom::NativeEngine,
+    mat: ba_core::dom::Handle,
+) -> bool {
+    engine::shader_ops::has_node_label(eng, mat, SNOW_CONTACT_MARKER).unwrap_or(false)
+}
+
+/// Idempotently splice Baku's universal snow-contact surface layer onto a
+/// `NativeEngine` material data-block.
+pub fn splice_snow_contact_engine_material(
+    eng: &mut ba_core::dom::NativeEngine,
+    mat: ba_core::dom::Handle,
+) -> std::result::Result<bool, String> {
+    let name = eng
+        .value(mat)
+        .map_err(|e| e.to_string())?
+        .id_name()
+        .to_owned();
+    if is_builtin_snow_material(&name) {
+        return Ok(false);
+    }
+    engine::shader_ops::splice_snow_contact_material(eng, mat, SNOW_CONTACT_MARKER)
+        .map_err(|(_, msg)| msg)
+}
+
+/// Idempotently splice Baku's universal snow-contact surface layer onto every
+/// material assigned to `object` (both object-linked and data-linked slots).
+/// Linked-library materials with a loaded node tree are localized via `copy_id`
+/// for this slot; unloaded linked placeholders are skipped cleanly and spliced
+/// during live BSG1 overlay export.
+pub fn splice_snow_contact_object_materials(
+    eng: &mut ba_core::dom::NativeEngine,
+    object: ba_core::dom::Handle,
+) -> std::result::Result<bool, String> {
+    let mut slots = eng.material_slots(object).map_err(|e| e.to_string())?;
+    if slots.is_empty()
+        && let Ok(Some(data)) = eng.ptr(object, "data")
+        && let Ok(data_slots) = eng.material_slots(data)
+    {
+        slots = data_slots;
+    }
+    let mut changed = false;
+    let mut seen = HashSet::new();
+    for (slot_idx, slot) in slots.into_iter().enumerate() {
+        let Some(mut mat) = slot else {
+            continue;
+        };
+        let (name, is_linked) = {
+            let val = eng.value(mat).map_err(|e| e.to_string())?;
+            (val.id_name().to_owned(), val.ptr("id.lib") != 0)
+        };
+        if is_builtin_snow_material(&name) || has_snow_contact_engine_material(eng, mat) {
+            continue;
+        }
+        if is_linked {
+            if eng.node_tree(mat).map_err(|e| e.to_string())?.is_none() {
+                continue;
+            }
+            let local = eng.copy_id(mat).map_err(|e| e.to_string())?;
+            eng.set_material_slot(object, slot_idx, Some(local))
+                .map_err(|e| e.to_string())?;
+            mat = local;
+            changed = true;
+        }
+        if !seen.insert(mat.old()) {
+            continue;
+        }
+        changed |= splice_snow_contact_engine_material(eng, mat)?;
+    }
+    Ok(changed)
+}
+
+fn splice_snow_contact_doc_object(d: &mut Document, object_id: u32) -> Result<bool> {
+    let Some(mesh) = d.scene.meshes.get(object_id as usize) else {
+        return Ok(false);
+    };
+    let mut mat_ids: Vec<u32> = mesh
+        .geometry
+        .material_indices
+        .iter()
+        .copied()
+        .filter_map(|raw| u32::try_from(raw).ok())
+        .collect();
+    if mat_ids.is_empty() && !d.scene.materials.is_empty() {
+        mat_ids.push(0);
+    }
+    mat_ids.sort_unstable();
+    mat_ids.dedup();
+    let mut changed = false;
+    for mat_id in mat_ids {
+        let Some(name) = d
+            .scene
+            .materials
+            .get(mat_id as usize)
+            .map(|m| m.name.clone())
+        else {
+            continue;
+        };
+        if is_builtin_snow_material(&name) {
+            continue;
+        }
+        let g = shader::graph(d, mat_id)?;
+        changed |= splice_snow_contact_graph_inner(g, &name)?;
+    }
+    Ok(changed)
+}
+
 pub(crate) fn snow_optics_meta() -> crate::optics::OpticsMatMeta {
     crate::optics::OpticsMatMeta {
         ramp_stops: snow_recipe::TINT_POS
@@ -3659,8 +4377,28 @@ pub unsafe extern "C" fn ba_scene_snow(
                 })();
                 match outcome {
                     Ok(index) => {
-                        let doc = ctx.overlay.ensure_doc();
-                        doc.edited = true;
+                        let target_ids: Vec<u32> = {
+                            let doc = ctx.overlay.ensure_doc();
+                            doc.edited = true;
+                            doc.film
+                                .snow
+                                .get(index as usize)
+                                .and_then(|arc| arc.lock().ok())
+                                .map(|sn| {
+                                    sn.feedback_targets()
+                                        .iter()
+                                        .flatten()
+                                        .map(|part| part.object_id)
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        };
+                        for object_id in target_ids {
+                            if let Ok((obj_h, _)) = ctx.resolve_mesh_object(object_id) {
+                                splice_snow_contact_object_materials(ctx.engine, obj_h)
+                                    .map_err(engine)?;
+                            }
+                        }
                         ctx.overlay.snow_sources_gen = ctx.overlay.snow_sources_gen.wrapping_add(1);
                         ctx.mark_edited();
                         Ok(index)
@@ -3717,6 +4455,22 @@ pub unsafe extern "C" fn ba_scene_snow(
                 &[],
                 feedback_targets,
             )?;
+            let target_ids: Vec<u32> = d
+                .film
+                .snow
+                .get(index as usize)
+                .and_then(|arc| arc.lock().ok())
+                .map(|sn| {
+                    sn.feedback_targets()
+                        .iter()
+                        .flatten()
+                        .map(|part| part.object_id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for object_id in target_ids {
+                splice_snow_contact_doc_object(d, object_id)?;
+            }
             unsafe { out.write(index) };
             d.edited = true;
             Ok(())
@@ -3920,7 +4674,7 @@ pub unsafe extern "C" fn ba_scene_snow_apply_contact(
                         .map_err(|e| engine(format!("{e:#}")))?
                 };
                 for (part, contacts) in items {
-                    let Ok((_, mesh_h)) = ctx.resolve_mesh_object(part.object_id) else {
+                    let Ok((obj_h, mesh_h)) = ctx.resolve_mesh_object(part.object_id) else {
                         continue;
                     };
                     let Ok(geo) = ctx.engine.mesh_geometry(mesh_h) else {
@@ -3945,6 +4699,7 @@ pub unsafe extern "C" fn ba_scene_snow_apply_contact(
                         4,
                         &stain,
                     )?;
+                    splice_snow_contact_object_materials(ctx.engine, obj_h).map_err(engine)?;
                 }
                 Ok(())
             });
@@ -3995,6 +4750,7 @@ pub unsafe extern "C" fn ba_scene_snow_apply_contact(
                     .objects
                     .attrs
                     .insert((part.object_id, "snow_stain".to_owned()), (false, stain));
+                splice_snow_contact_doc_object(d, part.object_id)?;
                 d.edited = true;
             }
             Ok(())
@@ -5220,5 +5976,242 @@ mod tests {
             })
             .unwrap();
         });
+    }
+
+    fn build_complex_mix_cloth_graph() -> MaterialGraph {
+        use ba_scene_graph::shader::Value::*;
+        let mut g = MaterialGraph {
+            nodes: std::collections::BTreeMap::new(),
+            links: Vec::new(),
+        };
+        let geom = shader::add(&mut g, "geometry").unwrap();
+        let weave = shader::add(&mut g, "noise_texture").unwrap();
+        shader::set(&mut g, weave, "scale", F32(180.0)).unwrap();
+        shader::set(&mut g, weave, "detail", F32(4.0)).unwrap();
+        shader::set(&mut g, weave, "roughness", F32(0.6)).unwrap();
+        shader::link(&mut g, geom, "position", weave, "vector").unwrap();
+
+        let ao = shader::add(&mut g, "ambient_occlusion").unwrap();
+        shader::set(&mut g, ao, "distance", F32(0.08)).unwrap();
+        shader::set(&mut g, ao, "samples", I32(4)).unwrap();
+        shader::set(&mut g, ao, "color", F3([0.09, 0.11, 0.08])).unwrap();
+
+        let bump = shader::add(&mut g, "bump").unwrap();
+        shader::set(&mut g, bump, "strength", F32(0.35)).unwrap();
+        shader::set(&mut g, bump, "distance", F32(0.002)).unwrap();
+        shader::link(&mut g, weave, "fac", bump, "height").unwrap();
+
+        let diff = shader::add(&mut g, "diffuse_bsdf").unwrap();
+        shader::set(&mut g, diff, "roughness", F32(0.85)).unwrap();
+        shader::link(&mut g, ao, "color", diff, "color").unwrap();
+        shader::link(&mut g, bump, "normal", diff, "normal").unwrap();
+
+        let gloss = shader::add(&mut g, "glossy_bsdf").unwrap();
+        shader::set(&mut g, gloss, "color", F3([0.22, 0.24, 0.26])).unwrap();
+        shader::set(&mut g, gloss, "roughness", F32(0.32)).unwrap();
+        shader::link(&mut g, bump, "normal", gloss, "normal").unwrap();
+
+        let mix = shader::add(&mut g, "mix_shader").unwrap();
+        shader::set(&mut g, mix, "fac", F32(0.28)).unwrap();
+        shader::link(&mut g, diff, "BSDF", mix, "closure1").unwrap();
+        shader::link(&mut g, gloss, "BSDF", mix, "closure2").unwrap();
+        shader::link(&mut g, mix, "closure", 0, "surface").unwrap();
+        g
+    }
+
+    fn assert_contact_graph_invariants(g: &MaterialGraph) {
+        use ba_scene_graph::shader::Value::{F3, F32, Str};
+        assert!(has_snow_contact_shader(g));
+        // Must encode and pass strict BSG1 DAG, socket-type, and orphan checks.
+        let (bytes, strings) = g.encode().expect("spliced graph must encode cleanly");
+        let decoded = MaterialGraph::decode(&bytes, &strings).expect("decode spliced graph");
+        assert!(has_snow_contact_shader(&decoded));
+
+        for name in ["snow_pack", "snow_wet", "snow_stain"] {
+            let found = g.nodes.values().any(|n| {
+                n.ty == "attribute"
+                    && n.params.get("attribute") == Some(&Str(name.to_owned()))
+                    && n.params.get("missing") == Some(&F3([0.0, 0.0, 0.0]))
+                    && n.params.get("missing_alpha") == Some(&F32(0.0))
+            });
+            assert!(found, "missing zero-default attribute node {name}");
+        }
+        // Every bump node strength must stay strictly within [0, 1] for Cycles 5.3.
+        for node in g.nodes.values().filter(|n| n.ty == "bump") {
+            if let Some(F32(s)) = node.params.get("strength") {
+                assert!((0.0..=1.0).contains(s), "bump strength out of [0, 1]: {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn splice_snow_contact_shader_principled_complex_idempotent_and_skips_builtin() {
+        use ba_scene_graph::shader::Value::F32;
+
+        // (a) Simple Principled PBR material, 5x idempotency.
+        let mut pbr = MaterialGraph::principled([0.12, 0.15, 0.09]);
+        shader::set(&mut pbr, 1, "roughness", F32(0.78)).unwrap();
+        let orig_nodes = pbr.nodes.len();
+        assert!(splice_snow_contact_shader(&mut pbr, "OliveCloth").unwrap());
+        assert!(pbr.nodes.len() > orig_nodes);
+        assert_contact_graph_invariants(&pbr);
+        let (n1, l1) = (pbr.nodes.len(), pbr.links.len());
+        for _ in 0..4 {
+            assert!(!splice_snow_contact_shader(&mut pbr, "OliveCloth").unwrap());
+            assert_eq!((pbr.nodes.len(), pbr.links.len()), (n1, l1));
+        }
+
+        // Principled with linked base_color/roughness and existing coat > 0
+        // preserves custom coat_ior and coat_roughness.
+        let mut coated = MaterialGraph::principled([0.2, 0.05, 0.05]);
+        let tex = shader::add(&mut coated, "noise_texture").unwrap();
+        shader::link(&mut coated, tex, "color", 1, "base_color").unwrap();
+        shader::link(&mut coated, tex, "fac", 1, "roughness").unwrap();
+        shader::set(&mut coated, 1, "coat", F32(0.8)).unwrap();
+        shader::set(&mut coated, 1, "coat_ior", F32(1.52)).unwrap();
+        shader::set(&mut coated, 1, "coat_roughness", F32(0.04)).unwrap();
+        assert!(splice_snow_contact_shader(&mut coated, "TruckPaint").unwrap());
+        assert_contact_graph_invariants(&coated);
+        assert_eq!(coated.nodes[&1].params.get("coat_ior"), Some(&F32(1.52)));
+        assert_eq!(
+            coated.nodes[&1].params.get("coat_roughness"),
+            Some(&F32(0.04))
+        );
+
+        // (b) Complex multi-node MixShader + AmbientOcclusion + Bump graph, 5x idempotency.
+        let mut complex = build_complex_mix_cloth_graph();
+        let complex_orig_nodes = complex.nodes.len();
+        assert!(splice_snow_contact_shader(&mut complex, "WovenCloth").unwrap());
+        assert!(complex.nodes.len() > complex_orig_nodes);
+        assert_contact_graph_invariants(&complex);
+        assert!(
+            complex.nodes.values().any(|n| n.ty == "fresnel"),
+            "non-Principled splice must include wet Fresnel coat"
+        );
+        let (cn1, cl1) = (complex.nodes.len(), complex.links.len());
+        for _ in 0..4 {
+            assert!(!splice_snow_contact_shader(&mut complex, "WovenCloth").unwrap());
+            assert_eq!((complex.nodes.len(), complex.links.len()), (cn1, cl1));
+        }
+
+        // (c) Built-in snow materials are strictly skipped.
+        for name in [
+            "Snow.Look",
+            "Snow.Look.Custom",
+            "Snow.Cling",
+            "Snow.Flake",
+            "Snow.Powder",
+            "BA Snow",
+            "BA Snow.001",
+        ] {
+            let mut g = MaterialGraph::principled([0.95; 3]);
+            let before = (g.nodes.len(), g.links.len());
+            assert!(
+                !splice_snow_contact_shader(&mut g, name).unwrap(),
+                "{name} must be skipped"
+            );
+            assert_eq!((g.nodes.len(), g.links.len()), before);
+        }
+    }
+
+    #[test]
+    fn splice_snow_contact_engine_material_idempotent_across_blend_reopen_and_bsg1() {
+        use ba_core::dom::{Kind, NativeEngine};
+        let mut eng = NativeEngine::new().unwrap();
+        eng.file_reset(64, 64, 4, 24).unwrap();
+
+        let pbr_h = eng.create(Kind::Material, "OlivePbr").unwrap();
+        eng.enable_nodes(pbr_h).unwrap();
+        let mix_h = eng.create(Kind::Material, "BumperMix").unwrap();
+        let complex = build_complex_mix_cloth_graph();
+        engine::shader_ops::install_material_graph(&mut eng, mix_h, &complex, None).unwrap();
+        let snow_h = eng.create(Kind::Material, "Snow.Look").unwrap();
+        eng.enable_nodes(snow_h).unwrap();
+        let cling_h = eng.create(Kind::Material, "Snow.Cling").unwrap();
+        eng.enable_nodes(cling_h).unwrap();
+        let ba_snow_h = eng.create(Kind::Material, "BA Snow").unwrap();
+        eng.enable_nodes(ba_snow_h).unwrap();
+
+        let counts = |e: &NativeEngine, m: ba_core::dom::Handle| {
+            let t = e.node_tree(m).unwrap().unwrap();
+            (e.nodes(t).unwrap().len(), e.links(t).unwrap().len())
+        };
+
+        // Splice both Principled and custom MixShader 5 times each.
+        assert!(splice_snow_contact_engine_material(&mut eng, pbr_h).unwrap());
+        assert!(has_snow_contact_engine_material(&eng, pbr_h));
+        let pbr_counts = counts(&eng, pbr_h);
+        for _ in 0..4 {
+            assert!(!splice_snow_contact_engine_material(&mut eng, pbr_h).unwrap());
+            assert_eq!(counts(&eng, pbr_h), pbr_counts);
+        }
+
+        assert!(splice_snow_contact_engine_material(&mut eng, mix_h).unwrap());
+        assert!(has_snow_contact_engine_material(&eng, mix_h));
+        let mix_counts = counts(&eng, mix_h);
+        for _ in 0..4 {
+            assert!(!splice_snow_contact_engine_material(&mut eng, mix_h).unwrap());
+            assert_eq!(counts(&eng, mix_h), mix_counts);
+        }
+
+        // Built-in snow materials skipped untouched.
+        for h in [snow_h, cling_h, ba_snow_h] {
+            let before = counts(&eng, h);
+            assert!(!splice_snow_contact_engine_material(&mut eng, h).unwrap());
+            assert!(!has_snow_contact_engine_material(&eng, h));
+            assert_eq!(counts(&eng, h), before);
+        }
+
+        // Save to .blend and reopen: marker persists and re-splice is a no-op.
+        let tmp = tempfile::tempdir().unwrap();
+        let blend = tmp.path().join("contact_splice.blend");
+        eng.flush_deferred().unwrap();
+        eng.file_save(&blend, false, false).unwrap();
+
+        let mut reopened = NativeEngine::new().unwrap();
+        reopened.file_open(&blend).unwrap();
+        for (name, expected) in [("OlivePbr", pbr_counts), ("BumperMix", mix_counts)] {
+            let h = reopened.find(Kind::Material, name).unwrap();
+            assert!(
+                has_snow_contact_engine_material(&reopened, h),
+                "{name} lost {SNOW_CONTACT_MARKER} marker across .blend reopen"
+            );
+            assert!(!splice_snow_contact_engine_material(&mut reopened, h).unwrap());
+            assert_eq!(counts(&reopened, h), expected);
+        }
+
+        // Export to BSG1 after attaching both materials to meshes to prove
+        // blend_bridge lowers every spliced node and link into valid Cycles BSG1.
+        let mut overlay = crate::engine::overlay::EngineOverlay::default();
+        let bsg = tmp.path().join("scene.bsg");
+        let bin = tmp.path().join("scene.bin");
+        let bsg_c = std::ffi::CString::new(bsg.to_str().unwrap()).unwrap();
+        let bin_c = std::ffi::CString::new(bin.to_str().unwrap()).unwrap();
+        crate::with_engine_scene_overlay(&mut reopened, &mut overlay, |es| unsafe {
+            let verts: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+            let tris: [u32; 3] = [0, 1, 2];
+            for (obj_name, mat_name) in [("A", "OlivePbr"), ("B", "BumperMix")] {
+                let on = std::ffi::CString::new(obj_name).unwrap();
+                let mn = std::ffi::CString::new(mat_name).unwrap();
+                let mut oid = 0u32;
+                let mut mid = 0u32;
+                assert_eq!(
+                    crate::ba_scene_add_mesh(es, on.as_ptr(), verts.as_ptr(), 3, tris.as_ptr(), 1, &mut oid),
+                    BaStatus::Ok
+                );
+                assert_eq!(
+                    crate::ba_scene_find_material(es, mn.as_ptr(), &mut mid),
+                    BaStatus::Ok
+                );
+                assert_eq!(crate::ba_scene_assign(es, oid, mid), BaStatus::Ok);
+            }
+            assert_eq!(
+                crate::ba_scene_export_bsg1(es, bsg_c.as_ptr(), bin_c.as_ptr(), 64, 64, 4),
+                BaStatus::Ok,
+                "BSG1 export failed: {}",
+                crate::last_error_string()
+            );
+        });
+        assert!(bsg.metadata().unwrap().len() > 0);
     }
 }
