@@ -1216,6 +1216,98 @@ fn exact(engine: &NativeEngine, scratch: &Path) -> Result<memmap2::Mmap, &'stati
     Ok(bytes)
 }
 
+/// Compress an uncompressed `.blend` stream into independent seekable zstd
+/// frames (2 MiB of input per frame) plus Blender's seek table footer.
+/// Returns the original mapping unchanged when the result would not be
+/// strictly smaller.
+pub(super) fn compress_blend_zstd(
+    raw: memmap2::Mmap,
+    scratch: &Path,
+) -> Result<memmap2::Mmap, ExportError> {
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+    use std::io::Write;
+
+    const FRAME_SIZE: usize = 2 * 1024 * 1024;
+    if raw.is_empty() || !raw.starts_with(b"BLENDER") {
+        return Ok(raw);
+    }
+    let frames: Vec<&[u8]> = raw.chunks(FRAME_SIZE).collect();
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let file = tempfile::tempfile_in(scratch)
+        .map_err(|_| ExportError::reason("export_open_failed"))?;
+    let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
+    let mut entries: Vec<(u32, u32)> = Vec::with_capacity(frames.len());
+    let mut total_written = 0u64;
+    for batch in frames.chunks(workers) {
+        let compressed: Vec<Option<Vec<u8>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|slice| {
+                    scope.spawn(move || {
+                        std::panic::catch_unwind(|| {
+                            compress_to_vec(*slice, CompressionLevel::Fastest)
+                        })
+                        .ok()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+        });
+        for (slice, bytes) in batch.iter().zip(compressed) {
+            let bytes = bytes.ok_or_else(|| ExportError::reason("export_open_failed"))?;
+            let compressed_len =
+                u32::try_from(bytes.len()).map_err(|_| ExportError::reason(TOO_LARGE))?;
+            let slice_len =
+                u32::try_from(slice.len()).map_err(|_| ExportError::reason(TOO_LARGE))?;
+            writer
+                .write_all(&bytes)
+                .map_err(|_| ExportError::reason("export_open_failed"))?;
+            total_written += bytes.len() as u64;
+            entries.push((compressed_len, slice_len));
+        }
+    }
+    if entries.len() >= 4
+        && let Some(table_len) = entries
+            .len()
+            .checked_mul(8)
+            .and_then(|v| v.checked_add(9))
+            .and_then(|v| u32::try_from(v).ok())
+    {
+        writer
+            .write_all(&[0x5e, 0x2a, 0x4d, 0x18])
+            .map_err(|_| ExportError::reason("export_open_failed"))?;
+        writer
+            .write_all(&table_len.to_le_bytes())
+            .map_err(|_| ExportError::reason("export_open_failed"))?;
+        for (compressed_len, slice_len) in &entries {
+            writer
+                .write_all(&compressed_len.to_le_bytes())
+                .map_err(|_| ExportError::reason("export_open_failed"))?;
+            writer
+                .write_all(&slice_len.to_le_bytes())
+                .map_err(|_| ExportError::reason("export_open_failed"))?;
+        }
+        writer
+            .write_all(&(entries.len() as u32).to_le_bytes())
+            .map_err(|_| ExportError::reason("export_open_failed"))?;
+        writer
+            .write_all(&[0, 0xb1, 0xea, 0x92, 0x8f])
+            .map_err(|_| ExportError::reason("export_open_failed"))?;
+        total_written += table_len as u64 + 8;
+    }
+    writer
+        .flush()
+        .map_err(|_| ExportError::reason("export_open_failed"))?;
+    if total_written >= raw.len() as u64 {
+        return Ok(raw);
+    }
+    let file = writer
+        .into_inner()
+        .map_err(|_| ExportError::reason("export_open_failed"))?;
+    // SAFETY: private anonymous staging file; no writes after mapping.
+    unsafe { memmap2::Mmap::map(&file) }.map_err(|_| ExportError::reason("export_map_failed"))
+}
+
 pub fn metal_texture_warnings(engine: &NativeEngine) -> Vec<String> {
     const LIMIT: u32 = 16_384;
     let mut warnings = Vec::new();
@@ -1730,5 +1822,61 @@ mod tests {
             .unwrap();
         let err = seal_detailed(&cf_eng, &scratch).unwrap_err();
         assert_eq!(err.reason, LOCAL_ONLY, "{err:?}");
+    }
+
+    #[test]
+    fn compress_blend_zstd_writes_seekable_frames_and_roundtrips_blend() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        // 1. Real saved .blend round-trips cleanly through ba_blend::Blend::parse.
+        let eng = cycles_engine();
+        let raw_blend = eng.document().as_bytes().to_vec();
+        let mut f = tempfile::tempfile_in(dir.path()).unwrap();
+        f.write_all(&raw_blend).unwrap();
+        let mapped = unsafe { memmap2::Mmap::map(&f) }.unwrap();
+        let compressed = compress_blend_zstd(mapped, dir.path()).unwrap();
+        assert!(
+            compressed.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]),
+            "expected zstd magic on compressible .blend"
+        );
+        assert!(compressed.len() < raw_blend.len());
+        let parsed = Blend::parse(&compressed).expect("ba-blend must parse zstd-sealed .blend");
+        assert_eq!(parsed.as_bytes(), raw_blend.as_slice());
+
+        // 2. 9 MiB compressible stream emits 5 frames + seekable zstd footer.
+        let mut big = vec![0u8; 9 * 1024 * 1024];
+        big[..7].copy_from_slice(b"BLENDER");
+        for (i, chunk) in big[7..].chunks_mut(4096).enumerate() {
+            chunk[0] = (i & 0xff) as u8;
+            chunk[1] = ((i >> 8) & 0xff) as u8;
+        }
+        let mut bf = tempfile::tempfile_in(dir.path()).unwrap();
+        bf.write_all(&big).unwrap();
+        let bmapped = unsafe { memmap2::Mmap::map(&bf) }.unwrap();
+        let bcomp = compress_blend_zstd(bmapped, dir.path()).unwrap();
+        assert!(bcomp.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]));
+        assert!(bcomp.ends_with(&[0, 0xb1, 0xea, 0x92, 0x8f]));
+        assert!(bcomp.len() < big.len() / 4);
+        let footer = &bcomp[bcomp.len() - 9..];
+        let n = u32::from_le_bytes(footer[..4].try_into().unwrap()) as usize;
+        assert_eq!(n, 5);
+        let table_start = bcomp.len() - (n * 8 + 17);
+        assert_eq!(&bcomp[table_start..table_start + 4], &[0x5e, 0x2a, 0x4d, 0x18]);
+        let mut decoded = Vec::with_capacity(big.len());
+        let mut offset = 0usize;
+        for i in 0..n {
+            let entry = &bcomp[table_start + 8 + i * 8..table_start + 16 + i * 8];
+            let clen = u32::from_le_bytes(entry[..4].try_into().unwrap()) as usize;
+            let dlen = u32::from_le_bytes(entry[4..].try_into().unwrap()) as usize;
+            let mut dec = ruzstd::decoding::StreamingDecoder::new(&bcomp[offset..offset + clen])
+                .expect("init zstd frame decoder");
+            let mut out = Vec::with_capacity(dlen);
+            std::io::Read::read_to_end(&mut dec, &mut out).expect("decode zstd frame");
+            assert_eq!(out.len(), dlen);
+            decoded.extend_from_slice(&out);
+            offset += clen;
+        }
+        assert_eq!(offset, table_start);
+        assert_eq!(decoded, big);
     }
 }

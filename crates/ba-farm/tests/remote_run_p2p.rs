@@ -17,6 +17,7 @@ use ba_farm::{
         ExtCaps, ExtRequirement, ExtRunSpec, ResolveOptions, host_target_triple,
     },
     home::Server,
+    manifest::Manifest,
     sha256,
     store::Config as StoreConfig,
     trust::{Role, Trust},
@@ -205,6 +206,55 @@ fn multi_frame_sim_scene(base_len: usize, frame_count: i32, per_frame_len: usize
     bytes
 }
 
+fn duplicate_chunk_sim_scene(
+    base_len: usize,
+    frame_count: i32,
+    per_frame_len: usize,
+) -> Vec<u8> {
+    assert!(base_len >= 4 * 1024 * 1024);
+    assert_eq!(base_len % (4 * 1024 * 1024), 0);
+    assert!(frame_count >= 1);
+    assert!(per_frame_len >= 256 * 1024);
+    let mut bytes = vec![0u8; base_len];
+    // Repeat the same marker at every projected 4 MiB leaf boundary so both
+    // raw (stride) and projected base manifests contain identical chunks.
+    for offset in (0..base_len).step_by(4 * 1024 * 1024) {
+        bytes[offset..offset + 7].copy_from_slice(b"BLENDER");
+    }
+    // Deliberately keep every dynamic frame payload zero-filled so projected
+    // delta slices with > 4 MiB spans also contain identical repeated leaves.
+    let mut frames = BTreeMap::new();
+    for f in 1..=frame_count {
+        let start = bytes.len();
+        bytes.resize(start + per_frame_len, 0u8);
+        let end = bytes.len();
+        frames.insert(
+            f,
+            FluidSample {
+                number: f as u32,
+                data: Some(start..end),
+                scalars: None,
+            },
+        );
+    }
+    let index = SimIndex {
+        blend: base_len,
+        fluid_tracks: vec![FluidTrack {
+            name: "water".to_owned(),
+            layer: FluidLayer::Liquid,
+            index: None,
+            frames,
+        }],
+        snow_chunks: Vec::new(),
+        snow_tracks: Vec::new(),
+        liquid01_tracks: Vec::new(),
+        actor_tracks: Vec::new(),
+    };
+    let trailer = index.encode_trailer().unwrap();
+    bytes.extend_from_slice(&trailer);
+    bytes
+}
+
 fn scene_for_variant(variant: &str) -> Vec<u8> {
     match variant {
         "sim6" => sim_scene(SCENE6, 0x11),
@@ -212,6 +262,10 @@ fn scene_for_variant(variant: &str) -> Vec<u8> {
         "sim5_ext" => sim_scene(SCENE5, 0x33),
         "small" => sim_scene(SMALL, 0x55),
         "multiframe12" => multi_frame_sim_scene(4 * 1024 * 1024, 12, 64 * 1024),
+        "dup24" => duplicate_chunk_sim_scene(24 * 1024 * 1024, 12, 256 * 1024),
+        "dup_multi10" => duplicate_chunk_sim_scene(8 * 1024 * 1024, 12, 8 * 1024 * 1024),
+        "dup_small" => duplicate_chunk_sim_scene(4 * 1024 * 1024, 2, 256 * 1024),
+        "disk_budget" => multi_frame_sim_scene(6 * 1024 * 1024, 4, 512 * 1024),
         other => panic!("unknown test scene variant {other}"),
     }
 }
@@ -274,6 +328,7 @@ struct PodState {
     slice_bytes_seen: Mutex<Vec<u64>>,
     remote_bundle_len: AtomicUsize,
     remote_ext_dirs: Mutex<Vec<Vec<PathBuf>>>,
+    sealed_paths: Mutex<Vec<PathBuf>>,
 }
 
 impl PodState {
@@ -294,6 +349,7 @@ impl PodState {
             slice_bytes_seen: Mutex::new(Vec::new()),
             remote_bundle_len: AtomicUsize::new(0),
             remote_ext_dirs: Mutex::new(Vec::new()),
+            sealed_paths: Mutex::new(Vec::new()),
         })
     }
 
@@ -499,6 +555,7 @@ impl Renderer for TestRenderer {
             hex::encode(ba_farm::random::<8>())
         ));
         std::fs::write(&sealed, &scene).map_err(|e| fail(format!("writing sealed scene: {e}")))?;
+        self.state.sealed_paths.lock().unwrap().push(sealed.clone());
         let (idx, payload_end) = SimIndex::parse_from_scene(&scene)
             .map_err(&fail)?
             .ok_or_else(|| fail("missing BASIM001 trailer".into()))?;
@@ -774,6 +831,15 @@ fn print_receipts(label: &str, acct: ba_farm::broker::BakeAccounting, pin: &Remo
         pin.cas_reused_bytes,
         pin.logical_bytes
     );
+}
+
+fn unique_chunk_count(manifest: &Manifest) -> usize {
+    manifest
+        .chunks
+        .iter()
+        .map(|chunk| chunk.blake3)
+        .collect::<BTreeSet<_>>()
+        .len()
 }
 
 fn assert_pods_scene(pods: &[&Pod], errors_expected_empty: bool) -> Result<()> {
@@ -1091,33 +1157,172 @@ async fn warm_incremental_edit_reuses_unchanged_cas_chunks() -> Result<()> {
     rig.server.shutdown().await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_run_basim001_does_not_duplicate_monolithic_and_slice_cas_bytes() -> Result<()> {
+    let rig = Rig::new().await?;
+    let pod = rig
+        .spawn_pod("disk-dedup-pod", true, None, Duration::from_millis(0))
+        .await?;
+    let spec = remote_spec(&[("scene", "disk_budget")]);
+    let (bundle, _bundle_len) = build_bundle(rig.dir.path(), "disk-dedup", &spec)?;
+    let cas_before = pod.worker.store().stats().await.bytes;
+    let pods = [&pod];
+    let permit = rig.mint_permit(&pods).await?;
+    let handle = rig
+        .home
+        .start_cloud_remote_run(SESSION, None, &permit, &spec, &bundle)?;
+    let pin = ok_pin(drive_remote_run(handle).await?.0)?;
+    let cas_after = pod.worker.store().stats().await.bytes;
+    ensure!(
+        cas_after >= cas_before,
+        "Pod 0 CAS bytes shrank during remote run: before={cas_before} after={cas_after}"
+    );
+    let actual_cas_bytes = cas_after - cas_before;
+
+    let sealed_paths = pod.state.sealed_paths.lock().unwrap().clone();
+    ensure!(
+        !sealed_paths.is_empty(),
+        "fake remote child must have written a sealed scene"
+    );
+    for path in &sealed_paths {
+        ensure!(
+            !path.exists(),
+            "sealed scene {} must be removed after build_remote_result",
+            path.display()
+        );
+    }
+
+    let expected = scene_for_variant("disk_budget");
+    assert_eq!(pin.meta.raw_scene_len, expected.len() as u64);
+    assert_eq!(pin.meta.raw_scene_sha256, sha256(&expected));
+    assert_eq!(pin.logical_bytes, expected.len() as u64);
+    let sim_slices = pin
+        .sim_slices
+        .as_ref()
+        .context("BASIM001 remote run must populate pin.sim_slices")?;
+    assert_eq!(sim_slices.frames.len(), 4);
+
+    let mut unique = BTreeMap::<[u8; 32], u32>::new();
+    let base = Manifest::decode(&sim_slices.base_manifest_descriptor)?;
+    for chunk in &base.chunks {
+        unique.entry(chunk.blake3).or_insert(chunk.len);
+    }
+    for frame_slice in &sim_slices.frames {
+        let delta = Manifest::decode(&frame_slice.manifest_descriptor)?;
+        for chunk in &delta.chunks {
+            unique.entry(chunk.blake3).or_insert(chunk.len);
+        }
+    }
+    let base_and_delta_unique_bytes: u64 =
+        unique.values().map(|&len| u64::from(len)).sum();
+    let slack = 256 * 1024;
+    ensure!(
+        pin.cas_new_bytes <= base_and_delta_unique_bytes + slack,
+        "cas_new_bytes={} must not duplicate monolithic and slice chunks (base+delta unique={})",
+        pin.cas_new_bytes,
+        base_and_delta_unique_bytes
+    );
+    ensure!(
+        actual_cas_bytes <= base_and_delta_unique_bytes + slack,
+        "Pod 0 CAS stored {actual_cas_bytes} bytes, duplicating monolithic and slice chunks (base+delta unique={base_and_delta_unique_bytes})"
+    );
+    ensure!(
+        actual_cas_bytes * 100 < pin.logical_bytes * 115,
+        "Pod 0 CAS stored {actual_cas_bytes} bytes for logical {} (> 1.15x single scene)",
+        pin.logical_bytes
+    );
+    eprintln!(
+        "remote_run_basim001_does_not_duplicate_monolithic_and_slice_cas_bytes: logical_bytes={} base_and_delta_unique_bytes={} actual_cas_bytes={} ratio={:.3} cas_new_bytes={} cas_reused_bytes={}",
+        pin.logical_bytes,
+        base_and_delta_unique_bytes,
+        actual_cas_bytes,
+        actual_cas_bytes as f64 / pin.logical_bytes as f64,
+        pin.cas_new_bytes,
+        pin.cas_reused_bytes
+    );
+
+    let dest = rig.dir.path().join("pulled/disk-dedup.blend");
+    let permit_pull = rig.mint_permit(&pods).await?;
+    let mut pull = rig
+        .home
+        .start_cloud_pull_scene(SESSION, None, &permit_pull, &pin, dest.clone())?;
+    let (bytes, digest) = timeout(WAIT, async {
+        loop {
+            match pull.next().await {
+                Some(PullSceneEvent::Progress { .. }) => continue,
+                Some(PullSceneEvent::Done { bytes, sha256 }) => {
+                    return Ok::<_, anyhow::Error>((bytes, sha256));
+                }
+                Some(PullSceneEvent::Failed(msg)) => bail!("pull scene failed: {msg}"),
+                None => bail!("pull scene ended without result"),
+            }
+        }
+    })
+    .await??;
+    assert_eq!(bytes, pin.meta.raw_scene_len);
+    assert_eq!(digest, pin.meta.raw_scene_sha256);
+    let pulled = std::fs::read(&dest)?;
+    assert_eq!(pulled, expected);
+    assert!(pulled.ends_with(b"BASIM001"), "pulled scene must end with BASIM001");
+
+    pod.stop().await?;
+    rig.server.shutdown().await
+}
+
 fn compile_test_ext(out_dir: &Path) -> Result<PathBuf> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let ext_crate = manifest_dir.parent().unwrap().join("ba-ext");
-    let include_dir = ext_crate.join("include");
     let src_dir = ext_crate.join("testdata").join("test_ext");
     let ext_dir = out_dir.join("test_ext");
     std::fs::create_dir_all(ext_dir.join("assets"))?;
+    std::fs::create_dir_all(ext_dir.join("src"))?;
     std::fs::copy(
         src_dir.join("extension.toml"),
         ext_dir.join("extension.toml"),
     )?;
+    std::fs::copy(src_dir.join("package.blood"), ext_dir.join("package.blood"))?;
+    std::fs::copy(
+        src_dir.join("src/test_ext.blood"),
+        ext_dir.join("src/test_ext.blood"),
+    )?;
     std::fs::write(ext_dir.join("assets/marker.bin"), b"BAKU_EXT_ASSET_OK")?;
-    let out_lib = ext_dir.join(format!(
-        "{}baku_test_ext.{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_EXTENSION
-    ));
-    let status = Command::new("cc")
-        .args(["-shared", "-fPIC", "-O2", "-I"])
-        .arg(&include_dir)
-        .arg(src_dir.join("test_ext.c"))
-        .arg("-o")
+    let blood = std::env::var_os("BLOOD_BIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("blood"));
+    let target = ba_farm::ext::host_target_triple();
+    let filename = ba_ext::native_v2::target_lib_filenames("baku_test_ext", &target)
+        .into_iter()
+        .next()
+        .context("host target library filename")?;
+    let out_lib = ext_dir.join("lib").join(&target).join(filename);
+    std::fs::create_dir_all(out_lib.parent().unwrap())?;
+    let output = Command::new(&blood)
+        .args([
+            "--no-color",
+            "build",
+            "test_ext",
+            "--release",
+            "--emit",
+            "cdylib",
+            "-o",
+        ])
         .arg(&out_lib)
-        .arg("-lm")
-        .status()
-        .context("invoke cc")?;
-    ensure!(status.success(), "failed to compile test_ext.c");
+        .current_dir(&ext_dir)
+        .env("BLOOD_TOOLCHAIN", "local")
+        .output()
+        .context("spawn blood build")?;
+    ensure!(
+        output.status.success(),
+        "failed to compile pure-Blood test_ext:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    ensure!(
+        out_lib.is_file(),
+        "blood build did not produce {}",
+        out_lib.display()
+    );
     Ok(ext_dir)
 }
 
@@ -2395,5 +2600,866 @@ async fn remote_run_basim001_delta_slices_stage_base_once_both_pods_work_and_ada
     pod0.stop().await?;
     pod1.stop().await?;
     pod_other.stop().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_pod_duplicate_chunk_basim001_ext_cloud_only_pulls_p2p_without_fallback()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ext_dir = compile_test_ext(root.path())?;
+    let opts = ResolveOptions {
+        extra_search_dirs: vec![ext_dir.clone()],
+        use_default_search_dirs: false,
+        extra_sources: Vec::new(),
+        config_path: None,
+        fetch_cache: root.path().join("fetch"),
+        allow_network: false,
+    };
+    let rig = Rig::new_with_ext(Some(opts)).await?;
+    let mut pods = Vec::new();
+    for i in 0..3 {
+        pods.push(
+            rig.spawn_pod(
+                &format!("dup-pod-{i}"),
+                true,
+                None,
+                Duration::from_millis(150),
+            )
+            .await?,
+        );
+    }
+    let mut spec = remote_spec(&[("scene", "dup24")]);
+    spec.extensions = ExtRunSpec {
+        required: vec![ExtRequirement {
+            id: "baku.test_ext".to_owned(),
+            eval_ids: vec!["baku.test_ext.eval".to_owned()],
+            provenance: None,
+        }],
+        sources: Vec::new(),
+        bake_actors: false,
+    };
+    let (bundle, _bundle_len) = build_bundle(rig.dir.path(), "dup24-run", &spec)?;
+    let pod0 = [&pods[0]];
+    let permit = rig.mint_permit(&pod0).await?;
+    let handle = rig
+        .home
+        .start_cloud_remote_run(SESSION, None, &permit, &spec, &bundle)?;
+    let pin = ok_pin(drive_remote_run(handle).await?.0)?;
+    assert!(pin.meta.has_ext_envelope, "pin must include BAEXTE01 envelope");
+    let full_manifest = Manifest::decode(&pin.manifest_descriptor)?;
+    let full_unique = unique_chunk_count(&full_manifest);
+    assert!(
+        full_unique < full_manifest.chunks.len(),
+        "full duplicate-chunk manifest must have repeated chunks: unique={full_unique} total={}",
+        full_manifest.chunks.len()
+    );
+    let sim_slices = pin
+        .sim_slices
+        .as_ref()
+        .context("multi-frame BASIM001 RemoteRun must populate pin.sim_slices")?;
+    assert_eq!(sim_slices.frames.len(), 12);
+    let base_manifest = Manifest::decode(&sim_slices.base_manifest_descriptor)?;
+    let base_unique = unique_chunk_count(&base_manifest);
+    assert!(
+        base_unique < base_manifest.chunks.len(),
+        "base duplicate-chunk manifest must have repeated chunks: unique={base_unique} total={}",
+        base_manifest.chunks.len()
+    );
+    ensure!(
+        !pods[0].state.remote_ext_dirs.lock().unwrap().is_empty(),
+        "seeder must receive unpacked extension dirs for the remote run"
+    );
+
+    let all: Vec<&Pod> = pods.iter().collect();
+    let permit_render = rig.mint_permit(&all).await?;
+    let run = rig.home.start_cloud_remote(
+        render_spec((1..=12).collect(), 1, Calibration::Off),
+        None,
+        &permit_render,
+        &pin,
+    )?;
+    let frames = drive_render(run, 12).await?;
+    assert_eq!(frames.len(), 12);
+    for pod in &pods {
+        let errors = pod.state.take_errors();
+        ensure!(errors.is_empty(), "pod {} errors: {errors:?}", pod.name);
+        ensure!(
+            pod.state.render_calls.load(SeqCst) > 0,
+            "pod {} never rendered",
+            pod.name
+        );
+        ensure!(
+            !pod.state.rendered_frames.lock().unwrap().is_empty(),
+            "pod {} contributed zero frames",
+            pod.name
+        );
+        let dirs = pod
+            .state
+            .seen_ext_dirs
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .with_context(|| format!("pod {} received no extension dirs", pod.name))?;
+        ensure!(!dirs.is_empty());
+        assert_eq!(
+            std::fs::read(dirs[0].join("assets/marker.bin"))?,
+            b"BAKU_EXT_ASSET_OK"
+        );
+    }
+
+    let acct = rig.home.bake_accounting();
+    assert_eq!(acct.home_bake_bytes_sent, 0, "{acct:?}");
+    assert_eq!(acct.home_bake_bytes_recv, 0, "{acct:?}");
+    assert!(acct.pod_to_pod_bytes > 0, "{acct:?}");
+    let snapshot = rig.home.snapshot();
+    let snapshot_text = serde_json::to_string(&snapshot)?;
+    ensure!(
+        !snapshot_text.contains("remote_seeder_unreachable"),
+        "unexpected remote_seeder_unreachable in snapshot: {snapshot}"
+    );
+    let jobs = snapshot["jobs"].as_array().context("jobs array")?;
+    let job = jobs
+        .iter()
+        .find(|j| {
+            j["total"].as_u64() == Some(12) && j["session"].as_str() == Some(SESSION)
+        })
+        .context("missing 12-frame duplicate-chunk render job")?;
+    let p2p_succeeded = job["p2p_succeeded"].as_u64().unwrap_or(0);
+    let peer_bytes = job["peer_bytes_transferred"].as_u64().unwrap_or(0);
+    let p2p_saved = job["p2p_saved_bytes"].as_u64().unwrap_or(0);
+    assert!(p2p_succeeded > 0, "{job}");
+    assert!(peer_bytes > 0, "{job}");
+    assert!(p2p_saved > 0, "{job}");
+    assert_eq!(
+        job["p2p_fallback_reasons"],
+        serde_json::json!({}),
+        "unexpected P2P fallback reasons: {job}"
+    );
+    let workers = snapshot["workers"].as_array().context("workers array")?;
+    for pod in &pods[1..3] {
+        let id = pod.worker.id().to_string();
+        let row = workers
+            .iter()
+            .find(|w| w["id"].as_str() == Some(id.as_str()))
+            .with_context(|| format!("missing snapshot worker row for {}", pod.name))?;
+        assert!(
+            row["peer_bytes_transferred"].as_u64().unwrap_or(0) > 0,
+            "pod {} pulled zero bytes P2P: {row}",
+            pod.name
+        );
+    }
+    let lanes = job["lanes"].as_array().context("lanes array")?;
+    let mut per_pod_frames = Vec::new();
+    for pod in &pods {
+        let lane_id = hex::encode(pod.worker.id().as_bytes());
+        let verified = lanes
+            .iter()
+            .find(|lane| lane["id"].as_str() == Some(lane_id.as_str()))
+            .and_then(|lane| lane["verified"].as_u64())
+            .unwrap_or(0);
+        assert!(
+            verified >= 1,
+            "pod {} verified zero frames; lanes={lanes:?}",
+            pod.name
+        );
+        let rendered = pod.state.rendered_frames.lock().unwrap().len();
+        assert!(rendered >= 1, "pod {} rendered zero frames", pod.name);
+        per_pod_frames.push(verified);
+    }
+    eprintln!(
+        "[dup_chunk_3pod] unique_chunks={full_unique} total_chunks={} base_unique_chunks={base_unique} base_total_chunks={} p2p_succeeded={p2p_succeeded} peer_bytes_transferred={peer_bytes} p2p_saved_bytes={p2p_saved} home_bake_bytes_sent={} pod_to_pod_bytes={} per_pod_verified_frames={per_pod_frames:?}",
+        full_manifest.chunks.len(),
+        base_manifest.chunks.len(),
+        acct.home_bake_bytes_sent,
+        acct.pod_to_pod_bytes
+    );
+
+    for pod in pods {
+        pod.stop().await?;
+    }
+    rig.server.shutdown().await
+}
+
+#[cfg(feature = "test-hooks")]
+async fn bake_duplicate_pin(
+    rig: &Rig,
+    pod_name: &str,
+    variant: &str,
+) -> Result<(Pod, RemoteScenePin)> {
+    let pod = rig
+        .spawn_pod(pod_name, true, None, Duration::from_millis(0))
+        .await?;
+    let spec = remote_spec(&[("scene", variant)]);
+    let (bundle, _) = build_bundle(rig.dir.path(), &format!("{pod_name}-bake"), &spec)?;
+    let pods = [&pod];
+    let permit = rig.mint_permit(&pods).await?;
+    let handle = rig
+        .home
+        .start_cloud_remote_run(SESSION, None, &permit, &spec, &bundle)?;
+    let (result, _) = drive_remote_run(handle).await?;
+    let pin = ok_pin(result)?;
+    Ok((pod, pin))
+}
+
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zero_push_race_raw_seed_fetch_serves_duplicate_and_delta_chunks_immediately()
+-> Result<()> {
+    use ba_farm::home::testing::{
+        home_key, peer_epoch, raw_seed_fetch, sign_run_token, swarm_signature_count,
+    };
+    let rig = Rig::new().await?;
+    let (pod0, pin) = bake_duplicate_pin(&rig, "race-pod-0", "dup_small").await?;
+    let manifest = Manifest::decode(&pin.manifest_descriptor)?;
+    let unique = unique_chunk_count(&manifest);
+    assert!(
+        unique < manifest.chunks.len(),
+        "race scene must contain duplicate chunks: unique={unique} total={}",
+        manifest.chunks.len()
+    );
+    let mut counts = BTreeMap::<[u8; 32], usize>::new();
+    for chunk in &manifest.chunks {
+        *counts.entry(chunk.blake3).or_default() += 1;
+    }
+    let dup_hash = counts
+        .iter()
+        .find_map(|(hash, count)| (*count >= 2).then_some(*hash))
+        .context("scene must contain at least one duplicated chunk")?;
+    let dup_chunk = *manifest
+        .chunks
+        .iter()
+        .find(|chunk| chunk.blake3 == dup_hash)
+        .context("duplicate chunk missing from manifest")?;
+    let pod0_id = pod0.worker.id();
+    let pod0_addr = LAN.address(&pod0.worker.endpoint())?;
+    let pod0_epoch = peer_epoch(&rig.home, pod0_id).context("missing Pod 0 epoch")?;
+    let pod1_ep = LAN.bind(iroh::SecretKey::generate()).await?;
+    let pod1_addr = LAN.address(&pod1_ep)?;
+    let run_id = ba_farm::random::<16>();
+    let key = home_key(&rig.home);
+    let token = sign_run_token(
+        &key,
+        run_id,
+        0,
+        vec![
+            (pod0_addr.clone(), pod0_epoch),
+            (pod1_addr, 42),
+        ],
+        Some(pod0_id),
+    )?;
+    assert_eq!(
+        swarm_signature_count(&rig.home, run_id),
+        None,
+        "Home must never have signed or pushed Message::Swarm for the raw-token run"
+    );
+    let mut fetches = vec![
+        ("manifest_first", manifest.chunks[0]),
+        ("duplicate", dup_chunk),
+    ];
+    if let Some(slices) = pin.sim_slices.as_ref() {
+        let delta = Manifest::decode(&slices.frames[0].manifest_descriptor)?;
+        let delta_chunk = *delta
+            .chunks
+            .last()
+            .context("empty delta slice manifest")?;
+        fetches.push(("delta_slice", delta_chunk));
+    }
+    for (label, chunk) in fetches {
+        let started = Instant::now();
+        let res = timeout(
+            Duration::from_secs(2),
+            raw_seed_fetch(&pod1_ep, pod0_addr.clone(), &token, 42, chunk),
+        )
+        .await??;
+        let elapsed = started.elapsed();
+        let bytes = res
+            .map_err(|status| anyhow::anyhow!("{label} raw seed fetch returned status {status}"))?;
+        chunk.check(&bytes)?;
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{label} fetch took {elapsed:?} (old HELLO admit wait is 5s)"
+        );
+        eprintln!(
+            "[zero_push_race] label={label} elapsed_ms={} bytes={}",
+            elapsed.as_millis(),
+            bytes.len()
+        );
+    }
+    pod0.stop().await?;
+    rig.server.shutdown().await
+}
+
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_slice_delta_p2p_renders_eight_plus_frames_with_zero_per_slice_resigning()
+-> Result<()> {
+    use ba_farm::home::testing::swarm_signature_count;
+    let rig = Rig::new().await?;
+    let pod0 = rig
+        .spawn_pod(
+            "delta-resign-pod-0",
+            true,
+            None,
+            Duration::from_millis(1200),
+        )
+        .await?;
+    let pod1 = rig
+        .spawn_pod("delta-resign-pod-1", true, None, Duration::from_millis(2))
+        .await?;
+    let spec = remote_spec(&[("scene", "dup_multi10")]);
+    let (bundle, _) = build_bundle(rig.dir.path(), "delta-dup10", &spec)?;
+    let seeder = [&pod0];
+    let permit_bake = rig.mint_permit(&seeder).await?;
+    let run_handle = rig
+        .home
+        .start_cloud_remote_run(SESSION, None, &permit_bake, &spec, &bundle)?;
+    let pin = ok_pin(drive_remote_run(run_handle).await?.0)?;
+    let sim_slices = pin
+        .sim_slices
+        .as_ref()
+        .context("BASIM001 RemoteRun must populate sim_slices")?;
+    assert!(
+        sim_slices.frames.len() >= 8,
+        "expected at least 8 delta slices, got {}",
+        sim_slices.frames.len()
+    );
+    let base = Manifest::decode(&sim_slices.base_manifest_descriptor)?;
+    let base_unique = unique_chunk_count(&base);
+    assert!(
+        base_unique < base.chunks.len(),
+        "base manifest must contain duplicate chunks: unique={base_unique} total={}",
+        base.chunks.len()
+    );
+    let mut delta_slices = 0usize;
+    for frame_slice in &sim_slices.frames {
+        let delta = Manifest::decode(&frame_slice.manifest_descriptor)?;
+        let delta_unique = unique_chunk_count(&delta);
+        assert!(
+            delta_unique < delta.chunks.len(),
+            "delta slice frame {} must contain duplicate chunks: unique={delta_unique} total={}",
+            frame_slice.frame,
+            delta.chunks.len()
+        );
+        delta_slices += 1;
+    }
+    assert!(delta_slices >= 8);
+
+    let cohorts = [&pod0, &pod1];
+    let permit = rig.mint_permit(&cohorts).await?;
+    let expected_frames = sim_slices.frames.len();
+    let mut run = rig.home.start_cloud_remote(
+        render_spec((1..=expected_frames as i32).collect(), 1, Calibration::Off),
+        None,
+        &permit,
+        &pin,
+    )?;
+    let run_id = run.id();
+    wait(|| swarm_signature_count(&rig.home, run_id).is_some_and(|n| n >= 1)).await?;
+    let sig_before = swarm_signature_count(&rig.home, run_id)
+        .context("missing swarm signature count before slices")?;
+    assert_eq!(
+        sig_before, 1,
+        "expected exactly one signed RunToken once both pods are in the swarm"
+    );
+    let mut verified = 0usize;
+    timeout(WAIT, async {
+        loop {
+            match run.next().await? {
+                Event::Render { .. } => {
+                    bail!("cloud-only delta run must not render on Home")
+                }
+                Event::Verified { .. } => verified += 1,
+                Event::Complete => break,
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    let sig_after = swarm_signature_count(&rig.home, run_id)
+        .context("run disappeared before post-slice signature count")?;
+    assert_eq!(
+        sig_after, sig_before,
+        "per-slice grant re-signing detected: before={sig_before} after={sig_after}"
+    );
+    assert_eq!(
+        sig_after, 1,
+        "expected zero per-slice re-signing (1 signature total), got {sig_after}"
+    );
+    assert_eq!(verified, expected_frames);
+    let pod1_frames = pod1.state.rendered_frames.lock().unwrap().len();
+    let pod0_frames = pod0.state.rendered_frames.lock().unwrap().len();
+    assert!(
+        pod1_frames >= 8,
+        "Pod 1 must render >= 8 consecutive delta slices via P2P, got {pod1_frames}"
+    );
+    let pod1_slices = pod1.state.slice_bytes_seen.lock().unwrap().len();
+    assert!(
+        pod1_slices >= 8,
+        "Pod 1 must receive >= 8 delta sim slices, got {pod1_slices}"
+    );
+    let pod0_errors = pod0.state.take_errors();
+    let pod1_errors = pod1.state.take_errors();
+    ensure!(pod0_errors.is_empty(), "pod0 errors: {pod0_errors:?}");
+    ensure!(pod1_errors.is_empty(), "pod1 errors: {pod1_errors:?}");
+
+    let snapshot = rig.home.snapshot();
+    let snapshot_text = serde_json::to_string(&snapshot)?;
+    ensure!(
+        !snapshot_text.contains("remote_seeder_unreachable"),
+        "unexpected remote_seeder_unreachable in snapshot: {snapshot}"
+    );
+    let jobs = snapshot["jobs"].as_array().context("jobs array")?;
+    let job = jobs
+        .iter()
+        .find(|j| {
+            j["total"].as_u64() == Some(expected_frames as u64)
+                && j["session"].as_str() == Some(SESSION)
+        })
+        .context("missing multi-slice delta job")?;
+    let p2p_succeeded = job["p2p_succeeded"].as_u64().unwrap_or(0);
+    let peer_bytes = job["peer_bytes_transferred"].as_u64().unwrap_or(0);
+    assert!(p2p_succeeded > 0, "{job}");
+    assert!(peer_bytes > 0, "{job}");
+    assert_eq!(job["home_scene_bytes_sent"].as_u64(), Some(0), "{job}");
+    let acct = rig.home.bake_accounting();
+    assert_eq!(acct.home_bake_bytes_sent, 0, "{acct:?}");
+    assert!(acct.pod_to_pod_bytes > 0, "{acct:?}");
+    let workers = snapshot["workers"].as_array().context("workers array")?;
+    let pod1_id = pod1.worker.id().to_string();
+    let row = workers
+        .iter()
+        .find(|w| w["id"].as_str() == Some(pod1_id.as_str()))
+        .context("missing Pod 1 worker row")?;
+    assert!(
+        row["peer_bytes_transferred"].as_u64().unwrap_or(0) > 0,
+        "Pod 1 pulled zero bytes P2P: {row}"
+    );
+    eprintln!(
+        "[delta_multi_slice_no_resign] delta_slices={delta_slices} base_unique_chunks={base_unique} base_total_chunks={} pod0_frames={pod0_frames} pod1_frames={pod1_frames} pod1_slices={pod1_slices} p2p_succeeded={p2p_succeeded} peer_bytes_transferred={peer_bytes} home_bake_bytes_sent={} sig_before={sig_before} sig_after={sig_after}",
+        base.chunks.len(),
+        acct.home_bake_bytes_sent
+    );
+
+    drop(run);
+    pod0.stop().await?;
+    pod1.stop().await?;
+    rig.server.shutdown().await
+}
+
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn skewed_clock_security_fail_closed_and_cloud_only_failure_telemetry() -> Result<()> {
+    use ba_farm::home::testing::{
+        SEED_STATUS_NOT_FOUND, SEED_STATUS_REVOKED, SEED_STATUS_UNAUTHORIZED, home_key,
+        peer_epoch, raw_seed_fetch, sign_run_token, swarm_signature_count,
+    };
+    use ba_farm::manifest::Chunk;
+    use std::time::UNIX_EPOCH;
+
+    let rig = Rig::new().await?;
+    let (pod0, pin) = bake_duplicate_pin(&rig, "sec-pod-0", "dup_small").await?;
+    let manifest = Manifest::decode(&pin.manifest_descriptor)?;
+    let chunk = *manifest.chunks.first().context("empty manifest")?;
+    let manifest_unique = unique_chunk_count(&manifest);
+    ensure!(
+        manifest_unique < manifest.chunks.len(),
+        "security fixture scene must contain duplicate chunks"
+    );
+    let pod0_id = pod0.worker.id();
+    let pod0_addr = LAN.address(&pod0.worker.endpoint())?;
+    let pod0_epoch = peer_epoch(&rig.home, pod0_id).context("missing Pod 0 epoch")?;
+    let caller_ep = LAN.bind(iroh::SecretKey::generate()).await?;
+    let caller_addr = LAN.address(&caller_ep)?;
+    let key = home_key(&rig.home);
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_secs();
+    let peers = || {
+        vec![
+            (pod0_addr.clone(), pod0_epoch),
+            (caller_addr.clone(), 42),
+        ]
+    };
+
+    for issued in [
+        0u64,
+        now_unix.saturating_sub(86_400),
+        now_unix.saturating_add(86_400),
+        u64::MAX,
+    ] {
+        let token = sign_run_token(
+            &key,
+            ba_farm::random::<16>(),
+            issued,
+            peers(),
+            Some(pod0_id),
+        )?;
+        let started = Instant::now();
+        let res = timeout(
+            Duration::from_secs(2),
+            raw_seed_fetch(&caller_ep, pod0_addr.clone(), &token, 42, chunk),
+        )
+        .await??;
+        let elapsed = started.elapsed();
+        let bytes = res
+            .map_err(|status| anyhow::anyhow!("skewed issued={issued} returned status {status}"))?;
+        chunk.check(&bytes)?;
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "skewed issued={issued} fetch took {elapsed:?}"
+        );
+        eprintln!(
+            "[security_skew] issued={issued} elapsed_ms={} bytes={}",
+            elapsed.as_millis(),
+            bytes.len()
+        );
+    }
+
+    let forged_key = iroh::SecretKey::generate();
+    let forged_token = sign_run_token(
+        &forged_key,
+        ba_farm::random::<16>(),
+        now_unix,
+        peers(),
+        Some(pod0_id),
+    )?;
+    let res = timeout(
+        Duration::from_secs(2),
+        raw_seed_fetch(&caller_ep, pod0_addr.clone(), &forged_token, 42, chunk),
+    )
+    .await??;
+    assert_eq!(
+        res,
+        Err(SEED_STATUS_UNAUTHORIZED),
+        "forged Home key must return STATUS_UNAUTHORIZED"
+    );
+
+    let outsider_ep = LAN.bind(iroh::SecretKey::generate()).await?;
+    let roster_token = sign_run_token(
+        &key,
+        ba_farm::random::<16>(),
+        now_unix,
+        peers(),
+        Some(pod0_id),
+    )?;
+    let res = timeout(
+        Duration::from_secs(2),
+        raw_seed_fetch(&outsider_ep, pod0_addr.clone(), &roster_token, 42, chunk),
+    )
+    .await??;
+    assert_eq!(
+        res,
+        Err(SEED_STATUS_UNAUTHORIZED),
+        "peer outside signed roster must return STATUS_UNAUTHORIZED"
+    );
+
+    let epoch_token = sign_run_token(
+        &key,
+        ba_farm::random::<16>(),
+        now_unix,
+        peers(),
+        Some(pod0_id),
+    )?;
+    let res = timeout(
+        Duration::from_secs(2),
+        raw_seed_fetch(&caller_ep, pod0_addr.clone(), &epoch_token, 43, chunk),
+    )
+    .await??;
+    assert_eq!(
+        res,
+        Err(SEED_STATUS_UNAUTHORIZED),
+        "wrong caller epoch must return STATUS_UNAUTHORIZED"
+    );
+
+    let bad_pod0_peers = vec![
+        (pod0_addr.clone(), pod0_epoch.wrapping_add(1)),
+        (caller_addr.clone(), 42),
+    ];
+    let wrong_epoch_token = sign_run_token(
+        &key,
+        ba_farm::random::<16>(),
+        now_unix,
+        bad_pod0_peers,
+        Some(pod0_id),
+    )?;
+    let res = timeout(
+        Duration::from_secs(2),
+        raw_seed_fetch(&caller_ep, pod0_addr.clone(), &wrong_epoch_token, 42, chunk),
+    )
+    .await??;
+    assert_eq!(
+        res,
+        Err(SEED_STATUS_UNAUTHORIZED),
+        "wrong Pod 0 epoch must return STATUS_UNAUTHORIZED"
+    );
+
+    let unpinned_bytes = b"secret-unpinned-cas-chunk-that-must-never-be-served".to_vec();
+    let unpinned_chunk = Chunk::new(&unpinned_bytes);
+    pod0.worker
+        .store()
+        .put(&unpinned_chunk, &unpinned_bytes)
+        .await?;
+    let unpinned_token = sign_run_token(
+        &key,
+        ba_farm::random::<16>(),
+        now_unix,
+        peers(),
+        Some(pod0_id),
+    )?;
+    let started = Instant::now();
+    let res = timeout(
+        Duration::from_secs(2),
+        raw_seed_fetch(
+            &caller_ep,
+            pod0_addr.clone(),
+            &unpinned_token,
+            42,
+            unpinned_chunk,
+        ),
+    )
+    .await??;
+    let elapsed = started.elapsed();
+    assert_eq!(
+        res,
+        Err(SEED_STATUS_NOT_FOUND),
+        "unpinned local CAS chunk must return STATUS_NOT_FOUND immediately"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "unpinned chunk check took {elapsed:?}"
+    );
+    eprintln!(
+        "[security_unpinned] elapsed_ms={} status={SEED_STATUS_NOT_FOUND}",
+        elapsed.as_millis()
+    );
+
+    let revoked_seeder = rig
+        .spawn_pod("revoked-seeder-0", true, None, Duration::from_secs(3))
+        .await?;
+    let revoked_sibling = rig
+        .spawn_pod("revoked-sibling-1", true, None, Duration::from_secs(3))
+        .await?;
+    let rev_spec = remote_spec(&[("scene", "dup_small")]);
+    let (rev_bundle, _) = build_bundle(rig.dir.path(), "revoked-bake", &rev_spec)?;
+    let seeder_only = [&revoked_seeder];
+    let rev_permit_bake = rig.mint_permit(&seeder_only).await?;
+    let rev_handle = rig.home.start_cloud_remote_run(
+        SESSION,
+        None,
+        &rev_permit_bake,
+        &rev_spec,
+        &rev_bundle,
+    )?;
+    let rev_pin = ok_pin(drive_remote_run(rev_handle).await?.0)?;
+    let rev_manifest = Manifest::decode(&rev_pin.manifest_descriptor)?;
+    let rev_chunk = *rev_manifest.chunks.first().context("empty revoked manifest")?;
+    let both = [&revoked_seeder, &revoked_sibling];
+    let rev_permit = rig.mint_permit(&both).await?;
+    let rev_run = rig.home.start_cloud_remote(
+        render_spec(vec![1], 1, Calibration::Off),
+        None,
+        &rev_permit,
+        &rev_pin,
+    )?;
+    let rev_id = rev_run.id();
+    wait(|| swarm_signature_count(&rig.home, rev_id).is_some()).await?;
+    let rev_addr = LAN.address(&revoked_seeder.worker.endpoint())?;
+    let rev_epoch = peer_epoch(&rig.home, revoked_seeder.worker.id())
+        .context("missing revoked seeder epoch")?;
+    let rev_token = sign_run_token(
+        &key,
+        rev_id,
+        now_unix,
+        vec![
+            (rev_addr.clone(), rev_epoch),
+            (caller_addr.clone(), 42),
+        ],
+        Some(revoked_seeder.worker.id()),
+    )?;
+    let started = Instant::now();
+    let pre_cancel = timeout(
+        Duration::from_secs(2),
+        raw_seed_fetch(&caller_ep, rev_addr.clone(), &rev_token, 42, rev_chunk),
+    )
+    .await??;
+    let pre_cancel_bytes = pre_cancel
+        .map_err(|status| anyhow::anyhow!("pre-cancel fetch returned status {status}"))?;
+    rev_chunk.check(&pre_cancel_bytes)?;
+    eprintln!(
+        "[security_revoked] pre_cancel_elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+    rig.home.cancel(rev_id);
+    let revoke_started = Instant::now();
+    let revoked_status = loop {
+        let waited = timeout(
+            Duration::from_secs(2),
+            raw_seed_fetch(&caller_ep, rev_addr.clone(), &rev_token, 42, rev_chunk),
+        )
+        .await??;
+        match waited {
+            Err(status) => break Some(status),
+            Ok(bytes) => {
+                rev_chunk.check(&bytes)?;
+                if revoke_started.elapsed() > Duration::from_secs(2) {
+                    bail!("token for canceled run {rev_id:?} remained accepted after RevokeSwarm");
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    assert_eq!(
+        revoked_status,
+        Some(SEED_STATUS_REVOKED),
+        "canceled run token must return STATUS_REVOKED immediately"
+    );
+    eprintln!(
+        "[security_revoked] revoked_elapsed_ms={} status={SEED_STATUS_REVOKED}",
+        revoke_started.elapsed().as_millis()
+    );
+    drop(rev_run);
+    revoked_seeder.stop().await?;
+    revoked_sibling.stop().await?;
+
+    let fail_pod1 = rig
+        .spawn_pod("fail-pod-1", true, None, Duration::from_millis(50))
+        .await?;
+    let scene_bytes = fill_incompressible(256 * 1024, 0xFA11_0FE1_1234_5678);
+    let recipe = Recipe {
+        device: Device::Cpu,
+        product: Product::Sequence,
+        width: 16,
+        height: 16,
+        percentage: 100,
+        samples: 4,
+    };
+    let fail_manifest = Manifest::from_bytes(&scene_bytes, recipe)?;
+    let fail_descriptor = fail_manifest.encode()?;
+    let fake_pin = RemoteScenePin {
+        manifest_descriptor: fail_descriptor.clone(),
+        manifest_sha256: sha256(&fail_descriptor),
+        logical_bytes: fail_manifest.len,
+        seeder_id: *pod0.worker.id().as_bytes(),
+        shared_volume: false,
+        volume_id: String::new(),
+        provider: "studio".to_owned(),
+        preset: "rtx4090".to_owned(),
+        meta: RemoteSceneMeta {
+            width: 16,
+            height: 16,
+            percentage: 100,
+            samples: 4,
+            fps: 24.0,
+            frame_start: 1,
+            frame_end: 3,
+            engine: "CYCLES".to_owned(),
+            device: Device::Cpu,
+            file_format: "PNG".to_owned(),
+            color_mode: "RGBA".to_owned(),
+            color_depth: "8".to_owned(),
+            film_transparent: false,
+            packed_frames: vec![1, 2, 3],
+            has_sim_bundle: false,
+            sim_bytes: 0,
+            blend_bytes: 0,
+            has_ext_envelope: false,
+            required_extensions: Vec::new(),
+            raw_scene_len: scene_bytes.len() as u64,
+            raw_scene_sha256: sha256(&scene_bytes),
+            warnings: Vec::new(),
+        },
+        input_bytes_uploaded: 0,
+        input_cache_hit_bytes: 0,
+        cas_new_bytes: fail_manifest.len,
+        cas_reused_bytes: 0,
+        sim_slices: None,
+    };
+    let fail_pods = [&pod0, &fail_pod1];
+    let fail_permit = rig.mint_permit(&fail_pods).await?;
+    let mut fail_run = rig.home.start_cloud_remote(
+        render_spec(vec![1, 2, 3], 1, Calibration::Off),
+        None,
+        &fail_permit,
+        &fake_pin,
+    )?;
+    let fail_error = timeout(WAIT, async {
+        loop {
+            match fail_run.next().await {
+                Ok(Event::Render { .. }) => {
+                    bail!("cloud-only failure test must not render on Home")
+                }
+                Ok(_) => continue,
+                Err(err) => return Ok::<_, anyhow::Error>(format!("{err:#}")),
+            }
+        }
+    })
+    .await??;
+    eprintln!("[cloud_only_failure] run_error={fail_error}");
+
+    let fail_snapshot = rig.home.snapshot();
+    let jobs = fail_snapshot["jobs"].as_array().context("jobs array")?;
+    let fail_job = jobs
+        .iter()
+        .find(|j| {
+            j["total"].as_u64() == Some(3)
+                && j["session"].as_str() == Some(SESSION)
+                && j["job"].as_str() == Some("remote-render")
+        })
+        .context("missing cloud-only failure job")?;
+    let p2p_attempted = fail_job["p2p_attempted"].as_u64().unwrap_or(0);
+    assert!(
+        p2p_attempted > 0,
+        "expected p2p_attempted > 0: {fail_job}"
+    );
+    let reasons = fail_job["p2p_fallback_reasons"]
+        .as_object()
+        .context("p2p_fallback_reasons object")?;
+    let not_found_count = reasons
+        .get("not_found")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    assert!(
+        not_found_count > 0,
+        "expected not_found fallback reason count > 0, got {reasons:?} in {fail_job}"
+    );
+    let fail_workers = fail_snapshot["workers"]
+        .as_array()
+        .context("workers array")?;
+    let mut details = Vec::new();
+    if let Some(detail) = fail_job["ineligibility"]["detail"].as_str() {
+        details.push(detail.to_owned());
+    }
+    for worker in fail_workers {
+        if let Some(detail) = worker["ineligibility"]["detail"].as_str() {
+            details.push(detail.to_owned());
+        }
+    }
+    let pod0_text = pod0.worker.id().to_string();
+    let matching_detail = details
+        .iter()
+        .find(|detail| {
+            detail.contains("remote_seeder_unreachable")
+                && detail.contains("not_found")
+                && detail.contains(&pod0_text)
+                && detail.contains("127.0.0.1:")
+        })
+        .with_context(|| {
+            format!(
+                "no refusal detail contained remote_seeder_unreachable + not_found + pod0 id {pod0_text} + route 127.0.0.1:; details={details:?}"
+            )
+        })?;
+    assert!(matching_detail.contains("remote_seeder_unreachable"));
+    assert!(matching_detail.contains("not_found"));
+    assert!(matching_detail.contains(&pod0_text));
+    assert!(matching_detail.contains("127.0.0.1:"));
+    eprintln!(
+        "[cloud_only_failure] p2p_attempted={p2p_attempted} reasons={reasons:?} detail={matching_detail}"
+    );
+
+    drop(fail_run);
+    pod0.stop().await?;
+    fail_pod1.stop().await?;
     rig.server.shutdown().await
 }

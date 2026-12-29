@@ -352,7 +352,7 @@ fn pack_remote_scene_inner(
     };
     let mut warnings = crate::render_export::metal_texture_warnings(ctx.engine);
     let scratch = ctx.state.scratch_dir.clone();
-    let bundle = crate::render_export::fluids::Bundle::capture_reporting_with_actors(
+    let bundle = crate::render_export::fluids::Bundle::capture_reporting_with_actors_compressed(
         ctx.engine,
         &scratch,
         &frames,

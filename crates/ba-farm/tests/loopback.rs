@@ -1208,9 +1208,14 @@ impl ba_farm::iroh::protocol::ProtocolHandler for CorruptPeer {
         conn: ba_farm::iroh::endpoint::Connection,
     ) -> Result<(), ba_farm::iroh::protocol::AcceptError> {
         let (mut tx, mut rx) = conn.accept_bi().await?;
-        let _ = rx.read_to_end(256).await.unwrap();
-        // Correct length, false Bao parent pair. The requester must discard
-        // this leg and reissue only its missing credits to Home.
+        let _ = rx
+            .read_to_end(ba_farm::wire::MAX_GRANT + 256)
+            .await
+            .unwrap();
+        // STATUS_OK, then a correct length with a false Bao parent pair. The
+        // requester must discard this leg and reissue only its missing credits
+        // to Home.
+        tx.write_all(&[0u8]).await.unwrap();
         tx.write_all(&(32u64 << 10).to_le_bytes()).await.unwrap();
         tx.write_all(&[0; 64]).await.unwrap();
         tx.finish().unwrap();

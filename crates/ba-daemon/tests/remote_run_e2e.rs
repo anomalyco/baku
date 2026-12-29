@@ -390,8 +390,8 @@ pub fn run(s: baku.Scene) needs { baku.Baku, std.sys.Stdio } fails { baku.BaErro
     assert_eq!(stdout1, "SNOW_BAKE tag=probe\n", "stdout/args mismatch");
     let sealed1 = std::fs::read(&out1).expect("sealed snow scene");
     assert!(
-        sealed1.starts_with(b"BLENDER"),
-        "sealed scene is not a .blend"
+        sealed1.starts_with(b"BLENDER") || sealed1.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]),
+        "sealed scene is neither raw nor zstd-compressed .blend"
     );
     assert!(
         sealed1.ends_with(b"BASIM001"),
@@ -1026,7 +1026,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku, baku.BakuExt, std.sys.Stdio } fails
         "stdout {stdout:?}"
     );
     let sealed = std::fs::read(&out).expect("sealed linked scene");
-    assert!(sealed.starts_with(b"BLENDER"));
+    assert!(sealed.starts_with(b"BLENDER") || sealed.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]));
     assert_eq!(meta.raw_scene_len as usize, sealed.len());
     assert_eq!(meta.raw_scene_sha256, sha256(&sealed));
     let index = ba_protocol::farm::linked::Index::parse(&sealed)
@@ -1045,7 +1045,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku, baku.BakuExt, std.sys.Stdio } fails
     );
 
     let scene = &sealed[..index.scene_len];
-    assert!(scene.starts_with(b"BLENDER"));
+    assert!(scene.starts_with(b"BLENDER") || scene.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]));
     let names = blend_object_names(scene);
     eprintln!("[test2] sealed objects={names:?}");
     assert!(
@@ -1509,28 +1509,36 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
         assert!(luma > 0.5, "frame {frame} is black: luma={luma}");
     }
 
-    let status_out = guard.home.ba(&["status"], &root, None);
-    let status = parse_json(&status_out, "home status");
-    eprintln!("[test3] status farm: {}", status["farm"]);
-    let jobs = status["farm"]["jobs"]
-        .as_array()
-        .unwrap_or_else(|| panic!("missing farm jobs in status: {status}"));
+    let status_deadline = Instant::now() + Duration::from_secs(5);
     let mut found_remote_job = false;
     let mut max_peer_bytes = 0u64;
-    for job in jobs {
-        if job["stage"] != "complete" {
-            continue;
+    let last_jobs = loop {
+        let status_out = guard.home.ba(&["status"], &root, None);
+        let status = parse_json(&status_out, "home status");
+        let jobs = status["farm"]["jobs"]
+            .as_array()
+            .unwrap_or_else(|| panic!("missing farm jobs in status: {status}"));
+        for job in jobs {
+            if job["stage"] != "complete" {
+                continue;
+            }
+            let hit = job["home_scene_bytes_sent"] == 0
+                && job["peer_bytes_transferred"].as_u64().unwrap_or(0) > 0;
+            max_peer_bytes =
+                max_peer_bytes.max(job["peer_bytes_transferred"].as_u64().unwrap_or(0));
+            if hit {
+                found_remote_job = true;
+            }
         }
-        let hit = job["home_scene_bytes_sent"] == 0
-            && job["peer_bytes_transferred"].as_u64().unwrap_or(0) > 0;
-        max_peer_bytes = max_peer_bytes.max(job["peer_bytes_transferred"].as_u64().unwrap_or(0));
-        if hit {
-            found_remote_job = true;
+        if found_remote_job || Instant::now() >= status_deadline {
+            eprintln!("[test3] status farm: {}", status["farm"]);
+            break jobs.clone();
         }
-    }
+        std::thread::sleep(Duration::from_millis(100));
+    };
     assert!(
         found_remote_job,
-        "no complete render job with home_scene_bytes_sent==0 and peer_bytes_transferred>0: {jobs:?}"
+        "no complete render job with home_scene_bytes_sent==0 and peer_bytes_transferred>0: {last_jobs:?}"
     );
     eprintln!(
         "[test3] byte accounting status: home_scene_bytes_sent=0 peer_bytes_transferred(pod_to_pod_bytes)={max_peer_bytes}"
@@ -1578,7 +1586,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku, std.sys.Stdio } fails { baku.BaErro
     );
     assert!(baked.is_file(), "pulled baked.blend missing");
     let baked_bytes = std::fs::read(&baked).unwrap();
-    assert!(baked_bytes.starts_with(b"BLENDER"));
+    assert!(baked_bytes.starts_with(b"BLENDER") || baked_bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]));
     let base = base_blend_bytes(&baked_bytes);
     let names = blend_object_names(base);
     assert!(

@@ -251,16 +251,63 @@ impl Driver {
     }
 }
 
+/// One-byte status codes returned by the `baku/seed/1` server.
+pub const SEED_STATUS_OK: u8 = crate::swarm::STATUS_OK;
+pub const SEED_STATUS_NOT_FOUND: u8 = crate::swarm::STATUS_NOT_FOUND;
+pub const SEED_STATUS_UNAUTHORIZED: u8 = crate::swarm::STATUS_UNAUTHORIZED;
+pub const SEED_STATUS_REVOKED: u8 = crate::swarm::STATUS_REVOKED;
+pub const SEED_STATUS_RELAY_BUDGET: u8 = crate::swarm::STATUS_RELAY_BUDGET;
+
+/// Home's signing key for forging signed run tokens in integration tests.
+pub fn home_key(home: &Home) -> iroh::SecretKey {
+    home.lock().trust.key()
+}
+
+/// The active Home link epoch recorded for `peer`.
+pub fn peer_epoch(home: &Home, peer: EndpointId) -> Option<u64> {
+    home.lock().peers.get(&peer).map(|p| p.owner.epoch)
+}
+
+/// How many distinct run-token signatures Home has issued for `run`.
+pub fn swarm_signature_count(home: &Home, run: Id) -> Option<usize> {
+    home.lock()
+        .runs
+        .get(&run)
+        .map(|r| r.swarm.signature_count())
+}
+
+/// Sign a self-contained `baku/seed/1` run token directly.
+pub fn sign_run_token(
+    key: &iroh::SecretKey,
+    run: Id,
+    issued: u64,
+    peers: Vec<(iroh::EndpointAddr, u64)>,
+    producer: Option<EndpointId>,
+) -> Result<Vec<u8>> {
+    crate::swarm::sign_test_run_token(key, run, issued, peers, producer)
+}
+
+/// Fetch one chunk (or observe the raw `baku/seed/1` status byte) without
+/// any Home `Message::Swarm` push.
+pub async fn raw_seed_fetch(
+    ep: &iroh::Endpoint,
+    addr: iroh::EndpointAddr,
+    token: &[u8],
+    caller_epoch: u64,
+    chunk: crate::manifest::Chunk,
+) -> Result<std::result::Result<Vec<u8>, u8>> {
+    crate::swarm::raw_seed_fetch(ep, addr, token, caller_epoch, chunk).await
+}
+
 /// Deterministic, signed-list ordering used by real workers.
 pub fn stripe_sources(chunks: &[crate::manifest::Chunk], peers: usize) -> Result<Vec<usize>> {
     ensure!((1..=ba_protocol::farm::MAX_PEERS).contains(&peers));
-    let n = chunks.len() as u32;
-    let sorted = crate::swarm::allowed(chunks, (n, n, n))?;
+    let sorted = crate::swarm::unique_sorted(chunks);
     let stripes = crate::swarm::stripes(&sorted, peers);
     Ok(chunks.iter().map(|c| stripes[&c.blake3]).collect())
 }
 
-/// Read the actual projected wire leaves and expand the signed selection.
+/// Read the actual projected wire leaves and expand the shared selection.
 /// Used by the model to compare with its own frame-to-sample mapping.
 pub fn projected_leaves(
     data: Vec<u8>,
@@ -281,7 +328,14 @@ pub fn projected_leaves(
     let projected = index.project(&source, units)?;
     let view = projected.view.as_ref().context("no view")?;
     let manifest = Manifest::decode(&projected.descriptor)?;
-    let allowed = crate::swarm::allowed(&manifest.chunks, view.shared)?;
+    let (prefix, start, end) = view.shared;
+    ensure!(
+        prefix <= start && start <= end && (end as usize) <= manifest.chunks.len(),
+        "invalid shared leaves"
+    );
+    let mut selected = manifest.chunks[..prefix as usize].to_vec();
+    selected.extend_from_slice(&manifest.chunks[start as usize..end as usize]);
+    let allowed = crate::swarm::unique_sorted(&selected);
     let mut spool = Vec::new();
     for i in 0..manifest.chunks.len() {
         spool.extend(view.leaf(source.local_bytes()?, i)?);

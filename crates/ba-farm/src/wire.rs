@@ -45,9 +45,12 @@ pub enum SeedFailure {
     Timeout,
     Verification,
     Transfer,
+    NotFound,
+    Unauthorized,
+    RelayBudget,
 }
 impl SeedFailure {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 10] = [
         Self::Grant,
         Self::Revoked,
         Self::Unreachable,
@@ -55,6 +58,9 @@ impl SeedFailure {
         Self::Timeout,
         Self::Verification,
         Self::Transfer,
+        Self::NotFound,
+        Self::Unauthorized,
+        Self::RelayBudget,
     ];
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -65,6 +71,9 @@ impl SeedFailure {
             Self::Timeout => "peer_timeout",
             Self::Verification => "invalid_proof",
             Self::Transfer => "transfer_failed",
+            Self::NotFound => "not_found",
+            Self::Unauthorized => "unauthorized",
+            Self::RelayBudget => "relay_budget",
         }
     }
 }
@@ -2837,6 +2846,19 @@ mod tests {
         for msg in sample() {
             let body = encode_body(&msg).expect("encode");
             assert!(body.len() <= MAX_CONTROL_FRAME - FRAME_HEADER_LEN);
+            assert_eq!(decode_body(msg.tag(), &body).expect("decode"), msg);
+        }
+        for reason in [
+            SeedFailure::NotFound,
+            SeedFailure::Unauthorized,
+            SeedFailure::RelayBudget,
+        ] {
+            let msg = Message::SeedFallback {
+                offer: id(9),
+                index: 4,
+                reason,
+            };
+            let body = encode_body(&msg).expect("encode");
             assert_eq!(decode_body(msg.tag(), &body).expect("decode"), msg);
         }
     }
