@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 const WAIT_ACTIVE: Duration = Duration::from_secs(300);
 const WAIT_FINISH: Duration = Duration::from_secs(900);
 const MIN_STALE_FREEZE: Duration = Duration::from_secs(66);
+const MIN_STALE_LIVE_SECS: f64 = 120.0;
+const TARGET_STALE_LIVE_SECS: f64 = 160.0;
+/// Matches the `ba-farm` broker and `config::Workload::frames` upper bound.
+const MAX_WORKLOAD_FRAMES: u32 = 100_000;
 
 pub fn exercise(h: &Harness, w: &Workload, lane: &Lane, fault: &str) -> Result<Value> {
     match fault {
@@ -449,7 +453,92 @@ fn flap(h: &Harness, w: &Workload, lane: &Lane) -> Result<Value> {
     }))
 }
 
+/// Scale the frame count (rather than `samples`, which Cycles adaptive sampling
+/// can cap early on simple scenes) when the unfrozen lanes would drain the
+/// configured workload before the ~65–80 s freeze, replacement, and thaw window.
+fn size_stale_freeze_frames(base_frames: u32, frame_ms: f64, active_lanes: usize) -> u32 {
+    if !frame_ms.is_finite() || frame_ms <= 0.0 {
+        return base_frames;
+    }
+    let lanes = active_lanes.max(1) as f64;
+    let frame_s = frame_ms.max(4.0) / 1000.0;
+    let estimated_s = (f64::from(base_frames) * frame_s) / lanes;
+    if estimated_s >= MIN_STALE_LIVE_SECS {
+        return base_frames;
+    }
+    let needed = ((TARGET_STALE_LIVE_SECS * lanes) / frame_s).ceil();
+    let clamped = needed.min(f64::from(MAX_WORKLOAD_FRAMES)) as u32;
+    clamped.max(base_frames)
+}
+
+fn probe_home_frame_ms(h: &Harness, w: &Workload) -> Result<f64> {
+    let probe_dir = h.private.path().join("tmp/f2-probe");
+    std::fs::create_dir_all(&probe_dir)?;
+    let probe_png = probe_dir.join("probe.png");
+    let probe_str = probe_png.to_string_lossy().into_owned();
+    let device = if h.cfg.home.device == "CPU" {
+        "CPU"
+    } else {
+        "GPU"
+    };
+    let width = w.width.to_string();
+    let height = w.height.to_string();
+    let warmup_spp = w.samples.min(4).to_string();
+    let samples = w.samples.to_string();
+    // Warm the daemon renderer worker once (BVH/kernel cache) before timing.
+    let _ = h.ba(&[
+        "--daemon",
+        "render.frame",
+        "--device",
+        device,
+        "--width",
+        &width,
+        "--height",
+        &height,
+        "--samples",
+        &warmup_spp,
+        "--path",
+        &probe_str,
+    ])?;
+    // Take the fastest of up to 3 warm probes so a transient spike on a shared
+    // GPU does not under-size the workload; stop early on genuinely slow hosts.
+    let mut best_ms = f64::INFINITY;
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        let out = h.ba(&[
+            "--daemon",
+            "render.frame",
+            "--device",
+            device,
+            "--width",
+            &width,
+            "--height",
+            &height,
+            "--samples",
+            &samples,
+            "--path",
+            &probe_str,
+        ])?;
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let ms = serde_json::from_str::<Value>(&out)
+            .ok()
+            .and_then(|v| v.get("render_ms").and_then(Value::as_f64))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(wall_ms);
+        best_ms = best_ms.min(ms);
+        if best_ms >= 5_000.0 {
+            break;
+        }
+    }
+    Ok(best_ms)
+}
+
 fn stale_freeze(h: &Harness, w: &Workload, lane: &Lane) -> Result<Value> {
+    let probe_ms = probe_home_frame_ms(h, w)?;
+    let mut sized = w.clone();
+    // While `lane` is stopped, Home plus the remaining paired workers stay active.
+    sized.frames = size_stale_freeze_frames(w.frames, probe_ms, h.workers.len());
+    let w = &sized;
     let out = unique_out(h, w, lane, "f2_stale_freeze");
     let mut r = h.render(w, &out, &[])?;
     let (snapshot, targets) = wait_lane_render(h, &mut r, w, lane, &BTreeSet::new())?;
@@ -892,4 +981,34 @@ fn kill_recovery(h: &Harness, w: &Workload, lane: &Lane, fault: &str) -> Result<
         "lane_identities": entries,
         "ghost_leases": 0,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_stale_freeze_frames_scales_fast_hosts_and_preserves_slow_ones() {
+        // 0.24 s/frame * 120 = 28.8 s (< 120 s) -> ceil(160 / 0.24) = 667 frames.
+        let fast = size_stale_freeze_frames(120, 240.0, 1);
+        assert_eq!(fast, 667);
+        assert!(f64::from(fast) * 0.24 >= TARGET_STALE_LIVE_SECS);
+        assert!(f64::from(fast - 1) * 0.24 < TARGET_STALE_LIVE_SECS);
+
+        // Just under vs. at/above the 120 s threshold.
+        assert_eq!(size_stale_freeze_frames(120, 999.0, 1), 161);
+        assert_eq!(size_stale_freeze_frames(120, 1_000.0, 1), 120);
+        assert_eq!(size_stale_freeze_frames(120, 5_000.0, 1), 120);
+
+        // Multiple unfrozen lanes drain proportionally faster.
+        assert_eq!(size_stale_freeze_frames(120, 1_000.0, 2), 320);
+
+        // Degenerate measurements never shrink or overflow.
+        assert_eq!(size_stale_freeze_frames(120, 0.0, 1), 120);
+        assert_eq!(size_stale_freeze_frames(120, -10.0, 1), 120);
+        assert_eq!(size_stale_freeze_frames(120, f64::NAN, 1), 120);
+        assert_eq!(size_stale_freeze_frames(120, f64::INFINITY, 1), 120);
+        assert_eq!(size_stale_freeze_frames(120, 240.0, 0), 667);
+        assert_eq!(size_stale_freeze_frames(120, 0.5, 4), MAX_WORKLOAD_FRAMES);
+    }
 }
