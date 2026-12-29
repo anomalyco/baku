@@ -1317,6 +1317,7 @@ pub fn digest_blend_doc(
 }
 
 /// Unlike shot tiles, a general derivative has no separate frame/camera key.
+#[cfg(feature = "farm")]
 pub(crate) fn producer_digest(bytes: &[u8]) -> Result<u64, String> {
     producer_digest_exact(&ExactSave::from(bytes))
 }

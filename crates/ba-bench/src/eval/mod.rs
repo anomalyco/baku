@@ -115,9 +115,9 @@ USAGE:
     ba-bench eval --compare <baseline.toml> <candidate.toml> [--out-md PATH]
 
 OPTIONS:
-    --list                 list all 14 available eval tasks and exit
+    --list                 list all 18 available eval tasks and exit
     --task ID              run one task (repeatable)
-    --all                  run all 14 eval tasks
+    --all                  run all 18 eval tasks
     --mode MODE            `oracle-smoke`, `opencode`, or `agent`
                            (defaults to `opencode` when --model or --matrix is given)
     --matrix PATH          TOML model matrix (see crates/ba-bench/eval-matrix.toml)
@@ -678,6 +678,11 @@ fn run_one_trial(job: &TrialJob, env: &SuiteEnv) -> TaskResult {
 
     if let Some(sp) = &env.skill_path {
         let _ = fs::copy(sp, exec_work_dir.join("SKILL.md"));
+        if let Some(refs_dir) = sp.parent().map(|p| p.join("references"))
+            && refs_dir.is_dir()
+        {
+            let _ = runner::copy_dir_recursive(&refs_dir, &exec_work_dir.join("references"));
+        }
     }
     let prompt_text = tasks::prompt(job.spec.id, &env.device);
     let prompt_file = exec_work_dir.join("PROMPT.md");
@@ -693,10 +698,13 @@ fn run_one_trial(job: &TrialJob, env: &SuiteEnv) -> TaskResult {
         device: env.device.clone(),
     };
 
-    if let Err(e) = tasks::setup_fixture(job.spec.id, &ctx) {
-        let _ = fs::write(&transcript_path, format!("[fixture error] {e}\n"));
-        return failed_setup_result(job, env, &archived_work_dir, &transcript_path, &runtime_dir, &tmp_dir, "fixture_setup", e);
-    }
+    let _fixture_guard = match tasks::setup_fixture(job.spec.id, &ctx) {
+        Ok(guard) => guard,
+        Err(e) => {
+            let _ = fs::write(&transcript_path, format!("[fixture error] {e}\n"));
+            return failed_setup_result(job, env, &archived_work_dir, &transcript_path, &runtime_dir, &tmp_dir, "fixture_setup", e);
+        }
+    };
 
     let timeout = Duration::from_secs(job.model.timeout_secs.unwrap_or(env.default_timeout_secs));
     let started = Instant::now();

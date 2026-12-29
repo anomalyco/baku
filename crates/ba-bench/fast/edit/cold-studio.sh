@@ -11,7 +11,7 @@ cp .opencode/skills/baku/SKILL.md "$work/.opencode/skills/baku/"
 cp "$bin/ba" "$work/"
 brief=$("$bin/ba-edit-fast" --studio-fixture "$work/reel")
 printf '%s\n' "$brief" >"$out/brief.txt"
-model=opencode/deepseek-v4.1-flash-ultra-fast
+model=${BA_EVAL_MODEL:?set BA_EVAL_MODEL to <provider/model#variant>}
 (
   cd "$work"
   export PATH="$work:$PATH" XDG_CONFIG_HOME="$out/config"

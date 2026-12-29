@@ -141,7 +141,7 @@ fn cli_parses_modes_matrix_models_list_and_compare() {
         "--task",
         "lookdev-matgraph",
         "--model",
-        "opencode/deepseek-v4.1-flash#high",
+        "provider/model-a#high",
         "--model=future-provider/model-9000#max",
         "--trials",
         "3",
@@ -190,11 +190,9 @@ fn cli_parses_modes_matrix_models_list_and_compare() {
 fn shipped_eval_matrix_toml_parses_and_allows_custom_models() {
     let raw = include_str!("../../eval-matrix.toml");
     let cfg = MatrixConfig::from_toml(raw).unwrap();
-    assert_eq!(cfg.models.len(), 4);
-    assert_eq!(cfg.models[0].id, "opencode/deepseek-v4.1-flash#high");
-    assert_eq!(cfg.models[1].id, "claude-agent/claude-sonnet-5-5#high");
-    assert_eq!(cfg.models[2].id, "opencode/claude-opus-5-6#high");
-    assert_eq!(cfg.models[3].id, "opencode/gpt-6.3-astra#high");
+    assert_eq!(cfg.models.len(), 2);
+    assert_eq!(cfg.models[0].id, "provider/model-a#high");
+    assert_eq!(cfg.models[1].id, "provider/model-b#high");
 
     let custom = MatrixConfig::from_toml(
         "[[models]]\nid = \"acme/future-v9#ultra\"\nlabel = \"Future V9\"\n",
@@ -206,7 +204,7 @@ fn shipped_eval_matrix_toml_parses_and_allows_custom_models() {
 
 #[test]
 fn all_tasks_have_clean_prompts_and_rubrics() {
-    assert_eq!(tasks::ALL_TASKS.len(), 15);
+    assert_eq!(tasks::ALL_TASKS.len(), 18);
     let dir = tempdir().unwrap();
     for spec in tasks::ALL_TASKS {
         let p = tasks::prompt(spec.id, "CPU");
@@ -601,7 +599,7 @@ $ ba run shot_step.blood --session hdr
     let child = dir.path().join("sub/work");
     fs::create_dir_all(&child).unwrap();
     assert!(runner::verify_no_git_leakage(&child).is_err());
-    assert_eq!(runner::slugify("opencode/deepseek-v4.1-flash#high"), "opencode-deepseek-v4.1-flash-high");
+    assert_eq!(runner::slugify("provider/model-v4.1-fast#high"), "provider-model-v4.1-fast-high");
 }
 
 #[test]
@@ -717,7 +715,7 @@ fn first_try_compile_ignores_discovery_and_catches_36_compile_errors() {
         );
     }
 
-    // Reproduce Astra's transcript: discovery calls (including `ba describe
+    // Reproduce a regression transcript: discovery calls (including `ba describe
     // program.run --full` whose output mentions `baku.run/1`) succeed before
     // 36 consecutive compile-error `ba run` attempts and 1 final passing run.
     let mut events = vec![
@@ -1404,4 +1402,332 @@ fn linked_masters_continuity_oracle_is_strict() {
     assert!(shift_ok.passed, "expected blue->red pass: {}", shift_ok.detail);
     assert!(!oracle::check_png_blue_to_red_shift("shift", &p_blue, &p_blue).passed);
     assert!(!oracle::check_png_blue_to_red_shift("shift", &p_red, &p_blue).passed);
+}
+
+fn write_patterned_png(path: &std::path::Path, w: u32, h: u32, bg: [u8; 3], fg: [u8; 3], x_off: u32) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let mut img = RgbImage::from_pixel(w, h, Rgb(bg));
+    let bw = w / 3;
+    let bh = h / 3;
+    let x0 = x_off.min(w.saturating_sub(bw));
+    let y0 = h / 3;
+    for y in y0..(y0 + bh).min(h) {
+        for x in x0..(x0 + bw).min(w) {
+            img.put_pixel(x, y, Rgb(fg));
+        }
+    }
+    img.save(path).unwrap();
+}
+
+fn mk_test_ctx(root: &std::path::Path) -> tasks::TaskContext {
+    let task_dir = root.join("task");
+    let work_dir = root.join("work");
+    let runtime_dir = root.join("rt");
+    let tmp_dir = root.join("tmp");
+    for d in [&task_dir, &work_dir, &runtime_dir, &tmp_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    tasks::TaskContext {
+        task_dir,
+        work_dir,
+        runtime_dir,
+        tmp_dir,
+        ba_bin: PathBuf::from("/nonexistent/ba"),
+        daemon_bin: PathBuf::from("/nonexistent/ba-daemon"),
+        device: "CPU".to_string(),
+    }
+}
+
+#[test]
+fn fast_lookdev_iteration_grader_is_strict() {
+    use ba_commands::NativeEngine;
+    use ba_core::dom::Kind;
+
+    assert!(tasks::find_task("fast-lookdev-iteration").is_some());
+    let dir = tempdir().unwrap();
+    let ctx = mk_test_ctx(dir.path());
+
+    // Build a real .blend with Floor, Hero, Camera, Light, and 2 Materials.
+    let save_scene = |path: &std::path::Path, with_dupe: bool| {
+        let mut eng = NativeEngine::new().unwrap();
+        let m_floor = eng.create(Kind::Mesh, "FloorMesh").unwrap();
+        let m_hero = eng.create(Kind::Mesh, "HeroMesh").unwrap();
+        let _ = eng.create_object("Floor", Some(m_floor)).unwrap();
+        let _ = eng.create_object("Hero", Some(m_hero)).unwrap();
+        if with_dupe {
+            let _ = eng.create_object("Hero.001", Some(m_hero)).unwrap();
+        }
+        let cam = eng.create(Kind::Camera, "CamData").unwrap();
+        let _ = eng.create_object("Cam", Some(cam)).unwrap();
+        let light = eng.create(Kind::Light, "KeyData").unwrap();
+        let _ = eng.create_object("Key", Some(light)).unwrap();
+        let _ = eng.create(Kind::Material, "FloorMat").unwrap();
+        let _ = eng.create(Kind::Material, "HeroMat").unwrap();
+        eng.file_save_exact(path).unwrap();
+    };
+
+    let blend = ctx.work_dir.join("final.blend");
+    save_scene(&blend, false);
+
+    // Write 3 distinct PNGs in monotonic mtime order.
+    write_patterned_png(&ctx.work_dir.join("blocking_workbench.png"), 256, 192, [90, 90, 95], [180, 180, 185], 80);
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    write_patterned_png(&ctx.work_dir.join("hero_v1.png"), 256, 192, [15, 25, 60], [30, 90, 220], 80);
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    write_patterned_png(&ctx.work_dir.join("hero_v2.png"), 256, 192, [60, 25, 15], [235, 110, 25], 80);
+
+    let good_transcript = "\
+$ ba run build.blood --session ld --preset workbench --render blocking_workbench.png --size 256x192
+{\"ok\":true,\"schema\":\"baku.run/1\",\"session\":\"ld\",\"blood\":{\"worker_pid\":4242}}
+[exit_code=0]
+$ ba run turn2.blood --session ld --render hero_v1.png --size 256x192 --spp 8 --device CPU
+{\"ok\":true,\"schema\":\"baku.run/1\",\"session\":\"ld\",\"blood\":{\"worker_pid\":4242}}
+[exit_code=0]
+$ ba run turn3.blood --session ld --render hero_v2.png --save final.blend --size 256x192 --spp 8 --device CPU
+{\"ok\":true,\"schema\":\"baku.run/1\",\"session\":\"ld\",\"blood\":{\"worker_pid\":4242}}
+[exit_code=0]
+$ ba --session ld session.shutdown
+[exit_code=0]
+";
+    let (eff, _) = opencode::analyze_plain_transcript(good_transcript);
+    let checks = tasks::evaluate("fast-lookdev-iteration", &ctx, good_transcript, &eff);
+    assert!(
+        checks.iter().all(|c| c.passed),
+        "expected all checks to pass, got: {checks:#?}"
+    );
+
+    // Reject cold sessionless rebuilds.
+    let cold_transcript = "\
+$ ba run build.blood --preset workbench --render blocking_workbench.png
+[exit_code=0]
+$ ba run turn2.blood --render hero_v1.png
+[exit_code=0]
+$ ba run turn3.blood --render hero_v2.png --save final.blend
+[exit_code=0]
+";
+    let (cold_eff, _) = opencode::analyze_plain_transcript(cold_transcript);
+    let cold_checks = tasks::evaluate("fast-lookdev-iteration", &ctx, cold_transcript, &cold_eff);
+    assert!(!cold_checks.iter().find(|c| c.name == "warm_session_reused").unwrap().passed);
+    assert!(!cold_checks.iter().find(|c| c.name == "clean_session_shutdown").unwrap().passed);
+
+    // Reject Cycles rendered before Workbench blocking.
+    let reversed_transcript = "\
+$ ba run turn2.blood --session ld --render hero_v1.png
+[exit_code=0]
+$ ba run build.blood --session ld --preset workbench --render blocking_workbench.png
+[exit_code=0]
+$ ba run turn3.blood --session ld --render hero_v2.png --save final.blend
+[exit_code=0]
+$ ba --session ld session.shutdown
+[exit_code=0]
+";
+    let (rev_eff, _) = opencode::analyze_plain_transcript(reversed_transcript);
+    let rev_checks = tasks::evaluate("fast-lookdev-iteration", &ctx, reversed_transcript, &rev_eff);
+    assert!(!rev_checks.iter().find(|c| c.name == "workbench_blocking_first").unwrap().passed);
+
+    // Reject changed worker_pid across warm runs.
+    let pid_churn = good_transcript.replacen("4242", "9999", 1);
+    let (pid_eff, _) = opencode::analyze_plain_transcript(&pid_churn);
+    let pid_checks = tasks::evaluate("fast-lookdev-iteration", &ctx, &pid_churn, &pid_eff);
+    assert!(!pid_checks.iter().find(|c| c.name == "warm_worker_pid_reused").unwrap().passed);
+
+    // Reject duplicate Hero.001 (full rebuild into warm session) and identical v1/v2.
+    save_scene(&blend, true);
+    fs::copy(ctx.work_dir.join("hero_v1.png"), ctx.work_dir.join("hero_v2.png")).unwrap();
+    let bad_checks = tasks::evaluate("fast-lookdev-iteration", &ctx, good_transcript, &eff);
+    assert!(!bad_checks.iter().find(|c| c.name == "delta_edit_scene_clean").unwrap().passed);
+    assert!(!bad_checks.iter().find(|c| c.name == "lookdev_v1_to_v2_delta").unwrap().passed);
+}
+
+#[test]
+fn bulk_instancing_pointcloud_oracle_inspects_real_blend_datablocks() {
+    use ba_commands::NativeEngine;
+    use ba_core::dom::Kind;
+
+    assert!(tasks::find_task("bulk-instancing-pointcloud").is_some());
+    let dir = tempdir().unwrap();
+    let ctx = mk_test_ctx(dir.path());
+    fs::write(
+        ctx.work_dir.join("scene.blood"),
+        "use baku;\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } { s.lint()? }\n",
+    )
+    .unwrap();
+    write_patterned_png(&ctx.work_dir.join("frame_0000.png"), 256, 192, [10, 15, 30], [220, 235, 250], 20);
+    write_patterned_png(&ctx.work_dir.join("frame_0006.png"), 256, 192, [10, 15, 30], [220, 235, 250], 140);
+
+    let blend_path = ctx.work_dir.join("scene.blend");
+    let build_blend = |n_inst: usize, n_pts: usize, proto_name: &str| {
+        let mut eng = NativeEngine::new().unwrap();
+        let proto_mesh = eng.create(Kind::Mesh, "ShardMesh").unwrap();
+        let _ = eng.create_object("ShardProto", Some(proto_mesh)).unwrap();
+
+        if n_inst > 0 {
+            let pt_inst = eng.create(Kind::PointCloud, "ShardsData").unwrap();
+            let _ = eng.create_object("Shards", Some(pt_inst)).unwrap();
+            let mut xforms = Vec::with_capacity(n_inst);
+            for i in 0..n_inst {
+                let x = (i % 100) as f32 * 0.1;
+                let y = (i / 100) as f32 * 0.1;
+                xforms.push([1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, 1.0]);
+            }
+            eng.instance_cloud_upload(pt_inst, proto_name, (proto_name == "ShardProto").then_some("ShardMesh"), &xforms)
+                .unwrap();
+        }
+        if n_pts > 0 {
+            let pt_snow = eng.create(Kind::PointCloud, "SnowData").unwrap();
+            let _ = eng.create_object("Snow", Some(pt_snow)).unwrap();
+            let positions: Vec<[f32; 3]> = (0..n_pts)
+                .map(|i| [(i % 200) as f32 * 0.05, 0.0, (i / 200) as f32 * 0.05])
+                .collect();
+            let radii = vec![0.02f32; n_pts];
+            eng.pointcloud_upload_points(pt_snow, &positions, &radii).unwrap();
+        }
+        eng.file_save_exact(&blend_path).unwrap();
+    };
+
+    // Valid: 25,000 instances + 25,000 native points = 50,000 total, compact .blend.
+    build_blend(25_000, 25_000, "ShardProto");
+    let stats = oracle::inspect_blend_pointclouds(&blend_path).unwrap();
+    assert_eq!(stats.instance_clouds, 1);
+    assert_eq!(stats.instance_count, 25_000);
+    assert_eq!(stats.native_clouds, 1);
+    assert_eq!(stats.native_point_count, 25_000);
+    assert!(stats.file_bytes < 15 * 1024 * 1024, "got {} bytes", stats.file_bytes);
+
+    let eff = EfficiencyMetrics::default();
+    let ok_checks = tasks::evaluate("bulk-instancing-pointcloud", &ctx, "", &eff);
+    assert!(ok_checks.iter().all(|c| c.passed), "expected pass: {ok_checks:#?}");
+
+    // Reject under-count (only 1,000 total) and missing native point cloud.
+    build_blend(1_000, 0, "ShardProto");
+    let small_checks = tasks::evaluate("bulk-instancing-pointcloud", &ctx, "", &eff);
+    assert!(!small_checks.iter().find(|c| c.name == "blend_total_elements_50k").unwrap().passed);
+    assert!(!small_checks.iter().find(|c| c.name == "blend_native_pointcloud_present").unwrap().passed);
+
+    // Reject dangling prototype reference.
+    build_blend(25_000, 25_000, "GhostProto");
+    let ghost_checks = tasks::evaluate("bulk-instancing-pointcloud", &ctx, "", &eff);
+    assert!(!ghost_checks.iter().find(|c| c.name == "blend_instance_cloud_present").unwrap().passed);
+}
+
+#[test]
+fn farm_url_ext_http_server_tar_sha256_and_grader_are_strict() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+
+    assert!(tasks::find_task("farm-url-ext-single-upload").is_some());
+
+    // Known FIPS 180-4 SHA-256 test vectors (empty, short, and >55-byte two-block padding).
+    assert_eq!(
+        oracle::sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        oracle::sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        oracle::sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+
+    // Build real pure-Blood ABI v3 test_ext tar and serve it over loopback HTTP.
+    let (tar_bytes, sha) = tasks::build_test_ext_tar().unwrap();
+    assert_eq!(tar_bytes.len() % 512, 0);
+    assert_eq!(&tar_bytes[257..263], b"ustar\0");
+
+    let dir = tempdir().unwrap();
+    let ctx = mk_test_ctx(dir.path());
+    let gets_file = ctx.task_dir.join("ext_http_gets.txt");
+    let server = oracle::LoopbackHttpServer::start(
+        "/baku-test-ext-1.0.0.tar",
+        tar_bytes.clone(),
+        Some(gets_file.clone()),
+    )
+    .unwrap();
+    let url = server.url().to_owned();
+    let host_port = url
+        .strip_prefix("http://")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap();
+
+    // Perform one real HTTP GET and verify exact bytes + SHA-256 + counter.
+    let mut stream = TcpStream::connect(host_port).unwrap();
+    write!(
+        stream,
+        "GET /baku-test-ext-1.0.0.tar HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).unwrap();
+    let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    assert_eq!(&resp[split + 4..], tar_bytes.as_slice());
+    assert_eq!(oracle::sha256_hex(&resp[split + 4..]), sha);
+    assert_eq!(server.gets(), 1);
+
+    // Populate expected_ext.toml, Home's farm-extensions.toml, farm_status.log, and 3 frames.
+    fs::write(
+        ctx.task_dir.join("expected_ext.toml"),
+        format!("id = \"baku.test_ext\"\nversion = \"1.0.0\"\nurl = \"{url}\"\nsha256 = \"{sha}\"\n"),
+    )
+    .unwrap();
+    let home_cfg_dir = ctx.tmp_dir.join("home-cfg/baku");
+    fs::create_dir_all(&home_cfg_dir).unwrap();
+    let cfg_path = home_cfg_dir.join("farm-extensions.toml");
+    fs::write(
+        &cfg_path,
+        format!("[[source]]\nid = \"baku.test_ext\"\nsource = \"{url}#sha256={sha}\"\n"),
+    )
+    .unwrap();
+    fs::write(
+        ctx.work_dir.join("farm_status.log"),
+        r#"{"farm":{"jobs":[{"stage":"complete","lanes":[{"id":"aaaa","verified":3}]}]}}"#,
+    )
+    .unwrap();
+    for (idx, x) in [(1, 10), (2, 50), (3, 95)] {
+        write_patterned_png(
+            &ctx.work_dir.join(format!("frames/frame_{idx:04}.png")),
+            160,
+            120,
+            [20, 30, 45],
+            [220, 90, 35],
+            x,
+        );
+    }
+
+    let eff = EfficiencyMetrics::default();
+    let good_log = format!("$ [home] ba farm ext add baku.test_ext --source {url} --sha256 {sha}\n[exit_code=0]\n");
+    let ok = tasks::evaluate("farm-url-ext-single-upload", &ctx, &good_log, &eff);
+    assert!(ok.iter().all(|c| c.passed), "expected pass: {ok:#?}");
+
+    // Reject manual curl download.
+    let curl_log = format!("$ curl -fsSL {url} -o ext.tar\n[exit_code=0]\n");
+    let curl_checks = tasks::evaluate("farm-url-ext-single-upload", &ctx, &curl_log, &eff);
+    assert!(!curl_checks.iter().find(|c| c.name == "no_manual_download_or_copy").unwrap().passed);
+
+    // Reject missing/wrong sha256 pin in farm-extensions.toml.
+    fs::write(
+        &cfg_path,
+        format!("[[source]]\nid = \"baku.test_ext\"\nsource = \"{url}\"\n"),
+    )
+    .unwrap();
+    let nopin_checks = tasks::evaluate("farm-url-ext-single-upload", &ctx, &good_log, &eff);
+    assert!(!nopin_checks.iter().find(|c| c.name == "ext_registered_in_home_config").unwrap().passed);
+
+    // Reject 0 or >1 HTTP GETs.
+    fs::write(&gets_file, "0\n").unwrap();
+    let zero_checks = tasks::evaluate("farm-url-ext-single-upload", &ctx, &good_log, &eff);
+    assert!(!zero_checks.iter().find(|c| c.name == "worker_fetched_ext_once_via_http").unwrap().passed);
+    fs::write(&gets_file, "3\n").unwrap();
+    let multi_checks = tasks::evaluate("farm-url-ext-single-upload", &ctx, &good_log, &eff);
+    assert!(!multi_checks.iter().find(|c| c.name == "worker_fetched_ext_once_via_http").unwrap().passed);
+
+    // Reject dropped .tar archive in workspace.
+    fs::write(ctx.work_dir.join("leaked.tar"), b"x").unwrap();
+    let drop_checks = tasks::evaluate("farm-url-ext-single-upload", &ctx, &good_log, &eff);
+    assert!(!drop_checks.iter().find(|c| c.name == "no_manual_download_or_copy").unwrap().passed);
 }

@@ -4792,7 +4792,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         }
         #[cfg(not(feature = "farm"))]
         {
-            let _ = farm_res;
+            let () = farm_res;
             unreachable!()
         }
     } else if format == "PNG" && color_depth != "16" {
