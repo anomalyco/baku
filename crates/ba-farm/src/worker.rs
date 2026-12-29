@@ -193,6 +193,7 @@ pub struct Worker<R> {
     #[cfg(test)]
     ext_install_delay: Duration,
     hostname: String,
+    locality: Option<crate::locality::Locality>,
     ext_caps_override: Option<crate::ext::ExtCaps>,
     net: Network,
     endpoint: Endpoint,
@@ -366,6 +367,7 @@ impl<R: Renderer> Worker<R> {
             #[cfg(test)]
             ext_install_delay: Duration::ZERO,
             hostname: String::new(),
+            locality: None,
             ext_caps_override: None,
             net,
             endpoint,
@@ -485,6 +487,11 @@ impl<R: Renderer> Worker<R> {
             );
         }
         self.sync_outbox_count();
+    }
+
+    pub fn with_locality(mut self, locality: crate::locality::Locality) -> Self {
+        self.locality = Some(locality);
+        self
     }
 
     /// Override the extension & target-triple capabilities advertised on connect.
@@ -930,6 +937,14 @@ impl<R: Renderer> Worker<R> {
                 .filter(|h| h.len() <= crate::wire::MAX_ROUTE_HINTS)
                 .unwrap_or_default();
             link.send(Message::Routes { route_hints }).await?;
+            let locality = self
+                .locality
+                .clone()
+                .unwrap_or_else(|| crate::locality::Locality::from_env_or_default(ephemeral));
+            link.send(Message::Locality {
+                cluster_id: locality.cluster_id,
+            })
+            .await?;
         }
         {
             let home_addr = self
@@ -1404,7 +1419,7 @@ impl<R: Renderer> Worker<R> {
                 self.pinned_exts.lock().await.insert(packed.blake3, chunks);
             }
             await_staging_step(link, req_id, 1, staging_beat, self.cache.sync()).await??;
-            self.swarm.register_known_leaves(&manifest.chunks);
+            self.swarm.set_pinned_ext(packed.blake3, &manifest.chunks);
             self.pending_offer_exts
                 .lock()
                 .await
@@ -1603,7 +1618,7 @@ impl<R: Renderer> Worker<R> {
                     .insert(blake3, unique_chunks);
             }
             await_staging_step(link, req_id, 1, staging_beat, self.cache.sync()).await??;
-            self.swarm.register_known_leaves(&manifest.chunks);
+            self.swarm.set_pinned_ext(blake3, &manifest.chunks);
             let cache_root = self.spool.clone();
             let parse_id = id.clone();
             let (dir, parsed) = await_staging_step(
@@ -7293,9 +7308,9 @@ mod tests {
     #[test]
     fn cold_runtime_can_exhaust_disk_even_when_scene_fits() {
         let (scene, free, runtime) = (200 << 20, 1024 << 20, 900 << 20);
-        assert!(capacity(scene, None, free, 0, crate::store::DEFAULT_BUDGET).is_none());
+        assert!(capacity(scene, None, free, 0, 32 << 30).is_none());
         let (quota, required, available) =
-            capacity(scene, None, free, runtime, crate::store::DEFAULT_BUDGET).unwrap();
+            capacity(scene, None, free, runtime, 32 << 30).unwrap();
         assert!(!quota && required >= 1300 << 20 && available == free);
     }
 
@@ -7303,7 +7318,7 @@ mod tests {
     fn quota_and_filesystem_are_distinct_byte_limits() {
         let size = 2_801_826_229;
         let (quota, required, available) =
-            capacity(size, None, 500, 0, crate::store::DEFAULT_BUDGET).unwrap();
+            capacity(size, None, 500, 0, 32 << 30).unwrap();
         assert!(!quota);
         let copies = if cfg!(any(windows, target_os = "macos")) {
             3
@@ -7322,10 +7337,10 @@ mod tests {
                 Some(size - 1),
                 u64::MAX,
                 0,
-                crate::store::DEFAULT_BUDGET
+                32 << 30
             ),
             Some((true, size, size - 1))
         );
-        assert!(capacity(size, Some(size), required, 0, crate::store::DEFAULT_BUDGET).is_none());
+        assert!(capacity(size, Some(size), required, 0, 32 << 30).is_none());
     }
 }

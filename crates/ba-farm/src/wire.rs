@@ -586,6 +586,10 @@ pub enum Message {
         grant: Vec<u8>,
         chunks: Vec<u8>,
     },
+    /// Canonical cluster locality announced by a peer.
+    Locality {
+        cluster_id: String,
+    },
     Capacity {
         offer: Id,
         quota: bool,
@@ -756,6 +760,7 @@ impl Message {
             Self::ExtStage { .. } => 51,
             Self::ExtStaged { .. } => 52,
             Self::SeedChunks { .. } => 53,
+            Self::Locality { .. } => 54,
         }
     }
 
@@ -820,6 +825,7 @@ pub fn tag_name(tag: u8) -> Option<&'static str> {
         51 => "ExtStage",
         52 => "ExtStaged",
         53 => "SeedChunks",
+        54 => "Locality",
         _ => return None,
     })
 }
@@ -1291,6 +1297,14 @@ fn validate(msg: &Message) -> Result<()> {
                 );
             }
         }
+        Message::Locality { cluster_id } => {
+            let parsed =
+                crate::locality::Locality::parse(cluster_id).context("invalid cluster locality")?;
+            ensure!(
+                parsed.cluster_id == *cluster_id,
+                "non-canonical cluster locality"
+            );
+        }
         Message::Need { indices, .. } | Message::Receive { indices, .. } => {
             if indices.is_empty() || indices.len() > MAX_INDICES {
                 bail!("request lists {} indices, cap {MAX_INDICES}", indices.len());
@@ -1717,6 +1731,7 @@ fn encode_body(msg: &Message) -> Result<Vec<u8>> {
             e.bytes(grant);
             e.bytes(chunks);
         }
+        Message::Locality { cluster_id } => e.bytes(cluster_id.as_bytes()),
         Message::RemoteRun {
             run,
             offer,
@@ -2083,6 +2098,9 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<Message> {
             run: d.id()?,
             grant: d.bytes(MAX_GRANT)?,
             chunks: d.bytes(MAX_BULK_NODE as usize)?,
+        },
+        54 => Message::Locality {
+            cluster_id: String::from_utf8(d.bytes(crate::locality::MAX_CLUSTER_ID_LEN)?)?,
         },
         10 => Message::Ready {
             lane: d.byte()?,
@@ -2767,6 +2785,9 @@ mod tests {
                 grant: vec![6; 128],
                 chunks: vec![7; 128],
             },
+            Message::Locality {
+                cluster_id: "cloud:runpod:us-ks-2".into(),
+            },
             Message::Decline {
                 offer: id(12),
                 reason: AbiMismatch,
@@ -2962,10 +2983,10 @@ mod tests {
             seen.push(tag);
         }
         seen.sort_unstable();
-        assert_eq!(seen, (1..=53).filter(|tag| *tag != 9).collect::<Vec<u8>>());
+        assert_eq!(seen, (1..=54).filter(|tag| *tag != 9).collect::<Vec<u8>>());
         assert_eq!(tag_name(0), None);
         assert_eq!(tag_name(9), None);
-        assert_eq!(tag_name(54), None);
+        assert_eq!(tag_name(55), None);
     }
 
     #[test]

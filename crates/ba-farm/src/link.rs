@@ -192,6 +192,7 @@ pub(crate) struct HomeLinkHandle {
     pub conn: Connection,
     pub epoch: u64,
     swarm: Arc<Mutex<Fence>>,
+    aux_fences: Arc<Mutex<BTreeMap<Id, Fence>>>,
     credit_tx: Option<mpsc::Sender<Outbound>>,
 }
 
@@ -199,6 +200,12 @@ impl HomeLinkHandle {
     pub fn fence_for_run(&self, run: Id) -> Option<Fence> {
         if self.conn.close_reason().is_some() {
             return None;
+        }
+        if let Some(fence) = self.aux_fences.lock().unwrap().get(&run) {
+            if fence.cancel.is_cancelled() || fence.mesh_cancel.is_cancelled() {
+                return None;
+            }
+            return Some(fence.clone());
         }
         let mut token = self.swarm.lock().unwrap();
         if token.run == run {
@@ -222,6 +229,23 @@ impl HomeLinkHandle {
             credit_tx: None,
             ..Fence::default()
         })
+    }
+
+    /// Auxiliary grants never replace the primary run fence.
+    pub fn aux_fence_for_run(&self, run: Id) -> Option<Fence> {
+        if self.conn.close_reason().is_some() {
+            return None;
+        }
+        let mut fences = self.aux_fences.lock().unwrap();
+        let fence = fences.entry(run).or_insert_with(|| Fence {
+            run,
+            credit_tx: self.credit_tx.clone(),
+            ..Fence::default()
+        });
+        if fence.cancel.is_cancelled() || fence.mesh_cancel.is_cancelled() {
+            return None;
+        }
+        Some(fence.clone())
     }
 }
 
@@ -720,6 +744,7 @@ impl Link {
             conn: self.conn.clone(),
             epoch: self.epoch,
             swarm: self.swarm.clone(),
+            aux_fences: self.aux_fences.clone(),
             credit_tx: self.swarm_worker.then(|| self.tx.clone()),
         }
     }

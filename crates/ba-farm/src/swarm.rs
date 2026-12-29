@@ -5,7 +5,8 @@ use crate::{
     endpoint::Network,
     leases::Owner,
     link::{Fence, HomeLinkHandle, Link, LinkGrantSender, LinkSwarmCtx, Revoker},
-    manifest::Chunk,
+    locality::{LAN_CLUSTER, Locality, SourceTier, source_tier_str},
+    manifest::{CHUNK_SIZE, Chunk, MAX_CHUNKS, MAX_DESCRIPTOR},
     store::Store,
     wire::SeedFailure,
 };
@@ -80,6 +81,10 @@ pub(crate) struct RunToken {
     pub issued: u64,
     pub peers: Vec<(EndpointAddr, u64)>,
     pub producer: Option<EndpointId>,
+    /// Optional canonical cluster IDs parallel to `peers` (empty = single cluster).
+    pub clusters: Vec<String>,
+    /// True for isolated auxiliary `SeedChunks` grants (cross-run CAS / ext fan-out).
+    pub aux: bool,
 }
 impl RunToken {
     pub(crate) fn sign(&self, key: &SecretKey) -> Result<Vec<u8>> {
@@ -121,7 +126,24 @@ impl RunToken {
                     .any(|(a, e)| a.id.as_bytes() == &local.peer && *e == local.epoch),
             "wrong authority"
         );
+        ensure!(
+            token.clusters.is_empty() || token.clusters.len() == token.peers.len(),
+            "cluster list mismatch"
+        );
         Ok((token, sig))
+    }
+    pub(crate) fn cluster_of(&self, idx: usize) -> &str {
+        self.clusters
+            .get(idx)
+            .map(String::as_str)
+            .unwrap_or(LAN_CLUSTER)
+    }
+    pub(crate) fn is_multi_cluster(&self) -> bool {
+        self.clusters.len() == self.peers.len()
+            && self
+                .clusters
+                .first()
+                .is_some_and(|first| self.clusters.iter().any(|c| c != first))
     }
     #[cfg(test)]
     pub(crate) fn verify_peer(&self, remote: EndpointId, local: EndpointId) -> bool {
@@ -137,6 +159,7 @@ pub(crate) fn unique_sorted(chunks: &[Chunk]) -> Vec<Chunk> {
     out.dedup_by_key(|c| c.blake3);
     out
 }
+#[cfg(feature = "test-hooks")]
 pub(crate) fn stripes(leaves: &[Chunk], peers: usize) -> BTreeMap<Hash, usize> {
     leaves
         .iter()
@@ -144,6 +167,7 @@ pub(crate) fn stripes(leaves: &[Chunk], peers: usize) -> BTreeMap<Hash, usize> {
         .map(|(i, c)| (c.blake3, i % peers))
         .collect()
 }
+#[cfg(feature = "test-hooks")]
 fn primaries(token: &RunToken, leaves: &[Chunk]) -> BTreeMap<Hash, usize> {
     let mut primary = stripes(leaves, token.peers.len().max(1));
     if let Some(i) = token
@@ -157,6 +181,75 @@ fn primaries(token: &RunToken, leaves: &[Chunk]) -> BTreeMap<Hash, usize> {
     }
     primary
 }
+
+/// Returns `None` if `peer_id` is an origin/primary for `hash` (fetches from
+/// Home, or IS `token.producer`), or `Some(parent_idx)` in `token.peers`.
+/// When all peers are in one cluster, preserves exact `producer` / `stripes`.
+fn parent_for(
+    token: &RunToken,
+    leaves: &[Chunk],
+    hash: Hash,
+    peer_id: EndpointId,
+) -> Option<usize> {
+    let peer_idx = token.peers.iter().position(|(a, _)| a.id == peer_id)?;
+    if token.aux || !token.is_multi_cluster() {
+        if let Some(producer) = token.producer {
+            let prod_idx = token.peers.iter().position(|(a, _)| a.id == producer)?;
+            return (prod_idx != peer_idx).then_some(prod_idx);
+        }
+        let pos = leaves.iter().position(|c| c.blake3 == hash)?;
+        let prod_idx = pos % token.peers.len().max(1);
+        return (prod_idx != peer_idx).then_some(prod_idx);
+    }
+    let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for idx in 0..token.peers.len() {
+        groups.entry(token.cluster_of(idx)).or_default().push(idx);
+    }
+    for members in groups.values_mut() {
+        members.sort_by(|a, b| token.peers[*a].0.id.cmp(&token.peers[*b].0.id));
+    }
+    let peer_cluster = token.cluster_of(peer_idx);
+    let peer_members = &groups[peer_cluster];
+    let peer_gw = peer_members[0];
+    let first_remote_cluster = groups.keys().copied().find(|&c| c != LAN_CLUSTER);
+    if let Some(producer) = token.producer {
+        let prod_idx = token.peers.iter().position(|(a, _)| a.id == producer)?;
+        if peer_idx == prod_idx {
+            return None;
+        }
+        let prod_cluster = token.cluster_of(prod_idx);
+        if peer_cluster == prod_cluster {
+            return Some(prod_idx);
+        }
+        if peer_idx != peer_gw {
+            return Some(peer_gw);
+        }
+        if prod_cluster != LAN_CLUSTER {
+            return Some(prod_idx);
+        }
+        if first_remote_cluster == Some(peer_cluster) {
+            return Some(prod_idx);
+        }
+        return first_remote_cluster.map(|rc| groups[rc][0]);
+    }
+    if peer_cluster == LAN_CLUSTER {
+        let pos = leaves.iter().position(|c| c.blake3 == hash)?;
+        let owner_idx = peer_members[pos % peer_members.len()];
+        return (owner_idx != peer_idx).then_some(owner_idx);
+    }
+    let origin_cluster = first_remote_cluster?;
+    let origin_gw = groups[origin_cluster][0];
+    if peer_cluster == origin_cluster {
+        return (peer_idx != origin_gw).then_some(origin_gw);
+    }
+    if peer_idx == peer_gw {
+        Some(origin_gw)
+    } else {
+        Some(peer_gw)
+    }
+}
+pub(crate) type SignedSeedChunks = (Vec<u8>, Vec<u8>, Arc<RelayScope>);
+
 #[derive(Default)]
 pub(crate) struct RelayScope {
     pub members: Vec<Hash>,
@@ -207,9 +300,47 @@ impl RelayScope {
         }
     }
 }
+pub(crate) fn sign_seed_chunks_grant(
+    run: Id,
+    peers: &[(EndpointAddr, u64)],
+    chunks: &[Chunk],
+    producer: EndpointId,
+    key: &SecretKey,
+) -> Result<Option<SignedSeedChunks>> {
+    if !(2..=ba_protocol::farm::MAX_PEERS).contains(&peers.len())
+        || !peers.iter().any(|(a, _)| a.id == producer)
+    {
+        return Ok(None);
+    }
+    let leaves = unique_sorted(chunks);
+    if leaves.is_empty() {
+        return Ok(None);
+    }
+    let chunks_bytes = postcard::to_allocvec(&leaves)?;
+    if chunks_bytes.len() > MAX_DESCRIPTOR {
+        return Ok(None);
+    }
+    let token = RunToken {
+        run,
+        issued: crate::invite::now_unix(),
+        peers: peers.to_vec(),
+        producer: Some(producer),
+        clusters: Vec::new(),
+        aux: true,
+    };
+    let Ok(grant_payload) = token.sign(key) else {
+        return Ok(None);
+    };
+    let scope = Arc::new(RelayScope {
+        members: peers.iter().map(|(a, _)| *a.id.as_bytes()).collect(),
+        leaves: Mutex::new(leaves.iter().map(|c| (c.blake3, (c.len, 0))).collect()),
+    });
+    Ok(Some((grant_payload, chunks_bytes, scope)))
+}
 #[derive(Default)]
 pub(crate) struct Plan {
     pub participants: BTreeMap<Owner, EndpointAddr>,
+    pub localities: BTreeMap<Owner, Locality>,
     pub solo_stagers: BTreeSet<Owner>,
     senders: BTreeMap<Owner, LinkGrantSender>,
     member_order: Vec<Hash>,
@@ -244,6 +375,7 @@ impl Plan {
     }
     pub fn leave(&mut self, owner: Owner) {
         self.solo_stagers.remove(&owner);
+        self.localities.remove(&owner);
         self.senders.remove(&owner);
         self.active.remove(&owner);
         if self.participants.remove(&owner).is_none() || self.signatures.is_empty() {
@@ -268,6 +400,9 @@ impl Plan {
         self.active.remove(&old);
         if self.solo_stagers.remove(&old) {
             self.solo_stagers.insert(new);
+        }
+        if let Some(locality) = self.localities.remove(&old) {
+            self.localities.insert(new, locality);
         }
         if let Some(addr) = self.participants.remove(&old) {
             self.participants.insert(new, route.unwrap_or(addr));
@@ -326,6 +461,16 @@ impl Plan {
                 self.signed = None;
                 self.needs_upgrade_push = true;
             }
+        }
+    }
+    pub fn set_locality(&mut self, owner: Owner, loc: Locality) {
+        if self.localities.get(&owner) == Some(&loc) {
+            return;
+        }
+        self.localities.insert(owner, loc);
+        if self.participants.contains_key(&owner) && self.signed.is_some() {
+            self.signed = None;
+            self.needs_upgrade_push = true;
         }
     }
     pub fn register_sender(
@@ -437,6 +582,17 @@ impl Plan {
                     .map(|(id, a)| (a.clone(), id.epoch))
                     .collect(),
                 producer,
+                clusters: self
+                    .participants
+                    .keys()
+                    .map(|owner| {
+                        self.localities
+                            .get(owner)
+                            .map(|loc| loc.cluster_id.clone())
+                            .unwrap_or_else(|| LAN_CLUSTER.to_owned())
+                    })
+                    .collect(),
+                aux: false,
             };
             if DOMAIN.len() + postcard::to_allocvec(&token)?.len() + 64 > crate::wire::MAX_GRANT {
                 return Ok(None);
@@ -520,6 +676,8 @@ pub(crate) struct Active {
     deadline: Instant,
     home: Connection,
     fence: Fence,
+    is_aux: bool,
+    aux_leaves: Option<Arc<BTreeMap<Hash, Chunk>>>,
 }
 impl Active {
     fn live(&self) -> bool {
@@ -611,6 +769,7 @@ struct Registry {
     actives: Mutex<Vec<Arc<Active>>>,
     run_cas: Mutex<BTreeMap<Id, Arc<RunCas>>>,
     pinned_remote: Mutex<BTreeMap<String, PinnedSet>>,
+    pinned_exts: Mutex<BTreeMap<Hash, PinnedSet>>,
     home_link: Mutex<Option<(HomeLinkHandle, EndpointAddr)>>,
     local_id: Mutex<Option<EndpointId>>,
     revoked_runs: Mutex<VecDeque<Id>>,
@@ -866,7 +1025,12 @@ async fn send_within(tx: &mut SendStream, bytes: &[u8]) -> Option<StreamDone> {
         _ => Some(reset_stream(tx)),
     }
 }
-async fn serve_chunk(service: &Service, active: &Active, hash: Hash) -> Result<Chunk, u8> {
+async fn serve_chunk(
+    service: &Service,
+    active: &Active,
+    hash: Hash,
+    caller: EndpointId,
+) -> Result<Chunk, u8> {
     let token = &active.token;
     let (run, local) = (token.run, active.local);
     let mut absent_deadline = None;
@@ -884,10 +1048,30 @@ async fn serve_chunk(service: &Service, active: &Active, hash: Hash) -> Result<C
         if let Some(c) = service.find_pinned_remote(&hash) {
             return Ok(c);
         }
+        if let Some(c) = service.find_pinned_ext(&hash) {
+            return Ok(c);
+        }
+        if token.producer == Some(local)
+            && let Some(c) = active
+                .aux_leaves
+                .as_ref()
+                .and_then(|m| m.get(&hash).copied())
+        {
+            return Ok(c);
+        }
         let Some(rc) = rc else {
-            let may_wait = token
-                .producer
-                .is_none_or(|p| p == local && !service.has_pinned_remote());
+            let is_gateway_for_caller = token.is_multi_cluster()
+                && token.producer.is_some()
+                && parent_for(token, &[], hash, caller)
+                    .is_some_and(|i| token.peers[i].0.id == local);
+            let may_wait = if token.aux {
+                token.producer == Some(local)
+            } else {
+                token
+                    .producer
+                    .is_none_or(|p| p == local && !service.has_pinned_remote())
+                    || is_gateway_for_caller
+            };
             if !may_wait {
                 return Err(STATUS_NOT_FOUND);
             }
@@ -901,6 +1085,7 @@ async fn serve_chunk(service: &Service, active: &Active, hash: Hash) -> Result<C
             notified.as_mut().enable();
             if lock(&service.0.run_cas).contains_key(&run)
                 || service.find_pinned_remote(&hash).is_some()
+                || service.find_pinned_ext(&hash).is_some()
             {
                 continue;
             }
@@ -915,17 +1100,14 @@ async fn serve_chunk(service: &Service, active: &Active, hash: Hash) -> Result<C
             continue;
         };
         absent_deadline = None;
+        if active.is_aux {
+            return Err(STATUS_NOT_FOUND);
+        }
         let expected = lock(&rc.expected).clone();
         let in_expected = expected.iter().any(|c| c.blake3 == hash);
-        let is_primary = token.producer.map_or_else(
-            || {
-                stripes(&expected, token.peers.len().max(1))
-                    .get(&hash)
-                    .is_some_and(|&i| token.peers[i].0.id == local)
-            },
-            |p| p == local,
-        );
-        if rc.staging_complete.load(Ordering::Acquire) || !in_expected || !is_primary {
+        let is_parent = parent_for(token, &expected, hash, caller)
+            .is_some_and(|i| token.peers[i].0.id == local);
+        if rc.staging_complete.load(Ordering::Acquire) || !in_expected || !is_parent {
             return Err(STATUS_NOT_FOUND);
         }
         let notified = rc.published.notified();
@@ -958,7 +1140,7 @@ async fn serve_stream(
         return send_close_status(tx, STATUS_UNAUTHORIZED).await;
     }
     let hash = header.blake3;
-    let chunk = match serve_chunk(service, active, hash).await {
+    let chunk = match serve_chunk(service, active, hash, conn.remote_id()).await {
         Ok(chunk) => chunk,
         Err(STATUS_REVOKED) => return send_close_status(tx, STATUS_REVOKED).await,
         Err(s) => return send_status(tx, s).await,
@@ -1113,6 +1295,9 @@ impl Service {
         *lock(&self.0.local_id) = Some(local);
         *lock(&self.0.home_link) = Some((handle, home_addr));
     }
+    pub fn set_local_id(&self, id: EndpointId) {
+        *lock(&self.0.local_id) = Some(id);
+    }
     pub fn has_live_mesh_member(&self, peer: EndpointId) -> bool {
         lock(&self.0.mesh_relay)
             .as_ref()
@@ -1263,8 +1448,18 @@ impl Service {
         lock(&self.0.pinned_remote).insert(session_id.to_string(), map);
         self.0.installed.notify_waiters();
     }
+    pub fn set_pinned_ext(&self, blake3: Hash, chunks: &[Chunk]) {
+        let map: PinnedSet = chunks.iter().map(|c| (c.blake3, *c)).collect();
+        lock(&self.0.pinned_exts).insert(blake3, map);
+        self.0.installed.notify_waiters();
+    }
     fn find_pinned_remote(&self, hash: &Hash) -> Option<Chunk> {
         lock(&self.0.pinned_remote)
+            .values()
+            .find_map(|m| m.get(hash).copied())
+    }
+    pub fn find_pinned_ext(&self, hash: &Hash) -> Option<Chunk> {
+        lock(&self.0.pinned_exts)
             .values()
             .find_map(|m| m.get(hash).copied())
     }
@@ -1283,6 +1478,66 @@ impl Service {
             &ctx.conn, ctx.epoch, ctx.fence, local, home_addr, run, grant,
         )
         .map(|_| ())
+    }
+    pub fn install_seed_chunks(
+        &self,
+        ctx: LinkSwarmCtx,
+        run: Id,
+        grant: &[u8],
+        chunks_bytes: &[u8],
+    ) -> Result<()> {
+        ensure!(
+            chunks_bytes.len() <= MAX_DESCRIPTOR,
+            "seed chunks descriptor too large"
+        );
+        let chunks: Vec<Chunk> = postcard::from_bytes(chunks_bytes)?;
+        ensure!(
+            !chunks.is_empty() && chunks.len() <= MAX_CHUNKS,
+            "seed chunks count outside 1..={MAX_CHUNKS}"
+        );
+        for chunk in &chunks {
+            ensure!(
+                (1..=CHUNK_SIZE).contains(&chunk.len),
+                "seed chunk length {} outside 1..={CHUNK_SIZE}",
+                chunk.len
+            );
+        }
+        ensure!(
+            postcard::to_allocvec(&chunks)?.as_slice() == chunks_bytes,
+            "non-canonical seed chunks"
+        );
+        let LinkSwarmCtx { conn, epoch, fence } = ctx;
+        let local = (*lock(&self.0.local_id)).context("seed chunks without local id")?;
+        let owner = Owner::new(*local.as_bytes(), epoch);
+        let (token, signature) = RunToken::verify(grant, conn.remote_id(), Some(run), owner)?;
+        ensure!(!lock(&self.0.revoked_sigs).contains(&signature), "revoked");
+        lock(&self.0.revoked_runs).retain(|r| *r != run);
+        let ttl = Duration::from_secs(TTL);
+        fence.install(ttl);
+        let deadline = Instant::now() + ttl;
+        let leaf_map: BTreeMap<Hash, Chunk> = chunks.iter().map(|c| (c.blake3, *c)).collect();
+        if token.producer == Some(local) {
+            let rc = self.run_cas(run);
+            lock(&rc.ready).extend(leaf_map.iter().map(|(k, v)| (*k, *v)));
+            rc.staging_complete.store(true, Ordering::Release);
+            rc.published.notify_waiters();
+        }
+        let active = Arc::new(Active {
+            local,
+            local_epoch: epoch,
+            raw_token: Arc::from(grant),
+            token,
+            signature,
+            deadline,
+            home: conn,
+            fence,
+            is_aux: true,
+            aux_leaves: Some(Arc::new(leaf_map)),
+        });
+        ensure!(active.live(), "revoked");
+        self.push_active(active);
+        self.0.installed.notify_waiters();
+        Ok(())
     }
     fn push_active(&self, active: Arc<Active>) {
         let run = active.token.run;
@@ -1318,6 +1573,8 @@ impl Service {
             deadline,
             home: conn.clone(),
             fence: fence.clone(),
+            is_aux: false,
+            aux_leaves: None,
         });
         ensure!(active.live(), "revoked");
         let mesh_deadline = deadline.min(fence.deadline());
@@ -1385,7 +1642,13 @@ impl Service {
         if let Some(existing) = existing {
             return Ok(existing);
         }
-        let fence = handle.fence_for_run(token.run).ok_or(STATUS_REVOKED)?;
+        let is_aux = token.aux;
+        let fence = if is_aux {
+            handle.aux_fence_for_run(token.run)
+        } else {
+            handle.fence_for_run(token.run)
+        }
+        .ok_or(STATUS_REVOKED)?;
         let ttl = Duration::from_secs(TTL);
         fence.ensure_installed(ttl);
         let active = Arc::new(Active {
@@ -1397,6 +1660,8 @@ impl Service {
             deadline: Instant::now() + ttl,
             home: handle.conn.clone(),
             fence,
+            is_aux,
+            aux_leaves: None,
         });
         if !active.live() {
             return Err(STATUS_REVOKED);
@@ -1427,7 +1692,20 @@ impl Service {
             .get(&active.token.run)
             .map(|rc| lock(&rc.expected).clone())
             .unwrap_or_default();
-        let primary = primaries(&active.token, &expected);
+        let local_idx = active
+            .token
+            .peers
+            .iter()
+            .position(|(a, _)| a.id == active.local)
+            .unwrap_or(0);
+        let primary: BTreeMap<Hash, usize> = expected
+            .iter()
+            .map(|chunk| {
+                let owner = parent_for(&active.token, &expected, chunk.blake3, active.local)
+                    .unwrap_or(local_idx);
+                (chunk.blake3, owner)
+            })
+            .collect();
         Session {
             service: self.clone(),
             active,
@@ -1441,15 +1719,53 @@ impl Service {
         let active = {
             let mut actives = lock(&self.0.actives);
             actives.retain(|a| a.live());
-            actives.iter().rev().find(|a| a.token.run == run).cloned()?
+            actives
+                .iter()
+                .rev()
+                .find(|a| !a.is_aux && a.token.run == run)
+                .cloned()?
         };
         Some(self.session_from_active(active))
+    }
+    pub fn seed_sessions_for_run(&self, run: Id) -> Vec<Session> {
+        let actives = {
+            let mut actives = lock(&self.0.actives);
+            actives.retain(|a| a.live());
+            actives
+                .iter()
+                .filter(|a| a.is_aux && a.token.run == run && a.aux_leaves.is_some())
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        actives
+            .into_iter()
+            .map(|active| {
+                let producer_idx = active
+                    .token
+                    .producer
+                    .and_then(|p| active.token.peers.iter().position(|(a, _)| a.id == p))
+                    .unwrap_or(0);
+                let primary: BTreeMap<Hash, usize> = active
+                    .aux_leaves
+                    .as_ref()
+                    .map(|leaves| leaves.keys().map(|&hash| (hash, producer_idx)).collect())
+                    .unwrap_or_default();
+                Session {
+                    service: self.clone(),
+                    active,
+                    primary,
+                    links: Default::default(),
+                    routes: Default::default(),
+                    state: Mutex::new(SessionState::default()),
+                }
+            })
+            .collect()
     }
     pub fn latest_signature(&self, run: Id) -> Option<[u8; 64]> {
         lock(&self.0.actives)
             .iter()
             .rev()
-            .find(|a| a.token.run == run && a.live())
+            .find(|a| !a.is_aux && a.token.run == run && a.live())
             .map(|a| a.signature)
     }
     pub fn installed_notified(&self) -> tokio::sync::futures::Notified<'_> {
@@ -1599,20 +1915,43 @@ impl Session {
     pub fn has_producer(&self) -> bool {
         self.active.token.producer.is_some()
     }
+    fn parent_idx(&self, chunk: &Chunk) -> Option<usize> {
+        if self.active.token.is_multi_cluster() && self.active.token.producer.is_some() {
+            parent_for(&self.active.token, &[], chunk.blake3, self.active.local)
+        } else if let Some(producer) = self.active.token.producer {
+            self.active
+                .token
+                .peers
+                .iter()
+                .position(|(a, _)| a.id == producer)
+                .filter(|&i| self.active.token.peers[i].0.id != self.active.local)
+        } else {
+            self.primary
+                .get(&chunk.blake3)
+                .copied()
+                .filter(|&i| self.active.token.peers[i].0.id != self.active.local)
+        }
+    }
     pub fn primary(&self, chunk: &Chunk) -> bool {
-        if let Some(p) = self.active.token.producer {
-            return p == self.active.local;
+        self.parent_idx(chunk).is_none()
+    }
+    pub fn primary_peer(&self, chunk: &Chunk) -> Option<EndpointId> {
+        if let Some(idx) = self.parent_idx(chunk) {
+            return Some(self.active.token.peers[idx].0.id);
+        }
+        if self.active.token.producer.is_some() {
+            return Some(self.active.local);
         }
         self.primary
             .get(&chunk.blake3)
-            .is_none_or(|&i| self.active.token.peers[i].0.id == self.active.local)
+            .map(|&i| self.active.token.peers[i].0.id)
     }
-    pub fn primary_peer(&self, chunk: &Chunk) -> Option<EndpointId> {
-        if let Some(p) = self.active.token.producer {
-            return Some(p);
-        }
-        let idx = *self.primary.get(&chunk.blake3)?;
-        Some(self.active.token.peers[idx].0.id)
+    pub(crate) fn has_leaf(&self, blake3: &Hash) -> bool {
+        self.active
+            .aux_leaves
+            .as_ref()
+            .is_some_and(|m| m.contains_key(blake3))
+            || self.primary.contains_key(blake3)
     }
     pub(crate) fn can_retry_peer(&self, chunk: &Chunk) -> Option<Duration> {
         if !self.active.live() {
@@ -1688,11 +2027,7 @@ impl Session {
         net: Network,
         chunk: Chunk,
     ) -> Result<(Vec<u8>, Hash, u32), SeedFailure> {
-        let idx = match self.active.token.producer {
-            Some(p) => self.active.token.peers.iter().position(|(a, _)| a.id == p),
-            None => self.primary.get(&chunk.blake3).copied(),
-        }
-        .ok_or(SeedFailure::Grant)?;
+        let idx = self.parent_idx(&chunk).ok_or(SeedFailure::Grant)?;
         let reason = match self.pull(ep, net, chunk, idx, true).await {
             Ok(bytes) => return Ok(bytes),
             Err(reason) => reason,
@@ -1707,15 +2042,32 @@ impl Session {
             let now = Instant::now();
             let state = lock(&self.state);
             let links = lock(&self.links);
-            self.active
-                .token
+            let token = &self.active.token;
+            let local_cluster = token
+                .peers
+                .iter()
+                .position(|(a, _)| a.id == self.active.local)
+                .map(|i| token.cluster_of(i))
+                .unwrap_or(LAN_CLUSTER);
+            let filter_wan = token.is_multi_cluster() && token.producer.is_none();
+            token
                 .peers
                 .iter()
                 .enumerate()
                 .filter(|(i, (a, _))| {
-                    *i != idx && a.id != self.active.local && !state.quarantined(a.id, now)
+                    *i != idx
+                        && a.id != self.active.local
+                        && !state.quarantined(a.id, now)
+                        && (!filter_wan
+                            || source_tier_str(local_cluster, token.cluster_of(*i))
+                                != SourceTier::CrossLanWan)
                 })
-                .min_by_key(|(_, (a, _))| !links.contains_key(&a.id))
+                .min_by_key(|(i, (a, _))| {
+                    (
+                        source_tier_str(local_cluster, token.cluster_of(*i)),
+                        !links.contains_key(&a.id),
+                    )
+                })
                 .map(|(i, _)| i)
                 .ok_or(reason)?
         };
@@ -1981,6 +2333,8 @@ pub(crate) fn sign_test_run_token(
         issued,
         peers,
         producer,
+        clusters: Vec::new(),
+        aux: false,
     }
     .sign(key)
 }
@@ -2146,6 +2500,8 @@ mod tests {
             issued: crate::invite::now_unix(),
             peers: vec![(member.into(), 7), (other.into(), 8)],
             producer: Some(member),
+            clusters: Vec::new(),
+            aux: false,
         };
         let signed = token.sign(&home)?;
         let check = |bytes: &[u8], run: Id, local: Owner| {
@@ -2187,6 +2543,9 @@ mod tests {
         let mut bad_producer = token.clone();
         bad_producer.producer = Some(stranger);
         assert!(check(&bad_producer.sign(&home)?, token.run, owner).is_err());
+        let mut bad_clusters = token.clone();
+        bad_clusters.clusters = vec![LAN_CLUSTER.to_owned()];
+        assert!(check(&bad_clusters.sign(&home)?, token.run, owner).is_err());
         assert!(token.verify_peer(other, member));
         assert!(!token.verify_peer(member, member));
         assert!(token.contains_peer(member, 7));
@@ -2333,6 +2692,8 @@ mod tests {
                 issued,
                 peers: vec![(EndpointAddr::new(b.id()), 1), (other.clone(), 1)],
                 producer: Some(b.id()),
+                clusters: Vec::new(),
+                aux: false,
             };
             let signed = token.sign(&home_key)?;
             let (verified, sig) = RunToken::verify(&signed, home_key.public(), Some(run), owner_b)?;
@@ -2596,5 +2957,66 @@ mod tests {
             assert!(TTL >= 600);
             assert!(PUNCH.as_secs() >= 5);
         }
+    }
+    fn cluster_group(cluster: &str, count: usize) -> (Vec<(EndpointAddr, u64)>, Vec<String>) {
+        let mut ids: Vec<_> = (0..count).map(|_| SecretKey::generate().public()).collect();
+        ids.sort_unstable();
+        (
+            ids.into_iter()
+                .map(|id| (EndpointAddr::new(id), 1))
+                .collect(),
+            vec![cluster.to_owned(); count],
+        )
+    }
+    fn three_cluster_token(producer: Option<EndpointId>) -> RunToken {
+        let (lan_peers, lan_clusters) = cluster_group(LAN_CLUSTER, 2);
+        let (a_peers, a_clusters) = cluster_group("cloud:a", 2);
+        let (b_peers, b_clusters) = cluster_group("cloud:b", 2);
+        RunToken {
+            run: [0x77; 16],
+            issued: 1,
+            peers: lan_peers
+                .into_iter()
+                .chain(a_peers)
+                .chain(b_peers)
+                .collect(),
+            producer,
+            clusters: lan_clusters
+                .into_iter()
+                .chain(a_clusters)
+                .chain(b_clusters)
+                .collect(),
+            aux: false,
+        }
+    }
+    #[test]
+    fn hierarchical_parent_for_routes_per_cluster() {
+        let leaves = [Chunk::new(b"leaf")];
+        let hash = leaves[0].blake3;
+        let mut token = three_cluster_token(None);
+        let ids: Vec<_> = token.peers.iter().map(|(a, _)| a.id).collect();
+        let id = |idx: usize| ids[idx];
+        assert_eq!(parent_for(&token, &leaves, hash, id(0)), None);
+        assert_eq!(parent_for(&token, &leaves, hash, id(1)), Some(0));
+        assert_eq!(parent_for(&token, &leaves, hash, id(2)), None);
+        assert_eq!(parent_for(&token, &leaves, hash, id(3)), Some(2));
+        assert_eq!(parent_for(&token, &leaves, hash, id(4)), Some(2));
+        assert_eq!(parent_for(&token, &leaves, hash, id(5)), Some(4));
+
+        token.producer = Some(id(2));
+        assert_eq!(parent_for(&token, &[], hash, id(0)), Some(2));
+        assert_eq!(parent_for(&token, &[], hash, id(1)), Some(0));
+        assert_eq!(parent_for(&token, &[], hash, id(2)), None);
+        assert_eq!(parent_for(&token, &[], hash, id(3)), Some(2));
+        assert_eq!(parent_for(&token, &[], hash, id(4)), Some(2));
+        assert_eq!(parent_for(&token, &[], hash, id(5)), Some(4));
+
+        token.producer = Some(id(0));
+        assert_eq!(parent_for(&token, &[], hash, id(0)), None);
+        assert_eq!(parent_for(&token, &[], hash, id(1)), Some(0));
+        assert_eq!(parent_for(&token, &[], hash, id(2)), Some(0));
+        assert_eq!(parent_for(&token, &[], hash, id(3)), Some(2));
+        assert_eq!(parent_for(&token, &[], hash, id(4)), Some(2));
+        assert_eq!(parent_for(&token, &[], hash, id(5)), Some(4));
     }
 }

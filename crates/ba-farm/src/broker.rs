@@ -9,6 +9,7 @@ use crate::{
     },
     invite::Invite,
     journal::{Journal, Receipt},
+    locality::{Locality, SourceTier, source_tier},
     leases::{Lease, Owner, attempt_prefix, attempt_sequence},
     manifest::Manifest,
     png, random,
@@ -124,6 +125,10 @@ pub struct BakeAccounting {
     pub home_ext_bytes_sent: u64,
     pub remote_run_input_bytes_sent: u64,
     pub pod_to_pod_bytes: u64,
+    pub home_cloud_bytes_sent: u64,
+    pub home_lan_bytes_sent: u64,
+    pub intra_cluster_p2p_bytes: u64,
+    pub cross_dc_p2p_bytes: u64,
 }
 
 /// Streaming events from an in-DC remote `ba run`.
@@ -823,6 +828,7 @@ pub(crate) struct Peer {
     pub native: Option<crate::bsg::Capabilities>,
     pub ext_caps: crate::ext::ExtCaps,
     pub cloud: Option<Id>,
+    pub(crate) locality: Locality,
     pub meter: telemetry::Meter,
     pub hostname: String,
     pub label: String,
@@ -885,12 +891,16 @@ pub(crate) enum RemoteExtEntry {
     Ready(CachedRemoteExt),
 }
 
+pub(crate) type InflightInputEntry = (Id, EndpointId, Locality, Arc<Notify>);
+
 pub(crate) struct State {
     pub trust: Trust,
     cloud: cloud::Pool,
     pub peers: BTreeMap<EndpointId, Peer>,
     pub remote_exts: BTreeMap<Hash, RemoteExtEntry>,
-    pub inflight_input_chunks: HashMap<Hash, (Id, EndpointId, Arc<Notify>)>,
+    pub p2p_edges: BTreeMap<(Hash, Hash), u64>,
+    pub inflight_ext_cluster_pulls: HashMap<(Hash, String), (EndpointId, Arc<Notify>)>,
+    pub inflight_input_chunks: HashMap<Hash, Vec<InflightInputEntry>>,
     /// Last authenticated `(hostname, label)` seen for each admitted LAN peer
     /// so `roster()` can still recognize a briefly disconnected peer by name.
     pub known_names: BTreeMap<EndpointId, (String, String)>,
@@ -1155,6 +1165,10 @@ pub(crate) struct Shared {
     pub home_ext_bytes_sent: AtomicU64,
     pub remote_run_input_bytes_sent: AtomicU64,
     pub pod_to_pod_bytes: AtomicU64,
+    pub home_cloud_bytes_sent: AtomicU64,
+    pub home_lan_bytes_sent: AtomicU64,
+    pub intra_cluster_p2p_bytes: AtomicU64,
+    pub cross_dc_p2p_bytes: AtomicU64,
     #[cfg(test)]
     pub staging_idle: Option<Duration>,
     #[cfg(feature = "test-hooks")]
@@ -1205,6 +1219,8 @@ impl Home {
                 cloud: cloud::Pool::default(),
                 peers: BTreeMap::new(),
                 remote_exts: BTreeMap::new(),
+                p2p_edges: BTreeMap::new(),
+                inflight_ext_cluster_pulls: HashMap::new(),
                 inflight_input_chunks: HashMap::new(),
                 known_names: BTreeMap::new(),
                 handshakes: BTreeSet::new(),
@@ -1243,6 +1259,10 @@ impl Home {
             home_ext_bytes_sent: AtomicU64::new(0),
             remote_run_input_bytes_sent: AtomicU64::new(0),
             pod_to_pod_bytes: AtomicU64::new(0),
+            home_cloud_bytes_sent: AtomicU64::new(0),
+            home_lan_bytes_sent: AtomicU64::new(0),
+            intra_cluster_p2p_bytes: AtomicU64::new(0),
+            cross_dc_p2p_bytes: AtomicU64::new(0),
             #[cfg(test)]
             staging_idle: None,
             #[cfg(feature = "test-hooks")]
@@ -4819,6 +4839,46 @@ impl Home {
                 .remote_run_input_bytes_sent
                 .load(Ordering::Relaxed),
             pod_to_pod_bytes: self.0.pod_to_pod_bytes.load(Ordering::Relaxed),
+            home_cloud_bytes_sent: self.0.home_cloud_bytes_sent.load(Ordering::Relaxed),
+            home_lan_bytes_sent: self.0.home_lan_bytes_sent.load(Ordering::Relaxed),
+            intra_cluster_p2p_bytes: self.0.intra_cluster_p2p_bytes.load(Ordering::Relaxed),
+            cross_dc_p2p_bytes: self.0.cross_dc_p2p_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn p2p_edges(&self) -> BTreeMap<(Hash, Hash), u64> {
+        self.lock().p2p_edges.clone()
+    }
+
+    pub(crate) fn record_p2p_edge(&self, s: &mut State, source: Hash, dest: Hash, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        *s.p2p_edges.entry((source, dest)).or_insert(0) += bytes;
+        let (Ok(src_id), Ok(dst_id)) = (
+            EndpointId::from_bytes(&source),
+            EndpointId::from_bytes(&dest),
+        ) else {
+            return;
+        };
+        let (Some(src_loc), Some(dst_loc)) = (
+            s.peers.get(&src_id).map(|p| &p.locality),
+            s.peers.get(&dst_id).map(|p| &p.locality),
+        ) else {
+            return;
+        };
+        match source_tier(dst_loc, src_loc) {
+            SourceTier::SameCluster => {
+                self.0
+                    .intra_cluster_p2p_bytes
+                    .fetch_add(bytes, Ordering::Relaxed);
+            }
+            SourceTier::CrossDc => {
+                self.0
+                    .cross_dc_p2p_bytes
+                    .fetch_add(bytes, Ordering::Relaxed);
+            }
+            SourceTier::CrossLanWan => {}
         }
     }
 

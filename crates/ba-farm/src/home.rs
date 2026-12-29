@@ -10,6 +10,7 @@ use crate::{
     endpoint::{ALPN, Network},
     leases::{Lease, Owner},
     link::{BEAT, HEARTBEAT_MS, HELLO, Hello, LEASE_MS, Link},
+    locality::{Locality, SourceTier, source_tier},
     manifest::{Chunk, Manifest},
     random,
     transfer::{Expected, Scope, Traffic},
@@ -319,6 +320,51 @@ struct InflightInputGuard {
     active: bool,
 }
 
+struct ExtClusterPullGuard {
+    home: Home,
+    key: Hash,
+    cluster_id: String,
+    puller: EndpointId,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for ExtClusterPullGuard {
+    fn drop(&mut self) {
+        {
+            let mut s = self.home.lock();
+            let key = (self.key, self.cluster_id.clone());
+            if s.inflight_ext_cluster_pulls
+                .get(&key)
+                .is_some_and(|(puller, _)| *puller == self.puller)
+            {
+                s.inflight_ext_cluster_pulls.remove(&key);
+            }
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+fn sync_swarm_localities(s: &mut State, run: Id) {
+    let peers = &s.peers;
+    let runs = &mut s.runs;
+    let Some(run) = runs.get_mut(&run) else {
+        return;
+    };
+    let localities: Vec<(Owner, Locality)> = run
+        .swarm
+        .participants
+        .iter()
+        .filter_map(|(&owner, addr)| {
+            peers
+                .get(&addr.id)
+                .map(|p| (owner, p.locality.clone()))
+        })
+        .collect();
+    for (owner, loc) in localities {
+        run.swarm.set_locality(owner, loc);
+    }
+}
+
 impl InflightInputGuard {
     fn release(&mut self) {
         if !self.active {
@@ -328,16 +374,23 @@ impl InflightInputGuard {
         {
             let mut s = self.home.lock();
             for (hash, _) in &self.entries {
-                if s.inflight_input_chunks
-                    .get(hash)
-                    .is_some_and(|(rid, _, _)| *rid == self.run)
-                {
+                let empty = if let Some(entries) = s.inflight_input_chunks.get_mut(hash) {
+                    entries.retain(|(rid, _, _, _)| *rid != self.run);
+                    entries.is_empty()
+                } else {
+                    false
+                };
+                if empty {
                     s.inflight_input_chunks.remove(hash);
                 }
             }
         }
+        let mut notified: Vec<&Arc<tokio::sync::Notify>> = Vec::new();
         for (_, notify) in &self.entries {
-            notify.notify_waiters();
+            if !notified.iter().any(|n| Arc::ptr_eq(*n, notify)) {
+                notify.notify_waiters();
+                notified.push(notify);
+            }
         }
         self.home.0.changed.notify_waiters();
     }
@@ -614,6 +667,11 @@ impl Home {
         let mut preserved_hostname = hostname;
         let mut preserved_label = label;
         let mut preserved_ext_caps = ext_caps;
+        let mut preserved_locality = if cloud.is_some() {
+            Locality::default_cloud()
+        } else {
+            Locality::lan()
+        };
         s.forget_remote_ext_peer(peer);
         if let Some(old) = s.peers.remove(&peer) {
             let old_owner = if old.state == "reconnecting" {
@@ -639,6 +697,9 @@ impl Home {
                 preserved_input = old.input;
                 preserved_last_scene = old.last_scene;
                 preserved_peer_bytes = old.peer_bytes;
+                if old.cloud.is_some() == cloud.is_some() {
+                    preserved_locality.clone_from(&old.locality);
+                }
                 if preserved_ext_caps.target.is_empty() {
                     preserved_ext_caps = old.ext_caps;
                 }
@@ -692,6 +753,7 @@ impl Home {
                 ext_caps: preserved_ext_caps,
                 meter: Default::default(),
                 cloud,
+                locality: preserved_locality,
                 hostname: preserved_hostname,
                 label: preserved_label,
                 owner,
@@ -783,6 +845,7 @@ impl Home {
                             }
                         }
                     }
+                    sync_swarm_localities(&mut s, id);
                 }
             }
             let r = &s.runs[&id];
@@ -932,6 +995,7 @@ impl Home {
                 }
                 s.runs.get_mut(&id).unwrap().swarm.join(owner, route);
             }
+            sync_swarm_localities(&mut s, id);
             s.remember_lane(id, peer);
             {
                 let p = s.peers.get_mut(&peer).context("fenced")?;
@@ -964,6 +1028,17 @@ impl Home {
             Stage(CachedRemoteExt),
             Wait(RemoteExtWatch),
             Build(RemoteExtWatchTx),
+            WaitDc,
+        }
+        #[allow(clippy::large_enum_variant)]
+        enum ExtStagePrep {
+            Wait(std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>),
+            Ready {
+                candidates: Vec<(SourceTier, RemoteExtSeeder)>,
+                peer_addr: EndpointAddr,
+                secret: SecretKey,
+                cluster_guard: Option<ExtClusterPullGuard>,
+            },
         }
         #[allow(clippy::large_enum_variant)]
         enum ExtFetchEnd {
@@ -984,9 +1059,15 @@ impl Home {
                 ));
             }
             let key = crate::ext::canonical_remote_ext_key(spec);
+            let mut waited_for_dc = false;
             'resolve: loop {
                 let action = {
                     let mut s = self.lock();
+                    let peer_loc = s
+                        .peers
+                        .get(&peer)
+                        .map(|p| p.locality.clone())
+                        .unwrap_or_default();
                     let live_seeders: Vec<(EndpointId, Owner)> = s
                         .peers
                         .iter()
@@ -1009,26 +1090,58 @@ impl Home {
                         }
                         None => PruneAction::Empty,
                     };
-                    match pre {
-                        PruneAction::Stage(cached) => ExtAction::Stage(cached),
-                        PruneAction::Wait(rx) => ExtAction::Wait(rx),
-                        PruneAction::Empty => {
-                            s.remote_exts.remove(&key);
-                            let (tx, rx) =
-                                tokio::sync::watch::channel::<Option<ExtBuildResult>>(None);
-                            s.remote_exts.insert(
-                                key,
-                                RemoteExtEntry::Building {
-                                    builder: peer,
-                                    builder_owner: owner,
-                                    rx,
-                                },
-                            );
-                            ExtAction::Build(tx)
+                    let prefer_remote_builder = matches!(&pre, PruneAction::Empty)
+                        && peer_loc.is_lan()
+                        && !waited_for_dc
+                        && render_run.is_some()
+                        && s.peers.iter().any(|(sid, p)| {
+                            *sid != peer
+                                && p.conn.open()
+                                && crate::broker::peer_metered(&p.conn)
+                                && p.locality.is_remote()
+                                && p.ext_caps.target == spec.target
+                                && p.ext_caps.has_blood
+                                && matches!(p.state, "idle" | "staging")
+                        });
+                    if prefer_remote_builder {
+                        waited_for_dc = true;
+                        s.remote_exts.remove(&key);
+                        ExtAction::WaitDc
+                    } else {
+                        match pre {
+                            PruneAction::Stage(cached) => ExtAction::Stage(cached),
+                            PruneAction::Wait(rx) => ExtAction::Wait(rx),
+                            PruneAction::Empty => {
+                                s.remote_exts.remove(&key);
+                                let (tx, rx) =
+                                    tokio::sync::watch::channel::<Option<ExtBuildResult>>(None);
+                                s.remote_exts.insert(
+                                    key,
+                                    RemoteExtEntry::Building {
+                                        builder: peer,
+                                        builder_owner: owner,
+                                        rx,
+                                    },
+                                );
+                                self.0.changed.notify_waiters();
+                                ExtAction::Build(tx)
+                            }
                         }
                     }
                 };
                 match action {
+                    ExtAction::WaitDc => {
+                        let changed = self.0.changed.notified();
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                return Ok(ExtEnsureOutcome::Cancelled);
+                            }
+                            _ = link.conn.closed() => bail!("disconnected"),
+                            _ = timeout(Duration::from_millis(200), changed) => {}
+                        }
+                        continue 'resolve;
+                    }
                     ExtAction::Wait(mut rx) => {
                         'wait: loop {
                             let current = rx.borrow().clone();
@@ -1222,6 +1335,7 @@ impl Home {
                                     self.record_ext_staged(
                                         key,
                                         peer,
+                                        peer,
                                         owner,
                                         &cached,
                                         render_run,
@@ -1241,7 +1355,7 @@ impl Home {
                                 }
                             }
                         }
-                        let (candidates, peer_addr, secret) = {
+                        let prep = {
                             let mut s = self.lock();
                             let peer_ok = s
                                 .peers
@@ -1250,7 +1364,12 @@ impl Home {
                             if !peer_ok {
                                 bail!("fenced");
                             }
-                            let mut candidates: Vec<RemoteExtSeeder> = Vec::new();
+                            let peer_loc = s
+                                .peers
+                                .get(&peer)
+                                .map(|p| p.locality.clone())
+                                .unwrap_or_default();
+                            let mut candidates: Vec<(SourceTier, RemoteExtSeeder)> = Vec::new();
                             let mut drop_seeders: Vec<(EndpointId, Owner)> = Vec::new();
                             for (&sid, &sowner) in &cached.seeders {
                                 if sid == peer {
@@ -1277,8 +1396,13 @@ impl Home {
                                     drop_seeders.push((sid, sowner));
                                     continue;
                                 };
-                                candidates.push((sid, sowner, route, sender));
+                                let tier = source_tier(&peer_loc, &p.locality);
+                                candidates.push((tier, (sid, sowner, route, sender)));
                             }
+                            candidates.sort_by_key(|(tier, candidate)| (*tier, candidate.0));
+                            let has_same_cluster = candidates
+                                .iter()
+                                .any(|(tier, _)| matches!(tier, SourceTier::SameCluster));
                             let Some(peer_addr) = s
                                 .peers
                                 .get(&peer)
@@ -1290,7 +1414,7 @@ impl Home {
                                         .to_owned(),
                                 ));
                             };
-                            for (sid, _, route, _) in &candidates {
+                            for (_, (sid, _, route, _)) in &candidates {
                                 if let Some(p) = s.peers.get_mut(sid) {
                                     p.route = Some(route.clone());
                                 }
@@ -1302,7 +1426,64 @@ impl Home {
                                 s.drop_remote_ext_seeder(key, sid, sowner);
                             }
                             let secret = s.trust.key();
-                            (candidates, peer_addr, secret)
+                            let wait = if !has_same_cluster
+                                && let Some((puller, notify)) = s
+                                    .inflight_ext_cluster_pulls
+                                    .get(&(key, peer_loc.cluster_id.clone()))
+                                && *puller != peer
+                                && s.peers.get(puller).is_some_and(|p| p.conn.open())
+                            {
+                                let mut fut = Box::pin(notify.clone().notified_owned());
+                                fut.as_mut().enable();
+                                Some(fut)
+                            } else {
+                                None
+                            };
+                            if let Some(fut) = wait {
+                                ExtStagePrep::Wait(fut)
+                            } else {
+                                let cluster_guard = if has_same_cluster {
+                                    None
+                                } else {
+                                    let notify = Arc::new(tokio::sync::Notify::new());
+                                    s.inflight_ext_cluster_pulls.insert(
+                                        (key, peer_loc.cluster_id.clone()),
+                                        (peer, notify.clone()),
+                                    );
+                                    Some(ExtClusterPullGuard {
+                                        home: self.clone(),
+                                        key,
+                                        cluster_id: peer_loc.cluster_id.clone(),
+                                        puller: peer,
+                                        notify,
+                                    })
+                                };
+                                ExtStagePrep::Ready {
+                                    candidates,
+                                    peer_addr,
+                                    secret,
+                                    cluster_guard,
+                                }
+                            }
+                        };
+                        let (candidates, peer_addr, secret, _cluster_guard) = match prep {
+                            ExtStagePrep::Wait(mut fut) => {
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => {
+                                        return Ok(ExtEnsureOutcome::Cancelled);
+                                    }
+                                    _ = link.conn.closed() => bail!("disconnected"),
+                                    _ = &mut fut => {}
+                                }
+                                continue 'resolve;
+                            }
+                            ExtStagePrep::Ready {
+                                candidates,
+                                peer_addr,
+                                secret,
+                                cluster_guard,
+                            } => (candidates, peer_addr, secret, cluster_guard),
                         };
                         if candidates.is_empty() {
                             let mut s = self.lock();
@@ -1320,7 +1501,7 @@ impl Home {
                         let mut attempted = false;
                         let mut last_err: Option<String> = None;
                         let mut staged = false;
-                        for (sid, sowner, saddr, ssender) in candidates {
+                        for (_, (sid, sowner, saddr, ssender)) in candidates {
                             let seed_run = random();
                             let Some((grant, chunks_bytes, scope)) =
                                 crate::swarm::sign_seed_chunks_grant(
@@ -1380,6 +1561,7 @@ impl Home {
                                     );
                                     self.record_ext_staged(
                                         key,
+                                        sid,
                                         peer,
                                         owner,
                                         &cached,
@@ -1436,9 +1618,11 @@ impl Home {
         Ok(ExtEnsureOutcome::Ok)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_ext_staged(
         &self,
         key: Hash,
+        source: EndpointId,
         peer: EndpointId,
         owner: Owner,
         cached: &CachedRemoteExt,
@@ -1456,6 +1640,7 @@ impl Home {
                     p.cached_chunks.insert(chunk.blake3);
                 }
             }
+            self.record_p2p_edge(&mut s, *source.as_bytes(), *peer.as_bytes(), peer_bytes);
             if let Some(rid) = render_run
                 && let Some(r) = s.runs.get_mut(&rid)
             {
@@ -1710,6 +1895,22 @@ impl Home {
                         })
                         .await?;
                     }
+                    continue;
+                }
+                Message::Locality { cluster_id } => {
+                    let loc = Locality::parse(&cluster_id)?;
+                    {
+                        let mut s = self.lock();
+                        if let Some(p) = s.peers.get_mut(&peer).filter(|p| p.owner == owner) {
+                            p.locality.clone_from(&loc);
+                        }
+                        for r in s.runs.values_mut() {
+                            if r.swarm.participants.contains_key(&owner) {
+                                r.swarm.set_locality(owner, loc.clone());
+                            }
+                        }
+                    }
+                    self.0.changed.notify_waiters();
                     continue;
                 }
                 Message::Ready {
@@ -2646,6 +2847,17 @@ impl Home {
                 a,
             )
         };
+        let home_seeded_mixed = !run.bundle.is_remote()
+            && run
+                .swarm
+                .participants
+                .values()
+                .any(|a| s.peers.get(&a.id).is_some_and(|p| p.locality.is_remote()));
+        let producer_reachable = |a: &EndpointAddr| {
+            reachable(a)
+                && (!home_seeded_mixed
+                    || s.peers.get(&a.id).is_some_and(|p| p.locality.is_remote()))
+        };
         let remote_producer = run
             .bundle
             .remote_seeders()
@@ -2662,7 +2874,7 @@ impl Home {
                 .participants
                 .values()
                 .find(|a| {
-                    reachable(a)
+                    producer_reachable(a)
                         && s.peers
                             .get(&a.id)
                             .is_some_and(|p| p.last_scene == Some(o.source))
@@ -2675,10 +2887,11 @@ impl Home {
                     .iter()
                     .filter(|stager| **stager != o.owner)
                     .filter_map(|stager| run.swarm.participants.get(stager))
-                    .find(|a| reachable(a))
+                    .find(|a| producer_reachable(a))
                     .map(|a| a.id)
             });
         let key = s.trust.key();
+        sync_swarm_localities(&mut s, o.scope.run);
         let run = s.runs.get_mut(&o.scope.run).unwrap();
         let granted = run.swarm.send(
             link,
@@ -3031,6 +3244,7 @@ impl Home {
                         })
                     };
                     let key = s.trust.key();
+                    sync_swarm_localities(&mut s, o.scope.run);
                     if let Some(run_mut) = s.runs.get_mut(&o.scope.run) {
                         let _ = run_mut.swarm.send(
                             link,
@@ -3116,6 +3330,7 @@ impl Home {
                             seeded += len;
                             let mut s = self.lock();
                             self.authorize(&s, o)?;
+                            self.record_p2p_edge(&mut s, source, o.owner.peer, len);
                             let plan = &mut s.runs.get_mut(&o.scope.run).unwrap().swarm;
                             let relayed = plan
                                 .scope
@@ -3575,6 +3790,10 @@ impl Home {
             bail!("remote-seeded bundle has no local bytes on home");
         }
         let data = o.bundle.leaf(kind, index)?;
+        let is_remote_peer = state
+            .peers
+            .get(&o.peer)
+            .is_some_and(|p| p.locality.is_remote());
         // Charge at the authorized handoff even if the worker disappears
         // before Prepared. All transports use this same accounting boundary.
         let run = state.runs.get_mut(&o.scope.run).context("closed")?;
@@ -3584,6 +3803,15 @@ impl Home {
             self.0
                 .home_bake_bytes_sent
                 .fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            if is_remote_peer {
+                self.0
+                    .home_cloud_bytes_sent
+                    .fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.0
+                    .home_lan_bytes_sent
+                    .fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         if kind == Kind::Input && o.bundle.is_ext_payload_leaf(index) {
             self.0
@@ -3793,6 +4021,7 @@ impl Home {
                     if let Some(p) = s.peers.get_mut(&o.peer) {
                         p.peer_bytes += len;
                     }
+                    self.record_p2p_edge(&mut s, source, o.owner.peer, len);
                     // A seeder may already have left. Never add a new identity
                     // on the strength of a worker-supplied observation.
                     if s.runs[&o.scope.run]
@@ -4251,6 +4480,12 @@ impl Home {
                 }
             }
         }
+        let peer_is_remote = self
+            .lock()
+            .peers
+            .get(&peer)
+            .map(|p| p.locality.is_remote())
+            .unwrap_or_default();
         let mut traffic = Traffic {
             #[cfg(feature = "test-hooks")]
             uplink: self.0.uplink.lock().unwrap().clone(),
@@ -4269,6 +4504,11 @@ impl Home {
             let prepare = {
                 let mut s = self.lock();
                 let mut waiting: BTreeMap<Id, Arc<tokio::sync::Notify>> = BTreeMap::new();
+                let peer_loc = s
+                    .peers
+                    .get(&peer)
+                    .map(|p| p.locality.clone())
+                    .unwrap_or_default();
                 for hash in unique_chunks.keys() {
                     let peer_has = s
                         .peers
@@ -4277,17 +4517,51 @@ impl Home {
                     if peer_has {
                         continue;
                     }
-                    if let Some((uploader_run, uploader_peer, notify)) =
-                        s.inflight_input_chunks.get(hash)
-                        && *uploader_peer != peer
-                        && s.peers
-                            .get(uploader_peer)
-                            .is_some_and(|p| p.conn.open())
-                        && !s.peers.iter().any(|(pid, p)| {
-                            *pid != peer
-                                && p.conn.open()
-                                && crate::broker::peer_metered(&p.conn)
-                                && p.cached_chunks.contains(hash)
+                    let has_same_cluster = s.peers.iter().any(|(sid, p)| {
+                        *sid != peer
+                            && p.conn.open()
+                            && p.grant_sender.is_some()
+                            && p.locality.same_cluster(&peer_loc)
+                            && p.cached_chunks.contains(hash)
+                    });
+                    if has_same_cluster {
+                        continue;
+                    }
+                    let Some(entries) = s.inflight_input_chunks.get(hash) else {
+                        continue;
+                    };
+                    if let Some((uploader_run, _, _, notify)) = entries.iter().find(|entry| {
+                        entry.1 != peer
+                            && entry.2.same_cluster(&peer_loc)
+                            && s.peers
+                                .get(&entry.1)
+                                .is_some_and(|p| p.conn.open())
+                    }) {
+                        waiting
+                            .entry(*uploader_run)
+                            .or_insert_with(|| notify.clone());
+                        continue;
+                    }
+                    if !peer_loc.is_remote() {
+                        continue;
+                    }
+                    let has_any_remote = s.peers.iter().any(|(sid, p)| {
+                        *sid != peer
+                            && p.conn.open()
+                            && p.grant_sender.is_some()
+                            && p.locality.is_remote()
+                            && p.cached_chunks.contains(hash)
+                    });
+                    if has_any_remote {
+                        continue;
+                    }
+                    if let Some((uploader_run, _, _, notify)) =
+                        entries.iter().find(|entry| {
+                            entry.1 != peer
+                                && entry.2.is_remote()
+                                && s.peers
+                                    .get(&entry.1)
+                                    .is_some_and(|p| p.conn.open())
                         })
                     {
                         waiting
@@ -4316,6 +4590,7 @@ impl Home {
                         }
                     }
                     let mut seeder_plan = Vec::new();
+                    let mut cross_dc_hashes: Vec<Hash> = Vec::new();
                     if let Some(peer_addr_ref) = peer_addr.as_ref() {
                         let mut siblings: Vec<RemoteExtSeeder> = Vec::new();
                         for (&sid, p) in &s.peers {
@@ -4340,73 +4615,97 @@ impl Home {
                                 p.route = Some(route.clone());
                             }
                         }
-                        while !remaining.is_empty() {
-                            let mut best: Option<(EndpointId, Owner, usize)> = None;
-                            for (sid, sowner, _, _) in &siblings {
-                                let Some(p) = s.peers.get(sid) else {
-                                    continue;
-                                };
-                                if p.owner != *sowner || !p.conn.open() {
-                                    continue;
-                                }
-                                let count = remaining
-                                    .keys()
-                                    .filter(|hash| p.cached_chunks.contains(*hash))
-                                    .count();
-                                if count == 0 {
-                                    continue;
-                                }
-                                let better = match &best {
-                                    None => true,
-                                    Some((best_id, _, best_count)) => {
-                                        count > *best_count
-                                            || (count == *best_count && *sid < *best_id)
-                                    }
-                                };
-                                if better {
-                                    best = Some((*sid, *sowner, count));
-                                }
+                        for pass in 0..2 {
+                            if pass == 1 && !peer_loc.is_remote() {
+                                break;
                             }
-                            let Some((best_id, best_owner, _)) = best else {
-                                break;
-                            };
-                            let Some(sibling) =
-                                siblings.iter().find(|entry| entry.0 == best_id)
-                            else {
-                                break;
-                            };
-                            let matched_hashes: Vec<Hash> = remaining
-                                .keys()
-                                .filter(|hash| {
-                                    s.peers
-                                        .get(&best_id)
-                                        .is_some_and(|p| p.cached_chunks.contains(*hash))
-                                })
-                                .copied()
-                                .collect();
-                            let matched_chunks: Vec<Chunk> = matched_hashes
-                                .iter()
-                                .filter_map(|hash| remaining.remove(hash))
-                                .collect();
-                            seeder_plan.push((
-                                best_id,
-                                best_owner,
-                                sibling.2.clone(),
-                                sibling.3.clone(),
-                                matched_chunks,
-                            ));
+                            while !remaining.is_empty() {
+                                let mut best: Option<(EndpointId, Owner, usize)> = None;
+                                for (sid, sowner, _, _) in &siblings {
+                                    let Some(p) = s.peers.get(sid) else {
+                                        continue;
+                                    };
+                                    if p.owner != *sowner || !p.conn.open() {
+                                        continue;
+                                    }
+                                    let eligible = if pass == 0 {
+                                        p.locality.same_cluster(&peer_loc)
+                                    } else {
+                                        p.locality.is_remote()
+                                            && !p.locality.same_cluster(&peer_loc)
+                                    };
+                                    if !eligible {
+                                        continue;
+                                    }
+                                    let count = remaining
+                                        .keys()
+                                        .filter(|hash| p.cached_chunks.contains(*hash))
+                                        .count();
+                                    if count == 0 {
+                                        continue;
+                                    }
+                                    let better = match &best {
+                                        None => true,
+                                        Some((best_id, _, best_count)) => {
+                                            count > *best_count
+                                                || (count == *best_count && *sid < *best_id)
+                                        }
+                                    };
+                                    if better {
+                                        best = Some((*sid, *sowner, count));
+                                    }
+                                }
+                                let Some((best_id, best_owner, _)) = best else {
+                                    break;
+                                };
+                                let Some(sibling) =
+                                    siblings.iter().find(|entry| entry.0 == best_id)
+                                else {
+                                    break;
+                                };
+                                let matched_hashes: Vec<Hash> = remaining
+                                    .keys()
+                                    .filter(|hash| {
+                                        s.peers
+                                            .get(&best_id)
+                                            .is_some_and(|p| p.cached_chunks.contains(*hash))
+                                    })
+                                    .copied()
+                                    .collect();
+                                if pass == 1 {
+                                    cross_dc_hashes.extend(matched_hashes.iter().copied());
+                                }
+                                let matched_chunks: Vec<Chunk> = matched_hashes
+                                    .iter()
+                                    .filter_map(|hash| remaining.remove(hash))
+                                    .collect();
+                                seeder_plan.push((
+                                    best_id,
+                                    best_owner,
+                                    sibling.2.clone(),
+                                    sibling.3.clone(),
+                                    matched_chunks,
+                                ));
+                            }
                         }
                         if let Some(p) = s.peers.get_mut(&peer) {
                             p.route = Some(peer_addr_ref.clone());
                         }
                     }
                     let mut inflight = Vec::new();
-                    if !remaining.is_empty() {
+                    if !remaining.is_empty() || !cross_dc_hashes.is_empty() {
                         let staging_done = Arc::new(tokio::sync::Notify::new());
-                        for hash in remaining.keys() {
+                        let entry = (run, peer, peer_loc.clone(), staging_done.clone());
+                        for hash in remaining
+                            .keys()
+                            .copied()
+                            .chain(cross_dc_hashes.iter().copied())
+                        {
                             s.inflight_input_chunks
-                                .insert(*hash, (run, peer, staging_done.clone()));
-                            inflight.push((*hash, staging_done.clone()));
+                                .entry(hash)
+                                .or_default()
+                                .push(entry.clone());
+                            inflight.push((hash, staging_done.clone()));
                         }
                     }
                     let secret = s.trust.key();
@@ -4555,13 +4854,25 @@ impl Home {
                                         |index| {
                                             let data = bundle.leaf(kind, index)?;
                                             if kind == Kind::Input {
-                                                uploaded_bytes += data.len() as u64;
+                                                let sent = data.len() as u64;
+                                                uploaded_bytes += sent;
                                                 self.0
                                                     .remote_run_input_bytes_sent
                                                     .fetch_add(
-                                                        data.len() as u64,
+                                                        sent,
                                                         std::sync::atomic::Ordering::Relaxed,
                                                     );
+                                                if peer_is_remote {
+                                                    self.0.home_cloud_bytes_sent.fetch_add(
+                                                        sent,
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    );
+                                                } else {
+                                                    self.0.home_lan_bytes_sent.fetch_add(
+                                                        sent,
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    );
+                                                }
                                             }
                                             Ok((data, None))
                                         },
@@ -4582,7 +4893,7 @@ impl Home {
                             }
                             Message::Seeded {
                                 offer: o,
-                                source: _,
+                                source,
                                 index,
                                 rtt_us: _,
                             } if o == offer => {
@@ -4591,8 +4902,17 @@ impl Home {
                                         && seeded_indices.insert(index),
                                     "invalid remote run seed receipt"
                                 );
-                                staged_to_peer
-                                    .push(bundle.manifest.chunks[index as usize].blake3);
+                                let chunk = &bundle.manifest.chunks[index as usize];
+                                {
+                                    let mut s = self.lock();
+                                    self.record_p2p_edge(
+                                        &mut s,
+                                        source,
+                                        *peer.as_bytes(),
+                                        u64::from(chunk.len),
+                                    );
+                                }
+                                staged_to_peer.push(chunk.blake3);
                             }
                             Message::SeedFallback {
                                 offer: o,

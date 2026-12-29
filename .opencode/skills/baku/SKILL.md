@@ -19,6 +19,8 @@ Author 3D scenes in Blood 0.0.23 with `use baku;` (Z-up, meters, XYZ Euler radia
 - **URL extensions (fetch once, compile once, P2P fan-out):** `ba run --cloud-only --ext-source <id>=https://.../ext.tar.zst#sha256=<64hex>` or register once with `ba farm ext add <id> --source https://... [--sha256 <64hex>] [--blake3 <64hex>]`. Supports `.baext`, `.tar`, `.tar.gz`, `.tar.zst`, `.git`, `<id>@<target>=...`, `#sha256=`/`#blake3=`, and `$BAKU_EXT_REGISTRY_URL`. One worker pod per target triple downloads and verifies it (0 bytes through Home), compiles it natively with Blood when source-only, and fans it out to sibling pods via P2P.
 - **Local extensions & shared assets:** local `--ext-source` directories and shared project assets in `ba run --cloud-only` are chunked on file boundaries and uploaded at most once from Home; parallel or subsequent shots (including separate `--session s1` / `--session s2`) pull cached BLAKE3 chunks pod-to-pod via P2P.
 - **Keep the default shared `BAKU_RUNTIME_DIR`** across sessions so they share the singleton Home broker, remote extension cache, and pod-to-pod CAS pool.
+- **Multi-cluster locality & hierarchical fan-out:** set `BAKU_CLUSTER_ID` (e.g. `lan`, `cloud:runpod:us-east`, `cloud:voyager:eu-west`, or `BAKU_CLOUD_PROVIDER` + `BAKU_CLOUD_REGION`) or `"cluster_id"` in `farm-policy.json`; peers fan out intra-cluster first, then DC-to-DC via one gateway per cluster, with at most one upload from Home's WAN.
+- **Dynamic CAS budget:** workers size their chunk cache to `min(70% of available disk, disk - 4 GiB headroom)` with no fixed 32 GiB cap; override with `cache_budget_gb` in `farm-policy.json` or `BAKU_FARM_CACHE_GB`.
 
 ## Quick Start (Warm Incremental Loop)
 

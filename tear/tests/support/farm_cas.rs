@@ -23,7 +23,7 @@ fn p_farm_6_cas_integrity() {
             .block_on(Store::open_with(
                 root.path(),
                 Config {
-                    budget: 32 << 20,
+                    budget: Some(32 << 20),
                     ..Default::default()
                 },
             ))

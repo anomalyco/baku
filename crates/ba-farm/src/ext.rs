@@ -1569,6 +1569,7 @@ pub(crate) struct ExtTail {
     pub bundles: Vec<Arc<PackedBundle>>,
     pub footer: Vec<u8>,
     pub chunks: Vec<Chunk>,
+    pub bundle_chunk_count: usize,
     /// `(bundle_idx or usize::MAX for footer, byte_range)`.
     slices: Vec<(usize, Range<usize>)>,
     pub total_len: u64,
@@ -1611,6 +1612,7 @@ impl ExtTail {
                 .checked_add(len)
                 .context("BAEXTE01 length overflow")?;
         }
+        let bundle_chunk_count = chunks.len();
         let index_len = u32::try_from(index.len()).context("BAEXTE01 index overflow")?;
         let mut footer = index;
         footer.extend_from_slice(&index_len.to_le_bytes());
@@ -1628,6 +1630,7 @@ impl ExtTail {
             bundles: sorted,
             footer,
             chunks,
+            bundle_chunk_count,
             slices,
             total_len,
         })

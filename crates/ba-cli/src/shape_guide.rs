@@ -914,6 +914,12 @@ AUTOMATIC SINGLE-UPLOAD + P2P EXTENSION SHARING
   broker) pull cached BLAKE3 chunks pod-to-pod via P2P. Keep BAKU_RUNTIME_DIR shared (the default)
   across `--session s1` and `--session s2` so they share the singleton Home broker, remote extension
   cache, and pod-to-pod CAS pool.
+  Multi-cluster locality: set BAKU_CLUSTER_ID (e.g. lan, cloud:runpod:us-east, cloud:voyager:eu-west,
+  or BAKU_CLOUD_PROVIDER + BAKU_CLOUD_REGION) or "cluster_id" in farm-policy.json for hierarchical
+  fan-out (intra-cluster first, DC-to-DC via one gateway per cluster second, at most 1x upload from
+  Home's WAN). Dynamic CAS budget: workers size their chunk cache to min(70% of available disk,
+  disk - 4 GiB headroom) with no fixed 32 GiB cap; override with cache_budget_gb in farm-policy.json
+  or BAKU_FARM_CACHE_GB.
   --require-extensions (default) requires live native v2 extensions on workers; --bake-actors opts into baking evaluated actor geometry instead.
   BA_EXTENSIONS_DIR is read only when a session starts; start or restart a named session to load a different extension build.
 

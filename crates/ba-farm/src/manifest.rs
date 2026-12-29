@@ -849,7 +849,13 @@ mod tests {
                 len
             );
             assert!(
-                crate::worker::capacity(len, None, 100 << 30, 0, crate::store::DEFAULT_BUDGET)
+                crate::worker::capacity(
+                    len,
+                    None,
+                    100 << 30,
+                    0,
+                    crate::store::disk_budget(None, 100 << 30, 0),
+                )
                     .is_none()
             );
             assert!(crate::transfer::staging_ms(len) > 120_000);
