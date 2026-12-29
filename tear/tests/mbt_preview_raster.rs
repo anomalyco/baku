@@ -163,7 +163,7 @@ fn find_blood_bin() -> Option<PathBuf> {
         return Some(pb);
     }
     if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let cand = PathBuf::from(home).join(".local/share/blood-0.0.23/blood");
+        let cand = PathBuf::from(home).join(".local/share/blood-0.0.26/blood");
         if cand.is_file() {
             return Some(cand);
         }

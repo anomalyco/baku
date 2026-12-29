@@ -218,8 +218,8 @@ mod adversarial_channels {
             );
             let version = blood_version(&path);
             assert!(
-                version >= (0, 0, 25),
-                "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.25",
+                version >= (0, 0, 26),
+                "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.26",
                 path.display(),
                 version.0,
                 version.1,
@@ -233,7 +233,7 @@ mod adversarial_channels {
                 continue;
             }
             let candidate = dir.join(if cfg!(windows) { "blood.exe" } else { "blood" });
-            if candidate.is_file() && blood_version(&candidate) >= (0, 0, 25) {
+            if candidate.is_file() && blood_version(&candidate) >= (0, 0, 26) {
                 return Some(candidate);
             }
         }
@@ -274,7 +274,7 @@ mod adversarial_channels {
         static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
         DIR.get_or_init(|| {
             let dir = tempfile::tempdir().unwrap();
-            let blood = find_blood().expect("blood >= 0.0.25 not found via BLOOD_BIN or PATH");
+            let blood = find_blood().expect("blood >= 0.0.26 not found via BLOOD_BIN or PATH");
             let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
             let source = repo.join("crates/ba-ext/testdata/actor_ext");
             copy_dir(&source, dir.path());

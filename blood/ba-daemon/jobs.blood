@@ -201,24 +201,9 @@ priv fn jq_now_ms() -> u64 needs { Os } {
     Os.realtime_ns() / 1000000u64
 }
 
-priv fn jq_ascii_lower(s: str) -> str {
-    let out = std.text.with_capacity(s.len())
-    let i: u64 = 0u64
-    while i < s.len() {
-        let b = s.byte(i)
-        if b >= 65u8 && b <= 90u8 {
-            std.text.push_byte(mut out, b + 32u8)
-        } else {
-            std.text.push_byte(mut out, b)
-        }
-        i = i + 1u64
-    }
-    out
-}
-
 /// Match `ba_commands::handlers::jobs::normalize_state`.
 priv fn jq_normalize_state(raw: str) -> str {
-    let low = jq_ascii_lower(raw.trim())
+    let low = std.text.ascii_lower_str(raw.trim())
     if low == "done" || low == "complete" || low == "completed" || low == "ok" || low == "success" || low == "succeeded" {
         return "succeeded"
     }
@@ -1546,7 +1531,7 @@ pub fn jobs_finish(ctx: DaemonCtx, job_id: str, outcome: u8, payload: [u8]) need
         rec.stage = "cancelled"
         rec.cancel_requested = true
         rec.progress_bits = jq_clamp_f64_bits(rec.progress_bits, JQ_F64_099_BITS)
-        let reason = try { std.text.from_utf8_slice(payload)? } catch { std.Malformed { .. } => "" }
+        let reason = std.text.from_utf8_lossy(payload)
         let msg = if reason.is_empty() { "Job cancelled" } else { reason }
         rec.raw_error = jq_encode_err_bsl(
             "JOB_CANCELLED",
@@ -2241,7 +2226,7 @@ pub fn jobs_on_backend_cb(ctx_id: u64, op: u32) -> i32 needs { Os, ba_bridge.Bri
         return 0
     }
     if op == JQ_CB_STATUS {
-        let job_id = try { std.text.from_utf8(input)? } catch { std.Malformed { .. } => "" }
+        let job_id = std.text.from_utf8_lossy(input)
         match jobs_status_bin(job_id) {
             .Some(view) => {
                 let _ = Os.cb_set_out(view)
@@ -2277,7 +2262,7 @@ pub fn jobs_on_backend_cb(ctx_id: u64, op: u32) -> i32 needs { Os, ba_bridge.Bri
         return 0
     }
     if op == JQ_CB_CANCEL {
-        let job_id = try { std.text.from_utf8(input)? } catch { std.Malformed { .. } => "" }
+        let job_id = std.text.from_utf8_lossy(input)
         let res = jq_cancel_inner(job_id, "")
         if !res.ok {
             let err = jq_encode_err_bsl(res.err_code, res.err_msg, res.err_hint)

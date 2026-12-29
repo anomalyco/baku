@@ -152,14 +152,6 @@ priv fn rend_write_pid_reply(pid: i64) needs { Os } {
     let _ = Os.cb_set_out(BinWriter.into_vec(move w))
 }
 
-priv fn rend_read_u32_be(hdr: [u8]) -> u32 {
-    let b0 = hdr[0u64].to_u32()
-    let b1 = hdr[1u64].to_u32()
-    let b2 = hdr[2u64].to_u32()
-    let b3 = hdr[3u64].to_u32()
-    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
-}
-
 /// Non-blocking check: returns true if `pid` is still running.
 priv fn rend_pid_running(pid: i64) -> bool needs { Os } {
     if pid <= 0i64 {
@@ -555,7 +547,7 @@ priv fn rend_handle_call(h: RendHandles, input: [u8]) -> i32 needs { Os, ba_brid
             return -1
         }
 
-        let frame_len = rend_read_u32_be(hdr).to_u64()
+        let frame_len = std.bytes.load_u32_be(hdr, 0u64).to_u64()
         let payload = if frame_len == 0u64 {
             Vec.new<u8>()
         } else {

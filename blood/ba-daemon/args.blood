@@ -83,27 +83,9 @@ pub enum ParseResult {
     Err { message: str, show_usage: bool },
 }
 
-fn ascii_lower(s: str) -> str {
-    let out = std.text.with_capacity(s.len())
-    let i: u64 = 0
-    while i < s.len() {
-        let b = s.byte(i)
-        if b >= 65 && b <= 90 {
-            std.text.push_byte(mut out, b + 32)
-        } else if b < 128 {
-            std.text.push_byte(mut out, b)
-        } else {
-            return ""
-        }
-        i = i + 1
-    }
-    out
-}
-
 /// Match `crates/ba-daemon/src/main.rs::parse_bool`: `1`, `true`, `yes`, `on` (ASCII case-insensitive, trimmed).
 pub fn parse_bool(raw: str) -> bool {
-    let trimmed = raw.trim()
-    let low = ascii_lower(trimmed)
+    let low = std.text.ascii_lower_str(raw.trim())
     low == "1" || low == "true" || low == "yes" || low == "on"
 }
 
@@ -130,21 +112,13 @@ fn try_parse_u64(raw: str) -> Option<u64> {
     }
 }
 
-fn is_ascii_lower(b: u8) -> bool {
-    b >= 97 && b <= 122
-}
-
-fn is_ascii_digit(b: u8) -> bool {
-    b >= 48 && b <= 57
-}
-
 /// Match `ba_ext::manifest::validate_extension_id` so invalid `--disable-extension` exits 2.
 pub fn validate_extension_id(id: str) -> Option<str> {
     let n = id.len()
     if n < 2 || n > 64 {
         return .Some("extension id '${id}' must be 2..=64 ASCII characters")
     }
-    if !is_ascii_lower(id.byte(0)) {
+    if !std.text.is_ascii_lower(id.byte(0)) {
         return .Some("extension id '${id}' must start with a lowercase ASCII letter")
     }
     let last = id.byte(n - 1)
@@ -154,7 +128,7 @@ pub fn validate_extension_id(id: str) -> Option<str> {
     let i: u64 = 0
     while i < n {
         let b = id.byte(i)
-        if !(is_ascii_lower(b) || is_ascii_digit(b) || b == 46 || b == 95 || b == 45) {
+        if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == 46 || b == 95 || b == 45) {
             return .Some("extension id '${id}' contains disallowed characters")
         }
         i = i + 1

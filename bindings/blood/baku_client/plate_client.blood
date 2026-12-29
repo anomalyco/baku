@@ -238,7 +238,7 @@ pub enum PlateError {
 
 pub fn PlateError.is_retryable(err: PlateError) -> bool {
     match err {
-        .Timeout { .. } | .Closed | .ConnectFailed { .. } => true
+        .Timeout | .Closed | .ConnectFailed => true
         .Remote { code, .. } => code.is_retryable()
         _ => false
     }
@@ -1383,8 +1383,8 @@ pub fn PlateTracker.invalidate_watch(mut t: PlateTracker) {
 /// mutation and therefore sets `watch_dirty`.
 pub fn PlateTracker.on_bku2_event(mut t: PlateTracker, ev: Bku2Event) -> bool {
     let mutates = match ev {
-        .SceneUpdated | .Timeline { .. } | .InvokeCompleted { .. } |
-        .ExtStateSet { .. } | .ExtStateSync { .. } => true
+        .SceneUpdated | .Timeline | .InvokeCompleted |
+        .ExtStateSet | .ExtStateSync => true
         _ => false
     }
     if mutates { t.watch_dirty = true }

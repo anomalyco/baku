@@ -168,8 +168,7 @@ pub fn os_tls_bytes() -> Vec<u8> needs { Os } {
 }
 
 pub fn os_tls_str() -> str needs { Os } {
-    let bytes = os_tls_bytes()
-    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => "" }
+    std.Vec.into_str_lossy(os_tls_bytes())
 }
 
 pub fn os_cb_in_bytes() -> Vec<u8> needs { Os } {

@@ -420,7 +420,7 @@ pub fn legacy_serve_conn(
 
         let raw_req = match proto_read_exact(ctx, fd, declared) {
             .Ok { data } => move data,
-            .Eof | .Truncated { .. } => {
+            .Eof | .Truncated => {
                 legacy_send_parse_error(
                     fd,
                     "Invalid request: truncated payload: expected ${declared} bytes",
@@ -1272,11 +1272,7 @@ priv fn legacy_dispatch_sync(
                         keep_open = proto_write_legacy_frame(fd, patched)
                     } else {
                         let eb = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
-                        let msg = try {
-                            std.text.from_utf8(data)?
-                        } catch {
-                            std.Malformed { .. } => "",
-                        }
+                        let msg = std.Vec.into_str_lossy(move data)
                         let resp = if msg.is_empty() {
                             legacy_encode_stopping(has_id, req_id, eb)
                         } else {

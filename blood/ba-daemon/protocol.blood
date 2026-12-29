@@ -308,33 +308,14 @@ pub fn parse_bku1_prefix(flags: u8, body: [u8]) -> Bku1RoutePrefix fails { Bku1E
     fail Bku1Error.InvalidFlags
 }
 
-/// Pure constant-time byte-slice comparison (for pure unit tests).
+/// Constant-time byte-slice comparison backed by `std.crypto.ct_eq`.
 pub fn ct_eq_bytes(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    let diff: u8 = 0u8
-    let i: u64 = 0u64
-    while i < a.len() {
-        diff = diff | (a[i] ^ b[i])
-        i = i + 1u64
-    }
-    diff == 0u8
+    std.crypto.ct_eq(a, b)
 }
 
-/// Pure constant-time UTF-8 string comparison (for pure unit tests).
+/// Constant-time UTF-8 string comparison backed by `std.crypto.ct_eq`.
 pub fn ct_eq(a: str, b: str) -> bool {
-    let n = a.len()
-    if n != b.len() {
-        return false
-    }
-    let diff: u8 = 0u8
-    let i: u64 = 0u64
-    while i < n {
-        diff = diff | (a.byte(i) ^ b.byte(i))
-        i = i + 1u64
-    }
-    diff == 0u8
+    std.crypto.ct_eq(std.bytes.of_str(a), std.bytes.of_str(b))
 }
 
 /// Pure BKU1 authorization check (matches server.rs::binary_session).
@@ -895,19 +876,12 @@ pub fn proto_qoi_encode_rgba8(width: u32, height: u32, rgba: [u8]) -> Option<Vec
 // --- Legacy BE framing & misc helpers ---
 
 pub fn proto_read_u32_be(buf: [u8], off: u64) -> u32 {
-    let b0 = buf[off].to_u32()
-    let b1 = buf[off + 1u64].to_u32()
-    let b2 = buf[off + 2u64].to_u32()
-    let b3 = buf[off + 3u64].to_u32()
-    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+    std.bytes.load_u32_be(buf, off)
 }
 
 pub fn proto_encode_u32_be(v: u32) -> Vec<u8> {
-    let out = Vec.filled(4u64, 0u8)
-    out[0] = ((v >> 24u32) & 0xffu32).to_u8()
-    out[1] = ((v >> 16u32) & 0xffu32).to_u8()
-    out[2] = ((v >> 8u32) & 0xffu32).to_u8()
-    out[3] = (v & 0xffu32).to_u8()
+    let out = Vec.with_capacity<u8>(4u64)
+    out.push_u32_be(v)
     out
 }
 
@@ -929,25 +903,8 @@ pub fn proto_bsl_kv_get(kv: Vec<str>, key: str) -> Option<str> {
 }
 
 pub fn proto_parse_u64_dec(s: str) -> Option<u64> {
-    if s.is_empty() {
-        return .None
-    }
-    let acc: u64 = 0u64
-    let i: u64 = 0u64
-    let max_v: u64 = 18446744073709551615u64
-    while i < s.len() {
-        let ch = s.byte(i)
-        if ch < 48u8 || ch > 57u8 {
-            return .None
-        }
-        let d = (ch - 48u8).to_u64()
-        if acc > (max_v - d) / 10u64 {
-            return .None
-        }
-        acc = acc * 10u64 + d
-        i = i + 1u64
-    }
-    .Some(acc)
+    let parsed: Option<u64> = try std.text.parse_u64(s)
+    parsed
 }
 
 // --- Interruptible socket I/O ---

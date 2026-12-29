@@ -44,6 +44,7 @@ toolchain_file="$here/blood-toolchain.toml"
 
 version=""
 linux_x86_64_sha256=""
+linux_arm64_sha256=""
 macos_arm64_sha256=""
 windows_x86_64_sha256=""
 
@@ -68,6 +69,10 @@ while IFS= read -r line || [[ -n "$line" ]]; do
       [[ -z "$linux_x86_64_sha256" ]] || die "duplicate key 'linux_x86_64_sha256' in $toolchain_file"
       linux_x86_64_sha256="$val"
       ;;
+    linux_arm64_sha256)
+      [[ -z "$linux_arm64_sha256" ]] || die "duplicate key 'linux_arm64_sha256' in $toolchain_file"
+      linux_arm64_sha256="$val"
+      ;;
     macos_arm64_sha256)
       [[ -z "$macos_arm64_sha256" ]] || die "duplicate key 'macos_arm64_sha256' in $toolchain_file"
       macos_arm64_sha256="$val"
@@ -86,6 +91,7 @@ re_semver='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 re_sha256='^[0-9a-f]{64}$'
 [[ "$version" =~ $re_semver ]] || die "invalid or missing version in $toolchain_file: '$version'"
 [[ "$linux_x86_64_sha256" =~ $re_sha256 ]] || die "invalid or missing linux_x86_64_sha256 in $toolchain_file"
+[[ "$linux_arm64_sha256" =~ $re_sha256 ]] || die "invalid or missing linux_arm64_sha256 in $toolchain_file"
 [[ "$macos_arm64_sha256" =~ $re_sha256 ]] || die "invalid or missing macos_arm64_sha256 in $toolchain_file"
 [[ "$windows_x86_64_sha256" =~ $re_sha256 ]] || die "invalid or missing windows_x86_64_sha256 in $toolchain_file"
 
@@ -93,6 +99,10 @@ case "$(uname -s):$(uname -m)" in
   Linux:x86_64)
     target="linux-x86_64"
     expected_sha256="$linux_x86_64_sha256"
+    ;;
+  Linux:aarch64|Linux:arm64)
+    target="linux-arm64"
+    expected_sha256="$linux_arm64_sha256"
     ;;
   Darwin:arm64)
     target="macos-arm64"
@@ -112,7 +122,7 @@ trap 'rm -rf "$tmp"' EXIT
 curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tmp/$archive" "$url"
 
 case "$target" in
-  linux-x86_64)
+  linux-x86_64|linux-arm64)
     printf '%s  %s\n' "$expected_sha256" "$tmp/$archive" | sha256sum -c - >&2
     ;;
   macos-arm64)
@@ -123,6 +133,7 @@ esac
 mkdir -p "$dest_arg"
 dest=$(cd "$dest_arg" && pwd)
 tar -xzf "$tmp/$archive" -C "$dest"
+chmod -R go-w "$dest"
 
 blood_bin="$dest/blood"
 [[ -x "$blood_bin" ]] || die "extracted archive did not contain executable $blood_bin"

@@ -35,12 +35,6 @@ fn qoi_slot(lanes: u64) -> u64 {
     (lanes.wrapping_mul(QOI_HASH_MUL) >> 48) & 63u64
 }
 
-@inline
-@overflow(wrap)
-fn qoi_load_u32_be(b: [u8], at: u64) -> u32 {
-    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
-}
-
 @overflow(wrap)
 fn qoi_scan_and_emit_run(src: [u8], run_start: u64, end: u64, px: u32, mut buf: [u8], used_in: u64) -> (u64, u64) {
     let off = run_start + 4
@@ -167,8 +161,8 @@ pub fn qoi_decode_rgba8(data: [u8]) -> Option<QoiImage> {
     let end_at = data.len - QOI_END_MARKER_SIZE
     if std.bytes.load_u64_le(data, end_at) != QOI_END_MARKER_U64_LE { return .None }
 
-    let w = qoi_load_u32_be(data, 4)
-    let h = qoi_load_u32_be(data, 8)
+    let w = std.bytes.load_u32_be(data, 4)
+    let h = std.bytes.load_u32_be(data, 8)
     let channels = data[12]
     let colorspace = data[13]
     if w == 0 || h == 0 || (channels != 3 && channels != 4) || colorspace > 1 { return .None }

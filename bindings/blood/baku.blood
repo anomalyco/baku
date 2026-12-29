@@ -1,4 +1,4 @@
-namespace baku;
+namespace baku
 
 /// Status values returned by the Baku C ABI.
 pub const BA_OK: i32 = 0i32;
@@ -931,119 +931,43 @@ pub fn arg_at(index: u32) -> Option<HostArg> needs { Baku } {
     }
 }
 
-priv fn is_ascii_ws(b: u8) -> bool {
-    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+priv fn strip_leading_plus(s: str) -> str {
+    if !s.is_empty() && std.text.byte(s, 0u64) == 43u8 {
+        if s.len() >= 2u64 {
+            let next = std.text.byte(s, 1u64)
+            if next == 43u8 || next == 45u8 { return s.clone() }
+        }
+        return s[1u64..s.len()].clone()
+    }
+    s.clone()
 }
 
 priv fn parse_u32_ascii(s: str) -> Option<u32> {
-    let len = s.len()
-    let i = 0u64
-    while i < len && is_ascii_ws(std.text.byte(s, i)) { i = i + 1u64 }
-    let end = len
-    while end > i && is_ascii_ws(std.text.byte(s, end - 1u64)) { end = end - 1u64 }
-    if i < end && std.text.byte(s, i) == 43u8 { i = i + 1u64 }
-    if i >= end { return .None }
-    let acc = 0u64
-    while i < end {
-        let b = std.text.byte(s, i)
-        if b < 48u8 || b > 57u8 { return .None }
-        acc = acc * 10u64 + (b - 48u8).to_u64()
-        if acc > 4294967295u64 { return .None }
-        i = i + 1u64
+    let raw = strip_leading_plus(s.trim())
+    let parsed: Option<u64> = try std.text.parse_u64(raw)
+    match parsed {
+        .Some(v) => if v <= std.u32.MAX_U64 { .Some(v.to_u32()) } else { .None },
+        .None => .None,
     }
-    .Some { value: acc.to_u32() }
 }
 
 priv fn parse_i32_ascii(s: str) -> Option<i32> {
-    let len = s.len()
-    let i = 0u64
-    while i < len && is_ascii_ws(std.text.byte(s, i)) { i = i + 1u64 }
-    let end = len
-    while end > i && is_ascii_ws(std.text.byte(s, end - 1u64)) { end = end - 1u64 }
-    let neg = false
-    if i < end && std.text.byte(s, i) == 45u8 {
-        neg = true
-        i = i + 1u64
-    } else if i < end && std.text.byte(s, i) == 43u8 {
-        i = i + 1u64
+    let raw = strip_leading_plus(s.trim())
+    let parsed: Option<i64> = try std.text.parse_i64(raw)
+    match parsed {
+        .Some(v) => if v >= -2147483648i64 && v <= 2147483647i64 { .Some(v.to_i32()) } else { .None },
+        .None => .None,
     }
-    if i >= end { return .None }
-    let acc = 0i64
-    let limit = if neg { 2147483648i64 } else { 2147483647i64 }
-    while i < end {
-        let b = std.text.byte(s, i)
-        if b < 48u8 || b > 57u8 { return .None }
-        acc = acc * 10i64 + (b - 48u8).to_i64()
-        if acc > limit { return .None }
-        i = i + 1u64
-    }
-    let signed = if neg { 0i64 - acc } else { acc }
-    .Some { value: signed.to_i32() }
 }
 
 priv fn parse_f32_ascii(s: str) -> Option<f32> {
-    let len = s.len()
-    let i = 0u64
-    while i < len && is_ascii_ws(std.text.byte(s, i)) { i = i + 1u64 }
-    let end = len
-    while end > i && is_ascii_ws(std.text.byte(s, end - 1u64)) { end = end - 1u64 }
-    let neg = false
-    if i < end && std.text.byte(s, i) == 45u8 {
-        neg = true
-        i = i + 1u64
-    } else if i < end && std.text.byte(s, i) == 43u8 {
-        i = i + 1u64
+    let raw = strip_leading_plus(s.trim())
+    if raw.is_empty() { return .None }
+    let parsed: Option<f32> = try std.num.parse_f32(raw)
+    match parsed {
+        .Some(v) => if std.f32.is_finite(v) { .Some(v) } else { .None },
+        .None => .None,
     }
-    let val = 0.0f64
-    let digits = 0u64
-    while i < end {
-        let b = std.text.byte(s, i)
-        if b < 48u8 || b > 57u8 { break }
-        val = val * 10.0f64 + (b - 48u8).to_f64()
-        digits = digits + 1u64
-        i = i + 1u64
-    }
-    if i < end && std.text.byte(s, i) == 46u8 {
-        i = i + 1u64
-        let scale = 0.1f64
-        while i < end {
-            let b = std.text.byte(s, i)
-            if b < 48u8 || b > 57u8 { break }
-            val = val + (b - 48u8).to_f64() * scale
-            scale = scale * 0.1f64
-            digits = digits + 1u64
-            i = i + 1u64
-        }
-    }
-    if digits == 0u64 { return .None }
-    if i < end && (std.text.byte(s, i) == 101u8 || std.text.byte(s, i) == 69u8) {
-        i = i + 1u64
-        let exp_neg = false
-        if i < end && std.text.byte(s, i) == 45u8 {
-            exp_neg = true
-            i = i + 1u64
-        } else if i < end && std.text.byte(s, i) == 43u8 {
-            i = i + 1u64
-        }
-        let exp = 0u64
-        let ed = 0u64
-        while i < end {
-            let b = std.text.byte(s, i)
-            if b < 48u8 || b > 57u8 { return .None }
-            if exp < 400u64 { exp = exp * 10u64 + (b - 48u8).to_u64() }
-            ed = ed + 1u64
-            i = i + 1u64
-        }
-        if ed == 0u64 { return .None }
-        let k = 0u64
-        while k < exp {
-            val = if exp_neg { val * 0.1f64 } else { val * 10.0f64 }
-            k = k + 1u64
-        }
-    }
-    if i != end { return .None }
-    let out = if neg { 0.0f64 - val } else { val }
-    .Some { value: out.to_f32() }
 }
 
 /// Read a string CLI argument or return `default` when absent.

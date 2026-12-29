@@ -33,20 +33,10 @@ priv struct CkptRestoreInfo {
 }
 
 priv fn lc_ascii_lower(s: str) -> Option<str> {
-    let out = std.text.with_capacity(s.len())
-    let i: u64 = 0
-    while i < s.len() {
-        let b = s.byte(i)
-        if b >= 65u8 && b <= 90u8 {
-            std.text.push_byte(mut out, b + 32u8)
-        } else if b < 128u8 {
-            std.text.push_byte(mut out, b)
-        } else {
-            return .None
-        }
-        i = i + 1u64
+    if !std.text.is_ascii(s) {
+        return .None
     }
-    .Some(move out)
+    .Some(std.text.ascii_lower_str(s))
 }
 
 priv fn lc_parse_u64(raw: str) -> Option<u64> {

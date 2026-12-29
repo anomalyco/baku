@@ -42,6 +42,7 @@ if (-not (Test-Path -LiteralPath $toolchainFile -PathType Leaf)) {
 
 $version = ''
 $linuxSha = ''
+$linuxArm64Sha = ''
 $macosSha = ''
 $windowsSha = ''
 
@@ -64,6 +65,10 @@ foreach ($rawLine in [IO.File]::ReadAllLines($toolchainFile)) {
             if ($linuxSha) { Stop-Install "duplicate key 'linux_x86_64_sha256' in $toolchainFile" }
             $linuxSha = $val
         }
+        'linux_arm64_sha256' {
+            if ($linuxArm64Sha) { Stop-Install "duplicate key 'linux_arm64_sha256' in $toolchainFile" }
+            $linuxArm64Sha = $val
+        }
         'macos_arm64_sha256' {
             if ($macosSha) { Stop-Install "duplicate key 'macos_arm64_sha256' in $toolchainFile" }
             $macosSha = $val
@@ -82,6 +87,7 @@ $reSemver = '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 $reSha256 = '^[0-9a-f]{64}$'
 if ($version -cnotmatch $reSemver) { Stop-Install "invalid or missing version in ${toolchainFile}: '$version'" }
 if ($linuxSha -cnotmatch $reSha256) { Stop-Install "invalid or missing linux_x86_64_sha256 in $toolchainFile" }
+if ($linuxArm64Sha -cnotmatch $reSha256) { Stop-Install "invalid or missing linux_arm64_sha256 in $toolchainFile" }
 if ($macosSha -cnotmatch $reSha256) { Stop-Install "invalid or missing macos_arm64_sha256 in $toolchainFile" }
 if ($windowsSha -cnotmatch $reSha256) { Stop-Install "invalid or missing windows_x86_64_sha256 in $toolchainFile" }
 

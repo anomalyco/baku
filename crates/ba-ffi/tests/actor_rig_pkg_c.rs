@@ -570,8 +570,8 @@ fn find_blood() -> Option<PathBuf> {
         );
         let version = blood_version(&path);
         assert!(
-            version >= (0, 0, 25),
-            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.25",
+            version >= (0, 0, 26),
+            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.26",
             path.display(),
             version.0,
             version.1,
@@ -585,7 +585,7 @@ fn find_blood() -> Option<PathBuf> {
             continue;
         }
         let candidate = dir.join(if cfg!(windows) { "blood.exe" } else { "blood" });
-        if candidate.is_file() && blood_version(&candidate) >= (0, 0, 25) {
+        if candidate.is_file() && blood_version(&candidate) >= (0, 0, 26) {
             return Some(candidate);
         }
     }
@@ -603,7 +603,7 @@ fn build_fixture(out: &Path, blood: &Path) -> PathBuf {
     let root = out.join("rig_c_ext");
     write_file(
         &root.join("package.blood"),
-        "Package {\n    name: \"rig_c_ext\"\n    version: \"1.0.0\"\n    toolchain: \"0.0.25\"\n    ffi: Ffi { symbols: [\"@indirect\", \"ba_ext_*\", \"bext_*\"] }\n}\n",
+        "Package {\n    name: \"rig_c_ext\"\n    version: \"1.0.0\"\n    toolchain: \"0.0.26\"\n    ffi: Ffi { symbols: [\"@indirect\", \"ba_ext_*\", \"bext_*\"] }\n}\n",
     );
     write_file(
         &root.join("extension.toml"),
@@ -650,7 +650,7 @@ fn build_fixture(out: &Path, blood: &Path) -> PathBuf {
 fn extensions() -> &'static Path {
     static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
     DIR.get_or_init(|| {
-        let blood = find_blood().expect("blood >= 0.0.25 not found via BLOOD_BIN or PATH");
+        let blood = find_blood().expect("blood >= 0.0.26 not found via BLOOD_BIN or PATH");
         let dir = tempfile::tempdir().unwrap();
         let root = build_fixture(dir.path(), &blood);
         let package = CString::new(root.to_str().unwrap()).unwrap();

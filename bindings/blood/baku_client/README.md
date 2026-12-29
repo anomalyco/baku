@@ -161,7 +161,7 @@ pub fn main() -> u8 {
 
 ## Standalone tests
 
-`baku_client` builds and tests independently with Blood `0.0.23`:
+`baku_client` builds and tests independently with Blood `0.0.26`:
 
 ```sh
 cd bindings/blood/baku_client

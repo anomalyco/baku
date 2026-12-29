@@ -1,6 +1,6 @@
 namespace ba_cli
 
-// Direct (zero-BaHostApi, zero-hotload_shim.c) Blood 0.0.23 script compiler and
+// Direct (zero-BaHostApi, zero-hotload_shim.c) Blood 0.0.26 script compiler and
 // BLAKE3 artifact cache.
 //
 // Compiles `.blood` scripts (`pub fn run(s: baku.Scene) ...`) into C-ABI shared
@@ -9,30 +9,15 @@ namespace ba_cli
 // Warm cache hits verify the `.verified-blood` stamp and return with zero
 // subprocess spawns.
 
-pub const EXPECTED_BLOOD_VERSION: str = "0.0.23"
+pub const EXPECTED_BLOOD_VERSION: str = "0.0.26"
 pub const BLOOD_CACHE_SUBDIR: str = "blood-cache"
 pub const BLOOD_COMPILE_CACHE_SUBDIR: str = "blood-compile-cache"
 
-priv fn bc_ascii_lower(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    let i: u64 = 0
-    while i < s.len() {
-        let c = s.byte(i)
-        if c >= 65u8 && c <= 90u8 {
-            b.push_byte(c + 32u8)
-        } else {
-            b.push_byte(c)
-        }
-        i = i + 1
-    }
-    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
-}
-
 pub const MISSING_EXT_FIX_HINT: str = "Install the missing extension into ~/.local/share/baku/extensions/ or <project>/.baku/extensions/, or set BA_EXTENSIONS_DIR to its directory. Run `ba guide --list` to inspect installed extensions (or `ba farm ext add <id> --source <path|url>` for farm workers)."
 
-/// Produce a concise, actionable `fix_hint` for a Blood 0.0.23 compile diagnostic.
+/// Produce a concise, actionable `fix_hint` for a Blood 0.0.26 compile diagnostic.
 pub fn blood_compile_fix_hint(diagnostics: str) -> str {
-    let lower = bc_ascii_lower(diagnostics)
+    let lower = std.text.ascii_lower_str(diagnostics)
     if lower.contains("is not installed") && lower.contains("extension") {
         return MISSING_EXT_FIX_HINT
     }
@@ -82,7 +67,7 @@ pub fn blood_compile_fix_hint(diagnostics: str) -> str {
     {
         return "Type mismatch: Blood requires explicit numeric suffixes (`0u32`, `1.0`) and conversions (`.to_f32()`, `.to_u32()`) with no implicit int/float coercion. See `ba guide blood` or the `blood` skill."
     }
-    "Fix the Blood compile error at the reported line and column; run `ba guide blood` or consult the `blood` skill for Blood 0.0.23 syntax and SDK signatures."
+    "Fix the Blood compile error at the reported line and column; run `ba guide blood` or consult the `blood` skill for Blood 0.0.26 syntax and SDK signatures."
 }
 pub const DIRECT_WS_SUBDIR: str = "ws-direct"
 pub const DIRECT_LOCK_NAME: str = "compiler-direct.lock"
@@ -253,26 +238,13 @@ pub fn format_ms_from_ns(elapsed_ns: u64) -> str {
     out
 }
 
-fn is_ascii_ws(b: u8) -> bool {
-    b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
-}
-
-fn trim_start_ascii(s: str) -> str {
-    let n = s.len()
-    let i: u64 = 0
-    while i < n && is_ascii_ws(s.byte(i)) {
-        i = i + 1
-    }
-    s[i..n].clone()
-}
-
 fn first_ns_token(rest: str) -> str {
-    let t = trim_start_ascii(rest)
+    let t = std.text.trim_start(rest)
     let n = t.len()
     let i: u64 = 0
     while i < n {
         let b = t.byte(i)
-        if is_ascii_ws(b) || b == 59 {
+        if std.text.is_ascii_space(b) || b == 59 {
             break
         }
         i = i + 1
@@ -380,15 +352,6 @@ fn first_dot_segment(s: str) -> str {
     s.clone()
 }
 
-fn vec_contains_str(items: Vec<str>, needle: str) -> bool {
-    for item in items {
-        if item == needle {
-            return true
-        }
-    }
-    false
-}
-
 pub struct MissingUseImport {
     pub pkg: str,
     pub file: str,
@@ -420,10 +383,10 @@ fn collect_missing_use_imports(
                 let root = first_dot_segment(pkg)
                 let is_known = root == "baku"
                     || root == "std"
-                    || vec_contains_str(ext_pkg_names, pkg)
-                    || vec_contains_str(ext_pkg_names, root)
-                    || vec_contains_str(local_mod_names, pkg)
-                    || vec_contains_str(local_mod_names, root)
+                    || ext_pkg_names.contains(pkg)
+                    || ext_pkg_names.contains(root)
+                    || local_mod_names.contains(pkg)
+                    || local_mod_names.contains(root)
                 if !is_known {
                     out.push(MissingUseImport {
                         pkg: move pkg,
@@ -479,7 +442,7 @@ fn collect_missing_use_imports(
 }
 
 fn push_unique_dir(mut dirs: Vec<str>, dir: str) {
-    if !dir.is_empty() && !vec_contains_str(dirs, dir) {
+    if !dir.is_empty() && !dirs.contains(dir) {
         dirs.push(dir.clone())
     }
 }
@@ -583,7 +546,7 @@ pub fn prepare_user_source_with_exts(source: str, ext_pkgs: Vec<str>) -> Prepare
     let has_existing = false
 
     for raw in lines {
-        let trimmed = trim_start_ascii(raw)
+        let trimmed = std.text.trim_start(raw)
         if trimmed.is_empty() || trimmed.starts_with("//") {
             continue
         }
@@ -646,7 +609,7 @@ pub fn prepare_module_source(
     let lines = source.split("\n")
     let has_ns = false
     for raw in lines {
-        let t = trim_start_ascii(raw)
+        let t = std.text.trim_start(raw)
         if t.is_empty() || t.starts_with("//") {
             continue
         }
@@ -701,7 +664,7 @@ pub fn clean_diagnostics(raw: str, ws_dir: str, display_name: str) -> str {
 pub fn has_pub_fn_run(source: str) -> bool {
     let lines = source.lines()
     for line in lines {
-        let t = trim_start_ascii(line)
+        let t = std.text.trim_start(line)
         if !t.starts_with("//") && (t.starts_with("pub fn run(") || t.starts_with("pub fn run (")) {
             return true
         }
@@ -919,16 +882,8 @@ fn file_stamp_of(path: str) -> str needs { ba_bridge.Bridge, std.sys.Fs } {
     }
 }
 
-fn blake3_hex_of(data: [u8]) -> str needs { ba_bridge.Bridge } fails { CompileFailure } {
-    if rt_blake3_hex(data) != 0 {
-        let err = ba_bridge.take_err_str()
-        fail CompileFailure {
-            message: "blake3_hex failed: ${err}",
-            fix_hint: "",
-            is_toolchain: false,
-        }
-    }
-    ba_bridge.take_out_str()
+fn blake3_hex_of(data: [u8]) -> str {
+    std.enc.hex_32(std.hash.blake3(data))
 }
 
 fn parent_dir_opt(path: str) -> Option<str> {
@@ -1119,7 +1074,7 @@ fn verify_blood_version(blood_bin: str) needs { ba_bridge.Bridge, std.sys.Env } 
         }
     }
     let expected_prefix = "blood ${EXPECTED_BLOOD_VERSION}"
-    let trimmed_out = trim_start_ascii(out_str)
+    let trimmed_out = std.text.trim_start(out_str)
     if !trimmed_out.starts_with(expected_prefix) {
         let got = out_str.trim()
         let got_disp = if got.is_empty() { err_str.trim() } else { got }
@@ -1379,7 +1334,7 @@ fn ensure_direct_workspace_staged(
                 mkdir_all_checked(parent)?
             }
             try {
-                std.sys.Fs.write(dst, f.bytes.clone())?
+                std.sys.Fs.write(dst, f.bytes)?
             } catch {
                 std.sys.IoError { .. } => {
                     fail CompileFailure {
@@ -1750,19 +1705,16 @@ pub fn compile_or_cached_direct(
         base_ws_manifest,
         base_script_manifest,
     )
-    let sdk_key_hex = blake3_hex_of(sdk_key_input)?
+    let sdk_key_hex = blake3_hex_of(sdk_key_input)
     let sdk_hash_path = std.path.join(cache_dir, ".sdk-direct-hash")
     let sdk_hash_prefix = "${sdk_key_hex}\n"
-    let cached_base_sdk = try {
-        let raw = std.sys.Fs.read_text(sdk_hash_path)?
-        if raw.starts_with(sdk_hash_prefix) && raw.len() == sdk_hash_prefix.len() + 64 {
+    let cached_base_sdk = match read_text_opt(sdk_hash_path) {
+        .Some(raw) => if raw.starts_with(sdk_hash_prefix) && raw.len() == sdk_hash_prefix.len() + 64 {
             raw[sdk_hash_prefix.len()..raw.len()].clone()
         } else {
             ""
-        }
-    } catch {
-        std.sys.IoError { .. } => ""
-        std.Malformed { .. } => ""
+        },
+        .None => "",
     }
     let loaded_sdk = Vec.new<SdkFile>()
     let has_loaded_sdk = false
@@ -1790,7 +1742,7 @@ pub fn compile_or_cached_direct(
             base_buf.push_str(f.content)
             base_buf.push_byte(0)
         }
-        let hex = blake3_hex_of(base_buf.view_of())?
+        let hex = blake3_hex_of(base_buf.view_of())
         let stamp_body = "${sdk_hash_prefix}${hex}"
         write_stamp_atomic_locked(cache_dir, sdk_hash_path, stamp_body)
         hex
@@ -1818,7 +1770,7 @@ pub fn compile_or_cached_direct(
                 push_pkg_file_hash_entry(mut sdk_buf, f.rel_path, f.bytes)
             }
         }
-        blake3_hex_of(sdk_buf.view_of())?
+        blake3_hex_of(sdk_buf.view_of())
     }
 
     let ext_pkg_names = Vec.with_capacity<str>(ext_pkgs.len())
@@ -1866,7 +1818,7 @@ pub fn compile_or_cached_direct(
         entry_source,
         prepared_modules,
     )
-    let artifact_hash = blake3_hex_of(hash_input)?
+    let artifact_hash = blake3_hex_of(hash_input)
     let artifact_path = std.path.join(cache_dir, "${artifact_hash}.${dll_ext}")
 
     if is_file_path(artifact_path) {

@@ -22,7 +22,7 @@ pub fn bku1_serve_conn(
 ) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
     let hdr_raw = match proto_read_exact(ctx, fd, BKU1_ENVELOPE_LEN) {
         .Ok { data } => move data,
-        .Eof | .Truncated { .. } => {
+        .Eof | .Truncated => {
             let _ = proto_write_all(fd, encode_bku1_error(0u32, BKU1_ERR_UNEXPECTED_EOF))
             return
         },
@@ -39,7 +39,7 @@ pub fn bku1_serve_conn(
     } else {
         match proto_read_exact(ctx, fd, hdr.body_bytes.to_u64()) {
             .Ok { data } => move data,
-            .Eof | .Truncated { .. } => {
+            .Eof | .Truncated => {
                 let _ = proto_write_all(fd, encode_bku1_error(0u32, BKU1_ERR_UNEXPECTED_EOF))
                 return
             },

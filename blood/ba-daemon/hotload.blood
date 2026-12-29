@@ -46,18 +46,7 @@ pub enum HotloadOutcome {
 }
 
 priv fn hotload_has_nul(s: str) -> bool {
-    let i: u64 = 0u64
-    while i < s.len() {
-        if s.byte(i) == 0u8 {
-            return true
-        }
-        i = i + 1u64
-    }
-    false
-}
-
-priv fn hotload_is_lower_hex(b: u8) -> bool {
-    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+    std.text.find_byte_in(s, 0u64, s.len(), 0u8) < s.len()
 }
 
 priv fn hotload_is_sep(b: u8) -> bool {
@@ -138,7 +127,7 @@ priv fn hotload_is_valid_blake3_name(name: str, dll_ext: str) -> bool {
     }
     let i: u64 = 0u64
     while i < 64u64 {
-        if !hotload_is_lower_hex(name.byte(i)) {
+        if !std.enc.is_lower_hex_byte(name.byte(i)) {
             return false
         }
         i = i + 1u64

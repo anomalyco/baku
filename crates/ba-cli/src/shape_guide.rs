@@ -1,4 +1,4 @@
-//! Tiered, self-contained CLI documentation for Blood 0.0.23 direct-engine workflows.
+//! Tiered, self-contained CLI documentation for Blood 0.0.26 direct-engine workflows.
 //! Kept out of the MCP tool catalog so tools/list pays zero extra bytes.
 
 const MANIFEST: &str = r##"Baku guide sections (run: ba guide <section>)
@@ -18,7 +18,7 @@ const MANIFEST: &str = r##"Baku guide sections (run: ba guide <section>)
   all        Concatenation of all sections
 "##;
 
-const BLOOD: &str = r##"blood — Baku Blood 0.0.23 direct-engine SDK (`ba run *.blood` & `ba program.run`)
+const BLOOD: &str = r##"blood — Baku Blood 0.0.26 direct-engine SDK (`ba run *.blood` & `ba program.run`)
 
 CORE PRODUCTION WORKFLOWS:
   1. Reusable Masters: author shared characters/props/sets once in `assets/<name>.blend`, link
@@ -44,7 +44,7 @@ WORKFLOW (cached compile, atomic rollback on error, multi-file modules & zero-re
   Sibling `.blood` files in a folder share one module scope — call sibling functions directly.
   Stop named sessions with `ba --session NAME session.shutdown`.
   For `ba edit conform`, paths are relative to `--project` (pass `--project .` for cwd-relative paths).
-  (Override compiler path via BLOOD=... or BA_BLOOD_BIN=...; expects blood 0.0.23.)
+  (Override compiler path via BLOOD=... or BA_BLOOD_BIN=...; expects blood 0.0.26.)
 
 ENTRYPOINT & RETURN-TYPE RULE:
   use baku;
@@ -728,9 +728,9 @@ Verify, inspect & export:
   ba edit export --project reel --out take_pkg --format take
 "##;
 
-const RUN: &str = r##"run — single-command Blood 0.0.23 workflow
+const RUN: &str = r##"run — single-command Blood 0.0.26 workflow
 Usage: ba run <program.blood | dir/ | -> [options] [-- key=val ...]
-  Compiles Blood 0.0.23 source into a cached plugin, executes `pub fn run(s: baku.Scene)`
+  Compiles Blood 0.0.26 source into a cached plugin, executes `pub fn run(s: baku.Scene)`
   atomically (with rollback on error), appends inline QA, and optionally renders/exports.
   Pass `--session NAME` to keep the scene and Cycles worker warm; save with
   `ba --session NAME session.save --path shot.blend` and stop with `ba --session NAME session.shutdown`.

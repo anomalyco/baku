@@ -727,7 +727,7 @@ fn first_try_compile_ignores_discovery_and_catches_36_compile_errors() {
             status: "completed".into(),
             command: "ba guide run".into(),
             exit_code: Some(0),
-            output: "run — single-command Blood 0.0.23 workflow".into(),
+            output: "run — single-command Blood 0.0.26 workflow".into(),
             ..Default::default()
         },
         ToolEvent {

@@ -640,11 +640,8 @@ pub fn encode_bpn2(p: PanelV2) -> Option<Vec<u8>> {
 }
 
 fn write_u32_le_vec(mut dst: Vec<u8>, off: u64, v: u32) -> bool {
-    if off + 4 > dst.len() { return false }
-    dst[off + 0] = (v & 255u32).to_u8()
-    dst[off + 1] = ((v >> 8) & 255u32).to_u8()
-    dst[off + 2] = ((v >> 16) & 255u32).to_u8()
-    dst[off + 3] = ((v >> 24) & 255u32).to_u8()
+    if off > dst.len() || dst.len() - off < 4 { return false }
+    dst.put_u32_le(off, v)
     true
 }
 

@@ -217,38 +217,11 @@ fn obs_parse_i32(raw: str) -> Option<i32> {
     if trimmed.is_empty() {
         return .None
     }
-    if trimmed.byte(0u64) == 45u8 {
-        if trimmed.len() == 1u64 {
-            return .None
-        }
-        let rest = std.text.with_capacity(trimmed.len() - 1u64)
-        let i: u64 = 1u64
-        while i < trimmed.len() {
-            let b = trimmed.byte(i)
-            if b < 48u8 || b > 57u8 {
-                return .None
-            }
-            std.text.push_byte(mut rest, b)
-            i = i + 1u64
-        }
-        let .Some(mag) = obs_parse_u64(rest) else {
-            return .None
-        }
-        if mag == 2147483648u64 {
-            return .Some(-2147483648i32)
-        }
-        if mag > 2147483647u64 {
-            return .None
-        }
-        return .Some(0i32 - mag.to_i32())
+    let parsed: Option<i64> = try std.text.parse_i64(trimmed)
+    match parsed {
+        .Some(v) => if v >= -2147483648i64 && v <= 2147483647i64 { .Some(v.to_i32()) } else { .None },
+        .None => .None,
     }
-    let .Some(mag) = obs_parse_u64(trimmed) else {
-        return .None
-    }
-    if mag > 2147483647u64 {
-        return .None
-    }
-    .Some(mag.to_i32())
 }
 
 priv fn obs_kv_find(items: Vec<str>, key: str) -> Option<str> {

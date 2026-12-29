@@ -59,8 +59,8 @@ fn find_blood() -> Option<PathBuf> {
         );
         let version = blood_version(&path);
         assert!(
-            version >= (0, 0, 25),
-            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.25",
+            version >= (0, 0, 26),
+            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.26",
             path.display(),
             version.0,
             version.1,
@@ -74,12 +74,12 @@ fn find_blood() -> Option<PathBuf> {
             continue;
         }
         let candidate = dir.join(if cfg!(windows) { "blood.exe" } else { "blood" });
-        if candidate.is_file() && blood_version(&candidate) >= (0, 0, 25) {
+        if candidate.is_file() && blood_version(&candidate) >= (0, 0, 26) {
             return Some(candidate);
         }
     }
     eprintln!(
-        "skipping pure-Blood extension test: blood >= 0.0.25 not found via BLOOD_BIN or PATH"
+        "skipping pure-Blood extension test: blood >= 0.0.26 not found via BLOOD_BIN or PATH"
     );
     None
 }
@@ -586,7 +586,7 @@ library = "blood_ext"
         r#"Package {
     name: "legacy_only"
     version: "1.0.0"
-    toolchain: "0.0.25"
+    toolchain: "0.0.26"
     ffi: Ffi { symbols: ["@indirect", "legacy_only_ping"] }
 }
 "#,

@@ -137,7 +137,7 @@ pub fn exec_command(g: Globals, cmd: str, args: Vec<str>) -> i32 needs { ba_brid
                 ba_bridge.encode_bsl(empty),
             )
         }
-        .Registry { .. } => {
+        .Registry => {
             if cmd == "render.frame"
                 && !g.native_strict
                 && cli_cloud_selected(ba_bridge.encode_bsl(args)) != 0

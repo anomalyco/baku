@@ -1,60 +1,19 @@
 namespace baku
 
-/// Escape a string as the body of a JSON string literal (without quotes).
-priv fn json_escape(s: str) -> str {
-    let b = std.text.Builder.with_capacity(s.len() + 8u64)
-    let start = 0u64
-    for i in 0..s.len() {
-        let c = std.text.byte(s, i)
-        if c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' || c < 0x20u8 {
-            if i > start {
-                b.push_str_range(s, start, i - start)
-            }
-            if c == '"' {
-                b.push_str("\\\"")
-            } else if c == '\\' {
-                b.push_str("\\\\")
-            } else if c == '\n' {
-                b.push_str("\\n")
-            } else if c == '\r' {
-                b.push_str("\\r")
-            } else if c == '\t' {
-                b.push_str("\\t")
-            } else {
-                b.push_str("\\u00")
-                b.push_byte(std.enc.hex_digit_lower((c >> 4u8).to_u64()))
-                b.push_byte(std.enc.hex_digit_lower((c & 15u8).to_u64()))
-            }
-            start = i + 1
-        }
-    }
-    if s.len() > start {
-        b.push_str_range(s, start, s.len() - start)
-    }
-    b.finish()
-}
-
 /// Return a JSON string literal with quotes and escaping applied.
 priv fn json_str(s: str) -> str {
-    let out: str = "\""
-    out.push(json_escape(s))
-    out.push("\"")
-    out
+    std.json.encode(s)
 }
 
 /// Return a JSON array literal of strings.
 priv fn json_str_array(items: [str]) -> str {
-    let out: str = "["
-    let first = true
+    let w = std.json.Writer.new()
+    w.begin_array()
     for item in items {
-        if !first {
-            out.push(",")
-        }
-        first = false
-        out.push(json_str(item))
+        w.str(item)
     }
-    out.push("]")
-    out
+    w.end_array()
+    std.json.Writer.finish(move w)
 }
 
 /// Return a compact JSON number for a finite float.
