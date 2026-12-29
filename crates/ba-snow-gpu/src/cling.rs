@@ -4,9 +4,9 @@
 //! Every clump is locked to a fixed triangle and barycentric coordinate of
 //! the collider's rest topology, so as contact feedback grows or the mesh
 //! deforms the existing clumps stay put instead of sliding around. A slot is
-//! only emitted once local `snow_pack` exceeds
-//! [`CLING_PACK_THRESHOLD`], and the lattice of candidate slots is
-//! deterministic per collider/triangle/index, so a clump never pops into a
+//! only emitted once local `snow_pack` exceeds [`CLING_PACK_THRESHOLD`], and
+//! grows from nothing past it. The lattice of candidate slots is deterministic
+//! per collider/triangle/index, so a clump never pops into a
 //! different location between frames.
 
 use ba_fluid_gpu::collider::{ColliderShape, DeformingMeshData, TriangleMeshData};
@@ -17,6 +17,12 @@ use crate::{ClingPoint, SnowConfig, SolidContactFrame};
 
 /// Minimum local packed-snow coverage before any clump may appear.
 pub const CLING_PACK_THRESHOLD: f32 = 0.08;
+
+/// Share of the keep margin over which a clump grows to full size, so it
+/// settles in and melts away instead of appearing whole between two frames.
+const CLING_GROWTH: f32 = 0.35;
+/// Clumps below this radius (metres) are far smaller than a pixel.
+const CLING_MIN_RADIUS: f32 = 0.00005;
 
 /// Candidate clump slots per square metre of rest surface at `cling = 1`.
 pub const CLING_DENSITY_PER_M2: f32 = 48_000.0;
@@ -345,6 +351,11 @@ impl ClingTracker {
                         return Vec::new();
                     }
                     let n_face = cross / len;
+                    // Judged in the rest pose: a limb turning over must not
+                    // drop and regrow its snow.
+                    let [ra, rb, rc] = slot.rest.map(Vec3::from);
+                    let n_rest = (rb - ra).cross(rc - ra).normalize_or_zero();
+                    let up_bias = 0.72 + 0.45 * smoothstep(-0.5, 0.5, n_rest.z);
 
                     let mut points: Vec<ClingPoint> =
                         Vec::with_capacity(slot.slot_count.min(64) as usize);
@@ -369,8 +380,6 @@ impl ClingTracker {
                             value_noise_3d(rest_vec * 68.0 + Vec3::splat(17.3));
                         let patch_raw = 0.65 * n_macro + 0.35 * n_meso;
                         let patch = smoothstep(0.36, 0.66, patch_raw);
-                        let up_bias =
-                            0.72 + 0.45 * smoothstep(-0.5, 0.5, n_face.z);
                         let edge = smoothstep(CLING_PACK_THRESHOLD, 0.60, pack);
                         let keep_prob =
                             (edge * (0.08 + 1.25 * patch) * up_bias).clamp(0.0, 1.0);
@@ -379,6 +388,7 @@ impl ClingTracker {
                         if r_keep >= keep_prob {
                             continue;
                         }
+                        let grown = smoothstep(0.0, CLING_GROWTH, keep_prob - r_keep);
                         let r_size =
                             unit_f32(slot_hash(tracked.collider_index, slot.tri_index, k, 4));
                         let r_off =
@@ -390,7 +400,10 @@ impl ClingTracker {
                             0.0014 + 0.0014 * (0.45 * edge + 0.55 * patch);
                         let base_r = 0.00055 + (max_r - 0.00055) * size_t;
                         let taper = 0.50 + 0.50 * (0.5 * edge + 0.5 * patch);
-                        let radius = (base_r * taper).clamp(0.0005, 0.0030);
+                        let radius = (base_r * taper).clamp(0.0005, 0.0030) * grown;
+                        if radius < CLING_MIN_RADIUS {
+                            continue;
+                        }
                         let normal_offset =
                             (-radius * (0.22 + 0.25 * r_off)).max(-0.0008);
                         let p_bary = barycentric_point(a_arr, b_arr, c_arr, u, v);
@@ -440,6 +453,7 @@ impl ClingTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use crate::{SnowCollider, SolidVertexContact};
     use ba_fluid_gpu::collider::DeformingMeshFrame;
 
@@ -510,7 +524,7 @@ mod tests {
             assert!((p1.bary_u - p2.bary_u).abs() < 1e-7);
             assert!((p1.bary_v - p2.bary_v).abs() < 1e-7);
             assert_eq!(p1.id, p2.id);
-            assert!(p1.radius >= 0.0005 && p1.radius <= 0.0030);
+            assert!(p1.radius >= CLING_MIN_RADIUS && p1.radius <= 0.0030);
             assert!(p1.normal_offset < 0.001);
             let tri = mesh.triangles[p1.tri_index as usize];
             mesh.sample_positions_into(1.0, &mut pos_cur);
@@ -558,10 +572,61 @@ mod tests {
         let high = tracker.evaluate(&config, 0, &contacts(0, 1.0, 0.0, 4));
         assert!(!low.is_empty() && !high.is_empty());
         for p in low.iter().chain(high.iter()) {
-            assert!(p.radius >= 0.0005 && p.radius <= 0.0030);
+            assert!(p.radius >= CLING_MIN_RADIUS && p.radius <= 0.0030);
         }
         let mean = |v: &[ClingPoint]| v.iter().map(|p| p.radius).sum::<f32>() / v.len() as f32;
         assert!(mean(&low) < mean(&high));
+    }
+
+    #[test]
+    fn clumps_grow_in_and_melt_away_without_popping() {
+        let mesh = quad_mesh(vec![DeformingMeshFrame {
+            frame: 0,
+            vertices: quad_vertices([0.0, 0.0, 0.0], 0.5),
+        }]);
+        let config = config_for(mesh, 1.0);
+        let tracker = ClingTracker::new(&config);
+        let radii = |pack: f32| -> HashMap<u32, f32> {
+            tracker
+                .evaluate(&config, 0, &contacts(0, pack, 0.0, 4))
+                .iter()
+                .map(|p| (p.id, p.radius))
+                .collect()
+        };
+        // Snow settles over about 100 frames; no clump may jump in size.
+        let mut last = radii(0.0);
+        let mut seen = 0;
+        for step in 1..=100 {
+            let now = radii(step as f32 / 100.0);
+            for id in last.keys().chain(now.keys()) {
+                let (a, b) = (last.get(id).unwrap_or(&0.0), now.get(id).unwrap_or(&0.0));
+                let most = if a.min(*b) == 0.0 { 0.0003 } else { 0.0006 };
+                assert!((a - b).abs() < most, "clump {id} jumped {a} -> {b} m");
+            }
+            seen = seen.max(now.len());
+            last = now;
+        }
+        assert!(seen > 100, "only {seen} clumps");
+    }
+
+    #[test]
+    fn a_limb_turning_over_keeps_its_clumps() {
+        let flat = quad_vertices([0.0, 0.0, 0.0], 0.3);
+        let over = flat.iter().map(|p| [p[0], -p[1], -p[2]]).collect();
+        let mesh = quad_mesh(vec![
+            DeformingMeshFrame { frame: 0, vertices: flat },
+            DeformingMeshFrame { frame: 1, vertices: over },
+        ]);
+        let config = config_for(mesh, 1.0);
+        let tracker = ClingTracker::new(&config);
+        let contact = contacts(0, 0.6, 0.0, 4);
+        let up = tracker.evaluate(&config, 0, &contact);
+        let down = tracker.evaluate(&config, 1, &contact);
+        assert!(!up.is_empty());
+        assert_eq!(up.len(), down.len());
+        for (a, b) in up.iter().zip(&down) {
+            assert_eq!((a.id, a.radius), (b.id, b.radius));
+        }
     }
 
     #[test]

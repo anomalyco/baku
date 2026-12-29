@@ -695,6 +695,27 @@ pub(super) fn mesh_attribute_for_entity(
     Ok(())
 }
 
+/// Remove stored `labels` of one entity before writing fresh values for them.
+pub(super) fn drop_entity_attributes(
+    assets: &mut ba_scene_graph::AssetIndex,
+    entity_id: ba_scene_graph::Id,
+    labels: &[&str],
+) {
+    const ENTITY: usize = 8 + 32 + 32;
+    const LABEL: usize = ENTITY + 16;
+    assets.0.retain(|_, data| {
+        let data: &[u8] = data;
+        if !data.starts_with(b"BAATTR02") || data.get(ENTITY..LABEL) != Some(&entity_id[..]) {
+            return true;
+        }
+        let label = data.get(LABEL..LABEL + 4).and_then(|len| {
+            let len = u32::from_le_bytes(len.try_into().ok()?) as usize;
+            data.get(LABEL + 4..(LABEL + 4).checked_add(len)?)
+        });
+        !labels.iter().any(|name| label == Some(name.as_bytes()))
+    });
+}
+
 pub(super) fn compute_mesh_hashes(mesh: &Mesh) -> ([u8; 32], [u8; 32]) {
     let positions = positions_hash(&mesh.positions);
     #[cfg(target_endian = "little")]

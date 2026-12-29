@@ -574,16 +574,6 @@ impl<'a> Builder<'a> {
         Ok(n)
     }
 
-    fn add_shader(&mut self, a: Handle, b: Handle, x: f32, y: f32) -> Result<Handle> {
-        let n = self.create("ShaderNodeAddShader", "Add Shader", x, y)?;
-        self.add_in(n, "NodeSocketShader", "Shader", "Shader")?;
-        self.add_in(n, "NodeSocketShader", "Shader_001", "Shader")?;
-        self.add_out(n, "NodeSocketShader", "Shader", "Shader")?;
-        self.connect(a, 0, n, 0)?;
-        self.connect(b, 0, n, 1)?;
-        Ok(n)
-    }
-
     fn voronoi_f1(&mut self, scale: f32, x: f32, y: f32) -> Result<Handle> {
         let n = self.create("ShaderNodeTexVoronoi", "Voronoi Texture", x, y)?;
         self.add_in_vec(n, "Vector", "Vector", [0.0; 3])?;
@@ -1651,67 +1641,33 @@ pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
         let fine = b.noise(r::FINE_NOISE[0], r::FINE_NOISE[1], -1700.0, 340.0)?;
         b.scalar(fine, "Roughness", r::FINE_NOISE[2])?;
         b.link_named(pos, "Position", fine, "Vector")?;
+        let [whole, broken, height] = r::relief(r::CLOD_BUMP, r::GRAIN);
         let b1 = b.bump(-1050.0, 540.0)?;
         let torn = b.map_range(
             "LINEAR",
             true,
-            [
-                r::BROKEN_RANGE[0],
-                r::BROKEN_RANGE[1],
-                r::CLOD_BUMP[0] * r::GRAIN,
-                r::CLOD_BUMP[1] * r::GRAIN,
-            ],
+            [r::BROKEN_RANGE[0], r::BROKEN_RANGE[1], whole, broken],
             -1300.0,
             660.0,
         )?;
         b.link_named(separate, "Green", torn, "Value")?;
         b.link_named(torn, "Result", b1, "Strength")?;
-        b.scalar(b1, "Distance", r::CLOD_BUMP[2])?;
+        b.scalar(b1, "Distance", height)?;
         b.link_named(clod, "Fac", b1, "Height")?;
+        let [whole, broken, height] = r::relief(r::FINE_BUMP, r::GRAIN);
         let b2 = b.bump(-800.0, 540.0)?;
         let rasp = b.map_range(
             "LINEAR",
             true,
-            [
-                r::BROKEN_RANGE[0],
-                r::BROKEN_RANGE[1],
-                r::FINE_BUMP[0] * r::GRAIN,
-                r::FINE_BUMP[1] * r::GRAIN,
-            ],
+            [r::BROKEN_RANGE[0], r::BROKEN_RANGE[1], whole, broken],
             -1300.0,
             420.0,
         )?;
         b.link_named(separate, "Green", rasp, "Value")?;
         b.link_named(rasp, "Result", b2, "Strength")?;
-        b.scalar(b2, "Distance", r::FINE_BUMP[2])?;
+        b.scalar(b2, "Distance", height)?;
         b.link_named(fine, "Fac", b2, "Height")?;
         b.link_named(b1, "Normal", b2, "Normal")?;
-
-        // Wind-sculpted crust ripples stretched downwind along Y.
-        let ripple_vec = b.vector_math("MULTIPLY", -1700.0, 160.0)?;
-        b.link_named(pos, "Position", ripple_vec, "Vector")?;
-        b.vector(ripple_vec, "Vector_001", [1.0, 2.4, 1.0])?;
-        let ripple = b.noise(r::RIPPLE_NOISE[0], r::RIPPLE_NOISE[1], -1450.0, 160.0)?;
-        b.scalar(ripple, "Roughness", r::RIPPLE_NOISE[2])?;
-        b.link_named(ripple_vec, "Vector", ripple, "Vector")?;
-        let ripple_bump = b.bump(-800.0, 180.0)?;
-        let ripple_strength = b.map_range(
-            "LINEAR",
-            true,
-            [
-                r::BROKEN_RANGE[0],
-                r::BROKEN_RANGE[1],
-                0.28 * r::GRAIN,
-                0.10 * r::GRAIN,
-            ],
-            -1300.0,
-            200.0,
-        )?;
-        b.link_named(separate, "Green", ripple_strength, "Value")?;
-        b.link_named(ripple_strength, "Result", ripple_bump, "Strength")?;
-        b.scalar(ripple_bump, "Distance", 0.006)?;
-        b.link_named(ripple, "Fac", ripple_bump, "Height")?;
-        b.link_named(b2, "Normal", ripple_bump, "Normal")?;
 
         let rough = b.map_range("LINEAR", true, r::ROUGH_RANGE, -720.0, 940.0)?;
         b.link_named(packed, "Result", rough, "Value")?;
@@ -1766,55 +1722,20 @@ pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
         b.link_named(wet_state, "Result", wet_or_stain, "Value")?;
         b.link_named(stain_safe, "Value", wet_or_stain, "Value_001")?;
 
-        // Coarse 3.1 mm snow-grain F1 bump and always-on 1.1 mm crystal facets.
-        let coarse = b.voronoi_f1(r::COARSE_GRAIN_SCALE, -1700.0, 20.0)?;
-        b.link_named(pos, "Position", coarse, "Vector")?;
-        let coarse_strength = b.map_range(
-            "LINEAR",
-            true,
-            [0.0, 1.0, 0.20 * r::GRAIN, 0.12 * r::GRAIN],
-            -1300.0,
-            20.0,
-        )?;
-        b.link_named(packed, "Result", coarse_strength, "Value")?;
-        let coarse_gated = b.math("MULTIPLY", -1050.0, 20.0)?;
-        b.link_named(coarse_strength, "Result", coarse_gated, "Value")?;
-        b.link_named(glaze_inv, "Result", coarse_gated, "Value_001")?;
-        let coarse_bump = b.bump(-800.0, 20.0)?;
-        b.link_named(coarse_gated, "Value", coarse_bump, "Strength")?;
-        b.scalar(coarse_bump, "Distance", 0.0010)?;
-        b.link_named(coarse, "Distance", coarse_bump, "Height")?;
-        b.link_named(ripple_bump, "Normal", coarse_bump, "Normal")?;
-
+        // Wet or stained grains stand out; dry snow keeps the relief above.
         let grain_vor = b.voronoi_f1(900.0, -1700.0, -180.0)?;
         b.link_named(pos, "Position", grain_vor, "Vector")?;
-        let dry_grain = b.map_range(
-            "LINEAR",
-            true,
-            [0.0, 1.0, 0.28 * r::GRAIN, 0.20 * r::GRAIN],
-            -1300.0,
-            -180.0,
-        )?;
-        b.link_named(packed, "Result", dry_grain, "Value")?;
-        let wet_grain = b.map_range(
-            "LINEAR",
-            true,
-            [0.04, 0.55, 0.0, 0.65 * r::GRAIN],
-            -1300.0,
-            -300.0,
-        )?;
+        let wet_grain =
+            b.map_range("LINEAR", true, [0.04, 0.55, 0.0, 0.85], -1300.0, -180.0)?;
         b.link_named(wet_or_stain, "Value", wet_grain, "Value")?;
-        let grain_strength = b.math("MAXIMUM", -1050.0, -180.0)?;
-        b.link_named(dry_grain, "Result", grain_strength, "Value")?;
-        b.link_named(wet_grain, "Result", grain_strength, "Value_001")?;
         let grain_gated = b.math("MULTIPLY", -900.0, -180.0)?;
-        b.link_named(grain_strength, "Value", grain_gated, "Value")?;
+        b.link_named(wet_grain, "Result", grain_gated, "Value")?;
         b.link_named(glaze_inv, "Result", grain_gated, "Value_001")?;
         let grain_bump = b.bump(-660.0, -180.0)?;
         b.link_named(grain_gated, "Value", grain_bump, "Strength")?;
-        b.scalar(grain_bump, "Distance", 0.00055)?;
+        b.scalar(grain_bump, "Distance", 0.0018)?;
         b.link_named(grain_vor, "Distance", grain_bump, "Height")?;
-        b.link_named(coarse_bump, "Normal", grain_bump, "Normal")?;
+        b.link_named(b2, "Normal", grain_bump, "Normal")?;
 
         // Unsaturated wet snow stays matte-to-damp; only saturated slush (S_w >= 0.68)
         // lowers roughness and gets a subtle grain-bumped coat; glaze gets smooth coat.
@@ -1828,13 +1749,8 @@ pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
         let rough_wet = b.math("MULTIPLY", -480.0, 960.0)?;
         b.link_named(rough, "Result", rough_wet, "Value")?;
         b.link_named(rough_scale, "Value", rough_wet, "Value_001")?;
-        let crystal_dip = b.map_range("LINEAR", true, [0.02, 0.22, -0.62, 0.06], -620.0, 880.0)?;
-        b.link_named(grain_vor, "Distance", crystal_dip, "Value")?;
-        let rough_dipped = b.math("ADD", -420.0, 960.0)?;
-        b.link_named(rough_wet, "Value", rough_dipped, "Value")?;
-        b.link_named(crystal_dip, "Result", rough_dipped, "Value_001")?;
         let final_rough = b.map_range("LINEAR", true, [0.18, 0.94, 0.18, 0.94], -300.0, 960.0)?;
-        b.link_named(rough_dipped, "Value", final_rough, "Value")?;
+        b.link_named(rough_wet, "Value", final_rough, "Value")?;
 
         let slush_coat = b.map_range("LINEAR", true, [0.68, 0.95, 0.0, 0.24], -620.0, 1280.0)?;
         b.link_named(wet_state, "Result", slush_coat, "Value")?;
@@ -1849,34 +1765,24 @@ pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
         let specular = b.map_range(
             "LINEAR",
             true,
-            [0.0, 1.0, r::SPECULAR - 0.05, r::SPECULAR + 0.16],
+            [0.0, 1.0, r::SPECULAR_RANGE[0], r::SPECULAR_RANGE[1]],
             -480.0,
             1100.0,
         )?;
-        b.link_named(packed, "Result", specular, "Value")?;
-        let sheen = b.map_range("LINEAR", true, [0.0, 1.0, 0.35, 0.05], -480.0, 1200.0)?;
-        b.link_named(packed, "Result", sheen, "Value")?;
-
-        let light_path = b.light_path(-480.0, 700.0)?;
-        let sss_gate = b.math("MULTIPLY", -300.0, 760.0)?;
-        b.connect(light_path, 0, sss_gate, 0)?;
-        b.constant(sss_gate, 1, r::SUBSURFACE_WEIGHT)?;
+        b.link_named(wet_state, "Result", specular, "Value")?;
+        let sss_weight = b.map_range(
+            "LINEAR",
+            true,
+            [0.0, 0.85, r::SUBSURFACE_WEIGHT, 0.22],
+            -480.0,
+            760.0,
+        )?;
+        b.link_named(wet_or_stain, "Value", sss_weight, "Value")?;
 
         let bsdf = b.principled_node("Principled BSDF", -250.0, 700.0)?;
-        b.scalar(bsdf, "IOR", r::SUBSURFACE_IOR)?;
-        b.scalar(bsdf, "Diffuse Roughness", r::DIFFUSE_ROUGHNESS)?;
-        b.link_named(sss_gate, "Value", bsdf, "Subsurface Weight")?;
+        b.link_named(sss_weight, "Result", bsdf, "Subsurface Weight")?;
         b.vector(bsdf, "Subsurface Radius", r::SUBSURFACE_RADIUS)?;
-        b.scalar(bsdf, "Subsurface IOR", r::SUBSURFACE_IOR)?;
-        b.scalar(bsdf, "Subsurface Anisotropy", r::SUBSURFACE_ANISOTROPY)?;
         b.link_named(specular, "Result", bsdf, "Specular IOR Level")?;
-        b.link_named(sheen, "Result", bsdf, "Sheen Weight")?;
-        b.scalar(bsdf, "Sheen Roughness", r::SHEEN_ROUGHNESS)?;
-        b.rgba(
-            bsdf,
-            "Sheen Tint",
-            [r::SHEEN_TINT[0], r::SHEEN_TINT[1], r::SHEEN_TINT[2], 1.0],
-        )?;
         b.scalar(bsdf, "Coat IOR", 1.333)?;
         b.link_named(final_color, "Color", bsdf, "Base Color")?;
         b.link_named(final_rough, "Result", bsdf, "Roughness")?;
@@ -1925,6 +1831,8 @@ pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
         b.add_in_vec(mirror, "Tangent", "Tangent", [0.0; 3])?;
         b.add_in_float(mirror, "NodeSocketFloat", "Weight", "Weight", 0.0)?;
         b.add_out(mirror, "NodeSocketShader", "BSDF", "BSDF")?;
+        let [cr, cg, cb] = r::MIRROR_COLOR;
+        b.rgba(mirror, "Color", [cr, cg, cb, 1.0])?;
         b.scalar(mirror, "Roughness", r::MIRROR_ROUGHNESS)?;
         b.link_named(facet, "Vector", mirror, "Normal")?;
 
@@ -1933,17 +1841,24 @@ pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
         let final_lit = b.math("MULTIPLY", -20.0, -400.0)?;
         b.link_named(lit, "Result", final_lit, "Value")?;
         b.link_named(dry_sparkle, "Result", final_lit, "Value_001")?;
-        let final_lit_cam = b.math("MULTIPLY", 100.0, -400.0)?;
-        b.link_named(final_lit, "Value", final_lit_cam, "Value")?;
-        b.connect(light_path, 0, final_lit_cam, 1)?;
-        let mirror_color = b.vector_math("SCALE", 220.0, -400.0)?;
-        b.vector(mirror_color, "Vector", r::MIRROR_COLOR)?;
-        b.link_named(final_lit_cam, "Value", mirror_color, "Scale")?;
-        b.link_named(mirror_color, "Vector", mirror, "Color")?;
+        let mix = b.mix_shader(bsdf, mirror, 360.0, 700.0)?;
+        b.connect(final_lit, 0, mix, 0)?;
 
-        let add = b.add_shader(bsdf, mirror, 360.0, 700.0)?;
-        let out = b.output_material(560.0, 700.0)?;
-        b.link(add, 0, out, "Surface")?;
+        let light_path = b.light_path(-180.0, 1500.0)?;
+        let veil =
+            b.map_range("LINEAR", true, [0.0, r::VEIL_REACH, r::VEIL[0], r::VEIL[1]], 20.0, 1500.0)?;
+        b.link_named(light_path, "Ray Length", veil, "Value")?;
+        let share = b.math("MULTIPLY", 200.0, 1500.0)?;
+        b.link_named(veil, "Result", share, "Value")?;
+        b.link_named(sss_weight, "Result", share, "Value_001")?;
+        let filtered = b.math("MULTIPLY", 360.0, 1500.0)?;
+        b.link_named(light_path, "Is Shadow Ray", filtered, "Value")?;
+        b.link_named(share, "Value", filtered, "Value_001")?;
+        let clear = b.transparent_bsdf(360.0, 520.0)?;
+        let veiled = b.mix_shader(mix, clear, 560.0, 700.0)?;
+        b.connect(filtered, 0, veiled, 0)?;
+        let out = b.output_material(760.0, 700.0)?;
+        b.link(veiled, 0, out, "Surface")?;
         Ok(())
     })
 }
@@ -3140,24 +3055,9 @@ mod tests {
     }
 
     #[test]
-    fn snow_material_graph_matches_recipe_and_lowers() {
+    fn snow_glows_in_every_crumb_and_turns_glossy_when_pressed() {
         let mut engine = testing::factory();
         let name = snow(&mut engine).unwrap();
-        assert!(has_attr_node(&engine, &name, "snow_state"));
-        assert!(has_attr_node(&engine, &name, "snow_pack"));
-        assert_eq!(count_idname(&engine, &name, "ShaderNodeTexNoise"), 4);
-        assert_eq!(count_idname(&engine, &name, "ShaderNodeBump"), 5);
-        assert_eq!(count_idname(&engine, &name, "ShaderNodeMapRange"), 27);
-        assert_eq!(count_idname(&engine, &name, "ShaderNodeValToRGB"), 1);
-        assert_eq!(count_idname(&engine, &name, "ShaderNodeTexVoronoi"), 3);
-        assert_eq!(count_idname(&engine, &name, "ShaderNodeBsdfGlossy"), 1);
-        assert_eq!(count_idname(&engine, &name, "ShaderNodeAddShader"), 1);
-        assert_eq!(count_idname(&engine, &name, "ShaderNodeMixShader"), 0);
-        assert_eq!(count_idname(&engine, &name, "ShaderNodeBsdfPrincipled"), 1);
-        assert_eq!(count_idname(&engine, &name, "ShaderNodeNewGeometry"), 1);
-        assert_eq!(count_idname(&engine, &name, "ShaderNodeLightPath"), 1);
-        assert_eq!(count_idname(&engine, &name, "ShaderNodeVectorMath"), 9);
-
         let cube = engine.find(Kind::Object, "Cube").unwrap();
         let mat = engine.find(Kind::Material, &name).unwrap();
         if engine.material_slots(cube).unwrap().is_empty() {
@@ -3171,19 +3071,31 @@ mod tests {
             .expect("snow BSG1 material");
         let eval = ba_core::scene::rebuild(&engine.snapshot()).unwrap();
         let surface = &eval.materials[&id];
-        for ty in [
-            "principled_bsdf",
-            "glossy_bsdf",
-            "voronoi_texture",
-            "add_closure",
-            "bump",
-            "rgb_ramp",
-        ] {
-            assert!(
-                surface.nodes.values().any(|n| n.ty == ty),
-                "snow graph missing {ty}"
-            );
-        }
+        let (&body, _) = surface
+            .nodes
+            .iter()
+            .find(|(_, n)| n.ty == "principled_bsdf")
+            .expect("snow body");
+        let shade = |state: [f32; 4]| {
+            let probe = ba_scene_graph::shader::probe::Probe {
+                graph: surface,
+                attribute: &|name| (name == "snow_state").then_some(state),
+                ramp: &|hash| eval.resources.bytes(*hash).map(<[u8]>::to_vec),
+                position: [0.31, -0.12, 0.24],
+                normal: [0.0, 0.0, 1.0],
+                view_distance: 1.5,
+                ray: ba_scene_graph::shader::probe::Ray::Camera,
+            };
+            ["base_color", "roughness", "subsurface_weight", "subsurface_scale"]
+                .map(|inlet| probe.input(body, inlet).unwrap())
+        };
+        let fresh = shade([0.0, 0.0, 0.05, 0.0]);
+        let crumb = shade([0.0, 0.9, 0.05, 0.95]);
+        let pressed = shade([0.5, 0.9, 0.05, 0.0]);
+        assert_eq!(fresh, crumb);
+        assert_eq!(fresh[2][0], 1.0);
+        assert!(fresh[1][0] - pressed[1][0] > 0.35 && pressed[3][0] < 0.2 * fresh[3][0]);
+        assert!(fresh[0][0] > 0.85 && pressed[0][2] - pressed[0][0] > 0.15);
         assert!(!surface.links.is_empty());
         assert!(surface.encode().is_ok());
     }

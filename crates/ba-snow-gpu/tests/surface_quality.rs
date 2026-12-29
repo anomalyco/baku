@@ -626,24 +626,9 @@ fn steep_bank_holds_snow_smoothly_with_configured_slope_limit() {
     );
 }
 
-#[test]
-fn damaged_thin_flaps_and_sparse_bridges_are_pruned_while_intact_and_bulk_survive() {
-    if !gpu() {
-        return;
-    }
-    let cell = 0.02f32;
-    let sp = cell * 0.5;
-    let mk_solver = || {
-        SnowSolver::new(SnowConfig {
-            cell,
-            min: [-0.4, -0.4, -0.4],
-            max: [0.4, 0.4, 0.4],
-            ..Default::default()
-        })
-        .expect("solver")
-    };
-    let pt = |x: f32, y: f32, z: f32, damage: f32| ba_snow_gpu::SnowParticle {
-        position: [x, y, z],
+fn particle(position: [f32; 3], damage: f32) -> ba_snow_gpu::SnowParticle {
+    ba_snow_gpu::SnowParticle {
+        position,
         fill: 1.0,
         velocity: [0.0; 3],
         material: 0,
@@ -651,77 +636,121 @@ fn damaged_thin_flaps_and_sparse_bridges_are_pruned_while_intact_and_bulk_surviv
         damage,
         overburden: 0.0,
         reserved: 0,
-    };
+    }
+}
 
-    // 1. Two sparse damaged particles at +-0.5 cells must not centroid-bridge
-    //    into a phantom surface lobe.
-    let mut s = mk_solver();
-    s.add(&[pt(-0.5 * cell, 0.0, 0.0, 0.95), pt(0.5 * cell, 0.0, 0.0, 0.95)], false)
-        .expect("add bridge pair");
-    let m = s.mesh().expect("mesh bridge pair");
-    assert!(
-        m.indices.is_empty(),
-        "sparse damaged pair bridged into {} tris",
-        m.indices.len() / 3
-    );
+fn mesh_of(cell: f32, points: &[ba_snow_gpu::SnowParticle]) -> SnowMesh {
+    let mut solver = SnowSolver::new(SnowConfig {
+        cell,
+        min: [-0.4; 3],
+        max: [0.4; 3],
+        ..Default::default()
+    })
+    .expect("solver");
+    solver.add(points, false).expect("add snow");
+    solver.mesh().expect("mesh snow")
+}
 
-    // 2. A single-layer heavily damaged sheared film must be pruned so it
-    //    cannot form torn
-    //    Swiss-cheese flaps. A full 2-layer (min_sheet = 2 * spacing = 1 cell)
-    //    intact sheet (matching feathered cover skirts) must survive.
-    let mut thin_dmg = Vec::new();
-    let mut thin_intact = Vec::new();
-    for iy in -6..6 {
-        for ix in -6..6 {
-            let x = (ix as f32 + 0.5) * sp;
-            let y = (iy as f32 + 0.5) * sp;
-            thin_dmg.push(pt(x, y, 0.5 * sp, 0.95));
-            thin_intact.push(pt(x, y, 0.5 * sp, 0.0));
-            thin_intact.push(pt(x, y, 1.5 * sp, 0.0));
+/// Number of separate pieces in a mesh.
+fn pieces(mesh: &SnowMesh) -> usize {
+    let mut root: Vec<usize> = (0..mesh.positions.len()).collect();
+    fn find(root: &mut [usize], mut i: usize) -> usize {
+        while root[i] != i {
+            root[i] = root[root[i]];
+            i = root[i];
+        }
+        i
+    }
+    for t in mesh.indices.as_chunks::<3>().0 {
+        for k in 1..3 {
+            let (a, b) = (find(&mut root, t[0] as usize), find(&mut root, t[k] as usize));
+            root[a] = b;
         }
     }
-    let mut s = mk_solver();
-    s.add(&thin_dmg, false).expect("add thin damaged sheet");
-    let m = s.mesh().expect("mesh thin damaged sheet");
-    assert!(
-        m.indices.is_empty(),
-        "1-cell damaged sheet left {} tris",
-        m.indices.len() / 3
-    );
+    (0..root.len()).filter(|&i| root[i] == i).count()
+}
 
-    // 3. The identical 1-cell-thick sheet when intact (e.g. a feathered cover
-    //    skirt) must survive as a closed, non-degenerate mesh.
-    let mut s = mk_solver();
-    s.add(&thin_intact, false).expect("add thin intact sheet");
-    let m = s.mesh().expect("mesh thin intact sheet");
-    assert_closed_non_degenerate(&m, "thin_intact_sheet");
-    assert!(
-        m.indices.len() >= 300,
-        "intact 1-cell sheet eroded unexpectedly: {} tris",
-        m.indices.len() / 3
-    );
+/// Breaking snow leaves crumbs. A lone grain can be smaller than the sampling
+/// grid and slip through it, but about half of them have to show.
+#[test]
+fn loose_grains_of_broken_snow_stay_visible() {
+    if !gpu() {
+        return;
+    }
+    let cell = 0.02f32;
+    let points: Vec<_> = (0..64)
+        .map(|i| {
+            let shift = 0.0037 * (i * 7 % 5) as f32;
+            let at = [i % 4, (i / 4) % 4, i / 16];
+            particle(at.map(|k| (k as f32 - 1.5) * 8.0 * cell + shift), 0.95)
+        })
+        .collect();
+    let mesh = mesh_of(cell, &points);
+    assert_closed_non_degenerate(&mesh, "crumbs");
+    let shown = pieces(&mesh);
+    assert!((24..=64).contains(&shown), "{shown} of 64 grains left a crumb");
+}
 
-    // 4. A coherent 3-cell-thick (6-layer) damaged clod must survive cleanly.
-    let mut clod = Vec::new();
-    for iz in -3..3 {
-        for iy in -3..3 {
-            for ix in -3..3 {
-                clod.push(pt(
-                    (ix as f32 + 0.5) * sp,
-                    (iy as f32 + 0.5) * sp,
-                    (iz as f32 + 0.5) * sp,
-                    0.95,
-                ));
+/// The mesher evens out untouched snow, and only that: a torn face keeps the
+/// pits and grains that catch the light.
+#[test]
+fn torn_faces_stay_rough_while_untouched_snow_is_smooth() {
+    if !gpu() {
+        return;
+    }
+    let (cell, pitch) = (0.02f32, 0.01f32);
+    let slab = |damage: f32| {
+        let mut points = Vec::new();
+        for i in 0..24 * 24 * 8 {
+            let c = [i % 24, (i / 24) % 24, i / 576];
+            // The same shaken packing for both, so only the damage differs.
+            let shake = |axis: usize| {
+                let h = ((i * 3 + axis) as u32).wrapping_mul(2_654_435_761) >> 16;
+                (h as f32 / 65_535.0 - 0.5) * 0.9 * pitch
+            };
+            points.push(particle(
+                std::array::from_fn(|a| (c[a] as f32 - 11.5) * pitch + shake(a)),
+                damage,
+            ));
+        }
+        let mesh = mesh_of(cell, &points);
+        assert_closed_non_degenerate(&mesh, "slab");
+        // Mean tilt of the normals on the inner part of the top face.
+        let tilts: Vec<f32> = mesh
+            .positions
+            .iter()
+            .zip(&mesh.normals)
+            .filter(|(p, n)| p[0].abs() < 0.07 && p[1].abs() < 0.07 && n[2] > 0.2)
+            .map(|(_, n)| n[2].min(1.0).acos().to_degrees())
+            .collect();
+        tilts.iter().sum::<f32>() / tilts.len() as f32
+    };
+    let (whole, torn) = (slab(0.0), slab(0.9));
+    assert!(torn > 1.5 * whole, "torn {torn:.1} deg, untouched {whole:.1} deg");
+}
+
+#[test]
+fn thin_untouched_sheets_and_broken_clods_mesh_closed() {
+    if !gpu() {
+        return;
+    }
+    let (cell, pitch) = (0.02f32, 0.01f32);
+    let block = |n: [i32; 3], damage: f32| {
+        let mut points = Vec::new();
+        for z in 0..n[2] {
+            for y in -n[1]..n[1] {
+                for x in -n[0]..n[0] {
+                    points.push(particle([x, y, z].map(|v| (v as f32 + 0.5) * pitch), damage));
+                }
             }
         }
-    }
-    let mut s = mk_solver();
-    s.add(&clod, false).expect("add damaged clod");
-    let m = s.mesh().expect("mesh damaged clod");
-    assert_closed_non_degenerate(&m, "damaged_3cell_clod");
-    assert!(
-        m.indices.len() >= 120,
-        "3-cell damaged clod vanished: {} tris",
-        m.indices.len() / 3
-    );
+        mesh_of(cell, &points)
+    };
+    // The one-cell rim of a feathered cover.
+    let sheet = block([6, 6, 2], 0.0);
+    assert_closed_non_degenerate(&sheet, "sheet");
+    assert!(sheet.indices.len() >= 300, "{} indices", sheet.indices.len());
+    let clod = block([3, 3, 6], 0.95);
+    assert_closed_non_degenerate(&clod, "clod");
+    assert_eq!(pieces(&clod), 1);
 }

@@ -7,6 +7,7 @@ use crate::wire::{Codec, slab_hash, take};
 use crate::{Error, H};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+pub mod probe;
 mod reflected;
 mod registry;
 pub use registry::REGISTRY;

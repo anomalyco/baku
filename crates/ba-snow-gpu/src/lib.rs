@@ -11,6 +11,7 @@ pub mod bake_maps;
 pub mod cache;
 pub mod cling;
 pub mod config;
+pub mod contact_rest;
 pub mod coupling;
 pub mod cover;
 pub mod crystal;
@@ -27,6 +28,7 @@ mod wind;
 pub use air::{PowderConfig, SnowfallConfig, WindConfig};
 pub use config::{SnowCollider, SnowConfig, SnowMaterial};
 pub use cling::ClingTracker;
+pub use contact_rest::contact_rest;
 pub use coupling::{
     AUTO_LIQUID_TEMP_C, CoupledStepper, CouplingStats, SnowLiquidCoupling, derive_liquid_temp_c,
     derive_specific_heat, derive_stain_color, overlap_bounds,

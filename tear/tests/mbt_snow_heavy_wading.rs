@@ -19,7 +19,8 @@ use ba_ffi::sim_persist::{
 use ba_ffi::{
     BaCamera, BaLight, BaPbr, BaStatus, ba_scene_add_light, ba_scene_add_mesh, ba_scene_assign,
     ba_scene_export_bsg1, ba_scene_pbr, ba_scene_shot, ba_scene_sky, ba_scene_snow_look,
-    has_snow_contact_engine_material, last_error_string, with_engine_scene,
+    EngineOverlay, has_snow_contact_engine_material, last_error_string, with_engine_scene,
+    with_engine_scene_overlay,
 };
 use ba_fluid_gpu::collider::{ColliderShape, DeformingMeshData, DeformingMeshFrame};
 use ba_fluid_gpu::gpu_context::{GpuContext, gpu_available};
@@ -454,8 +455,8 @@ fn check_cling_attachment(
     let frame_idx = frame.frame as usize;
     for point in &frame.cling {
         assert!(
-            (0.0005..=0.0030).contains(&point.radius),
-            "frame {}: cling radius {} outside [0.5, 3.0] mm",
+            (0.00005..=0.0030).contains(&point.radius),
+            "frame {}: cling radius {} outside [0.05, 3.0] mm",
             frame.frame,
             point.radius
         );
@@ -971,85 +972,111 @@ fn luma(pixel: &image::Rgb<u8>) -> f64 {
         / 255.0
 }
 
-fn assert_no_torn_low_coverage_flaps(frame: &SnowFrame, cell: f32) {
-    let m = &frame.mesh;
-    let lifted_z = SNOW_TOP + 1.5 * cell;
-    // Exposure = 1 - near / 24 within r = 1.2 cells; > 0.75 means fewer than 6
-    // supporting particles (isolated sheared wisp rather than a vertex spanning
-    // a B18-closed 1-cell pinhole in a coherent mound).
-    let high_exp_lifted = m
-        .positions
-        .iter()
-        .zip(&m.surface)
-        .filter(|(p, sf)| p[2] > lifted_z && sf[1] > 0.25 && sf[3] > 0.75)
-        .count();
-    assert_eq!(
-        high_exp_lifted, 0,
-        "frame {}: found {high_exp_lifted} sparse high-exposure damaged vertices clinging above z={lifted_z:.3}",
-        frame.frame
-    );
-
-    let nv = m.positions.len();
-    let nt = m.indices.len() / 3;
-    let mut v2t: Vec<Vec<usize>> = vec![Vec::new(); nv];
-    for t in 0..nt {
-        for k in 0..3 {
-            v2t[m.indices[3 * t + k] as usize].push(t);
-        }
-    }
-    let mut vis = vec![false; nt];
-    let mut stack = Vec::new();
-    let mut comps = Vec::new();
-    for t0 in 0..nt {
-        if vis[t0] {
-            continue;
-        }
-        vis[t0] = true;
-        stack.push(t0);
-        let mut tris = 0usize;
-        let mut vol6 = 0.0_f64;
-        let mut area = 0.0_f64;
-        let mut z_sum = 0.0_f64;
-        while let Some(t) = stack.pop() {
-            tris += 1;
-            let idx = [m.indices[3 * t], m.indices[3 * t + 1], m.indices[3 * t + 2]];
-            let p0 = Vec3::from(m.positions[idx[0] as usize]);
-            let p1 = Vec3::from(m.positions[idx[1] as usize]);
-            let p2 = Vec3::from(m.positions[idx[2] as usize]);
-            area += 0.5 * (p1 - p0).cross(p2 - p0).length() as f64;
-            vol6 += p0.as_dvec3().dot(p1.as_dvec3().cross(p2.as_dvec3()));
-            z_sum += ((p0.z + p1.z + p2.z) / 3.0) as f64;
-            for &vi in &idx {
-                for &nt2 in &v2t[vi as usize] {
-                    if !vis[nt2] {
-                        vis[nt2] = true;
-                        stack.push(nt2);
-                    }
-                }
+/// Half-widths (two standard deviations) of a point set along its own axes,
+/// widest first.
+fn half_widths(points: &[Vec3]) -> [f32; 3] {
+    let center = points.iter().copied().sum::<Vec3>() / points.len() as f32;
+    let mut c = [[0.0_f64; 3]; 3];
+    for p in points {
+        let d = (*p - center).as_dvec3().to_array();
+        for a in 0..3 {
+            for b in 0..3 {
+                c[a][b] += d[a] * d[b] / points.len() as f64;
             }
         }
-        let thick_cells = if area > 1e-12 {
-            (2.0 * (vol6 / 6.0).abs() / area) / cell as f64
-        } else {
-            0.0
-        };
-        comps.push((tris, thick_cells, z_sum / tris.max(1) as f64));
     }
-    comps.sort_by(|a, b| b.0.cmp(&a.0));
-    // For a flat sheet 2V/A equals thickness t, whereas for a solid sphere of
-    // diameter D it equals D/3 (so a 1.5-cell round clod has 2V/A = 0.50 dx).
-    // Flag detached lifted sheets with 2V/A < 0.45 dx.
-    let torn_lifted: Vec<_> = comps
-        .iter()
-        .skip(1)
-        .filter(|&&(tris, thick, mean_z)| tris >= 160 && thick < 0.45 && mean_z > lifted_z as f64)
-        .copied()
-        .collect();
-    assert!(
-        torn_lifted.is_empty(),
-        "frame {}: found detached thin lifted flaps (tris, thick_dx, mean_z): {torn_lifted:?}",
-        frame.frame
-    );
+    // Jacobi rotations; a 3x3 matrix is diagonal long before 12 sweeps.
+    for _ in 0..12 {
+        for (p, q) in [(0, 1), (0, 2), (1, 2)] {
+            let angle = 0.5 * (2.0 * c[p][q]).atan2(c[q][q] - c[p][p]);
+            let (sin, cos) = angle.sin_cos();
+            for row in &mut c {
+                let (a, b) = (row[p], row[q]);
+                (row[p], row[q]) = (cos * a - sin * b, sin * a + cos * b);
+            }
+            for k in 0..3 {
+                let (a, b) = (c[p][k], c[q][k]);
+                (c[p][k], c[q][k]) = (cos * a - sin * b, sin * a + cos * b);
+            }
+        }
+    }
+    let mut widths = [0, 1, 2].map(|k| 2.0 * c[k][k].max(0.0).sqrt() as f32);
+    widths.sort_by(|a, b| b.total_cmp(a));
+    widths
+}
+
+/// A web is wide in two directions and thinner than a grain in the third.
+/// Strands and crumbs of broken snow are not.
+fn is_web(points: &[Vec3], cell: f32) -> bool {
+    let [_, across, thick] = half_widths(points).map(|w| w / cell);
+    across > 2.0 && thick < 0.6
+}
+
+/// Vertices of each connected group of the triangles that pass `keep`.
+fn connected_patches(m: &ba_snow_gpu::SnowMesh, keep: impl Fn(&[u32; 3]) -> bool) -> Vec<Vec<Vec3>> {
+    fn find(root: &mut [usize], mut i: usize) -> usize {
+        while root[i] != i {
+            root[i] = root[root[i]];
+            i = root[i];
+        }
+        i
+    }
+    let mut root: Vec<usize> = (0..m.positions.len()).collect();
+    let mut used = vec![false; root.len()];
+    for t in m.indices.as_chunks::<3>().0.iter().filter(|t| keep(t)) {
+        for &v in t {
+            used[v as usize] = true;
+            let (a, b) = (find(&mut root, t[0] as usize), find(&mut root, v as usize));
+            root[a] = b;
+        }
+    }
+    let mut patches: HashMap<usize, Vec<Vec3>> = HashMap::new();
+    for i in (0..root.len()).filter(|&i| used[i]) {
+        let r = find(&mut root, i);
+        patches.entry(r).or_default().push(Vec3::from(m.positions[i]));
+    }
+    patches.into_values().collect()
+}
+
+/// Snow lifted by the legs may crumble but must not stretch into skins.
+fn assert_no_lifted_webs(frame: &SnowFrame, cell: f32) {
+    let m = &frame.mesh;
+    let lifted_z = SNOW_TOP + 1.5 * cell;
+    // Exposure = 1 - near / 24 within r = 1.2 cells; above 0.75 fewer than 6
+    // particles hold the surface up. This finds skins still attached to a bank.
+    let sparse = |v: u32| {
+        let sf = m.surface[v as usize];
+        sf[1] > 0.25 && sf[3] > 0.75
+    };
+    let mut pieces = connected_patches(m, |_| true);
+    pieces.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    let attached = connected_patches(m, |t| t.iter().all(|&v| sparse(v)));
+    for points in pieces.iter().skip(1).chain(&attached) {
+        let z = points.iter().map(|p| p.z).sum::<f32>() / points.len() as f32;
+        assert!(
+            z <= lifted_z || !is_web(points, cell),
+            "frame {}: snow web of {} vertices at z={z:.3}, half-widths {:?} cells",
+            frame.frame,
+            points.len(),
+            half_widths(points).map(|w| w / cell)
+        );
+    }
+}
+
+#[test]
+fn web_detector_tells_skins_from_strands_and_clods() {
+    let tilt = glam::Quat::from_euler(glam::EulerRot::XYZ, 0.7, -0.4, 1.1);
+    let block = |half: [f32; 3]| -> Vec<Vec3> {
+        (0..729)
+            .map(|i| {
+                let at = [i % 9, (i / 9) % 9, i / 81].map(|k| k as f32 / 4.0 - 1.0);
+                tilt * (Vec3::from(at) * Vec3::from(half))
+            })
+            .collect()
+    };
+    assert!(is_web(&block([4.0, 3.5, 0.2]), 1.0));
+    assert!(!is_web(&block([5.0, 0.7, 0.4]), 1.0));
+    assert!(!is_web(&block([3.0, 3.0, 2.0]), 1.0));
 }
 
 fn lower_half_luma(img: &image::RgbImage) -> f64 {
@@ -1317,7 +1344,7 @@ fn heavy_layered_snow_wading_48_frames_cling_persist_and_optix_render() {
         let frame48 = retained.get(&48).expect("frame 48 retained");
         let frame20_ref = retained.get(&20).expect("frame 20 retained");
         for key in [frame20_ref, frame36, frame48] {
-            assert_no_torn_low_coverage_flaps(key, 0.03);
+            assert_no_lifted_webs(key, 0.03);
         }
 
         for &f in &[20u32, 36, 48] {
@@ -2542,9 +2569,17 @@ fn universal_snow_contact_optix_parity_and_shading() {
         bmp_stain[2],
     );
 
+    // Snow cakes the boot in bright patches with cloth showing between them, not
+    // as a solid white gaiter, and leaves the top alone.
+    let snowy = |y0: u32, y1: u32| {
+        let zone: Vec<_> = (y0..y1).flat_map(|y| (290..350).map(move |x| (x, y))).collect();
+        let bright = |&&(x, y): &&(u32, u32)| luma(hero.get_pixel(x, y)) > clean_bot + 0.18;
+        zone.iter().filter(bright).count() as f64 / zone.len() as f64
+    };
+    let (snowy_bot, snowy_top) = (snowy(250, 305), snowy(70, 200));
     assert!(
-        boot_bot > clean_bot + 0.18 && boot_bot > boot_top + 0.18,
-        "WadingBoot packed zone did not frost brightly: boot_bot={boot_bot:.4} clean_bot={clean_bot:.4} boot_top={boot_top:.4}"
+        (0.3..0.95).contains(&snowy_bot) && snowy_top < 0.01,
+        "WadingBoot snow cover: bottom {snowy_bot:.2}, top {snowy_top:.2}; {boot_top:.3} {boot_bot:.3}"
     );
     assert!(
         olive_wet_y < olive_dry_y * 0.88,
@@ -2566,4 +2601,164 @@ fn universal_snow_contact_optix_parity_and_shading() {
         bmp_stain[0] - bmp_stain[1] > 0.18 && bmp_stain[0] - bmp_stain[2] > 0.18,
         "MixShader SteelBumper red snow_stain did not tint red: rgb={bmp_stain:?}"
     );
+}
+
+/// Contact slabs of one object: label and the red channel per vertex.
+fn exported_contact(
+    engine: &mut NativeEngine,
+    overlay: &mut EngineOverlay,
+    dir: &Path,
+    name: &str,
+) -> Vec<(String, Vec<[f32; 4]>)> {
+    let (descriptor, arena) = (dir.join("scene.bsg"), dir.join("scene.bin"));
+    let descriptor_c = cstr(descriptor.to_str().unwrap());
+    let arena_c = cstr(arena.to_str().unwrap());
+    let ((), _) = with_engine_scene_overlay(engine, overlay, |scene| unsafe {
+        ok(
+            ba_scene_export_bsg1(scene, descriptor_c.as_ptr(), arena_c.as_ptr(), 64, 36, 1),
+            "scene_export_bsg1",
+        );
+    });
+    let snapshot =
+        decode_exported_snapshot(&fs::read(&descriptor).unwrap(), &fs::read(&arena).unwrap());
+    let entity = ba_core::scene::entities(&snapshot)
+        .find(|entity| snapshot_entity_is_named(&snapshot, entity, name))
+        .expect("exported object")
+        .id;
+    let root = snapshot.root_record();
+    ba_core::scene::ids(&snapshot, root.assets)
+        .filter_map(|id| snapshot.asset(id))
+        .filter(|a| a.starts_with(b"BAATTR02") && a.get(72..88) == Some(&entity[..]))
+        .filter_map(|a| {
+            let len = u32::from_le_bytes(a[88..92].try_into().unwrap()) as usize;
+            let label = String::from_utf8(a[92..92 + len].to_vec()).unwrap();
+            let rows = a[93 + len..].as_chunks::<16>().0;
+            let values = rows
+                .iter()
+                .map(|row| bytemuck::pod_read_unaligned::<[f32; 4]>(row))
+                .collect();
+            label.contains("snow_").then_some((label, values))
+        })
+        .collect()
+}
+
+/// `s.snow_apply_contact(idx, last)` stores the last frame's snow on the mesh.
+/// Every other frame must still export its own snow, once, or the renderer
+/// flips between the two and the clothes flicker.
+#[test]
+fn every_frame_exports_only_its_own_carried_snow() {
+    use ba_ffi::{
+        BA_SNOW_SOLID_DEFORMING_MESH, BA_SNOW_SOLID_PLANE, BaSnowConfig, BaSnowCover, BaSnowLook,
+        BaSnowMaterial, BaSnowSolid, ba_scene_find_object, ba_scene_snow,
+        ba_scene_snow_apply_contact,
+    };
+    if !gpu_available() {
+        eprintln!("skip every_frame_exports_only_its_own_carried_snow: no GPU adapter");
+        return;
+    }
+    let _guard = lock_gpu();
+    let tmp = tempfile::tempdir().unwrap();
+    const LAST: u32 = 12;
+    let ground_v = [[-1.0f32, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]];
+    let (boot_v, boot_t) = make_cylinder_mesh(0.0, 0.0, 0.11, 0.64, 32, 36);
+    let mut eng = NativeEngine::new().unwrap();
+    let mut overlay = EngineOverlay::default();
+    eng.file_reset(64, 36, 1, 24).unwrap();
+    let ((), _) = with_engine_scene_overlay(&mut eng, &mut overlay, |scene| {
+        let gmat = create_pbr(scene, "Floor", [0.16, 0.18, 0.22], 0.92);
+        let cloth = create_pbr(scene, "Cloth", [0.2, 0.22, 0.1], 0.8);
+        add_mesh_object(scene, "Floor", &ground_v, &[[0, 1, 2], [0, 2, 3]], gmat);
+        add_mesh_object(scene, "Boot", &boot_v, &boot_t, cloth);
+        setup_studio_lighting_and_cam(scene, [0.0, -1.65, 0.34], [0.0, 0.0, 0.32], 38.0);
+    });
+    let boot = eng.find(Kind::Object, "Boot").unwrap();
+    for (frame, z) in [(0.0, 0.34), (2.0, 0.34), (8.0, 0.01), (12.0, 0.01)] {
+        eng.set_vec(boot, "location", &[0.0, 0.0, z]).unwrap();
+        eng.keyframe_insert(boot, "location", -1, Some(frame)).unwrap();
+    }
+    eng.frame_set(0).unwrap();
+    eng.flush_deferred().unwrap();
+    let ((), _) = with_engine_scene_overlay(&mut eng, &mut overlay, |scene| {
+        let (mut floor_id, mut boot_id, mut snow) = (0u32, 0u32, u32::MAX);
+        let cfg = BaSnowConfig {
+            cell: 0.02,
+            fps: 24.0,
+            min: [-0.34, -0.34, -0.04],
+            max: [0.34, 0.34, 0.56],
+            last_frame: LAST,
+            ..Default::default()
+        };
+        let cover = BaSnowCover {
+            depth_m: 0.28,
+            min: [-0.28, -0.28],
+            max: [0.28, 0.28],
+            receiver_count: 1,
+            ..Default::default()
+        };
+        unsafe {
+            ok(ba_scene_find_object(scene, c"Floor".as_ptr(), &mut floor_id), "find Floor");
+            ok(ba_scene_find_object(scene, c"Boot".as_ptr(), &mut boot_id), "find Boot");
+            let solids = [
+                BaSnowSolid {
+                    kind: BA_SNOW_SOLID_PLANE,
+                    p1: [0.0, 0.0, 1.0],
+                    friction: 0.6,
+                    adhesion: 200.0,
+                    ..Default::default()
+                },
+                BaSnowSolid {
+                    id: boot_id,
+                    kind: BA_SNOW_SOLID_DEFORMING_MESH,
+                    p0: [1.0, 1.0, 0.0],
+                    friction: 0.65,
+                    adhesion: 280.0,
+                    ..Default::default()
+                },
+            ];
+            ok(
+                ba_scene_snow(
+                    scene,
+                    &cfg,
+                    &BaSnowMaterial::from(SnowMaterial::packed()),
+                    1,
+                    solids.as_ptr(),
+                    solids.len(),
+                    &cover,
+                    1,
+                    [floor_id].as_ptr(),
+                    1,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &BaSnowLook::default(),
+                    std::ptr::null(),
+                    &mut snow,
+                ),
+                "ba_scene_snow",
+            );
+            ok(ba_scene_snow_apply_contact(scene, snow, LAST), "apply_contact");
+        }
+    });
+
+    let mut load = Vec::new();
+    let mut rest: Option<Vec<[f32; 4]>> = None;
+    for frame in [1, 5, 9, LAST] {
+        eng.frame_set(frame as i32).unwrap();
+        eng.flush_deferred().unwrap();
+        let slabs = exported_contact(&mut eng, &mut overlay, tmp.path(), "Boot");
+        let one = |name: &str| {
+            let mut found = slabs.iter().filter(|(label, _)| label.ends_with(name));
+            let (_, values) = found.next().unwrap_or_else(|| panic!("frame {frame}: no {name}"));
+            assert!(found.next().is_none(), "frame {frame}: {name} exported twice");
+            assert_eq!(values.len(), boot_v.len());
+            values.clone()
+        };
+        load.push(one("snow_pack").iter().map(|v| v[0]).sum::<f32>());
+        let here = one("snow_rest");
+        assert_eq!(rest.get_or_insert_with(|| here.clone()), &here, "frame {frame}");
+    }
+    assert_eq!(load[0], 0.0, "the boot carries snow before touching any");
+    assert!(load[1] <= load[2] && load[2] > 1.0 && load[3] > 1.0, "{load:?}");
 }

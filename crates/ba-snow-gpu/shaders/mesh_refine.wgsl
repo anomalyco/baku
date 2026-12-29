@@ -157,10 +157,12 @@ fn decode_u8x4(bits: u32) -> vec4<f32> {
   );
 }
 
+// Only untouched snow is smoothed; anything a body has broken or pressed
+// keeps its crumbs, pits and fracture edges.
 fn intact_of(surface_bits: u32) -> f32 {
   let comp = f32(surface_bits & 255u) / 255.0;
   let dmg = f32((surface_bits >> 8u) & 255u) / 255.0;
-  return (1.0 - smoothstep_f(0.06, 0.32, dmg)) * (1.0 - 0.65 * smoothstep_f(0.20, 0.60, comp));
+  return (1.0 - smoothstep_f(0.02, 0.10, dmg)) * (1.0 - smoothstep_f(0.06, 0.25, comp));
 }
 
 fn pack_u16(x: f32) -> u32 {
