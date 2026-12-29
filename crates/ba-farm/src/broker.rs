@@ -1659,14 +1659,14 @@ impl Home {
         })
     }
 
-    pub(crate) fn can_register_cohort(&self, peer: Cohort, is_cloud: bool) -> bool {
+    pub(crate) fn can_register_cohort(&self, peer: Cohort) -> bool {
         peer.valid()
             && (self
                 .0
                 .cohorts
                 .iter()
                 .any(|ours| self.matches(peer, ours.device))
-                || (is_cloud && self.matches_mixed_gpu_abi(peer)))
+                || self.matches_mixed_gpu_abi(peer))
     }
 
     pub(crate) fn matches_for_run(&self, peer: Cohort, requested: Device, skip_home: bool) -> bool {

@@ -46,6 +46,8 @@ const MAX_ENTRIES: usize = 64;
 const MAX_KEYS: usize = 32;
 /// Longest text value (`reason`, ids, state names) kept, in characters.
 const MAX_TEXT_CHARS: usize = 256;
+/// Longest diagnostic `detail` string (e.g. `ineligibility.detail`) kept, in characters.
+const MAX_DETAIL_CHARS: usize = 2048;
 /// Deepest object/array nesting kept; a deeper value is dropped.
 const MAX_DEPTH: usize = 4;
 /// Shortest prefix [`snapshot`] shows for a public peer ID when `full_ids` is false.
@@ -510,7 +512,13 @@ fn capped(value: &Value, depth: usize) -> Option<Value> {
                 if denied(key) {
                     continue;
                 }
-                if let Some(value) = capped(value, depth + 1) {
+                let next = match value {
+                    Value::String(text_in) if key == "detail" => {
+                        Some(Value::String(text(text_in, MAX_DETAIL_CHARS)))
+                    }
+                    _ => capped(value, depth + 1),
+                };
+                if let Some(value) = next {
                     out.insert(key.clone(), value);
                 }
             }
@@ -875,6 +883,33 @@ mod tests {
             kept[0]["nested"]["note"].as_str().unwrap().chars().count(),
             MAX_TEXT_CHARS
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ineligibility_detail_preserves_long_remote_seeder_diagnostics() {
+        let root = temp("detail-len");
+        let detail = format!(
+            "remote_seeder_unreachable: reasons=[relay_budget=4, unreachable=2], peers=[{}]",
+            "peer=0123456789abcdef routes=[10.0.0.1:4433]; ".repeat(12)
+        );
+        assert!(detail.len() > MAX_TEXT_CHARS && detail.len() < MAX_DETAIL_CHARS);
+        publish(
+            &root,
+            &json!({
+                "role": "home",
+                "jobs": [{
+                    "session": "film",
+                    "ineligibility": {
+                        "reason": "worker_render_failed",
+                        "detail": detail,
+                    }
+                }]
+            }),
+        )
+        .unwrap();
+        let read = snapshot(&root, true).unwrap();
+        assert_eq!(read["jobs"][0]["ineligibility"]["detail"], detail);
         let _ = std::fs::remove_dir_all(root);
     }
 

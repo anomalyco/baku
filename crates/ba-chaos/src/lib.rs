@@ -6,7 +6,7 @@ mod process;
 mod scenarios;
 pub mod workloads;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use ba_ui_rpc::binary::farm::Snapshot;
 use config::{Config, Profile, Workload};
 use process::{Process, capture, isolated, stop_broker};
@@ -223,13 +223,10 @@ impl Harness {
         if self.workers.is_empty() {
             return Ok(());
         }
+        let expected: Vec<&str> = self.workers.iter().map(|l| l.id.as_str()).collect();
         loop {
             if let Ok(s) = self.status()
-                && let Some(ws) = s["workers"].as_array()
-                && self
-                    .workers
-                    .iter()
-                    .all(|l| ws.iter().any(|w| w["id"] == l.id && w["state"] == "idle"))
+                && ready_status(&s, &expected)?
             {
                 return Ok(());
             }
@@ -892,6 +889,32 @@ pub fn run(mut cfg: Config) -> Result<PathBuf> {
     Ok(root)
 }
 
+fn ready_status(s: &Value, expected_ids: &[&str]) -> Result<bool> {
+    if let Some(ws) = s["workers"].as_array()
+        && expected_ids
+            .iter()
+            .all(|id| ws.iter().any(|w| w["id"] == *id && w["state"] == "idle"))
+    {
+        return Ok(true);
+    }
+    if let Some(reason) = s["reason"].as_str()
+        && matches!(reason, "abi_mismatch" | "no_sandbox" | "revoked")
+    {
+        bail!("Home refused worker registration ({reason}): {s}");
+    }
+    if let Some(ws) = s["workers"].as_array() {
+        for w in ws {
+            if expected_ids.iter().any(|id| w["id"] == *id)
+                && let Some(reason) = w["reason"].as_str()
+                && matches!(reason, "abi_mismatch" | "no_sandbox" | "revoked")
+            {
+                bail!("worker {} refused ({reason}): {w}", w["id"]);
+            }
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -948,5 +971,24 @@ mod tests {
             anyhow::Error::new(io::Error::from(io::ErrorKind::PermissionDenied)).context("watch");
         assert!(!is_transient_watch_error(&perm));
         assert!(!is_transient_watch_error(&anyhow::anyhow!("watch refused: 7")));
+    }
+
+    #[test]
+    fn ready_status_fails_fast_on_abi_mismatch() {
+        let warming = json!({"role": "home", "workers": [{"id": "w1", "state": "warming"}]});
+        assert!(!ready_status(&warming, &["w1"]).unwrap());
+
+        let refused = json!({"role": "home", "reason": "abi_mismatch", "workers": []});
+        let err = ready_status(&refused, &["w1"]).unwrap_err();
+        assert!(err.to_string().contains("abi_mismatch"), "{err}");
+
+        let worker_refused = json!({
+            "role": "home",
+            "workers": [{"id": "w1", "state": "unavailable", "reason": "abi_mismatch"}]
+        });
+        assert!(ready_status(&worker_refused, &["w1"]).is_err());
+
+        let idle = json!({"role": "home", "workers": [{"id": "w1", "state": "idle"}]});
+        assert!(ready_status(&idle, &["w1"]).unwrap());
     }
 }

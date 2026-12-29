@@ -776,20 +776,20 @@ async fn cpu_only_home_admits_mixed_gpu_cloud_cohorts_and_fails_fast_on_abi_mism
         .with_mixed_gpu_abi(Some(MIXED_GPU_ABI))
         .with_document_check(|name, id| name == "film" && id == DOC);
 
-    // Direct cohort admission & run-matching checks on a CPU-only Home:
-    for valid_cloud_gpu in [CLOUD_OPTIX, CLOUD_CUDA, CLOUD_METAL] {
-        assert!(home.can_register_cohort(valid_cloud_gpu, true));
-        assert!(!home.can_register_cohort(valid_cloud_gpu, false));
-        assert!(home.matches_for_run(valid_cloud_gpu, valid_cloud_gpu.device, true));
-        assert!(home.matches_for_run(valid_cloud_gpu, Device::Optix, true));
-        assert!(!home.matches_for_run(valid_cloud_gpu, valid_cloud_gpu.device, false));
+    // Direct cohort admission & run-matching checks on a CPU-only Home (both
+    // cloud and paired LAN GPU workers share the same ABI check):
+    for valid_gpu in [CLOUD_OPTIX, CLOUD_CUDA, CLOUD_METAL] {
+        assert!(home.can_register_cohort(valid_gpu));
+        assert!(home.matches_for_run(valid_gpu, valid_gpu.device, true));
+        assert!(home.matches_for_run(valid_gpu, Device::Optix, true));
+        assert!(!home.matches_for_run(valid_gpu, valid_gpu.device, false));
     }
     for bad in [
         CLOUD_WRONG_GPU_ABI,
         CLOUD_SPOOFED_CPU_ABI,
         CLOUD_MIXED_CPU_ABI_ON_GPU,
     ] {
-        assert!(!home.can_register_cohort(bad, true));
+        assert!(!home.can_register_cohort(bad));
         assert!(!home.matches_for_run(bad, Device::Optix, true));
     }
 
@@ -1212,5 +1212,83 @@ async fn unbounded_cloud_invite_survives_past_3600s_while_pending_expires_in_5m(
     let _ = timeout(Duration::from_secs(5), serving).await;
     pod.shutdown().await?;
     server.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn active_rates_does_not_dip_between_pair_and_caps_registration() -> Result<()> {
+    use crate::broker::telemetry::{Costs, Pod};
+    let tmp = tempfile::tempdir()?;
+    let trust = Trust::open(&tmp.path().join("home"), Role::Home)?;
+    let cohort = Cohort {
+        abi: [1; 32],
+        profile: [2; 32],
+        device: Device::Cpu,
+    };
+    let home = Home::new(trust, tmp.path().join("runs"), vec![cohort])?
+        .with_document_check(|name, id| name == "film" && id == DOC);
+    let addr = EndpointAddr::new(home.id()).with_ip_addr("127.0.0.1:3751".parse()?);
+    let (invite_hex, _ticket) = home.invite("film", DOC, addr, 600)?;
+    let cloud_id = identifier(&invite_hex).context("invite id")?;
+    let mut costs = Costs::default();
+    costs.pods.insert(
+        invite_hex,
+        Pod {
+            instance_id: "pod-join".into(),
+            provider: "mock".into(),
+            preset: "studio".into(),
+            hourly: 420_000,
+            ttl: 60,
+            retiring: false,
+        },
+    );
+    home.update_costs(costs);
+    // Pending invite counts as active.
+    assert_eq!(home.telemetry().active_pods, 1);
+    assert_eq!(home.telemetry().hourly_micro, 420_000);
+
+    // Simulate `Pair` consumed before `Caps` inserts the peer into `s.peers`: must NOT dip to 0.
+    let peer = iroh::SecretKey::generate().public();
+    home.lock()
+        .cloud
+        .grants
+        .get_mut(&cloud_id)
+        .unwrap()
+        .binding = Binding::Paired(peer);
+    assert_eq!(home.telemetry().active_pods, 1);
+    assert_eq!(home.telemetry().hourly_micro, 420_000);
+
+    // Once registered and subsequently absent from `s.peers`, it drops immediately.
+    home.lock().mark_cloud_registered(cloud_id);
+    assert_eq!(home.telemetry().active_pods, 0);
+    assert_eq!(home.telemetry().hourly_micro, 0);
+    Ok(())
+}
+
+#[test]
+fn cpu_only_home_accepts_matching_optix_lan_worker_and_rejects_abi_mismatch() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let trust = Trust::open(&tmp.path().join("home"), Role::Home)?;
+    let cpu = Cohort {
+        abi: [1; 32],
+        profile: [2; 32],
+        device: Device::Cpu,
+    };
+    let gpu_abi = [9; 32];
+    let home = Home::new(trust, tmp.path().join("runs"), vec![cpu])?
+        .with_mixed_gpu_profiles(true)
+        .with_mixed_gpu_abi(Some(gpu_abi));
+    let lan_optix = Cohort {
+        abi: gpu_abi,
+        profile: [3; 32],
+        device: Device::Optix,
+    };
+    let lan_bad_abi = Cohort {
+        abi: [8; 32],
+        profile: [3; 32],
+        device: Device::Optix,
+    };
+    assert!(home.can_register_cohort(lan_optix));
+    assert!(!home.can_register_cohort(lan_bad_abi));
     Ok(())
 }

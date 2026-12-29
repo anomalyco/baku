@@ -959,6 +959,7 @@ pub(super) struct SequenceFarm {
     pub audio: Option<PathBuf>,
     batch: Option<Batch>,
     pub mixed: bool,
+    pub remote_device: Option<Device>,
     pub provenance: ba_frames::Provenance,
     pub rendered_here: bool,
     /// Captured before `Client::run` consumes the one-shot thread-local cloud permit.
@@ -1251,26 +1252,18 @@ impl SequenceFarm {
                 }
             }
             Outcome::HomeOnly(detail) => report.home_only(detail),
-            Outcome::Mixed(other) if calibration == Calibration::Off => {
-                self.mixed = self.recipe.device != other;
-                report.warnings.push(format!(
-                    "{} contributed frames with farm calibration off. Pixels may differ.",
-                    other.backend()
-                ));
-            }
-            Outcome::Mixed(other) if self.recipe.device == other => {
-                report.warnings.push(format!(
-                    "Mixed Cycles preview: different {} profiles passed a common frame comparison. Pixels can vary across machines.",
-                    other.backend()
-                ));
-            }
             Outcome::Mixed(other) => {
-                report.warnings.push(format!(
-                    "Mixed Cycles preview: {} and {} passed a common frame comparison. Pixels can vary across devices.",
-                    self.recipe.device.backend(),
-                    other.backend()
-                ));
-                self.mixed = true;
+                let (mixed, remote_device, warning) = classify_mixed_outcome(
+                    self.recipe.device,
+                    other,
+                    calibration,
+                    skip_home && !completed.rendered_here,
+                );
+                self.mixed = mixed;
+                self.remote_device = remote_device;
+                if let Some(warning) = warning {
+                    report.warnings.push(warning);
+                }
             }
             Outcome::Local(_) => unreachable!("handled by DispatchResult::Local"),
         }
@@ -1469,7 +1462,12 @@ pub(super) fn run_frame(
                 .unwrap_or_else(|| json!({"reason": "worker_unavailable"})),
         ));
     };
-    let device = farm.worker.as_ref().map(|w| w.device.backend().to_owned());
+    let device = farm
+        .worker
+        .as_ref()
+        .map(|w| w.device)
+        .or(farm.remote_device)
+        .map(|d| d.backend().to_owned());
     Ok(Some(FrameFarmResult {
         render_ms,
         device,
@@ -2636,6 +2634,7 @@ fn prepare_sequence_remote(
         audio,
         batch: None,
         mixed: false,
+        remote_device: None,
         provenance: ba_frames::Provenance::Exact,
         rendered_here: false,
         skip_home,
@@ -2855,6 +2854,7 @@ pub(super) fn prepare_sequence(
         audio,
         batch: None,
         mixed: false,
+        remote_device: None,
         provenance: ba_frames::Provenance::Exact,
         rendered_here: false,
         skip_home,
@@ -5145,4 +5145,68 @@ fn pinned_worker_wait_ticket_enqueues_reuses_and_releases() {
     assert!(queued2.lock().unwrap().is_empty());
     assert!(released2.lock().unwrap().is_empty());
     assert_eq!(*run_waiters2.lock().unwrap(), vec![None]);
+}
+
+/// Classify `Outcome::Mixed(other)` into `(mixed_flag, remote_device, warning)`.
+/// When `remote_only` is true (`skip_home` and Home rendered 0 frames), report
+/// the remote backend directly instead of claiming a mixed CPU+GPU run.
+fn classify_mixed_outcome(
+    recipe_device: Device,
+    other: Device,
+    calibration: Calibration,
+    remote_only: bool,
+) -> (bool, Option<Device>, Option<String>) {
+    if remote_only {
+        let warning = (calibration == Calibration::Off).then(|| {
+            format!(
+                "{} contributed frames with farm calibration off. Pixels may differ.",
+                other.backend()
+            )
+        });
+        return (false, Some(other), warning);
+    }
+    if calibration == Calibration::Off {
+        return (
+            recipe_device != other,
+            None,
+            Some(format!(
+                "{} contributed frames with farm calibration off. Pixels may differ.",
+                other.backend()
+            )),
+        );
+    }
+    if recipe_device == other {
+        return (
+            false,
+            None,
+            Some(format!(
+                "Mixed Cycles preview: different {} profiles passed a common frame comparison. Pixels can vary across machines.",
+                other.backend()
+            )),
+        );
+    }
+    (
+        true,
+        None,
+        Some(format!(
+            "Mixed Cycles preview: {} and {} passed a common frame comparison. Pixels can vary across devices.",
+            recipe_device.backend(),
+            other.backend()
+        )),
+    )
+}
+
+#[test]
+fn cloud_only_single_gpu_backend_is_not_reported_as_mixed() {
+    let (mixed, remote, warn) =
+        classify_mixed_outcome(Device::Cpu, Device::Optix, Calibration::Default, true);
+    assert!(!mixed);
+    assert_eq!(remote, Some(Device::Optix));
+    assert!(warn.is_none());
+
+    let (mixed_hybrid, remote_hybrid, warn_hybrid) =
+        classify_mixed_outcome(Device::Cpu, Device::Optix, Calibration::Default, false);
+    assert!(mixed_hybrid);
+    assert_eq!(remote_hybrid, None);
+    assert!(warn_hybrid.is_some());
 }

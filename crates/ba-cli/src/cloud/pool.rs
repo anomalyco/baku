@@ -1527,7 +1527,11 @@ fn acquire_inner<'a>(
                 )
                 .context("create unconfirmed; reserved for reconciliation")?;
                 match outcome {
-                    Creation::Accepted { id, observed_live } => {
+                    Creation::Accepted {
+                        id,
+                        observed_live,
+                        rate_micro,
+                    } => {
                         let ticket = batch.pending.pop().context("missing batch invitation")?;
                         ensure!(
                             !id.contains(&ticket.token) && !id.contains(key(&c.api_key_env)?),
@@ -1536,6 +1540,7 @@ fn acquire_inner<'a>(
                         let row = store.ledger.instances.last_mut().unwrap();
                         row.id = Some(id);
                         row.observed_live = observed_live;
+                        row.actual_rate_micro = rate_micro;
                         store.save()?;
                         provisioned_presets.push(preset_name.clone());
                         created_one = true;
@@ -1772,6 +1777,7 @@ mod tests {
             preset: "render".into(),
             session: "shot".into(),
             rate_micro: 1_000_000,
+            actual_rate_micro: None,
             started_at: started,
             last_active: started,
             keep_warm_s,
@@ -1843,6 +1849,7 @@ mod tests {
                     Ok(Creation::Accepted {
                         id: "pod-ok".into(),
                         observed_live: true,
+                        rate_micro: None,
                     })
                 }
             },
@@ -1937,6 +1944,7 @@ mod tests {
                     Ok(Creation::Accepted {
                         id: "pod-us-nc".into(),
                         observed_live: true,
+                        rate_micro: None,
                     })
                 }
             },
@@ -1977,6 +1985,7 @@ mod tests {
                     Ok(Creation::Accepted {
                         id: "pod-eu-2".into(),
                         observed_live: true,
+                        rate_micro: None,
                     })
                 }
             },
@@ -2068,6 +2077,7 @@ mod tests {
             preset: "rtx5090".into(),
             session: "p2b-cloud-half".into(),
             rate_micro: 2_500_000,
+            actual_rate_micro: None,
             started_at: 1_798_332_798,
             last_active: 1_798_332_798,
             keep_warm_s: 0,

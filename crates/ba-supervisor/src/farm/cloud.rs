@@ -66,6 +66,10 @@ pub struct Instance {
     pub preset: String,
     pub session: String,
     pub rate_micro: u64,
+    /// Actual hourly rate echoed by the provider on create (micro-USD/hour),
+    /// when reported. `rate_micro` remains the reserved preset ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_rate_micro: Option<u64>,
     pub started_at: u64,
     pub last_active: u64,
     pub keep_warm_s: u64,
@@ -328,6 +332,7 @@ impl Ledger {
             preset: request.preset.to_owned(),
             session: request.session.to_owned(),
             rate_micro: request.rate_micro,
+            actual_rate_micro: None,
             started_at: request.now,
             last_active: request.now,
             keep_warm_s: request.keep_warm_s,

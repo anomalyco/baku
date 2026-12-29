@@ -1907,10 +1907,10 @@ impl Supervisor {
         self.subscription = self.store.subscribe("ba-core.cycles-live");
         let head = self.store.head().revision();
         self.latest_revision = head;
-        self.shared
-            .latest_revision
-            .fetch_max(head, Ordering::AcqRel);
+        self.shared.latest_revision.store(head, Ordering::Release);
         self.pending_subscription = None;
+        self.reset_worker_resident();
+        self.last_staged = None;
         if !self.explicit_only
             && let Err(error) = self.queue_subscription(head)
         {

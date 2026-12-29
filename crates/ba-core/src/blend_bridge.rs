@@ -901,6 +901,7 @@ struct CachedLower {
     plan: Option<eval_plan::DependencyPlan>,
     skins_hash: [u8; 32],
     worlds_hash: [u8; 32],
+    pose_hashes_valid: bool,
     has_time_mods: bool,
     meshes: HashMap<Id, CachedMesh>,
     polygons: LazyPreviewPolygons,
@@ -968,6 +969,7 @@ impl CachedLower {
                 plan,
                 skins_hash,
                 worlds_hash,
+                pose_hashes_valid: true,
                 has_time_mods,
                 meshes,
                 polygons: empty_lazy_polygons(),
@@ -3145,7 +3147,7 @@ fn lower_cached_snapshot(
             guard.hits += 1;
             return Ok((snap, warnings, polygons));
         }
-        if !last.has_time_mods {
+        if !last.has_time_mods && last.pose_hashes_valid {
             let (frame, subframe) = scene_frame(blend);
             let (worlds_hash, skins_hash, linked) =
                 scene_pose(blend, dir, namespace, frame as f32 + subframe);
@@ -3270,6 +3272,7 @@ fn lower_cached_snapshot(
     cached.subframe_bits = subframe_bits;
     cached.skins_hash = lowered.skins_hash;
     cached.worlds_hash = lowered.worlds_hash;
+    cached.pose_hashes_valid = true;
     cached.has_time_mods = lowered.has_time_mods;
     cached.warnings = warnings.clone();
     for (id, cage) in lowered.cage_updates {

@@ -287,7 +287,7 @@ impl RelayScope {
         let Some((len, spent)) = entries.get_mut(&leaf) else {
             return false;
         };
-        if *spent & bit != 0 || traffic.charge_mesh_relay(u64::from(*len)).is_err() {
+        if traffic.charge_mesh_relay(u64::from(*len)).is_err() {
             return false;
         }
         *spent |= bit;
@@ -2480,12 +2480,25 @@ mod tests {
         let from = scope.members[1];
         let traffic = crate::transfer::Traffic::default();
         scope.members.push(workers[32].peer);
-        for (index, allowed) in [(31, true), (32, false), (0, true), (31, false)] {
+        for (index, allowed) in [(31, true), (32, false), (0, true), (31, true)] {
             assert_eq!(
                 scope.charge(from, scope.members[index], leaves[0].blake3, &traffic),
                 allowed
             );
         }
+        assert_eq!(
+            traffic.relay_bytes.load(std::sync::atomic::Ordering::Relaxed),
+            3 * u64::from(leaves[0].len)
+        );
+        assert_eq!(
+            scope.receipt(from, scope.members[31], leaves[0].blake3),
+            Some(true)
+        );
+        // Once the run's relay byte budget is exhausted, further retries are rejected.
+        traffic
+            .relay_bytes
+            .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+        assert!(!scope.charge(from, scope.members[31], leaves[0].blake3, &traffic));
         Ok(())
     }
     #[test]
