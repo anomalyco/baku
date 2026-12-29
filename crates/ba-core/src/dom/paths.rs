@@ -683,6 +683,7 @@ fn object_data_code(object_type: i64) -> Result<&'static str> {
         25 => Ok("AR"),
         26 | 30 => Ok("GP"),
         27 => Ok("CV"),
+        28 => Ok("PT"),
         29 => Ok("VS"),
         other => Err(ShimError::unsupported(format!(
             "object type {other} has no supported data-block kind"
@@ -907,23 +908,17 @@ impl NativeEngine {
             let Some(first) = value.list("layer_collections").next() else {
                 return Ok(None);
             };
-            return self
-                .handle(Key::data(h.owner(), first.old()))
-                .map(Some);
+            return self.handle(Key::data(h.owner(), first.old())).map(Some);
         }
         if value.ty() == "ViewLayer" && key == "active_layer_collection" {
             let addr = value.ptr("active_collection");
             if addr != 0 {
-                return self
-                    .paths_pointer_target_handle(h.owner(), addr)
-                    .map(Some);
+                return self.paths_pointer_target_handle(h.owner(), addr).map(Some);
             }
             let Some(first) = value.list("layer_collections").next() else {
                 return Ok(None);
             };
-            return self
-                .handle(Key::data(h.owner(), first.old()))
-                .map(Some);
+            return self.handle(Key::data(h.owner(), first.old())).map(Some);
         }
         let Some(field) = pointer_field_name(value, key) else {
             return Err(ShimError::missing(format!(
@@ -1652,7 +1647,11 @@ impl NativeEngine {
                 }
                 for pf in im.list("packedfiles") {
                     if pf.field("filepath").is_some() {
-                        consider(Key::data(owner, pf.old()), "filepath", pf.string("filepath"));
+                        consider(
+                            Key::data(owner, pf.old()),
+                            "filepath",
+                            pf.string("filepath"),
+                        );
                     }
                 }
             }
@@ -1704,7 +1703,11 @@ impl NativeEngine {
                 let owner = ob.old();
                 for md in ob.list("modifiers") {
                     if md.field("filepath").is_some() {
-                        consider(Key::data(owner, md.old()), "filepath", md.string("filepath"));
+                        consider(
+                            Key::data(owner, md.old()),
+                            "filepath",
+                            md.string("filepath"),
+                        );
                     }
                     if let Some(domain) = md.follow("domain")
                         && domain.field("cache_directory").is_some()
@@ -1718,7 +1721,11 @@ impl NativeEngine {
                     if let Some(pc) = md.follow("point_cache")
                         && pc.field("filepath").is_some()
                     {
-                        consider(Key::data(owner, pc.old()), "filepath", pc.string("filepath"));
+                        consider(
+                            Key::data(owner, pc.old()),
+                            "filepath",
+                            pc.string("filepath"),
+                        );
                     }
                 }
             }
@@ -2092,7 +2099,8 @@ impl NativeEngine {
             }
             ("Object", "hooks") => Some(self.paths_list_handles(h, "hooks")?),
             ("Object", "children") => Some(self.paths_object_children(h)?),
-            ("Object", "material_slots") | ("Mesh" | "Curves" | "Volume", "materials") => {
+            ("Object", "material_slots")
+            | ("Mesh" | "Curves" | "Volume" | "PointCloud", "materials") => {
                 Some(self.paths_material_slot_handles(h)?)
             }
             ("Mesh", "vertex_group_names") => {

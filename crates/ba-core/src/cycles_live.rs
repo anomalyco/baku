@@ -499,8 +499,7 @@ pub fn discover_binary(requested: &Path) -> Result<PathBuf> {
         );
     }
     let resolved = if requested.components().count() == 1 && !requested.exists() {
-        find_in_path(std::env::var_os("PATH"), requested)
-            .unwrap_or_else(|| requested.to_path_buf())
+        find_in_path(std::env::var_os("PATH"), requested).unwrap_or_else(|| requested.to_path_buf())
     } else {
         requested.to_path_buf()
     };
@@ -1046,6 +1045,27 @@ fn render_view_with_cache<'a>(
         actors.insert(snapshot.camera(id).unwrap().entity);
     }
     let mut used = HashMap::new();
+    let mut instanced_geoms = HashSet::new();
+    for id in ids(snapshot, root.assets) {
+        let Some(data) = snapshot.asset(id) else {
+            continue;
+        };
+        if (data.starts_with(b"BAPCLD01") || data.starts_with(b"BAPCLD02")) && data.len() >= 24 {
+            let entity: ba_scene_graph::Id = data[8..24].try_into().unwrap();
+            actors.insert(entity);
+        } else if data.starts_with(b"BAINST01") && data.len() >= 40 {
+            let entity: ba_scene_graph::Id = data[8..24].try_into().unwrap();
+            actors.insert(entity);
+            let geometry: ba_scene_graph::Id = data[24..40].try_into().unwrap();
+            if snapshot
+                .mesh(geometry)
+                .is_some_and(|mesh| mesh.triangles != 0)
+            {
+                instanced_geoms.insert(geometry);
+                used.insert(geometry, 1.0);
+            }
+        }
+    }
     let mut project = strip_profile_v2 && ids(snapshot, root.cameras).count() > 1;
     let mut strip_cyc_assets = Vec::new();
     if strip_profile_v2 {
@@ -1076,6 +1096,8 @@ fn render_view_with_cache<'a>(
                 project = true;
                 remove_entities.push(entity.id);
             }
+        } else if instanced_geoms.contains(&entity.geometry) {
+            used.insert(entity.geometry, 1.0);
         } else if let Some(mesh) = snapshot.mesh(entity.geometry).filter(|m| m.triangles != 0) {
             let scale = unit_scale(&entity.transform);
             if scale != 1. {
@@ -1262,6 +1284,9 @@ fn render_view_with_cache<'a>(
         .map(|data| data[8..40].try_into().unwrap())
         .collect();
     for e in scene.entities.values_mut() {
+        if instanced_geoms.contains(&e.geometry) {
+            continue;
+        }
         let Some(&scale) = used.get(&e.geometry) else {
             continue;
         };
@@ -1369,8 +1394,7 @@ impl StagedInput {
         };
         Arc::ptr_eq(base, current)
             || (self.arena_empty
-                && (Arc::ptr_eq(&self.slab_hashes, current)
-                    || self.slab_hashes.is_subset(current)))
+                && (Arc::ptr_eq(&self.slab_hashes, current) || self.slab_hashes.is_subset(current)))
     }
 
     fn create_with_resident(
@@ -3627,10 +3651,7 @@ mod discovery_tests {
                 Vec::new,
             )
             .unwrap_err();
-            assert!(
-                err.to_string().contains(blood_executable_name()),
-                "{err}"
-            );
+            assert!(err.to_string().contains(blood_executable_name()), "{err}");
         }
         Ok(())
     }
@@ -3777,15 +3798,17 @@ mod delta_arena_tests {
         // Full arena is self-contained and always reusable.
         let full_a = StagedInput::create_with_resident(&snap_a, false, None, None)?;
         assert!(!full_a.delta_arena);
-        assert_eq!(simulate_worker_arena_remainder(&full_a, &HashSet::new())?, 0);
+        assert_eq!(
+            simulate_worker_arena_remainder(&full_a, &HashSet::new())?,
+            0
+        );
         let res_a = Arc::clone(&full_a.slab_hashes);
         assert!(full_a.matches_resident(true, true, None));
         assert!(full_a.matches_resident(true, false, Some(&res_a)));
         assert!(full_a.matches_resident(false, false, None));
 
         // Non-empty delta arena B \ A is valid only while the idle worker holds A.
-        let delta_b_from_a =
-            StagedInput::create_with_resident(&snap_b, false, Some(&res_a), None)?;
+        let delta_b_from_a = StagedInput::create_with_resident(&snap_b, false, Some(&res_a), None)?;
         assert!(delta_b_from_a.delta_arena);
         assert!(!delta_b_from_a.arena_empty);
         assert!(fs::metadata(&delta_b_from_a.arena)?.len() > 0);
@@ -3804,8 +3827,7 @@ mod delta_arena_tests {
         // Re-staging B against resident B produces a 0-byte delta arena that is
         // valid across subsequent renders (including resolution changes) while
         // the worker still holds B, even via a distinct Arc allocation.
-        let delta_b_from_b =
-            StagedInput::create_with_resident(&snap_b, false, Some(&res_b), None)?;
+        let delta_b_from_b = StagedInput::create_with_resident(&snap_b, false, Some(&res_b), None)?;
         assert!(delta_b_from_b.delta_arena);
         assert!(delta_b_from_b.arena_empty);
         assert_eq!(fs::metadata(&delta_b_from_b.arena)?.len(), 0);
@@ -3849,13 +3871,18 @@ mod delta_arena_tests {
             true,
         )?;
 
-        let full_a = Arc::new(StagedInput::create_with_resident(&snap_a, false, None, None)?);
+        let full_a = Arc::new(StagedInput::create_with_resident(
+            &snap_a, false, None, None,
+        )?);
         let res_a = Arc::clone(&full_a.slab_hashes);
         sup.worker_resident = Some(Arc::clone(&res_a));
         sup.last_staged = Some((snap_a.root(), snap_a.revision(), false, Arc::clone(&full_a)));
         sup.stop_and_cleanup(Duration::ZERO);
         assert!(sup.worker_resident.is_none());
-        assert!(sup.last_staged.is_some(), "full arena remains reusable after stop");
+        assert!(
+            sup.last_staged.is_some(),
+            "full arena remains reusable after stop"
+        );
 
         let delta_b = Arc::new(StagedInput::create_with_resident(
             &snap_b,
@@ -3867,7 +3894,10 @@ mod delta_arena_tests {
         sup.last_staged = Some((snap_b.root(), snap_b.revision(), false, delta_b));
         sup.stop_and_cleanup(Duration::ZERO);
         assert!(sup.worker_resident.is_none());
-        assert!(sup.last_staged.is_none(), "delta arena must be cleared on stop");
+        assert!(
+            sup.last_staged.is_none(),
+            "delta arena must be cleared on stop"
+        );
         Ok(())
     }
 }

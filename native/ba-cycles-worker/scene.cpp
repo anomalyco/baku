@@ -1,4 +1,6 @@
 #include "bsg_reader.h"
+#include "light_settings.h"
+#include "motion.h"
 
 // Complete Shader before the Background socket macro resolves Node::set.
 #include "scene/shader.h"
@@ -13,9 +15,11 @@
 #include "util/param.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
@@ -137,6 +141,86 @@ void light_shader(Scene &scene, ccl::Light *light, Shader *shader)
   light->set_use_mis(true);
   light->tag_update(&scene);
 }
+
+struct PreparedCloudAttribute {
+  const NamedAttribute *source;
+  ustring instancer;
+  ustring object;
+};
+
+struct PreparedCloudAttributes {
+  std::vector<std::pair<ustring, std::array<float, 4>>> parent;
+  std::vector<PreparedCloudAttribute> extra;
+  bool velocity = false;
+  ustring velocity_instancer;
+  ustring velocity_object;
+};
+
+PreparedCloudAttributes prepare_cloud_attributes(const InstanceCloudAsset &asset,
+                                                 const Instance &parent)
+{
+  PreparedCloudAttributes result;
+  for (const auto &[name, rgba] : parent.object_attrs)
+    result.parent.emplace_back(ustring(name.c_str()), rgba);
+  for (const auto &attr : asset.attributes) {
+    result.extra.push_back({&attr,
+                            ustring(("ba:.cycles.inst." + attr.name).c_str()),
+                            ustring(("ba:.cycles.obj." + attr.name).c_str())});
+  }
+  if (asset.flags & 4) {
+    result.velocity = true;
+    result.velocity_instancer = ustring("ba:.cycles.inst.velocity");
+    result.velocity_object = ustring("ba:velocity");
+  }
+  return result;
+}
+
+Matrix read_local_matrix(Reader &r)
+{
+  Matrix m;
+  for (auto &v : m)
+    v = r.f32();
+  return m;
+}
+
+void set_cloud_attributes(Object *object,
+                          const PreparedCloudAttributes &prepared,
+                          std::vector<Reader> &values,
+                          float vx,
+                          float vy,
+                          float vz)
+{
+  object->attributes.clear();
+  for (const auto &[name, rgba] : prepared.parent)
+    object->attributes.emplace_back(name, TypeFloat4, 1, rgba.data());
+  if (prepared.velocity) {
+    std::array<float, 4> rgba{vx, vy, vz, 0.0f};
+    object->attributes.emplace_back(prepared.velocity_instancer, TypeFloat4, 1, rgba.data());
+    object->attributes.emplace_back(prepared.velocity_object, TypeFloat4, 1, rgba.data());
+  }
+  for (size_t i = 0; i < prepared.extra.size(); ++i) {
+    const uint32_t components = prepared.extra[i].source->components;
+    Reader &r = values[i];
+    std::array<float, 4> rgba{};
+    if (components == 1) {
+      const float v = r.f32();
+      require(std::isfinite(v), "invalid instance attribute value");
+      rgba = {v, v, v, 1.0f};
+    } else if (components == 3) {
+      const float x = r.f32(), y = r.f32(), z = r.f32();
+      require(std::isfinite(x) && std::isfinite(y) && std::isfinite(z),
+              "invalid instance attribute value");
+      rgba = {x, y, z, 1.0f};
+    } else {
+      const float x = r.f32(), y = r.f32(), z = r.f32(), w = r.f32();
+      require(std::isfinite(x) && std::isfinite(y) && std::isfinite(z) && std::isfinite(w),
+              "invalid instance attribute value");
+      rgba = {x, y, z, w};
+    }
+    object->attributes.emplace_back(prepared.extra[i].instancer, TypeFloat4, 1, rgba.data());
+    object->attributes.emplace_back(prepared.extra[i].object, TypeFloat4, 1, rgba.data());
+  }
+}
 } // namespace
 
 Object *sync_instance(Scene &scene, Geometry *geometry, const Instance &i, Object *existing)
@@ -163,6 +247,251 @@ void remove_light(Scene &scene, Object *object)
   auto *light = static_cast<ccl::Light *>(object->get_geometry());
   scene.delete_node(object);
   scene.delete_node(light);
+}
+
+void remove_objects(Scene &scene, std::span<Object *const> objects)
+{
+  if (objects.empty())
+    return;
+  std::set<Object *> nodes;
+  nodes.insert(objects.begin(), objects.end());
+  scene.delete_nodes(nodes);
+}
+
+void sync_instance_cloud(Scene &scene,
+                         Store &store,
+                         const InstanceCloudAsset &asset,
+                         Geometry *geometry,
+                         const Instance &parent,
+                         const Instance &previous,
+                         const std::vector<float> *asset_times,
+                         const std::vector<Matrix> *asset_transforms,
+                         const Shutter &shutter,
+                         bool rebuild,
+                         bool motion_changed,
+                         std::vector<Object *> &objects,
+                         InstanceCloudChanges &changes)
+{
+  require(geometry != nullptr, "missing instance prototype geometry");
+  const size_t count = asset.count;
+  require(count > 0 && (rebuild || objects.size() == count), "invalid instance cloud count");
+  const ustring shared_name(parent.name.c_str());
+  const Transform parent_tfm = transform(parent.transform);
+  const uint32_t visibility = ray_mask(parent.visibility) | PATH_RAY_VISIBILITY_RAYCAST;
+  const float3 parent_color = make_float3(parent.color[0], parent.color[1], parent.color[2]);
+  const float parent_alpha = parent.color[3];
+  const uint32_t seed =
+      parent.has_random_id ? parent.random_id : hash_string(parent.name.c_str());
+
+  ccl::array<Transform> parent_motion;
+  std::vector<float> time_offsets;
+  bool motion_active = false;
+  if (rebuild || motion_changed) {
+    if (shutter.close > shutter.open) {
+      if (asset_times && asset_transforms)
+        parent_motion = asset_motion_poses(*asset_times, *asset_transforms, shutter);
+      else
+        parent_motion = motion_poses(store, parent.motion, shutter);
+      if (parent_motion.size() < 2 && (asset.flags & 4)) {
+        parent_motion.clear();
+        parent_motion.resize(3);
+        for (size_t i = 0; i < 3; ++i)
+          parent_motion[i] = parent_tfm;
+      }
+      motion_active = parent_motion.size() > 1;
+      if (motion_active) {
+        const size_t steps = parent_motion.size();
+        const float start = shutter.open * shutter.seconds_per_frame;
+        const float end = shutter.close * shutter.seconds_per_frame;
+        time_offsets.resize(steps);
+        for (size_t i = 0; i < steps; ++i)
+          time_offsets[i] = std::lerp(start, end, float(i) / float(steps - 1));
+      }
+    }
+  }
+  ccl::array<Transform> motion(motion_active ? parent_motion.size() : 0);
+  ccl::array<Transform> empty_motion;
+  const bool visibility_changed = previous.visibility != parent.visibility;
+  const bool rays_changed = previous.rays != parent.rays;
+  if (visibility_changed || rays_changed)
+    changes.structural = true;
+
+  if (rebuild) {
+    if (objects.size() > count) {
+      remove_objects(scene,
+                     std::span<Object *const>(objects.data() + count, objects.size() - count));
+      changes.removed = uint32_t(objects.size() - count);
+      changes.structural = true;
+      objects.resize(count);
+    }
+    const size_t kept = objects.size();
+    if (objects.size() < count) {
+      objects.resize(count);
+      for (size_t i = kept; i < count; ++i)
+        objects[i] = scene.create_node<Object>();
+      changes.added = uint32_t(count - kept);
+      changes.structural = true;
+    }
+    const bool flags_random = asset.flags & 1;
+    const bool flags_color = asset.flags & 2;
+    const bool flags_velocity = asset.flags & 4;
+    PreparedCloudAttributes prepared = prepare_cloud_attributes(asset, parent);
+    std::vector<Reader> attr_values;
+    attr_values.reserve(prepared.extra.size());
+    for (const auto &attr : prepared.extra)
+      attr_values.push_back(Reader{attr.source->values});
+    Reader transforms{asset.transforms};
+    Reader random_ids{asset.random_ids};
+    Reader colors{asset.colors};
+    Reader velocities{asset.velocities};
+    bool rebound = false;
+    bool motion_resized = false;
+    for (size_t i = 0; i < count; ++i) {
+      Object *object = objects[i];
+      const Matrix local = read_local_matrix(transforms);
+      const Transform local_tfm = transform(local);
+      if (object->get_geometry() != geometry) {
+        if (i < kept)
+          object->tag_tfm_modified();
+        object->set_geometry(geometry);
+        if (i < kept)
+          rebound = true;
+      }
+      object->name = shared_name;
+      object->set_tfm(parent_tfm * local_tfm);
+      float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+      if (flags_velocity) {
+        vx = velocities.f32();
+        vy = velocities.f32();
+        vz = velocities.f32();
+        require(std::isfinite(vx) && std::isfinite(vy) && std::isfinite(vz),
+                "invalid instance velocity");
+      }
+      if (flags_color) {
+        const float r = colors.f32(), g = colors.f32(), b = colors.f32(), a = colors.f32();
+        require(std::isfinite(r) && std::isfinite(g) && std::isfinite(b) && std::isfinite(a),
+                "invalid instance color");
+        object->set_color(make_float3(r, g, b));
+        object->set_alpha(a);
+      } else {
+        object->set_color(parent_color);
+        object->set_alpha(parent_alpha);
+      }
+      object->set_random_id(flags_random ? random_ids.u32() : hash_uint2(seed, uint32_t(i)));
+      object->set_dupli_generated(make_float3(0, 0, 0));
+      object->set_visibility(visibility);
+      set_cloud_attributes(object, prepared, attr_values, vx, vy, vz);
+      if (motion_active) {
+        for (size_t s = 0; s < parent_motion.size(); ++s) {
+          Matrix shifted = local;
+          if (flags_velocity) {
+            shifted[3] += vx * time_offsets[s];
+            shifted[7] += vy * time_offsets[s];
+            shifted[11] += vz * time_offsets[s];
+          }
+          motion[s] = parent_motion[s] * transform(shifted);
+        }
+        if (object->get_motion() != motion) {
+          if (object->get_motion().size() != motion.size())
+            motion_resized = true;
+          object->set_motion(motion);
+        }
+      } else if (!object->get_motion().empty()) {
+        if (object->get_motion().size() != 0)
+          motion_resized = true;
+        object->set_motion(empty_motion);
+      }
+      apply_rays(scene, object, parent.rays, false);
+      object->tag_update(&scene);
+    }
+    if (motion_resized)
+      scene.object_manager->tag_update(&scene, ObjectManager::UPDATE_ALL);
+    if (rebound)
+      changes.structural = true;
+    changes.updated = uint32_t(kept);
+    return;
+  }
+
+  const bool tfm_changed = previous.transform != parent.transform;
+  const bool color_changed = !(asset.flags & 2) && previous.color != parent.color;
+  const bool name_changed = previous.name != parent.name;
+  const bool random_changed = !(asset.flags & 1) &&
+                              (previous.has_random_id != parent.has_random_id ||
+                               previous.random_id != parent.random_id ||
+                               previous.name != parent.name);
+  const bool attrs_changed = previous.object_attrs != parent.object_attrs;
+  const bool read_transforms = tfm_changed || (motion_changed && motion_active);
+  const bool need_velocity =
+      (asset.flags & 4) && (attrs_changed || (motion_changed && motion_active));
+  if (!tfm_changed && !visibility_changed && !rays_changed && !color_changed &&
+      !name_changed && !random_changed && !attrs_changed && !motion_changed)
+    return;
+  PreparedCloudAttributes prepared;
+  std::vector<Reader> attr_values;
+  if (attrs_changed) {
+    prepared = prepare_cloud_attributes(asset, parent);
+    attr_values.reserve(prepared.extra.size());
+    for (const auto &attr : prepared.extra)
+      attr_values.push_back(Reader{attr.source->values});
+  }
+  Reader transforms{read_transforms ? asset.transforms : Bytes{}};
+  Reader velocities{need_velocity ? asset.velocities : Bytes{}};
+  bool motion_resized = false;
+  for (size_t i = 0; i < count; ++i) {
+    Object *object = objects[i];
+    Matrix local{};
+    if (read_transforms)
+      local = read_local_matrix(transforms);
+    if (tfm_changed)
+      object->set_tfm(parent_tfm * transform(local));
+    if (visibility_changed)
+      object->set_visibility(visibility);
+    if (rays_changed)
+      apply_rays(scene, object, parent.rays, false);
+    if (color_changed) {
+      object->set_color(parent_color);
+      object->set_alpha(parent_alpha);
+    }
+    if (name_changed)
+      object->name = shared_name;
+    if (random_changed)
+      object->set_random_id(hash_uint2(seed, uint32_t(i)));
+    float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+    if (need_velocity) {
+      vx = velocities.f32();
+      vy = velocities.f32();
+      vz = velocities.f32();
+      require(std::isfinite(vx) && std::isfinite(vy) && std::isfinite(vz),
+              "invalid instance velocity");
+    }
+    if (attrs_changed)
+      set_cloud_attributes(object, prepared, attr_values, vx, vy, vz);
+    if (motion_changed) {
+      if (motion_active) {
+        for (size_t s = 0; s < parent_motion.size(); ++s) {
+          Matrix shifted = local;
+          if (asset.flags & 4) {
+            shifted[3] += vx * time_offsets[s];
+            shifted[7] += vy * time_offsets[s];
+            shifted[11] += vz * time_offsets[s];
+          }
+          motion[s] = parent_motion[s] * transform(shifted);
+        }
+        if (object->get_motion() != motion) {
+          if (object->get_motion().size() != motion.size())
+            motion_resized = true;
+          object->set_motion(motion);
+        }
+      } else if (!object->get_motion().empty()) {
+        motion_resized = true;
+        object->set_motion(empty_motion);
+      }
+    }
+    object->tag_update(&scene);
+  }
+  if (motion_resized)
+    scene.object_manager->tag_update(&scene, ObjectManager::UPDATE_ALL);
+  changes.updated = uint32_t(objects.size());
 }
 
 ccl::Mesh *sync_mesh(Scene &scene, const Mesh &m, ccl::Mesh *existing,

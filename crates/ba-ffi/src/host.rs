@@ -1296,6 +1296,35 @@ pub struct BaHostApi {
         u32,
         u32,
     ) -> BaStatus,
+    pub scene_instances: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        u32,
+        *const f32,
+        usize,
+        *mut u32,
+    ) -> BaStatus,
+    pub scene_instances_trs: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        u32,
+        *const f32,
+        *const f32,
+        u32,
+        *const f32,
+        u32,
+        usize,
+        *mut u32,
+    ) -> BaStatus,
+    pub scene_point_cloud: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        *const f32,
+        *const f32,
+        usize,
+        *mut u32,
+    ) -> BaStatus,
+    pub object_set_instance_ids: unsafe extern "C" fn(u64, u32, *const u32, usize) -> BaStatus,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -1642,6 +1671,10 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     armature_put: crate::ba_armature_put,
     armature_key_bones: crate::ba_armature_key_bones,
     armature_add_ik: crate::ba_armature_add_ik,
+    scene_instances: crate::ba_scene_instances,
+    scene_instances_trs: crate::ba_scene_instances_trs,
+    scene_point_cloud: crate::ba_scene_point_cloud,
+    object_set_instance_ids: crate::ba_object_set_instance_ids,
 };
 
 #[unsafe(no_mangle)]
@@ -1677,13 +1710,13 @@ macro_rules! host_api_slots {
             }
         }
 
-        /// All 341 `BaHostApi` slot field names accepted by `host_lookup_by_name`.
+        /// All 345 `BaHostApi` slot field names accepted by `host_lookup_by_name`.
         pub fn host_lookup_names() -> &'static [&'static str] {
             &[$(stringify!($field)),*]
         }
 
         #[cfg(test)]
-        fn host_api_slot_table() -> [(&'static str, *const c_void); 341] {
+        fn host_api_slot_table() -> [(&'static str, *const c_void); 345] {
             [$((stringify!($field), BA_HOST_API.$field as *const c_void)),*]
         }
     };
@@ -2031,6 +2064,10 @@ host_api_slots! {
     armature_put,
     armature_key_bones,
     armature_add_ik,
+    scene_instances,
+    scene_instances_trs,
+    scene_point_cloud,
+    object_set_instance_ids,
 }
 
 /// Resolve a `BaHostApi` slot or host callback by UTF-8 name.
@@ -3323,8 +3360,8 @@ mod tests {
     #[test]
     fn host_lookup_resolves_every_vtable_slot_and_gpu_hooks() {
         let table = host_api_slot_table();
-        assert_eq!(table.len(), 341);
-        assert_eq!(host_lookup_names().len(), 341);
+        assert_eq!(table.len(), 345);
+        assert_eq!(host_lookup_names().len(), 345);
         for (name, expected) in table {
             assert!(!expected.is_null(), "slot {name} is null");
             assert_eq!(
@@ -3391,6 +3428,10 @@ mod tests {
             "armature_put",
             "armature_key_bones",
             "armature_add_ik",
+            "scene_instances",
+            "scene_instances_trs",
+            "scene_point_cloud",
+            "object_set_instance_ids",
             "scene_snow",
             "scene_fluid",
             "scene_rigid",
@@ -3430,10 +3471,10 @@ mod tests {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 341 function pointers.
+        // 8-byte header (abi_version + struct_size) + 345 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 341 * size_of::<usize>(),
+            8 + 345 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 

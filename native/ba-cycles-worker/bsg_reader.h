@@ -25,6 +25,8 @@ using Hash = std::array<uint8_t, 32>;
 using Id = std::array<uint8_t, 16>;
 using Matrix = std::array<float, 12>;
 
+struct Shutter;
+
 inline void require(bool ok, const char *why)
 {
   if (!ok)
@@ -176,6 +178,22 @@ struct Instance {
   RaySettings rays{};
   bool operator==(const Instance &) const = default;
 };
+struct NamedAttribute {
+  std::string name;
+  uint32_t components = 0;
+  Bytes values;
+};
+struct InstanceCloudAsset {
+  Id entity{}, geometry{};
+  Hash hash{};
+  uint32_t flags = 0, count = 0;
+  Bytes transforms, random_ids, colors, velocities;
+  std::vector<NamedAttribute> attributes;
+};
+struct InstanceCloudChanges {
+  uint32_t added = 0, removed = 0, updated = 0;
+  bool structural = false;
+};
 struct Camera {
   uint32_t projection, fit;
   float lens, sensor_x, sensor_y, shift_x, shift_y, ortho, near_clip, far_clip;
@@ -193,7 +211,14 @@ ccl::Object *sync_instance(ccl::Scene &scene, ccl::Geometry *geometry, const Ins
                            ccl::Object *existing);
 void clear_shader(ccl::Scene &scene, ccl::Shader *shader);
 void remove_object(ccl::Scene &scene, ccl::Object *object);
+void remove_objects(ccl::Scene &scene, std::span<ccl::Object *const> objects);
 void remove_geometry(ccl::Scene &scene, ccl::Geometry *geometry);
+void sync_instance_cloud(ccl::Scene &scene, Store &store, const InstanceCloudAsset &asset,
+                         ccl::Geometry *geometry, const Instance &parent,
+                         const Instance &previous, const std::vector<float> *asset_times,
+                         const std::vector<Matrix> *asset_transforms, const Shutter &shutter,
+                         bool rebuild, bool motion_changed, std::vector<ccl::Object *> &objects,
+                         InstanceCloudChanges &changes);
 void remove_light(ccl::Scene &scene, ccl::Object *object);
 void add_camera(ccl::Scene &scene, const Camera &camera, const Matrix &matrix, int width,
                 int height, float pixel_aspect_x = 1.0f, float pixel_aspect_y = 1.0f,

@@ -494,6 +494,9 @@ pub extern service Baku {
     fn curves_update(scene: u64, id: u32, @ptr xyz: [f32], radii: [f32]) -> i32 = "ba_curves_update";
     fn curves_attribute(scene: u64, id: u32, name: std.ffi.CStr, domain: u32, components: u32, @ptr data: [f32], count: std.ffi.CSize) -> i32 = "ba_curves_set_attribute";
     fn curves_shape(scene: u64, shape: u32, subdivisions: u32) -> i32 = "ba_scene_curves_shape";
+    fn instances(scene: u64, name: std.ffi.CStr, prototype: u32, @ptr transforms: [f32], count: std.ffi.CSize, mut id: u32) -> i32 = "ba_scene_instances";
+    fn instances_trs(scene: u64, name: std.ffi.CStr, prototype: u32, @ptr positions: [f32], @ptr rotations: Option<[f32]>, rot_mode: u32, @ptr scales: Option<[f32]>, scale_stride: u32, count: std.ffi.CSize, mut id: u32) -> i32 = "ba_scene_instances_trs";
+    fn point_cloud(scene: u64, name: std.ffi.CStr, @ptr positions: [f32], @ptr radii: [f32], count: std.ffi.CSize, mut id: u32) -> i32 = "ba_scene_point_cloud";
     fn cloth(scene: u64, id: u32, @ptr cfg: [Cloth], pins: [f32], colliders: [u32]) -> i32 = "ba_scene_cloth";
     fn soft_body(scene: u64, id: u32, @ptr cfg: [Cloth], @ptr solid: [SoftBody], pins: [f32], colliders: [u32]) -> i32 = "ba_scene_soft_body";
     fn hair(scene: u64, id: u32, @ptr cfg: [Hair], @ptr spheres: [f32], n: std.ffi.CSize) -> i32 = "ba_scene_hair";
@@ -735,6 +738,7 @@ pub extern service Baku {
     fn object_modifiers(scene: u64, id: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "ba_object_modifiers";
     fn object_shape_keys(scene: u64, id: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "ba_object_shape_keys";
     fn object_attributes(scene: u64, id: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "ba_object_attributes";
+    fn object_set_instance_ids(scene: u64, object: u32, @ptr ids: [u32], count: std.ffi.CSize) -> i32 = "ba_object_set_instance_ids";
     fn mesh_join(scene: u64, target_id: u32, other_ids: [u32]) -> i32 = "ba_mesh_join";
     fn mesh_set_modifier_param(scene: u64, id: u32, mod_name: std.ffi.CStr, param_name: std.ffi.CStr, value: f32) -> i32 = "ba_mesh_set_modifier_param";
     fn mesh_remove_modifier(scene: u64, id: u32, mod_name: std.ffi.CStr) -> i32 = "ba_mesh_remove_modifier";

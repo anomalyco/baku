@@ -45,6 +45,7 @@ const PAR_NORMAL_THRESHOLD: usize = 8_192;
 
 /// Validated, triangulated, contiguous mesh ready for CPU or GPU preview
 /// rasterization. Normals are computed lazily and cached once.
+#[derive(Debug)]
 pub struct PreparedMesh {
     pub key: MeshKey,
     pub positions: Vec<[f32; 3]>,
@@ -68,10 +69,23 @@ pub struct Instance {
     pub flipped: bool,
 }
 
+/// A bulk cloud of instances of one [`PreparedMesh`] prototype.
+#[derive(Clone, Debug)]
+pub struct InstanceCloud {
+    pub mesh: Arc<PreparedMesh>,
+    /// Local-to-world transform of the owning cloud entity.
+    pub parent: Mat4,
+    /// Local-space row-major 3x4 affine matrices, one per instance.
+    pub transforms: Vec<[f32; 12]>,
+    /// Optional linear RGBA per instance.
+    pub colors: Option<Vec<[f32; 4]>>,
+}
+
 /// A set of instanced [`PreparedMesh`] objects ready to render.
 #[derive(Clone, Default)]
 pub struct PreparedScene {
     pub instances: Vec<Instance>,
+    pub instance_clouds: Vec<InstanceCloud>,
 }
 
 impl PreparedScene {
@@ -82,12 +96,71 @@ impl PreparedScene {
                 transform: Mat4::IDENTITY,
                 flipped: false,
             }],
+            instance_clouds: Vec::new(),
         }
     }
 
     pub fn triangle_count(&self) -> usize {
-        self.instances.iter().map(|i| i.mesh.indices.len()).sum()
+        let instanced: usize = self.instances.iter().map(|i| i.mesh.indices.len()).sum();
+        let clouds: usize = self
+            .instance_clouds
+            .iter()
+            .map(|c| c.mesh.indices.len().saturating_mul(c.transforms.len()))
+            .sum();
+        instanced.saturating_add(clouds)
     }
+}
+
+/// Convert a local-space row-major 3x4 affine matrix to a column-major [`Mat4`].
+pub(crate) fn affine_row_major_to_mat4(m: &[f32; 12]) -> Mat4 {
+    Mat4::from_cols_array(&[
+        m[0], m[4], m[8], 0.0, // col 0
+        m[1], m[5], m[9], 0.0, // col 1
+        m[2], m[6], m[10], 0.0, // col 2
+        m[3], m[7], m[11], 1.0, // col 3 (translation)
+    ])
+}
+
+/// Cached flat-shaded unit octahedron used for native point clouds.
+pub fn unit_octahedron_mesh() -> Arc<PreparedMesh> {
+    static OCTAHEDRON: OnceLock<Arc<PreparedMesh>> = OnceLock::new();
+    Arc::clone(OCTAHEDRON.get_or_init(|| {
+        let positions = vec![
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+        ];
+        // Outward-wound (CCW) triangles covering all eight octants.
+        let indices = vec![
+            [0, 2, 4],
+            [0, 4, 3],
+            [1, 4, 2],
+            [1, 3, 4],
+            [0, 5, 2],
+            [0, 3, 5],
+            [1, 2, 5],
+            [1, 5, 3],
+        ];
+        let tri_flags = vec![TRI_WIRE_ALL; indices.len()];
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"BAKU_PMESH_OCTAHEDRON_V1");
+        let key = MeshKey(*hasher.finalize().as_bytes());
+        Arc::new(PreparedMesh {
+            key,
+            positions,
+            indices,
+            tri_flags,
+            has_smooth: false,
+            has_flat: true,
+            bounds_min: Vec3::splat(-1.0),
+            bounds_max: Vec3::splat(1.0),
+            smooth_normals: OnceLock::new(),
+            face_normals: OnceLock::new(),
+        })
+    }))
 }
 
 /// Exact Blender-compatible quad diagonal test matching `crate::triangulate`.

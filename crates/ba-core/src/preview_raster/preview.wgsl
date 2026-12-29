@@ -23,6 +23,8 @@ struct Uniforms {
 struct GpuInstance {
     model_to_view: mat4x4<f32>,
     normal_to_view: mat4x4<f32>,
+    // Linear RGBA override; w == 0 selects uniforms.clay.xyz.
+    color: vec4<f32>,
 }
 
 // Group 0 (render): per-frame uniforms + instance transforms.
@@ -48,6 +50,7 @@ struct VertexOutput {
     @location(0) normal: vec3<f32>,
     @location(1) @interpolate(linear) bary: vec3<f32>,
     @location(2) @interpolate(flat) flags: u32,
+    @location(3) @interpolate(flat) color: vec4<f32>,
 }
 
 @vertex
@@ -111,6 +114,7 @@ fn vs_main(
         select(0.0, 1.0, k == 2u),
     );
     out.flags = flags;
+    out.color = inst.color;
     return out;
 }
 
@@ -153,7 +157,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         value += 0.36 * g32 + 0.25 * rim * rim * rim;
     }
 
-    let rgb = clamp(floor(uniforms.clay.xyz * value + 0.5), vec3<f32>(0.0), vec3<f32>(255.0));
+    let base = select(
+        uniforms.clay.xyz,
+        clamp(in.color.xyz, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0,
+        in.color.w > 0.0,
+    );
+    let rgb = clamp(floor(base * value + 0.5), vec3<f32>(0.0), vec3<f32>(255.0));
     return vec4<f32>(rgb / 255.0, 1.0);
 }
 

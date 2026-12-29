@@ -76,14 +76,15 @@ pub(super) fn lower_existing_sidecar_rev(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let (snapshot, warnings, polygons) = blend_bridge::lower_existing_blend_cached_with_polygons_rev(
-        sidecar.blend(),
-        dir,
-        sidecar.namespace(),
-        sidecar.document_id(),
-        cache,
-        authored_rev,
-    )?;
+    let (snapshot, warnings, polygons) =
+        blend_bridge::lower_existing_blend_cached_with_polygons_rev(
+            sidecar.blend(),
+            dir,
+            sidecar.namespace(),
+            sidecar.document_id(),
+            cache,
+            authored_rev,
+        )?;
     Ok((
         Arc::new(
             sidecar
@@ -120,10 +121,115 @@ pub struct EvaluatedMesh {
     pub slots: Vec<Id>,
 }
 
+fn pointcloud_evaluated_mesh(
+    snapshot: &Snapshot,
+    record: &ba_scene_graph::Entity,
+) -> Option<EvaluatedMesh> {
+    use crate::blend_bridge::pointcloud_instances::decode_bapcld02;
+
+    let root = snapshot.root_record();
+    let cloud = crate::scene::ids(snapshot, root.assets)
+        .filter_map(|id| snapshot.asset(id))
+        .filter_map(decode_bapcld02)
+        .find(|cloud| cloud.entity == record.id)?;
+    let mut positions = Vec::new();
+    let mut triangles = Vec::new();
+    for row in cloud.points_le.as_chunks::<16>().0 {
+        let x = f32::from_le_bytes(row[0..4].try_into().unwrap());
+        let y = f32::from_le_bytes(row[4..8].try_into().unwrap());
+        let z = f32::from_le_bytes(row[8..12].try_into().unwrap());
+        let radius = f32::from_le_bytes(row[12..16].try_into().unwrap());
+        if radius <= 0.0 {
+            continue;
+        }
+        let base = u32::try_from(positions.len()).ok()?;
+        positions.extend_from_slice(&[
+            [x + radius, y, z],
+            [x - radius, y, z],
+            [x, y + radius, z],
+            [x, y - radius, z],
+            [x, y, z + radius],
+            [x, y, z - radius],
+        ]);
+        for [a, b, c] in [
+            [0u32, 2, 4],
+            [2, 1, 4],
+            [1, 3, 4],
+            [3, 0, 4],
+            [2, 0, 5],
+            [1, 2, 5],
+            [3, 1, 5],
+            [0, 3, 5],
+        ] {
+            triangles.push([
+                base.checked_add(a)?,
+                base.checked_add(b)?,
+                base.checked_add(c)?,
+            ]);
+        }
+    }
+    if positions.is_empty() {
+        return None;
+    }
+    let mut normals = vec![[0.0f32; 3]; positions.len()];
+    for triangle in &triangles {
+        let a = positions[usize::try_from(triangle[0]).ok()?];
+        let b = positions[usize::try_from(triangle[1]).ok()?];
+        let c = positions[usize::try_from(triangle[2]).ok()?];
+        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let normal = [
+            ab[1] * ac[2] - ab[2] * ac[1],
+            ab[2] * ac[0] - ab[0] * ac[2],
+            ab[0] * ac[1] - ab[1] * ac[0],
+        ];
+        if normal.iter().all(|value| value.is_finite()) {
+            for &index in triangle {
+                let sum = &mut normals[usize::try_from(index).ok()?];
+                sum[0] += normal[0];
+                sum[1] += normal[1];
+                sum[2] += normal[2];
+            }
+        }
+    }
+    for normal in &mut normals {
+        let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+        if length.is_finite() && length > 1e-20 {
+            for value in normal.iter_mut() {
+                *value /= length;
+            }
+        } else {
+            *normal = [0.0, 0.0, 1.0];
+        }
+    }
+    let tri_count = triangles.len();
+    Some(EvaluatedMesh {
+        entity: record.id,
+        name: snapshot_name(snapshot, record.name),
+        geometry: record.geometry,
+        visibility: record.visibility,
+        flags: record.flags,
+        transform: record.transform,
+        positions,
+        triangles,
+        normals,
+        corner_normals: false,
+        uvs: Vec::new(),
+        tri_material: vec![0; tri_count],
+        tri_flags: vec![0; tri_count],
+        slots: vec![cloud.material],
+    })
+}
+
 fn evaluated_mesh_inner(snapshot: &Snapshot, entity: Id) -> anyhow::Result<EvaluatedMesh> {
     let record = snapshot
         .entity(entity)
         .ok_or_else(|| anyhow!("missing evaluated entity"))?;
+    if record.geometry == [0; 16]
+        && let Some(mesh) = pointcloud_evaluated_mesh(snapshot, &record)
+    {
+        return Ok(mesh);
+    }
     ensure!(
         record.geometry != [0; 16],
         "entity has no evaluated mesh geometry"
@@ -1052,7 +1158,8 @@ pub(crate) fn compute_channel_patches_blend(
     adt_owners: Option<&[([u8; 2], u64)]>,
     preloaded_actions: Option<(&[ba_blend::rig::Action], &ba_anim::fmodifier::Stacks)>,
 ) -> Result<Option<ba_blend::Blend<'static>>> {
-    let Some((flags, patches)) = collect_channel_patches(file, adt_owners, preloaded_actions) else {
+    let Some((flags, patches)) = collect_channel_patches(file, adt_owners, preloaded_actions)
+    else {
         return Ok(None);
     };
     let mut block_patches: std::collections::HashMap<usize, Vec<u8>> =
@@ -1099,7 +1206,10 @@ pub(crate) fn compute_channel_patches(file: &ba_blend::Blend<'static>) -> Result
     Ok(compute_channel_patches_blend(file, None, None)?.map(|b| b.as_bytes().to_vec()))
 }
 
-type ChannelPatchSet = (Vec<(u64, usize, u8, bool)>, Vec<(super::Key, usize, Vec<u8>)>);
+type ChannelPatchSet = (
+    Vec<(u64, usize, u8, bool)>,
+    Vec<(super::Key, usize, Vec<u8>)>,
+);
 
 fn collect_channel_patches(
     file: &ba_blend::Blend<'static>,
@@ -1173,103 +1283,94 @@ fn collect_channel_patches(
         };
 
     let mut process_id = |code: &str, id: ba_blend::Value<'_>| {
-            if code == "NT" {
-                if let Some((action_vals, driver_vals)) =
-                    eval_adt(id, true, false, &mut actions_cache)
-                {
-                    for values in [action_vals, driver_vals] {
-                        for ((path, index), value) in values {
-                            if let Some(patch) =
-                                node_socket_patch(id.old(), id, &path, index, value, endian)
-                            {
-                                patches.push(patch);
-                            }
-                        }
-                    }
-                }
-                return;
-            }
-            let sample_action = code != "OB"
-                || ba_anim::action::anim_data(id).is_some_and(|data| {
-                    keys_visibility(file, &data, preloaded_actions.map(|(a, _)| a))
-                });
-            if let Some((action_vals, driver_vals)) =
-                eval_adt(id, sample_action, code == "OB", &mut actions_cache)
-            {
-                let embedded_tree = matches!(code, "MA" | "WO" | "LA")
-                    .then(|| id.follow("nodetree").filter(|t| t.ty() == "bNodeTree"))
-                    .flatten();
-                for values in [action_vals, driver_vals] {
-                    for ((path, index), value) in values {
-                        if code == "OB"
-                            && let Some(bit) = visibility_bit(&path)
-                        {
-                            flags.extend(visibility_patch(id, bit, value, endian));
-                            continue;
-                        }
-                        if code == "CA" && path == "dof.use_dof" {
-                            flags.extend(field_bit_patch(id, "dof.flag", 1, value, endian));
-                            continue;
-                        }
-                        if let Some(tree) = embedded_tree
-                            && let Some(patch) =
-                                node_socket_patch(id.old(), tree, &path, index, value, endian)
-                        {
-                            patches.push(patch);
-                            continue;
-                        }
-                        let Some(field) = channel_field(id, &path, index) else {
-                            continue;
-                        };
-                        let Some(slot) = id.field(field.0).and_then(|v| v.at(field.1)) else {
-                            continue;
-                        };
-                        let [min, max] = field.2;
-                        if slot.bytes().len() == 4 && slot.ty() == "float" && value.is_finite() {
-                            let bytes = float_bytes(value.clamp(min, max), endian);
-                            if slot.bytes() != bytes.as_slice() {
-                                patches.push((
-                                    super::Key::id(id.old()),
-                                    slot.offset(),
-                                    bytes.to_vec(),
-                                ));
-                            }
-                        } else if value.is_finite()
-                            && matches!(
-                                slot.ty(),
-                                "int" | "short" | "ushort" | "char" | "uchar" | "bool"
-                            )
-                            && let Some(bytes) = int_bytes(
-                                value.clamp(min, max).round() as i32,
-                                slot.bytes().len(),
-                                endian,
-                            )
-                            && slot.bytes() != bytes.as_slice()
-                        {
-                            patches.push((
-                                super::Key::id(id.old()),
-                                slot.offset(),
-                                bytes,
-                            ));
-                        }
-                    }
-                }
-            }
-            if matches!(code, "MA" | "WO" | "LA")
-                && let Some(tree) = id.follow("nodetree").filter(|t| t.ty() == "bNodeTree")
-                && let Some((action_vals, driver_vals)) =
-                    eval_adt(tree, true, false, &mut actions_cache)
+        if code == "NT" {
+            if let Some((action_vals, driver_vals)) = eval_adt(id, true, false, &mut actions_cache)
             {
                 for values in [action_vals, driver_vals] {
                     for ((path, index), value) in values {
                         if let Some(patch) =
-                            node_socket_patch(id.old(), tree, &path, index, value, endian)
+                            node_socket_patch(id.old(), id, &path, index, value, endian)
                         {
                             patches.push(patch);
                         }
                     }
                 }
             }
+            return;
+        }
+        let sample_action = code != "OB"
+            || ba_anim::action::anim_data(id).is_some_and(|data| {
+                keys_visibility(file, &data, preloaded_actions.map(|(a, _)| a))
+            });
+        if let Some((action_vals, driver_vals)) =
+            eval_adt(id, sample_action, code == "OB", &mut actions_cache)
+        {
+            let embedded_tree = matches!(code, "MA" | "WO" | "LA")
+                .then(|| id.follow("nodetree").filter(|t| t.ty() == "bNodeTree"))
+                .flatten();
+            for values in [action_vals, driver_vals] {
+                for ((path, index), value) in values {
+                    if code == "OB"
+                        && let Some(bit) = visibility_bit(&path)
+                    {
+                        flags.extend(visibility_patch(id, bit, value, endian));
+                        continue;
+                    }
+                    if code == "CA" && path == "dof.use_dof" {
+                        flags.extend(field_bit_patch(id, "dof.flag", 1, value, endian));
+                        continue;
+                    }
+                    if let Some(tree) = embedded_tree
+                        && let Some(patch) =
+                            node_socket_patch(id.old(), tree, &path, index, value, endian)
+                    {
+                        patches.push(patch);
+                        continue;
+                    }
+                    let Some(field) = channel_field(id, &path, index) else {
+                        continue;
+                    };
+                    let Some(slot) = id.field(field.0).and_then(|v| v.at(field.1)) else {
+                        continue;
+                    };
+                    let [min, max] = field.2;
+                    if slot.bytes().len() == 4 && slot.ty() == "float" && value.is_finite() {
+                        let bytes = float_bytes(value.clamp(min, max), endian);
+                        if slot.bytes() != bytes.as_slice() {
+                            patches.push((super::Key::id(id.old()), slot.offset(), bytes.to_vec()));
+                        }
+                    } else if value.is_finite()
+                        && matches!(
+                            slot.ty(),
+                            "int" | "short" | "ushort" | "char" | "uchar" | "bool"
+                        )
+                        && let Some(bytes) = int_bytes(
+                            value.clamp(min, max).round() as i32,
+                            slot.bytes().len(),
+                            endian,
+                        )
+                        && slot.bytes() != bytes.as_slice()
+                    {
+                        patches.push((super::Key::id(id.old()), slot.offset(), bytes));
+                    }
+                }
+            }
+        }
+        if matches!(code, "MA" | "WO" | "LA")
+            && let Some(tree) = id.follow("nodetree").filter(|t| t.ty() == "bNodeTree")
+            && let Some((action_vals, driver_vals)) =
+                eval_adt(tree, true, false, &mut actions_cache)
+        {
+            for values in [action_vals, driver_vals] {
+                for ((path, index), value) in values {
+                    if let Some(patch) =
+                        node_socket_patch(id.old(), tree, &path, index, value, endian)
+                    {
+                        patches.push(patch);
+                    }
+                }
+            }
+        }
     };
     if let Some(owners) = adt_owners {
         for &(pair, old) in owners {

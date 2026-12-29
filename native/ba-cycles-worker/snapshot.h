@@ -53,6 +53,12 @@ struct ParticlePointCloudAsset {
   uint32_t points = 0;
   Bytes body;
 };
+struct NativePointCloudAsset {
+  Id entity{}, material{};
+  Hash hash{};
+  uint32_t flags = 0, points = 0;
+  Bytes body;
+};
 using Directory = std::map<Id, Hash>;
 static Directory directory(Store &store, Hash h, bool assets = false)
 {
@@ -251,6 +257,89 @@ static void read_attribute_v2(ExtraAttributesById &attributes, Hash hash, Reader
                                            bool(corners), r.bytes});
 }
 
+static uint64_t checked_mul(uint64_t a, uint64_t b, const char *why)
+{
+  require(a == 0 || b <= UINT64_MAX / a, why);
+  return a * b;
+}
+
+static Bytes take_floats(Reader &r, uint64_t floats, const char *why)
+{
+  const uint64_t bytes = checked_mul(floats, 4, why);
+  require(bytes <= r.bytes.size(), why);
+  return r.take(size_t(bytes));
+}
+
+static NamedAttribute read_named_attribute(Reader &r, uint32_t count, const char *why)
+{
+  const auto name = r.text();
+  require(!name.empty(), why);
+  const auto components = r.u32();
+  require(components == 1 || components == 3 || components == 4, why);
+  return NamedAttribute{name, components,
+                        take_floats(r, checked_mul(count, components, why), why)};
+}
+
+static NativePointCloudAsset parse_native_pointcloud(Hash hash, Bytes data)
+{
+  Reader r{data.subspan(8)};
+  NativePointCloudAsset asset;
+  asset.hash = hash;
+  asset.entity = r.id();
+  asset.material = r.id();
+  asset.flags = r.u32();
+  asset.points = r.u32();
+  require(!(asset.flags & ~3u), "unsupported native pointcloud flags");
+  require(asset.points && asset.points <= INT32_MAX, "invalid native pointcloud count");
+  asset.body = r.bytes;
+  Reader scan{r.bytes};
+  const uint64_t count = asset.points;
+  take_floats(scan, checked_mul(count, 4, "native pointcloud size overflow"),
+              "truncated native pointcloud points");
+  if (asset.flags & 2)
+    take_floats(scan, count, "truncated native pointcloud random");
+  const auto attributes = scan.u32();
+  for (uint32_t i = 0; i < attributes; ++i)
+    read_named_attribute(scan, uint32_t(count), "invalid native pointcloud attribute");
+  scan.end();
+  return asset;
+}
+
+static InstanceCloudAsset parse_instance_cloud(Hash hash, Bytes data)
+{
+  Reader r{data.subspan(8)};
+  InstanceCloudAsset asset;
+  asset.hash = hash;
+  asset.entity = r.id();
+  asset.geometry = r.id();
+  asset.flags = r.u32();
+  asset.count = r.u32();
+  require(!(asset.flags & ~0xFu), "unsupported instance cloud flags");
+  require(asset.count && asset.count <= INT32_MAX, "invalid instance cloud count");
+  const uint64_t count = asset.count;
+  asset.transforms = take_floats(r, checked_mul(count, 12, "instance cloud size overflow"),
+                                 "truncated instance transforms");
+  if (asset.flags & 1) {
+    const uint64_t bytes = checked_mul(count, 4, "instance cloud size overflow");
+    require(bytes <= r.bytes.size(), "truncated instance random ids");
+    asset.random_ids = r.take(size_t(bytes));
+  }
+  if (asset.flags & 2)
+    asset.colors = take_floats(r, checked_mul(count, 4, "instance cloud size overflow"),
+                               "truncated instance colors");
+  if (asset.flags & 4)
+    asset.velocities = take_floats(r, checked_mul(count, 3, "instance cloud size overflow"),
+                                   "truncated instance velocities");
+  if (asset.flags & 8) {
+    const auto attributes = r.u32();
+    for (uint32_t i = 0; i < attributes; ++i)
+      asset.attributes.push_back(
+          read_named_attribute(r, uint32_t(count), "invalid instance cloud attribute"));
+  }
+  r.end();
+  return asset;
+}
+
 struct Entities {
   std::map<Id, Instance> standalone;
   std::map<Id, std::map<Id, Instance>> meshes;
@@ -389,6 +478,26 @@ struct Sync {
     bool has_object = false, active = false;
   };
   std::map<Id, ParticlePointCloud> particle_pointclouds;
+  struct NativePointCloud {
+    Hash hash{};
+    Id entity{}, material{};
+    ccl::PointCloud *node = nullptr;
+    ccl::Object *object = nullptr;
+    Instance pose{};
+    bool has_object = false, active = false;
+  };
+  std::map<Id, NativePointCloud> native_pointclouds;
+  struct InstanceCloud {
+    Hash hash{};
+    Id geometry{};
+    ccl::Geometry *geom_node = nullptr;
+    Instance parent_pose{};
+    Hash motion_asset{};
+    Shutter shutter{};
+    bool has_pose = false, active = false;
+    std::vector<ccl::Object *> objects;
+  };
+  std::map<Id, InstanceCloud> instance_clouds;
   // Cycles doesn't support shader deletion. Reuse vacated slots.
   std::vector<ccl::Shader *> spare;
   Assets images;
@@ -897,6 +1006,9 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   std::map<Id, StrandAttributes> strand_tables;
   std::map<Id, ParticleHairAsset> particle_hair_assets;
   std::map<Id, ParticlePointCloudAsset> particle_pointcloud_assets;
+  std::map<Id, NativePointCloudAsset> native_pointcloud_assets;
+  std::map<Id, InstanceCloudAsset> instance_cloud_assets;
+  std::set<Id> instance_cloud_prototypes;
   std::map<Id, uint32_t> actor_order;
   for (auto &[id, h] : images) {
     auto data = store.get(h, 13).bytes;
@@ -961,6 +1073,18 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
                   id, ParticlePointCloudAsset{entity, material, h, vis_override, flags, points,
                                               pc.bytes}).second,
               "duplicate particle pointcloud asset");
+      continue;
+    }
+    if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAPCLD02")) {
+      require(native_pointcloud_assets.emplace(id, parse_native_pointcloud(h, data)).second,
+              "duplicate native pointcloud asset");
+      continue;
+    }
+    if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAINST01")) {
+      auto asset = parse_instance_cloud(h, data);
+      instance_cloud_prototypes.insert(asset.geometry);
+      require(instance_cloud_assets.emplace(id, std::move(asset)).second,
+              "duplicate instance cloud asset");
       continue;
     }
     if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BACAM001")) {
@@ -1063,6 +1187,16 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     else
       textures.push_back({h, data, &slot->second});
   }
+  {
+    std::set<Id> entities;
+    for (const auto &[id, asset] : native_pointcloud_assets)
+      require(entities.insert(asset.entity).second, "duplicate native pointcloud entity");
+    entities.clear();
+    for (const auto &[id, asset] : instance_cloud_assets)
+      require(entities.insert(asset.entity).second, "duplicate instance cloud entity");
+    for (const auto &[id, asset] : instance_cloud_assets)
+      require(shapes.contains(asset.geometry), "missing instance prototype geometry");
+  }
   // Paths and destinations are settled before dispatch. Each
   // decoder owns one hash-derived file set and one stable map value.
   auto stage = [&](size_t i) {
@@ -1117,7 +1251,11 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   std::map<Id, Material> materials;
   for (auto &[id, h] : graphs)
     materials.emplace(id, sync.graph(scene, store, h, sync.graphs[id], assets, false, same_assets));
-  require(shapes.size() == objects.meshes.size(), "unbound geometry");
+  for (const auto &[id, h] : shapes)
+    require(objects.meshes.contains(id) || instance_cloud_prototypes.contains(id),
+            "unbound geometry");
+  for (const auto &[id, actors] : objects.meshes)
+    require(shapes.contains(id), "unbound geometry");
   if (imported.has_curves) {
     scene.params.hair_shape = ccl::CurveShapeType(imported.shape);
     scene.params.hair_subdivisions = imported.subdivisions;
@@ -1153,6 +1291,16 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     const auto subtype = r.u32();
     require(subtype >= 1 && subtype <= 3, "unknown geometry subtype");
     auto *previous = shape.node;
+    const auto mesh_users = objects.meshes.find(id);
+    std::map<Id, Instance> prototype_users;
+    const bool has_users = mesh_users != objects.meshes.end() && !mesh_users->second.empty();
+    if (!has_users) {
+      Instance user{};
+      user.transform = Matrix{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+      user.visibility = 63;
+      prototype_users.emplace(Id{}, user);
+    }
+    const auto &users = has_users ? mesh_users->second : prototype_users;
     const StrandKeys *keys = nullptr;
     const StrandAttributes *table = nullptr;
     if (subtype == 1 && !strands.empty()) {
@@ -1185,12 +1333,15 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       // shader, geometry or lease transition. Position-only updates cannot
       // overwrite baked normals. A camera-only edit keeps the resident BLAS.
       if (shape.node && shape.node->transform_applied) {
-        const auto &users = objects.meshes.at(id);
-        const auto previous_actor = sync.objects.find(users.begin()->first);
-        if (scene.params.bvh_type != ccl::BVH_TYPE_STATIC || users.size() != 1 ||
-            previous_actor == sync.objects.end() || previous_actor->second.mesh != id ||
-            previous_actor->second.pose != users.begin()->second || shape.hash != h ||
-            changes.shaders || motions.present() || retime) {
+        bool restore = !has_users;
+        if (!restore) {
+          const auto previous_actor = sync.objects.find(users.begin()->first);
+          restore = scene.params.bvh_type != ccl::BVH_TYPE_STATIC || users.size() != 1 ||
+                    previous_actor == sync.objects.end() || previous_actor->second.mesh != id ||
+                    previous_actor->second.pose != users.begin()->second || shape.hash != h ||
+                    changes.shaders || motions.present() || retime;
+        }
+        if (restore) {
           shape.hash = {};
           shape.layout = {};
           changes.structural = true;
@@ -1201,8 +1352,8 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
         shape.layout = {};
       }
       geometry(scene, store, h, r, shutter, materials, shape, changes, attributes,
-               attributes_by_id, objects.meshes.at(id), keys, table, retime,
-               motions.deformation(objects.meshes.at(id)), motion_hash, imported, graphs);
+               attributes_by_id, users, keys, table, retime, motions.deformation(users),
+               motion_hash, imported, graphs);
     } else {
       const bool changed = shape.hash != h;
       if (subtype == 2) {
@@ -1225,28 +1376,102 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       shape.hash = h;
       changes.meshes += changed;
     }
-    for (const auto &[key, pose] : objects.meshes.at(id)) {
-      active.insert(key);
-      auto &obj = sync.objects[key];
-      if (!obj.node || obj.mesh != id || obj.pose != pose || previous != shape.node) {
-        changes.structural |= !obj.node || obj.mesh != id || obj.pose.visibility != pose.visibility;
-        changes.structural |= obj.pose.rays != pose.rays;
-        obj = {pose, sync_instance(scene, shape.node, pose, obj.node), id};
-        apply_rays(scene, obj.node, pose.rays, false);
-        ++changes.objects;
+    if (has_users) {
+      for (const auto &[key, pose] : mesh_users->second) {
+        active.insert(key);
+        auto &obj = sync.objects[key];
+        if (!obj.node || obj.mesh != id || obj.pose != pose || previous != shape.node) {
+          changes.structural |= !obj.node || obj.mesh != id || obj.pose.visibility != pose.visibility;
+          changes.structural |= obj.pose.rays != pose.rays;
+          obj = {pose, sync_instance(scene, shape.node, pose, obj.node), id};
+          apply_rays(scene, obj.node, pose.rays, false);
+          ++changes.objects;
+        }
+        if (auto *sample = motions.match(pose); sample && sample->transform && pose.motion == Hash{})
+          sync_asset_motion(scene, obj.node, sample->times, sample->transforms, shutter);
+        else
+          sync_motion(scene, obj.node, store, pose.motion, shutter);
       }
-      if (auto *sample = motions.match(pose); sample && sample->transform && pose.motion == Hash{})
-        sync_asset_motion(scene, obj.node, sample->times, sample->transforms, shutter);
-      else
-        sync_motion(scene, obj.node, store, pose.motion, shutter);
     }
   }
-  std::erase_if(sync.objects, [&](const auto &item) {
-    if (active.contains(item.first))
+  std::set<Id> consumed_standalone;
+  auto find_entity = [&](Id entity, Instance &pose) {
+    if (auto it = objects.standalone.find(entity); it != objects.standalone.end()) {
+      pose = it->second;
+      consumed_standalone.insert(entity);
+      return true;
+    }
+    for (const auto &[geometry_id, actors] : objects.meshes) {
+      if (auto it = actors.find(entity); it != actors.end()) {
+        pose = it->second;
+        return true;
+      }
+    }
+    return false;
+  };
+  for (auto &[entity_id, slot] : sync.instance_clouds)
+    slot.active = false;
+  for (const auto &[asset_id, asset] : instance_cloud_assets) {
+    auto &slot = sync.instance_clouds[asset.entity];
+    require(!slot.active, "duplicate instance cloud entity");
+    slot.active = true;
+    const auto shape = sync.shapes.find(asset.geometry);
+    require(shape != sync.shapes.end() && shape->second.node != nullptr,
+            "missing instance prototype geometry");
+    auto *geometry = shape->second.node;
+    Instance pose{};
+    const bool found = find_entity(asset.entity, pose);
+    if (!found || pose.visibility == 0) {
+      if (!slot.objects.empty()) {
+        remove_objects(scene,
+                       std::span<ccl::Object *const>(slot.objects.data(), slot.objects.size()));
+        changes.structural = true;
+        changes.objects += uint32_t(slot.objects.size());
+        slot.objects.clear();
+      }
+      slot.has_pose = false;
+      continue;
+    }
+    const MotionAssetRecord *sample = motions.match(pose);
+    const bool use_asset_motion = sample && sample->transform && pose.motion == Hash{};
+    const Hash cloud_motion = use_asset_motion ? motion_hash : Hash{};
+    const std::vector<float> *asset_times = use_asset_motion ? &sample->times : nullptr;
+    const std::vector<Matrix> *asset_transforms =
+        use_asset_motion ? &sample->transforms : nullptr;
+    const bool geometry_changed =
+        slot.geometry != asset.geometry || slot.geom_node != geometry;
+    const bool rebuild = slot.objects.empty() || !slot.has_pose || slot.hash != asset.hash ||
+                         geometry_changed;
+    const bool pose_changed = !slot.has_pose || slot.parent_pose != pose;
+    const bool motion_source_changed =
+        slot.motion_asset != cloud_motion || !(slot.shutter == shutter);
+    if (!rebuild && !pose_changed && !motion_source_changed)
+      continue;
+    const bool motion_changed =
+        rebuild || motion_source_changed || slot.parent_pose.motion != pose.motion ||
+        slot.parent_pose.transform != pose.transform;
+    InstanceCloudChanges delta;
+    sync_instance_cloud(scene, store, asset, geometry, pose, slot.parent_pose, asset_times,
+                        asset_transforms, shutter, rebuild, motion_changed, slot.objects, delta);
+    changes.structural |= delta.structural;
+    changes.objects += delta.added + delta.removed + delta.updated;
+    slot.hash = asset.hash;
+    slot.geometry = asset.geometry;
+    slot.geom_node = geometry;
+    slot.parent_pose = pose;
+    slot.motion_asset = cloud_motion;
+    slot.shutter = shutter;
+    slot.has_pose = true;
+  }
+  std::erase_if(sync.instance_clouds, [&](const auto &item) {
+    if (item.second.active)
       return false;
-    remove_object(scene, item.second.node);
-    changes.structural = true;
-    ++changes.objects;
+    if (!item.second.objects.empty()) {
+      remove_objects(scene, std::span<ccl::Object *const>(item.second.objects.data(),
+                                                         item.second.objects.size()));
+      changes.structural = true;
+      changes.objects += uint32_t(item.second.objects.size());
+    }
     return true;
   });
   for (auto *node : retired)
@@ -1389,6 +1614,69 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     ++changes.objects;
     return true;
   });
+
+  for (auto &entry : sync.native_pointclouds)
+    entry.second.active = false;
+  for (const auto &[asset_id, asset] : native_pointcloud_assets) {
+    auto &slot = sync.native_pointclouds[asset.entity];
+    require(!slot.active, "duplicate native pointcloud entity");
+    slot.active = true;
+    const bool rebuild = !slot.node || slot.hash != asset.hash || slot.entity != asset.entity ||
+                         slot.material != asset.material;
+    const bool shader_changed = !slot.node || changes.shaders || slot.material != asset.material;
+    if (rebuild || shader_changed) {
+      auto mat = materials.find(asset.material);
+      require(mat != materials.end(), "missing native pointcloud material");
+      Reader r{asset.body};
+      sync_native_pointcloud(scene, r, slot.node, mat->second.shader, rebuild, shader_changed,
+                             asset.flags, asset.points);
+      slot.hash = asset.hash;
+      slot.entity = asset.entity;
+      slot.material = asset.material;
+      ++changes.meshes;
+    }
+    Instance pose{};
+    if (find_entity(asset.entity, pose)) {
+      Instance pc_pose = pose;
+      if (asset.flags & 1) {
+        pc_pose.transform = Matrix{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+        pc_pose.motion = Hash{};
+      }
+      if (!slot.has_object || !slot.object || slot.pose != pc_pose) {
+        changes.structural |= !slot.has_object || slot.pose.visibility != pc_pose.visibility ||
+                              slot.pose.rays != pc_pose.rays;
+        slot.object = sync_instance(scene, slot.node, pc_pose, slot.object);
+        apply_rays(scene, slot.object, pc_pose.rays, false);
+        slot.pose = pc_pose;
+        slot.has_object = true;
+        ++changes.objects;
+      }
+      if (auto *sample = motions.match(pose);
+          sample && sample->transform && pose.motion == Hash{} && !(asset.flags & 1))
+        sync_asset_motion(scene, slot.object, sample->times, sample->transforms, shutter);
+      else
+        sync_motion(scene, slot.object, store, pc_pose.motion, shutter);
+    } else if (slot.has_object) {
+      remove_object(scene, slot.object);
+      slot.object = nullptr;
+      slot.has_object = false;
+      changes.structural = true;
+      ++changes.objects;
+    }
+  }
+  std::erase_if(sync.native_pointclouds, [&](const auto &item) {
+    if (item.second.active)
+      return false;
+    if (item.second.object)
+      remove_object(scene, item.second.object);
+    if (item.second.node)
+      remove_geometry(scene, item.second.node);
+    changes.structural = true;
+    ++changes.objects;
+    return true;
+  });
+  for (const auto &id : consumed_standalone)
+    objects.standalone.erase(id);
 
   auto actor = [&](Id id) {
     auto entry = objects.standalone.extract(id);
@@ -1566,6 +1854,13 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
                      std::pair{it != actor_order.end() ? it->second : kUnranked, hair_sub++});
       }
     }
+    for (const auto &[entity_id, slot] : sync.instance_clouds) {
+      auto it = actor_order.find(entity_id);
+      const auto base = it != actor_order.end() ? it->second : kUnranked;
+      for (ccl::Object *object : slot.objects)
+        if (object)
+          rank.emplace(object, std::pair{base, hair_sub++});
+    }
     for (const auto &[id, slot] : sync.lights) {
       if (slot.node) {
         auto it = actor_order.find(id);
@@ -1579,20 +1874,23 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       auto it = rank.find(obj);
       return it != rank.end() ? it->second : std::pair{kUnranked, 0u};
     };
+    const size_t n = scene.objects.size();
+    std::vector<std::pair<uint32_t, uint32_t>> keys(n);
+    for (size_t i = 0; i < n; ++i)
+      keys[i] = key_of(scene.objects[i]);
     bool sorted = true;
-    for (size_t i = 1; i < scene.objects.size(); ++i) {
-      if (key_of(scene.objects[i]) < key_of(scene.objects[i - 1])) {
+    for (size_t i = 1; i < n; ++i) {
+      if (keys[i] < keys[i - 1]) {
         sorted = false;
         break;
       }
     }
     if (!sorted) {
-      const size_t n = scene.objects.size();
       std::vector<size_t> perm(n);
       for (size_t i = 0; i < n; ++i)
         perm[i] = i;
       std::stable_sort(perm.begin(), perm.end(), [&](size_t a, size_t b) {
-        return key_of(scene.objects[a]) < key_of(scene.objects[b]);
+        return keys[a] < keys[b];
       });
       std::vector<ccl::unique_ptr<ccl::Object>> owned(n);
       for (size_t i = 0; i < n; ++i)

@@ -2759,6 +2759,16 @@ typedef struct BaHostApi {
                               const char *subtarget_opt, uint32_t pole_target,
                               const char *pole_subtarget_opt, float pole_angle, uint32_t chain_len,
                               uint32_t iterations);
+  BaStatus (*scene_instances)(BaScene scene, const char *name, uint32_t prototype,
+                              const float *transforms, size_t count, uint32_t *out_id);
+  BaStatus (*scene_instances_trs)(BaScene scene, const char *name, uint32_t prototype,
+                                  const float *positions, const float *rotations, uint32_t rot_mode,
+                                  const float *scales, uint32_t scale_stride, size_t count,
+                                  uint32_t *out_id);
+  BaStatus (*scene_point_cloud)(BaScene scene, const char *name, const float *positions,
+                                const float *radii, size_t count, uint32_t *out_id);
+  BaStatus (*object_set_instance_ids)(BaScene scene, uint32_t object, const uint32_t *ids,
+                                      size_t count);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */
@@ -2800,6 +2810,25 @@ BaStatus ba_armature_add_ik(BaScene scene, uint32_t object, const char *bone, ui
                             const char *subtarget_opt, uint32_t pole_target,
                             const char *pole_subtarget_opt, float pole_angle, uint32_t chain_len,
                             uint32_t iterations);
+
+/* Bulk mesh instance cloud: N local-space row-major 3x4 affine transforms
+ * referencing a prototype mesh object; the cloud owns one entity transform,
+ * visibility, motion and rays while all instances share its prototype BLAS.
+ * rotations is null or rot_mode 0 XYZ Euler radians (3*N) / 1 xyzw quats
+ * (4*N); scales is null or scale_stride 1 uniform (N) / 3 xyz (3*N). */
+BaStatus ba_scene_instances(BaScene scene, const char *name, uint32_t prototype,
+                            const float *transforms, size_t count, uint32_t *out_id);
+BaStatus ba_scene_instances_trs(BaScene scene, const char *name, uint32_t prototype,
+                                const float *positions, const float *rotations, uint32_t rot_mode,
+                                const float *scales, uint32_t scale_stride, size_t count,
+                                uint32_t *out_id);
+/* Native point cloud with xyz triples, non-negative radii, and point attributes
+ * supplied by ba_mesh_set_attribute (point domain). */
+BaStatus ba_scene_point_cloud(BaScene scene, const char *name, const float *positions,
+                              const float *radii, size_t count, uint32_t *out_id);
+/* Per-instance random ids for an instance cloud object. */
+BaStatus ba_object_set_instance_ids(BaScene scene, uint32_t object, const uint32_t *ids,
+                                    size_t count);
 
 const BaHostApi *ba_host_api(void);
 typedef int32_t (*BaBloodEntryFn)(const BaHostApi *api, BaScene scene);

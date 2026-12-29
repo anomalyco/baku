@@ -1337,3 +1337,22 @@ BA_HIDDEN BaStatus ba_armature_add_ik(BaScene scene, uint32_t object, const char
                                                    pole_target, pole_subtarget_opt, pole_angle, chain_len,
                                                    iterations);
 }
+BA_HIDDEN BaStatus ba_scene_instances(BaScene scene, const char *name, uint32_t prototype,
+                                      const float *transforms, size_t count, uint32_t *out_id) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_instances(scene, name, prototype, transforms, count, out_id);
+}
+BA_HIDDEN BaStatus ba_scene_instances_trs(BaScene scene, const char *name, uint32_t prototype,
+                                          const float *positions, const float *rotations, uint32_t rot_mode,
+                                          const float *scales, uint32_t scale_stride, size_t count,
+                                          uint32_t *out_id) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_instances_trs(scene, name, prototype, positions, rotations,
+                                                       rot_mode, scales, scale_stride, count, out_id);
+}
+BA_HIDDEN BaStatus ba_scene_point_cloud(BaScene scene, const char *name, const float *positions,
+                                        const float *radii, size_t count, uint32_t *out_id) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_point_cloud(scene, name, positions, radii, count, out_id);
+}
+BA_HIDDEN BaStatus ba_object_set_instance_ids(BaScene scene, uint32_t object, const uint32_t *ids,
+                                              size_t count) {
+  BA_REQ_API(); return BA_TLS_HOST->object_set_instance_ids(scene, object, ids, count);
+}

@@ -350,6 +350,15 @@ pub unsafe extern "C" fn ba_mesh_set_attribute(
                 .ok_or_else(|| invalid("attribute overflow"))?;
             let data = unsafe { slice(data, len)? };
             crate::engine::with_engine(scene, |ctx| {
+                let object = ctx.resolve_object(id)?;
+                if crate::engine::object_kind_code(ctx.engine, object) == BA_OBJ_POINTCLOUD {
+                    if domain != 0 {
+                        return Err(invalid("point cloud attributes require point domain"));
+                    }
+                    return crate::engine::pointcloud_ops::set_attribute(
+                        ctx, id, &name, components, data,
+                    );
+                }
                 crate::engine::mesh_ops::set_attribute(
                     ctx, id, &name, domain, components, data,
                 )
@@ -930,6 +939,193 @@ pub extern "C" fn ba_scene_curves_shape(scene: u64, shape: u32, subdivisions: u3
         check()?;
         d.film.objects.curve_shape = Some([shape as u8, subdivisions as u8]);
         Ok(())
+    })
+}
+
+/// # Safety
+/// transforms has 12 * count finite row-major 3x4 affine floats; name is a C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_instances(
+    scene: u64,
+    name: *const c_char,
+    prototype: u32,
+    transforms: *const f32,
+    count: usize,
+    out: *mut u32,
+) -> BaStatus {
+    boundary(|| {
+        let out = pointer(out)?;
+        if !crate::engine::is_engine_scene(scene) {
+            return Err(engine("ba_scene_instances requires an engine-backed scene"));
+        }
+        if count > i32::MAX as usize {
+            return Err(invalid("instance count exceeds limit"));
+        }
+        let len = count
+            .checked_mul(12)
+            .ok_or_else(|| invalid("instance transform overflow"))?;
+        let flat = unsafe { slice(transforms, len)? };
+        if flat.iter().any(|value| !value.is_finite()) {
+            return Err(invalid("instance transforms must be finite"));
+        }
+        let blocks = flat.as_chunks::<12>().0;
+        let name = unsafe { text(name)? };
+        let id = crate::engine::with_engine(scene, |ctx| {
+            crate::engine::pointcloud_ops::create_instances(ctx, &name, prototype, blocks)
+        })?;
+        unsafe { out.write(id) };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// positions has 3 * count finite floats; rotations and scales are null or as
+/// documented in include/baku.h; name is a C string.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_instances_trs(
+    scene: u64,
+    name: *const c_char,
+    prototype: u32,
+    positions: *const f32,
+    rotations: *const f32,
+    rot_mode: u32,
+    scales: *const f32,
+    scale_stride: u32,
+    count: usize,
+    out: *mut u32,
+) -> BaStatus {
+    boundary(|| {
+        let out = pointer(out)?;
+        if !crate::engine::is_engine_scene(scene) {
+            return Err(engine("ba_scene_instances_trs requires an engine-backed scene"));
+        }
+        if rot_mode > 1 {
+            return Err(invalid(
+                "rotation mode must be 0 (XYZ Euler) or 1 (quaternion)",
+            ));
+        }
+        if !matches!(scale_stride, 0 | 1 | 3) {
+            return Err(invalid("scale stride must be 0, 1 or 3"));
+        }
+        if count > i32::MAX as usize {
+            return Err(invalid("instance count exceeds limit"));
+        }
+        let position_len = count
+            .checked_mul(3)
+            .ok_or_else(|| invalid("instance position overflow"))?;
+        let positions = unsafe { slice(positions, position_len)? };
+        if positions.iter().any(|value| !value.is_finite()) {
+            return Err(invalid("instance positions must be finite"));
+        }
+        let positions = positions.as_chunks::<3>().0;
+        let rotations: &[f32] = if rotations.is_null() {
+            &[]
+        } else {
+            let width = if rot_mode == 0 { 3 } else { 4 };
+            let rotation_len = count
+                .checked_mul(width)
+                .ok_or_else(|| invalid("instance rotation overflow"))?;
+            let values = unsafe { slice(rotations, rotation_len)? };
+            if values.iter().any(|value| !value.is_finite()) {
+                return Err(invalid("instance rotations must be finite"));
+            }
+            values
+        };
+        let scales: &[f32] = if scales.is_null() || scale_stride == 0 {
+            &[]
+        } else {
+            let scale_len = count
+                .checked_mul(scale_stride as usize)
+                .ok_or_else(|| invalid("instance scale overflow"))?;
+            let values = unsafe { slice(scales, scale_len)? };
+            if values.iter().any(|value| !value.is_finite()) {
+                return Err(invalid("instance scales must be finite"));
+            }
+            values
+        };
+        let name = unsafe { text(name)? };
+        let transforms = crate::engine::pointcloud_ops::compose_transforms(
+            positions,
+            rotations,
+            rot_mode,
+            scales,
+            scale_stride,
+        )?;
+        let id = crate::engine::with_engine(scene, |ctx| {
+            crate::engine::pointcloud_ops::create_instances(ctx, &name, prototype, &transforms)
+        })?;
+        unsafe { out.write(id) };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// positions has 3 * count finite floats and radii has count finite non-negative
+/// floats; name is a C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_point_cloud(
+    scene: u64,
+    name: *const c_char,
+    positions: *const f32,
+    radii: *const f32,
+    count: usize,
+    out: *mut u32,
+) -> BaStatus {
+    boundary(|| {
+        let out = pointer(out)?;
+        if !crate::engine::is_engine_scene(scene) {
+            return Err(engine("ba_scene_point_cloud requires an engine-backed scene"));
+        }
+        if count > i32::MAX as usize {
+            return Err(invalid("point cloud count exceeds limit"));
+        }
+        let position_len = count
+            .checked_mul(3)
+            .ok_or_else(|| invalid("point cloud position overflow"))?;
+        let positions = unsafe { slice(positions, position_len)? };
+        if positions.iter().any(|value| !value.is_finite()) {
+            return Err(invalid("point positions must be finite"));
+        }
+        let positions = positions.as_chunks::<3>().0;
+        let radii = unsafe { slice(radii, count)? };
+        if radii
+            .iter()
+            .any(|value| !value.is_finite() || *value < 0.0)
+        {
+            return Err(invalid("point radii must be finite and non-negative"));
+        }
+        let name = unsafe { text(name)? };
+        let id = crate::engine::with_engine(scene, |ctx| {
+            crate::engine::pointcloud_ops::create_point_cloud(ctx, &name, positions, radii)
+        })?;
+        unsafe { out.write(id) };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// ids has count random id values; object is an instance cloud object id.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_object_set_instance_ids(
+    scene: u64,
+    object: u32,
+    ids: *const u32,
+    count: usize,
+) -> BaStatus {
+    boundary(|| {
+        if !crate::engine::is_engine_scene(scene) {
+            return Err(engine(
+                "ba_object_set_instance_ids requires an engine-backed scene",
+            ));
+        }
+        if count > i32::MAX as usize {
+            return Err(invalid("instance id count exceeds limit"));
+        }
+        let ids = unsafe { slice(ids, count)? };
+        crate::engine::with_engine(scene, |ctx| {
+            crate::engine::pointcloud_ops::set_instance_ids(ctx, object, ids)
+        })
     })
 }
 

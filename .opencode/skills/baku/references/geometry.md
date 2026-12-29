@@ -17,3 +17,28 @@ let gap = baku.clearance(ring,lip)?
 ```
 
 `.on(parent)?` makes placement local. `.key_loc(frame,x,y,z)?` and `.key_rot(…)?` override static channels. Use `s.frame(f)?` before measuring. Clearance is signed world **bounding-box** separation in metres: positive gap, zero contact, negative overlap. Overlapping boxes do not prove mesh penetration, especially around bores. Confirm with a low side view.
+
+## Bulk instances and point clouds
+
+Instance clouds draw many transformed copies of one prototype mesh through a shared geometry/BLAS, with one owning object transform, visibility and animation:
+
+- `Scene.instances(s: Scene, name: str, prototype: Obj, transforms: [f32]) -> Obj` builds from packed row-major 3x4 affine transforms (12 floats each: row0, row1, row2 with translation in the last column).
+- `Obj.instances(o: Obj, name: str, transforms: [f32]) -> Obj` builds directly around prototype `o`; `Obj.instances_at(o: Obj, name: str, positions: [f32]) -> Obj` places at packed xyz with identity rotation and unit scale.
+- `Obj.instances_trs(o: Obj, name: str, positions: [f32], rotations: [f32], scales: [f32]) -> Obj` takes packed xyz positions, optional XYZ Euler radians (empty or `3*N`), and optional scales (empty, `N` uniform, or `3*N` xyz).
+- `Obj.instances_quat(o: Obj, name: str, positions: [f32], quats: [f32], scales: [f32]) -> Obj` is the same with optional xyzw quaternions (empty or `4*N`).
+- `Obj.instance_ids(o: Obj, ids: [u32]) -> Obj`, `Obj.instance_colors(o: Obj, rgba: [f32]) -> Obj` and `Obj.instance_velocities(o: Obj, velocities: [f32]) -> Obj` attach per-instance random ids (`u32`), linear RGBA (4 floats) and local-space velocity (3 floats); `o.attribute("weight", .Point, 1u32, values)?` adds any extra per-instance float attribute.
+- `Scene.point_cloud(s: Scene, name: str, positions: [f32], radii: [f32]) -> Obj` builds a native point cloud from packed xyz and one non-negative radius per point. Set its material with `cloud.mat(mat)?`, then attach `cloud.attribute("color", .Point, 4u32, rgba)?`, `cloud.attribute("random", .Point, 1u32, values)?` or any custom point attribute.
+
+All use `needs { Baku } fails { BaError }` and return `Obj` for chaining.
+
+```blood
+let post = s.cylinder("Post",0.08,2.4,16)?.at(0.0,0.0,1.2)?
+let cloud = post.instances_trs("Posts",[0.0,0.0,0.0, 2.0,0.0,0.0],[0.0,0.0,0.0, 0.0,0.0,1.5708],[1.0,0.75])?
+let _ = cloud.instance_ids([11u32,22u32])?
+let _ = cloud.instance_colors([1.0,0.2,0.1,1.0, 0.1,0.4,1.0,1.0])?
+let dust_mat = s.material("Dust",baku.Pbr { base_color: [0.8,0.8,0.8] })?
+let dust = s.point_cloud("Dust",[0.0,0.0,0.5, 0.2,0.1,0.6],[0.05,0.02])?
+let _ = dust.mat(dust_mat)?
+let _ = dust.attribute("color",.Point,4u32,[1.0,0.8,0.4,1.0, 0.5,0.7,1.0,0.8])?
+let _ = dust.attribute("random",.Point,1u32,[0.25,0.75])?
+```

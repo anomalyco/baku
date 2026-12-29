@@ -14,13 +14,14 @@ mod grease_pencil;
 pub use grease_pencil::{GpCacheStats, cache_stats as gp_cache_stats};
 mod groups;
 mod image;
-pub use image::texture;
 pub use geometry::smooth_by_angle;
+pub use image::texture;
 pub(crate) use surface::light_settings::check_links as check_light_links;
 pub use surface::{add_medium, add_smoke, add_smoke_ex, material_graph};
 mod modifiers;
 mod operations;
 pub mod osl;
+pub(crate) mod pointcloud_instances;
 mod ramp;
 mod rigs;
 mod shapes;
@@ -538,7 +539,6 @@ fn light(entity: Id, l: &Light, pose: Mat4) -> graph::Light {
     }
 }
 
-
 fn lower_light(
     blend: &Blend<'_>,
     entity: Id,
@@ -1053,6 +1053,8 @@ fn is_rebuilt_asset(data: &[u8]) -> bool {
         || is_material_asset(data)
         || data.starts_with(b"BAPHAR01")
         || data.starts_with(b"BAPCLD01")
+        || data.starts_with(b"BAPCLD02")
+        || data.starts_with(b"BAINST01")
         || data.starts_with(b"BAORD001")
 }
 
@@ -1083,14 +1085,11 @@ fn world_is_animated(blend: &Blend<'_>) -> bool {
         .any(|code| blend.ids(code).any(id_or_tree_has_adt))
 }
 
-fn apply_light_settings(
-    blend: &Blend<'_>,
-    scene: &mut Scene,
-    object_id: &impl Fn(u64) -> Id,
-) {
-    scene.assets.0.retain(|_, data| {
-        !data.starts_with(b"BALIT001") && !data.starts_with(b"BALIT002")
-    });
+fn apply_light_settings(blend: &Blend<'_>, scene: &mut Scene, object_id: &impl Fn(u64) -> Id) {
+    scene
+        .assets
+        .0
+        .retain(|_, data| !data.starts_with(b"BALIT001") && !data.starts_with(b"BALIT002"));
     surface::light_settings::sync_with_ids(blend, scene, object_id);
 }
 
@@ -1128,8 +1127,6 @@ fn excluded_scene_data(scene: ba_blend::Value<'_>) -> HashSet<u64> {
     }
     out
 }
-
-
 
 fn scene_frame(blend: &Blend<'_>) -> (i32, f32) {
     let Some(scene) = source_scene(blend) else {
@@ -1466,7 +1463,11 @@ fn hash_id_and_owned_data(
             }
         }
     } else {
-        let skip = blend.header().pointer_size.saturating_mul(2).min(id_payload.len());
+        let skip = blend
+            .header()
+            .pointer_size
+            .saturating_mul(2)
+            .min(id_payload.len());
         hasher.update(&id_payload[skip..]);
     }
     // Hash id.system_properties / id.properties pointer presence on ID header too
@@ -1497,7 +1498,10 @@ fn material_fingerprints(blend: &Blend<'_>, namespace: Id) -> HashMap<Id, [u8; 3
         let mut hasher = blake3::Hasher::new();
         let mut seen = HashSet::new();
         hash_id_and_owned_data(&mut hasher, blend, material.old(), &mut seen);
-        out.insert(key(namespace, b"MA", material.old()), *hasher.finalize().as_bytes());
+        out.insert(
+            key(namespace, b"MA", material.old()),
+            *hasher.finalize().as_bytes(),
+        );
     }
     out
 }
@@ -1611,10 +1615,7 @@ fn materials_frame_stable(blend: &Blend<'_>) -> bool {
         return false;
     }
     for material in blend.materials() {
-        if material
-            .node_tree()
-            .is_some_and(tree_has_object_tex_coord)
-        {
+        if material.node_tree().is_some_and(tree_has_object_tex_coord) {
             return false;
         }
     }
@@ -2316,9 +2317,7 @@ fn lower_impl(
                     scene.render.camera = id;
                 }
             }
-            ObjectType::Mesh
-                if blend.get(o.data).is_some_and(|v| v.ty() == "Curves") =>
-            {
+            ObjectType::Mesh if blend.get(o.data).is_some_and(|v| v.ty() == "Curves") => {
                 // `nonmesh::collect` omits empty or zero-radius Curves; surface
                 // malformed or overflowing Curves data-blocks loudly instead of
                 // dropping the object silently.
@@ -2327,6 +2326,19 @@ fn lower_impl(
             }
             ObjectType::Light if entity.visibility != 0 && lights.contains_key(&o.data) => {
                 light_objects.push((id, &lights[&o.data]));
+            }
+            ObjectType::PointCloud => {
+                if let Some(geometry) = pointcloud_instances::prepare_instance_cloud(
+                    blend,
+                    namespace,
+                    &mut scene,
+                    &objects,
+                    membership.as_ref(),
+                    &mut bindings,
+                    o,
+                ) {
+                    entity.geometry = geometry;
+                }
             }
             _ => {}
         }
@@ -2557,7 +2569,11 @@ fn lower_impl(
             let locked_owner = pending
                 .iter()
                 .filter_map(|(_, _, owner, _, _)| *owner)
-                .find(|o| blend.get(o.old).is_some_and(|v| v.int("shapeflag") & 1 != 0))
+                .find(|o| {
+                    blend
+                        .get(o.old)
+                        .is_some_and(|v| v.int("shapeflag") & 1 != 0)
+                })
                 .map_or(0, |o| o.old);
             match shapes::positions_for_object(blend, locked_owner, &mesh, frame) {
                 Ok(positions) => {
@@ -2792,6 +2808,7 @@ fn lower_impl(
         &mut remaining,
         &nodes_context,
     )?;
+    pointcloud_instances::stage(blend, namespace, &mut scene, &objects)?;
     grease_pencil::stage(
         blend,
         dir,
@@ -3097,11 +3114,8 @@ fn lower_cached_snapshot(
         let polygons = Arc::clone(&cached.polygons);
         let mut scene_for_build = cached.base_scene.clone();
         scene_for_build.meshes = new_meshes;
-        let snap = build_snapshot_reusing(
-            scene_for_build,
-            prev_snapshot.as_deref(),
-            &reused_mesh_ids,
-        )?;
+        let snap =
+            build_snapshot_reusing(scene_for_build, prev_snapshot.as_deref(), &reused_mesh_ids)?;
         cached.base_scene.resources.adopt_backing(&snap);
         cached.snapshot = Some(Arc::clone(&snap));
         guard.last = Some(Arc::new(cached));
@@ -3118,14 +3132,8 @@ fn lower_cached_snapshot(
         let prev_snap = last.snapshot.clone();
         let all_mesh_ids: HashSet<Id> = last.meshes.keys().copied().collect();
         if last.frame_bits == frame_bits && last.subframe_bits == subframe_bits {
-            let refreshed = refresh_scene(
-                blend,
-                &last.base_scene,
-                dir,
-                namespace,
-                document_id,
-                false,
-            )?;
+            let refreshed =
+                refresh_scene(blend, &last.base_scene, dir, namespace, document_id, false)?;
             let warnings = last.warnings.clone();
             let polygons = Arc::clone(&last.polygons);
             let snap = build_snapshot_reusing(refreshed, prev_snap.as_deref(), &all_mesh_ids)?;
@@ -3142,21 +3150,12 @@ fn lower_cached_snapshot(
             let (worlds_hash, skins_hash, linked) =
                 scene_pose(blend, dir, namespace, frame as f32 + subframe);
             if worlds_hash == last.worlds_hash && skins_hash == last.skins_hash && !linked {
-                let refreshed = refresh_scene(
-                    blend,
-                    &last.base_scene,
-                    dir,
-                    namespace,
-                    document_id,
-                    true,
-                )?;
+                let refreshed =
+                    refresh_scene(blend, &last.base_scene, dir, namespace, document_id, true)?;
                 let warnings = last.warnings.clone();
                 let polygons = Arc::clone(&last.polygons);
-                let snap = build_snapshot_reusing(
-                    refreshed.clone(),
-                    prev_snap.as_deref(),
-                    &all_mesh_ids,
-                )?;
+                let snap =
+                    build_snapshot_reusing(refreshed.clone(), prev_snap.as_deref(), &all_mesh_ids)?;
                 drop(last);
                 if let Some(cached) = guard.last.as_mut().and_then(Arc::get_mut) {
                     cached.authored_rev = authored_rev;
@@ -3928,7 +3927,11 @@ pub fn sample_object_world_matrices(
         .collect();
     let mut results: Vec<Option<Vec<Mat4>>> = targets
         .iter()
-        .map(|old| present.contains(old).then(|| Vec::with_capacity(frames.len())))
+        .map(|old| {
+            present
+                .contains(old)
+                .then(|| Vec::with_capacity(frames.len()))
+        })
         .collect();
     if frames.is_empty() || present.is_empty() {
         return results;
@@ -3985,8 +3988,7 @@ pub fn sample_object_world_matrices(
     let actor_samples = if actor_parent_ids.is_empty() {
         Vec::new()
     } else {
-        crate::dom::frame_data::sample_targets(blend, &actor_parent_ids, frames)
-            .unwrap_or_default()
+        crate::dom::frame_data::sample_targets(blend, &actor_parent_ids, frames).unwrap_or_default()
     };
 
     let temp_id = |old: u64| -> Id {
@@ -4161,11 +4163,7 @@ pub fn evaluate_polygon_mesh_at(
     });
     let mut objects: Vec<_> = blend.objects().collect();
     let _ = animation::sample(blend, &mut objects, frame);
-    let rigs::Sample {
-        skins,
-        poses,
-        ..
-    } = rigs::evaluate(blend, dir, &objects, frame);
+    let rigs::Sample { skins, poses, .. } = rigs::evaluate(blend, dir, &objects, frame);
     let mut worlds: HashMap<u64, Mat4> = HashMap::with_capacity(objects.len());
     for o in &objects {
         worlds.insert(o.old, matrix(world_transform(o)));

@@ -103,7 +103,7 @@ fn object_materials_value(blend: &Blend<'_>, value: Value<'_>) -> Vec<u64> {
     let bits = value.data("matbits").unwrap_or_default();
     let mesh = value
         .follow("data")
-        .filter(|data| matches!(data.ty(), "Mesh" | "Curves" | "Volume"))
+        .filter(|data| matches!(data.ty(), "Mesh" | "Curves" | "Volume" | "PointCloud"))
         .map(|data| mesh_materials_value(blend, data))
         .unwrap_or_default();
     let available = object.len().max(mesh.len()).max(bits.len());
@@ -242,8 +242,10 @@ fn write_struct_int(
 
 fn mesh_slots_edit(edit: &Edit, mesh_id: u64) -> Result<Vec<u64>> {
     let value = edit.value(Key::id(mesh_id))?;
-    if !matches!(value.ty(), "Mesh" | "Curves" | "Volume") {
-        return Err(ShimError::value("expected a mesh, curves or volume"));
+    if !matches!(value.ty(), "Mesh" | "Curves" | "Volume" | "PointCloud") {
+        return Err(ShimError::value(
+            "expected a mesh, curves, volume or point cloud",
+        ));
     }
     let mut slots = mesh_materials_value(edit.file, value);
     for material in &mut slots {
@@ -271,7 +273,7 @@ fn object_slots_edit(edit: &Edit, object_id: u64) -> Result<ObjectSlots> {
     let mut bits = value.data("matbits").unwrap_or_default().to_vec();
     let data = value
         .follow("data")
-        .filter(|data| matches!(data.ty(), "Mesh" | "Curves" | "Volume"));
+        .filter(|data| matches!(data.ty(), "Mesh" | "Curves" | "Volume" | "PointCloud"));
     let mesh_id = data.map(|data| data.old());
     let mut mesh = data
         .map(|data| mesh_materials_value(edit.file, data))
@@ -1078,9 +1080,15 @@ impl NativeEngine {
         let blend = self.document();
         let value = self.value(handle)?;
         let materials = match self.kind(handle)? {
-            Kind::Mesh | Kind::Curves | Kind::Volume => mesh_materials_value(blend, value),
+            Kind::Mesh | Kind::Curves | Kind::Volume | Kind::PointCloud => {
+                mesh_materials_value(blend, value)
+            }
             Kind::Object => object_materials_value(blend, value),
-            _ => return Err(ShimError::value("expected a mesh, curves, volume or object")),
+            _ => {
+                return Err(ShimError::value(
+                    "expected a mesh, curves, volume, point cloud or object",
+                ));
+            }
         };
         Ok(materials
             .into_iter()
@@ -1092,7 +1100,7 @@ impl NativeEngine {
         let value = self.value(object)?;
         let mesh_old = value
             .follow("data")
-            .filter(|data| matches!(data.ty(), "Mesh" | "Curves" | "Volume"))
+            .filter(|data| matches!(data.ty(), "Mesh" | "Curves" | "Volume" | "PointCloud"))
             .map(Value::old);
         match mesh_old {
             Some(old) => Ok(Some(self.handle(Key::id(old))?)),
@@ -1104,8 +1112,13 @@ impl NativeEngine {
     pub fn append_material(&mut self, handle: Handle, material: Handle) -> Result<()> {
         check_material(self, material)?;
         let kind = self.kind(handle)?;
-        if !matches!(kind, Kind::Mesh | Kind::Curves | Kind::Volume | Kind::Object) {
-            return Err(ShimError::value("expected a mesh, curves, volume or object"));
+        if !matches!(
+            kind,
+            Kind::Mesh | Kind::Curves | Kind::Volume | Kind::PointCloud | Kind::Object
+        ) {
+            return Err(ShimError::value(
+                "expected a mesh, curves, volume, point cloud or object",
+            ));
         }
         self.writable(handle)?;
         if kind == Kind::Object
@@ -1117,11 +1130,13 @@ impl NativeEngine {
         let object_id = handle.old();
         let material_id = material.old();
         self.edit(|edit| match kind {
-            Kind::Mesh | Kind::Curves | Kind::Volume => {
+            Kind::Mesh | Kind::Curves | Kind::Volume | Kind::PointCloud => {
                 append_mesh_slot_edit(edit, object_id, material_id)
             }
             Kind::Object => append_object_slot_edit(edit, object_id, material_id),
-            _ => Err(ShimError::value("expected a mesh, curves, volume or object")),
+            _ => Err(ShimError::value(
+                "expected a mesh, curves, volume, point cloud or object",
+            )),
         })
     }
 
@@ -1129,8 +1144,13 @@ impl NativeEngine {
     /// `materials.append(None)`.
     pub fn append_empty_material_slot(&mut self, handle: Handle) -> Result<()> {
         let kind = self.kind(handle)?;
-        if !matches!(kind, Kind::Mesh | Kind::Curves | Kind::Volume | Kind::Object) {
-            return Err(ShimError::value("expected a mesh, curves, volume or object"));
+        if !matches!(
+            kind,
+            Kind::Mesh | Kind::Curves | Kind::Volume | Kind::PointCloud | Kind::Object
+        ) {
+            return Err(ShimError::value(
+                "expected a mesh, curves, volume, point cloud or object",
+            ));
         }
         self.writable(handle)?;
         if kind == Kind::Object
@@ -1141,11 +1161,13 @@ impl NativeEngine {
         self.check_driven(handle, "material_slots")?;
         let object_id = handle.old();
         self.edit(|edit| match kind {
-            Kind::Mesh | Kind::Curves | Kind::Volume => {
+            Kind::Mesh | Kind::Curves | Kind::Volume | Kind::PointCloud => {
                 append_mesh_slot_edit(edit, object_id, 0)
             }
             Kind::Object => append_object_slot_edit(edit, object_id, 0),
-            _ => Err(ShimError::value("expected a mesh, curves, volume or object")),
+            _ => Err(ShimError::value(
+                "expected a mesh, curves, volume, point cloud or object",
+            )),
         })
     }
 
@@ -1161,8 +1183,13 @@ impl NativeEngine {
     /// Remove a material slot and clear/remap every face material index.
     pub fn remove_material_slot(&mut self, handle: Handle, index: usize) -> Result<()> {
         let kind = self.kind(handle)?;
-        if !matches!(kind, Kind::Mesh | Kind::Curves | Kind::Volume | Kind::Object) {
-            return Err(ShimError::value("expected a mesh, curves, volume or object"));
+        if !matches!(
+            kind,
+            Kind::Mesh | Kind::Curves | Kind::Volume | Kind::PointCloud | Kind::Object
+        ) {
+            return Err(ShimError::value(
+                "expected a mesh, curves, volume, point cloud or object",
+            ));
         }
         self.writable(handle)?;
         if kind == Kind::Object
@@ -1176,9 +1203,13 @@ impl NativeEngine {
         self.check_driven(handle, &format!("material_slots[{index}]"))?;
         let id = handle.old();
         self.edit(|edit| match kind {
-            Kind::Mesh | Kind::Curves | Kind::Volume => remove_mesh_slot_edit(edit, id, index),
+            Kind::Mesh | Kind::Curves | Kind::Volume | Kind::PointCloud => {
+                remove_mesh_slot_edit(edit, id, index)
+            }
             Kind::Object => remove_object_slot_edit(edit, id, index),
-            _ => Err(ShimError::value("expected a mesh, curves, volume or object")),
+            _ => Err(ShimError::value(
+                "expected a mesh, curves, volume, point cloud or object",
+            )),
         })
     }
 
@@ -1194,8 +1225,13 @@ impl NativeEngine {
             check_material(self, material)?;
         }
         let kind = self.kind(handle)?;
-        if !matches!(kind, Kind::Mesh | Kind::Curves | Kind::Volume | Kind::Object) {
-            return Err(ShimError::value("expected a mesh, curves, volume or object"));
+        if !matches!(
+            kind,
+            Kind::Mesh | Kind::Curves | Kind::Volume | Kind::PointCloud | Kind::Object
+        ) {
+            return Err(ShimError::value(
+                "expected a mesh, curves, volume, point cloud or object",
+            ));
         }
         self.writable(handle)?;
         if kind == Kind::Object
@@ -1218,11 +1254,13 @@ impl NativeEngine {
         let id = handle.old();
         let material_id = material.map_or(0, Handle::old);
         self.edit(|edit| match kind {
-            Kind::Mesh | Kind::Curves | Kind::Volume => {
+            Kind::Mesh | Kind::Curves | Kind::Volume | Kind::PointCloud => {
                 set_mesh_slot_edit(edit, id, index, material_id)
             }
             Kind::Object => set_object_slot_edit(edit, id, index, material_id),
-            _ => Err(ShimError::value("expected a mesh, curves, volume or object")),
+            _ => Err(ShimError::value(
+                "expected a mesh, curves, volume, point cloud or object",
+            )),
         })
     }
 
@@ -1293,7 +1331,10 @@ impl NativeEngine {
             };
             mats.resize(new_totcol, 0);
             let mut bits: Vec<u8> = if old_matbits_ptr != 0 {
-                value.data("matbits").map(|b| b.to_vec()).unwrap_or_default()
+                value
+                    .data("matbits")
+                    .map(|b| b.to_vec())
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -1415,7 +1456,7 @@ fn range_error(message: impl Into<String>) -> ShimError {
 fn mesh_slots_edit_from_blend(blend: &Blend<'_>, mesh_id: u64) -> Vec<u64> {
     blend
         .get(mesh_id)
-        .filter(|value| value.ty() == "Mesh")
+        .filter(|value| matches!(value.ty(), "Mesh" | "Curves" | "Volume" | "PointCloud"))
         .map(|value| mesh_materials_value(blend, value))
         .unwrap_or_default()
 }
