@@ -1052,6 +1052,35 @@ impl Bundle {
         bake_actors: bool,
         warnings: &mut Vec<String>,
     ) -> Result<Option<Self>, ExportError> {
+        Self::capture_reporting_inner(engine, scratch, frames, farm, bake_actors, false, warnings)
+    }
+
+    /// Like [`Self::capture_reporting_with_actors`], compressing the rewritten
+    /// main `.blend` prefix into seekable zstd frames before appending any
+    /// `BASIM001`/`BAFLUID1`/`BALINK01` payload. Used for remote-run sealing so
+    /// cloud pods avoid storing multi-GB uncompressed `.blend` copies on disk
+    /// and in CAS without changing local `blend_digest` / exact-save callers.
+    pub(crate) fn capture_reporting_with_actors_compressed(
+        engine: &NativeEngine,
+        scratch: &Path,
+        frames: &[i32],
+        farm: bool,
+        bake_actors: bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<Self>, ExportError> {
+        Self::capture_reporting_inner(engine, scratch, frames, farm, bake_actors, true, warnings)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_reporting_inner(
+        engine: &NativeEngine,
+        scratch: &Path,
+        frames: &[i32],
+        farm: bool,
+        bake_actors: bool,
+        compress_blend: bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<Self>, ExportError> {
         let inputs = sources(engine, farm).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
         let (snow_inputs, liq01_inputs) =
             discover_sim_sources(engine).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
@@ -1098,13 +1127,25 @@ impl Bundle {
         let blend = farm
             .then(|| super::exact(engine, scratch).map_err(ExportError::reason))
             .transpose()?;
-        if no_tracks {
-            let bytes = plan
+        let (blend, rewritten) = if compress_blend && farm {
+            let raw = blend.ok_or_else(|| ExportError::reason(LOCAL_ONLY))?;
+            let rewritten = plan
+                .as_ref()
                 .ok_or_else(|| ExportError::reason(LOCAL_ONLY))?
-                .seal(
-                    blend.ok_or_else(|| ExportError::reason(LOCAL_ONLY))?,
-                    scratch,
-                )?;
+                .rewrite_main(raw, scratch)?;
+            let compressed = super::compress_blend_zstd(rewritten, scratch)?;
+            (Some(compressed), true)
+        } else {
+            (blend, false)
+        };
+        if no_tracks {
+            let plan = plan.ok_or_else(|| ExportError::reason(LOCAL_ONLY))?;
+            let blend = blend.ok_or_else(|| ExportError::reason(LOCAL_ONLY))?;
+            let bytes = if rewritten {
+                plan.append_linked(blend, scratch)?
+            } else {
+                plan.seal(blend, scratch)?
+            };
             return Self::parse(bytes)
                 .map(Some)
                 .map_err(|_| ExportError::reason(MISSING_DATA));
@@ -1123,7 +1164,11 @@ impl Bundle {
         )
         .map_err(map_pack_error)?;
         if let Some(plan) = plan {
-            let bytes = plan.seal(bundle.bytes, scratch)?;
+            let bytes = if rewritten {
+                plan.append_linked(bundle.bytes, scratch)?
+            } else {
+                plan.seal(bundle.bytes, scratch)?
+            };
             return Self::parse(bytes)
                 .map(Some)
                 .map_err(|_| ExportError::reason(MISSING_DATA));

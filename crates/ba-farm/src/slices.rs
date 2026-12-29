@@ -1253,6 +1253,21 @@ impl View {
                 .map(|s| Part::Footer(s.to_vec())),
         );
     }
+    /// Return every `(raw_span, chunk)` leaf backed directly by the source
+    /// scene buffer (excluding synthesized footer/coalesced leaves).
+    pub(crate) fn source_chunks(
+        &self,
+        manifest: &Manifest,
+    ) -> Vec<(std::ops::Range<usize>, Chunk)> {
+        self.parts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, part)| match part {
+                Part::Source(span) => manifest.chunks.get(i).map(|&c| (span.clone(), c)),
+                Part::Footer(_) => None,
+            })
+            .collect()
+    }
     pub fn leaf<'a>(&'a self, bytes: &'a [u8], index: usize) -> Result<&'a [u8]> {
         Ok(
             match self.parts.get(index).context("invalid projected leaf")? {

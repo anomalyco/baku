@@ -460,6 +460,17 @@ async fn remote_backing_basim_multi_chunk_stages_once_and_zero_home_bake_bytes()
     let num_frames = 6u32;
     let (scene_bytes, _) = build_basim_scene(base_blend_bytes, num_frames)?;
     let manifest = Manifest::from_bytes(&scene_bytes, recipe())?;
+    let unique_chunks = manifest
+        .chunks
+        .iter()
+        .map(|chunk| chunk.blake3)
+        .collect::<HashSet<_>>()
+        .len();
+    assert!(
+        unique_chunks < manifest.chunks.len(),
+        "duplicate-chunk fixture must repeat leaves: unique={unique_chunks} total={}",
+        manifest.chunks.len()
+    );
     let descriptor = manifest.encode()?;
     let manifest_sha256 = ba_farm::sha256(&descriptor);
 
@@ -602,6 +613,10 @@ async fn remote_backing_basim_multi_chunk_stages_once_and_zero_home_bake_bytes()
 
     let acct = home.bake_accounting();
     let status = home.snapshot();
+    assert!(
+        !serde_json::to_string(&status)?.contains("remote_seeder_unreachable"),
+        "unexpected remote_seeder_unreachable on duplicate-chunk remote backing: {status}"
+    );
     let job = &status["jobs"][0];
     let grant_unavail = job["p2p_fallback_reasons"]["grant_unavailable"]
         .as_u64()

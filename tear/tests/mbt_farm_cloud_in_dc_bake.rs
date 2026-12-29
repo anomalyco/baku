@@ -85,15 +85,41 @@ fn spec(frames: Vec<i32>) -> RunSpec {
 }
 
 fn incompressible_scene(size: usize, salt: u64) -> Vec<u8> {
+    use ba_protocol::farm::sim_bundle::{FluidLayer, FluidSample, FluidTrack, SimIndex};
+    use std::collections::BTreeMap;
+    let payload_len = 64 * 1024;
+    let make_index = |blend: usize| SimIndex {
+        blend,
+        fluid_tracks: vec![FluidTrack {
+            name: "water".to_owned(),
+            layer: FluidLayer::Liquid,
+            index: None,
+            frames: BTreeMap::from([(
+                1,
+                FluidSample {
+                    number: 1,
+                    data: Some(blend..(blend + payload_len)),
+                    scalars: None,
+                },
+            )]),
+        }],
+        snow_chunks: Vec::new(),
+        snow_tracks: Vec::new(),
+        liquid01_tracks: Vec::new(),
+        actor_tracks: Vec::new(),
+    };
+    let trailer_len = make_index(1).encode_trailer().unwrap().len();
+    assert!(size > payload_len + trailer_len + 16);
+    let blend_len = size - payload_len - trailer_len;
+    let trailer = make_index(blend_len).encode_trailer().unwrap();
+    assert_eq!(trailer.len(), trailer_len);
     let mut data = vec![0u8; size];
     blake3::Hasher::new()
         .update(&salt.to_le_bytes())
         .finalize_xof()
-        .fill(&mut data);
+        .fill(&mut data[..blend_len + payload_len]);
     data[..7].copy_from_slice(b"BLENDER");
-    // Real packed simulation trailer magic at the tail; renderers assert it.
-    let tail = size - 8;
-    data[tail..].copy_from_slice(b"BASIM001");
+    data[blend_len + payload_len..].copy_from_slice(&trailer);
     data
 }
 
@@ -152,6 +178,7 @@ fn sample_pin(descriptor: Vec<u8>, logical_bytes: u64, seed: u8, frame_end: i32)
         input_cache_hit_bytes: 64,
         cas_new_bytes: logical_bytes,
         cas_reused_bytes: 0,
+        sim_slices: None,
     }
 }
 
@@ -678,6 +705,7 @@ fn sample_pin_pbt(b: &[u8], descriptor_len: usize) -> RemoteScenePin {
         input_cache_hit_bytes: u64::from(b[10]),
         cas_new_bytes: u64::from(b[11]),
         cas_reused_bytes: u64::from(b[12]),
+        sim_slices: None,
     }
 }
 

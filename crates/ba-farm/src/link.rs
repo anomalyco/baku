@@ -87,6 +87,7 @@ pub(crate) struct Link {
     swarm_inbox: Arc<Mutex<SwarmInbox>>,
     seed_budget: Arc<Mutex<std::sync::Weak<SeedBudget>>>,
     protocol_error: Arc<std::sync::atomic::AtomicBool>,
+    swarm_worker: bool,
 }
 
 // The run's Revoker is the only strong owner. A relay request can only
@@ -153,6 +154,13 @@ impl Fence {
         *self.expiry.lock().unwrap() = Some(Instant::now() + remaining);
     }
 
+    pub fn ensure_installed(&self, remaining: Duration) {
+        let mut expiry = self.expiry.lock().unwrap();
+        if expiry.is_none() {
+            *expiry = Some(Instant::now() + remaining);
+        }
+    }
+
     pub fn deadline(&self) -> Instant {
         self.expiry.lock().unwrap().unwrap_or_else(Instant::now)
     }
@@ -168,6 +176,44 @@ impl Fence {
         {
             *until = (*until).max(now + Duration::from_secs(crate::swarm::TTL));
         }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct HomeLinkHandle {
+    pub conn: Connection,
+    pub epoch: u64,
+    swarm: Arc<Mutex<Fence>>,
+    credit_tx: Option<mpsc::Sender<Outbound>>,
+}
+
+impl HomeLinkHandle {
+    pub fn fence_for_run(&self, run: Id) -> Option<Fence> {
+        if self.conn.close_reason().is_some() {
+            return None;
+        }
+        let mut token = self.swarm.lock().unwrap();
+        if token.run == run {
+            if token.cancel.is_cancelled() || token.mesh_cancel.is_cancelled() {
+                return None;
+            }
+            return Some(token.clone());
+        }
+        if token.run == [0; 16] || token.cancel.is_cancelled() {
+            token.cancel.cancel();
+            token.mesh_cancel.cancel();
+            *token = Fence {
+                run,
+                credit_tx: self.credit_tx.clone(),
+                ..Fence::default()
+            };
+            return Some(token.clone());
+        }
+        Some(Fence {
+            run,
+            credit_tx: None,
+            ..Fence::default()
+        })
     }
 }
 
@@ -429,6 +475,7 @@ impl Hello {
             swarm_inbox,
             seed_budget,
             protocol_error,
+            swarm_worker: swarm_capable && !metered_home,
         }
     }
 }
@@ -526,6 +573,15 @@ impl Link {
     pub fn protocol_error(&self) -> bool {
         self.protocol_error
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn home_handle(&self) -> HomeLinkHandle {
+        HomeLinkHandle {
+            conn: self.conn.clone(),
+            epoch: self.epoch,
+            swarm: self.swarm.clone(),
+            credit_tx: self.swarm_worker.then(|| self.tx.clone()),
+        }
     }
 
     pub fn grant_sender(&self) -> LinkGrantSender {

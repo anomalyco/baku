@@ -1975,26 +1975,17 @@ impl Home {
                     .find(|a| reachable(a))
                     .map(|a| a.id)
             });
-        let shared = o.bundle.view.as_ref().map(|v| {
-            let (prefix, start, end) = v.shared;
-            if let Some(tail) = &o.bundle.ext_tail {
-                let scene_chunks = (o.bundle.manifest.chunks.len() - tail.chunks.len()) as u32;
-                if end == scene_chunks {
-                    return (prefix, start, end + tail.bundle_chunk_count as u32);
-                }
-            }
-            (prefix, start, end)
-        });
-        let manifest = crate::swarm::SeedManifest {
-            chunks: &o.bundle.manifest.chunks,
-            shared,
-            producer,
-        };
         let key = s.trust.key();
         let run = s.runs.get_mut(&o.scope.run).unwrap();
-        let granted = run
-            .swarm
-            .send(link, run.id, o.owner, manifest, &key, o.relay.clone())?;
+        let granted = run.swarm.send(
+            link,
+            run.id,
+            o.owner,
+            &o.bundle.manifest.chunks,
+            producer,
+            &key,
+            o.relay.clone(),
+        )?;
         if !granted {
             run.swarm.skipped("grant_unavailable");
         }
@@ -2294,40 +2285,60 @@ impl Home {
         let device = o.bundle.manifest.recipe.device;
         for unit in &lease.units {
             let slice = rs.frame(unit.frame, device)?;
-            // Push an ephemeral per-slice SwarmGrant to the seeder and this
-            // sibling so any missing delta chunks transfer P2P with zero Home bytes.
+            // The run's signed self-contained RunToken already authorizes
+            // every participating worker; register the delta slice's leaves in
+            // the shared relay scope without re-signing or pushing another
+            // Message::Swarm. Only sign once if this worker never got a token.
             {
                 let mut s = self.lock();
                 self.authorize(&s, o)?;
-                let run = &s.runs[&o.scope.run];
-                let has_remote_cloud = run.swarm.participants.values().any(|a| {
-                    is_remote_cloud_addr(s.peers.get(&a.id).is_some_and(|p| p.cloud.is_some()), a)
-                });
-                let producer = run.bundle.remote_seeders().iter().find_map(|seeder| {
-                    run.swarm
-                        .participants
-                        .values()
-                        .find(|a| {
-                            a.id == *seeder
-                                && producer_reachable_for_cohort(
-                                    has_remote_cloud,
-                                    s.peers.get(&a.id).is_some_and(|p| p.cloud.is_some()),
-                                    a,
-                                )
+                let needs_send = {
+                    let run = &s.runs[&o.scope.run];
+                    run.swarm.participants.len() >= 2 && !run.swarm.has_active(o.owner)
+                };
+                if !needs_send {
+                    if let Some(run_mut) = s.runs.get_mut(&o.scope.run) {
+                        run_mut.swarm.register_leaves(&slice.manifest.chunks);
+                    }
+                } else {
+                    let has_remote_cloud = {
+                        let run = &s.runs[&o.scope.run];
+                        run.swarm.participants.values().any(|a| {
+                            is_remote_cloud_addr(
+                                s.peers.get(&a.id).is_some_and(|p| p.cloud.is_some()),
+                                a,
+                            )
                         })
-                        .map(|a| a.id)
-                });
-                let key = s.trust.key();
-                if let Some(run_mut) = s.runs.get_mut(&o.scope.run) {
-                    let _ = run_mut.swarm.send_slice(
-                        link,
-                        o.scope.run,
-                        o.owner,
-                        &slice.manifest.chunks,
-                        producer,
-                        &key,
-                        o.relay.clone(),
-                    );
+                    };
+                    let producer = {
+                        let run = &s.runs[&o.scope.run];
+                        run.bundle.remote_seeders().iter().find_map(|seeder| {
+                            run.swarm
+                                .participants
+                                .values()
+                                .find(|a| {
+                                    a.id == *seeder
+                                        && producer_reachable_for_cohort(
+                                            has_remote_cloud,
+                                            s.peers.get(&a.id).is_some_and(|p| p.cloud.is_some()),
+                                            a,
+                                        )
+                                })
+                                .map(|a| a.id)
+                        })
+                    };
+                    let key = s.trust.key();
+                    if let Some(run_mut) = s.runs.get_mut(&o.scope.run) {
+                        let _ = run_mut.swarm.send(
+                            link,
+                            o.scope.run,
+                            o.owner,
+                            &slice.manifest.chunks,
+                            producer,
+                            &key,
+                            o.relay.clone(),
+                        );
+                    }
                 }
             }
             link.send(Message::SimSlice {
@@ -2344,6 +2355,7 @@ impl Home {
                 let mut descriptor = false;
                 let mut seeded = 0u64;
                 let mut seeded_indices = BTreeSet::new();
+                let mut fallbacks = BTreeSet::new();
                 let slice_scope = Scope {
                     run: o.scope.run,
                     offer,
@@ -2414,6 +2426,25 @@ impl Home {
                                 .any(|p| p.peer == source)
                             {
                                 s.live.seed(source, o.owner.peer, len, rtt_us, relayed);
+                            }
+                        }
+                        Message::SeedFallback {
+                            offer: fb_offer,
+                            index,
+                            reason,
+                        } if descriptor && fb_offer == offer => {
+                            ensure!(
+                                (index as usize) < slice.manifest.chunks.len()
+                                    && !seeded_indices.contains(&index)
+                                    && fallbacks.insert(index),
+                                "invalid fallback on remote delta slice"
+                            );
+                            let mut s = self.lock();
+                            self.authorize(&s, o)?;
+                            let plan = &mut s.runs.get_mut(&o.scope.run).unwrap().swarm;
+                            plan.skipped(reason.name());
+                            if reason != crate::wire::SeedFailure::Grant {
+                                plan.failed += 1;
                             }
                         }
                         Message::SimSlicePrepared {
@@ -2854,7 +2885,19 @@ impl Home {
         Ok(data)
     }
 
+    #[cfg(feature = "test-hooks")]
     fn prepared(&self, o: &Offer, input: u64, misses: u64, peers: u64) -> Result<()> {
+        self.prepared_with_credited(o, input, misses, peers, 0)
+    }
+
+    fn prepared_with_credited(
+        &self,
+        o: &Offer,
+        input: u64,
+        misses: u64,
+        peers: u64,
+        already_credited: u64,
+    ) -> Result<()> {
         let mut s = self.lock();
         self.authorize(&s, o)?;
         let hits = o
@@ -2864,11 +2907,12 @@ impl Home {
             .checked_sub(misses)
             .and_then(|n| n.checked_sub(peers))
             .context("invalid inventory")?;
+        let add_peers = peers.saturating_sub(already_credited);
         let r = s.runs.get_mut(&o.scope.run).context("run closed")?;
-        r.peer_bytes += peers;
+        r.peer_bytes += add_peers;
         self.0
             .pod_to_pod_bytes
-            .fetch_add(peers, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(add_peers, std::sync::atomic::Ordering::Relaxed);
         if let Some(view) = &o.bundle.view {
             r.sample_bytes += view.sample_bytes;
             r.max_sample_bytes = r.max_sample_bytes.max(view.sample_bytes);
@@ -2876,12 +2920,19 @@ impl Home {
         r.hits += hits;
         let p = s.peers.get_mut(&o.peer).context("peer gone")?;
         p.input += input;
-        p.peer_bytes += peers;
+        p.peer_bytes += add_peers;
         p.hits += hits;
         // All projections of one source share the blend, indexes and
         // linked masters. Private samples are still priced per lease.
         p.last_scene = Some(o.source);
         Ok(())
+    }
+
+    fn has_active_swarm(&self, o: &Offer) -> bool {
+        self.lock()
+            .runs
+            .get(&o.scope.run)
+            .is_some_and(|r| r.swarm.has_active(o.owner))
     }
 
     async fn prepare(
@@ -2970,7 +3021,7 @@ impl Home {
                     index,
                     reason,
                 } if link.conn.alpn() == crate::wire::METERED_ALPN
-                    && swarm
+                    && (swarm || self.has_active_swarm(o))
                     && descriptor
                     && offer == o.scope.offer
                     && peer_bytes.is_none() =>
@@ -2995,7 +3046,7 @@ impl Home {
                     index,
                     rtt_us,
                 } if metered
-                    && swarm
+                    && (swarm || self.has_active_swarm(o))
                     && descriptor
                     && offer == o.scope.offer
                     && peer_bytes.is_none() =>
@@ -3014,12 +3065,23 @@ impl Home {
                     seeded += len;
                     let mut s = self.lock();
                     self.authorize(&s, o)?;
-                    let plan = &mut s.runs.get_mut(&o.scope.run).unwrap().swarm;
-                    let relayed = plan
+                    let r = s.runs.get_mut(&o.scope.run).unwrap();
+                    let relayed = r
+                        .swarm
                         .scope
                         .receipt(source, o.owner.peer, chunk.blake3)
                         .context("ungranted seed")?;
-                    plan.succeeded += 1;
+                    r.swarm.succeeded += 1;
+                    // Credit verified P2P bytes as each receipt arrives so live
+                    // status and runs completing while a sibling is still
+                    // staging report accurate peer_bytes_transferred.
+                    r.peer_bytes += len;
+                    self.0
+                        .pod_to_pod_bytes
+                        .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(p) = s.peers.get_mut(&o.peer) {
+                        p.peer_bytes += len;
+                    }
                     // A seeder may already have left. Never add a new identity
                     // on the strength of a worker-supplied observation.
                     if s.runs[&o.scope.run]
@@ -3032,7 +3094,10 @@ impl Home {
                     }
                 }
                 Message::PeerBytes { offer, bytes }
-                    if swarm && descriptor && offer == o.scope.offer && peer_bytes.is_none() =>
+                    if (swarm || self.has_active_swarm(o))
+                        && descriptor
+                        && offer == o.scope.offer
+                        && peer_bytes.is_none() =>
                 {
                     ensure!(!metered || bytes == seeded, "invalid seed count");
                     peer_bytes = Some(bytes);
@@ -3050,7 +3115,7 @@ impl Home {
                         !metered || seeded == peer_bytes.unwrap_or_default(),
                         "missing seed count"
                     );
-                    self.prepared(o, traffic.input, misses, peer_bytes.unwrap_or_default())?;
+                    self.prepared_with_credited(o, traffic.input, misses, peer_bytes.unwrap_or_default(), if metered { seeded } else { 0 })?;
                     return Ok(true);
                 }
                 Message::Capacity {
