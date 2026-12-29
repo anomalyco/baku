@@ -28,7 +28,8 @@ Instance clouds draw many transformed copies of one prototype mesh through a sha
 - `Obj.instances_trs(o: Obj, name: str, positions: [f32], rotations: [f32], scales: [f32]) -> Obj` takes packed xyz positions, optional XYZ Euler radians (empty or `3*N`), and optional scales (empty, `N` uniform, or `3*N` xyz).
 - `Obj.instances_quat(o: Obj, name: str, positions: [f32], quats: [f32], scales: [f32]) -> Obj` is the same with optional xyzw quaternions (empty or `4*N`).
 - `Obj.instance_ids(o: Obj, ids: [u32]) -> Obj`, `Obj.instance_colors(o: Obj, rgba: [f32]) -> Obj` and `Obj.instance_velocities(o: Obj, velocities: [f32]) -> Obj` attach per-instance random ids (`u32`), linear RGBA (4 floats) and local-space velocity (3 floats); `o.attribute("weight", .Point, 1u32, values)?` adds any extra per-instance float attribute.
-- `Scene.point_cloud(s: Scene, name: str, positions: [f32], radii: [f32]) -> Obj` builds a native point cloud from packed xyz and one non-negative radius per point. Set its material with `cloud.mat(mat)?`, then attach `cloud.attribute("color", .Point, 4u32, rgba)?`, `cloud.attribute("random", .Point, 1u32, values)?` or any custom point attribute.
+- `Scene.point_cloud(s: Scene, name: str, positions: [f32], radii: [f32]) -> Obj` builds a native point cloud from packed xyz and one non-negative radius per point. Set its material with `cloud.mat(mat)?`, then `cloud.point_colors(rgba)?` (4 floats per point, linear RGBA), `cloud.point_random(values)?` (1 float per point, feeds Point Info Random), `cloud.point_velocities(velocities)?` (3 floats per point in m/s, persisted as Blender 5.3 `velocity`, driving Cycles per-point velocity motion blur when shutter > 0) or any custom `cloud.attribute(name, .Point, width, values)?`.
+- Workbench renders native point clouds as GPU-culled analytic spheres and bulk instances with GPU-driven frustum culling.
 
 All use `needs { Baku } fails { BaError }` and return `Obj` for chaining.
 
@@ -40,6 +41,7 @@ let _ = cloud.instance_colors([1.0,0.2,0.1,1.0, 0.1,0.4,1.0,1.0])?
 let dust_mat = s.material("Dust",baku.Pbr { base_color: [0.8,0.8,0.8] })?
 let dust = s.point_cloud("Dust",[0.0,0.0,0.5, 0.2,0.1,0.6],[0.05,0.02])?
 let _ = dust.mat(dust_mat)?
-let _ = dust.attribute("color",.Point,4u32,[1.0,0.8,0.4,1.0, 0.5,0.7,1.0,0.8])?
-let _ = dust.attribute("random",.Point,1u32,[0.25,0.75])?
+let _ = dust.point_colors([1.0,0.8,0.4,1.0, 0.5,0.7,1.0,0.8])?
+let _ = dust.point_random([0.25,0.75])?
+let _ = dust.point_velocities([0.0,0.0,0.0, 0.1,0.0,-0.2])?
 ```

@@ -782,6 +782,7 @@ struct PointCloudAsset {
     count: u32,
     points: Vec<f32>,
     random: Vec<f32>,
+    velocities: Vec<f32>,
     attrs: Vec<(String, u32, Vec<f32>)>,
 }
 
@@ -791,11 +792,16 @@ fn parse_point_cloud_asset(bytes: &[u8]) -> PointCloudAsset {
     let entity = reader.id();
     let material = reader.id();
     let flags = reader.u32();
-    assert_eq!(flags & !0x3, 0, "unknown BAPCLD02 flags");
+    assert_eq!(flags & !0x7, 0, "unknown BAPCLD02 flags");
     let count = reader.u32();
     let points = reader.f32s(4 * count as usize);
     let random = if flags & 2 != 0 {
         reader.f32s(count as usize)
+    } else {
+        Vec::new()
+    };
+    let velocities = if flags & 4 != 0 {
+        reader.f32s(3 * count as usize)
     } else {
         Vec::new()
     };
@@ -809,6 +815,7 @@ fn parse_point_cloud_asset(bytes: &[u8]) -> PointCloudAsset {
         count,
         points,
         random,
+        velocities,
         attrs,
     }
 }
@@ -1307,4 +1314,144 @@ fn bulk_instances_and_point_cloud_roundtrip_and_attributes() {
         &[dust5.transform[3], dust5.transform[7], dust5.transform[11]],
         &[1.0, 2.0, 3.0],
     );
+}
+
+#[test]
+fn point_cloud_velocity_color_random_roundtrip_and_bapcld02() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_path = dir.path().join("base.blend");
+    let final_path = dir.path().join("velocity.blend");
+    let base_c = CString::new(base_path.to_str().unwrap()).unwrap();
+    let final_c = CString::new(final_path.to_str().unwrap()).unwrap();
+
+    let mut initial = NativeEngine::new().unwrap();
+    crate::with_engine_scene(&mut initial, |scene| unsafe {
+        assert_eq!(ba_scene_save_blend(scene, base_c.as_ptr()), BaStatus::Ok);
+    });
+
+    let positions = [0.0f32, 0.0, 0.0, 1.0, 2.0, 3.0];
+    let radii = [0.1f32, 0.2];
+    let velocities = [3.0f32, -1.5, 0.25, -0.0f32, 0.0, -0.0];
+    let colors = [
+        1.0f32, 0.0, 0.0, 1.0,
+        0.0, 1.0, 0.0, 0.5,
+    ];
+    let random = [0.25f32, 0.75];
+
+    let mut scene = 0u64;
+    let mut cloud = 0u32;
+    unsafe {
+        assert_eq!(ba_scene_open_native(base_c.as_ptr(), &mut scene), BaStatus::Ok);
+        assert_eq!(
+            ba_scene_point_cloud(
+                scene,
+                c"VelocityCloud".as_ptr(),
+                positions.as_ptr(),
+                radii.as_ptr(),
+                2,
+                &mut cloud
+            ),
+            BaStatus::Ok
+        );
+        assert_eq!(
+            ba_mesh_set_attribute(
+                scene,
+                cloud,
+                c"velocity".as_ptr(),
+                0,
+                3,
+                velocities.as_ptr(),
+                2
+            ),
+            BaStatus::Ok
+        );
+        assert_eq!(
+            ba_mesh_set_attribute(
+                scene,
+                cloud,
+                c"color".as_ptr(),
+                0,
+                4,
+                colors.as_ptr(),
+                2
+            ),
+            BaStatus::Ok
+        );
+        assert_eq!(
+            ba_mesh_set_attribute(
+                scene,
+                cloud,
+                c"random".as_ptr(),
+                0,
+                1,
+                random.as_ptr(),
+                2
+            ),
+            BaStatus::Ok
+        );
+        assert_eq!(ba_scene_save_blend(scene, final_c.as_ptr()), BaStatus::Ok);
+        assert_eq!(ba_scene_free(scene), BaStatus::Ok);
+    }
+
+    let bytes = std::fs::read(&final_path).unwrap();
+    let mut engine = NativeEngine::from_bytes(&bytes).unwrap();
+    let object = engine.find(ba_core::dom::Kind::Object, "VelocityCloud").unwrap();
+    let data = engine.ptr(object, "data").unwrap().unwrap();
+    let pc = ba_blend::strands::read_pointcloud_data(engine.document(), data.old()).unwrap();
+    assert_eq!(pc.count, 2);
+    let mut expected_velocities = [[0.0f32; 3]; 2];
+    for (point, chunk) in expected_velocities
+        .iter_mut()
+        .zip(velocities.as_chunks::<3>().0)
+    {
+        point.copy_from_slice(chunk);
+    }
+    let velocity_attr = pc
+        .attrs
+        .iter()
+        .find_map(|(name, values)| match (name.as_str(), values) {
+            ("velocity", ba_blend::strands::PointAttrValues::Float3(values)) => Some(values),
+            _ => None,
+        })
+        .expect("velocity point attribute");
+    assert_eq!(velocity_attr.len(), 2);
+    for (got, want) in velocity_attr.iter().zip(expected_velocities) {
+        for k in 0..3 {
+            assert_eq!(got[k].to_bits(), want[k].to_bits());
+        }
+    }
+    assert_eq!(velocity_attr[1][0].to_bits(), (-0.0f32).to_bits());
+    assert_eq!(velocity_attr[1][2].to_bits(), (-0.0f32).to_bits());
+
+    engine.frame_set(0).unwrap();
+    let snap = engine.snapshot();
+    let root = snap.root_record();
+    let entity = engine.object_entity_id("VelocityCloud").unwrap();
+    let asset = ba_core::scene::ids(&snap, root.assets)
+        .filter_map(|id| snap.asset(id))
+        .find(|bytes| bytes.starts_with(b"BAPCLD02"))
+        .map(parse_point_cloud_asset)
+        .expect("BAPCLD02 asset");
+    assert_eq!(asset.entity, entity);
+    assert_eq!(asset.flags & 0x6, 0x6);
+    assert_eq!(asset.count, 2);
+    assert_floats(&asset.random, &random);
+    let canonical = |value: f32| if value == 0.0 { 0.0f32 } else { value };
+    let expected_wire_velocities: Vec<f32> = velocities.into_iter().map(canonical).collect();
+    assert_eq!(asset.velocities.len(), expected_wire_velocities.len());
+    for (got, want) in asset.velocities.iter().zip(expected_wire_velocities) {
+        assert_eq!(got.to_bits(), want.to_bits());
+    }
+    assert!(asset
+        .velocities
+        .iter()
+        .all(|value| value.to_bits() != 0x8000_0000));
+    assert!(!asset.attrs.iter().any(|(name, _, _)| name == "velocity"));
+    let color = asset
+        .attrs
+        .iter()
+        .find(|(name, _, _)| name == "color")
+        .expect("color extra attribute");
+    assert_eq!(color.1, 4);
+    assert_floats(&color.2, &colors);
 }

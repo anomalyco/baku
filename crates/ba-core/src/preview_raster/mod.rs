@@ -13,8 +13,8 @@ mod gpu;
 mod scene;
 
 pub use scene::{
-    Instance, InstanceCloud, MeshKey, PreparedMesh, PreparedScene, TRI_SMOOTH, TRI_WIRE_0,
-    TRI_WIRE_1, TRI_WIRE_2, unit_octahedron_mesh,
+    Instance, InstanceCloud, MeshKey, PointCloud, PreparedMesh, PreparedScene, TRI_SMOOTH,
+    TRI_WIRE_0, TRI_WIRE_1, TRI_WIRE_2, unit_octahedron_mesh,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -495,5 +495,643 @@ mod tests {
         assert!(rgba_only.depth.is_empty());
         assert_eq!(srgb_to_linear_u8(0), 0.0);
         assert!((srgb_to_linear_u8(255) - 1.0).abs() < 1e-6);
+    }
+
+    static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn arc4(items: Vec<[f32; 4]>) -> Arc<[[f32; 4]]> {
+        Arc::from(items)
+    }
+
+    fn point_cloud(
+        key: MeshKey,
+        parent: Mat4,
+        points: Vec<[f32; 4]>,
+        colors: Option<Vec<[f32; 4]>>,
+    ) -> PointCloud {
+        PointCloud {
+            key,
+            parent,
+            points: arc4(points),
+            colors: colors.map(arc4),
+        }
+    }
+
+    fn quad_mesh(half: f32, z: f32) -> Mesh {
+        Mesh {
+            positions: vec![
+                Vec3::new(-half, -half, z),
+                Vec3::new(half, -half, z),
+                Vec3::new(half, half, z),
+                Vec3::new(-half, half, z),
+            ],
+            faces: vec![Face::new([0, 1, 2, 3])],
+            ..Default::default()
+        }
+    }
+
+    fn scene_with_quad(quad: &Mesh, clouds: Vec<PointCloud>) -> PreparedScene {
+        PreparedScene {
+            instances: vec![Instance {
+                mesh: Arc::new(PreparedMesh::from_bmesh(quad).unwrap()),
+                transform: Mat4::IDENTITY,
+                flipped: false,
+            }],
+            instance_clouds: Vec::new(),
+            point_clouds: clouds,
+        }
+    }
+
+    #[test]
+    fn gpu_point_cloud_analytic_sphere_depth_and_mesh_intersection() {
+        if !gpu_available() {
+            return;
+        }
+        let _guard = GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let quad = quad_mesh(3.0, 0.0);
+        let cloud = point_cloud(
+            MeshKey::fresh_bmesh(),
+            Mat4::IDENTITY,
+            vec![[0.0, 0.0, 0.0, 1.0]],
+            Some(vec![[0.9, 0.2, 0.2, 1.0]]),
+        );
+        let scene = scene_with_quad(&quad, vec![cloud]);
+        let camera = Camera::default();
+        let settings = Settings {
+            width: 256,
+            height: 256,
+            shading: Shading::Clay,
+            preset: Preset::Workbench,
+            ssaa: false,
+            ..Default::default()
+        };
+        let (frame, backend) =
+            render_scene_opts(&scene, camera, settings, Device::Gpu, true).unwrap();
+        assert_eq!(backend, Backend::Gpu);
+        let idx = |x: usize, y: usize| y * frame.width + x;
+        let center = frame.depth[idx(128, 128)];
+        assert!(center.is_finite(), "center depth must be finite");
+        assert!(
+            (center - 4.0).abs() < 0.02,
+            "center sphere depth {center} should be 4.0"
+        );
+
+        let extent = (45f32.to_radians() * 0.5).tan();
+        let scale = 1.0 / extent;
+        let ray_hit = |x: usize, y: usize| -> Option<(f32, f32)> {
+            let ndc_x = 2.0 * (x as f32 + 0.5) / frame.width as f32 - 1.0;
+            let ndc_y = 1.0 - 2.0 * (y as f32 + 0.5) / frame.height as f32;
+            let rd = Vec3::new(ndc_x / scale, ndc_y / scale, -1.0).normalize();
+            let to_c = Vec3::ZERO - camera.eye;
+            let b = to_c.dot(rd);
+            let perp = to_c - b * rd;
+            let r_perp = perp.length();
+            if r_perp >= 1.0 {
+                return None;
+            }
+            let h = (1.0 - r_perp * r_perp).sqrt();
+            let p = camera.eye + (b - h) * rd;
+            Some((5.0 - p.z, r_perp))
+        };
+        let sample_x = (128..frame.width)
+            .find(|&x| ray_hit(x, 128).is_some_and(|(_, r_perp)| r_perp >= 0.54))
+            .expect("ray at ~0.5 radial offset");
+        let (expected, r_perp) = ray_hit(sample_x, 128).unwrap();
+        assert!(
+            (r_perp - 0.55).abs() < 0.05,
+            "sample radial offset {r_perp}"
+        );
+        let actual = frame.depth[idx(sample_x, 128)];
+        assert!(actual.is_finite(), "curved sphere sample must hit");
+        assert!(
+            (actual - expected).abs() < 0.02,
+            "pixel {sample_x} depth {actual} vs analytic {expected}"
+        );
+        assert!(
+            actual > 4.08 && actual < 4.5,
+            "curved sphere depth {actual} must exceed center, not a flat billboard"
+        );
+
+        let outside = frame.depth[idx(221, 128)];
+        assert!(outside.is_finite(), "outside ray must hit quad");
+        assert!(
+            (outside - 5.0).abs() < 0.02,
+            "outside ray quad depth {outside} should be 5.0"
+        );
+
+        let mut shades = std::collections::HashSet::new();
+        for p in &frame.rgba {
+            if i32::from(p[0]) > i32::from(p[2]) + 30 {
+                shades.insert((p[0], p[1], p[2]));
+            }
+        }
+        assert!(
+            shades.len() >= 30,
+            "analytic sphere should have smooth shading, got {} shades",
+            shades.len()
+        );
+
+        let check_variant = |label: &str, cam: Camera, st: Settings| -> Frame {
+            let (variant, backend) =
+                render_scene_opts(&scene, cam, st, Device::Gpu, true).unwrap();
+            assert_eq!(backend, Backend::Gpu, "{label} backend");
+            let depth = variant.depth[idx(128, 128)];
+            assert!(depth.is_finite(), "{label} center depth finite");
+            assert!(
+                (depth - 4.0).abs() < 0.02,
+                "{label} center depth {depth} should be 4.0"
+            );
+            variant
+        };
+        check_variant(
+            "matcap",
+            camera,
+            Settings {
+                shading: Shading::Matcap,
+                ..settings
+            },
+        );
+        let wire = check_variant(
+            "wireframe",
+            camera,
+            Settings {
+                preset: Preset::Wireframe,
+                ..settings
+            },
+        );
+        assert_ne!(
+            wire.rgba, frame.rgba,
+            "wireframe output should differ from workbench"
+        );
+        check_variant(
+            "ssaa",
+            camera,
+            Settings {
+                ssaa: true,
+                ..settings
+            },
+        );
+        check_variant(
+            "orthographic",
+            Camera {
+                projection: Projection::Orthographic { height: 6.0 },
+                ..camera
+            },
+            settings,
+        );
+    }
+
+    #[test]
+    fn gpu_point_cloud_culling_subpixel_and_warm_cache() {
+        if !gpu_available() {
+            return;
+        }
+        let _guard = GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bg = [10, 10, 10, 255];
+        let settings = Settings {
+            width: 128,
+            height: 128,
+            background: bg,
+            ssaa: false,
+            ..Default::default()
+        };
+        let offscreen_scene = PreparedScene {
+            point_clouds: vec![point_cloud(
+                MeshKey::fresh_bmesh(),
+                Mat4::IDENTITY,
+                vec![[0.0, 0.0, 10.0, 0.5], [50.0, 0.0, 0.0, 0.5]],
+                None,
+            )],
+            ..Default::default()
+        };
+        let (offscreen, backend) =
+            render_scene_opts(&offscreen_scene, Camera::default(), settings, Device::Gpu, true)
+                .unwrap();
+        assert_eq!(backend, Backend::Gpu);
+        assert!(
+            offscreen.rgba.iter().all(|&p| p == bg),
+            "offscreen cloud must cull to background"
+        );
+
+        let oblique_scene = PreparedScene {
+            point_clouds: vec![point_cloud(
+                MeshKey::fresh_bmesh(),
+                Mat4::IDENTITY,
+                vec![[4.0, 0.0, 0.0, 0.4]],
+                Some(vec![[1.0, 1.0, 1.0, 1.0]]),
+            )],
+            ..Default::default()
+        };
+        let oblique_camera = Camera {
+            projection: Projection::Perspective {
+                vertical_fov: 90f32.to_radians(),
+            },
+            ..Default::default()
+        };
+        let (oblique, backend) =
+            render_scene_opts(&oblique_scene, oblique_camera, settings, Device::Gpu, true)
+                .unwrap();
+        assert_eq!(backend, Backend::Gpu);
+        let right_fg = (0..oblique.height).any(|y| {
+            (3 * oblique.width / 4..oblique.width)
+                .any(|x| oblique.rgba[y * oblique.width + x] != bg)
+        });
+        assert!(
+            right_fg,
+            "oblique FOV right-edge sphere should be visible"
+        );
+
+        // Off-axis perspective sphere has visible front-facing pixels with view-space
+        // n.z < 0 on its inner limb; shading must remain continuous across n.z == 0.
+        let limb_scene = PreparedScene {
+            point_clouds: vec![point_cloud(
+                MeshKey::fresh_bmesh(),
+                Mat4::IDENTITY,
+                vec![[-3.0, 0.0, 0.0, 1.2]],
+                Some(vec![[0.9, 0.2, 0.6, 1.0]]),
+            )],
+            ..Default::default()
+        };
+        for shading in [Shading::Clay, Shading::Matcap] {
+            let limb_settings = Settings {
+                width: 256,
+                height: 256,
+                shading,
+                background: bg,
+                ssaa: false,
+                ..Default::default()
+            };
+            let (limb, backend) = render_scene_opts(
+                &limb_scene,
+                oblique_camera,
+                limb_settings,
+                Device::Gpu,
+                true,
+            )
+            .unwrap();
+            assert_eq!(backend, Backend::Gpu);
+            // Verify every visible front-facing pixel with view-space n.z < 0 matches
+            // the exact unflipped outward-normal shading (not the inverted -n normal).
+            let center_v = Vec3::new(-3.0, 0.0, -5.0);
+            let radius = 1.2f32;
+            let y = limb.height / 2;
+            let ndc_y = 1.0 - (y as f32 + 0.5) / limb.height as f32 * 2.0;
+            let mut neg_nz_checked = 0usize;
+            for x in 0..limb.width {
+                let ndc_x = (x as f32 + 0.5) / limb.width as f32 * 2.0 - 1.0;
+                // 90 deg vertical FOV on a square viewport => scale = (1, 1).
+                let rd = Vec3::new(ndc_x, ndc_y, -1.0).normalize();
+                let b = center_v.dot(rd);
+                let perp = center_v - b * rd;
+                let d2 = perp.length_squared();
+                if d2 >= radius * radius * 0.99 {
+                    continue;
+                }
+                let hit = rd * (b - (radius * radius - d2).sqrt());
+                let n = (hit - center_v).normalize();
+                if n.z >= -0.05 {
+                    continue;
+                }
+                let light = n.dot(Vec3::new(-0.39, 0.62, 0.68)).max(0.0);
+                let mut value = 0.43 + 0.51 * light + 0.06 * n.y;
+                if shading == Shading::Matcap {
+                    let gloss = n.dot(Vec3::new(-0.21, 0.32, 0.923)).max(0.0);
+                    let rim = 1.0 - n.dot(-rd).max(0.0);
+                    value += 0.36 * gloss.powi(32) + 0.25 * rim * rim * rim;
+                }
+                let expected_r = (0.9 * 255.0 * value + 0.5).floor().clamp(0.0, 255.0) as u8;
+                let actual_r = limb.rgba[y * limb.width + x][0];
+                assert!(
+                    actual_r.abs_diff(expected_r) <= 1,
+                    "off-axis sphere ({shading:?}) at x={x} (n.z={:.3}): got r={actual_r}, expected {expected_r}",
+                    n.z
+                );
+                neg_nz_checked += 1;
+            }
+            assert!(
+                neg_nz_checked >= 2,
+                "expected visible front-facing pixels with n.z < -0.05, got {neg_nz_checked}"
+            );
+        }
+
+        let straddle_scene = PreparedScene {
+            point_clouds: vec![point_cloud(
+                MeshKey::fresh_bmesh(),
+                Mat4::IDENTITY,
+                vec![[0.0, 0.0, 4.95, 0.2]],
+                Some(vec![[1.0, 1.0, 1.0, 1.0]]),
+            )],
+            ..Default::default()
+        };
+        let straddle_camera = Camera {
+            near: 0.1,
+            ..Default::default()
+        };
+        let (straddle, backend) = render_scene_opts(
+            &straddle_scene,
+            straddle_camera,
+            settings,
+            Device::Gpu,
+            true,
+        )
+        .unwrap();
+        assert_eq!(backend, Backend::Gpu);
+        assert!(
+            straddle.depth.iter().all(|d| !d.is_nan()),
+            "near-plane sphere depths must never be NaN"
+        );
+        assert!(
+            straddle.rgba.iter().any(|&p| p != bg),
+            "near-plane sphere must leave foreground"
+        );
+
+        let tiny_key = MeshKey::fresh_bmesh();
+        let tiny_cloud = point_cloud(
+            tiny_key,
+            Mat4::IDENTITY,
+            vec![[0.0, 0.0, 0.0, 0.005]],
+            Some(vec![[1.0, 1.0, 1.0, 1.0]]),
+        );
+        let tiny_scene = PreparedScene {
+            point_clouds: vec![tiny_cloud.clone()],
+            ..Default::default()
+        };
+        let (tiny, backend) =
+            render_scene_opts(&tiny_scene, Camera::default(), settings, Device::Gpu, true)
+                .unwrap();
+        assert_eq!(backend, Backend::Gpu);
+        assert!(
+            tiny.rgba
+                .iter()
+                .any(|p| p[0] > bg[0] || p[1] > bg[1] || p[2] > bg[2]),
+            "sub-pixel sphere should brighten pixels above background"
+        );
+        assert!(
+            tiny.rgba
+                .iter()
+                .all(|p| p[0] < 240 && p[1] < 240 && p[2] < 240),
+            "sub-pixel sphere should be softly attenuated below full white"
+        );
+
+        let quad = quad_mesh(3.0, 0.01);
+        let quad_only_scene = scene_with_quad(&quad, Vec::new());
+        let occluded_scene = scene_with_quad(&quad, vec![tiny_cloud]);
+        let (quad_only, backend) = render_scene_opts(
+            &quad_only_scene,
+            Camera::default(),
+            settings,
+            Device::Gpu,
+            true,
+        )
+        .unwrap();
+        assert_eq!(backend, Backend::Gpu);
+        let (occluded, backend) = render_scene_opts(
+            &occluded_scene,
+            Camera::default(),
+            settings,
+            Device::Gpu,
+            true,
+        )
+        .unwrap();
+        assert_eq!(backend, Backend::Gpu);
+        assert_eq!(
+            occluded.rgba, quad_only.rgba,
+            "sub-pixel sphere must not poke through closer quad"
+        );
+        assert_eq!(
+            occluded.depth, quad_only.depth,
+            "occluded sub-pixel sphere must not alter depth"
+        );
+
+        let cache_cloud = point_cloud(
+            MeshKey::fresh_bmesh(),
+            Mat4::IDENTITY,
+            vec![[0.0, 0.0, 0.0, 0.6]],
+            Some(vec![[0.2, 0.9, 0.3, 1.0]]),
+        );
+        let cache_scene = PreparedScene {
+            point_clouds: vec![cache_cloud],
+            ..Default::default()
+        };
+        let (_, backend) =
+            render_scene_opts(&cache_scene, Camera::default(), settings, Device::Gpu, true)
+                .unwrap();
+        assert_eq!(backend, Backend::Gpu);
+        let before = gpu_stats();
+        let orbit = Camera {
+            eye: Vec3::new(3.0, 2.0, 4.0),
+            ..Default::default()
+        };
+        let (_, backend) =
+            render_scene_opts(&cache_scene, orbit, settings, Device::Gpu, true).unwrap();
+        assert_eq!(backend, Backend::Gpu);
+        let after = gpu_stats();
+        assert_eq!(
+            after.uploads, before.uploads,
+            "orbit must reuse cached point cloud buffers: {before:?} -> {after:?}"
+        );
+        assert!(
+            after.hits > before.hits,
+            "orbit must increment cache hits: {before:?} -> {after:?}"
+        );
+
+        let shared_key = MeshKey::fresh_bmesh();
+        let left = point_cloud(
+            shared_key,
+            Mat4::from_translation(Vec3::new(-1.2, 0.0, 0.0)),
+            vec![[0.0, 0.0, 0.0, 0.35]],
+            Some(vec![[1.0, 1.0, 1.0, 1.0]]),
+        );
+        let right = point_cloud(
+            shared_key,
+            Mat4::from_translation(Vec3::new(1.2, 0.0, 0.0)),
+            vec![[0.0, 0.0, 0.0, 0.35]],
+            Some(vec![[1.0, 1.0, 1.0, 1.0]]),
+        );
+        let duplicate_scene = PreparedScene {
+            point_clouds: vec![left, right],
+            ..Default::default()
+        };
+        let duplicate_settings = Settings {
+            width: 256,
+            height: 256,
+            background: bg,
+            ..Default::default()
+        };
+        let (dup, backend) = render_scene_opts(
+            &duplicate_scene,
+            Camera::default(),
+            duplicate_settings,
+            Device::Gpu,
+            true,
+        )
+        .unwrap();
+        assert_eq!(backend, Backend::Gpu);
+        let has_left = (0..dup.height).any(|y| {
+            (0..dup.width / 2).any(|x| dup.rgba[y * dup.width + x] != bg)
+        });
+        let has_right = (0..dup.height).any(|y| {
+            (dup.width / 2..dup.width).any(|x| dup.rgba[y * dup.width + x] != bg)
+        });
+        assert!(
+            has_left && has_right,
+            "duplicate same-key point clouds must both render: left={has_left} right={has_right}"
+        );
+    }
+
+    #[test]
+    fn gpu_instance_cloud_compute_cull_and_warm_cache() {
+        if !gpu_available() {
+            return;
+        }
+        let _guard = GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bg = [20, 22, 24, 255];
+        let settings = Settings {
+            width: 256,
+            height: 256,
+            background: bg,
+            ssaa: false,
+            ..Default::default()
+        };
+        let mut transforms: Vec<[f32; 12]> = Vec::with_capacity(1000);
+        let mut colors: Vec<[f32; 4]> = Vec::with_capacity(1000);
+        for i in 0..500 {
+            let gx = i % 25;
+            let gy = i / 25;
+            let x = (gx as f32 / 24.0 - 0.5) * 3.0;
+            let y = (gy as f32 / 19.0 - 0.5) * 2.4;
+            let sx = 0.045 + 0.01 * (i % 4) as f32;
+            let sy = 0.07;
+            let sz = 0.03 + 0.005 * ((i / 4) % 3) as f32;
+            transforms.push([
+                sx, 0.0, 0.0, x, 0.0, sy, 0.0, y, 0.0, 0.0, sz, 0.0,
+            ]);
+            let r = (i % 5) as f32 / 4.0;
+            let g = ((i / 5) % 5) as f32 / 4.0;
+            let b = ((i / 25) % 4) as f32 / 3.0;
+            colors.push([r, g, b, 1.0]);
+        }
+        for i in 0..500 {
+            let gx = i % 25;
+            let gy = i / 25;
+            let x = (gx as f32 / 24.0 - 0.5) * 3.0;
+            let y = (gy as f32 / 19.0 - 0.5) * 2.4;
+            transforms.push([
+                0.05, 0.0, 0.0, x, 0.0, 0.05, 0.0, y, 0.0, 0.0, 0.05, 20.0,
+            ]);
+            colors.push([0.5, 0.5, 0.5, 1.0]);
+        }
+        let transforms: Arc<[[f32; 12]]> = Arc::from(transforms);
+        let colors: Arc<[[f32; 4]]> = Arc::from(colors);
+        let cloud = InstanceCloud {
+            key: MeshKey::fresh_bmesh(),
+            mesh: unit_octahedron_mesh(),
+            parent: Mat4::IDENTITY,
+            transforms,
+            colors: Some(colors),
+        };
+        let scene = PreparedScene {
+            instance_clouds: vec![cloud.clone()],
+            ..Default::default()
+        };
+        let (frame, backend) =
+            render_scene_opts(&scene, Camera::default(), settings, Device::Gpu, true).unwrap();
+        assert_eq!(backend, Backend::Gpu);
+        assert!(
+            frame.rgba.iter().any(|&p| p != bg),
+            "front grid instances must render"
+        );
+        let mut distinct = std::collections::HashSet::new();
+        for p in &frame.rgba {
+            if *p != bg {
+                distinct.insert((p[0], p[1], p[2]));
+            }
+        }
+        assert!(
+            distinct.len() >= 8,
+            "per-instance colors should produce distinct output, got {}",
+            distinct.len()
+        );
+
+        let look_away = Camera {
+            eye: Vec3::new(0.0, 0.0, 5.0),
+            target: Vec3::new(0.0, 100.0, 5.0),
+            up: Vec3::Z,
+            ..Default::default()
+        };
+        let (hidden, backend) =
+            render_scene_opts(&scene, look_away, settings, Device::Gpu, true).unwrap();
+        assert_eq!(backend, Backend::Gpu);
+        assert!(
+            hidden.rgba.iter().all(|&p| p == bg),
+            "looking away must cull every instance"
+        );
+
+        let before = gpu_stats();
+        let mut moved = cloud;
+        moved.parent = Mat4::from_translation(Vec3::new(0.3, -0.2, 0.0));
+        let moved_scene = PreparedScene {
+            instance_clouds: vec![moved],
+            ..Default::default()
+        };
+        let orbit = Camera {
+            eye: Vec3::new(3.0, 2.0, 4.0),
+            ..Default::default()
+        };
+        let (orbited, backend) =
+            render_scene_opts(&moved_scene, orbit, settings, Device::Gpu, true).unwrap();
+        assert_eq!(backend, Backend::Gpu);
+        assert!(
+            orbited.rgba.iter().any(|&p| p != bg),
+            "orbited translated cloud must stay visible"
+        );
+        let after = gpu_stats();
+        assert_eq!(
+            after.uploads, before.uploads,
+            "orbit/translate must reuse cached mesh: {before:?} -> {after:?}"
+        );
+        assert!(
+            after.hits > before.hits,
+            "orbit/translate must increment hits: {before:?} -> {after:?}"
+        );
+    }
+
+    #[test]
+    fn cpu_point_cloud_fallback_renders() {
+        let cloud = point_cloud(
+            MeshKey::fresh_bmesh(),
+            Mat4::IDENTITY,
+            vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0]],
+            Some(vec![[0.9, 0.2, 0.2, 1.0], [1.0, 1.0, 1.0, 1.0]]),
+        );
+        let scene = PreparedScene {
+            point_clouds: vec![cloud],
+            ..Default::default()
+        };
+        let settings = Settings {
+            width: 65,
+            height: 65,
+            ssaa: false,
+            ..Default::default()
+        };
+        let (frame, backend) =
+            render_scene_opts(&scene, Camera::default(), settings, Device::Cpu, true).unwrap();
+        assert_eq!(backend, Backend::Cpu);
+        assert!(
+            frame.rgba.iter().any(|&p| p != settings.background),
+            "CPU point cloud must leave foreground"
+        );
+        let center = frame.depth[32 * frame.width + 32];
+        assert!(center.is_finite(), "CPU center depth finite");
+        assert!(
+            (center - 4.0).abs() < 0.05,
+            "CPU center depth {center} near 4.0"
+        );
     }
 }

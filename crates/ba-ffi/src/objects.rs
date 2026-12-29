@@ -965,9 +965,6 @@ pub unsafe extern "C" fn ba_scene_instances(
             .checked_mul(12)
             .ok_or_else(|| invalid("instance transform overflow"))?;
         let flat = unsafe { slice(transforms, len)? };
-        if flat.iter().any(|value| !value.is_finite()) {
-            return Err(invalid("instance transforms must be finite"));
-        }
         let blocks = flat.as_chunks::<12>().0;
         let name = unsafe { text(name)? };
         let id = crate::engine::with_engine(scene, |ctx| {
@@ -1015,9 +1012,6 @@ pub unsafe extern "C" fn ba_scene_instances_trs(
             .checked_mul(3)
             .ok_or_else(|| invalid("instance position overflow"))?;
         let positions = unsafe { slice(positions, position_len)? };
-        if positions.iter().any(|value| !value.is_finite()) {
-            return Err(invalid("instance positions must be finite"));
-        }
         let positions = positions.as_chunks::<3>().0;
         let rotations: &[f32] = if rotations.is_null() {
             &[]
@@ -1026,11 +1020,7 @@ pub unsafe extern "C" fn ba_scene_instances_trs(
             let rotation_len = count
                 .checked_mul(width)
                 .ok_or_else(|| invalid("instance rotation overflow"))?;
-            let values = unsafe { slice(rotations, rotation_len)? };
-            if values.iter().any(|value| !value.is_finite()) {
-                return Err(invalid("instance rotations must be finite"));
-            }
-            values
+            unsafe { slice(rotations, rotation_len)? }
         };
         let scales: &[f32] = if scales.is_null() || scale_stride == 0 {
             &[]
@@ -1038,11 +1028,7 @@ pub unsafe extern "C" fn ba_scene_instances_trs(
             let scale_len = count
                 .checked_mul(scale_stride as usize)
                 .ok_or_else(|| invalid("instance scale overflow"))?;
-            let values = unsafe { slice(scales, scale_len)? };
-            if values.iter().any(|value| !value.is_finite()) {
-                return Err(invalid("instance scales must be finite"));
-            }
-            values
+            unsafe { slice(scales, scale_len)? }
         };
         let name = unsafe { text(name)? };
         let transforms = crate::engine::pointcloud_ops::compose_transforms(
@@ -1084,17 +1070,8 @@ pub unsafe extern "C" fn ba_scene_point_cloud(
             .checked_mul(3)
             .ok_or_else(|| invalid("point cloud position overflow"))?;
         let positions = unsafe { slice(positions, position_len)? };
-        if positions.iter().any(|value| !value.is_finite()) {
-            return Err(invalid("point positions must be finite"));
-        }
         let positions = positions.as_chunks::<3>().0;
         let radii = unsafe { slice(radii, count)? };
-        if radii
-            .iter()
-            .any(|value| !value.is_finite() || *value < 0.0)
-        {
-            return Err(invalid("point radii must be finite and non-negative"));
-        }
         let name = unsafe { text(name)? };
         let id = crate::engine::with_engine(scene, |ctx| {
             crate::engine::pointcloud_ops::create_point_cloud(ctx, &name, positions, radii)

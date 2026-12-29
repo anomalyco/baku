@@ -2580,6 +2580,113 @@ fn pointcloud_spray_proxy_binds_and_restores_natively() {
 }
 
 #[test]
+fn pointcloud_spray_proxy_emits_bapcld02_with_velocities() {
+    use ba_fluid_gpu::{
+        GpuWhitewater,
+        export::{BfluidFrame, write_bfluid_bytes},
+    };
+    let mut eng = NativeEngine::new().unwrap();
+    eng.file_reset(64, 64, 1, 24).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let legacy_dir = dir.path().join("spray_bfluid");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let drops = vec![
+        GpuWhitewater {
+            pos_life: [0.1, 0.2, 0.3, 0.6],
+            vel_kind: [1.25, -2.5, 5.0, 0.0],
+            meta: [0.02, 1.0, 0.0, 0.0],
+        },
+        GpuWhitewater {
+            pos_life: [-0.3, 0.1, 0.4, 0.7],
+            vel_kind: [-0.5, 0.75, 0.0, 1.0],
+            meta: [0.01, 1.0, 0.0, 0.0],
+        },
+    ];
+    let spray_bytes = write_bfluid_bytes(&BfluidFrame {
+        frame: 1,
+        whitewater: drops,
+        ..Default::default()
+    })
+    .unwrap();
+    std::fs::write(legacy_dir.join("spray_0001.bfluid"), &spray_bytes).unwrap();
+
+    let pc_data = eng.create(Kind::PointCloud, "SprayCloudData").unwrap();
+    let pc_ob = eng.create_object("SprayCloud", Some(pc_data)).unwrap();
+    eng.idprop_set(
+        pc_ob,
+        "baku_fluid_sequence_dir",
+        serde_json::json!(legacy_dir.to_string_lossy()),
+    )
+    .unwrap();
+    eng.idprop_set(pc_ob, "baku_fluid_layer", serde_json::json!("spray"))
+        .unwrap();
+
+    let local = Local::discover(&eng)
+        .expect("discover pointcloud proxy")
+        .expect("found local spray track");
+    let bound = local.bind(&mut eng, 1).expect("bind POINTCLOUD spray proxy");
+    assert_eq!(eng.pointcloud_point_count(pc_ob).unwrap(), 2);
+
+    let entity = eng.object_entity_id("SprayCloud").expect("spray entity id");
+    let snapshot = eng.snapshot();
+    let root = snapshot.root_record();
+    let asset = ba_core::scene::ids(&snapshot, root.assets)
+        .filter_map(|id| snapshot.asset(id))
+        .find(|bytes| bytes.starts_with(b"BAPCLD02") && bytes.get(8..24) == Some(&entity[..]))
+        .expect("BAPCLD02 asset for spray point cloud");
+
+    fn take<'a>(rest: &mut &'a [u8], len: usize) -> &'a [u8] {
+        let (head, tail) = rest
+            .split_at_checked(len)
+            .expect("truncated BAPCLD02 asset");
+        *rest = tail;
+        head
+    }
+    let floats = |bytes: &[u8]| -> Vec<f32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect()
+    };
+
+    let mut rest = asset;
+    assert_eq!(take(&mut rest, 8), b"BAPCLD02");
+    assert_eq!(take(&mut rest, 16), &entity[..]);
+    let _material = take(&mut rest, 16);
+    let flags = u32::from_le_bytes(take(&mut rest, 4).try_into().unwrap());
+    let count = u32::from_le_bytes(take(&mut rest, 4).try_into().unwrap());
+    assert_eq!(count, 2);
+    assert_ne!(flags & 4, 0, "expected BAPCLD02 velocity flag: {flags:#x}");
+    let count = count as usize;
+    let points = floats(take(&mut rest, count * 16));
+    assert_eq!(points, vec![0.1, 0.2, 0.3, 0.02, -0.3, 0.1, 0.4, 0.01]);
+    if flags & 2 != 0 {
+        let _random = take(&mut rest, count * 4);
+    }
+    let velocities = floats(take(&mut rest, count * 12));
+    assert_eq!(velocities, vec![1.25, -2.5, 5.0, -0.5, 0.75, 0.0]);
+    let attr_count = u32::from_le_bytes(take(&mut rest, 4).try_into().unwrap());
+    let mut attr_names = Vec::new();
+    for _ in 0..attr_count {
+        let name_len = u32::from_le_bytes(take(&mut rest, 4).try_into().unwrap()) as usize;
+        let name = std::str::from_utf8(take(&mut rest, name_len)).unwrap().to_owned();
+        let components = u32::from_le_bytes(take(&mut rest, 4).try_into().unwrap()) as usize;
+        let _values = take(&mut rest, count * components * 4);
+        attr_names.push((name, components));
+    }
+    assert!(rest.is_empty(), "trailing bytes in BAPCLD02 asset");
+    assert!(
+        attr_names.iter().all(|(name, _)| name != "velocity"),
+        "velocity must use the BAPCLD02 velocity block, not extra attributes: {attr_names:?}"
+    );
+
+    bound.finish(&mut eng).unwrap();
+    assert_eq!(eng.pointcloud_point_count(pc_ob).unwrap(), 0);
+}
+
+#[test]
 fn external_vdb_volume_uses_vo_code_and_preflights_vdb_track() {
     use ba_blend::{Blend, Block};
     let mut engine = NativeEngine::from_bytes(

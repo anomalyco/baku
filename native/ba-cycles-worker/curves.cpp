@@ -1,4 +1,5 @@
 #include "curves.h"
+#include "motion.h"
 #include "scene/hair.h"
 #include "scene/pointcloud.h"
 #include "util/hash.h"
@@ -214,14 +215,17 @@ void sync_particle_pointcloud(Scene &scene, Reader &r, PointCloud *&pc, Shader *
 }
 
 void sync_native_pointcloud(Scene &scene, Reader &r, PointCloud *&pc, Shader *shader, bool rebuild,
-                            bool shader_changed, uint32_t flags, uint32_t points)
+                            bool shader_changed, uint32_t flags, uint32_t points,
+                            const Shutter &shutter)
 {
   require(points && points <= INT32_MAX, "invalid native pointcloud count");
-  require(!(flags & ~3u), "invalid native pointcloud flags");
+  require(!(flags & ~7u), "invalid native pointcloud flags");
   if (!pc)
     pc = scene.create_node<PointCloud>();
   if (rebuild) {
     pc->clear(true);
+    pc->set_use_motion_blur(false);
+    pc->set_motion_steps(0);
     pc->resize(int(points));
     auto *p = pc->get_position_for_write();
     auto *rad = pc->get_radius_for_write();
@@ -246,6 +250,62 @@ void sync_native_pointcloud(Scene &scene, Reader &r, PointCloud *&pc, Shader *sh
       for (uint32_t i = 0; i < points; ++i)
         random[i] = hash_uint2_to_float(i, 0);
     }
+    bool any_nonzero_vel = false;
+    if (flags & 4) {
+      auto *attr = pc->attributes.add(ustring("ba:velocity"), TypeVector, ATTR_ELEMENT_VERTEX);
+      auto *data = attr->data_for_write<packed_float3>();
+      for (uint32_t i = 0; i < points; ++i) {
+        const float x = r.f32(), y = r.f32(), z = r.f32();
+        require(std::isfinite(x) && std::isfinite(y) && std::isfinite(z),
+                "invalid native pointcloud velocity");
+        data[i] = make_float3(x, y, z);
+        any_nonzero_vel |= x != 0.0f || y != 0.0f || z != 0.0f;
+      }
+    }
+    const bool use_vel_motion =
+        (flags & 4u) != 0 && any_nonzero_vel && (shutter.close > shutter.open) &&
+        shutter.seconds_per_frame > 0.0f && std::isfinite(shutter.open) &&
+        std::isfinite(shutter.close) && std::isfinite(shutter.seconds_per_frame);
+    if (use_vel_motion) {
+      pc->set_use_motion_blur(true);
+      pc->set_motion_steps(3);
+      auto *attr_P = pc->attributes.find(ATTR_STD_POSITION);
+      auto *attr_R = pc->attributes.find(ATTR_STD_RADIUS);
+      attr_P->add_motion(pc);
+      attr_R->add_motion(pc);
+      const float start = shutter.open * shutter.seconds_per_frame;
+      const float end = shutter.close * shutter.seconds_per_frame;
+      const float mid = 0.5f * (start + end);
+      const float times[3] = {start, mid, end};
+      const packed_float3 *P0 = pc->get_position();
+      const float *R0 = pc->get_radius();
+      auto *vel_attr = pc->attributes.find(ustring("ba:velocity"));
+      const auto *V = vel_attr->data<packed_float3>();
+      for (int s = 0; s < 3; ++s) {
+        if (s == 1)
+          continue;
+        const int attr_step = attr_P->time_step_to_attr_step(s, 3);
+        auto *dst_P = attr_P->data_for_write<packed_float3>(attr_step);
+        auto *dst_R = attr_R->data_for_write<float>(attr_step);
+        for (uint32_t i = 0; i < points; ++i) {
+          dst_P[i] = float3(P0[i]) + float3(V[i]) * times[s];
+          dst_R[i] = R0[i];
+        }
+      }
+      if (mid != 0.0f) {
+        auto *dst_P = attr_P->data_for_write<packed_float3>(0);
+        for (uint32_t i = 0; i < points; ++i)
+          dst_P[i] = float3(P0[i]) + float3(V[i]) * mid;
+      }
+      attr_P->modified = true;
+      attr_R->modified = true;
+    } else {
+      pc->set_use_motion_blur(false);
+      pc->set_motion_steps(0);
+      for (const auto standard : {ATTR_STD_POSITION, ATTR_STD_RADIUS})
+        if (auto *attr = pc->attributes.find(standard); attr && attr->has_motion())
+          attr->remove_motion();
+    }
     const auto attr_count = r.u32();
     for (uint32_t a = 0; a < attr_count; ++a) {
       const auto name = r.text();
@@ -254,31 +314,36 @@ void sync_native_pointcloud(Scene &scene, Reader &r, PointCloud *&pc, Shader *sh
       require(components == 1 || components == 3 || components == 4,
               "invalid native pointcloud attribute width");
       const auto type = components == 1 ? TypeFloat : components == 3 ? TypeVector : TypeRGBA;
-      auto *attr =
-          pc->attributes.add(ustring(("ba:" + name).c_str()), type, ATTR_ELEMENT_VERTEX);
+      const bool velocity_alias = (flags & 4u) && name == "velocity";
+      Attribute *attr = nullptr;
+      if (!velocity_alias)
+        attr = pc->attributes.add(ustring(("ba:" + name).c_str()), type, ATTR_ELEMENT_VERTEX);
       if (components == 1) {
-        auto *data = attr->data_for_write<float>();
+        float *data = attr ? attr->data_for_write<float>() : nullptr;
         for (uint32_t i = 0; i < points; ++i) {
           const float value = r.f32();
           require(std::isfinite(value), "invalid native pointcloud attribute value");
-          data[i] = value;
+          if (data)
+            data[i] = value;
         }
       } else if (components == 3) {
-        auto *data = attr->data_for_write<packed_float3>();
+        packed_float3 *data = attr ? attr->data_for_write<packed_float3>() : nullptr;
         for (uint32_t i = 0; i < points; ++i) {
           const float x = r.f32(), y = r.f32(), z = r.f32();
           require(std::isfinite(x) && std::isfinite(y) && std::isfinite(z),
                   "invalid native pointcloud attribute value");
-          data[i] = make_float3(x, y, z);
+          if (data)
+            data[i] = make_float3(x, y, z);
         }
       } else {
-        auto *data = attr->data_for_write<float4>();
+        float4 *data = attr ? attr->data_for_write<float4>() : nullptr;
         for (uint32_t i = 0; i < points; ++i) {
           const float x = r.f32(), y = r.f32(), z = r.f32(), w = r.f32();
           require(std::isfinite(x) && std::isfinite(y) && std::isfinite(z) &&
                       std::isfinite(w),
                   "invalid native pointcloud attribute value");
-          data[i] = make_float4(x, y, z, w);
+          if (data)
+            data[i] = make_float4(x, y, z, w);
         }
       }
     }

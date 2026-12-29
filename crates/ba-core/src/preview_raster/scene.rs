@@ -72,13 +72,25 @@ pub struct Instance {
 /// A bulk cloud of instances of one [`PreparedMesh`] prototype.
 #[derive(Clone, Debug)]
 pub struct InstanceCloud {
+    pub key: MeshKey,
     pub mesh: Arc<PreparedMesh>,
     /// Local-to-world transform of the owning cloud entity.
     pub parent: Mat4,
     /// Local-space row-major 3x4 affine matrices, one per instance.
-    pub transforms: Vec<[f32; 12]>,
+    pub transforms: Arc<[[f32; 12]]>,
     /// Optional linear RGBA per instance.
-    pub colors: Option<Vec<[f32; 4]>>,
+    pub colors: Option<Arc<[[f32; 4]]>>,
+}
+
+/// A native point cloud rendered as analytic ray-sphere splats.
+#[derive(Clone, Debug)]
+pub struct PointCloud {
+    pub key: MeshKey,
+    pub parent: Mat4,
+    /// Local-space `[x, y, z, radius]` per point. Points with `radius <= 0.0` are skipped.
+    pub points: Arc<[[f32; 4]]>,
+    /// Optional linear RGBA per point; `None` uses `Settings::clay`.
+    pub colors: Option<Arc<[[f32; 4]]>>,
 }
 
 /// A set of instanced [`PreparedMesh`] objects ready to render.
@@ -86,6 +98,7 @@ pub struct InstanceCloud {
 pub struct PreparedScene {
     pub instances: Vec<Instance>,
     pub instance_clouds: Vec<InstanceCloud>,
+    pub point_clouds: Vec<PointCloud>,
 }
 
 impl PreparedScene {
@@ -97,7 +110,15 @@ impl PreparedScene {
                 flipped: false,
             }],
             instance_clouds: Vec::new(),
+            point_clouds: Vec::new(),
         }
+    }
+
+    pub fn point_count(&self) -> usize {
+        self.point_clouds
+            .iter()
+            .map(|c| c.points.len())
+            .fold(0usize, usize::saturating_add)
     }
 
     pub fn triangle_count(&self) -> usize {
