@@ -687,4 +687,66 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn capture_samples_animated_and_parented_camera_world_matrices() {
+        let bytes = ba_core::dom::ResetSpec {
+            factory: true,
+            ..Default::default()
+        }
+        .encode()
+        .unwrap();
+        let mut eng = NativeEngine::from_bytes(&bytes).unwrap();
+        let scene = eng.active_scene().unwrap();
+        eng.set_i32(scene, "frame_start", 1).unwrap();
+        eng.set_i32(scene, "frame_end", 3).unwrap();
+        let camera = eng.find(Kind::Object, "Camera").unwrap();
+        let cube = eng.find(Kind::Object, "Cube").unwrap();
+
+        eng.defer_edit_no_flush(|eng| -> ba_core::dom::Result<()> {
+            eng.keyframes_insert(
+                camera,
+                "location",
+                &[
+                    (1.0, vec![0.0, -5.0, 2.0]),
+                    (3.0, vec![7.0, -5.0, 2.0]),
+                ],
+            )?;
+            let rig = eng.create(Kind::Object, "Rig")?;
+            eng.create_constraint(rig, "COPY_LOCATION", "Copy")?;
+            eng.keyframes_insert(
+                rig,
+                "location",
+                &[(1.0, vec![0.0, 0.0, 0.0]), (3.0, vec![10.0, 0.0, 0.0])],
+            )?;
+            let rig_data = eng.create(Kind::Camera, "RigCamData")?;
+            eng.create_object("RigCam", Some(rig_data))?;
+            eng.rna_set_any_json("D.objects[\"RigCam\"].parent", "\"Rig\"")?;
+            eng.keyframes_insert(
+                cube,
+                "location",
+                &[(1.0, vec![0.0, 0.0, 0.0]), (3.0, vec![2.0, 0.0, 0.0])],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let animated = capture_camera(&mut eng, 3, "Camera", [64, 48]).unwrap();
+        let x = animated["location"][0].as_f64().unwrap();
+        assert!((x - 7.0).abs() < 1e-4, "{animated}");
+
+        let parented = capture_camera(&mut eng, 3, "RigCam", [64, 48]).unwrap();
+        let x = parented["location"][0].as_f64().unwrap();
+        assert!((x - 10.0).abs() < 1e-4, "{parented}");
+
+        eng.frame_set(3).unwrap();
+        let mesh = eng.get_json(cube, "matrix_world").unwrap();
+        let x = mesh[12].as_f64().unwrap();
+        assert!((x - 2.0).abs() < 1e-4, "{mesh}");
+
+        let rig_cam = eng.find(Kind::Object, "RigCam").unwrap();
+        let parented_world = eng.get_json(rig_cam, "matrix_world").unwrap();
+        let x = parented_world[12].as_f64().unwrap();
+        assert!((x - 10.0).abs() < 1e-4, "{parented_world}");
+    }
 }

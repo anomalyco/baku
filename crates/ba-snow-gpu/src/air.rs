@@ -88,8 +88,8 @@ impl Default for PowderConfig {
         Self {
             capacity: 400_000,
             threshold: 0.6,
-            rate: 90.0,
-            radius: [0.00015, 0.0015],
+            rate: 140.0,
+            radius: [0.00025, 0.0012],
             seed: 1,
         }
     }

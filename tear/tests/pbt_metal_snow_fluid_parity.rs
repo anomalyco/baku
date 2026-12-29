@@ -263,6 +263,7 @@ fn synthetic_snow_frame() -> SnowFrame {
             id: 0x1234_5678,
             seed: 0x9abc_def0,
         }],
+        ..Default::default()
     }
 }
 

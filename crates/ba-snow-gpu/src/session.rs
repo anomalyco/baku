@@ -1,5 +1,5 @@
 //! A complete snow shot: cover, loose volumes, snowfall, wind and powder.
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use bytemuck::Zeroable;
 use glam::Vec3;
@@ -8,6 +8,7 @@ use crate::{
     SnowConfig, SnowError, SnowFrame, SnowParticle, SnowResult, SnowSolver, SnowStats,
     SnowVramStats,
     air::{AirField, PowderConfig, SnowfallConfig, WindConfig},
+    cling::ClingTracker,
     cover::{CoverConfig, CoverSkirt, Receiver, sample_cover_with_skirt},
 };
 use ba_fluid_gpu::gpu_context::GpuContext;
@@ -139,11 +140,161 @@ impl Volume {
     }
 }
 
+/// Groups cover particles into vertical lattice columns keyed by their world
+/// column coordinate, recovering exact column centres from the unjittered
+/// bottom and anchored top layers so interior jitter never splits a column.
+fn group_cover_columns(
+    particles: &[SnowParticle],
+    spacing: f32,
+    jitter_tol: f32,
+) -> HashMap<(i32, i32), Vec<usize>> {
+    let mut counts: HashMap<(u32, u32), u32> = HashMap::new();
+    for p in particles {
+        *counts
+            .entry((p.position[0].to_bits(), p.position[1].to_bits()))
+            .or_insert(0) += 1;
+    }
+    let mut centers: Vec<[f32; 2]> = Vec::new();
+    for (&(xb, yb), &count) in &counts {
+        if count >= 2 {
+            centers.push([f32::from_bits(xb), f32::from_bits(yb)]);
+        }
+    }
+    let mut buckets: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (i, c) in centers.iter().enumerate() {
+        let key = (
+            (c[0] / spacing).floor() as i32,
+            (c[1] / spacing).floor() as i32,
+        );
+        buckets.entry(key).or_default().push(i);
+    }
+    let tol2 = jitter_tol * jitter_tol;
+    let mut columns: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (i, p) in particles.iter().enumerate() {
+        let x = p.position[0];
+        let y = p.position[1];
+        let bx = (x / spacing).floor() as i32;
+        let by = (y / spacing).floor() as i32;
+        let mut best = None;
+        let mut best_d2 = f32::INFINITY;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(list) = buckets.get(&(bx + dx, by + dy)) {
+                    for &ci in list {
+                        let c = centers[ci];
+                        let d2 = (x - c[0]) * (x - c[0]) + (y - c[1]) * (y - c[1]);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best = Some(ci);
+                        }
+                    }
+                }
+            }
+        }
+        let [cx, cy] = match best {
+            Some(ci) if best_d2 <= tol2 => centers[ci],
+            _ => [x, y],
+        };
+        let key = ((cx / spacing).round() as i32, (cy / spacing).round() as i32);
+        columns.entry(key).or_default().push(i);
+    }
+    columns
+}
+
+struct ColumnSpan {
+    base: f32,
+    top: f32,
+    particles: Vec<(usize, usize)>,
+}
+
+/// Stacks later covers directly on top of earlier ones without double mass:
+/// columns sharing support are lifted to the previous top, lower layers gain
+/// the overburden of the new snow, and dense sub-layers keep resting compaction.
+fn stack_cover_layers(layers: &mut [Vec<SnowParticle>], spacing: f32, config: &SnowConfig) {
+    if layers.len() <= 1 || !spacing.is_finite() || spacing <= 0.0 {
+        return;
+    }
+    let mut spans: HashMap<(i32, i32), Vec<ColumnSpan>> = HashMap::new();
+    let jitter_tol = 0.55 * spacing;
+    for ci in 0..layers.len() {
+        if layers[ci].is_empty() {
+            continue;
+        }
+        let columns = group_cover_columns(&layers[ci], spacing, jitter_tol);
+        let (earlier, rest) = layers.split_at_mut(ci);
+        let current = &mut rest[0];
+        type LayerColumn = ((i32, i32), f32, f32, Vec<usize>);
+        let mut current_columns: Vec<LayerColumn> =
+            Vec::with_capacity(columns.len());
+        for (key, idxs) in columns {
+            let mut min_z = f32::INFINITY;
+            let mut max_z = f32::NEG_INFINITY;
+            for &idx in &idxs {
+                let z = current[idx].position[2];
+                if z < min_z {
+                    min_z = z;
+                }
+                if z > max_z {
+                    max_z = z;
+                }
+            }
+            if !min_z.is_finite() || !max_z.is_finite() {
+                continue;
+            }
+            let base = min_z - 0.5 * spacing;
+            let top = max_z + 0.5 * spacing;
+            current_columns.push((key, base, top, idxs));
+        }
+        for (key, new_base, new_top, idxs) in current_columns {
+            let span_list = spans.entry(key).or_default();
+            let mut matched = None;
+            let mut best = f32::INFINITY;
+            for (si, span) in span_list.iter().enumerate() {
+                let d = (new_base - span.base).abs();
+                if d <= 2.5 * spacing && d < best {
+                    best = d;
+                    matched = Some(si);
+                }
+            }
+            if let Some(si) = matched {
+                let span = &mut span_list[si];
+                let dz = (span.top - new_base).max(0.0);
+                let added = (new_top - new_base).max(0.0);
+                span.top += added;
+                for &(pl, pi) in &span.particles {
+                    let p = &mut earlier[pl][pi];
+                    p.overburden += added;
+                    if config
+                        .materials
+                        .get(p.material as usize)
+                        .is_some_and(|m| m.density > 200.0)
+                    {
+                        let seed = (0.18 + 0.22 * (added / 0.25).min(1.0)).min(0.40);
+                        p.compaction = p.compaction.max(seed);
+                    }
+                }
+                for &idx in &idxs {
+                    current[idx].position[2] += dz;
+                }
+                span.particles.extend(idxs.into_iter().map(|idx| (ci, idx)));
+            } else {
+                let refs: Vec<(usize, usize)> = idxs.into_iter().map(|idx| (ci, idx)).collect();
+                span_list.push(ColumnSpan {
+                    base: new_base,
+                    top: new_top,
+                    particles: refs,
+                });
+            }
+        }
+    }
+}
+
 pub struct SnowSession {
     config: SnowSceneConfig,
     solver: SnowSolver,
     air: Option<AirField>,
     skirts: Vec<CoverSkirt>,
+    cling: ClingTracker,
 }
 
 impl SnowSession {
@@ -158,20 +309,53 @@ impl SnowSession {
         }
         let spacing = config.solver.spacing();
         let mut skirts = Vec::new();
-        for cover in &config.covers {
-            let receivers: Vec<_> = cover
-                .surfaces
-                .iter()
-                .map(|s| Receiver {
-                    vertices: &s.vertices,
-                    triangles: &s.triangles,
-                    holds_snow: s.holds_snow,
-                })
-                .collect();
-            let (particles, skirt) = sample_cover_with_skirt(&receivers, &cover.config, spacing)?;
-            solver.add(&particles, true)?;
-            if let Some(skirt) = skirt {
-                skirts.push(skirt);
+        let cling = ClingTracker::new(&config.solver);
+        if config.covers.len() <= 1 {
+            for cover in &config.covers {
+                let receivers: Vec<_> = cover
+                    .surfaces
+                    .iter()
+                    .map(|s| Receiver {
+                        vertices: &s.vertices,
+                        triangles: &s.triangles,
+                        holds_snow: s.holds_snow,
+                    })
+                    .collect();
+                let (particles, skirt) =
+                    sample_cover_with_skirt(&receivers, &cover.config, spacing)?;
+                solver.add(&particles, true)?;
+                if let Some(skirt) = skirt {
+                    skirts.push(skirt);
+                }
+            }
+        } else {
+            let mut layers = Vec::with_capacity(config.covers.len());
+            for cover in &config.covers {
+                let receivers: Vec<_> = cover
+                    .surfaces
+                    .iter()
+                    .map(|s| Receiver {
+                        vertices: &s.vertices,
+                        triangles: &s.triangles,
+                        holds_snow: s.holds_snow,
+                    })
+                    .collect();
+                let (particles, skirt) =
+                    sample_cover_with_skirt(&receivers, &cover.config, spacing)?;
+                if let Some(skirt) = skirt {
+                    skirts.push(skirt);
+                }
+                layers.push(particles);
+            }
+            stack_cover_layers(&mut layers, spacing, &config.solver);
+            if skirts.len() > 1 {
+                let total_depth: f32 = skirts.iter().map(|s| s.depth_m).sum();
+                for skirt in &mut skirts {
+                    skirt.depth_m = skirt.depth_m.max(total_depth);
+                }
+            }
+            for layer in &layers {
+                solver.add(layer, true)?;
             }
         }
         for volume in &config.volumes {
@@ -183,6 +367,7 @@ impl SnowSession {
             solver,
             air,
             skirts,
+            cling,
         })
     }
 
@@ -251,6 +436,13 @@ impl SnowSession {
         for skirt in &self.skirts {
             crate::mesher::apply_boundary_skirt(&mut mesh, skirt, self.config.solver.cell);
         }
+        let contacts = self.solver.all_vertex_contacts()?;
+        let cling = if self.cling.is_empty() || contacts.is_empty() {
+            Vec::new()
+        } else {
+            self.cling
+                .evaluate(&self.config.solver, self.solver.frame(), &contacts)
+        };
         Ok(SnowFrame {
             frame: self.solver.frame(),
             mesh,
@@ -258,6 +450,8 @@ impl SnowSession {
                 Some(air) => air.read(&self.solver)?,
                 None => Vec::new(),
             },
+            contacts,
+            cling,
         })
     }
 }

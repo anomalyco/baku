@@ -1866,6 +1866,7 @@ mod tests {
                     frame,
                     mesh: mesh(frame as f32),
                     air: Vec::new(),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -1970,16 +1971,16 @@ mod tests {
         );
         assert_eq!(
             node_count(&session.engine, &material, "ShaderNodeTexNoise"),
-            3
+            4
         );
-        assert_eq!(node_count(&session.engine, &material, "ShaderNodeBump"), 2);
+        assert_eq!(node_count(&session.engine, &material, "ShaderNodeBump"), 5);
         assert_eq!(
             node_count(&session.engine, &material, "ShaderNodeMapRange"),
-            7
+            27
         );
         assert_eq!(
             node_count(&session.engine, &material, "ShaderNodeSeparateColor"),
-            2
+            3
         );
         assert_eq!(
             node_count(&session.engine, &material, "ShaderNodeValToRGB"),
@@ -1987,15 +1988,19 @@ mod tests {
         );
         assert_eq!(
             node_count(&session.engine, &material, "ShaderNodeTexVoronoi"),
-            1
+            3
         );
         assert_eq!(
             node_count(&session.engine, &material, "ShaderNodeBsdfGlossy"),
             1
         );
         assert_eq!(
-            node_count(&session.engine, &material, "ShaderNodeMixShader"),
+            node_count(&session.engine, &material, "ShaderNodeAddShader"),
             1
+        );
+        assert_eq!(
+            node_count(&session.engine, &material, "ShaderNodeMixShader"),
+            0
         );
         let mat_handle = session.engine.find(Kind::Material, &material).unwrap();
         let tree = session.engine.node_tree(mat_handle).unwrap().unwrap();

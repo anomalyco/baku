@@ -574,6 +574,55 @@ impl<'a> Builder<'a> {
         Ok(n)
     }
 
+    fn add_shader(&mut self, a: Handle, b: Handle, x: f32, y: f32) -> Result<Handle> {
+        let n = self.create("ShaderNodeAddShader", "Add Shader", x, y)?;
+        self.add_in(n, "NodeSocketShader", "Shader", "Shader")?;
+        self.add_in(n, "NodeSocketShader", "Shader_001", "Shader")?;
+        self.add_out(n, "NodeSocketShader", "Shader", "Shader")?;
+        self.connect(a, 0, n, 0)?;
+        self.connect(b, 0, n, 1)?;
+        Ok(n)
+    }
+
+    fn voronoi_f1(&mut self, scale: f32, x: f32, y: f32) -> Result<Handle> {
+        let n = self.create("ShaderNodeTexVoronoi", "Voronoi Texture", x, y)?;
+        self.add_in_vec(n, "Vector", "Vector", [0.0; 3])?;
+        self.add_in_float(n, "NodeSocketFloat", "W", "W", 0.0)?;
+        self.add_in_float(n, "NodeSocketFloat", "Scale", "Scale", scale)?;
+        self.add_in_float(n, "NodeSocketFloat", "Detail", "Detail", 0.0)?;
+        self.add_in_float(n, "NodeSocketFloat", "Roughness", "Roughness", 0.5)?;
+        self.add_in_float(n, "NodeSocketFloat", "Lacunarity", "Lacunarity", 2.0)?;
+        self.add_in_float(n, "NodeSocketFloat", "Smoothness", "Smoothness", 1.0)?;
+        self.add_in_float(n, "NodeSocketFloat", "Exponent", "Exponent", 0.5)?;
+        self.add_in_float(n, "NodeSocketFloat", "Randomness", "Randomness", 1.0)?;
+        self.add_out(n, "NodeSocketFloat", "Distance", "Distance")?;
+        self.add_out(n, "NodeSocketColor", "Color", "Color")?;
+        self.add_out(n, "NodeSocketVector", "Position", "Position")?;
+        self.add_out(n, "NodeSocketFloat", "W", "W")?;
+        self.add_out(n, "NodeSocketFloat", "Radius", "Radius")?;
+        if self
+            .engine
+            .document()
+            .dna()
+            .find("NodeTexVoronoi")
+            .is_some()
+        {
+            self.engine
+                .create_node_storage(
+                    n,
+                    "NodeTexVoronoi",
+                    &[
+                        StorageField::Int("dimensions", 3),
+                        StorageField::Int("feature", 0),
+                        StorageField::Int("distance", 0),
+                        StorageField::Int("normalize", 0),
+                    ],
+                )
+                .map_err(text)?;
+        }
+        Ok(n)
+    }
+
     fn build_managed(
         engine: &'a mut NativeEngine,
         name: &str,
@@ -1570,8 +1619,15 @@ pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
         let separate = b.separate_color(-1950.0, 800.0)?;
         b.link_named(attr, "Color", separate, "Color")?;
         let pos = b.geometry(-2200.0, 500.0)?;
+
+        // Optional zero-default `snow_pack` raises existing compaction up to
+        // the authored value without ever lowering it below `snow_state.r`.
+        let pack_attr = b.attribute("snow_pack", -2200.0, 1020.0)?;
+        let pack_max = b.math("MAXIMUM", -1820.0, 860.0)?;
+        b.link_named(separate, "Red", pack_max, "Value")?;
+        b.link_named(pack_attr, "Fac", pack_max, "Value_001")?;
         let packed = b.map_range("LINEAR", true, r::PACKED_RANGE, -1700.0, 800.0)?;
-        b.link_named(separate, "Red", packed, "Value")?;
+        b.link_named(pack_max, "Value", packed, "Value")?;
 
         let stops = [
             (r::TINT_POS[0], r::TINT_COLORS[0]),
@@ -1631,16 +1687,44 @@ pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
         b.link_named(fine, "Fac", b2, "Height")?;
         b.link_named(b1, "Normal", b2, "Normal")?;
 
+        // Wind-sculpted crust ripples stretched downwind along Y.
+        let ripple_vec = b.vector_math("MULTIPLY", -1700.0, 160.0)?;
+        b.link_named(pos, "Position", ripple_vec, "Vector")?;
+        b.vector(ripple_vec, "Vector_001", [1.0, 2.4, 1.0])?;
+        let ripple = b.noise(r::RIPPLE_NOISE[0], r::RIPPLE_NOISE[1], -1450.0, 160.0)?;
+        b.scalar(ripple, "Roughness", r::RIPPLE_NOISE[2])?;
+        b.link_named(ripple_vec, "Vector", ripple, "Vector")?;
+        let ripple_bump = b.bump(-800.0, 180.0)?;
+        let ripple_strength = b.map_range(
+            "LINEAR",
+            true,
+            [
+                r::BROKEN_RANGE[0],
+                r::BROKEN_RANGE[1],
+                0.28 * r::GRAIN,
+                0.10 * r::GRAIN,
+            ],
+            -1300.0,
+            200.0,
+        )?;
+        b.link_named(separate, "Green", ripple_strength, "Value")?;
+        b.link_named(ripple_strength, "Result", ripple_bump, "Strength")?;
+        b.scalar(ripple_bump, "Distance", 0.006)?;
+        b.link_named(ripple, "Fac", ripple_bump, "Height")?;
+        b.link_named(b2, "Normal", ripple_bump, "Normal")?;
+
         let rough = b.map_range("LINEAR", true, r::ROUGH_RANGE, -720.0, 940.0)?;
         b.link_named(packed, "Result", rough, "Value")?;
         let depth = b.map_range("LINEAR", true, r::DEPTH_RANGE, -720.0, 820.0)?;
         b.link_named(packed, "Result", depth, "Value")?;
+
         let stain = b.attribute("snow_stain", -2200.0, 1180.0)?;
         // Fail-safe guard: missing attribute returns Color=(0,0,0), Alpha=1.0 in Blender;
         // gating Alpha by length(Color) > 0 guarantees ordinary static meshes stay white snow!
         let stain_len = b.vector_math("LENGTH", -2020.0, 1340.0)?;
         b.link_named(stain, "Color", stain_len, "Vector")?;
-        let color_present = b.map_range("LINEAR", true, [0.005, 0.03, 0.0, 1.0], -1850.0, 1340.0)?;
+        let color_present =
+            b.map_range("LINEAR", true, [0.005, 0.03, 0.0, 1.0], -1850.0, 1340.0)?;
         b.link_named(stain_len, "Value", color_present, "Value")?;
         let stain_safe = b.math("MULTIPLY", -1680.0, 1340.0)?;
         b.link_named(stain, "Alpha", stain_safe, "Value")?;
@@ -1655,11 +1739,11 @@ pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
         b.link_named(sat_fac, "Result", stain_albedo, "Fac")?;
         b.link_named(stain, "Color", stain_albedo, "Color1")?;
         b.link_named(deep_stain, "Vector", stain_albedo, "Color2")?;
-        // Refractive-index-matching clear-water darkening from snow_state.b (S_w).
-        let wet_base = b.map_range("LINEAR", true, [0.07, 0.92, 0.0, 1.0], -1500.0, 980.0)?;
-        b.link_named(separate, "Blue", wet_base, "Value")?;
+        // Refractive-index-matching clear-water damp undertone from snow_state.b (S_w).
+        let wet_state = b.map_range("LINEAR", true, [0.035, 0.88, 0.0, 1.0], -1500.0, 980.0)?;
+        b.link_named(separate, "Blue", wet_state, "Value")?;
         let wet_dark_fac = b.map_range("LINEAR", true, [0.0, 0.62, 0.0, 0.88], -1250.0, 980.0)?;
-        b.link_named(wet_base, "Result", wet_dark_fac, "Value")?;
+        b.link_named(wet_state, "Result", wet_dark_fac, "Value")?;
         let wet_color = b.mix_rgb("MIX", -980.0, 980.0)?;
         b.link_named(wet_dark_fac, "Result", wet_color, "Fac")?;
         b.link_named(color, "Vector", wet_color, "Color1")?;
@@ -1672,24 +1756,88 @@ pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
         b.link_named(wet_color, "Color", final_color, "Color1")?;
         b.link_named(stain_albedo, "Color", final_color, "Color2")?;
 
-        // Unsaturated wet snow stays matte-to-damp; only saturated slush (S_w >= 0.68)
-        // lowers roughness and gets a subtle grain-bumped coat; glaze gets smooth coat.
-        let damp_rough = b.map_range("LINEAR", true, [0.0, 0.68, 1.0, 0.86], -720.0, 1060.0)?;
-        b.link_named(wet_base, "Result", damp_rough, "Value")?;
-        let slush_rough = b.map_range("LINEAR", true, [0.68, 0.96, 1.0, 0.52], -720.0, 1160.0)?;
-        b.link_named(wet_base, "Result", slush_rough, "Value")?;
-        let rough_scale = b.math("MULTIPLY", -580.0, 1080.0)?;
-        b.link_named(damp_rough, "Result", rough_scale, "Value")?;
-        b.link_named(slush_rough, "Result", rough_scale, "Value_001")?;
-        let final_rough = b.math("MULTIPLY", -480.0, 960.0)?;
-        b.link_named(rough, "Result", final_rough, "Value")?;
-        b.link_named(rough_scale, "Value", final_rough, "Value_001")?;
-
         let glaze_attr = b.attribute("snow_glaze", -2200.0, 1480.0)?;
         let glaze_sep = b.separate_color(-1950.0, 1480.0)?;
         b.link_named(glaze_attr, "Color", glaze_sep, "Color")?;
+        let glaze_inv = b.map_range("LINEAR", true, [0.0, 1.0, 1.0, 0.0], -1700.0, 1480.0)?;
+        b.link_named(glaze_sep, "Red", glaze_inv, "Value")?;
+
+        let wet_or_stain = b.math("MAXIMUM", -1500.0, 1240.0)?;
+        b.link_named(wet_state, "Result", wet_or_stain, "Value")?;
+        b.link_named(stain_safe, "Value", wet_or_stain, "Value_001")?;
+
+        // Coarse 3.1 mm snow-grain F1 bump and always-on 1.1 mm crystal facets.
+        let coarse = b.voronoi_f1(r::COARSE_GRAIN_SCALE, -1700.0, 20.0)?;
+        b.link_named(pos, "Position", coarse, "Vector")?;
+        let coarse_strength = b.map_range(
+            "LINEAR",
+            true,
+            [0.0, 1.0, 0.24 * r::GRAIN, 0.14 * r::GRAIN],
+            -1300.0,
+            20.0,
+        )?;
+        b.link_named(packed, "Result", coarse_strength, "Value")?;
+        let coarse_gated = b.math("MULTIPLY", -1050.0, 20.0)?;
+        b.link_named(coarse_strength, "Result", coarse_gated, "Value")?;
+        b.link_named(glaze_inv, "Result", coarse_gated, "Value_001")?;
+        let coarse_bump = b.bump(-800.0, 20.0)?;
+        b.link_named(coarse_gated, "Value", coarse_bump, "Strength")?;
+        b.scalar(coarse_bump, "Distance", 0.0018)?;
+        b.link_named(coarse, "Distance", coarse_bump, "Height")?;
+        b.link_named(ripple_bump, "Normal", coarse_bump, "Normal")?;
+
+        let grain_vor = b.voronoi_f1(900.0, -1700.0, -180.0)?;
+        b.link_named(pos, "Position", grain_vor, "Vector")?;
+        let dry_grain = b.map_range(
+            "LINEAR",
+            true,
+            [0.0, 1.0, 0.45 * r::GRAIN, 0.28 * r::GRAIN],
+            -1300.0,
+            -180.0,
+        )?;
+        b.link_named(packed, "Result", dry_grain, "Value")?;
+        let wet_grain = b.map_range(
+            "LINEAR",
+            true,
+            [0.04, 0.55, 0.0, 0.90 * r::GRAIN],
+            -1300.0,
+            -300.0,
+        )?;
+        b.link_named(wet_or_stain, "Value", wet_grain, "Value")?;
+        let grain_strength = b.math("MAXIMUM", -1050.0, -180.0)?;
+        b.link_named(dry_grain, "Result", grain_strength, "Value")?;
+        b.link_named(wet_grain, "Result", grain_strength, "Value_001")?;
+        let grain_gated = b.math("MULTIPLY", -900.0, -180.0)?;
+        b.link_named(grain_strength, "Value", grain_gated, "Value")?;
+        b.link_named(glaze_inv, "Result", grain_gated, "Value_001")?;
+        let grain_bump = b.bump(-660.0, -180.0)?;
+        b.link_named(grain_gated, "Value", grain_bump, "Strength")?;
+        b.scalar(grain_bump, "Distance", 0.0016)?;
+        b.link_named(grain_vor, "Distance", grain_bump, "Height")?;
+        b.link_named(coarse_bump, "Normal", grain_bump, "Normal")?;
+
+        // Unsaturated wet snow stays matte-to-damp; only saturated slush (S_w >= 0.68)
+        // lowers roughness and gets a subtle grain-bumped coat; glaze gets smooth coat.
+        let damp_rough = b.map_range("LINEAR", true, [0.0, 0.68, 1.0, 0.86], -720.0, 1060.0)?;
+        b.link_named(wet_state, "Result", damp_rough, "Value")?;
+        let slush_rough = b.map_range("LINEAR", true, [0.68, 0.96, 1.0, 0.52], -720.0, 1160.0)?;
+        b.link_named(wet_state, "Result", slush_rough, "Value")?;
+        let rough_scale = b.math("MULTIPLY", -580.0, 1080.0)?;
+        b.link_named(damp_rough, "Result", rough_scale, "Value")?;
+        b.link_named(slush_rough, "Result", rough_scale, "Value_001")?;
+        let rough_wet = b.math("MULTIPLY", -480.0, 960.0)?;
+        b.link_named(rough, "Result", rough_wet, "Value")?;
+        b.link_named(rough_scale, "Value", rough_wet, "Value_001")?;
+        let crystal_dip = b.map_range("LINEAR", true, [0.02, 0.22, -0.62, 0.06], -620.0, 880.0)?;
+        b.link_named(grain_vor, "Distance", crystal_dip, "Value")?;
+        let rough_dipped = b.math("ADD", -420.0, 960.0)?;
+        b.link_named(rough_wet, "Value", rough_dipped, "Value")?;
+        b.link_named(crystal_dip, "Result", rough_dipped, "Value_001")?;
+        let final_rough = b.map_range("LINEAR", true, [0.18, 0.94, 0.18, 0.94], -300.0, 960.0)?;
+        b.link_named(rough_dipped, "Value", final_rough, "Value")?;
+
         let slush_coat = b.map_range("LINEAR", true, [0.68, 0.95, 0.0, 0.24], -620.0, 1280.0)?;
-        b.link_named(wet_base, "Result", slush_coat, "Value")?;
+        b.link_named(wet_state, "Result", slush_coat, "Value")?;
         let glaze_coat = b.map_range("LINEAR", true, [0.02, 0.70, 0.0, 0.92], -620.0, 1420.0)?;
         b.link_named(glaze_sep, "Red", glaze_coat, "Value")?;
         let wet_coat = b.math("MAXIMUM", -420.0, 1320.0)?;
@@ -1698,62 +1846,60 @@ pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
         let coat_rough = b.map_range("LINEAR", true, [0.0, 0.70, 0.20, 0.035], -420.0, 1440.0)?;
         b.link_named(glaze_sep, "Red", coat_rough, "Value")?;
 
+        let specular = b.map_range(
+            "LINEAR",
+            true,
+            [0.0, 1.0, r::SPECULAR - 0.05, r::SPECULAR + 0.16],
+            -480.0,
+            1100.0,
+        )?;
+        b.link_named(packed, "Result", specular, "Value")?;
+        let sheen = b.map_range("LINEAR", true, [0.0, 1.0, 0.35, 0.05], -480.0, 1200.0)?;
+        b.link_named(packed, "Result", sheen, "Value")?;
+
+        let light_path = b.light_path(-480.0, 700.0)?;
+        let sss_gate = b.math("MULTIPLY", -300.0, 760.0)?;
+        b.connect(light_path, 0, sss_gate, 0)?;
+        b.constant(sss_gate, 1, r::SUBSURFACE_WEIGHT)?;
+
         let bsdf = b.principled_node("Principled BSDF", -250.0, 700.0)?;
-        b.scalar(bsdf, "IOR", 1.31)?;
-        b.scalar(bsdf, "Subsurface Weight", r::SUBSURFACE_WEIGHT)?;
+        b.scalar(bsdf, "IOR", r::SUBSURFACE_IOR)?;
+        b.scalar(bsdf, "Diffuse Roughness", r::DIFFUSE_ROUGHNESS)?;
+        b.link_named(sss_gate, "Value", bsdf, "Subsurface Weight")?;
         b.vector(bsdf, "Subsurface Radius", r::SUBSURFACE_RADIUS)?;
-        b.scalar(bsdf, "Specular IOR Level", 0.50)?;
+        b.scalar(bsdf, "Subsurface IOR", r::SUBSURFACE_IOR)?;
+        b.scalar(bsdf, "Subsurface Anisotropy", r::SUBSURFACE_ANISOTROPY)?;
+        b.link_named(specular, "Result", bsdf, "Specular IOR Level")?;
+        b.link_named(sheen, "Result", bsdf, "Sheen Weight")?;
+        b.scalar(bsdf, "Sheen Roughness", r::SHEEN_ROUGHNESS)?;
+        b.rgba(
+            bsdf,
+            "Sheen Tint",
+            [r::SHEEN_TINT[0], r::SHEEN_TINT[1], r::SHEEN_TINT[2], 1.0],
+        )?;
         b.scalar(bsdf, "Coat IOR", 1.333)?;
         b.link_named(final_color, "Color", bsdf, "Base Color")?;
-        b.link_named(final_rough, "Value", bsdf, "Roughness")?;
+        b.link_named(final_rough, "Result", bsdf, "Roughness")?;
         b.link_named(wet_coat, "Value", bsdf, "Coat Weight")?;
         b.link_named(coat_rough, "Result", bsdf, "Coat Roughness")?;
-        b.link_named(b2, "Normal", bsdf, "Coat Normal")?;
+        b.link_named(grain_bump, "Normal", bsdf, "Coat Normal")?;
         b.link_named(depth, "Result", bsdf, "Subsurface Scale")?;
-        b.link_named(b2, "Normal", bsdf, "Normal")?;
+        b.link_named(grain_bump, "Normal", bsdf, "Normal")?;
 
-        let cells = b.create("ShaderNodeTexVoronoi", "Voronoi Texture", -1700.0, -180.0)?;
-        b.add_in_vec(cells, "Vector", "Vector", [0.0; 3])?;
-        b.add_in_float(cells, "NodeSocketFloat", "W", "W", 0.0)?;
-        b.add_in_float(cells, "NodeSocketFloat", "Scale", "Scale", r::VORONOI_SCALE)?;
-        b.add_in_float(cells, "NodeSocketFloat", "Detail", "Detail", 0.0)?;
-        b.add_in_float(cells, "NodeSocketFloat", "Roughness", "Roughness", 0.5)?;
-        b.add_in_float(cells, "NodeSocketFloat", "Lacunarity", "Lacunarity", 2.0)?;
-        b.add_in_float(cells, "NodeSocketFloat", "Smoothness", "Smoothness", 1.0)?;
-        b.add_in_float(cells, "NodeSocketFloat", "Exponent", "Exponent", 0.5)?;
-        b.add_in_float(cells, "NodeSocketFloat", "Randomness", "Randomness", 1.0)?;
-        b.add_out(cells, "NodeSocketFloat", "Distance", "Distance")?;
-        b.add_out(cells, "NodeSocketColor", "Color", "Color")?;
-        b.add_out(cells, "NodeSocketVector", "Position", "Position")?;
-        b.add_out(cells, "NodeSocketFloat", "W", "W")?;
-        b.add_out(cells, "NodeSocketFloat", "Radius", "Radius")?;
-        if b.engine.document().dna().find("NodeTexVoronoi").is_some() {
-            b.engine
-                .create_node_storage(
-                    cells,
-                    "NodeTexVoronoi",
-                    &[
-                        StorageField::Int("dimensions", 3),
-                        StorageField::Int("feature", 0),
-                        StorageField::Int("distance", 0),
-                        StorageField::Int("normalize", 0),
-                    ],
-                )
-                .map_err(text)?;
-        }
+        let cells = b.voronoi_f1(r::VORONOI_SCALE, -1700.0, -400.0)?;
         b.link_named(pos, "Position", cells, "Vector")?;
-        let chance = b.separate_color(-1380.0, -180.0)?;
+        let chance = b.separate_color(-1380.0, -400.0)?;
         b.link_named(cells, "Color", chance, "Color")?;
-        let tilt = b.vector_math("SUBTRACT", -1140.0, -180.0)?;
+        let tilt = b.vector_math("SUBTRACT", -1140.0, -400.0)?;
         b.link_named(cells, "Color", tilt, "Vector")?;
         b.vector(tilt, "Vector_001", r::TILT_CENTER)?;
-        let wide = b.vector_math("SCALE", -900.0, -180.0)?;
+        let wide = b.vector_math("SCALE", -900.0, -400.0)?;
         b.link_named(tilt, "Vector", wide, "Vector")?;
         b.scalar(wide, "Scale", r::FACET_SCALE)?;
-        let facing = b.vector_math("ADD", -660.0, -180.0)?;
+        let facing = b.vector_math("ADD", -660.0, -400.0)?;
         b.link_named(wide, "Vector", facing, "Vector")?;
         b.link_named(pos, "Normal", facing, "Vector_001")?;
-        let facet = b.vector_math("NORMALIZE", -420.0, -180.0)?;
+        let facet = b.vector_math("NORMALIZE", -420.0, -400.0)?;
         b.link_named(facing, "Vector", facet, "Vector")?;
         let lit_bounds = [
             1.0 - r::SPARKLE,
@@ -1761,10 +1907,10 @@ pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
             r::SPARKLE_TO[0],
             r::SPARKLE_TO[1],
         ];
-        let lit = b.map_range("LINEAR", true, lit_bounds, -180.0, -180.0)?;
+        let lit = b.map_range("LINEAR", true, lit_bounds, -180.0, -400.0)?;
         b.link_named(chance, "Blue", lit, "Value")?;
 
-        let mirror = b.create("ShaderNodeBsdfGlossy", "Glossy BSDF", 120.0, -180.0)?;
+        let mirror = b.create("ShaderNodeBsdfGlossy", "Glossy BSDF", 120.0, -400.0)?;
         b.add_in_color(mirror, "Color", "Color", [0.8, 0.8, 0.8, 1.0])?;
         b.add_in_float(
             mirror,
@@ -1779,19 +1925,25 @@ pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
         b.add_in_vec(mirror, "Tangent", "Tangent", [0.0; 3])?;
         b.add_in_float(mirror, "NodeSocketFloat", "Weight", "Weight", 0.0)?;
         b.add_out(mirror, "NodeSocketShader", "BSDF", "BSDF")?;
-        b.rgb(mirror, "Color", r::MIRROR_COLOR)?;
         b.scalar(mirror, "Roughness", r::MIRROR_ROUGHNESS)?;
         b.link_named(facet, "Vector", mirror, "Normal")?;
 
-        let dry_sparkle = b.map_range("LINEAR", true, [0.0, 0.35, 1.0, 0.0], -180.0, -320.0)?;
+        let dry_sparkle = b.map_range("LINEAR", true, [0.0, 0.35, 1.0, 0.0], -180.0, -560.0)?;
         b.link_named(stain_safe, "Value", dry_sparkle, "Value")?;
-        let final_lit = b.math("MULTIPLY", 10.0, -180.0)?;
+        let final_lit = b.math("MULTIPLY", -20.0, -400.0)?;
         b.link_named(lit, "Result", final_lit, "Value")?;
         b.link_named(dry_sparkle, "Result", final_lit, "Value_001")?;
-        let mix = b.mix_shader(bsdf, mirror, 160.0, 700.0)?;
-        b.link_named(final_lit, "Value", mix, "Fac")?;
-        let out = b.output_material(420.0, 700.0)?;
-        b.link(mix, 0, out, "Surface")?;
+        let final_lit_cam = b.math("MULTIPLY", 100.0, -400.0)?;
+        b.link_named(final_lit, "Value", final_lit_cam, "Value")?;
+        b.connect(light_path, 0, final_lit_cam, 1)?;
+        let mirror_color = b.vector_math("SCALE", 220.0, -400.0)?;
+        b.vector(mirror_color, "Vector", r::MIRROR_COLOR)?;
+        b.link_named(final_lit_cam, "Value", mirror_color, "Scale")?;
+        b.link_named(mirror_color, "Vector", mirror, "Color")?;
+
+        let add = b.add_shader(bsdf, mirror, 360.0, 700.0)?;
+        let out = b.output_material(560.0, 700.0)?;
+        b.link(add, 0, out, "Surface")?;
         Ok(())
     })
 }
@@ -2992,16 +3144,19 @@ mod tests {
         let mut engine = testing::factory();
         let name = snow(&mut engine).unwrap();
         assert!(has_attr_node(&engine, &name, "snow_state"));
-        assert_eq!(count_idname(&engine, &name, "ShaderNodeTexNoise"), 3);
-        assert_eq!(count_idname(&engine, &name, "ShaderNodeBump"), 2);
-        assert_eq!(count_idname(&engine, &name, "ShaderNodeMapRange"), 7);
+        assert!(has_attr_node(&engine, &name, "snow_pack"));
+        assert_eq!(count_idname(&engine, &name, "ShaderNodeTexNoise"), 4);
+        assert_eq!(count_idname(&engine, &name, "ShaderNodeBump"), 5);
+        assert_eq!(count_idname(&engine, &name, "ShaderNodeMapRange"), 27);
         assert_eq!(count_idname(&engine, &name, "ShaderNodeValToRGB"), 1);
-        assert_eq!(count_idname(&engine, &name, "ShaderNodeTexVoronoi"), 1);
+        assert_eq!(count_idname(&engine, &name, "ShaderNodeTexVoronoi"), 3);
         assert_eq!(count_idname(&engine, &name, "ShaderNodeBsdfGlossy"), 1);
-        assert_eq!(count_idname(&engine, &name, "ShaderNodeMixShader"), 1);
+        assert_eq!(count_idname(&engine, &name, "ShaderNodeAddShader"), 1);
+        assert_eq!(count_idname(&engine, &name, "ShaderNodeMixShader"), 0);
         assert_eq!(count_idname(&engine, &name, "ShaderNodeBsdfPrincipled"), 1);
         assert_eq!(count_idname(&engine, &name, "ShaderNodeNewGeometry"), 1);
-        assert_eq!(count_idname(&engine, &name, "ShaderNodeVectorMath"), 5);
+        assert_eq!(count_idname(&engine, &name, "ShaderNodeLightPath"), 1);
+        assert_eq!(count_idname(&engine, &name, "ShaderNodeVectorMath"), 9);
 
         let cube = engine.find(Kind::Object, "Cube").unwrap();
         let mat = engine.find(Kind::Material, &name).unwrap();
@@ -3020,7 +3175,7 @@ mod tests {
             "principled_bsdf",
             "glossy_bsdf",
             "voronoi_texture",
-            "mix_closure",
+            "add_closure",
             "bump",
             "rgb_ramp",
         ] {

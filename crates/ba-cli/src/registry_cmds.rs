@@ -6,7 +6,8 @@ use crate::output;
 use ba_spec::{CommandSpec, SpecRegistry, describe};
 use serde_json::{Value, json};
 
-const STUDIO: &str = r#"Baku — Blood 0.0.26 (`use baku;`) 3D, simulation, rendering & media engine
+const STUDIO: &str = r#"Everything is authored in Blood 0.0.26 (ba run) and assembled with ba edit — scenes, geometry, instancing, point clouds, motion, GPU physics, shaders, QA, sheets, audio, and MP4s.
+Baku — Blood 0.0.26 (`use baku;`) 3D, simulation, rendering & media engine
 Usage: ba run scene.blood --session s01 --preset workbench --render block.png  (stdin: `ba run -`)
 
 Guide sections (`ba guide <section>` | `ba guide <ext-id> [topic]`):

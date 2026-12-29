@@ -1254,6 +1254,7 @@ fn make_snow_quad_frame(frame: u32, x_min: f32, x_max: f32, z: f32) -> ba_snow_g
             glaze: vec![0.0; 4],
         },
         air: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -1329,6 +1330,7 @@ fn idle_park_and_resume_preserves_bsnow_for_render() {
                 snow_material: "Snow.Look".into(),
                 flake_material: String::new(),
                 powder_material: String::new(),
+                contact_targets: Vec::new(),
             }],
             liquids: vec![],
         },

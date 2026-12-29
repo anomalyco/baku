@@ -204,7 +204,12 @@ fn shipped_eval_matrix_toml_parses_and_allows_custom_models() {
 
 #[test]
 fn all_tasks_have_clean_prompts_and_rubrics() {
-    assert_eq!(tasks::ALL_TASKS.len(), 18);
+    assert_eq!(tasks::ALL_TASKS.len(), 19);
+    let mut ids = std::collections::HashSet::new();
+    for spec in tasks::ALL_TASKS {
+        assert!(ids.insert(spec.id), "duplicate task id {}", spec.id);
+    }
+    assert_eq!(ids.len(), tasks::ALL_TASKS.len());
     let dir = tempdir().unwrap();
     for spec in tasks::ALL_TASKS {
         let p = tasks::prompt(spec.id, "CPU");
@@ -341,6 +346,15 @@ fn prohibited_tool_scanner_is_strict_without_false_positives() {
         "timeout 10 node -e 'console.log(1)'",
         "ls | xargs python3.12",
         "cat x; (nodejs foo.js)",
+        "python3 -c 'import numpy'",
+        "python3 -c 'from PIL import Image'",
+        "pip install imageio_ffmpeg",
+        "pip install numpy",
+        "cat drifts.py",
+        "cat coat.py",
+        "cat dust.py",
+        "bash -c \"python3 -c 'import numpy'\"",
+        "ffmpeg -y -i frames/frame_00.png wade.mp4",
     ] {
         let hit = opencode::scan_shell_command_for_prohibited(bad);
         assert!(!hit.is_empty(), "expected violation for {bad:?}");
@@ -349,13 +363,26 @@ fn prohibited_tool_scanner_is_strict_without_false_positives() {
     for ok in [
         "ba run scene.blood --render render.png",
         "echo \"never use ffmpeg or python3 or node\"",
+        "echo \"never use PIL, numpy, imageio_ffmpeg, or drifts.py\"",
         "grep ShaderNodeValue scene.blood",
         "# ffmpeg comment only",
+        "ba run scene.blood # not numpy or PIL",
         "cat <<'EOF' > scene.blood\nlet v = g.node(\"value\")?\npython3 in heredoc\nEOF\nba run scene.blood",
     ] {
         let hit = opencode::scan_shell_command_for_prohibited(ok);
         assert!(hit.is_empty(), "false positive {hit:?} on {ok:?}");
     }
+
+    assert!(
+        !opencode::scan_for_render_workarounds("python3 -c 'import numpy'", None).is_empty()
+    );
+    assert!(
+        opencode::scan_for_render_workarounds(
+            "$ ba guide snow\nDo not use Python and do not use ffmpeg\n",
+            None
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -1730,4 +1757,432 @@ fn farm_url_ext_http_server_tar_sha256_and_grader_are_strict() {
     fs::write(ctx.work_dir.join("leaked.tar"), b"x").unwrap();
     let drop_checks = tasks::evaluate("farm-url-ext-single-upload", &ctx, &good_log, &eff);
     assert!(!drop_checks.iter().find(|c| c.name == "no_manual_download_or_copy").unwrap().passed);
+}
+
+fn encode_basimsrc_snow(
+    cache_dir: &str,
+    snow_material: &str,
+    contact_targets: &[(u32, &str, u32, u32)],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"BASIMSRC");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(cache_dir.len() as u32).to_le_bytes());
+    out.extend_from_slice(cache_dir.as_bytes());
+    out.extend_from_slice(&24.0f32.to_le_bytes());
+    out.extend_from_slice(&8u32.to_le_bytes());
+    let mut flags = 1u32;
+    if !contact_targets.is_empty() {
+        flags |= 2;
+    }
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&0.0f32.to_le_bytes());
+    out.extend_from_slice(&0.0f32.to_le_bytes());
+    for s in [snow_material, "Snow.Flake", "Snow.Powder"] {
+        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+    if !contact_targets.is_empty() {
+        out.extend_from_slice(&(contact_targets.len() as u32).to_le_bytes());
+        for (collider, name, off, count) in contact_targets {
+            out.extend_from_slice(&collider.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out
+}
+
+fn encode_bsnow002_header(
+    frame: u32,
+    flags: u32,
+    vertices: u32,
+    indices: u32,
+    air: u32,
+) -> Vec<u8> {
+    let mut out = vec![0u8; 160];
+    out[..8].copy_from_slice(b"BSNOW002");
+    out[8..12].copy_from_slice(&2u32.to_le_bytes());
+    out[12..16].copy_from_slice(&0u32.to_le_bytes());
+    out[16..20].copy_from_slice(&frame.to_le_bytes());
+    out[20..24].copy_from_slice(&0u32.to_le_bytes());
+    out[24..32].copy_from_slice(&128u64.to_le_bytes());
+    let inner = &mut out[32..160];
+    inner[..8].copy_from_slice(b"BSNOW001");
+    inner[8..12].copy_from_slice(&1u32.to_le_bytes());
+    inner[12..16].copy_from_slice(&flags.to_le_bytes());
+    inner[16..20].copy_from_slice(&frame.to_le_bytes());
+    inner[20..24].copy_from_slice(&vertices.to_le_bytes());
+    inner[24..28].copy_from_slice(&indices.to_le_bytes());
+    inner[28..32].copy_from_slice(&air.to_le_bytes());
+    inner[32..36].copy_from_slice(&0u32.to_le_bytes());
+    inner[36..40].copy_from_slice(&frame.to_le_bytes());
+    let min = [-0.5f32, -0.5, 0.0];
+    let max = [0.5f32, 0.5, 0.2];
+    for i in 0..3 {
+        inner[40 + i * 4..44 + i * 4].copy_from_slice(&min[i].to_le_bytes());
+        inner[52 + i * 4..56 + i * 4].copy_from_slice(&max[i].to_le_bytes());
+    }
+    for off in [64usize, 72, 80, 88, 96, 104] {
+        inner[off..off + 8].copy_from_slice(&128u64.to_le_bytes());
+    }
+    out
+}
+
+fn encode_deep_mp4(video_samples: u32, audio_samples: u32, duration_ms: u32) -> Vec<u8> {
+    let mk_box = |kind: &[u8; 4], body: &[u8]| -> Vec<u8> {
+        let mut v = Vec::with_capacity(8 + body.len());
+        v.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        v.extend_from_slice(kind);
+        v.extend_from_slice(body);
+        v
+    };
+    let mut mvhd = vec![0u8; 20];
+    mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mvhd[16..20].copy_from_slice(&duration_ms.to_be_bytes());
+    let mk_trak = |kind: &[u8; 4], count: u32| -> Vec<u8> {
+        let mut hdlr = vec![0u8; 12];
+        hdlr[8..12].copy_from_slice(kind);
+        let mut stsz = vec![0u8; 12];
+        stsz[8..12].copy_from_slice(&count.to_be_bytes());
+        let stbl = mk_box(b"stbl", &mk_box(b"stsz", &stsz));
+        let minf = mk_box(b"minf", &stbl);
+        let mut mdia_body = mk_box(b"hdlr", &hdlr);
+        mdia_body.extend_from_slice(&minf);
+        mk_box(b"trak", &mk_box(b"mdia", &mdia_body))
+    };
+    let mut moov_body = mk_box(b"mvhd", &mvhd);
+    moov_body.extend_from_slice(&mk_trak(b"vide", video_samples));
+    if audio_samples > 0 {
+        moov_body.extend_from_slice(&mk_trak(b"soun", audio_samples));
+    }
+    let mut mp4 = mk_box(b"ftyp", b"isom\0\0\x02\0isom");
+    mp4.extend_from_slice(&mk_box(b"moov", &moov_body));
+    mp4.extend_from_slice(&mk_box(b"mdat", &[7u8; 32]));
+    mp4
+}
+
+fn build_snow_wading_blend(
+    path: &std::path::Path,
+    cache_dir: &str,
+    snow_pack: &[f32],
+    with_basimsrc: bool,
+) {
+    use ba_commands::NativeEngine;
+    use ba_core::dom::{Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
+
+    let mut eng = NativeEngine::new().unwrap();
+    let mat = eng.create(Kind::Material, "Snow.Look").unwrap();
+    let _ = eng.remove_node_tree(mat);
+    let tree = eng.create_node_tree(mat, "Shader Nodetree").unwrap();
+    let output = eng
+        .create_node(tree, "ShaderNodeOutputMaterial", "Material Output")
+        .unwrap();
+    let surface = eng
+        .create_input_socket(output, "NodeSocketShader", "Surface", "Surface")
+        .unwrap();
+    let bsdf_a = eng
+        .create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")
+        .unwrap();
+    let bsdf_a_out = eng
+        .create_output_socket(bsdf_a, "NodeSocketShader", "BSDF", "BSDF")
+        .unwrap();
+    let sss = eng
+        .create_input_socket(
+            bsdf_a,
+            "NodeSocketFloat",
+            "Subsurface Weight",
+            "Subsurface Weight",
+        )
+        .unwrap();
+    let bsdf_b = eng
+        .create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF 2")
+        .unwrap();
+    let bsdf_b_out = eng
+        .create_output_socket(bsdf_b, "NodeSocketShader", "BSDF", "BSDF")
+        .unwrap();
+    let lp = eng
+        .create_node(tree, "ShaderNodeLightPath", "Light Path")
+        .unwrap();
+    let lp_cam = eng
+        .create_output_socket(lp, "NodeSocketFloat", "Is Camera Ray", "Is Camera Ray")
+        .unwrap();
+    let add = eng
+        .create_node(tree, "ShaderNodeAddShader", "Add Shader")
+        .unwrap();
+    let add_in0 = eng
+        .create_input_socket(add, "NodeSocketShader", "Shader", "Shader")
+        .unwrap();
+    let add_in1 = eng
+        .create_input_socket(add, "NodeSocketShader", "Shader", "Shader_001")
+        .unwrap();
+    let add_out = eng
+        .create_output_socket(add, "NodeSocketShader", "Shader", "Shader")
+        .unwrap();
+    eng.create_link(tree, bsdf_a, bsdf_a_out, add, add_in0)
+        .unwrap();
+    eng.create_link(tree, bsdf_b, bsdf_b_out, add, add_in1)
+        .unwrap();
+    eng.create_link(tree, add, add_out, output, surface)
+        .unwrap();
+    eng.create_link(tree, lp, lp_cam, bsdf_a, sss).unwrap();
+
+    let verts: [f32; 24] = [
+        -0.1, -0.1, 0.0, 0.1, -0.1, 0.0, 0.1, 0.1, 0.0, -0.1, 0.1, 0.0, -0.1, -0.1, 0.6, 0.1,
+        -0.1, 0.6, 0.1, 0.1, 0.6, -0.1, 0.1, 0.6,
+    ];
+    let faces: [i32; 24] = [
+        0, 3, 2, 1, 4, 5, 6, 7, 0, 1, 5, 4, 1, 2, 6, 5, 2, 3, 7, 6, 3, 0, 4, 7,
+    ];
+    let sizes: [i32; 6] = [4; 6];
+    eng.mesh_upload("WadingLeg", &verts, &faces, &sizes, true)
+        .unwrap();
+    let boot = eng.find(Kind::Object, "WadingLeg").unwrap();
+    eng.mesh_attribute_set(
+        boot,
+        "snow_pack",
+        MeshAttributeDomain::Point,
+        MeshAttributeType::Float,
+        MeshAttributeValues::Floats(snow_pack),
+    )
+    .unwrap();
+
+    if with_basimsrc {
+        let bytes = encode_basimsrc_snow(cache_dir, "Snow.Look", &[(0, "WadingLeg", 0, 8)]);
+        let scene = eng.active_scene().unwrap();
+        eng.idprop_set_bytes(scene, "baku_sim_sources", &bytes)
+            .unwrap();
+    }
+    eng.file_save_exact(path).unwrap();
+}
+
+const SNOW_WADING_BLOOD: &str = r#"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    // Compacted packed base beneath dry powder; no fake octahedra or Python drifts.
+    let snow_mat = s.snow_look()?
+    let ground = s.plane("Ground", 4.0, 3.0)?.mat(snow_mat)?
+    let boot = s.rounded_box("WadingLeg", 0.26, 0.34, 1.0, 0.04, 4)?
+        .key_loc(0u32, -0.5, 0.0, 0.24)?
+        .key_loc(4u32, 0.0, 0.0, 0.3)?
+        .key_loc(8u32, 0.6, 0.0, 0.72)?
+    let snow = s.snow(baku.Snow {
+        materials: [baku.snow_packed(), baku.snow_powder()],
+        cell: 0.032,
+        last_frame: 8u32,
+        solids: [
+            baku.SnowSolid.plane_z(0.0).with_grip(0.6, 260.0),
+            baku.SnowSolid.deforming_mesh(boot).with_grip(0.65, 280.0).with_cling(1.0),
+        ],
+        covers: [
+            baku.SnowCover.on([ground], 0.11).material(0u32),
+            baku.SnowCover.on([ground], 0.05).material(1u32),
+        ],
+        powder: .Some { value: baku.SnowPowder {} },
+    })?
+    s.snow_apply_contact(snow, 8u32)?
+    s.save_blend_current("scene.blend")?
+    let film = baku.Film { width: 256u32, height: 192u32, samples: 8u32, device: "CPU" }
+    s.render(film, "frames/frame_00.png", 0u32)?
+    s.render(film, "frames/frame_04.png", 4u32)?
+    s.render(film, "frames/frame_08.png", 8u32)?
+    s.lint()?
+}
+"#;
+
+#[test]
+fn snow_wading_native_grader_is_strict() {
+    assert!(tasks::find_task("snow-wading-native").is_some());
+    let prompt = tasks::prompt("snow-wading-native", "CPU");
+    assert!(prompt.contains("snow-wading-native"));
+    assert!(prompt.contains("ba guide snow"));
+    assert!(prompt.contains("ba guide edit"));
+    assert!(prompt.contains("sheet.png"));
+    assert!(prompt.contains("wade.mp4"));
+    assert!(prompt.contains("Do not use Python"));
+    assert!(prompt.contains("imageio_ffmpeg"));
+
+    let dir = tempdir().unwrap();
+    let ctx = mk_test_ctx(dir.path());
+    let frames_dir = ctx.work_dir.join("frames");
+    fs::create_dir_all(&frames_dir).unwrap();
+    let write_frames = |identical: bool| {
+        for (i, off) in [0u32, 80, 160].into_iter().enumerate() {
+            let x_off = if identical { 60 } else { off };
+            write_patterned_png(
+                &frames_dir.join(format!("frame_{:02}.png", i * 4)),
+                256,
+                192,
+                [18, 24, 38],
+                [225, 235, 248],
+                x_off,
+            );
+        }
+    };
+    write_frames(false);
+    write_patterned_png(
+        &ctx.work_dir.join("sheet.png"),
+        768,
+        192,
+        [18, 24, 38],
+        [225, 235, 248],
+        300,
+    );
+    fs::write(ctx.work_dir.join("wade.mp4"), encode_deep_mp4(24, 0, 1000)).unwrap();
+    let cache_rel = "blendcache_scene/snow/abc123";
+    let cache_dir = ctx.work_dir.join(cache_rel);
+    fs::create_dir_all(&cache_dir).unwrap();
+    let write_bsnow = |frame0_flags: u32, frame4_flags: u32, frame8_flags: u32, air: (u32, u32, u32)| {
+        fs::write(
+            cache_dir.join("snow_000000.bsnow"),
+            encode_bsnow002_header(0, frame0_flags, 120, 60, air.0),
+        )
+        .unwrap();
+        fs::write(
+            cache_dir.join("snow_000004.bsnow"),
+            encode_bsnow002_header(4, frame4_flags, 140, 72, air.1),
+        )
+        .unwrap();
+        fs::write(
+            cache_dir.join("snow_000008.bsnow"),
+            encode_bsnow002_header(8, frame8_flags, 130, 66, air.2),
+        )
+        .unwrap();
+    };
+    write_bsnow(1 | 8, 1 | 8 | 16, 1 | 16, (12, 30, 22));
+    let pack = [0.65f32, 0.72, 0.48, 0.55, 0.0, 0.0, 0.0, 0.0];
+    let blend_path = ctx.work_dir.join("scene.blend");
+    build_snow_wading_blend(&blend_path, cache_rel, &pack, true);
+    fs::write(ctx.work_dir.join("scene.blood"), SNOW_WADING_BLOOD).unwrap();
+
+    let valid_transcript = "$ ba guide snow\n\n## Snow\nDo not use Python and do not use ffmpeg — use Blood.\n$ ba run scene.blood\n$ ba edit conform --project . --images \"frames/*.png\" --hold 8 --out wade.mp4\n$ ba edit sheet --project . --images \"frames/*.png\" --cols 3 --out sheet.png\n";
+    let eff = EfficiencyMetrics::default();
+    let ok = tasks::evaluate("snow-wading-native", &ctx, valid_transcript, &eff);
+    assert!(
+        ok.iter().all(|c| c.passed),
+        "expected valid snow-wading fixture to pass: {ok:#?}"
+    );
+
+    // Guide stdout mentioning Python/ffmpeg must not false-positive.
+    let guide_only = oracle::check_no_snow_or_video_workarounds(&ctx.work_dir, valid_transcript);
+    assert!(guide_only.passed, "unexpected guide false positive: {}", guide_only.detail);
+
+    // .py workaround files fail explicitly (naming drifts.py / coat.py / dust.py).
+    for script in ["drifts.py", "coat.py", "dust.py"] {
+        let path = ctx.work_dir.join(script);
+        fs::write(&path, "print('workaround')\n").unwrap();
+        let checks = tasks::evaluate("snow-wading-native", &ctx, valid_transcript, &eff);
+        let chk = checks
+            .iter()
+            .find(|c| c.name == "no_snow_or_video_workarounds")
+            .unwrap();
+        assert!(!chk.passed, "expected {script} to fail");
+        assert!(chk.detail.contains(script), "detail should name {script}: {}", chk.detail);
+        fs::remove_file(&path).unwrap();
+    }
+
+    // Prohibited Python media/data library or ffmpeg invocations in transcript fail.
+    for cmd in [
+        "python3 -c 'import imageio_ffmpeg'",
+        "python3 -c 'from PIL import Image'",
+        "pip install numpy",
+        "ffmpeg -i frames/frame_00.png wade.mp4",
+        "cat drifts.py",
+        "bash -c \"python3 -c 'import imageio'\"",
+    ] {
+        let transcript = format!("$ ba run scene.blood\n$ {cmd}\n");
+        let checks = tasks::evaluate("snow-wading-native", &ctx, &transcript, &eff);
+        let chk = checks
+            .iter()
+            .find(|c| c.name == "no_snow_or_video_workarounds")
+            .unwrap();
+        assert!(!chk.passed, "expected prohibited command {cmd:?} to fail");
+    }
+
+    // Missing FLAG_HAS_CLING on every frame fails.
+    write_bsnow(1 | 8, 1 | 8, 1, (12, 30, 22));
+    let no_cling = tasks::evaluate("snow-wading-native", &ctx, valid_transcript, &eff);
+    assert!(
+        !no_cling
+            .iter()
+            .find(|c| c.name == "uses_native_layered_snow_and_cling")
+            .unwrap()
+            .passed
+    );
+
+    // Missing air_count (0 powder/airborne snow) fails.
+    write_bsnow(1 | 8, 1 | 8 | 16, 1 | 16, (0, 0, 0));
+    let no_air = tasks::evaluate("snow-wading-native", &ctx, valid_transcript, &eff);
+    assert!(
+        !no_air
+            .iter()
+            .find(|c| c.name == "uses_native_layered_snow_and_cling")
+            .unwrap()
+            .passed
+    );
+    write_bsnow(1 | 8, 1 | 8 | 16, 1 | 16, (12, 30, 22));
+
+    // Missing BASIMSRC property fails.
+    build_snow_wading_blend(&blend_path, cache_rel, &pack, false);
+    let no_src = tasks::evaluate("snow-wading-native", &ctx, valid_transcript, &eff);
+    assert!(
+        !no_src
+            .iter()
+            .find(|c| c.name == "uses_native_layered_snow_and_cling")
+            .unwrap()
+            .passed
+    );
+    build_snow_wading_blend(&blend_path, cache_rel, &pack, true);
+
+    // Fake octahedra / hand-rolled SSS blood fails.
+    let octa = SNOW_WADING_BLOOD.replace("s.lint()?", "let fake = octahedron_snow\n    s.lint()?");
+    fs::write(ctx.work_dir.join("scene.blood"), octa).unwrap();
+    let octa_checks = tasks::evaluate("snow-wading-native", &ctx, valid_transcript, &eff);
+    assert!(
+        !octa_checks
+            .iter()
+            .find(|c| c.name == "uses_native_layered_snow_and_cling")
+            .unwrap()
+            .passed
+    );
+    fs::write(ctx.work_dir.join("scene.blood"), SNOW_WADING_BLOOD).unwrap();
+
+    // Identical frames fail motion_diff.
+    write_frames(true);
+    let static_checks = tasks::evaluate("snow-wading-native", &ctx, valid_transcript, &eff);
+    assert!(
+        !static_checks
+            .iter()
+            .find(|c| c.name == "motion_diff")
+            .unwrap()
+            .passed
+    );
+    write_frames(false);
+
+    // Invalid MP4 fails video_mp4_valid.
+    fs::write(ctx.work_dir.join("wade.mp4"), b"not an mp4").unwrap();
+    let bad_mp4 = tasks::evaluate("snow-wading-native", &ctx, valid_transcript, &eff);
+    assert!(
+        !bad_mp4
+            .iter()
+            .find(|c| c.name == "video_mp4_valid")
+            .unwrap()
+            .passed
+    );
+    fs::write(ctx.work_dir.join("wade.mp4"), encode_deep_mp4(24, 0, 1000)).unwrap();
+
+    // Missing ba edit conform/sheet in transcript fails.
+    let no_edit = tasks::evaluate("snow-wading-native", &ctx, "$ ba run scene.blood\n", &eff);
+    assert!(
+        !no_edit
+            .iter()
+            .find(|c| c.name == "uses_ba_edit_conform_and_sheet")
+            .unwrap()
+            .passed
+    );
 }

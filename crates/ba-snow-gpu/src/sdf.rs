@@ -1791,15 +1791,52 @@ pub(crate) struct TrackedRange {
     pub count: usize,
 }
 
+/// Accumulates area-weighted world-space vertex normals from triangles.
+fn accumulate_vertex_normals(vertices: &[[f32; 3]], triangles: &[[u32; 3]], out: &mut [[f32; 3]]) {
+    out.fill([0.0; 3]);
+    for t in triangles {
+        let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
+        if a >= vertices.len() || b >= vertices.len() || c >= vertices.len() {
+            continue;
+        }
+        let (va, vb, vc) = (vertices[a], vertices[b], vertices[c]);
+        let e1 = [vb[0] - va[0], vb[1] - va[1], vb[2] - va[2]];
+        let e2 = [vc[0] - va[0], vc[1] - va[1], vc[2] - va[2]];
+        let n = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        for i in [a, b, c] {
+            out[i][0] += n[0];
+            out[i][1] += n[1];
+            out[i][2] += n[2];
+        }
+    }
+    for n in out.iter_mut() {
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        *n = if len > 0.0 && len.is_finite() {
+            [n[0] / len, n[1] / len, n[2] / len]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+    }
+}
+
 /// Persistent GPU per-vertex snow/wetness/stain accumulation across frames.
 pub(crate) struct ContactFeedbackGpu {
     kernel: crate::gpu::Kernel,
     params_buf: wgpu::Buffer,
     verts_buf: wgpu::Buffer,
     out_buf: wgpu::Buffer,
+    kin_buf: wgpu::Buffer,
     dummy_wet: wgpu::Buffer,
     verts_scratch: Vec<[f32; 4]>,
+    kin_scratch: Vec<[f32; 4]>,
     pos_scratch: Vec<[f32; 3]>,
+    prev1_scratch: Vec<[f32; 3]>,
+    prev2_scratch: Vec<[f32; 3]>,
+    nrm_scratch: Vec<[f32; 3]>,
     total_verts: usize,
     ranges: Vec<TrackedRange>,
 }
@@ -1862,6 +1899,7 @@ impl ContactFeedbackGpu {
                 (8, Access::Read),
                 (9, Access::Read),
                 (10, Access::Write),
+                (11, Access::Read),
             ],
             None,
         );
@@ -1884,6 +1922,12 @@ impl ContactFeedbackGpu {
             out_bytes,
             wgpu::BufferUsages::COPY_SRC,
         )?;
+        let kin_buf = storage(
+            ctx,
+            "snow contact kinematics",
+            (total as u64) * 16,
+            wgpu::BufferUsages::empty(),
+        )?;
         let dummy_wet = storage(
             ctx,
             "snow contact dummy wet",
@@ -1900,9 +1944,14 @@ impl ContactFeedbackGpu {
             params_buf,
             verts_buf,
             out_buf,
+            kin_buf,
             dummy_wet,
             verts_scratch: vec![[0.0; 4]; total],
+            kin_scratch: vec![[0.0; 4]; total],
             pos_scratch: Vec::new(),
+            prev1_scratch: Vec::new(),
+            prev2_scratch: Vec::new(),
+            nrm_scratch: Vec::new(),
             total_verts: total,
             ranges,
         }))
@@ -1924,33 +1973,93 @@ impl ContactFeedbackGpu {
     ) {
         use ba_fluid_gpu::collider::ColliderShape;
         let frame_dt = 1.0 / config.fps;
+        let inv_dt2 = 1.0 / (frame_dt * frame_dt);
         let t = f64::from(frame);
+        let have_history = frame >= 2;
         for r in &self.ranges {
             let col = &config.colliders[r.collider_index];
             let adh = col.adhesion;
-            let dst = &mut self.verts_scratch[r.offset..r.offset + r.count];
+            let off = r.offset;
+            let count = r.count;
+            let dst = &mut self.verts_scratch[off..off + count];
             match &col.solid.shape {
                 ColliderShape::DeformingMesh(m) => {
                     m.sample_positions_into(t, &mut self.pos_scratch);
                     for (d, p) in dst.iter_mut().zip(&self.pos_scratch) {
                         *d = [p[0], p[1], p[2], adh];
                     }
+                    if have_history {
+                        m.sample_positions_into(t - 1.0, &mut self.prev1_scratch);
+                        m.sample_positions_into(t - 2.0, &mut self.prev2_scratch);
+                    }
+                    self.nrm_scratch.clear();
+                    self.nrm_scratch.resize(count, [0.0; 3]);
+                    accumulate_vertex_normals(
+                        &self.pos_scratch,
+                        &m.triangles,
+                        &mut self.nrm_scratch,
+                    );
                 }
                 ColliderShape::TriangleMesh(m) => {
                     let pose = col.pose(t, frame_dt);
-                    for (d, p) in dst.iter_mut().zip(&m.vertices) {
+                    self.pos_scratch.clear();
+                    for p in &m.vertices {
                         let w = pose.world(glam::Vec3::from(*p));
-                        *d = [w.x, w.y, w.z, adh];
+                        self.pos_scratch.push([w.x, w.y, w.z]);
                     }
+                    for (d, p) in dst.iter_mut().zip(&self.pos_scratch) {
+                        *d = [p[0], p[1], p[2], adh];
+                    }
+                    if have_history {
+                        let pose1 = col.pose(t - 1.0, frame_dt);
+                        let pose2 = col.pose(t - 2.0, frame_dt);
+                        self.prev1_scratch.clear();
+                        self.prev2_scratch.clear();
+                        for p in &m.vertices {
+                            let w1 = pose1.world(glam::Vec3::from(*p));
+                            let w2 = pose2.world(glam::Vec3::from(*p));
+                            self.prev1_scratch.push([w1.x, w1.y, w1.z]);
+                            self.prev2_scratch.push([w2.x, w2.y, w2.z]);
+                        }
+                    }
+                    self.nrm_scratch.clear();
+                    self.nrm_scratch.resize(count, [0.0; 3]);
+                    accumulate_vertex_normals(
+                        &self.pos_scratch,
+                        &m.triangles,
+                        &mut self.nrm_scratch,
+                    );
                 }
-                _ => {}
+                _ => continue,
+            }
+            let have_hist = have_history
+                && self.prev1_scratch.len() == count
+                && self.prev2_scratch.len() == count;
+            let kin = &mut self.kin_scratch[off..off + count];
+            for i in 0..count {
+                let p = self.pos_scratch[i];
+                let n = self.nrm_scratch[i];
+                let accel = if have_hist {
+                    let p1 = self.prev1_scratch[i];
+                    let p2 = self.prev2_scratch[i];
+                    let ax = p[0] - 2.0 * p1[0] + p2[0];
+                    let ay = p[1] - 2.0 * p1[1] + p2[1];
+                    let az = p[2] - 2.0 * p1[2] + p2[2];
+                    let a = (ax * ax + ay * ay + az * az).sqrt() * inv_dt2;
+                    if a.is_finite() { a } else { 0.0 }
+                } else {
+                    0.0
+                };
+                kin[i] = [n[0], n[1], n[2], accel];
             }
         }
         ctx.queue
             .write_buffer(&self.verts_buf, 0, bytemuck::cast_slice(&self.verts_scratch));
+        ctx.queue
+            .write_buffer(&self.kin_buf, 0, bytemuck::cast_slice(&self.kin_scratch));
         let params = ContactParams {
             counts: [self.total_verts as u32, u32::from(has_wet_stain), 0, 0],
-            timing: [frame_dt, 1.5, 0.0, 0.0],
+            timing: [frame_dt, 1.75, 0.0, 0.0],
         };
         ctx.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
@@ -1985,6 +2094,7 @@ impl ContactFeedbackGpu {
                 (8, ws),
                 (9, &self.verts_buf),
                 (10, &self.out_buf),
+                (11, &self.kin_buf),
             ],
         );
         let groups = (self.total_verts as u32).div_ceil(64);
@@ -2014,5 +2124,23 @@ impl ContactFeedbackGpu {
         let all =
             ctx.read_buffer_typed::<crate::SolidVertexContact>(&self.out_buf, self.total_verts)?;
         Ok(all[r.offset..r.offset + r.count].to_vec())
+    }
+
+    /// Reads every tracked collider's accumulated per-vertex contact feedback
+    /// in one GPU readback, preserving the tracked collider order.
+    pub fn read_all(
+        &self,
+        ctx: &ba_fluid_gpu::gpu_context::GpuContext,
+    ) -> SnowResult<Vec<crate::SolidContactFrame>> {
+        let all =
+            ctx.read_buffer_typed::<crate::SolidVertexContact>(&self.out_buf, self.total_verts)?;
+        let mut frames = Vec::with_capacity(self.ranges.len());
+        for r in &self.ranges {
+            frames.push(crate::SolidContactFrame {
+                collider_index: r.collider_index as u32,
+                vertices: all[r.offset..r.offset + r.count].to_vec(),
+            });
+        }
+        Ok(frames)
     }
 }

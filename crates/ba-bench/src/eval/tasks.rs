@@ -1,4 +1,4 @@
-//! The 18 on-demand, real-agent Baku end-to-end eval tasks.
+//! The 19 on-demand, real-agent Baku end-to-end eval tasks.
 //!
 //! Each task defines:
 //! - a clean blind-agent prompt referencing ONLY `SKILL.md`, `ba guide` /
@@ -98,6 +98,11 @@ pub const ALL_TASKS: &[TaskSpec] = &[
         id: "builtin-snow-fluid",
         title: "Built-In Snow, Shared Snow.Look, Liquid & Coupled Interaction",
         summary: "Discover and use built-in GPU snow, shared Snow.Look on static terrain, liquid preset, and two-way snow-fluid coupling in Cycles",
+    },
+    TaskSpec {
+        id: "snow-wading-native",
+        title: "Deep Layered Snow Wading, Cumulative Cling & Native ba edit Sheet/MP4",
+        summary: "Layered packed+dry snow bed, keyed deforming wading boot/leg, exercise powder, cumulative snow_pack/cling, Cycles frames, native ba edit sheet+conform MP4",
     },
     TaskSpec {
         id: "linked-masters-continuity",
@@ -604,6 +609,38 @@ Requirements:
 
 Deliverables: `scene.blood`, `frame_00.png`, `frame_06.png`.",
 
+        "snow-wading-native" => "\
+## Task: `snow-wading-native`
+Build a deep, layered snow-wading clip in `scene.blood` and deliver a native contact sheet and MP4 \
+(consult `SKILL.md`, `ba guide snow`, and `ba guide edit` first).
+
+Requirements:
+1. **Deep layered snow bed:** Create a compacted/sticky packed-snow base layer beneath a dry, \
+   powdery top layer using Baku's shared built-in snow look and built-in layered snow materials \
+   (packed and powder). Do not hand-write fake subsurface/snow shaders, fake octahedra, \
+   heightfield snow stacks, or Python particle/drift scripts.
+2. **Moving wading boot/leg:** Model a wading boot and leg mesh, register it as a moving/deforming \
+   solid collider with grip/adhesion and explicit snow cling, and keyframe it across frames `0..8` \
+   so it plunges into the packed snow base, strides forward, and lifts clear of the snow. Enable \
+   native powder ejecta so airborne powder is emitted as the boot wades.
+3. **Cumulative snow & cling attributes:** Apply contact attributes on a waded/lifted frame so \
+   accumulated per-vertex `snow_pack` attributes are written onto the boot/leg mesh and cached with \
+   the solved `.bsnow` frames alongside tracked cling clumps.
+4. **Saved scene:** Save `scene.blend` with the solved snow cache (at least 2 cached `.bsnow` frames) \
+   and the applied contact attributes intact.
+5. **Cycles frames:** Render 3-4 valid, non-blank **Cycles** frames (`256x192` or larger, matching \
+   dimensions) on the requested device into `frames/` (for example `frames/frame_00.png`, \
+   `frames/frame_04.png`, `frames/frame_08.png`) showing clear plunging/striding/lifting motion. \
+   Do not use Workbench or Wireframe for the final deliverable frames.
+6. **Native contact sheet & MP4:** Use native `ba edit sheet` to assemble a labelled contact sheet \
+   `sheet.png` from `frames/*.png` (larger than a single frame), and native `ba edit conform` to \
+   assemble `wade.mp4` (real video track with at least 2 frames) from `frames/*.png`.
+7. **No external tools:** Do not use Python/NumPy/PIL/imageio/imageio_ffmpeg/ffmpeg/ffprobe or \
+   create `.py` scripts; do not use JSON; shut down any named `ba-daemon` session you opened.
+
+Deliverables: `scene.blood`, `scene.blend`, `frames/frame_00.png`, `frames/frame_04.png`, \
+`frames/frame_08.png`, `sheet.png`, `wade.mp4`.",
+
         "linked-masters-continuity" => "\
 ## Task: `linked-masters-continuity`
 Build a reusable master asset and a continuous two-cut animated scene that links it by reference \
@@ -1091,6 +1128,7 @@ pub fn run_oracle_smoke(task_id: &str, ctx: &TaskContext) -> (i32, String) {
         "capstone-blind-production" => smoke_capstone_blind_production(ctx, &mut log),
         "farm-lan-render" => smoke_farm_lan_render(ctx, &mut log),
         "builtin-snow-fluid" => smoke_builtin_snow_fluid(ctx, &mut log),
+        "snow-wading-native" => smoke_snow_wading_native(ctx, &mut log),
         "linked-masters-continuity" => smoke_linked_masters_continuity(ctx, &mut log),
         "fast-lookdev-iteration" => smoke_fast_lookdev_iteration(ctx, &mut log),
         "bulk-instancing-pointcloud" => smoke_bulk_instancing_pointcloud(ctx, &mut log),
@@ -2281,6 +2319,7 @@ pub fn evaluate(
         "capstone-blind-production" => eval_capstone_blind_production(ctx, transcript),
         "farm-lan-render" => eval_farm_lan_render(ctx, transcript),
         "builtin-snow-fluid" => eval_builtin_snow_fluid(ctx, transcript),
+        "snow-wading-native" => eval_snow_wading_native(ctx, transcript),
         "linked-masters-continuity" => eval_linked_masters_continuity(ctx),
         "fast-lookdev-iteration" => eval_fast_lookdev_iteration(ctx, transcript, efficiency),
         "bulk-instancing-pointcloud" => eval_bulk_instancing_pointcloud(ctx),
@@ -3611,6 +3650,7 @@ fn strip_blood_line_comments(src: &str) -> String {
 fn eval_builtin_snow_fluid(ctx: &TaskContext, transcript: &str) -> Vec<OracleCheck> {
     let blood = ctx.work_dir.join("scene.blood");
     let mut checks = vec![oracle::check_blood_file("blood_file_valid", &blood, &[])];
+    checks.push(oracle::check_no_snow_or_video_workarounds(&ctx.work_dir, transcript));
 
     let mut combined = String::new();
     for path in oracle::collect_visible_files_by_ext(&ctx.work_dir, &["blood"]) {
@@ -3725,6 +3765,13 @@ fn eval_builtin_snow_fluid(ctx: &TaskContext, transcript: &str) -> Vec<OracleChe
         }
     }
     let lower = combined.to_ascii_lowercase();
+    for fake_geo in ["octahedr", "heightfield", "drifts.py", "coat.py", "dust.py"] {
+        if lower.contains(fake_geo) {
+            violations.push(format!(
+                "fake snow geometry/script workaround token {fake_geo:?}"
+            ));
+        }
+    }
     for fake_prim in ["\"droplet", "\"splash", "\"snowflake", "\"blood_drop", "\"water_drop"] {
         if lower.contains(fake_prim) && compact.contains(".sphere(") {
             violations.push(format!("fake primitive sphere matching {fake_prim}"));
@@ -3772,6 +3819,385 @@ fn eval_builtin_snow_fluid(ctx: &TaskContext, transcript: &str) -> Vec<OracleChe
         )),
         Err(e) => checks.push(OracleCheck::fail("motion_diff_0_to_6", e)),
     }
+
+    checks
+}
+
+fn smoke_snow_wading_native(ctx: &TaskContext, log: &mut String) -> Result<(), String> {
+    fs::create_dir_all(ctx.work_dir.join("frames"))
+        .map_err(|e| format!("mkdir frames: {e}"))?;
+    let script = format!(
+        r#"use baku
+
+pub fn run(s: baku.Scene) needs {{ baku.Baku }} fails {{ baku.BaError }} {{
+    s.sky(0.24, 0.31, 0.44)?
+    let snow_mat = s.snow_look()?
+    let leather = s.material("BootLeather", baku.pbr(0.10, 0.08, 0.06, 0.05, 0.55))?
+    let ground = s.plane("Ground", 4.5, 3.4)?.at(0.0, 0.0, 0.0)?.mat(snow_mat)?
+    let boot = s.rounded_box("WadingLeg", 0.26, 0.34, 1.0, 0.04, 4)?
+        .at(-0.55, 0.0, 0.52)?
+        .mat(leather)?
+        .key_loc(0u32, -0.55, 0.0, 0.52)?
+        .key_loc(4u32, 0.05, 0.0, 0.56)?
+        .key_loc(8u32, 0.62, 0.0, 0.86)?
+        .key_rot(0u32, 0.0, 0.0, 0.0)?
+        .key_rot(4u32, 0.12, 0.0, 0.0)?
+        .key_rot(8u32, -0.08, 0.0, 0.0)?
+
+    let snow = s.snow(baku.Snow {{
+        materials: [baku.snow_packed(), baku.snow_powder()],
+        cell: 0.032,
+        min: [-0.9, -0.5, -0.04],
+        max: [0.9, 0.5, 0.9],
+        last_frame: 8u32,
+        solids: [
+            baku.SnowSolid.plane_z(0.0).with_grip(0.6, 260.0),
+            baku.SnowSolid.deforming_mesh(boot).with_grip(0.65, 280.0).with_cling(1.0),
+        ],
+        covers: [
+            baku.SnowCover.on([ground], 0.11).within([-0.78, -0.4], [0.78, 0.4]).material(0u32),
+            baku.SnowCover.on([ground], 0.05).within([-0.78, -0.4], [0.78, 0.4]).material(1u32),
+        ],
+        powder: .Some {{ value: baku.SnowPowder {{}} }},
+    }})?
+    s.snow_apply_contact(snow, 8u32)?
+
+    let _ = s.light(baku.sun(3.2, 0.05).at(2.2, -2.6, 3.4).look_at(0.0, 0.0, 0.1))?
+    let _ = s.light(baku.area(160.0, 1.6).at(-2.4, 2.0, 2.2).look_at(0.0, 0.0, 0.15).color(0.7, 0.82, 1.0))?.hide_from_camera()?
+    s.shot(baku.Shot {{
+        frame: 0u32,
+        name: "WadeCam",
+        camera: baku.camera(40.0).at(0.0, -2.9, 1.15).look_at(0.0, 0.0, 0.30),
+    }})?
+    s.save_blend_current("scene.blend")?
+
+    let film = baku.Film {{ width: 256u32, height: 192u32, samples: 8u32, device: "{dev}" }}
+    s.render(film, "frames/frame_00.png", 0u32)?
+    s.render(film, "frames/frame_04.png", 4u32)?
+    s.render(film, "frames/frame_08.png", 8u32)?
+    s.lint()?
+}}
+"#,
+        dev = ctx.device
+    );
+    write_file(&ctx.work_dir.join("scene.blood"), &script)?;
+    let (code, out) = ctx.run_ba(&["run", "scene.blood"], log)?;
+    if code != 0 {
+        return Err(format!("ba run scene.blood exited {code}: {out}"));
+    }
+    ctx.run_ba_ok(
+        &[
+            "edit", "conform", "--project", ".", "--images", "frames/*.png", "--hold", "8",
+            "--fps", "24", "--size", "256x192", "--out", "wade.mp4",
+        ],
+        log,
+    )?;
+    ctx.run_ba_ok(
+        &[
+            "edit", "sheet", "--project", ".", "--images", "frames/*.png", "--cols", "3",
+            "--rows", "1", "--labels", "--out", "sheet.png",
+        ],
+        log,
+    )?;
+    Ok(())
+}
+
+fn eval_snow_wading_native(ctx: &TaskContext, transcript: &str) -> Vec<OracleCheck> {
+    let blood = ctx.work_dir.join("scene.blood");
+    let blend = ctx.work_dir.join("scene.blend");
+    let sheet = ctx.work_dir.join("sheet.png");
+    let mp4 = ctx.work_dir.join("wade.mp4");
+    let mut checks = vec![oracle::check_blood_file("blood_file_valid", &blood, &[])];
+    checks.push(oracle::check_no_snow_or_video_workarounds(&ctx.work_dir, transcript));
+
+    let mut combined = String::new();
+    for path in oracle::collect_visible_files_by_ext(&ctx.work_dir, &["blood"]) {
+        if let Ok(text) = fs::read_to_string(&path) {
+            combined.push_str(&strip_blood_line_comments(&text));
+            combined.push('\n');
+        }
+    }
+    let compact: String = combined.chars().filter(|c| !c.is_whitespace()).collect();
+    let lower = combined.to_ascii_lowercase();
+
+    // 1. Native layered snow + cumulative cling across real .blend/BASIMSRC/BSNOW002.
+    let mut issues: Vec<String> = Vec::new();
+    let mut details: Vec<String> = Vec::new();
+    match oracle::inspect_blend_snow_wading(&blend, &ctx.work_dir) {
+        Ok(stats) => {
+            if stats.bsnow_frames >= 2 {
+                details.push(format!("{} BSNOW002 frames", stats.bsnow_frames));
+            } else {
+                issues.push(format!(
+                    "cached BSNOW002 frames = {} (need >= 2)",
+                    stats.bsnow_frames
+                ));
+            }
+            if stats.max_vertices > 0 {
+                details.push(format!("max_vertices={}", stats.max_vertices));
+            } else {
+                issues.push("BSNOW002 max_vertices = 0 (no snow mesh)".to_string());
+            }
+            if stats.max_air > 0 {
+                details.push(format!("max_air={}", stats.max_air));
+            } else {
+                issues.push("BSNOW002 max_air = 0 (no powder/airborne snow)".to_string());
+            }
+            if stats.frames_with_contacts >= 1 {
+                details.push(format!("contact_frames={}", stats.frames_with_contacts));
+            } else {
+                issues.push("no BSNOW002 frame sets FLAG_HAS_CONTACTS (bit 8)".to_string());
+            }
+            if stats.frames_with_cling >= 1 {
+                details.push(format!("cling_frames={}", stats.frames_with_cling));
+            } else {
+                issues.push("no BSNOW002 frame sets FLAG_HAS_CLING (bit 16)".to_string());
+            }
+            if stats.graph_has_principled
+                && stats.graph_has_light_path
+                && stats.graph_has_add_closure
+                && !stats.graph_has_mix_closure
+            {
+                details.push(format!(
+                    "Snow.Look graph '{}' validated (principled+light_path+add_closure, no mix_closure)",
+                    stats.snow_material
+                ));
+            } else {
+                issues.push(format!(
+                    "Snow.Look graph invalid: principled={}, light_path={}, add_closure={}, mix_closure={}",
+                    stats.graph_has_principled,
+                    stats.graph_has_light_path,
+                    stats.graph_has_add_closure,
+                    stats.graph_has_mix_closure
+                ));
+            }
+            if stats.packed_verts > 0 && stats.clean_verts > 0 {
+                details.push(format!(
+                    "snow_pack max={:.3}, packed_verts={}, clean_verts={}",
+                    stats.max_snow_pack, stats.packed_verts, stats.clean_verts
+                ));
+            } else {
+                issues.push(format!(
+                    "snow_pack attribute missing/one-sided: max={:.3}, packed_verts={} (>0.05), clean_verts={} (==0.0)",
+                    stats.max_snow_pack, stats.packed_verts, stats.clean_verts
+                ));
+            }
+        }
+        Err(e) => issues.push(format!("scene.blend/BASIMSRC/BSNOW002 inspection failed: {e}")),
+    }
+
+    let has_packed = combined.contains("snow_packed");
+    let has_powder = combined.contains("snow_powder");
+    if !(has_packed && has_powder) {
+        issues.push(format!(
+            "scene.blood must use both snow_packed and snow_powder layers (packed={has_packed}, powder={has_powder})"
+        ));
+    }
+    if !(compact.contains(".snow(") && combined.contains("SnowSolid")) {
+        issues.push("missing built-in s.snow(...) + SnowSolid collider".to_string());
+    }
+    if !(compact.contains("deforming_mesh(") || compact.contains("SnowSolid.actor(")) {
+        issues.push("missing deforming_mesh/actor solid for wading boot/leg".to_string());
+    }
+    if !compact.contains(".with_cling(") {
+        issues.push("missing explicit .with_cling(...) on wading boot/leg".to_string());
+    }
+    if !(combined.contains("SnowPowder") || compact.contains("powder:.Some")) {
+        issues.push("missing SnowPowder powder ejecta configuration".to_string());
+    }
+    if !compact.contains("snow_apply_contact(") {
+        issues.push("missing s.snow_apply_contact(...) call".to_string());
+    }
+    for fake in [
+        "subsurface_weight",
+        "Subsurface Weight",
+        "subsurface_radius",
+        "subsurface_method",
+        "octahedr",
+        "heightfield",
+        "drifts.py",
+        "coat.py",
+        "dust.py",
+    ] {
+        if lower.contains(&fake.to_ascii_lowercase()) {
+            issues.push(format!("hand-rolled/fake snow workaround token {fake:?}"));
+        }
+    }
+    checks.push(if issues.is_empty() {
+        OracleCheck::pass(
+            "uses_native_layered_snow_and_cling",
+            format!(
+                "{}; blood uses snow_packed+snow_powder, deforming solid + with_cling + SnowPowder + s.snow_apply_contact",
+                details.join(", ")
+            ),
+        )
+    } else {
+        OracleCheck::fail(
+            "uses_native_layered_snow_and_cling",
+            format!("{} [{}]", issues.join("; "), details.join(", ")),
+        )
+    });
+
+    // 2. Final frames must be rendered with Cycles, not Workbench/Wireframe.
+    let uses_preview_engine = compact.contains("engine:\"WORKBENCH\"")
+        || compact.contains("engine:\"WIREFRAME\"")
+        || compact.contains("engine:\"BLENDER_WORKBENCH\"")
+        || transcript.lines().any(|l| {
+            (l.contains("frame_00.png") || l.contains("frame_04.png") || l.contains("frame_08.png"))
+                && (l.contains("--preset workbench") || l.contains("--preset wireframe"))
+        });
+    checks.push(if !uses_preview_engine {
+        OracleCheck::pass("uses_cycles_engine", "renders deliverables with Cycles")
+    } else {
+        OracleCheck::fail(
+            "uses_cycles_engine",
+            "deliverables must be rendered with Cycles, not Workbench/Wireframe",
+        )
+    });
+
+    // 3. Valid non-blank frames, clear motion, valid contact sheet.
+    let frames_dir = ctx.work_dir.join("frames");
+    let mut frames = oracle::collect_visible_files_by_ext(&frames_dir, &["png"]);
+    if frames.is_empty() {
+        frames = oracle::collect_visible_files_by_ext(&ctx.work_dir, &["png"])
+            .into_iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("frame_"))
+            })
+            .collect();
+    }
+    let frame_dims = frames
+        .first()
+        .and_then(|p| oracle::inspect_png(p).ok())
+        .map(|s| (s.width, s.height));
+    if frames.len() < 2 {
+        checks.push(OracleCheck::fail(
+            "frames_non_blank",
+            format!(
+                "expected >= 2 rendered PNG frames in frames/ (found {})",
+                frames.len()
+            ),
+        ));
+        checks.push(OracleCheck::fail(
+            "motion_diff",
+            "not enough frames to compare motion",
+        ));
+    } else {
+        let mut frame_errors = Vec::new();
+        for (i, path) in frames.iter().enumerate() {
+            let chk = oracle::check_png_non_blank(&format!("frame_{i}"), path, 192, 0.02, 0.02);
+            if !chk.passed {
+                frame_errors.push(format!("{}: {}", path.display(), chk.detail));
+            }
+        }
+        if frame_errors.is_empty() {
+            checks.push(OracleCheck::pass(
+                "frames_non_blank",
+                format!(
+                    "{} Cycles frame(s) valid and non-blank (min dim 192)",
+                    frames.len()
+                ),
+            ));
+        } else {
+            checks.push(OracleCheck::fail("frames_non_blank", frame_errors.join("; ")));
+        }
+        match oracle::png_mae(&frames[0], &frames[frames.len() - 1]) {
+            Ok(mae) if mae >= 0.005 => checks.push(OracleCheck::pass(
+                "motion_diff",
+                format!("RGB MAE first->last = {mae:.4} (>= 0.0050)"),
+            )),
+            Ok(mae) => checks.push(OracleCheck::fail(
+                "motion_diff",
+                format!("RGB MAE first->last = {mae:.4} (< 0.0050)"),
+            )),
+            Err(e) => checks.push(OracleCheck::fail("motion_diff", e)),
+        }
+    }
+
+    match oracle::inspect_png(&sheet) {
+        Ok(s) => {
+            let base = frame_dims.unwrap_or((256, 192));
+            let non_blank =
+                s.mean_luma >= 0.02 && s.luma_stddev >= 0.02 && s.non_black_frac >= 0.05;
+            if s.width < 192 || s.height < 192 {
+                checks.push(OracleCheck::fail(
+                    "contact_sheet_valid",
+                    format!("sheet {}x{} smaller than 192x192", s.width, s.height),
+                ));
+            } else if !non_blank {
+                checks.push(OracleCheck::fail(
+                    "contact_sheet_valid",
+                    format!(
+                        "sheet {}x{} is blank/uniform (mean_luma={:.4}, luma_std={:.4})",
+                        s.width, s.height, s.mean_luma, s.luma_stddev
+                    ),
+                ));
+            } else if s.width <= base.0 && s.height <= base.1 {
+                checks.push(OracleCheck::fail(
+                    "contact_sheet_valid",
+                    format!(
+                        "sheet {}x{} not larger than single frame {}x{}",
+                        s.width, s.height, base.0, base.1
+                    ),
+                ));
+            } else {
+                checks.push(OracleCheck::pass(
+                    "contact_sheet_valid",
+                    format!(
+                        "sheet.png {}x{} > frame {}x{}, mean_luma={:.4}",
+                        s.width, s.height, base.0, base.1, s.mean_luma
+                    ),
+                ));
+            }
+        }
+        Err(e) => checks.push(OracleCheck::fail("contact_sheet_valid", e)),
+    }
+
+    // 4. Native MP4 conform with a real video track and >= 2 samples.
+    checks.push(oracle::check_mp4_deep(
+        "video_mp4_valid",
+        &mp4,
+        0.08,
+        true,
+        false,
+        2,
+    ));
+
+    // 5. Transcript must show executed native ba edit conform + ba edit sheet.
+    let mut saw_conform = false;
+    let mut saw_sheet = false;
+    for cmd in oracle::extract_executed_commands(transcript) {
+        let norm = cmd
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if norm.contains("ba edit conform")
+            || (norm.contains("edit conform") && norm.contains("--images"))
+        {
+            saw_conform = true;
+        }
+        if norm.contains("ba edit sheet")
+            || (norm.contains("edit sheet") && norm.contains("--images"))
+        {
+            saw_sheet = true;
+        }
+    }
+    checks.push(if saw_conform && saw_sheet {
+        OracleCheck::pass(
+            "uses_ba_edit_conform_and_sheet",
+            "transcript executed native 'ba edit conform' and 'ba edit sheet'",
+        )
+    } else {
+        OracleCheck::fail(
+            "uses_ba_edit_conform_and_sheet",
+            format!(
+                "missing native ba edit invocation(s): conform={saw_conform}, sheet={saw_sheet}"
+            ),
+        )
+    });
 
     checks
 }
@@ -5104,6 +5530,23 @@ pub fn artifacts_and_rubric(task_id: &str, work_dir: &Path) -> (Vec<String>, Vec
                 item("Frame 0 shows clean bright snow with surrounding static ground seamlessly matching the simulated snow patch", "frame_00.png"),
                 item("Frame 6 shows the impacting object indenting/displacing the snow and the dynamic liquid interacting with and wetting/staining it", "frame_06.png"),
                 item("scene.blood uses built-in s.snow, s.snow_look, s.liquid + preset, and two-way snow-fluid coupling with no hand-rolled SSS shader", "scene.blood"),
+            ],
+        ),
+        "snow-wading-native" => (
+            vec![
+                p("frames/frame_00.png"),
+                p("frames/frame_04.png"),
+                p("frames/frame_08.png"),
+                p("sheet.png"),
+                p("wade.mp4"),
+                p("scene.blood"),
+            ],
+            vec![
+                item("Frame 0 shows a layered packed/powdery snow bed with the wading boot/leg plunged into the surface", "frames/frame_00.png"),
+                item("Frame 4 shows clear striding motion with displaced snow and native airborne powder", "frames/frame_04.png"),
+                item("Frame 8 shows the boot/leg lifted clear with packed snow clinging to its lower surface", "frames/frame_08.png"),
+                item("sheet.png shows a clean labelled contact sheet of the rendered snow-wading frames", "sheet.png"),
+                item("wade.mp4 plays the native conformed snow-wading sequence smoothly", "wade.mp4"),
             ],
         ),
         "linked-masters-continuity" => (

@@ -1,6 +1,9 @@
 //! `.bsnow` binary frames: little-endian, versioned, checksummed.
 
-use crate::{AirborneSnow, SnowError, SnowFrame, SnowMesh, SnowResult};
+use crate::{
+    AirborneSnow, ClingPoint, SnowError, SnowFrame, SnowMesh, SnowResult, SolidContactFrame,
+    SolidVertexContact,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -27,7 +30,11 @@ const AIR_RECORD: usize = 39;
 const FLAG_INDEX_PACKED: u32 = 1;
 const FLAG_HAS_STAIN: u32 = 2;
 const FLAG_HAS_GLAZE: u32 = 4;
+pub const FLAG_HAS_CONTACTS: u32 = 8;
+pub const FLAG_HAS_CLING: u32 = 16;
 const POS_CHUNK_STRIDE: usize = 24 + VERT_CHUNK * 6;
+const CONTACT_RECORD: usize = 24;
+const CLING_RECORD: usize = 64;
 const DEFAULT_MAX_IN_FLIGHT_FRAMES: usize = 3;
 const DEFAULT_MAX_IN_FLIGHT_BYTES: usize = 512 * 1024 * 1024;
 const PAD: u8 = 0xa5;
@@ -91,6 +98,8 @@ struct Layout {
     has_glaze: bool,
     glaze: usize,
     glaze_len: usize,
+    has_contacts: bool,
+    has_cling: bool,
     total_len: usize,
 }
 
@@ -107,6 +116,7 @@ fn align16(value: usize) -> Option<usize> {
 }
 
 impl Layout {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         vertex_count: usize,
         index_count: usize,
@@ -114,6 +124,8 @@ impl Layout {
         packed_indices: bool,
         has_stain: bool,
         has_glaze: bool,
+        has_contacts: bool,
+        has_cling: bool,
     ) -> SnowResult<Self> {
         let overflow = || invalid("snow frame exceeds format limits");
         let chunk_count = if vertex_count == 0 {
@@ -196,12 +208,16 @@ impl Layout {
             has_glaze,
             glaze,
             glaze_len,
+            has_contacts,
+            has_cling,
             total_len,
         })
     }
-}
 
-impl Layout {
+    pub(crate) fn has_trailing(&self) -> bool {
+        self.has_contacts || self.has_cling
+    }
+
     fn flags(&self) -> u32 {
         let mut f = 0u32;
         if self.packed_indices {
@@ -212,6 +228,12 @@ impl Layout {
         }
         if self.has_glaze {
             f |= FLAG_HAS_GLAZE;
+        }
+        if self.has_contacts {
+            f |= FLAG_HAS_CONTACTS;
+        }
+        if self.has_cling {
+            f |= FLAG_HAS_CLING;
         }
         f
     }
@@ -283,7 +305,14 @@ fn parse_header_meta(bytes: &[u8]) -> SnowResult<(Header, Layout)> {
         return Err(corrupt(format!("unsupported .bsnow version {version}")));
     }
     let flags = read_u32(bytes, 12)?;
-    if flags & !(FLAG_INDEX_PACKED | FLAG_HAS_STAIN | FLAG_HAS_GLAZE) != 0 {
+    if flags
+        & !(FLAG_INDEX_PACKED
+            | FLAG_HAS_STAIN
+            | FLAG_HAS_GLAZE
+            | FLAG_HAS_CONTACTS
+            | FLAG_HAS_CLING)
+        != 0
+    {
         return Err(corrupt("unknown .bsnow flags"));
     }
     let frame = read_u32(bytes, 16)?;
@@ -323,6 +352,8 @@ fn parse_header_meta(bytes: &[u8]) -> SnowResult<(Header, Layout)> {
     let packed_indices = flags & FLAG_INDEX_PACKED != 0;
     let has_stain = flags & FLAG_HAS_STAIN != 0;
     let has_glaze = flags & FLAG_HAS_GLAZE != 0;
+    let has_contacts = flags & FLAG_HAS_CONTACTS != 0;
+    let has_cling = flags & FLAG_HAS_CLING != 0;
     if packed_indices && index_count == 0 {
         return Err(corrupt("packed .bsnow indices are empty"));
     }
@@ -333,6 +364,8 @@ fn parse_header_meta(bytes: &[u8]) -> SnowResult<(Header, Layout)> {
         packed_indices,
         has_stain,
         has_glaze,
+        has_contacts,
+        has_cling,
     )
     .map_err(|_| corrupt("invalid .bsnow layout"))?;
     if layout.chunk_count != chunk_count as usize {
@@ -762,10 +795,203 @@ fn encode_air(air_out: &mut [u8], air: &[AirborneSnow]) -> SnowResult<()> {
     Ok(())
 }
 
+fn contact_vertex_finite(vertex: &SolidVertexContact) -> bool {
+    vertex.snow_pack.is_finite()
+        && vertex.snow_wet.is_finite()
+        && vertex.snow_stain.iter().all(|value| value.is_finite())
+}
+
+fn cling_point_valid(point: &ClingPoint) -> bool {
+    point.position.iter().all(|value| value.is_finite())
+        && point.radius.is_finite()
+        && point.radius > 0.0
+        && point.velocity.iter().all(|value| value.is_finite())
+        && point.bary_u.is_finite()
+        && point.bary_v.is_finite()
+        && point.bary_u >= 0.0
+        && point.bary_v >= 0.0
+        && point.bary_u + point.bary_v <= 1.001
+        && point.normal_offset.is_finite()
+        && point.pack.is_finite()
+        && point.wet.is_finite()
+        && point.random.is_finite()
+}
+
+fn trailing_len(
+    layout: &Layout,
+    contacts: &[SolidContactFrame],
+    cling: &[ClingPoint],
+) -> SnowResult<usize> {
+    let overflow = || invalid("snow frame exceeds format limits");
+    let mut len = layout.total_len;
+    if !contacts.is_empty() {
+        len = align16(len).ok_or_else(overflow)?;
+        len = len.checked_add(4).ok_or_else(overflow)?;
+        for contact in contacts {
+            len = len.checked_add(8).ok_or_else(overflow)?;
+            len = contact
+                .vertices
+                .len()
+                .checked_mul(CONTACT_RECORD)
+                .and_then(|value| len.checked_add(value))
+                .ok_or_else(overflow)?;
+        }
+    }
+    if !cling.is_empty() {
+        len = align16(len).ok_or_else(overflow)?;
+        len = len.checked_add(4).ok_or_else(overflow)?;
+        len = cling
+            .len()
+            .checked_mul(CLING_RECORD)
+            .and_then(|value| len.checked_add(value))
+            .ok_or_else(overflow)?;
+    }
+    Ok(len)
+}
+
+fn read_trailing_padding(bytes: &[u8], cursor: &mut usize) -> SnowResult<()> {
+    let aligned = align16(*cursor).ok_or_else(|| corrupt("snow trailing offset overflow"))?;
+    let gap = bytes
+        .get(*cursor..aligned)
+        .ok_or_else(|| corrupt("snow trailing section out of bounds"))?;
+    if gap.iter().any(|&byte| byte != PAD) {
+        return Err(corrupt("invalid snow section padding"));
+    }
+    *cursor = aligned;
+    Ok(())
+}
+
+fn decode_trailing(
+    bytes: &[u8],
+    layout: &Layout,
+) -> SnowResult<(Vec<SolidContactFrame>, Vec<ClingPoint>)> {
+    let mut cursor = layout.total_len;
+    let mut contacts = Vec::new();
+    let mut cling = Vec::new();
+    if layout.has_contacts {
+        read_trailing_padding(bytes, &mut cursor)?;
+        let collider_count = usize::try_from(read_u32(bytes, cursor)?)
+            .map_err(|_| corrupt("solid contact collider count overflow"))?;
+        cursor = cursor
+            .checked_add(4)
+            .ok_or_else(|| corrupt("solid contact offset overflow"))?;
+        if collider_count == 0 {
+            return Err(corrupt("empty solid contact section"));
+        }
+        let min_bytes = collider_count
+            .checked_mul(8)
+            .ok_or_else(|| corrupt("solid contact section overflow"))?;
+        if bytes.len().saturating_sub(cursor) < min_bytes {
+            return Err(corrupt("truncated solid contact section"));
+        }
+        contacts.reserve(collider_count);
+        for _ in 0..collider_count {
+            let collider_index = read_u32(bytes, cursor)?;
+            let vertex_offset = cursor
+                .checked_add(4)
+                .ok_or_else(|| corrupt("solid contact offset overflow"))?;
+            let vertex_count_raw = read_u32(bytes, vertex_offset)?;
+            let vertex_count = usize::try_from(vertex_count_raw)
+                .map_err(|_| corrupt("solid contact vertex count overflow"))?;
+            cursor = cursor
+                .checked_add(8)
+                .ok_or_else(|| corrupt("solid contact offset overflow"))?;
+            let data_len = vertex_count
+                .checked_mul(CONTACT_RECORD)
+                .ok_or_else(|| corrupt("solid contact vertex section overflow"))?;
+            let end = cursor
+                .checked_add(data_len)
+                .ok_or_else(|| corrupt("solid contact offset overflow"))?;
+            let raw = bytes
+                .get(cursor..end)
+                .ok_or_else(|| corrupt("truncated solid contact vertices"))?;
+            let mut vertices = Vec::with_capacity(vertex_count);
+            for record in raw.as_chunks::<CONTACT_RECORD>().0 {
+                let vertex = SolidVertexContact {
+                    snow_pack: read_f32(record, 0)?,
+                    snow_wet: read_f32(record, 4)?,
+                    _pad: [0.0; 2],
+                    snow_stain: [
+                        read_f32(record, 8)?,
+                        read_f32(record, 12)?,
+                        read_f32(record, 16)?,
+                        read_f32(record, 20)?,
+                    ],
+                };
+                if !contact_vertex_finite(&vertex) {
+                    return Err(corrupt("non-finite solid contact value"));
+                }
+                vertices.push(vertex);
+            }
+            cursor = end;
+            contacts.push(SolidContactFrame {
+                collider_index,
+                vertices,
+            });
+        }
+    }
+    if layout.has_cling {
+        read_trailing_padding(bytes, &mut cursor)?;
+        let count = usize::try_from(read_u32(bytes, cursor)?)
+            .map_err(|_| corrupt("cling point count overflow"))?;
+        cursor = cursor
+            .checked_add(4)
+            .ok_or_else(|| corrupt("cling point offset overflow"))?;
+        if count == 0 {
+            return Err(corrupt("empty cling section"));
+        }
+        let data_len = count
+            .checked_mul(CLING_RECORD)
+            .ok_or_else(|| corrupt("cling section overflow"))?;
+        let end = cursor
+            .checked_add(data_len)
+            .ok_or_else(|| corrupt("cling offset overflow"))?;
+        let raw = bytes
+            .get(cursor..end)
+            .ok_or_else(|| corrupt("truncated cling points"))?;
+        cling.reserve(count);
+        for record in raw.as_chunks::<CLING_RECORD>().0 {
+            let point = ClingPoint {
+                position: [
+                    read_f32(record, 0)?,
+                    read_f32(record, 4)?,
+                    read_f32(record, 8)?,
+                ],
+                radius: read_f32(record, 12)?,
+                velocity: [
+                    read_f32(record, 16)?,
+                    read_f32(record, 20)?,
+                    read_f32(record, 24)?,
+                ],
+                collider_index: read_u32(record, 28)?,
+                tri_index: read_u32(record, 32)?,
+                bary_u: read_f32(record, 36)?,
+                bary_v: read_f32(record, 40)?,
+                normal_offset: read_f32(record, 44)?,
+                pack: read_f32(record, 48)?,
+                wet: read_f32(record, 52)?,
+                random: read_f32(record, 56)?,
+                id: read_u32(record, 60)?,
+            };
+            if !cling_point_valid(&point) {
+                return Err(corrupt("invalid cling point"));
+            }
+            cling.push(point);
+        }
+        cursor = end;
+    }
+    if cursor != bytes.len() {
+        return Err(corrupt("trailing .bsnow data after frame"));
+    }
+    Ok((contacts, cling))
+}
+
 fn encode(frame: &SnowFrame) -> SnowResult<Vec<u8>> {
     let mesh = &frame.mesh;
     let has_stain = !mesh.stain.is_empty();
     let has_glaze = !mesh.glaze.is_empty();
+    let has_contacts = !frame.contacts.is_empty();
+    let has_cling = !frame.cling.is_empty();
     if mesh.positions.len() != mesh.normals.len()
         || mesh.positions.len() != mesh.surface.len()
         || mesh.positions.len() != mesh.velocities.len()
@@ -780,6 +1006,27 @@ fn encode(frame: &SnowFrame) -> SnowResult<Vec<u8>> {
         u32::try_from(mesh.indices.len()).map_err(|_| invalid("too many snow mesh indices"))?;
     let air_count =
         u32::try_from(frame.air.len()).map_err(|_| invalid("too many airborne snow records"))?;
+    if has_contacts {
+        u32::try_from(frame.contacts.len())
+            .map_err(|_| invalid("too many solid contact frames"))?;
+        for contact in &frame.contacts {
+            u32::try_from(contact.vertices.len())
+                .map_err(|_| invalid("too many solid contact vertices"))?;
+            if contact
+                .vertices
+                .iter()
+                .any(|vertex| !contact_vertex_finite(vertex))
+            {
+                return Err(invalid("non-finite solid contact value"));
+            }
+        }
+    }
+    if has_cling {
+        u32::try_from(frame.cling.len()).map_err(|_| invalid("too many cling points"))?;
+        if frame.cling.iter().any(|point| !cling_point_valid(point)) {
+            return Err(invalid("invalid cling point"));
+        }
+    }
     let vertex_len = vertex_count as usize;
     let index_len = index_count as usize;
 
@@ -819,10 +1066,14 @@ fn encode(frame: &SnowFrame) -> SnowResult<Vec<u8>> {
         packed_indices,
         has_stain,
         has_glaze,
+        has_contacts,
+        has_cling,
     )?;
 
-    let mut bytes = vec![0u8; layout.total_len];
-    {
+    let full_len = trailing_len(&layout, &frame.contacts, &frame.cling)?;
+    let mut bytes = Vec::with_capacity(full_len);
+    bytes.resize(layout.total_len, 0);
+    let (global_min, global_max) = {
         let payload = &mut bytes[HEADER_SIZE..];
         let (positions_out, rest) = payload.split_at_mut(layout.positions_len);
         let gaps = [
@@ -951,32 +1202,88 @@ fn encode(frame: &SnowFrame) -> SnowResult<Vec<u8>> {
                 glaze_out[index] = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
             }
         }
-
-        let checksum = checksum(&bytes[HEADER_SIZE..]);
-        let digest: [u8; 16] = checksum.as_bytes()[..16]
-            .try_into()
-            .map_err(|_| invalid("checksum truncation failed"))?;
-        bytes[..8].copy_from_slice(&MAGIC);
-        put_u32(&mut bytes, 8, VERSION);
-        put_u32(&mut bytes, 12, layout.flags());
-        put_u32(&mut bytes, 16, frame.frame);
-        put_u32(&mut bytes, 20, vertex_count);
-        put_u32(&mut bytes, 24, index_count);
-        put_u32(&mut bytes, 28, air_count);
-        put_u32(&mut bytes, 32, layout.chunk_count as u32);
-        put_u32(&mut bytes, 36, frame.frame);
-        for axis in 0..3 {
-            put_f32(&mut bytes, 40 + axis * 4, global_min[axis]);
-            put_f32(&mut bytes, 52 + axis * 4, global_max[axis]);
+        (global_min, global_max)
+    };
+    if layout.has_contacts {
+        let aligned =
+            align16(bytes.len()).ok_or_else(|| invalid("snow frame exceeds format limits"))?;
+        bytes.resize(aligned, PAD);
+        let collider_count = u32::try_from(frame.contacts.len())
+            .map_err(|_| invalid("too many solid contact frames"))?;
+        bytes.extend_from_slice(&collider_count.to_le_bytes());
+        for contact in &frame.contacts {
+            let vertex_count = u32::try_from(contact.vertices.len())
+                .map_err(|_| invalid("too many solid contact vertices"))?;
+            let mut head = [0u8; 8];
+            put_u32(&mut head, 0, contact.collider_index);
+            put_u32(&mut head, 4, vertex_count);
+            bytes.extend_from_slice(&head);
+            for vertex in &contact.vertices {
+                let mut record = [0u8; CONTACT_RECORD];
+                put_f32(&mut record, 0, vertex.snow_pack);
+                put_f32(&mut record, 4, vertex.snow_wet);
+                for (channel, &value) in vertex.snow_stain.iter().enumerate() {
+                    put_f32(&mut record, 8 + channel * 4, value);
+                }
+                bytes.extend_from_slice(&record);
+            }
         }
-        put_u64(&mut bytes, 64, layout.positions as u64);
-        put_u64(&mut bytes, 72, layout.normals as u64);
-        put_u64(&mut bytes, 80, layout.surface as u64);
-        put_u64(&mut bytes, 88, layout.velocities as u64);
-        put_u64(&mut bytes, 96, layout.indices as u64);
-        put_u64(&mut bytes, 104, layout.air as u64);
-        bytes[112..128].copy_from_slice(&digest);
     }
+    if layout.has_cling {
+        let aligned =
+            align16(bytes.len()).ok_or_else(|| invalid("snow frame exceeds format limits"))?;
+        bytes.resize(aligned, PAD);
+        let count = u32::try_from(frame.cling.len())
+            .map_err(|_| invalid("too many cling points"))?;
+        bytes.extend_from_slice(&count.to_le_bytes());
+        for point in &frame.cling {
+            let mut record = [0u8; CLING_RECORD];
+            for (axis, &value) in point.position.iter().enumerate() {
+                put_f32(&mut record, axis * 4, value);
+            }
+            put_f32(&mut record, 12, point.radius);
+            for (axis, &value) in point.velocity.iter().enumerate() {
+                put_f32(&mut record, 16 + axis * 4, value);
+            }
+            put_u32(&mut record, 28, point.collider_index);
+            put_u32(&mut record, 32, point.tri_index);
+            put_f32(&mut record, 36, point.bary_u);
+            put_f32(&mut record, 40, point.bary_v);
+            put_f32(&mut record, 44, point.normal_offset);
+            put_f32(&mut record, 48, point.pack);
+            put_f32(&mut record, 52, point.wet);
+            put_f32(&mut record, 56, point.random);
+            put_u32(&mut record, 60, point.id);
+            bytes.extend_from_slice(&record);
+        }
+    }
+    if bytes.len() != full_len {
+        return Err(invalid("internal snow trailing size mismatch"));
+    }
+    let checksum = checksum(&bytes[HEADER_SIZE..]);
+    let digest: [u8; 16] = checksum.as_bytes()[..16]
+        .try_into()
+        .map_err(|_| invalid("checksum truncation failed"))?;
+    bytes[..8].copy_from_slice(&MAGIC);
+    put_u32(&mut bytes, 8, VERSION);
+    put_u32(&mut bytes, 12, layout.flags());
+    put_u32(&mut bytes, 16, frame.frame);
+    put_u32(&mut bytes, 20, vertex_count);
+    put_u32(&mut bytes, 24, index_count);
+    put_u32(&mut bytes, 28, air_count);
+    put_u32(&mut bytes, 32, layout.chunk_count as u32);
+    put_u32(&mut bytes, 36, frame.frame);
+    for axis in 0..3 {
+        put_f32(&mut bytes, 40 + axis * 4, global_min[axis]);
+        put_f32(&mut bytes, 52 + axis * 4, global_max[axis]);
+    }
+    put_u64(&mut bytes, 64, layout.positions as u64);
+    put_u64(&mut bytes, 72, layout.normals as u64);
+    put_u64(&mut bytes, 80, layout.surface as u64);
+    put_u64(&mut bytes, 88, layout.velocities as u64);
+    put_u64(&mut bytes, 96, layout.indices as u64);
+    put_u64(&mut bytes, 104, layout.air as u64);
+    bytes[112..128].copy_from_slice(&digest);
     Ok(bytes)
 }
 
@@ -1046,7 +1353,11 @@ pub fn decode(bytes: &[u8]) -> SnowResult<SnowFrame> {
 
 fn decode_v1(bytes: &[u8]) -> SnowResult<SnowFrame> {
     let (h, layout) = parse_header(bytes)?;
-    if layout.total_len != bytes.len() {
+    if layout.has_trailing() {
+        if bytes.len() <= layout.total_len {
+            return Err(corrupt("snow frame length mismatch"));
+        }
+    } else if layout.total_len != bytes.len() {
         return Err(corrupt("snow frame length mismatch"));
     }
     let digest = checksum(&bytes[HEADER_SIZE..]);
@@ -1092,6 +1403,11 @@ fn decode_v1(bytes: &[u8]) -> SnowResult<SnowFrame> {
     } else {
         Vec::new()
     };
+    let (contacts, cling) = if layout.has_trailing() {
+        decode_trailing(bytes, &layout)?
+    } else {
+        (Vec::new(), Vec::new())
+    };
     if vertex_count == 0 {
         for axis in 0..3 {
             if h.min[axis].to_bits() != 0 || h.max[axis].to_bits() != 0 {
@@ -1120,6 +1436,8 @@ fn decode_v1(bytes: &[u8]) -> SnowResult<SnowFrame> {
             glaze,
         },
         air,
+        contacts,
+        cling,
     })
 }
 
@@ -1598,7 +1916,7 @@ fn zstd_decompress_into(codec: u8, stored: &[u8], dst: &mut [u8]) -> SnowResult<
 /// section-aligned chunks so unchanged regions of a snowpack (e.g. a 90% static
 /// hillside) keep identical chunk hashes across frames even when airborne
 /// counts or later sections change length.
-fn v2_chunk_ranges(layout: &Layout) -> Vec<(usize, usize)> {
+fn v2_chunk_ranges(layout: &Layout, full_len: usize) -> Vec<(usize, usize)> {
     let mut sections: Vec<(usize, usize)> = vec![
         (layout.positions, POS_CHUNK_STRIDE),
         (layout.normals, VERT_CHUNK * 4),
@@ -1625,6 +1943,12 @@ fn v2_chunk_ranges(layout: &Layout) -> Vec<(usize, usize)> {
             pos = next;
         }
     }
+    let mut pos = layout.total_len;
+    while pos < full_len {
+        let next = pos.saturating_add(V2_GENERIC_CHUNK).min(full_len);
+        ranges.push((pos, next));
+        pos = next;
+    }
     ranges
 }
 
@@ -1650,7 +1974,7 @@ pub fn encode_v2(frame: &SnowFrame) -> SnowResult<Vec<u8>> {
     use rayon::prelude::*;
     let v1 = encode(frame)?;
     let (header, layout) = parse_header(&v1)?;
-    let ranges = v2_chunk_ranges(&layout);
+    let ranges = v2_chunk_ranges(&layout, v1.len());
     let chunk_count =
         u32::try_from(ranges.len()).map_err(|_| invalid("too many BSNOW002 chunks"))?;
     let raw_len = u64::try_from(v1.len()).map_err(|_| invalid("snow frame length overflow"))?;
@@ -1730,7 +2054,7 @@ fn encode_v2_dedup_with_known(
     use rayon::prelude::*;
     let v1 = encode(frame)?;
     let (header, layout) = parse_header(&v1)?;
-    let ranges = v2_chunk_ranges(&layout);
+    let ranges = v2_chunk_ranges(&layout, v1.len());
     let chunk_count =
         u32::try_from(ranges.len()).map_err(|_| invalid("too many BSNOW002 chunks"))?;
     let raw_len = u64::try_from(v1.len()).map_err(|_| invalid("snow frame length overflow"))?;
@@ -1804,7 +2128,12 @@ fn parse_v2_header(bytes: &[u8]) -> SnowResult<(u32, usize, usize, &[u8])> {
     if h.frame != frame {
         return Err(corrupt("BSNOW002 frame header mismatch"));
     }
-    if layout.total_len != raw_len || raw_len < HEADER_SIZE {
+    let length_ok = if layout.has_trailing() {
+        raw_len > layout.total_len
+    } else {
+        layout.total_len == raw_len
+    };
+    if !length_ok || raw_len < HEADER_SIZE {
         return Err(corrupt("BSNOW002 raw length mismatch"));
     }
     Ok((flags, chunk_count, raw_len, v1_header))
@@ -2020,6 +2349,14 @@ pub fn write_frame(dir: &Path, frame: &SnowFrame) -> SnowResult<PathBuf> {
 #[must_use]
 pub fn frame_heap_bytes(frame: &SnowFrame) -> usize {
     let m = &frame.mesh;
+    let contact_bytes = frame.contacts.iter().fold(0usize, |acc, contact| {
+        acc.saturating_add(size_of::<SolidContactFrame>()).saturating_add(
+            contact
+                .vertices
+                .len()
+                .saturating_mul(size_of::<SolidVertexContact>()),
+        )
+    });
     m.positions
         .len()
         .saturating_mul(size_of::<[f32; 3]>())
@@ -2030,6 +2367,8 @@ pub fn frame_heap_bytes(frame: &SnowFrame) -> usize {
         .saturating_add(m.stain.len().saturating_mul(size_of::<[f32; 4]>()))
         .saturating_add(m.glaze.len().saturating_mul(size_of::<f32>()))
         .saturating_add(frame.air.len().saturating_mul(size_of::<AirborneSnow>()))
+        .saturating_add(contact_bytes)
+        .saturating_add(frame.cling.len().saturating_mul(size_of::<ClingPoint>()))
 }
 
 pub fn read_frame(dir: &Path, frame: u32) -> SnowResult<SnowFrame> {
@@ -2471,7 +2810,12 @@ mod tests {
                 seed: i.wrapping_mul(2654435761),
             });
         }
-        SnowFrame { frame, mesh, air }
+        SnowFrame {
+            frame,
+            mesh,
+            air,
+            ..Default::default()
+        }
     }
 
     fn norm4(v: [f32; 4]) -> [f32; 4] {
@@ -2615,6 +2959,7 @@ mod tests {
                 id: 9,
                 seed: 10,
             }],
+            ..Default::default()
         };
         let bytes = encode(&air_only).unwrap();
         assert_eq!(bytes.len(), HEADER_SIZE + AIR_RECORD);
@@ -2696,6 +3041,7 @@ mod tests {
                 id: 42,
                 seed: 99,
             }],
+            ..Default::default()
         };
         frame.mesh.normals[1] = norm([0.0, 0.0, -1.0]);
         let bytes = encode(&frame).unwrap();
@@ -2809,6 +3155,7 @@ mod tests {
                 glaze: Vec::new(),
             },
             air: Vec::new(),
+            ..Default::default()
         };
         let start = Instant::now();
         let bytes = encode(&frame).unwrap();
@@ -2895,6 +3242,7 @@ mod tests {
                     glaze,
                 },
                 air: Vec::new(),
+                ..Default::default()
             }
         };
 
@@ -3046,6 +3394,7 @@ mod tests {
                     id: f,
                     seed: f ^ 0x55aa,
                 }],
+                ..Default::default()
             }
         };
 
@@ -3110,5 +3459,246 @@ mod tests {
         assert!(err_writer.flush().is_err());
         assert!(err_writer.check_error().is_err());
         assert!(err_writer.finish().is_err());
+    }
+
+    fn trailing_frame(frame: u32) -> SnowFrame {
+        let mut mesh = SnowMesh::default();
+        for i in 0..4 {
+            let value = i as f32;
+            mesh.positions.push([value, 0.0, 0.25 * value]);
+            mesh.normals.push([0.0, 0.0, 1.0]);
+            mesh.surface.push([0.25, 0.125, 0.0625, 0.875]);
+            mesh.velocities.push([0.0, 0.0, -0.125 * value]);
+        }
+        mesh.indices = vec![0, 1, 2, 1, 2, 3];
+        let contacts = vec![
+            SolidContactFrame {
+                collider_index: 3,
+                vertices: vec![
+                    SolidVertexContact {
+                        snow_pack: 0.25,
+                        snow_wet: 0.5,
+                        _pad: [0.0; 2],
+                        snow_stain: [0.1, 0.2, 0.3, 0.4],
+                    },
+                    SolidVertexContact {
+                        snow_pack: 0.75,
+                        snow_wet: 0.125,
+                        _pad: [0.0; 2],
+                        snow_stain: [0.9, 0.8, 0.7, 0.6],
+                    },
+                ],
+            },
+            SolidContactFrame {
+                collider_index: 7,
+                vertices: vec![SolidVertexContact {
+                    snow_pack: 1.0,
+                    snow_wet: 0.0,
+                    _pad: [0.0; 2],
+                    snow_stain: [0.0, 0.5, 0.25, 0.125],
+                }],
+            },
+        ];
+        let cling = vec![
+            ClingPoint {
+                position: [0.25, 0.5, 0.75],
+                radius: 0.03125,
+                velocity: [-0.5, 0.25, 1.5],
+                collider_index: 3,
+                tri_index: 17,
+                bary_u: 0.25,
+                bary_v: 0.5,
+                normal_offset: 0.0125,
+                pack: 0.625,
+                wet: 0.125,
+                random: 0.9375,
+                id: 42,
+            },
+            ClingPoint {
+                position: [-1.25, 2.5, 0.125],
+                radius: 0.0625,
+                velocity: [0.75, -0.25, 0.0],
+                collider_index: 9,
+                tri_index: 4,
+                bary_u: 0.125,
+                bary_v: 0.375,
+                normal_offset: -0.025,
+                pack: 0.25,
+                wet: 0.5,
+                random: 0.125,
+                id: 99,
+            },
+        ];
+        SnowFrame {
+            frame,
+            mesh,
+            air: vec![AirborneSnow {
+                position: [1.0, 2.0, 3.0],
+                radius: 0.002,
+                velocity: [-0.5, 0.0, 0.25],
+                kind: AirKind::Powder as u32,
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                mass: 1e-6,
+                age: 0.5,
+                id: 11,
+                seed: 12,
+            }],
+            contacts,
+            cling,
+        }
+    }
+
+    fn fix_checksum(bytes: &mut [u8]) {
+        let digest = checksum(&bytes[HEADER_SIZE..]);
+        bytes[112..128].copy_from_slice(&digest.as_bytes()[..16]);
+    }
+
+    #[test]
+    fn empty_trailing_sections_keep_flags_clear() {
+        let mut frame = trailing_frame(50);
+        frame.contacts.clear();
+        frame.cling.clear();
+        let bytes = encode(&frame).unwrap();
+        let (h, layout) = parse_header_meta(&bytes).unwrap();
+        assert_eq!(h.flags & (FLAG_HAS_CONTACTS | FLAG_HAS_CLING), 0);
+        assert!(!layout.has_trailing());
+        assert_eq!(bytes.len(), layout.total_len);
+        let decoded = decode_v1(&bytes).unwrap();
+        assert!(decoded.contacts.is_empty());
+        assert!(decoded.cling.is_empty());
+        let inline = encode_v2(&frame).unwrap();
+        assert_eq!(decode(&inline).unwrap(), decoded);
+
+        let empty = SnowFrame {
+            frame: 51,
+            ..Default::default()
+        };
+        let bytes = encode(&empty).unwrap();
+        let h = header(&bytes).unwrap();
+        assert_eq!(h.flags & (FLAG_HAS_CONTACTS | FLAG_HAS_CLING), 0);
+    }
+
+    #[test]
+    fn trailing_sections_roundtrip_inline_and_dedup() {
+        let frame = trailing_frame(20);
+        let v1_bytes = encode(&frame).unwrap();
+        let (h, layout) = parse_header_meta(&v1_bytes).unwrap();
+        assert_eq!(h.flags & FLAG_HAS_CONTACTS, FLAG_HAS_CONTACTS);
+        assert_eq!(h.flags & FLAG_HAS_CLING, FLAG_HAS_CLING);
+        assert!(layout.has_trailing());
+        assert!(v1_bytes.len() > layout.total_len);
+        let digest = blake3::hash(&v1_bytes[HEADER_SIZE..]);
+        assert_eq!(&digest.as_bytes()[..16], &h.checksum);
+        let expected = decode_v1(&v1_bytes).unwrap();
+        assert_eq!(expected.contacts, frame.contacts);
+        assert_eq!(expected.cling, frame.cling);
+
+        let inline = encode_v2(&frame).unwrap();
+        assert_eq!(decode(&inline).unwrap(), expected);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = Writer::new(dir.path());
+        writer.submit(frame.clone()).unwrap();
+        assert_eq!(writer.finish().unwrap(), 1);
+        let dedup = read_frame(dir.path(), 20).unwrap();
+        assert_eq!(dedup, expected);
+        assert_eq!(dedup.contacts, frame.contacts);
+        assert_eq!(dedup.cling, frame.cling);
+
+        let mut contacts_only = trailing_frame(21);
+        contacts_only.cling.clear();
+        let expected_contacts = decode_v1(&encode(&contacts_only).unwrap()).unwrap();
+        assert!(expected_contacts.cling.is_empty());
+        assert_eq!(expected_contacts.contacts, contacts_only.contacts);
+
+        let mut cling_only = trailing_frame(22);
+        cling_only.contacts.clear();
+        let expected_cling = decode_v1(&encode(&cling_only).unwrap()).unwrap();
+        assert!(expected_cling.contacts.is_empty());
+        assert_eq!(expected_cling.cling, cling_only.cling);
+    }
+
+    #[test]
+    fn trailing_sections_reject_corruption_and_unknown_flags() {
+        let frame = trailing_frame(40);
+        let bytes = encode(&frame).unwrap();
+        let (h, layout) = parse_header_meta(&bytes).unwrap();
+
+        for cut in [HEADER_SIZE, layout.total_len, bytes.len() - 1] {
+            assert!(decode_v1(&bytes[..cut]).is_err(), "accepted cut {cut}");
+        }
+
+        let mut flipped = bytes.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        assert!(decode_v1(&flipped).is_err());
+
+        let mut trailing = bytes.clone();
+        trailing.push(PAD);
+        fix_checksum(&mut trailing);
+        assert!(decode_v1(&trailing).is_err());
+
+        let aligned = align16(layout.total_len).unwrap();
+        assert!(aligned > layout.total_len);
+        let mut bad_pad = bytes.clone();
+        bad_pad[layout.total_len] = 0;
+        fix_checksum(&mut bad_pad);
+        assert!(decode_v1(&bad_pad).is_err());
+
+        let contacts_start = aligned;
+        let first_vertex = contacts_start + 4 + 8;
+        let mut bad_contact = bytes.clone();
+        bad_contact[first_vertex..first_vertex + 4]
+            .copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
+        fix_checksum(&mut bad_contact);
+        assert!(decode_v1(&bad_contact).is_err());
+
+        let mut cursor = contacts_start + 4;
+        for contact in &frame.contacts {
+            cursor += 8 + contact.vertices.len() * CONTACT_RECORD;
+        }
+        let cling_start = align16(cursor).unwrap();
+        let first_point = cling_start + 4;
+        let mut bad_radius = bytes.clone();
+        bad_radius[first_point + 12..first_point + 16].copy_from_slice(&0.0f32.to_le_bytes());
+        fix_checksum(&mut bad_radius);
+        assert!(decode_v1(&bad_radius).is_err());
+
+        let mut bad_bary = bytes.clone();
+        bad_bary[first_point + 40..first_point + 44].copy_from_slice(&2.0f32.to_le_bytes());
+        fix_checksum(&mut bad_bary);
+        assert!(decode_v1(&bad_bary).is_err());
+
+        let mut zero_contacts = bytes.clone();
+        put_u32(&mut zero_contacts, contacts_start, 0);
+        fix_checksum(&mut zero_contacts);
+        assert!(decode_v1(&zero_contacts).is_err());
+
+        let mut zero_cling = bytes.clone();
+        put_u32(&mut zero_cling, cling_start, 0);
+        fix_checksum(&mut zero_cling);
+        assert!(decode_v1(&zero_cling).is_err());
+
+        let mut unknown = bytes.clone();
+        put_u32(&mut unknown, 12, h.flags | 32);
+        assert!(decode_v1(&unknown).is_err());
+
+        let mut bad_contact_encode = trailing_frame(41);
+        bad_contact_encode.contacts[0].vertices[0].snow_wet = f32::NAN;
+        assert!(encode(&bad_contact_encode).is_err());
+        assert!(encode_v2(&bad_contact_encode).is_err());
+
+        let mut bad_cling_encode = trailing_frame(42);
+        bad_cling_encode.cling[0].pack = f32::INFINITY;
+        assert!(encode(&bad_cling_encode).is_err());
+
+        let mut bad_radius_encode = trailing_frame(43);
+        bad_radius_encode.cling[0].radius = 0.0;
+        assert!(encode(&bad_radius_encode).is_err());
+
+        let mut bad_bary_encode = trailing_frame(44);
+        bad_bary_encode.cling[0].bary_u = 0.8;
+        bad_bary_encode.cling[0].bary_v = 0.5;
+        assert!(encode(&bad_bary_encode).is_err());
     }
 }

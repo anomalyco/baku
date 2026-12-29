@@ -11,6 +11,23 @@ use std::collections::BTreeMap;
 /// Prohibited external tools across every Baku eval task.
 pub const PROHIBITED_TOOLS: &[&str] = &["ffmpeg", "ffprobe", "python", "python3", "node", "nodejs"];
 
+/// External Python/media libraries and fake snow/particle workaround scripts
+/// that an eval agent must never invoke. Matched only against bare shell tokens
+/// or executable positions so quoted prose and tool output never false-positive.
+const PROHIBITED_LIBS: &[&str] = &[
+    "imageio_ffmpeg",
+    "imageio",
+    "pil",
+    "pillow",
+    "numpy",
+    "scipy",
+    "trimesh",
+    "cv2",
+    "drifts.py",
+    "coat.py",
+    "dust.py",
+];
+
 const MAX_JSON_DEPTH: usize = 64;
 
 /// Minimal immutable JSON value used strictly for decoding external third-party
@@ -738,6 +755,28 @@ pub fn scan_for_render_workarounds(cmd: &str, requested_device: Option<&str>) ->
         }
     }
 
+    // 7. Prohibited Python/media libraries or fake snow workaround scripts in
+    // executed command lines (never tool stdout such as `ba guide` prose).
+    let mut scanned_dollar_line = false;
+    for raw_line in cmd.lines() {
+        let trimmed = raw_line.trim_start();
+        if let Some(line) = trimmed.strip_prefix("$ ") {
+            scanned_dollar_line = true;
+            for hit in scan_shell_command_for_prohibited(line) {
+                push(format!(
+                    "prohibited_tool_library: executed command references '{hit}'"
+                ));
+            }
+        }
+    }
+    if !scanned_dollar_line {
+        for hit in scan_shell_command_for_prohibited(cmd) {
+            push(format!(
+                "prohibited_tool_library: command/script references '{hit}'"
+            ));
+        }
+    }
+
     violations
 }
 
@@ -751,7 +790,17 @@ pub fn scan_for_render_workarounds(cmd: &str, requested_device: Option<&str>) ->
 /// `"never use ffmpeg"` or identifiers like `ShaderNodeValue` / `g.node(...)`.
 pub fn scan_shell_command_for_prohibited(cmd: &str) -> Vec<String> {
     let mut found = Vec::new();
+    scan_shell_command_for_prohibited_into(cmd, 0, &mut found);
+    found
+}
+
+fn scan_shell_command_for_prohibited_into(cmd: &str, depth: usize, found: &mut Vec<String>) {
     let mut in_heredoc_delim: Option<String> = None;
+    let push = |name: String, found: &mut Vec<String>| {
+        if !found.contains(&name) {
+            found.push(name);
+        }
+    };
 
     for raw_line in cmd.lines() {
         let trimmed_line = raw_line.trim();
@@ -784,21 +833,115 @@ pub fn scan_shell_command_for_prohibited(cmd: &str) -> Vec<String> {
         }
 
         for seg in split_shell_segments(trimmed_line) {
-            if let Some(exe) = first_executable_token(seg) {
+            let exe = first_executable_token(seg);
+            let mut skip_bare_words = false;
+            if let Some(exe) = exe {
                 let base = exe.rsplit(['/', '\\']).next().unwrap_or(exe);
                 let lower = base.to_ascii_lowercase();
-                let is_banned = PROHIBITED_TOOLS.contains(&lower.as_str())
-                    || (lower.starts_with("python3.")
-                        && lower["python3.".len()..]
-                            .chars()
-                            .all(|c| c.is_ascii_digit()));
-                if is_banned && !found.contains(&lower) {
-                    found.push(lower);
+                if let Some(name) = prohibited_token_name(&lower) {
+                    push(name, found);
+                }
+                // Do not treat prose arguments to pure print builtins as invocations.
+                skip_bare_words = matches!(lower.as_str(), "echo" | "printf");
+                // Recursively inspect `bash -c "..."` / `sh -c '...'` bodies.
+                if depth < 2
+                    && matches!(lower.as_str(), "bash" | "sh" | "zsh" | "dash" | "ksh")
+                    && let Some(idx) = seg.find("-c")
+                {
+                    let rest = seg[idx + 2..].trim();
+                    let body = if rest.len() >= 2
+                        && ((rest.starts_with('"') && rest.ends_with('"'))
+                            || (rest.starts_with('\'') && rest.ends_with('\'')))
+                    {
+                        &rest[1..rest.len() - 1]
+                    } else {
+                        rest
+                    };
+                    if !body.is_empty() {
+                        scan_shell_command_for_prohibited_into(body, depth + 1, found);
+                    }
+                }
+            }
+            if skip_bare_words {
+                continue;
+            }
+            // Bare shell words (outside quotes and comments) catch Python/library
+            // imports and fake snow scripts used outside executable position, e.g.
+            // `pip install numpy`, `cat drifts.py`, or `import imageio_ffmpeg`.
+            for word in bare_shell_words(seg) {
+                if let Some(name) = prohibited_token_name(&word) {
+                    push(name, found);
                 }
             }
         }
     }
-    found
+}
+
+fn prohibited_token_name(token: &str) -> Option<String> {
+    let lower = token.to_ascii_lowercase();
+    let base = lower
+        .rsplit(['/', '\\', '='])
+        .next()
+        .unwrap_or(lower.as_str())
+        .trim_matches(|c: char| {
+            matches!(c, '\'' | '"' | '`' | ',' | ';' | '(' | ')' | ':' | '[' | ']' | '{' | '}')
+        });
+    if base.is_empty() {
+        return None;
+    }
+    if PROHIBITED_TOOLS.contains(&base) || PROHIBITED_LIBS.contains(&base) {
+        return Some(base.to_string());
+    }
+    if base.starts_with("python3.")
+        && base["python3.".len()..]
+            .chars()
+            .all(|c| c.is_ascii_digit())
+    {
+        return Some(base.to_string());
+    }
+    None
+}
+
+/// Split a shell line into bare (unquoted, uncommented) words so prose inside
+/// double/single quotes or `#` comments is never mistaken for an invocation.
+fn bare_shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if q == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                cur.clear();
+                quote = Some(ch);
+            }
+            '#' if cur.is_empty() => break,
+            c if c.is_whitespace()
+                || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | ',') =>
+            {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
 }
 
 fn split_shell_segments(line: &str) -> Vec<&str> {

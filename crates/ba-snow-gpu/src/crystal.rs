@@ -468,7 +468,7 @@ fn spherical_template(lod: usize, rng: &mut Rng, lump_lo: f32) -> Builder {
 fn powder_template(lod: usize, rng: &mut Rng) -> Builder {
     match lod {
         0 => spherical_template(0, rng, 0.72),
-        1 => spherical_template(2, rng, 0.78),
+        1 => spherical_template(1, rng, 0.78),
         _ => {
             let mut b = Builder::new();
             let raw = [

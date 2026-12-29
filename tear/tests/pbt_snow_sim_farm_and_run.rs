@@ -217,6 +217,7 @@ fn make_chunked_snow_frame(
             glaze,
         },
         air,
+        ..Default::default()
     }
 }
 
@@ -245,6 +246,7 @@ fn make_small_snow_frame(frame: u32, tris: usize, z: f32) -> SnowFrame {
             glaze: vec![0.25; verts],
         },
         air: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -2399,6 +2401,7 @@ fn pbt_basimsrc_roundtrip_session_save_park_and_standalone_local() {
                             snow_material: "Snow.0.Mat".into(),
                             flake_material: String::new(),
                             powder_material: String::new(),
+                            contact_targets: Vec::new(),
                         }],
                         liquids: Vec::new(),
                     },

@@ -226,12 +226,13 @@ fn shed(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   let speed = length(v);
   if (speed < sky.shed.x * 0.5) { return; }
   let m = materials[attr & 255u];
+  let dryness = clamp(1.0 - m.limits.y * 0.85, 0.15, 1.0);
   let share = motion[i].w / (8.0 * m.bond.z);
   let fill = fill_of(attr);
   let damage = strain_a[i].w;
   stream = mix_bits(i ^ mix_bits(sky.count.z ^ mix_bits(sky.count.w + 13u)));
-  let alone = share < 0.2 && damage > 0.3;
-  var want = sky.shed.y * sky.time.x * max(speed / sky.shed.x - 1.0, 0.0) * clamp(1.6 - 2.0 * share, 0.0, 1.0) * (0.15 + 0.85 * damage);
+  let alone = share < 0.2 && damage > 0.25;
+  var want = sky.shed.y * sky.time.x * max(speed / sky.shed.x - 1.0, 0.0) * clamp(1.6 - 2.0 * share, 0.0, 1.0) * (0.15 + 0.85 * damage) * (0.65 + 0.85 * dryness);
   if (alone) { want = 8.0; }
   let n = min(u32(want + dice()), 24u);
   if (n == 0u) { return; }
@@ -239,7 +240,7 @@ fn shed(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   var grain = array<f32, 24>();
   var total = 0.0;
   for (var k = 0u; k < n; k++) {
-    let r = sky.size.z * pow(sky.size.w / sky.size.z, pow(dice(), 1.3));
+    let r = sky.size.z * pow(sky.size.w / sky.size.z, pow(dice(), 1.9));
     grain[k] = r;
     total += 4.18879 * r * r * r * 350.0;
   }
@@ -254,12 +255,18 @@ fn shed(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     strain_b[i].w = bitcast<f32>((attr & ~(1023u << 8u)) | (left << 8u));
   }
   let x = frame.origin_dx.xyz + vec3<f32>(place[i].xyz) / FX * frame.origin_dx.w;
+  let horiz = length(v.xy);
   for (var k = 0u; k < n; k++) {
     var a: Air;
     let r = grain[k];
-    a.position = x + ball() * frame.origin_dx.w * 0.6;
+    var p = x + ball() * frame.origin_dx.w * 0.6 + vec3(0.0, 0.0, frame.origin_dx.w * 0.35 * dryness);
+    if (all(sky.hi.xyz > sky.lo.xyz)) {
+      p = clamp(p, sky.lo.xyz + vec3(r), sky.hi.xyz - vec3(r));
+    }
+    a.position = p;
     a.radius = r;
-    a.velocity = v * (0.75 + 0.45 * dice()) + ball() * speed * 0.28;
+    let up_kick = vec3(0.0, 0.0, horiz * (0.18 + 0.30 * dice()) * dryness);
+    a.velocity = v * (0.75 + 0.45 * dice()) + ball() * speed * 0.28 + up_kick;
     a.kind = POWDER;
     let q = vec4(ball(), dice() * 2.0 - 1.0);
     a.rotation = q / max(length(q), 1e-6);

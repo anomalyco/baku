@@ -11,7 +11,8 @@ use ba_core::dom::{
     NativeEngine,
 };
 use ba_ffi::sim_persist::{
-    self, BFLUID01_MAGIC, Liquid01BindSpec, SnowBindSpec, bfluid01_frame_name,
+    self, BFLUID01_MAGIC, Liquid01BindSpec, PersistedContactTarget, SnowBindSpec,
+    bfluid01_frame_name,
 };
 use ba_fluid_gpu::sequence::{Layer, MANIFEST, Sequence, Surface, droplet_axes};
 use ba_protocol::farm::sim_bundle::{
@@ -77,6 +78,7 @@ struct SnowSource {
     snow_material: String,
     flake_material: String,
     powder_material: String,
+    contact_targets: Vec<PersistedContactTarget>,
 }
 
 struct Liquid01Source {
@@ -141,6 +143,7 @@ fn discover_sim_sources(
                 snow_material: s.snow_material,
                 flake_material: s.flake_material,
                 powder_material: s.powder_material,
+                contact_targets: s.contact_targets,
             });
         }
         for l in persisted.liquids {
@@ -199,6 +202,7 @@ fn discover_sim_sources(
             snow_material: String::new(),
             flake_material: String::new(),
             powder_material: String::new(),
+            contact_targets: Vec::new(),
         });
     }
     Ok((snow, liquids))
@@ -1551,6 +1555,7 @@ impl Bundle {
                     snow_material: &track.snow_material,
                     flake_material: &track.flake_material,
                     powder_material: &track.powder_material,
+                    contact_targets: &[],
                 };
                 sim_persist::apply_snow_frame_to_engine(
                     engine,
@@ -1900,6 +1905,7 @@ impl Local {
                     snow_material: &src.snow_material,
                     flake_material: &src.flake_material,
                     powder_material: &src.powder_material,
+                    contact_targets: &src.contact_targets,
                 };
                 sim_persist::apply_snow_frame_to_engine(
                     engine,

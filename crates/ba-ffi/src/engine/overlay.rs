@@ -772,6 +772,359 @@ fn snow_id(domain: &[u8], name: &str, ordinal: usize, salt: u32) -> ba_scene_gra
     hash.finalize().as_bytes()[..16].try_into().unwrap()
 }
 
+fn overlay_snow_material_id(
+    scene: &mut ba_scene_graph::Scene,
+    doc: &Document,
+    overlay_to_engine_mat: &HashMap<u32, String>,
+    engine_materials: &HashMap<String, ba_scene_graph::Id>,
+    material_ids: &mut HashMap<usize, ba_scene_graph::Id>,
+    index: usize,
+) -> Result<ba_scene_graph::Id> {
+    if let Some(&id) = material_ids.get(&index) {
+        return Ok(id);
+    }
+    let id = if let Some(name) = overlay_to_engine_mat.get(&(index as u32)) {
+        *engine_materials.get(name).ok_or_else(|| {
+            (
+                BaStatus::Engine,
+                format!("snow material '{name}' is missing from the engine snapshot"),
+            )
+        })?
+    } else {
+        let graph = doc.textures.graphs.get(&index).ok_or_else(|| {
+            (
+                BaStatus::Engine,
+                format!("missing snow material graph {index}"),
+            )
+        })?;
+        let published = crate::shader::publish(graph, index, &doc.textures, &mut scene.assets)
+            .map_err(|error| {
+                (
+                    BaStatus::Engine,
+                    format!("publishing snow material {index}: {error:#}"),
+                )
+            })?;
+        let name = doc
+            .scene
+            .materials
+            .get(index)
+            .map(|material| material.name.as_str())
+            .unwrap_or("");
+        let mut salt = 0u32;
+        loop {
+            let id = snow_id(b"snow-material", name, index, salt);
+            if let Some(existing) = scene.materials.get(&id) {
+                if existing == &published {
+                    break id;
+                }
+                salt = salt.checked_add(1).ok_or_else(|| {
+                    (
+                        BaStatus::Engine,
+                        "snow material id collision overflow".to_owned(),
+                    )
+                })?;
+                continue;
+            }
+            scene.materials.insert(id, published);
+            break id;
+        }
+    };
+    material_ids.insert(index, id);
+    Ok(id)
+}
+
+fn overlay_cling_material_id(
+    scene: &mut ba_scene_graph::Scene,
+    doc: &Document,
+) -> Result<ba_scene_graph::Id> {
+    let graph = crate::snow::cling_material_graph()?;
+    let published = crate::shader::publish(&graph, 0, &doc.textures, &mut scene.assets)
+        .map_err(|error| {
+            (
+                BaStatus::Engine,
+                format!("publishing snow cling material: {error:#}"),
+            )
+        })?;
+    let name = crate::snow::snow_recipe::CLING_MATERIAL;
+    let mut salt = 0u32;
+    loop {
+        let id = snow_id(b"snow-material", name, 0, salt);
+        if let Some(existing) = scene.materials.get(&id) {
+            if existing == &published {
+                return Ok(id);
+            }
+            salt = salt.checked_add(1).ok_or_else(|| {
+                (
+                    BaStatus::Engine,
+                    "snow cling material id collision overflow".to_owned(),
+                )
+            })?;
+            continue;
+        }
+        scene.materials.insert(id, published);
+        return Ok(id);
+    }
+}
+
+fn encode_overlay_bapcld02(
+    entity: ba_scene_graph::Id,
+    material: ba_scene_graph::Id,
+    positions: &[[f32; 3]],
+    radii: &[f32],
+    random: &[f32],
+    velocities: &[[f32; 3]],
+    attrs: &[(&str, u32, &[f32])],
+) -> Option<Vec<u8>> {
+    let count = positions.len();
+    if count == 0
+        || count > i32::MAX as usize
+        || radii.len() != count
+        || random.len() != count
+        || velocities.len() != count
+    {
+        return None;
+    }
+    let mut attrs_len = 4usize;
+    for (name, components, values) in attrs {
+        if !matches!(*components, 1 | 3 | 4) || name.is_empty() {
+            return None;
+        }
+        if values.len() != count.checked_mul(*components as usize)? {
+            return None;
+        }
+        attrs_len = attrs_len
+            .checked_add(4)?
+            .checked_add(name.len())?
+            .checked_add(4)?
+            .checked_add(values.len().checked_mul(4)?)?;
+    }
+    let flags = 2u32 | 4u32;
+    let total = 48usize
+        .checked_add(count.checked_mul(16)?)?
+        .checked_add(count.checked_mul(4)?)?
+        .checked_add(count.checked_mul(12)?)?
+        .checked_add(attrs_len)?;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"BAPCLD02");
+    out.extend_from_slice(&entity);
+    out.extend_from_slice(&material);
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(count).ok()?.to_le_bytes());
+    for (position, radius) in positions.iter().zip(radii) {
+        for value in position {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out.extend_from_slice(&radius.to_le_bytes());
+    }
+    for value in random {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    for velocity in velocities {
+        for value in velocity {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&u32::try_from(attrs.len()).ok()?.to_le_bytes());
+    for (name, components, values) in attrs {
+        out.extend_from_slice(&u32::try_from(name.len()).ok()?.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&components.to_le_bytes());
+        for value in *values {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    Some(out)
+}
+
+fn stage_overlay_cling(
+    scene: &mut ba_scene_graph::Scene,
+    counter: &mut usize,
+    index: usize,
+    material: ba_scene_graph::Id,
+    points: &[ba_snow_gpu::ClingPoint],
+) -> Result<bool> {
+    let mut positions = Vec::with_capacity(points.len());
+    let mut radii = Vec::with_capacity(points.len());
+    let mut random = Vec::with_capacity(points.len());
+    let mut velocities = Vec::with_capacity(points.len());
+    let mut pack = Vec::with_capacity(points.len());
+    let mut wet = Vec::with_capacity(points.len());
+    let mut snow_state = Vec::with_capacity(points.len());
+    for point in points {
+        if !point.position.iter().all(|value| value.is_finite())
+            || !point.velocity.iter().all(|value| value.is_finite())
+            || !point.radius.is_finite()
+            || point.radius <= 0.0
+            || !point.pack.is_finite()
+            || !point.wet.is_finite()
+            || !point.random.is_finite()
+        {
+            continue;
+        }
+        positions.push(point.position);
+        radii.push(point.radius);
+        random.push(point.random);
+        velocities.push(point.velocity);
+        pack.push(point.pack);
+        wet.push(point.wet);
+        snow_state.push([
+            (point.pack * 0.15).clamp(0.0, 0.15),
+            0.35,
+            (point.wet * 0.25).clamp(0.0, 0.04),
+            1.0,
+        ]);
+    }
+    if positions.is_empty() {
+        return Ok(false);
+    }
+    let slot_index = loop {
+        let slot = *counter;
+        *counter = (*counter).checked_add(1).ok_or_else(|| {
+            (
+                BaStatus::Engine,
+                "snow mesh id counter overflow".to_owned(),
+            )
+        })?;
+        if !scene.entities.contains_key(&crate::scene::id(3, slot))
+            && !scene.meshes.contains_key(&crate::scene::id(4, slot))
+        {
+            break slot;
+        }
+    };
+    let entity_id = crate::scene::id(3, slot_index);
+    let name = format!("Snow.{index}.Cling");
+    let name_id = scene
+        .resources
+        .string(&name)
+        .map_err(|error| (BaStatus::Engine, error.to_string()))?;
+    let mut entity = ba_scene_graph::Entity::new(entity_id);
+    entity.name = name_id;
+    entity.visibility &= !32;
+    scene.entities.insert(entity_id, entity);
+    let attr_values = [
+        ("snow_pack", 1u32, pack.as_slice()),
+        ("snow_wet", 1u32, wet.as_slice()),
+        ("snow_state", 4u32, snow_state.as_flattened()),
+    ];
+    let bytes = encode_overlay_bapcld02(
+        entity_id,
+        material,
+        &positions,
+        &radii,
+        &random,
+        &velocities,
+        &attr_values,
+    )
+    .ok_or_else(|| {
+        (
+            BaStatus::Engine,
+            format!("snow cling '{name}' could not be encoded"),
+        )
+    })?;
+    let hash = ba_scene_graph::wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
+    let id: ba_scene_graph::Id = hash[..16].try_into().expect("16-byte hash");
+    scene.assets.0.entry(id).or_insert(bytes);
+    Ok(true)
+}
+
+fn stage_overlay_powder(
+    scene: &mut ba_scene_graph::Scene,
+    counter: &mut usize,
+    index: usize,
+    material: ba_scene_graph::Id,
+    points: &[ba_snow_gpu::AirborneSnow],
+) -> Result<bool> {
+    let mut positions = Vec::with_capacity(points.len());
+    let mut radii = Vec::with_capacity(points.len());
+    let mut random = Vec::with_capacity(points.len());
+    let mut velocities = Vec::with_capacity(points.len());
+    let mut mass = Vec::with_capacity(points.len());
+    let mut age = Vec::with_capacity(points.len());
+    let mut flake_shade = Vec::with_capacity(points.len());
+    for record in points {
+        if !record.position.iter().all(|value| value.is_finite())
+            || !record.velocity.iter().all(|value| value.is_finite())
+            || !record.radius.is_finite()
+            || record.radius <= 0.0
+            || !record.mass.is_finite()
+            || !record.age.is_finite()
+        {
+            continue;
+        }
+        let kind = record.kind as usize;
+        if kind != ba_snow_gpu::AirKind::Powder as usize {
+            continue;
+        }
+        let hash = crate::sim_persist::snow_flake_hash(record.id, record.seed);
+        let flake_random = ((hash >> 8) & 0x00FF_FFFF) as f32 / 16_777_216.0;
+        let fade = 1.0 / (1.0 + record.age.max(0.0) * 0.12);
+        positions.push(record.position);
+        radii.push(record.radius);
+        random.push(flake_random);
+        velocities.push(record.velocity);
+        mass.push(record.mass);
+        age.push(record.age);
+        flake_shade.push([
+            kind as f32 / 4.0,
+            flake_random,
+            fade,
+            crate::sim_persist::POWDER_THINNESS,
+        ]);
+    }
+    if positions.is_empty() {
+        return Ok(false);
+    }
+    let slot_index = loop {
+        let slot = *counter;
+        *counter = (*counter).checked_add(1).ok_or_else(|| {
+            (
+                BaStatus::Engine,
+                "snow mesh id counter overflow".to_owned(),
+            )
+        })?;
+        if !scene.entities.contains_key(&crate::scene::id(3, slot))
+            && !scene.meshes.contains_key(&crate::scene::id(4, slot))
+            && !scene.entities.contains_key(&crate::scene::id(6, slot))
+        {
+            break slot;
+        }
+    };
+    let entity_id = crate::scene::id(6, slot_index);
+    let name = format!("Snow.{index}.Powder");
+    let name_id = scene
+        .resources
+        .string(&name)
+        .map_err(|error| (BaStatus::Engine, error.to_string()))?;
+    let mut entity = ba_scene_graph::Entity::new(entity_id);
+    entity.name = name_id;
+    entity.visibility &= !32;
+    scene.entities.insert(entity_id, entity);
+    let attr_values = [
+        ("mass", 1u32, mass.as_slice()),
+        ("age", 1u32, age.as_slice()),
+        ("flake_shade", 4u32, flake_shade.as_flattened()),
+    ];
+    let bytes = encode_overlay_bapcld02(
+        entity_id,
+        material,
+        &positions,
+        &radii,
+        &random,
+        &velocities,
+        &attr_values,
+    )
+    .ok_or_else(|| {
+        (
+            BaStatus::Engine,
+            format!("snow powder '{name}' could not be encoded"),
+        )
+    })?;
+    let hash = ba_scene_graph::wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
+    let id: ba_scene_graph::Id = hash[..16].try_into().expect("16-byte hash");
+    scene.assets.0.entry(id).or_insert(bytes);
+    Ok(true)
+}
+
 fn append_overlay_snow(
     scene: &mut ba_scene_graph::Scene,
     doc: &Document,
@@ -810,6 +1163,8 @@ fn append_overlay_snow(
         velocity,
         snow_mist,
         solid_feedback,
+        cling,
+        powder,
     } = sample;
     for (id, bytes) in &doc.textures.assets.0 {
         scene
@@ -843,60 +1198,31 @@ fn append_overlay_snow(
                     format!("snow mesh '{}' has a negative material index", object.name),
                 ));
             }
-            let index = raw as usize;
-            if material_ids.contains_key(&index) {
-                continue;
-            }
-            let id = if let Some(name) = overlay_to_engine_mat.get(&(index as u32)) {
-                *engine_materials.get(name).ok_or_else(|| {
-                    (
-                        BaStatus::Engine,
-                        format!("snow material '{name}' is missing from the engine snapshot"),
-                    )
-                })?
-            } else {
-                let graph = doc.textures.graphs.get(&index).ok_or_else(|| {
-                    (
-                        BaStatus::Engine,
-                        format!("missing snow material graph {index}"),
-                    )
-                })?;
-                let published =
-                    crate::shader::publish(graph, index, &doc.textures, &mut scene.assets)
-                        .map_err(|error| {
-                            (
-                                BaStatus::Engine,
-                                format!("publishing snow material {index}: {error:#}"),
-                            )
-                        })?;
-                let name = doc
-                    .scene
-                    .materials
-                    .get(index)
-                    .map(|material| material.name.as_str())
-                    .unwrap_or("");
-                let mut salt = 0u32;
-                loop {
-                    let id = snow_id(b"snow-material", name, index, salt);
-                    if let Some(existing) = scene.materials.get(&id) {
-                        if existing == &published {
-                            break id;
-                        }
-                        salt = salt.checked_add(1).ok_or_else(|| {
-                            (
-                                BaStatus::Engine,
-                                "snow material id collision overflow".to_owned(),
-                            )
-                        })?;
-                        continue;
-                    }
-                    scene.materials.insert(id, published);
-                    break id;
-                }
-            };
-            material_ids.insert(index, id);
+            let _ = overlay_snow_material_id(
+                scene,
+                doc,
+                overlay_to_engine_mat,
+                engine_materials,
+                &mut material_ids,
+                raw as usize,
+            )?;
         }
     }
+    for entry in &powder {
+        let _ = overlay_snow_material_id(
+            scene,
+            doc,
+            overlay_to_engine_mat,
+            engine_materials,
+            &mut material_ids,
+            entry.material as usize,
+        )?;
+    }
+    let cling_material_id = if cling.is_empty() {
+        None
+    } else {
+        Some(overlay_cling_material_id(scene, doc)?)
+    };
     let mut counter = 0usize;
     let mut added = false;
     let mut motion_entries = Vec::new();
@@ -1028,6 +1354,37 @@ fn append_overlay_snow(
             motion_entries.push((mesh_id, *fps, velocity.clone()));
         }
         added = true;
+    }
+    if let Some(material_id) = cling_material_id {
+        for entry in &cling {
+            let _ = entry.material;
+            if stage_overlay_cling(
+                scene,
+                &mut counter,
+                entry.index,
+                material_id,
+                &entry.points,
+            )? {
+                added = true;
+            }
+        }
+    }
+    for entry in &powder {
+        let material_id = *material_ids.get(&(entry.material as usize)).ok_or_else(|| {
+            (
+                BaStatus::Engine,
+                format!("missing snow powder material {}", entry.material),
+            )
+        })?;
+        if stage_overlay_powder(
+            scene,
+            &mut counter,
+            entry.index,
+            material_id,
+            &entry.points,
+        )? {
+            added = true;
+        }
     }
     crate::snow::apply_overlay_motion(scene, &motion_entries)
         .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;

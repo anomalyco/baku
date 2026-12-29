@@ -82,10 +82,39 @@ pub struct SolidVertexContact {
     pub snow_stain: [f32; 4],
 }
 
+/// All per-vertex contact feedback for one tracked collider mesh in a frame.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SolidContactFrame {
+    pub collider_index: u32,
+    pub vertices: Vec<SolidVertexContact>,
+}
+
+/// A snow clump that clings to a tracked solid surface and is carried by it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct ClingPoint {
+    pub position: [f32; 3],
+    pub radius: f32,
+    pub velocity: [f32; 3],
+    pub collider_index: u32,
+    pub tri_index: u32,
+    pub bary_u: f32,
+    pub bary_v: f32,
+    pub normal_offset: f32,
+    pub pack: f32,
+    pub wet: f32,
+    pub random: f32,
+    pub id: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<ClingPoint>() == 64);
+
 /// Everything one frame hands to a renderer.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SnowFrame {
     pub frame: u32,
     pub mesh: SnowMesh,
     pub air: Vec<AirborneSnow>,
+    pub contacts: Vec<SolidContactFrame>,
+    pub cling: Vec<ClingPoint>,
 }

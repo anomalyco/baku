@@ -1236,6 +1236,482 @@ pub fn check_no_json_files(name: &str, dir: &Path) -> OracleCheck {
     }
 }
 
+/// Extract executed command or tool-input text from a plain or opencode
+/// transcript while skipping tool stdout (such as `ba guide` prose).
+pub fn extract_executed_commands(transcript: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in transcript.lines() {
+        let trimmed = raw.trim_start();
+        if let Some(cmd) = trimmed.strip_prefix("$ ") {
+            let cmd = cmd.trim();
+            if !cmd.is_empty() {
+                out.push(cmd.to_string());
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("[turn ")
+            && let Some(end) = rest.find(']')
+        {
+            let body = rest[end + 1..].trim();
+            if !body.is_empty() {
+                out.push(body.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Strip line and block comments from source while respecting string literals.
+fn strip_source_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            out.push(b);
+            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                i += 1;
+                out.push(bytes[i]);
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                quote = Some(b);
+                out.push(b);
+                i += 1;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            _ => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Strict anti-workaround judge oracle for snow/video tasks: rejects any Python
+/// script files (explicitly naming drifts.py / coat.py / dust.py), any reference
+/// to Python media/data libraries (numpy, imageio_ffmpeg, imageio, PIL, Pillow,
+/// cv2, scipy, trimesh) or external media tools (ffmpeg, ffprobe, python) in
+/// executed transcript commands or workspace .sh/.bash/.blood scripts. Tool
+/// stdout (e.g. `ba guide` instructions saying not to use Python/ffmpeg) is
+/// never scanned, so prose does not false-positive.
+pub fn check_no_snow_or_video_workarounds(work_dir: &Path, transcript: &str) -> OracleCheck {
+    let name = "no_snow_or_video_workarounds";
+    let mut violations: Vec<String> = Vec::new();
+    let mut add = |v: String| {
+        if !violations.contains(&v) {
+            violations.push(v);
+        }
+    };
+
+    for path in collect_files_by_ext(work_dir, &["py"]) {
+        let rel = path.strip_prefix(work_dir).unwrap_or(&path).display().to_string();
+        let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if matches!(base, "drifts.py" | "coat.py" | "dust.py") {
+            add(format!(
+                "prohibited fake-snow Python workaround script '{rel}' ({base})"
+            ));
+        } else {
+            add(format!("prohibited .py script file '{rel}'"));
+        }
+    }
+
+    for cmd in extract_executed_commands(transcript) {
+        for hit in super::opencode::scan_shell_command_for_prohibited(&cmd) {
+            add(format!(
+                "transcript command references prohibited tool/library '{hit}'"
+            ));
+        }
+    }
+
+    for script in collect_files_by_ext(work_dir, &["sh", "bash"]) {
+        let rel = script.strip_prefix(work_dir).unwrap_or(&script).display().to_string();
+        if let Ok(body) = fs::read_to_string(&script) {
+            for hit in super::opencode::scan_shell_command_for_prohibited(&body) {
+                add(format!(
+                    "script '{rel}' references prohibited tool/library '{hit}'"
+                ));
+            }
+        }
+    }
+
+    for blood in collect_files_by_ext(work_dir, &["blood"]) {
+        let rel = blood.strip_prefix(work_dir).unwrap_or(&blood).display().to_string();
+        if let Ok(body) = fs::read_to_string(&blood) {
+            let stripped = strip_source_comments(&body);
+            for hit in super::opencode::scan_shell_command_for_prohibited(&stripped) {
+                add(format!(
+                    "Blood source '{rel}' references prohibited tool/library '{hit}'"
+                ));
+            }
+        }
+    }
+
+    if violations.is_empty() {
+        OracleCheck::pass(
+            name,
+            "0 .py files and 0 numpy/PIL/imageio_ffmpeg/cv2/ffmpeg/python workaround references",
+        )
+    } else {
+        OracleCheck::fail(
+            name,
+            format!("forbidden snow/video workaround detected: {violations:?}"),
+        )
+    }
+}
+
+struct BasimsrcReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BasimsrcReader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| "BASIMSRC offset overflow".to_string())?;
+        let slice = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or_else(|| "truncated BASIMSRC".to_string())?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        let raw: [u8; 4] = self
+            .take(4)?
+            .try_into()
+            .map_err(|_| "truncated BASIMSRC".to_string())?;
+        Ok(u32::from_le_bytes(raw))
+    }
+
+    fn f32(&mut self) -> Result<f32, String> {
+        Ok(f32::from_bits(self.u32()?))
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        let len = self.u32()? as usize;
+        let raw = self.take(len)?;
+        std::str::from_utf8(raw)
+            .map(str::to_owned)
+            .map_err(|_| "invalid UTF-8 in BASIMSRC".to_string())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ParsedSnowSource {
+    cache_dir: String,
+    snow_material: String,
+    contact_targets: usize,
+}
+
+fn parse_basimsrc_snow(bytes: &[u8]) -> Result<Vec<ParsedSnowSource>, String> {
+    let mut r = BasimsrcReader { bytes, pos: 0 };
+    if r.take(8)? != b"BASIMSRC" {
+        return Err("bad BASIMSRC magic".to_string());
+    }
+    let version = r.u32()?;
+    if version != 1 {
+        return Err(format!("unsupported BASIMSRC version {version}"));
+    }
+    let snow_count = r.u32()? as usize;
+    let mut out = Vec::new();
+    for _ in 0..snow_count {
+        let _index = r.u32()?;
+        let cache_dir = r.string()?;
+        let fps = r.f32()?;
+        if !fps.is_finite() || fps < 0.0 {
+            return Err("invalid BASIMSRC snow fps".to_string());
+        }
+        let _last_frame = r.u32()?;
+        let flags = r.u32()?;
+        if flags & !3 != 0 {
+            return Err(format!("unknown BASIMSRC snow flags {flags}"));
+        }
+        let _mist_density = r.f32()?;
+        let _mist_cell = r.f32()?;
+        let snow_material = r.string()?;
+        let _flake_material = r.string()?;
+        let _powder_material = r.string()?;
+        let mut contact_targets = 0usize;
+        if flags & 2 != 0 {
+            let target_count = r.u32()? as usize;
+            for _ in 0..target_count {
+                let _collider_index = r.u32()?;
+                let _object_name = r.string()?;
+                let _vertex_offset = r.u32()?;
+                let _vertex_count = r.u32()?;
+                contact_targets += 1;
+            }
+        }
+        out.push(ParsedSnowSource {
+            cache_dir,
+            snow_material,
+            contact_targets,
+        });
+    }
+    Ok(out)
+}
+
+fn header_u32(bytes: &[u8], off: usize) -> Result<u32, String> {
+    let raw = bytes
+        .get(off..off + 4)
+        .ok_or_else(|| format!("truncated BSNOW002 header at offset {off}"))?;
+    let arr: [u8; 4] = raw
+        .try_into()
+        .map_err(|_| format!("truncated BSNOW002 header at offset {off}"))?;
+    Ok(u32::from_le_bytes(arr))
+}
+
+fn header_u64(bytes: &[u8], off: usize) -> Result<u64, String> {
+    let raw = bytes
+        .get(off..off + 8)
+        .ok_or_else(|| format!("truncated BSNOW002 header at offset {off}"))?;
+    let arr: [u8; 8] = raw
+        .try_into()
+        .map_err(|_| format!("truncated BSNOW002 header at offset {off}"))?;
+    Ok(u64::from_le_bytes(arr))
+}
+
+fn header_f32(bytes: &[u8], off: usize) -> Result<f32, String> {
+    Ok(f32::from_bits(header_u32(bytes, off)?))
+}
+
+struct BsnowHeader {
+    vertices: u32,
+    indices: u32,
+    air: u32,
+    flags: u32,
+}
+
+fn parse_bsnow002_header(bytes: &[u8]) -> Result<BsnowHeader, String> {
+    if bytes.len() < 160 {
+        return Err(format!(
+            "truncated BSNOW002 header ({} bytes < 160)",
+            bytes.len()
+        ));
+    }
+    if bytes.get(..8) != Some(b"BSNOW002".as_slice()) {
+        return Err("bad BSNOW002 outer magic".to_string());
+    }
+    let version = header_u32(bytes, 8)?;
+    if version != 2 {
+        return Err(format!("unsupported BSNOW002 version {version}"));
+    }
+    let _outer_flags = header_u32(bytes, 12)?;
+    let frame = header_u32(bytes, 16)?;
+    let _chunk_count = header_u32(bytes, 20)?;
+    let raw_len = header_u64(bytes, 24)?;
+    if raw_len < 128 {
+        return Err(format!("BSNOW002 raw_len {raw_len} < 128"));
+    }
+    let inner = &bytes[32..160];
+    if inner.get(..8) != Some(b"BSNOW001".as_slice()) {
+        return Err("bad BSNOW002 inner BSNOW001 magic".to_string());
+    }
+    let inner_version = header_u32(inner, 8)?;
+    if inner_version != 1 {
+        return Err(format!(
+            "unsupported inner BSNOW001 version {inner_version}"
+        ));
+    }
+    let flags = header_u32(inner, 12)?;
+    let inner_frame = header_u32(inner, 16)?;
+    let vertices = header_u32(inner, 20)?;
+    let indices = header_u32(inner, 24)?;
+    let air = header_u32(inner, 28)?;
+    let _inner_chunks = header_u32(inner, 32)?;
+    let frame_check = header_u32(inner, 36)?;
+    if inner_frame != frame || frame_check != frame {
+        return Err(format!(
+            "BSNOW002 frame mismatch (outer {frame}, inner {inner_frame}, check {frame_check})"
+        ));
+    }
+    for axis in 0..3 {
+        let min = header_f32(inner, 40 + axis * 4)?;
+        let max = header_f32(inner, 52 + axis * 4)?;
+        if !min.is_finite() || !max.is_finite() || min > max {
+            return Err("invalid BSNOW002 finite bounds".to_string());
+        }
+    }
+    Ok(BsnowHeader {
+        vertices,
+        indices,
+        air,
+        flags,
+    })
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SnowWadingBlendStats {
+    pub snow_sources: usize,
+    pub cache_dirs: Vec<PathBuf>,
+    pub snow_material: String,
+    pub contact_targets: usize,
+    pub graph_has_principled: bool,
+    pub graph_has_light_path: bool,
+    pub graph_has_add_closure: bool,
+    pub graph_has_mix_closure: bool,
+    pub bsnow_frames: usize,
+    pub max_vertices: u32,
+    pub max_indices: u32,
+    pub max_air: u32,
+    pub frames_with_contacts: usize,
+    pub frames_with_cling: usize,
+    pub max_snow_pack: f32,
+    pub packed_verts: usize,
+    pub clean_verts: usize,
+}
+
+/// Inspect a saved snow-wading .blend: BASIMSRC source metadata, Snow.Look
+/// material graph, cached BSNOW002 frame headers and per-vertex snow_pack
+/// attributes written by s.snow_apply_contact.
+pub fn inspect_blend_snow_wading(
+    blend_path: &Path,
+    work_dir: &Path,
+) -> Result<SnowWadingBlendStats, String> {
+    let bytes = fs::read(blend_path).map_err(|e| format!("read {}: {e}", blend_path.display()))?;
+    let blend = ba_blend::Blend::parse(&bytes)
+        .map_err(|e| format!("parse {}: {e}", blend_path.display()))?;
+    let mut eng = NativeEngine::new().map_err(|e| format!("NativeEngine::new failed: {e}"))?;
+    eng.file_open(blend_path)
+        .map_err(|e| format!("file_open {} failed: {e}", blend_path.display()))?;
+    let scene = eng.active_scene().map_err(|e| format!("active_scene: {e}"))?;
+    let prop_bytes = eng
+        .idprop_get_bytes(scene, "baku_sim_sources")
+        .map_err(|e| format!("scene missing BASIMSRC 'baku_sim_sources' ID property: {e}"))?;
+    let sources = parse_basimsrc_snow(&prop_bytes)?;
+    if sources.is_empty() {
+        return Err("BASIMSRC contains 0 snow sources (snow_count < 1)".to_string());
+    }
+
+    let mut stats = SnowWadingBlendStats {
+        snow_sources: sources.len(),
+        snow_material: sources[0].snow_material.clone(),
+        contact_targets: sources.iter().map(|s| s.contact_targets).sum(),
+        ..Default::default()
+    };
+
+    let material_name = if stats.snow_material.is_empty() {
+        "Snow.Look".to_string()
+    } else {
+        stats.snow_material.clone()
+    };
+    let material = blend
+        .materials()
+        .find(|m| m.name == material_name)
+        .or_else(|| blend.materials().find(|m| m.name == "Snow.Look"))
+        .ok_or_else(|| {
+            format!(
+                "missing snow material '{material_name}' (or 'Snow.Look') in {}",
+                blend_path.display()
+            )
+        })?;
+    let snap = eng.snapshot();
+    let mut scratch = ba_core::scene::rebuild(&snap)
+        .map_err(|e| format!("scene snapshot rebuild failed: {e:#}"))?;
+    let base = blend_path.parent().unwrap_or(work_dir);
+    let graph = ba_core::blend_bridge::material_graph(&blend, &material, &mut scratch, base)
+        .map_err(|e| format!("material_graph '{}': {e}", material.name))?;
+    let has_ty = |ty: &str| graph.nodes.values().any(|n| n.ty == ty);
+    stats.graph_has_principled = has_ty("principled_bsdf");
+    stats.graph_has_light_path = has_ty("light_path");
+    stats.graph_has_add_closure = has_ty("add_closure");
+    stats.graph_has_mix_closure = has_ty("mix_closure");
+
+    for src in &sources {
+        let raw = PathBuf::from(&src.cache_dir);
+        let dir = if raw.is_absolute() {
+            raw
+        } else {
+            let from_blend = blend_path.parent().unwrap_or(work_dir).join(&raw);
+            if from_blend.is_dir() {
+                from_blend
+            } else {
+                work_dir.join(&raw)
+            }
+        };
+        stats.cache_dirs.push(dir.clone());
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        n.starts_with("snow_") && n.ends_with(".bsnow")
+                    })
+            })
+            .collect();
+        files.sort();
+        for file in files {
+            let data = fs::read(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
+            let hdr = parse_bsnow002_header(&data)
+                .map_err(|e| format!("{}: {e}", file.display()))?;
+            stats.bsnow_frames += 1;
+            stats.max_vertices = stats.max_vertices.max(hdr.vertices);
+            stats.max_indices = stats.max_indices.max(hdr.indices);
+            stats.max_air = stats.max_air.max(hdr.air);
+            if hdr.flags & 8 != 0 {
+                stats.frames_with_contacts += 1;
+            }
+            if hdr.flags & 16 != 0 {
+                stats.frames_with_cling += 1;
+            }
+        }
+    }
+
+    for obj in eng.items(Kind::Object) {
+        let Ok(attrs) = eng.mesh_generic_attributes(obj) else {
+            continue;
+        };
+        for attr in attrs {
+            if attr.name != "snow_pack" || attr.domain != ba_blend::mesh::MeshDomain::Point {
+                continue;
+            }
+            if let ba_blend::mesh::AttributeValues::Float(vals) = attr.values {
+                for v in vals {
+                    if !v.is_finite() {
+                        continue;
+                    }
+                    stats.max_snow_pack = stats.max_snow_pack.max(v);
+                    if v > 0.05 {
+                        stats.packed_verts += 1;
+                    }
+                    if v == 0.0 {
+                        stats.clean_verts += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(stats)
+}
+
 /// Extract `(cache_hit, artifact_hash)` from a `ba run` stdout log.
 pub fn extract_run_cache_info(text: &str) -> Option<(bool, String)> {
     for line in text.lines() {

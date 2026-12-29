@@ -12,7 +12,7 @@ pub(in crate::handlers::render) fn capture(
     view: Option<&View>,
     size: [u32; 2],
 ) -> Result<Value, CommandError> {
-    let checkpoint = (view.is_none() && eng.frame() != frame).then(|| eng.checkpoint());
+    let checkpoint = (eng.frame() != frame).then(|| eng.checkpoint());
     if checkpoint.is_some()
         && let Err(err) = eng.frame_set(frame)
     {
