@@ -23,3 +23,6 @@
 - **Generic engine core:** keep domain/character logic out of Baku core; expose generic extension hooks (`ba-ext` v2 / `BEV2`) instead.
 - **C ABI stability:** never reorder, remove, or repurpose existing `BaHostApi` slots; append new slots only.
 - **Never weaken existing test assertions** to make a test pass; fix the root cause.
+## Skill & Guide Hygiene (Eval-Gated)
+- **Keep `SKILL.md` and `ba guide` terse and zero-bloat.** Treat every edit to `.opencode/skills/baku/SKILL.md`, `crates/ba-cli/src/shape_guide.rs`, or guide references with extreme care—never pile on prose, repetition, or negative "don't do X" rules.
+- **Every skill or guide change must be backed by evals:** cover any addition or modification with a new or extended real end-to-end eval scenario in `crates/ba-bench`, and verify existing evals do not regress.
