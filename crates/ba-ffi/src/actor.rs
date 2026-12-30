@@ -565,6 +565,22 @@ struct Round {
     new: Cell<bool>,
 }
 
+// A rig can serialize calls on its scratch space. Split a track into
+// contiguous ranges, paying for just one private workspace per range.
+fn sample_ranges<T: Sync, U: Send, E: Send>(
+    jobs: &[T],
+    workers: usize,
+    evaluate: impl Fn(&[T]) -> std::result::Result<Vec<U>, E> + Sync + Send,
+) -> std::result::Result<Vec<U>, E> {
+    use rayon::prelude::*;
+    let width = jobs.len().div_ceil(workers.max(1)).max(1);
+    let groups = jobs
+        .par_chunks(width)
+        .map(evaluate)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(groups.into_iter().flatten().collect())
+}
+
 impl Round {
     fn new(need: Need) -> Self {
         let new = Cell::new(false);
@@ -590,6 +606,55 @@ impl Round {
         self.new.set(true);
         with_cache(|cache| cache.insert(self.need, key, Arc::clone(&output)));
         Ok(output)
+    }
+
+    fn prefetch_track(
+        &self,
+        eval_id: &str,
+        requests: &[Request],
+        resident: &[u64],
+    ) -> DomResult<()> {
+        // Some native extensions have singleton state. Multiple contexts are
+        // opt-in; the caller also controls the memory budget for resident rigs.
+        let workers = std::env::var("BAKU_ACTOR_EVAL_WORKERS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1)
+            .min(rayon::current_num_threads());
+        if workers < 2 {
+            return Ok(());
+        }
+        let mut seen = HashSet::new();
+        let missing: Vec<_> = requests
+            .iter()
+            .filter_map(|req| {
+                let key = output_key(req, resident);
+                (seen.insert(key) && self.held(key).is_none()).then_some((key, req))
+            })
+            .collect();
+        if missing.len() < 2 {
+            return Ok(());
+        }
+        let outputs = sample_ranges(&missing, workers, |chunk| {
+            let (instance, index) = native_ext_registry().evaluator_instance(eval_id)?;
+            chunk
+                .iter()
+                .map(|&(key, req)| {
+                    let inputs =
+                        encode_inputs_ex(req.frame, req.fps, &req.inputs, resident, req.world);
+                    let bytes = instance.eval(index, &req.state, req.frame, &inputs)?;
+                    Ok((key, Arc::new(decode_eval(&bytes)?)))
+                })
+                .collect()
+        })
+        .map_err(ext_error)?;
+        self.new.set(true);
+        with_cache(|cache| {
+            for (key, output) in outputs {
+                cache.insert(self.need, key, output);
+            }
+        });
+        Ok(())
     }
 
     fn held(&self, key: (u64, u64)) -> Option<Arc<EvalOutput>> {
@@ -2226,21 +2291,21 @@ pub(crate) fn sample_engine_deforming_batch(
             let held_topos = resident(&binding, |_| true);
             let actor_val = ctx.engine.value(item.actor_obj).map_err(shim_err)?;
 
-            let mut frames = Vec::with_capacity(frame_count);
-            for frame in 0..=last_frame {
-                let world =
-                    actor_world_blend(blend, actor_val.old(), &actor_info, frame as f32);
-                let req = request(
-                    blend,
-                    actor_val,
-                    &binding,
-                    &actor_info,
-                    frame as f32,
-                    world,
-                )
+            let requests = frames_f32
+                .iter()
+                .map(|&frame| {
+                    let world = actor_world_blend(blend, actor_val.old(), &actor_info, frame);
+                    request(blend, actor_val, &binding, &actor_info, frame, world)
+                })
+                .collect::<DomResult<Vec<_>>>()
                 .map_err(shim_err)?;
+            round
+                .prefetch_track(&binding.eval_id, &requests, &held_topos)
+                .map_err(shim_err)?;
+            let mut frames = Vec::with_capacity(frame_count);
+            for (frame, req) in requests.iter().enumerate() {
                 let output = round
-                    .evaluate(&binding.eval_id, &req, &held_topos)
+                    .evaluate(&binding.eval_id, req, &held_topos)
                     .map_err(shim_err)?;
                 let output = bake::displace(&binding, output, frame as f32).map_err(shim_err)?;
                 let mesh = output
@@ -2260,7 +2325,7 @@ pub(crate) fn sample_engine_deforming_batch(
                         mesh.positions.len()
                     )));
                 }
-                let mat = poses[frame as usize];
+                let mat = poses[frame];
                 let vertices = mesh
                     .positions
                     .iter()
@@ -2766,6 +2831,104 @@ mod tests {
         assert_eq!(
             Binding::decode(&empty_bytes[..empty_bytes.len() - 25]).unwrap(),
             pre_hidden
+        );
+    }
+
+    #[test]
+    fn snow_collider_track_amortizes_rig_setup_and_preserves_frame_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let setups = AtomicUsize::new(0);
+        let jobs: Vec<_> = (0..121).collect();
+        let frames = pool
+            .install(|| {
+                sample_ranges(&jobs, 4, |chunk| {
+                    setups.fetch_add(1, Ordering::Relaxed);
+                    Ok::<_, ()>(chunk.iter().map(|i| i * i).collect())
+                })
+            })
+            .unwrap();
+        assert_eq!(frames, jobs.iter().map(|i| i * i).collect::<Vec<_>>());
+        assert_eq!(setups.load(Ordering::Relaxed), 4);
+    }
+
+    /// Run with BA_EXTENSIONS_DIR pointing at a trusted installed actor package.
+    #[test]
+    #[ignore = "requires an installed actor and BAKU_ACTOR_EVAL_WORKERS > 1"]
+    fn snow_collider_track_matches_serial_native_poses() {
+        let id = std::env::var("BAKU_TEST_ACTOR").expect("supply the evaluator ID");
+        let workers: usize = std::env::var("BAKU_ACTOR_EVAL_WORKERS")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(workers > 1 && rayon::current_num_threads() > 1);
+        describe(&id).unwrap();
+        let registry = native_ext_registry();
+        let slot = registry.slot_id_for_evaluator(&id).unwrap();
+        let state = registry.default_state(&slot).unwrap();
+        let eval = |frame| {
+            let bytes = registry
+                .eval(
+                    &id,
+                    &state,
+                    frame,
+                    &encode_inputs_ex(frame, 24., &[], &[], None),
+                )
+                .unwrap();
+            decode_eval(&bytes).unwrap()
+        };
+        let rest = eval(0.);
+        assert!(!rest.meshes.is_empty());
+        let resident: Vec<_> = rest.meshes.iter().map(|m| m.topology_hash).collect();
+        let jobs: Vec<_> = (1..=24)
+            .map(|i| Request {
+                state: state.clone(),
+                inputs: Vec::new(),
+                frame: i as f32,
+                fps: 24.,
+                world: None,
+                key: digest(&[id.as_bytes(), &state, &i32::to_le_bytes(i)]),
+            })
+            .collect();
+        let serial = std::time::Instant::now();
+        let reference: Vec<_> = jobs
+            .iter()
+            .map(|job| {
+                let inputs = encode_inputs_ex(job.frame, job.fps, &[], &resident, None);
+                let bytes = registry.eval(&id, &state, job.frame, &inputs).unwrap();
+                decode_eval(&bytes).unwrap().meshes
+            })
+            .collect();
+        let serial = serial.elapsed();
+        let batch = Round::new(Need::Exposure);
+        let started = std::time::Instant::now();
+        batch.prefetch_track(&id, &jobs, &resident).unwrap();
+        let cold = started.elapsed();
+        let started = std::time::Instant::now();
+        batch.prefetch_track(&id, &jobs, &resident).unwrap();
+        let warm = started.elapsed();
+        eprintln!("collider track: serial {serial:?}, {workers} workers {cold:?}, cached {warm:?}");
+        for (job, expected) in jobs.iter().zip(reference) {
+            let got = batch
+                .held(output_key(job, &resident))
+                .expect("prefetched pose");
+            assert_eq!(got.meshes.len(), expected.len());
+            for (a, b) in got.meshes.iter().zip(expected) {
+                assert_eq!(a.name, b.name);
+                assert_eq!(a.topology_hash, b.topology_hash);
+                assert!(
+                    a.positions == b.positions,
+                    "pose mismatch at frame {}",
+                    job.frame
+                );
+            }
+        }
+        assert!(
+            warm < cold,
+            "reusing the track should skip native evaluation"
         );
     }
 
