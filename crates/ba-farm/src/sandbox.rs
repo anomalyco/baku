@@ -284,7 +284,7 @@ pub fn read_output(output: &Path) -> Result<Vec<u8>> {
     if bytes.len() as u64 != size {
         bail!("frame length changed");
     }
-    check_png(&bytes)?;
+    check_frame(&bytes)?;
     Ok(bytes)
 }
 
@@ -338,11 +338,19 @@ pub fn reset_output(output: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Cheap header check before the home-side decoder runs.
+/// Cheap header check before the home-side decoder runs: accepts PNG and
+/// OpenEXR frames.
+fn check_frame(bytes: &[u8]) -> Result<()> {
+    if bytes.starts_with(&crate::png::EXR_MAGIC) {
+        return crate::png::validate_exr_header(bytes, None);
+    }
+    check_png(bytes)
+}
+
 fn check_png(bytes: &[u8]) -> Result<()> {
     const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
     if bytes.len() < 33 || bytes[..8] != SIGNATURE {
-        bail!("output is not a PNG");
+        bail!("output is not a PNG or OpenEXR frame");
     }
     if u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) != 13
         || &bytes[12..16] != b"IHDR"
@@ -469,6 +477,56 @@ mod tests {
     fn rejects_empty_frames() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::File::create(dir.path().join(FRAME_FILE)).expect("frame");
+        assert!(read_output(dir.path()).is_err());
+    }
+
+    fn exr(width: u32, height: u32) -> Vec<u8> {
+        use exr::prelude::{
+            AnyChannel, AnyChannels, Encoding, FlatSamples, Image, ImageAttributes, IntegerBounds,
+            Layer, LayerAttributes, SmallVec, Text, WritableImage,
+        };
+        let count = (width as usize) * (height as usize);
+        let mut chans: SmallVec<[AnyChannel<FlatSamples>; 4]> = SmallVec::new();
+        for channel in ["B", "G", "R"] {
+            chans.push(AnyChannel::new(
+                Text::from(channel),
+                FlatSamples::F32(vec![0.5; count]),
+            ));
+        }
+        let layer = Layer::new(
+            (width as usize, height as usize),
+            LayerAttributes::default(),
+            Encoding::FAST_LOSSLESS,
+            AnyChannels::sort(chans),
+        );
+        let image = Image {
+            attributes: ImageAttributes::new(IntegerBounds::from_dimensions((
+                width as usize,
+                height as usize,
+            ))),
+            layer_data: layer,
+        };
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image.write().to_buffered(&mut buf).unwrap();
+        buf.into_inner()
+    }
+
+    #[test]
+    fn accepts_valid_exr_and_rejects_corrupt_one() {
+        let valid = exr(4, 2);
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(FRAME_FILE), &valid).expect("frame");
+        assert_eq!(read_output(dir.path()).expect("read"), valid);
+
+        let mut bad_version = valid.clone();
+        bad_version[4] = 3;
+        std::fs::write(dir.path().join(FRAME_FILE), &bad_version).expect("frame");
+        assert!(read_output(dir.path()).is_err());
+
+        std::fs::write(dir.path().join(FRAME_FILE), &valid[..12]).expect("frame");
+        assert!(read_output(dir.path()).is_err());
+
+        std::fs::write(dir.path().join(FRAME_FILE), b"garbage").expect("frame");
         assert!(read_output(dir.path()).is_err());
     }
 

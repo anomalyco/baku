@@ -15,8 +15,8 @@
 use anyhow::{Context, Result, anyhow, bail};
 use ba_commands::NativeEngine;
 use ba_commands::handlers::render::{
-    activate_cycles_device, cycles_kernels_state, enabled_cycles_devices, metal_watchdog,
-    render_farm_unit, retry_cold_metal,
+    FarmFrameFormat, activate_cycles_device, cycles_kernels_state, enabled_cycles_devices,
+    farm_unit_format, metal_watchdog, render_farm_unit, retry_cold_metal,
 };
 use ba_commands::render_export::fluids::Bundle;
 use ba_commands::shots::MAX_FRAME;
@@ -460,6 +460,127 @@ fn metal_watchdog_errors_mark_only_non_probe_metal_units() {
     assert!(!render_failure(&metal_unit, oom, "ready").is::<MetalWatchdog>());
 }
 
+#[test]
+fn validate_frame_enforces_png_and_exr_contracts() {
+    use ba_imaging::{
+        ExrChannels, ExrCodec, ExrDepth, ExrOptions, ExrPass, ExrWindow, PngChannels,
+        encode_exr_multilayer, encode_exr_single, encode_png_rgba8,
+    };
+    let dims = [4u32, 2u32];
+    let rgba = vec![128u8; (dims[0] * dims[1] * 4) as usize];
+    let png = encode_png_rgba8(dims[0], dims[1], &rgba, PngChannels::Rgba).unwrap();
+    let pixels = vec![[0.5f32, 0.25, 0.75, 1.0]; (dims[0] * dims[1]) as usize];
+    let single = encode_exr_single(
+        &pixels,
+        ExrOptions {
+            depth: ExrDepth::Half,
+            channels: ExrChannels::Rgba,
+            codec: ExrCodec::Zip,
+            window: ExrWindow::full(dims[0], dims[1]),
+        },
+    )
+    .unwrap();
+    let n = (dims[0] * dims[1]) as usize;
+    let one_named = encode_exr_multilayer(
+        &[ExrPass {
+            name: "ViewLayer.Combined",
+            channels: vec![
+                ("R", vec![0.25; n]),
+                ("G", vec![0.5; n]),
+                ("B", vec![0.75; n]),
+            ],
+        }],
+        ExrDepth::Half,
+        ExrCodec::Zip,
+        ExrWindow::full(dims[0], dims[1]),
+    )
+    .unwrap();
+    let two_layers = encode_exr_multilayer(
+        &[
+            ExrPass {
+                name: "ViewLayer.Combined",
+                channels: vec![("R", vec![0.25; n])],
+            },
+            ExrPass {
+                name: "ViewLayer.Depth",
+                channels: vec![("Z", vec![1.0; n])],
+            },
+        ],
+        ExrDepth::Half,
+        ExrCodec::Zip,
+        ExrWindow::full(dims[0], dims[1]),
+    )
+    .unwrap();
+
+    for format in [
+        FarmFrameFormat::Png,
+        FarmFrameFormat::OpenExr,
+        FarmFrameFormat::OpenExrMultilayer,
+    ] {
+        assert!(validate_frame(&[], dims, format).is_err());
+    }
+
+    assert!(validate_frame(&png, dims, FarmFrameFormat::Png).is_ok());
+    assert!(validate_frame(&png, [dims[0] + 1, dims[1]], FarmFrameFormat::Png).is_err());
+    assert!(validate_frame(&png, dims, FarmFrameFormat::OpenExr).is_err());
+    assert!(validate_frame(&png, dims, FarmFrameFormat::OpenExrMultilayer).is_err());
+    let mut bad_chunk = png.clone();
+    bad_chunk[8..12].copy_from_slice(&14u32.to_be_bytes());
+    assert!(validate_frame(&bad_chunk, dims, FarmFrameFormat::Png).is_err());
+    let mut bad_ihdr = png.clone();
+    bad_ihdr[12..16].copy_from_slice(b"XXXX");
+    assert!(validate_frame(&bad_ihdr, dims, FarmFrameFormat::Png).is_err());
+    let mut wrong_dims = png;
+    wrong_dims[16..20].copy_from_slice(&(dims[0] + 1).to_be_bytes());
+    assert!(validate_frame(&wrong_dims, dims, FarmFrameFormat::Png).is_err());
+
+    assert!(validate_frame(&single, dims, FarmFrameFormat::OpenExr).is_ok());
+    assert!(validate_frame(&single, dims, FarmFrameFormat::Png).is_err());
+    assert!(validate_frame(&single, dims, FarmFrameFormat::OpenExrMultilayer).is_err());
+    assert!(validate_frame(&one_named, dims, FarmFrameFormat::OpenExrMultilayer).is_ok());
+    assert!(validate_frame(&two_layers, dims, FarmFrameFormat::OpenExrMultilayer).is_ok());
+
+    let mut bad_magic = single.clone();
+    bad_magic[0] ^= 0xff;
+    assert!(validate_frame(&bad_magic, dims, FarmFrameFormat::OpenExr).is_err());
+    let mut bad_version = single.clone();
+    bad_version[4] = 3;
+    assert!(validate_frame(&bad_version, dims, FarmFrameFormat::OpenExr).is_err());
+    assert!(validate_frame(&single[..16], dims, FarmFrameFormat::OpenExr).is_err());
+
+    let cropped = encode_exr_single(
+        &vec![[0.5f32; 4]; ((dims[0] - 1) * dims[1]) as usize],
+        ExrOptions {
+            depth: ExrDepth::Half,
+            channels: ExrChannels::Rgba,
+            codec: ExrCodec::Zip,
+            window: ExrWindow {
+                display_size: dims,
+                data_origin: [0, 0],
+                data_size: [dims[0] - 1, dims[1]],
+            },
+        },
+    )
+    .unwrap();
+    assert!(validate_frame(&cropped, dims, FarmFrameFormat::OpenExr).is_err());
+
+    let mismatched_display = encode_exr_single(
+        &pixels,
+        ExrOptions {
+            depth: ExrDepth::Half,
+            channels: ExrChannels::Rgba,
+            codec: ExrCodec::Zip,
+            window: ExrWindow {
+                display_size: [dims[0] + 1, dims[1]],
+                data_origin: [0, 0],
+                data_size: dims,
+            },
+        },
+    )
+    .unwrap();
+    assert!(validate_frame(&mismatched_display, dims, FarmFrameFormat::OpenExr).is_err());
+}
+
 /// Read the initial task and render it. A retained Metal probe can then
 /// acknowledge more units of its one sealed offer.
 pub(super) fn serve() -> Result<()> {
@@ -553,6 +674,7 @@ pub(super) fn serve() -> Result<()> {
     if input.is_some() {
         ba_ffi::actor::verify_bound_evaluators(&engine).context(Failure(Reason::FrameAssets))?;
     }
+    let expected_format = farm_unit_format(&engine, task.recipe.product);
     let frame = task
         .render(|| render_farm_unit(&mut engine, task.recipe, task.unit, prepared.scratch()))
         .map_err(|e| render_failure(&task, e, cycles_kernels_state()))?;
@@ -564,7 +686,7 @@ pub(super) fn serve() -> Result<()> {
     if gpu && !matches!(cycles_kernels_state(), "none" | "ready") {
         return Err(backend(anyhow!(Failure(Reason::Kernels))));
     }
-    validate_frame(&frame, dimensions).context(Failure(Reason::FrameOutput))?;
+    validate_frame(&frame, dimensions, expected_format).context(Failure(Reason::FrameOutput))?;
     prepared
         .write_frame(&frame)
         .context(Failure(Reason::FrameOutput))?;
@@ -674,16 +796,18 @@ mod linux_warm {
                         .context(Failure(Reason::FrameAssets))?
                 };
                 ba_ffi::actor::verify_bound_evaluators(engine).context(Failure(Reason::FrameAssets))?;
-                let png = task
+                let expected_format = farm_unit_format(engine, task.recipe.product);
+                let frame = task
                     .render(|| render_farm_unit(engine, task.recipe, task.unit, prepared.scratch()))
                     .map_err(|e| render_failure(&task, e, cycles_kernels_state()))?;
                 bound.finish(engine).context(Failure(Reason::FrameAssets))?;
                 if gpu && !matches!(cycles_kernels_state(), "none" | "ready") {
                     bail!(Failure(Reason::Kernels));
                 }
-                validate_frame(&png, dimensions).context(Failure(Reason::FrameOutput))?;
+                validate_frame(&frame, dimensions, expected_format)
+                    .context(Failure(Reason::FrameOutput))?;
                 prepared
-                    .write_frame(&png)
+                    .write_frame(&frame)
                     .context(Failure(Reason::FrameOutput))?;
                 self.reply(task.unit, started)?;
             }
@@ -817,16 +941,18 @@ mod metal {
                         .context(Failure(Reason::FrameAssets))?
                 };
                 ba_ffi::actor::verify_bound_evaluators(engine).context(Failure(Reason::FrameAssets))?;
-                let png = task
+                let expected_format = farm_unit_format(engine, task.recipe.product);
+                let frame = task
                     .render(|| render_farm_unit(engine, task.recipe, task.unit, prepared.scratch()))
                     .map_err(|e| render_failure(&task, e, cycles_kernels_state()))?;
                 bound.finish(engine).context(Failure(Reason::FrameAssets))?;
                 if !matches!(cycles_kernels_state(), "none" | "ready") {
                     bail!(Failure(Reason::Kernels));
                 }
-                validate_frame(&png, dimensions).context(Failure(Reason::FrameOutput))?;
+                validate_frame(&frame, dimensions, expected_format)
+                    .context(Failure(Reason::FrameOutput))?;
                 prepared
-                    .write_frame(&png)
+                    .write_frame(&frame)
                     .context(Failure(Reason::FrameOutput))?;
                 self.reply(task.unit, started)?;
             }
@@ -968,31 +1094,51 @@ fn scene_cycles_device(engine: &NativeEngine) -> Option<String> {
         .and_then(|raw| serde_json::from_str::<String>(&raw).ok())
 }
 
-fn validate_frame(frame: &[u8], dimensions: [u32; 2]) -> Result<()> {
+fn validate_frame(
+    frame: &[u8],
+    dimensions: [u32; 2],
+    format: FarmFrameFormat,
+) -> Result<()> {
     if frame.is_empty() {
         bail!("render produced an empty frame");
     }
-    const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
-    if frame.get(..8) != Some(PNG_SIGNATURE.as_slice())
-        || frame.get(12..16) != Some(b"IHDR".as_slice())
-        || frame.len() < 24
-    {
-        bail!("render did not return a PNG frame");
+    match format {
+        FarmFrameFormat::Png => {
+            const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+            if frame.get(..8) != Some(PNG_SIGNATURE.as_slice())
+                || frame.get(12..16) != Some(b"IHDR".as_slice())
+                || frame.len() < 24
+            {
+                bail!("render did not return a PNG frame");
+            }
+            let chunk_length = u32::from_be_bytes([frame[8], frame[9], frame[10], frame[11]]);
+            if chunk_length != 13 {
+                bail!("PNG IHDR chunk has length {chunk_length}, expected 13");
+            }
+            let width = u32::from_be_bytes([frame[16], frame[17], frame[18], frame[19]]);
+            let height = u32::from_be_bytes([frame[20], frame[21], frame[22], frame[23]]);
+            if [width, height] != dimensions {
+                bail!(
+                    "render produced {width}x{height}, expected {}x{}",
+                    dimensions[0],
+                    dimensions[1]
+                );
+            }
+            Ok(())
+        }
+        FarmFrameFormat::OpenExr => {
+            if !frame.starts_with(&ba_farm::png::EXR_MAGIC) {
+                bail!("render did not return an OpenEXR frame");
+            }
+            ba_farm::png::validate_exr_header(frame, Some(dimensions))
+        }
+        FarmFrameFormat::OpenExrMultilayer => {
+            if !frame.starts_with(&ba_farm::png::EXR_MAGIC) {
+                bail!("render did not return an OpenEXR frame");
+            }
+            ba_farm::png::validate_exr_multilayer_header(frame, Some(dimensions))
+        }
     }
-    let chunk_length = u32::from_be_bytes([frame[8], frame[9], frame[10], frame[11]]);
-    if chunk_length != 13 {
-        bail!("PNG IHDR chunk has length {chunk_length}, expected 13");
-    }
-    let width = u32::from_be_bytes([frame[16], frame[17], frame[18], frame[19]]);
-    let height = u32::from_be_bytes([frame[20], frame[21], frame[22], frame[23]]);
-    if [width, height] != dimensions {
-        bail!(
-            "render produced {width}x{height}, expected {}x{}",
-            dimensions[0],
-            dimensions[1]
-        );
-    }
-    Ok(())
 }
 
 mod platform {

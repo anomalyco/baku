@@ -2091,19 +2091,71 @@ fn p_bb_13_6_obj_stl_ply_usd_matrix_and_unsupported_refusals() {
         }
     }
 
-    // The explicit format:"PLY" is outside the spec enum today: it is refused
-    // VALIDATION_ERROR and writes nothing, while extension-based .ply works.
+    // The spec enum lists PLY: explicit format:"PLY" matches the extension-based
+    // .ply export, while explicit format:"ALEMBIC" is refused VALIDATION_ERROR
+    // and writes nothing (extension-based .abc is refused INVALID_STATE below).
+    let ply_ext = out.join("box.ply");
     let ply_explicit = out.join("explicit.ply");
-    let (code, env) = cli_error(
+    let ply_export = cli_ok(
         &sb,
         "t13m",
         "asset.export",
         &json!({"path": ply_explicit.to_string_lossy(), "format": "PLY"}),
     )
     .unwrap();
-    assert_eq!(code, "VALIDATION_ERROR", "P-BB-13-8: {env}");
-    assert!(!ply_explicit.exists());
+    assert_eq!(ply_export["format"].as_str(), Some("ply"), "P-BB-13-8: PLY");
+    let explicit_bytes = fs::read(&ply_explicit).unwrap();
+    assert!(!explicit_bytes.is_empty());
+    assert!(explicit_bytes.starts_with(b"ply\n"));
+    let explicit_mesh = parse_ply(&ply_explicit).unwrap();
+    check_trimesh(&explicit_mesh, [0.0, 0.0, 0.0], [2.0, 2.0, 2.0], 1e-3).unwrap();
+    let ext_mesh = parse_ply(&ply_ext).unwrap();
+    assert_eq!(
+        explicit_mesh.positions.len(),
+        ext_mesh.positions.len(),
+        "P-BB-13-8: explicit PLY vertex count differs from extension-based .ply"
+    );
+    assert_eq!(
+        explicit_mesh.indices.len(),
+        ext_mesh.indices.len(),
+        "P-BB-13-8: explicit PLY face count differs from extension-based .ply"
+    );
+    assert_eq!(
+        ply_export["bytes"].as_u64(),
+        Some(explicit_bytes.len() as u64),
+        "P-BB-13-8: explicit PLY bytes"
+    );
     assert!(hidden_temp(&out).is_empty());
+
+    let abc_explicit = out.join("explicit.abc");
+    let (code, env) = cli_error(
+        &sb,
+        "t13m",
+        "asset.export",
+        &json!({"path": abc_explicit.to_string_lossy(), "format": "ALEMBIC"}),
+    )
+    .unwrap();
+    assert_eq!(code, "VALIDATION_ERROR", "P-BB-13-8: ALEMBIC: {env}");
+    assert!(!abc_explicit.exists());
+    assert!(hidden_temp(&out).is_empty());
+
+    let desc = sb
+        .ba(&["describe", "asset.export", "--full", "--json"])
+        .expect("describe asset.export");
+    desc.assert_ok("P-BB-13-8");
+    let export_schema = desc.result().expect("describe asset.export json");
+    let format_enum = export_schema["params_schema"]["properties"]["format"]["enum"]
+        .as_array()
+        .expect("asset.export format enum");
+    let formats: Vec<&str> = format_enum.iter().filter_map(Value::as_str).collect();
+    assert_eq!(
+        formats,
+        ["GLB", "GLTF", "USD", "OBJ", "STL", "PLY", "FBX"],
+        "P-BB-13-8: asset.export format enum"
+    );
+    assert!(formats.contains(&"PLY"));
+    assert!(!formats.contains(&"ALEMBIC"));
+    assert!(!formats.contains(&"BLEND"));
 
     // Unsupported export formats fail INVALID_STATE, hint the supported ones
     // and write nothing.

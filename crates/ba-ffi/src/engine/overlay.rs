@@ -8,10 +8,19 @@ use ba_core::dom::{
     Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, NativeEngine,
     ShimError,
 };
+use ba_fluid_gpu::FluidError;
 use ba_scene_graph::Snapshot;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+
+/// Whether an overlay materialization failure is an invalid cached/requested state or an
+/// internal engine failure that may succeed on retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayErrorKind {
+    InvalidState,
+    Internal,
+}
 
 /// Opaque snapshot of the materialized overlay objects and material cache.
 #[derive(Clone, Default)]
@@ -383,11 +392,28 @@ type SampledLiquids = (
     Vec<(usize, &'static str, Vec<[f32; 4]>)>,
 );
 
+/// Classify an error from appending a liquid source at a frame. Corrupt or out-of-range
+/// cache and sequence data is an invalid state; GPU execution, capacity and cancellation
+/// failures stay internal so callers may retry them.
+fn classify_append_error(error: &anyhow::Error) -> OverlayErrorKind {
+    match error.downcast_ref::<FluidError>() {
+        Some(
+            FluidError::GpuExecution(_)
+            | FluidError::GpuUnavailable(_)
+            | FluidError::MemoryBudgetExceeded { .. }
+            | FluidError::BufferOverflow { .. }
+            | FluidError::Cancelled,
+        ) => OverlayErrorKind::Internal,
+        Some(_) | None => OverlayErrorKind::InvalidState,
+    }
+}
+
 /// Sample the overlay's liquid sources at `frame` without touching engine state.
 fn sample_overlay_liquids(
     engine: &NativeEngine,
     overlay: &EngineOverlay,
     frame: u32,
+    err_kind: &mut Option<OverlayErrorKind>,
 ) -> Result<SampledLiquids> {
     let doc = overlay
         .doc
@@ -439,7 +465,10 @@ fn sample_overlay_liquids(
         let mut guard = source
             .lock()
             .map_err(|_| (BaStatus::Engine, "fluid source poisoned".to_owned()))?;
-        guard.append(frame, index, &mut sample).map_err(crate::engine)?;
+        guard.append(frame, index, &mut sample).map_err(|error| {
+            *err_kind = Some(classify_append_error(&error));
+            crate::engine(error)
+        })?;
     }
     let film::Sample {
         scene,
@@ -464,6 +493,16 @@ pub(crate) fn materialize_overlay_to_engine(
     engine: &mut NativeEngine,
     overlay: &mut EngineOverlay,
     frame: u32,
+) -> Result<bool> {
+    let mut err_kind = None;
+    materialize_overlay_to_engine_inner(engine, overlay, frame, &mut err_kind)
+}
+
+fn materialize_overlay_to_engine_inner(
+    engine: &mut NativeEngine,
+    overlay: &mut EngineOverlay,
+    frame: u32,
+    err_kind: &mut Option<OverlayErrorKind>,
 ) -> Result<bool> {
     #[cfg(feature = "test-hooks")]
     OVERLAY_MATERIALIZE_CALLS.with(|c| c.set(c.get() + 1));
@@ -494,7 +533,7 @@ pub(crate) fn materialize_overlay_to_engine(
         crate::coupling::prepare_coupled_frame(doc, frame)
             .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
     }
-    let (sample, normals, rain) = sample_overlay_liquids(engine, overlay, frame)?;
+    let (sample, normals, rain) = sample_overlay_liquids(engine, overlay, frame, err_kind)?;
 
     let mut referenced: HashSet<usize> = HashSet::new();
     for mesh in &sample.meshes {
@@ -1701,6 +1740,24 @@ pub fn engine_materialize_overlay(
     frame: u32,
 ) -> std::result::Result<bool, String> {
     materialize_overlay_to_engine(engine, overlay, frame).map_err(|(_, message)| message)
+}
+
+/// Materializes the overlay and classifies failures as invalid state or internal errors.
+pub fn engine_materialize_overlay_classified(
+    engine: &mut NativeEngine,
+    overlay: &mut EngineOverlay,
+    frame: u32,
+) -> std::result::Result<bool, (OverlayErrorKind, String)> {
+    let mut err_kind = None;
+    materialize_overlay_to_engine_inner(engine, overlay, frame, &mut err_kind).map_err(
+        |(status, message)| {
+            let kind = err_kind.unwrap_or(match status {
+                BaStatus::InvalidArgument | BaStatus::Io => OverlayErrorKind::InvalidState,
+                _ => OverlayErrorKind::Internal,
+            });
+            (kind, message)
+        },
+    )
 }
 
 /// Puts the garments and cloths of `overlay` in place at `frame`. The caller restores the document from

@@ -62,8 +62,8 @@ pub(crate) struct CachedEvalMesh {
 #[cfg(feature = "test-hooks")]
 pub use overlay::overlay_materialize_calls;
 pub use overlay::{
-    EngineOverlay, EngineOverlayCheckpoint, EngineOverlayState, engine_dress_garments,
-    engine_materialize_overlay,
+    EngineOverlay, EngineOverlayCheckpoint, EngineOverlayState, OverlayErrorKind,
+    engine_dress_garments, engine_materialize_overlay, engine_materialize_overlay_classified,
     engine_qa_summary, engine_qa_summary_with_overlay,
 };
 

@@ -582,16 +582,18 @@ impl McpServer {
         {
             return Err(ProtocolError::invalid_params("'cursor' must be a string"));
         }
-        if self.compact {
-            return Ok(json!({"tools": crate::compact::definitions()}));
-        }
-        let mut tools = self.tools.definitions();
-        if !self.stateless() && self.sessions.is_some() {
-            tools.push(session_tool_definition());
-        }
-        if self.routing.is_some() {
-            tools.push(sessions::list_definition(self.stateless()));
-        }
+        let mut tools = if self.compact {
+            crate::compact::definitions()
+        } else {
+            let mut tools = self.tools.definitions();
+            if !self.stateless() && self.sessions.is_some() {
+                tools.push(session_tool_definition());
+            }
+            if self.routing.is_some() {
+                tools.push(sessions::list_definition(self.stateless()));
+            }
+            tools
+        };
         if self.tasks.is_some() {
             tools.extend(task_tool_definitions());
         }

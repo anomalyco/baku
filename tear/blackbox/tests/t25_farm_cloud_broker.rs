@@ -425,15 +425,25 @@ fn farm_reconcile(sb: &Sandbox) -> CmdOut {
     .expect("reconcile")
 }
 
-fn no_use_locks(sb: &Sandbox) -> bool {
+fn use_lock_files(sb: &Sandbox) -> Vec<String> {
     let dir = sb.state_dir.join("farm/cloud");
-    fs::read_dir(dir)
+    let mut files: Vec<String> = fs::read_dir(dir)
         .map(|entries| {
             entries
                 .flatten()
-                .all(|e| !e.file_name().to_string_lossy().ends_with(".use"))
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    name.ends_with(".use").then_some(name)
+                })
+                .collect()
         })
-        .unwrap_or(true)
+        .unwrap_or_default();
+    files.sort();
+    files
+}
+
+fn no_use_locks(sb: &Sandbox) -> bool {
+    use_lock_files(sb).is_empty()
 }
 
 // ---------------------------------------------------------------------------
@@ -3097,6 +3107,11 @@ fn cloud_mock_25_7_ordered_preset_fallback_and_exhaustion() -> Result<()> {
     let spent_after_first = down_json["spent_micro"].as_u64().expect("spent");
     assert!(spent_after_first > 0, "{prop}");
     assert_eq!(mock.machines_with_pods(), 0, "{prop}");
+    assert!(
+        no_use_locks(&sb),
+        "{prop}: orphan .use lock after down: {:?}",
+        use_lock_files(&sb)
+    );
 
     mock.stockout_gpu("NVIDIA GeForce RTX 4090", 400, "out of stock in requested datacenter");
     mock.stockout_gpu("NVIDIA L40S", 503, "no available machines for L40S capacity");
@@ -3135,6 +3150,11 @@ fn cloud_mock_25_7_ordered_preset_fallback_and_exhaustion() -> Result<()> {
     assert_eq!(st["instances"], json!([]), "{prop}");
     assert_eq!(st["spent_micro"], spent_after_first, "{prop}: refusal changed spend");
     assert_eq!(mock.machines_with_pods(), 0, "{prop}");
+    assert!(
+        no_use_locks(&sb),
+        "{prop}: orphan .use lock after stockout exhaustion: {:?}",
+        use_lock_files(&sb)
+    );
     mock.assert_clean(prop);
     Ok(())
 }
@@ -3179,6 +3199,11 @@ fn cloud_mock_25_7_refusal_classification_and_ambiguous_503() -> Result<()> {
                 let ledger = read_ledger(&sb, "lab")?;
                 assert_eq!(ledger["instances"], json!([]), "{prop} {label}");
                 assert_eq!(ledger["spent_micro"], 0, "{prop} {label}");
+                assert!(
+                    no_use_locks(&sb),
+                    "{prop} {label}: .use lock left after transient refusal: {:?}",
+                    use_lock_files(&sb)
+                );
             }
             Expect::Definitive => {
                 assert!(
@@ -3197,6 +3222,11 @@ fn cloud_mock_25_7_refusal_classification_and_ambiguous_503() -> Result<()> {
                 let ledger = read_ledger(&sb, "lab")?;
                 assert_eq!(ledger["instances"], json!([]), "{prop} {label}");
                 assert_eq!(ledger["spent_micro"], 0, "{prop} {label}");
+                assert!(
+                    no_use_locks(&sb),
+                    "{prop} {label}: .use lock left after definitive refusal: {:?}",
+                    use_lock_files(&sb)
+                );
             }
             Expect::Ambiguous => {
                 assert!(
@@ -3654,22 +3684,11 @@ fn cloud_mock_25_10_cloud_only_render_sequence_zero_pods() -> Result<()> {
     assert_eq!(mock.counts().deletes, 1, "{prop}");
     assert_eq!(mock.machines_with_pods(), 0, "{prop}");
     assert!(mock.all_recorded_pids_dead(), "{prop}: worker still alive");
-    // Known minor bug (crates/ba-cli/src/cloud/pool.rs:1244): Lease::finish calls
-    // retire() while still holding the .use File flock, so remove_unheld_use_lock
-    // skips unlinking until `ba farm down`/`reconcile` prunes it. Verify no .use
-    // lock remains held here, and assert full file removal after `farm down` below.
-    if let Ok(entries) = fs::read_dir(sb.state_dir.join("farm/cloud")) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("use") {
-                assert!(
-                    !ba_tear_bb::locks::is_flock_held(&p),
-                    "{prop}: .use lock still held after render: {}",
-                    p.display()
-                );
-            }
-        }
-    }
+    assert!(
+        no_use_locks(&sb),
+        "{prop}: leftover .use lock files after render before farm down: {:?}",
+        use_lock_files(&sb)
+    );
     let ledger = read_ledger(&sb, "lab")?;
     assert_eq!(ledger["instances"], json!([]), "{prop}");
     let down = farm_down(&sb);
@@ -3736,6 +3755,11 @@ fn cloud_mock_25_7_pbt_refusal_classification() {
                 let ledger = read_ledger(&sb, "lab").expect("ledger");
                 prop_assert_eq!(ledger["instances"], json!([]), "P-BB-25-7");
                 prop_assert_eq!(ledger["spent_micro"], 0, "P-BB-25-7");
+                prop_assert!(
+                    no_use_locks(&sb),
+                    "P-BB-25-7: .use lock left after transient refusal: {:?}",
+                    use_lock_files(&sb)
+                );
             } else if definitive {
                 let err = err_envelope(&out, prop);
                 prop_assert_eq!(out.code, Some(2), "P-BB-25-7");
@@ -3749,6 +3773,11 @@ fn cloud_mock_25_7_pbt_refusal_classification() {
                 let ledger = read_ledger(&sb, "lab").expect("ledger");
                 prop_assert_eq!(ledger["instances"], json!([]), "P-BB-25-7");
                 prop_assert_eq!(ledger["spent_micro"], 0, "P-BB-25-7");
+                prop_assert!(
+                    no_use_locks(&sb),
+                    "P-BB-25-7: .use lock left after definitive refusal: {:?}",
+                    use_lock_files(&sb)
+                );
             } else {
                 let err = err_envelope(&out, prop);
                 prop_assert_eq!(out.code, Some(2), "P-BB-25-7");
@@ -3765,6 +3794,11 @@ fn cloud_mock_25_7_pbt_refusal_classification() {
                 prop_assert!(
                     rec_json["spent_micro"].as_u64().is_some_and(|s| s >= BUDGET),
                     "P-BB-25-7: ambiguous liability settled below reservation"
+                );
+                prop_assert!(
+                    no_use_locks(&sb),
+                    "P-BB-25-7: .use lock left after reconcile: {:?}",
+                    use_lock_files(&sb)
                 );
             }
             mock.assert_clean(prop);
@@ -3847,6 +3881,11 @@ fn gpu_cloud_mock_p_bb_25_11_optix_cloud_render() -> Result<()> {
     assert_eq!(down_json["instances"], json!([]), "{prop}");
     assert_eq!(mock.machines_with_pods(), 0, "{prop}");
     assert!(mock.all_recorded_pids_dead(), "{prop}");
+    assert!(
+        no_use_locks(&sb),
+        "{prop}: orphan .use lock after down: {:?}",
+        use_lock_files(&sb)
+    );
     mock.assert_clean(prop);
     sb.shutdown_session("film");
     Ok(())

@@ -798,6 +798,23 @@ fn read_ledger_file(path: &Path) -> Result<Value, String> {
     serde_json::from_slice(payload).map_err(|e| e.to_string())
 }
 
+fn use_lock_files(sb: &Sandbox) -> Vec<String> {
+    let dir = sb.state_dir.join("farm/cloud");
+    let mut files: Vec<String> = fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    name.ends_with(".use").then_some(name)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    files
+}
+
 struct PoolApp {
     sb: Sandbox,
     mock: PoolMock,
@@ -1103,6 +1120,15 @@ impl AppTest for CloudPool {
         }
         if ctx.state.pods == 0 && !app.mock.all_recorded_pids_dead() {
             return Err(ff("M-BB-25-1@zero-pods", "worker process still alive"));
+        }
+        if ctx.state.pods == 0 && rows == 0 {
+            let locks = use_lock_files(&app.sb);
+            if !locks.is_empty() {
+                return Err(ff(
+                    "M-BB-25-1@zero-pods",
+                    format!("leftover .use lock files with empty ledger: {locks:?}"),
+                ));
+            }
         }
         let out = app
             .sb

@@ -1,6 +1,7 @@
-//! A GPU-free daemon (gpu = false, the default) never opens the GPU: Workbench/EEVEE
-//! renders, `session.ping {"init_gpu": true}` and CUDA/OptiX Cycles devices fail fast with
-//! INVALID_STATE, Cycles renders run on the CPU, and the process holds no GPU device.
+//! A GPU-free daemon (gpu = false, the default) never opens the GPU: EEVEE renders,
+//! `session.ping {"init_gpu": true}` and CUDA/OptiX Cycles devices fail fast with
+//! INVALID_STATE, Workbench previews and Cycles renders run on the CPU, and the process holds
+//! no GPU device.
 //! Also covers scene.cycles.device surviving incremental engine and samples changes.
 
 use ba_daemon::ServerOptions;
@@ -117,8 +118,8 @@ fn client_scenario(socket: &Path, root: &Path, #[allow(unused_variables)] daemon
     let out = root.join("out.png").to_string_lossy().into_owned();
     let seq = root.join("seq").to_string_lossy().into_owned();
 
-    // Workbench / EEVEE need Vulkan: refused, never lazily initialised.
-    for mode in ["workbench", "eevee_fast", "eevee_full"] {
+    // EEVEE needs Vulkan: refused, never lazily initialised.
+    for mode in ["eevee_fast", "eevee_full"] {
         let hint = expect_gpu_free_error(
             &mut stream,
             "render.frame",
@@ -129,10 +130,28 @@ fn client_scenario(socket: &Path, root: &Path, #[allow(unused_variables)] daemon
             "the per-call alternative comes before the restart: {hint}"
         );
     }
-    expect_gpu_free_error(
+    // Workbench previews render on the CPU when GPU-free; an explicit GPU device does not.
+    let workbench = ok(
+        &mut stream,
+        "render.frame",
+        json!({"preset": "workbench", "path": out, "width": 32, "height": 18}),
+    );
+    assert_eq!(workbench["device"], "CPU");
+    let workbench_engine = ok(
         &mut stream,
         "render.frame",
         json!({"engine": "BLENDER_WORKBENCH", "path": out, "width": 32, "height": 18}),
+    );
+    assert_eq!(workbench_engine["device"], "CPU");
+    expect_gpu_free_error(
+        &mut stream,
+        "render.frame",
+        json!({"preset": "workbench", "device": "GPU", "width": 32, "height": 18}),
+    );
+    expect_gpu_free_error(
+        &mut stream,
+        "render.frame",
+        json!({"engine": "BLENDER_WORKBENCH", "device": "GPU", "path": out, "width": 32, "height": 18}),
     );
     ok(
         &mut stream,
@@ -392,7 +411,7 @@ fn camera_free_views(stream: &mut ba_protocol::transport::Stream, root: &Path) {
     expect_gpu_free_error(
         stream,
         "render.contact_sheet",
-        json!({"views":[view],"preset":"workbench"}),
+        json!({"views":[view],"preset":"workbench","device":"GPU"}),
     );
     assert_eq!(before, state(stream));
     for bad in [

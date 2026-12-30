@@ -1592,17 +1592,31 @@ fn run_inner(
     if let Some(bs) = ctx.state.blood_scene.as_mut()
         && (bs.overlay.has_liquids() || bs.overlay.has_materialized_objects())
     {
-        match ba_ffi::engine_materialize_overlay(ctx.engine, &mut bs.overlay, materialize_frame) {
+        match ba_ffi::engine_materialize_overlay_classified(
+            ctx.engine,
+            &mut bs.overlay,
+            materialize_frame,
+        ) {
             Ok(changed) => materialized = changed,
-            Err(err) => {
+            Err((kind, err)) => {
                 let restore_err = rollback(ctx);
-                return Err(CommandError::new(
-                    ErrorCode::InternalError,
+                let code = match kind {
+                    ba_ffi::OverlayErrorKind::InvalidState => ErrorCode::InvalidState,
+                    ba_ffi::OverlayErrorKind::Internal => ErrorCode::InternalError,
+                };
+                let error = CommandError::new(
+                    code,
                     format!(
                         "failed to materialize Blood fluid overlay at frame {materialize_frame}: {err}"
                     ),
                 )
-                .with_details(rollback_details(restore_err)));
+                .with_details(rollback_details(restore_err));
+                return Err(match kind {
+                    ba_ffi::OverlayErrorKind::InvalidState => error.with_hint(
+                        "Check that the fluid cache files are intact and that the requested frame is inside the cached sequence range.",
+                    ),
+                    ba_ffi::OverlayErrorKind::Internal => error,
+                });
             }
         }
     }

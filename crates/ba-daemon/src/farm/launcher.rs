@@ -787,7 +787,7 @@ pub(super) fn decode(png: &[u8], dimensions: [u32; 2]) -> Result<Vec<u8>> {
         .read_to_end(&mut out)?;
     let status = process.wait()?;
     sent?;
-    ensure!(status.success() && !out.is_empty(), "invalid PNG");
+    ensure!(status.success() && !out.is_empty(), "invalid frame");
     Ok(out)
 }
 

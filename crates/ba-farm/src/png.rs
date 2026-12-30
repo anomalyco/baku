@@ -21,9 +21,7 @@ const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 /// OpenEXR file magic bytes (`0x76, 0x2f, 0x31, 0x01`).
 pub const EXR_MAGIC: [u8; 4] = [0x76, 0x2f, 0x31, 0x01];
 
-/// Validate an OpenEXR header and its `displayWindow` dimensions without
-/// decompressing pixel data (used by the worker outbox).
-pub fn validate_exr_header(data: &[u8], dimensions: Option<[u32; 2]>) -> Result<()> {
+fn exr_metadata(data: &[u8]) -> Result<exr::prelude::MetaData> {
     ensure!(
         data.len() >= 8 && data.starts_with(&EXR_MAGIC) && data[4] == 2,
         "invalid EXR header magic or version"
@@ -31,6 +29,10 @@ pub fn validate_exr_header(data: &[u8], dimensions: Option<[u32; 2]>) -> Result<
     let meta = exr::prelude::MetaData::read_from_buffered(io::Cursor::new(data), true)
         .context("malformed EXR header")?;
     ensure!(!meta.headers.is_empty(), "EXR contains no headers");
+    Ok(meta)
+}
+
+fn check_exr_headers(meta: &exr::prelude::MetaData, dimensions: Option<[u32; 2]>) -> Result<()> {
     let first = meta.headers[0].shared_attributes.display_window;
     let w = u32::try_from(first.size.x()).context("EXR width overflow")?;
     let h = u32::try_from(first.size.y()).context("EXR height overflow")?;
@@ -48,15 +50,59 @@ pub fn validate_exr_header(data: &[u8], dimensions: Option<[u32; 2]>) -> Result<
             "EXR layer {idx} displayWindow mismatch"
         );
         let dw = hdr.data_window();
+        let dw_w = u32::try_from(dw.size.x())
+            .with_context(|| format!("EXR layer {idx} dataWindow width overflow"))?;
+        let dw_h = u32::try_from(dw.size.y())
+            .with_context(|| format!("EXR layer {idx} dataWindow height overflow"))?;
         ensure!(
-            dw.size.x() > 0 && dw.size.y() > 0,
+            dw_w > 0 && dw_h > 0,
             "EXR layer {idx} has empty dataWindow"
         );
+        if let Some([ew, eh]) = dimensions {
+            ensure!(
+                dw_w == ew && dw_h == eh,
+                "EXR layer {idx} dataWindow mismatch: got {dw_w}x{dw_h}, expected {ew}x{eh}"
+            );
+        }
         ensure!(
             !hdr.channels.list.is_empty(),
             "EXR layer {idx} has no channels"
         );
     }
+    Ok(())
+}
+
+/// Validate an OpenEXR header, its `displayWindow` and every layer's
+/// `dataWindow` without decompressing pixel data (used by the worker outbox).
+/// Farm units are always full-frame, so a supplied `dimensions` must match the
+/// data window of every layer as well as the display window.
+pub fn validate_exr_header(data: &[u8], dimensions: Option<[u32; 2]>) -> Result<()> {
+    let meta = exr_metadata(data)?;
+    check_exr_headers(&meta, dimensions)
+}
+
+/// Validate an OpenEXR header that must carry named layers: a multipart file,
+/// a non-empty layer name, or dotted `layer.channel` names, matching
+/// `ba_imaging::verify_exr`'s named-layer rule.
+pub fn validate_exr_multilayer_header(data: &[u8], dimensions: Option<[u32; 2]>) -> Result<()> {
+    let meta = exr_metadata(data)?;
+    check_exr_headers(&meta, dimensions)?;
+    let has_named_layers = meta.headers.len() > 1
+        || meta.headers.iter().any(|hdr| {
+            hdr.own_attributes
+                .layer_name
+                .as_ref()
+                .is_some_and(|name| !name.as_slice().is_empty())
+                || hdr
+                    .channels
+                    .list
+                    .iter()
+                    .any(|channel| channel.name.to_string().contains('.'))
+        });
+    ensure!(
+        has_named_layers,
+        "EXR is not a multi-layer or named-layer image"
+    );
     Ok(())
 }
 
@@ -1169,5 +1215,126 @@ mod tests {
     fn malformed_input_is_an_error() {
         let data = encode(2, 2, Format::Rgba8, &[0; 16], false);
         assert!(compare(&data[..data.len() - 5], &data, [2, 2]).is_err());
+    }
+
+    type TestExrLayer =
+        exr::prelude::Layer<exr::prelude::AnyChannels<exr::prelude::FlatSamples>>;
+
+    fn exr_layer(name: Option<&str>, origin: [i32; 2], data: [u32; 2]) -> TestExrLayer {
+        use exr::prelude::{
+            AnyChannel, AnyChannels, Encoding, FlatSamples, Layer, LayerAttributes, SmallVec, Text,
+            Vec2,
+        };
+        let count = (data[0] as usize) * (data[1] as usize);
+        let mut chans: SmallVec<[AnyChannel<FlatSamples>; 4]> = SmallVec::new();
+        for channel in ["B", "G", "R"] {
+            chans.push(AnyChannel::new(
+                Text::from(channel),
+                FlatSamples::F32(vec![0.5; count]),
+            ));
+        }
+        let mut attrs = match name {
+            Some(name) => LayerAttributes::named(Text::from(name)),
+            None => LayerAttributes::default(),
+        };
+        attrs.layer_position = Vec2(origin[0], origin[1]);
+        Layer::new(
+            (data[0] as usize, data[1] as usize),
+            attrs,
+            Encoding::FAST_LOSSLESS,
+            AnyChannels::sort(chans),
+        )
+    }
+
+    fn exr_attributes(display: [u32; 2]) -> exr::prelude::ImageAttributes {
+        use exr::prelude::{ImageAttributes, IntegerBounds};
+        ImageAttributes::new(IntegerBounds::from_dimensions((
+            display[0] as usize,
+            display[1] as usize,
+        )))
+    }
+
+    fn exr_single(display: [u32; 2], layer: TestExrLayer) -> Vec<u8> {
+        use exr::prelude::{Image, WritableImage};
+        let image = Image {
+            attributes: exr_attributes(display),
+            layer_data: layer,
+        };
+        let mut buf = io::Cursor::new(Vec::new());
+        image.write().to_buffered(&mut buf).unwrap();
+        buf.into_inner()
+    }
+
+    fn exr_multipart(display: [u32; 2], layers: Vec<TestExrLayer>) -> Vec<u8> {
+        use exr::prelude::{Image, WritableImage};
+        let image = Image::from_layers(exr_attributes(display), layers);
+        let mut buf = io::Cursor::new(Vec::new());
+        image.write().to_buffered(&mut buf).unwrap();
+        buf.into_inner()
+    }
+
+    #[test]
+    fn exr_header_accepts_single_named_and_multipart_layers() {
+        let single = exr_single([4, 3], exr_layer(None, [0, 0], [4, 3]));
+        validate_exr_header(&single, Some([4, 3])).unwrap();
+        validate_exr_header(&single, None).unwrap();
+        assert!(validate_exr_header(&single, Some([3, 4])).is_err());
+        assert!(validate_exr_multilayer_header(&single, Some([4, 3])).is_err());
+
+        let named = exr_single([4, 3], exr_layer(Some("ViewLayer.Combined"), [0, 0], [4, 3]));
+        validate_exr_header(&named, Some([4, 3])).unwrap();
+        validate_exr_multilayer_header(&named, Some([4, 3])).unwrap();
+        assert!(validate_exr_multilayer_header(&named, Some([5, 3])).is_err());
+
+        let multipart = exr_multipart(
+            [4, 3],
+            vec![
+                exr_layer(Some("ViewLayer.Combined"), [0, 0], [4, 3]),
+                exr_layer(Some("ViewLayer.Depth"), [0, 0], [4, 3]),
+            ],
+        );
+        validate_exr_header(&multipart, Some([4, 3])).unwrap();
+        validate_exr_multilayer_header(&multipart, Some([4, 3])).unwrap();
+    }
+
+    #[test]
+    fn exr_header_checks_display_and_data_windows() {
+        let other = exr_single([5, 3], exr_layer(None, [0, 0], [5, 3]));
+        assert!(validate_exr_header(&other, None).is_ok());
+        assert!(validate_exr_header(&other, Some([4, 3])).is_err());
+
+        let cropped = exr_single([4, 3], exr_layer(None, [1, 1], [2, 1]));
+        assert!(validate_exr_header(&cropped, None).is_ok());
+        let err = validate_exr_header(&cropped, Some([4, 3])).unwrap_err();
+        assert!(format!("{err:#}").contains("dataWindow mismatch"));
+
+        let multipart_cropped = exr_multipart(
+            [4, 3],
+            vec![
+                exr_layer(Some("ViewLayer.Combined"), [0, 0], [4, 3]),
+                exr_layer(Some("ViewLayer.Depth"), [0, 0], [2, 3]),
+            ],
+        );
+        let err = validate_exr_header(&multipart_cropped, Some([4, 3])).unwrap_err();
+        assert!(format!("{err:#}").contains("dataWindow mismatch"));
+    }
+
+    #[test]
+    fn exr_header_rejects_malformed_bytes() {
+        let valid = exr_single([4, 3], exr_layer(None, [0, 0], [4, 3]));
+        assert!(validate_exr_header(&[], None).is_err());
+        assert!(validate_exr_multilayer_header(&[], None).is_err());
+
+        let mut bad_magic = valid.clone();
+        bad_magic[0] ^= 0xff;
+        assert!(validate_exr_header(&bad_magic, Some([4, 3])).is_err());
+        assert!(validate_exr_multilayer_header(&bad_magic, Some([4, 3])).is_err());
+
+        let mut bad_version = valid.clone();
+        bad_version[4] = 3;
+        assert!(validate_exr_header(&bad_version, Some([4, 3])).is_err());
+
+        assert!(validate_exr_header(&valid[..16], Some([4, 3])).is_err());
+        assert!(validate_exr_multilayer_header(&valid[..16], Some([4, 3])).is_err());
     }
 }

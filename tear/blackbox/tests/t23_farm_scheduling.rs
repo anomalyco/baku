@@ -8,7 +8,7 @@ use ba_tear_bb::oracles::{ImageStats, file_sha256, image_diff, read_blend, read_
 use ba_tear_bb::sync::wait_until_some;
 use ba_tear_bb::{
     Bins, CmdOut, Daemon, DaemonOpts, ErrorCode, FarmCluster, FarmNode, Sandbox, bb_property,
-    require_blood, require_cycles,
+    require_blood, require_cycles, run_command,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -253,6 +253,126 @@ fn check_exr(path: &Path, width: usize, height: usize, prop: &str) {
             .any(|channel| channel.max > 0.0 && channel.nonzero_count > 0),
         "{prop}: {} EXR beauty channel is all zero",
         path.display()
+    );
+}
+
+type ExrTestLayer = exr::prelude::Layer<exr::prelude::AnyChannels<exr::prelude::FlatSamples>>;
+
+fn exr_test_layer(name: Option<&str>, origin: [i32; 2], data: [u32; 2]) -> ExrTestLayer {
+    use exr::prelude::{
+        AnyChannel, AnyChannels, Encoding, FlatSamples, Layer, LayerAttributes, SmallVec, Text,
+        Vec2,
+    };
+    let count = (data[0] as usize) * (data[1] as usize);
+    let mut channels: SmallVec<[AnyChannel<FlatSamples>; 4]> = SmallVec::new();
+    for channel in ["R", "G", "B", "A"] {
+        channels.push(AnyChannel::new(
+            Text::from(channel),
+            FlatSamples::F32(vec![0.5; count]),
+        ));
+    }
+    let mut attributes = match name {
+        Some(name) => LayerAttributes::named(Text::from(name)),
+        None => LayerAttributes::default(),
+    };
+    attributes.layer_position = Vec2(origin[0], origin[1]);
+    Layer::new(
+        (data[0] as usize, data[1] as usize),
+        attributes,
+        Encoding::SMALL_LOSSLESS,
+        AnyChannels::sort(channels),
+    )
+}
+
+fn exr_test_bytes(display: [u32; 2], layers: Vec<ExrTestLayer>) -> Vec<u8> {
+    use exr::prelude::{Image, ImageAttributes, IntegerBounds, WritableImage};
+    let attributes = ImageAttributes::new(IntegerBounds::from_dimensions((
+        display[0] as usize,
+        display[1] as usize,
+    )));
+    let mut buf = std::io::Cursor::new(Vec::new());
+    if layers.len() == 1 {
+        let layer = layers.into_iter().next().expect("single EXR test layer");
+        Image {
+            attributes,
+            layer_data: layer,
+        }
+        .write()
+        .to_buffered(&mut buf)
+        .expect("encode single-layer EXR");
+    } else {
+        Image::from_layers(attributes, layers)
+            .write()
+            .to_buffered(&mut buf)
+            .expect("encode multipart EXR");
+    }
+    buf.into_inner()
+}
+
+fn check_multilayer_exr(path: &Path, width: usize, height: usize, min_layers: usize, prop: &str) {
+    let info = read_exr(path)
+        .unwrap_or_else(|error| panic!("{prop}: {} is not a valid EXR: {error:#}", path.display()));
+    assert_eq!(
+        (info.width, info.height),
+        (width, height),
+        "{prop}: {} EXR dimensions",
+        path.display()
+    );
+    assert!(
+        info.layer_count >= min_layers,
+        "{prop}: {} EXR has {} layers, expected at least {min_layers}",
+        path.display(),
+        info.layer_count
+    );
+    let mut combined_seen = false;
+    for (name, channel) in &info.channels {
+        assert!(
+            name.contains('.'),
+            "{prop}: EXR channel {name} is not in a named layer"
+        );
+        assert_eq!(channel.nan_count, 0, "{prop}: EXR channel {name} has NaN");
+        if name.contains("Combined") {
+            combined_seen = true;
+            assert_eq!(channel.inf_count, 0, "{prop}: EXR channel {name} has Inf");
+        }
+    }
+    assert!(combined_seen, "{prop}: multilayer EXR has no Combined layer");
+}
+
+fn farm_verify(sb: &Sandbox, dims: [u32; 2], payload: &[u8]) -> CmdOut {
+    let mut stdin = Vec::with_capacity(8 + payload.len());
+    for dim in dims {
+        stdin.extend_from_slice(&dim.to_be_bytes());
+    }
+    stdin.extend_from_slice(payload);
+    let mut cmd = sb.daemon_cmd();
+    cmd.arg("--farm-verify");
+    run_command(cmd, Some(&stdin), Duration::from_secs(30)).expect("spawn ba-daemon --farm-verify")
+}
+
+fn assert_farm_verify_rejected(sb: &Sandbox, label: &str, dims: [u32; 2], payload: &[u8]) {
+    let out = farm_verify(sb, dims, payload);
+    assert_eq!(
+        out.signal(),
+        None,
+        "{label}: ba-daemon --farm-verify must exit without a signal\n{}",
+        out.summary()
+    );
+    assert!(
+        matches!(out.code, Some(code) if code != 0),
+        "{label}: ba-daemon --farm-verify must exit non-zero\n{}",
+        out.summary()
+    );
+    assert!(
+        out.stdout_bytes.is_empty(),
+        "{label}: ba-daemon --farm-verify published {} bytes for an invalid frame\n{}",
+        out.stdout_bytes.len(),
+        out.summary()
+    );
+    assert!(
+        !out.stderr.contains("panicked at") && !out.stdout.contains("panicked at"),
+        "{label}: ba-daemon --farm-verify panicked on an invalid frame\n{}",
+        out.summary()
     );
 }
 
@@ -1184,15 +1304,11 @@ fn p_bb_23_1_frame_sheet_distribution_and_selector_pbt() {
     .check();
 }
 
-/// P-BB-23-1 pinned bug pin: Cycles farm renders of an `OPEN_EXR` still on a
-/// paired worker must succeed via the same documented PNG/OPEN_EXR farm path
-/// as PNG. Currently the restricted render child's `validate_frame` accepts
-/// only PNG bytes while `render_farm_unit` emits EXR for an EXR scene, so both
-/// the pinned-worker and `--farm` EXR stills fail with
-/// `worker_render_failed / frame_output_failed ("render did not return a PNG frame")`.
-/// Enable this test once the farm child accepts the recipe's EXR output.
+/// P-BB-23-1: Cycles farm renders of an `OPEN_EXR` on a paired worker and via
+/// `--farm` succeed through the shared farm frame verification path. Both
+/// produce an `OPEN_EXR` receipt whose sha256 matches the EXR on disk and whose
+/// pixels decode with exact dimensions and finite channels.
 #[test]
-#[ignore = "known-bug: crates/ba-daemon/src/farm/child.rs:971 validate_frame rejects OPEN_EXR output"]
 fn p_bb_23_1_remote_worker_open_exr() {
     let Some(_) = require_cycles("P-BB-23-1") else {
         return;
@@ -1258,7 +1374,228 @@ fn p_bb_23_1_remote_worker_open_exr() {
         Some("OPEN_EXR"),
         "P-BB-23-1: {farm_exr_res}"
     );
+    assert_eq!(
+        farm_exr_res["sha256"].as_str(),
+        Some(file_sha256(&farm_exr).expect("hash farm exr").as_str()),
+        "P-BB-23-1: farm EXR sha256 {farm_exr_res}"
+    );
     check_exr(&farm_exr, 128, 128, "P-BB-23-1");
+}
+
+/// P-BB-23-1: Cycles farm renders of `OPEN_EXR_MULTILAYER` on a pinned worker
+/// and via `--farm` succeed for the default named layer and for an explicit
+/// `depth` AOV pass, returning multipart EXRs with exact sha256/dimensions and
+/// finite named-layer channels.
+#[test]
+fn p_bb_23_1_remote_worker_open_exr_multilayer() {
+    let Some(_) = require_cycles("P-BB-23-1") else {
+        return;
+    };
+    require_blood("P-BB-23-1");
+    let cluster = cluster_and_scene_with(
+        "t23-dispatch-exr-multilayer",
+        2,
+        None,
+        "film",
+        "P-BB-23-1",
+    );
+    let wid0 = cluster.worker_ids[0].clone();
+
+    // (a) Pinned worker, default named ViewLayer.Combined layer, no explicit passes.
+    let pinned_default = cluster.home.sb.path("pinned-multilayer-default.exr");
+    let default_out = cluster
+        .home
+        .sb
+        .ba_json(
+            "film",
+            "render.frame",
+            &json!({
+                "path": path_str(&pinned_default),
+                "frame": 2,
+                "width": 64u32,
+                "height": 48u32,
+                "samples": 1u32,
+                "engine": "CYCLES",
+                "device": "CPU",
+                "file_format": "OPEN_EXR_MULTILAYER",
+                "worker": wid0.clone(),
+                "attach": "none"
+            }),
+        )
+        .expect("render.frame --worker <id> OPEN_EXR_MULTILAYER");
+    let default_res = ok_json(&default_out, "P-BB-23-1");
+    assert_eq!(
+        default_res["file_format"].as_str(),
+        Some("OPEN_EXR_MULTILAYER"),
+        "P-BB-23-1: {default_res}"
+    );
+    assert_eq!(
+        default_res["sha256"].as_str(),
+        Some(file_sha256(&pinned_default).expect("hash multilayer exr").as_str()),
+        "P-BB-23-1: multilayer sha256 {default_res}"
+    );
+    check_multilayer_exr(&pinned_default, 64, 48, 1, "P-BB-23-1");
+
+    // (b) Pinned worker with explicit depth pass -> Combined + Depth multipart layers.
+    let pinned_depth = cluster.home.sb.path("pinned-multilayer-depth.exr");
+    let depth_out = cluster
+        .home
+        .sb
+        .ba_json(
+            "film",
+            "render.frame",
+            &json!({
+                "path": path_str(&pinned_depth),
+                "frame": 3,
+                "width": 64u32,
+                "height": 48u32,
+                "samples": 1u32,
+                "engine": "CYCLES",
+                "device": "CPU",
+                "file_format": "OPEN_EXR_MULTILAYER",
+                "passes": ["depth"],
+                "worker": wid0,
+                "attach": "none"
+            }),
+        )
+        .expect("render.frame --worker <id> OPEN_EXR_MULTILAYER depth");
+    let depth_res = ok_json(&depth_out, "P-BB-23-1");
+    assert_eq!(
+        depth_res["file_format"].as_str(),
+        Some("OPEN_EXR_MULTILAYER"),
+        "P-BB-23-1: {depth_res}"
+    );
+    assert_eq!(
+        depth_res["sha256"].as_str(),
+        Some(file_sha256(&pinned_depth).expect("hash depth multilayer exr").as_str()),
+        "P-BB-23-1: depth multilayer sha256 {depth_res}"
+    );
+    check_multilayer_exr(&pinned_depth, 64, 48, 2, "P-BB-23-1");
+
+    // (c) Auto-scheduled farm render with explicit depth pass.
+    let farm_depth = cluster.home.sb.path("farm-multilayer-depth.exr");
+    let farm_depth_out = cluster
+        .home
+        .sb
+        .ba_json(
+            "film",
+            "render.frame",
+            &json!({
+                "path": path_str(&farm_depth),
+                "frame": 4,
+                "width": 128u32,
+                "height": 128u32,
+                "samples": 1u32,
+                "engine": "CYCLES",
+                "device": "CPU",
+                "file_format": "OPEN_EXR_MULTILAYER",
+                "passes": ["depth"],
+                "farm": true,
+                "attach": "none"
+            }),
+        )
+        .expect("render.frame --farm OPEN_EXR_MULTILAYER depth");
+    let farm_depth_res = ok_json(&farm_depth_out, "P-BB-23-1");
+    assert_eq!(
+        farm_depth_res["file_format"].as_str(),
+        Some("OPEN_EXR_MULTILAYER"),
+        "P-BB-23-1: {farm_depth_res}"
+    );
+    assert_eq!(
+        farm_depth_res["sha256"].as_str(),
+        Some(file_sha256(&farm_depth).expect("hash farm depth multilayer exr").as_str()),
+        "P-BB-23-1: farm depth multilayer sha256 {farm_depth_res}"
+    );
+    check_multilayer_exr(&farm_depth, 128, 128, 2, "P-BB-23-1");
+}
+
+/// P-BB-23-1: `ba-daemon --farm-verify` accepts valid single-layer and
+/// multipart OpenEXR frames and rejects empty, malformed, wrong-dimension,
+/// cropped-dataWindow and truncated frames with a non-zero exit and no stdout.
+#[test]
+fn p_bb_23_1_farm_verify_exr_and_corrupt_rejection() {
+    let sb = Sandbox::new("t23-farm-verify-exr").expect("sandbox");
+    let single = exr_test_bytes([8, 6], vec![exr_test_layer(None, [0, 0], [8, 6])]);
+    let multilayer = exr_test_bytes(
+        [8, 6],
+        vec![
+            exr_test_layer(Some("ViewLayer.Combined"), [0, 0], [8, 6]),
+            exr_test_layer(Some("ViewLayer.Depth"), [0, 0], [8, 6]),
+        ],
+    );
+    let cropped = exr_test_bytes([8, 6], vec![exr_test_layer(None, [0, 0], [4, 4])]);
+
+    for (label, payload) in [("single-layer", &single), ("multipart", &multilayer)] {
+        let out = farm_verify(&sb, [8, 6], payload);
+        assert!(
+            out.success(),
+            "P-BB-23-1: --farm-verify must accept {label} EXR\n{}",
+            out.summary()
+        );
+        assert_eq!(
+            out.code,
+            Some(0),
+            "P-BB-23-1: --farm-verify must exit zero for {label} EXR\n{}",
+            out.summary()
+        );
+        assert_eq!(
+            out.stdout_bytes.as_slice(),
+            payload.as_slice(),
+            "P-BB-23-1: --farm-verify must return exact {label} EXR bytes"
+        );
+        assert!(
+            !out.stderr.contains("panicked at"),
+            "P-BB-23-1: --farm-verify panicked on {label} EXR\n{}",
+            out.summary()
+        );
+    }
+
+    assert_farm_verify_rejected(&sb, "empty payload", [8, 6], &[]);
+    let mut bad_magic = single.clone();
+    bad_magic[0] ^= 0xff;
+    assert_farm_verify_rejected(&sb, "bad magic", [8, 6], &bad_magic);
+    let mut bad_version_1 = single.clone();
+    bad_version_1[4] = 1;
+    assert_farm_verify_rejected(&sb, "bad version 1", [8, 6], &bad_version_1);
+    let mut bad_version_3 = single.clone();
+    bad_version_3[4] = 3;
+    assert_farm_verify_rejected(&sb, "bad version 3", [8, 6], &bad_version_3);
+    for len in [4usize, 8, 20] {
+        assert_farm_verify_rejected(
+            &sb,
+            &format!("truncated header {len}"),
+            [8, 6],
+            &single[..len],
+        );
+    }
+    assert_farm_verify_rejected(&sb, "wrong width", [8, 7], &single);
+    assert_farm_verify_rejected(&sb, "wrong height", [6, 8], &single);
+    assert_farm_verify_rejected(&sb, "cropped dataWindow", [8, 6], &cropped);
+    assert_farm_verify_rejected(
+        &sb,
+        "truncated pixel payload",
+        [8, 6],
+        &single[..single.len() / 2],
+    );
+
+    let max_len = single.len() - 1;
+    bb_property(
+        "P-BB-23-1-exr-corrupt",
+        16,
+        gens::tuple((gens::u8_range(0..=3), gens::usize_range(0..=max_len))),
+        |_cx, (kind, len)| {
+            let mut payload = single[..len].to_vec();
+            match kind {
+                1 if !payload.is_empty() => payload[0] ^= 0xff,
+                2 if payload.len() > 4 => payload[4] = 1,
+                3 if payload.len() > 4 => payload[4] = 3,
+                _ => {}
+            }
+            let label = format!("pbt kind={kind} len={len}");
+            assert_farm_verify_rejected(&sb, &label, [8, 6], &payload);
+        },
+    )
+    .check();
 }
 
 /// P-BB-23-6: holding the shared farm foreground lock yields the co-located

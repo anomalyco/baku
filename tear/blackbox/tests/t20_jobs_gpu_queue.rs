@@ -819,9 +819,8 @@ fn p_bb_20_3_state_machine_and_error_records() {
             prop_assert_eq!(done["progress"].as_f64(), Some(1.0));
             prop_assert_eq!(done["frames_done"].as_u64(), Some(u64::from(steps)));
             prop_assert_eq!(done["total_frames"].as_u64(), Some(u64::from(steps)));
-            // Note: daemon.selftest calls record_progress (handlers/jobs.rs:363) which sets
-            // frames_done/total_frames but leaves `frame` at 0 (only record_frame sets `frame`).
-            prop_assert_eq!(done["frame"].as_u64(), Some(0));
+            // daemon.selftest records each step as `frame` via record_frame_stage.
+            prop_assert_eq!(done["frame"].as_u64(), Some(u64::from(steps)));
             prop_assert_eq!(done["stage"].as_str(), Some("succeeded"));
             prop_assert_eq!(done["cancel_requested"].as_bool(), Some(false));
             prop_assert!(done["queue_position"].is_null());
@@ -1273,6 +1272,7 @@ fn p_bb_20_6_stream_progress_events() {
                     "running" => saw_running = true,
                     "step" => {
                         prop_assert!(saw_running);
+                        prop_assert_eq!(event["frame"].as_u64(), Some(frames_done));
                         step_events += 1;
                     }
                     "succeeded" => {
@@ -1281,6 +1281,7 @@ fn p_bb_20_6_stream_progress_events() {
                         prop_assert_eq!(progress, 1.0);
                         prop_assert_eq!(frames_done, u64::from(steps));
                         prop_assert_eq!(total_frames, u64::from(steps));
+                        prop_assert_eq!(event["frame"].as_u64(), Some(total_frames));
                     }
                     "failed" | "cancelled" => prop_assert!(false, "unexpected terminal {stage}"),
                     _ => {}

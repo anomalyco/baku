@@ -2,6 +2,7 @@
 use ba_mcp::client::{ClientError, RpcClient};
 use ba_mcp::compact::{CliOutput, TOOL_NAMES};
 use ba_mcp::McpServer;
+use ba_protocol::BaConfig;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
@@ -231,3 +232,105 @@ fn ba_run_attaches_canonical_temp_sibling_dedups_and_handles_qa_false() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+#[test]
+fn ba_status_wait_forwards_timeout_ms_not_timeout_s() {
+    let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_c = seen.clone();
+    let mut srv = McpServer::new(Box::new(NeverRpc));
+    srv.set_cli_exec(Arc::new(move |args, _stdin, _cwd| {
+        seen_c.lock().unwrap().push(args.to_vec());
+        Ok(CliOutput { exit: 0, stdout: json!({"ok": true}).to_string(), stderr: String::new() })
+    }));
+    let _ = srv.handle_message(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": ba_mcp::DEFAULT_PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}));
+
+    let payload = |seen: &Arc<Mutex<Vec<Vec<String>>>>| -> (String, Value) {
+        let args = seen.lock().unwrap().last().unwrap().clone();
+        let json_pos = args.iter().position(|a| a == "--json").expect("--json flag");
+        assert!(json_pos >= 1, "expected command before --json in {args:?}");
+        (
+            args[json_pos - 1].clone(),
+            serde_json::from_str(&args[json_pos + 1]).unwrap(),
+        )
+    };
+
+    let w = srv.handle_message(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "ba_status", "arguments": {"action": "wait", "job_id": "job-1", "timeout_ms": 2500}}})).unwrap();
+    assert_eq!(w["result"]["isError"], false, "{w}");
+    let (cmd, p) = payload(&seen);
+    assert_eq!(cmd, "job.wait");
+    assert_eq!(p["timeout_ms"], 2500);
+    assert!(p.get("timeout_s").is_none(), "{p}");
+
+    let w = srv.handle_message(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "ba_status", "arguments": {"action": "wait", "job_id": "job-1", "timeout_ms": 0}}})).unwrap();
+    assert_eq!(w["result"]["isError"], false, "{w}");
+    let (cmd, p) = payload(&seen);
+    assert_eq!(cmd, "job.wait");
+    assert_eq!(p["timeout_ms"], 0);
+    assert!(p.get("timeout_s").is_none(), "{p}");
+
+    let w = srv.handle_message(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "ba_status", "arguments": {"action": "wait", "job_id": "job-1"}}})).unwrap();
+    assert_eq!(w["result"]["isError"], false, "{w}");
+    let (cmd, p) = payload(&seen);
+    assert_eq!(cmd, "job.wait");
+    assert!(p.get("timeout_ms").is_none(), "{p}");
+    assert!(p.get("timeout_s").is_none(), "{p}");
+
+    let c = srv.handle_message(json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "ba_status", "arguments": {"action": "cancel", "job_id": "job-1", "timeout_ms": 2500}}})).unwrap();
+    assert_eq!(c["result"]["isError"], false, "{c}");
+    let (cmd, p) = payload(&seen);
+    assert_eq!(cmd, "job.cancel");
+    assert!(p.get("timeout_ms").is_none(), "{p}");
+    assert!(p.get("timeout_s").is_none(), "{p}");
+}
+
+#[test]
+fn compact_tools_list_includes_edit_and_honors_output_schema_toggle() {
+    let dir = std::env::temp_dir().join(format!("ba-mcp-edit-list-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut srv = McpServer::new(Box::new(NeverRpc));
+    srv.enable_edit(dir.clone());
+    let _ = srv.handle_message(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": ba_mcp::DEFAULT_PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}));
+
+    let list = srv.handle_message(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})).unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["ba_run", "ba_call", "ba_guide", "ba_status", "edit"]);
+    let edit = tools.iter().find(|t| t["name"] == "edit").unwrap();
+    assert!(edit.get("outputSchema").is_some(), "{edit}");
+
+    srv.set_output_schema(false);
+    let list = srv.handle_message(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})).unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let edit = tools.iter().find(|t| t["name"] == "edit").unwrap();
+    assert!(edit.get("outputSchema").is_none(), "{edit}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compact_tools_list_includes_task_tools_without_duplicates() {
+    let root = std::env::temp_dir().join(format!("ba-mcp-task-list-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mut srv = McpServer::new(Box::new(NeverRpc));
+    srv.enable_tasks(root.clone(), BaConfig::default());
+    let _ = srv.handle_message(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": ba_mcp::DEFAULT_PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}));
+
+    let list = srv.handle_message(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})).unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["ba_run", "ba_call", "ba_guide", "ba_status", "task", "put", "wait", "status"]);
+
+    srv.enable_edit(root.clone());
+    let list = srv.handle_message(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})).unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["ba_run", "ba_call", "ba_guide", "ba_status", "task", "put", "wait", "status", "edit"]);
+    let sorted: std::collections::BTreeSet<&str> = names.iter().copied().collect();
+    assert_eq!(sorted.len(), names.len(), "duplicate tool names: {names:?}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+

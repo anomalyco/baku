@@ -431,8 +431,8 @@ pub const CAP_BMOT_CHUNKS: u32 = 0x04
 pub const CAP_BSG1_SLABS: u32 = 0x08
 pub const BKU2_ALL_CAPS: u32 = 0x0f
 pub const BKU2_INLINE_LIMIT: u32 = 32768
-pub const BKU2_INITIAL_CREDIT: u64 = 67108864
-pub const BKU2_CREDIT_REFILL: u64 = 16777216
+pub const BKU2_INITIAL_CREDIT: u64 = 16777216
+pub const BKU2_CREDIT_REFILL: u64 = 4194304
 pub const BKU2_CHUNK_HDR: u64 = 12
 pub const BKU2_MAX_CHUNK_SEND: u64 = 65536
 pub const BKU2_MAX_FRAME_LEN: u64 = 138412032
@@ -476,8 +476,10 @@ pub const BLOB_ENC_QOI: u8 = 1
 
 pub const EPHEM_LIVE_BONE_POSE: u8 = 1
 pub const EPHEM_CYCLES_PROGRESSIVE: u8 = 2
-pub const EPHEM_EXT_STATE: u8 = 3
-pub const EPHEM_EXT_OVERLAY: u8 = 4
+pub const EPHEM_FARM_WATCH_DELTA: u8 = 3
+pub const EPHEM_LOG_TAIL: u8 = 4
+pub const EPHEM_EXT_STATE: u8 = 5
+pub const EPHEM_EXT_OVERLAY: u8 = 6
 
 pub const RASTER_FMT_RAW_RGBA8: u8 = 0
 pub const RASTER_FMT_QOI: u8 = 1

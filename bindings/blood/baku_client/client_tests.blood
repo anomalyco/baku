@@ -627,7 +627,7 @@ test "BKU2 ext v2 frames (TOPIC_EXT_STATE, EPHEM_EXT_STATE, EPHEM_EXT_OVERLAY, A
         let _ = srv.queue_frame(FRAME_HELLO, PRIO_CRITICAL, 0, hello_b.view_of())
 
         // Client sends ACT_EXT_V2_LIST (19), ACT_EXT_PANEL_V2 (17), ACT_EXT_STATE_SET (15),
-        // EPHEM_EXT_STATE (3), and EPHEM_EXT_OVERLAY (4)
+        // EPHEM_EXT_STATE (5), and EPHEM_EXT_OVERLAY (6)
         let (seq_list, _) = cl.request_ext_v2_list(mut perf, 1200)
         let (seq_panel, _) = cl.request_ext_panel_v2("panel.main", "ActorA", mut perf, 1210)
         let slot_data: Vec<u8> = [10u8, 20u8, 30u8, 40u8]
@@ -642,8 +642,21 @@ test "BKU2 ext v2 frames (TOPIC_EXT_STATE, EPHEM_EXT_STATE, EPHEM_EXT_OVERLAY, A
         srv_frames.clear()
         assert srv.pump_rx(mut srv_frames, 1300)
         assert srv_frames.len() == 5
+        let eph_seen = 0u32
+        for fr in srv_frames {
+            if fr.frame_kind == FRAME_EPHEMERAL {
+                let .Some(eph) = decode_bku2_ephemeral(fr.payload.view_of()) else { assert false; return }
+                if eph_seen == 0u32 {
+                    assert eph.kind == 5u8
+                } else {
+                    assert eph.kind == 6u8
+                }
+                eph_seen += 1u32
+            }
+        }
+        assert eph_seen == 2u32
 
-        // Server pushes TOPIC_EXT_STATE (9), EPHEM_EXT_STATE (3), EPHEM_EXT_OVERLAY (4), and replies to actions
+        // Server pushes TOPIC_EXT_STATE (9), EPHEM_EXT_STATE (5), EPHEM_EXT_OVERLAY (6), and replies to actions
         let h32 = [0u8; 32]
         let dig = std.hash.blake3(slot_data.view_of())
         for k in 0..32u64 { h32[k] = dig[k] }
@@ -684,6 +697,89 @@ test "BKU2 ext v2 frames (TOPIC_EXT_STATE, EPHEM_EXT_STATE, EPHEM_EXT_OVERLAY, A
         assert got_sync && got_list && got_panel && got_set
         let .Ok(cached) = try cl.ext_states.get(ext_state_key("ActorA", "state.v2")) else { assert false; return }
         assert cached.len() == 4 && cached[0] == 99
+
+        cl.close()
+        srv.close()
+    }
+}
+
+test "BKU2 wire constants match protocol v2 (credit and ephemeral kinds)" {
+    provide { SceneSocket, std.sys.Host } {
+        assert BKU2_INITIAL_CREDIT == 16777216u64
+        assert BKU2_CREDIT_REFILL > 0u64 && BKU2_CREDIT_REFILL < BKU2_INITIAL_CREDIT
+        assert EPHEM_LIVE_BONE_POSE == 1u8
+        assert EPHEM_CYCLES_PROGRESSIVE == 2u8
+        assert EPHEM_FARM_WATCH_DELTA == 3u8
+        assert EPHEM_LOG_TAIL == 4u8
+        assert EPHEM_EXT_STATE == 5u8
+        assert EPHEM_EXT_OVERLAY == 6u8
+
+        let pair = [-1i32, -1i32]
+        assert SceneSocket.socketpair_unix(mut pair) == 1
+        let cl = Bku2Client {}
+        let srv = Bku2Conn {}
+        let perf = PerfRing {}
+        cl.direct.attach_fd(pair[0], [], [], 1000)
+        cl.active = true
+        srv.raw = pair[1]
+        assert cl.direct.flush_tx()
+
+        // Client HELLO advertises the 16 MiB default credit at payload offset 44
+        let srv_frames: Vec<Bku2RawFrame> = []
+        assert srv.pump_rx(mut srv_frames, 1100)
+        assert srv_frames.len() == 1 && srv_frames[0].frame_kind == FRAME_HELLO
+        let hello_payload = srv_frames[0].payload.view_of()
+        assert std.bytes.load_u64_le(hello_payload, 44) == 16777216u64
+        let .Some(client_hello) = decode_bku2_hello(hello_payload) else { assert false; return }
+        assert client_hello.credit_bytes == 16777216u64
+
+        let hello_b = encode_bku2_hello(Bku2Hello {
+            proto: BKU2_PROTO, schema_hash: bku2_schema_bytes(),
+            caps: BKU2_ALL_CAPS, inline_limit: BKU2_INLINE_LIMIT, credit_bytes: 16777216u64,
+        })
+        srv.tx.push_str("BKU2")
+        let _ = srv.queue_frame(FRAME_HELLO, PRIO_CRITICAL, 0, hello_b.view_of())
+        let .Some(ext_state_meta) = encode_ephem_ext_state_meta("ActorA", "state.v2") else { assert false; return }
+        let .Some(ext_overlay_meta) = encode_ephem_ext_overlay_meta("ov.main", "ActorA") else { assert false; return }
+        let .Some(bve_b) = encode_bve1(Bve1Event {
+            phase: BVE1_PHASE_START, hit_id: 7, pos: [1.0f32, 2.0, 3.0], delta: [0.0f32; 3], frame: 1.0,
+        }) else { assert false; return }
+
+        let .Some(log_bve_b) = encode_bve1(Bve1Event {
+            phase: BVE1_PHASE_START, hit_id: 99, pos: [0.0f32; 3], delta: [0.0f32; 3], frame: 2.0,
+        }) else { assert false; return }
+
+        // Raw kinds 3 (FarmWatchDelta) and 4 (LogTail) must not decode as ExtState/ExtOverlay
+        let farm_wire = encode_bku2_ephemeral_inline(TOPIC_FARM_WATCH, 0, 1, 0, 10, 3u8, ext_state_meta.view_of(), [1u8, 2u8])
+        let log_wire = encode_bku2_ephemeral_inline(TOPIC_LOGS, 0, 2, 0, 11, 4u8, ext_overlay_meta.view_of(), log_bve_b.view_of())
+        let state_wire = encode_bku2_ephemeral_inline(TOPIC_EXT_STATE, 0x65787374u32, 3, 0, 12, 5u8, ext_state_meta.view_of(), [5u8, 6u8, 7u8, 8u8])
+        let overlay_wire = encode_bku2_ephemeral_inline(TOPIC_STUDIO_OVERLAY, 0x65786f76u32, 4, 0, 13, 6u8, ext_overlay_meta.view_of(), bve_b.view_of())
+        let _ = srv.queue_frame(FRAME_EPHEMERAL, PRIO_CRITICAL, 0, farm_wire.view_of())
+        let _ = srv.queue_frame(FRAME_EPHEMERAL, PRIO_CRITICAL, 0, log_wire.view_of())
+        let _ = srv.queue_frame(FRAME_EPHEMERAL, PRIO_CRITICAL, 0, state_wire.view_of())
+        let _ = srv.queue_frame(FRAME_EPHEMERAL, PRIO_CRITICAL, 0, overlay_wire.view_of())
+        assert srv.flush_tx()
+
+        let events: Vec<Bku2Event> = []
+        assert cl.poll_events(false, mut events, mut perf, 1200)
+        let state_count = 0u32
+        let overlay_count = 0u32
+        let unexpected = 0u32
+        for ev in events {
+            match ev {
+                .Welcomed => ()
+                .ExtStateEphemeral { entity, slot_id, bytes } => {
+                    assert entity == "ActorA" && slot_id == "state.v2" && bytes.len() == 4 && bytes[0] == 5
+                    state_count += 1u32
+                }
+                .ExtOverlayEphemeral { overlay_id, entity, event } => {
+                    assert overlay_id == "ov.main" && entity == "ActorA" && event.hit_id == 7
+                    overlay_count += 1u32
+                }
+                _ => { unexpected += 1u32 }
+            }
+        }
+        assert state_count == 1u32 && overlay_count == 1u32 && unexpected == 0u32
 
         cl.close()
         srv.close()

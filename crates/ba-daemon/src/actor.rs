@@ -545,7 +545,7 @@ impl Actor {
             }
             std::thread::sleep(step_sleep);
             if let Some(scope) = cmd_jobs::current_scope() {
-                scope.record_progress(step, total, step as f32 / total as f32, "step");
+                scope.record_frame_stage(step, step, total, step as f32 / total as f32, "step");
             }
         }
         Ok(json!({
