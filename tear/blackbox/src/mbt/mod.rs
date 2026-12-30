@@ -19,19 +19,31 @@ mod t05_blood_run;
 #[cfg(unix)]
 mod t06_scene_graph;
 #[cfg(unix)]
+mod t06_transforms_deep;
+#[cfg(unix)]
 mod t07_mesh_geometry;
+#[cfg(unix)]
+mod t07_modifiers_deep;
 #[cfg(unix)]
 mod t08_animation_rigs;
 #[cfg(unix)]
+mod t08_rig_ik_deep;
+#[cfg(unix)]
 mod t09_materials_shaders;
 #[cfg(unix)]
+mod t09_shader_graph_deep;
+#[cfg(unix)]
 mod t10_linked_libraries;
+#[cfg(unix)]
+mod t10_masters_deep;
 #[cfg(unix)]
 mod t11_lookdev_cameras;
 #[cfg(unix)]
 mod t12_rendering;
 #[cfg(unix)]
 mod t13_import_export;
+#[cfg(unix)]
+mod t13_roundtrip_deep;
 #[cfg(unix)]
 mod t14_video_audio_edit;
 #[cfg(unix)]
@@ -68,13 +80,19 @@ pub fn tests() -> Vec<Box<dyn ErasedTest>> {
         out.extend(t04_snapshots_mvcc::tests());
         out.extend(t05_blood_run::tests());
         out.extend(t06_scene_graph::tests());
+        out.extend(t06_transforms_deep::tests());
         out.extend(t07_mesh_geometry::tests());
+        out.extend(t07_modifiers_deep::tests());
         out.extend(t08_animation_rigs::tests());
+        out.extend(t08_rig_ik_deep::tests());
         out.extend(t09_materials_shaders::tests());
+        out.extend(t09_shader_graph_deep::tests());
         out.extend(t10_linked_libraries::tests());
+        out.extend(t10_masters_deep::tests());
         out.extend(t11_lookdev_cameras::tests());
         out.extend(t12_rendering::tests());
         out.extend(t13_import_export::tests());
+        out.extend(t13_roundtrip_deep::tests());
         out.extend(t14_video_audio_edit::tests());
         out.extend(t15_physics_rigid::tests());
         out.extend(t16_physics_fluid::tests());
