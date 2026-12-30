@@ -154,6 +154,7 @@ pub fn persist_sim_sources_for_save(
 pub struct BloodRenderer {
     store: SceneStore,
     live: Option<LiveRenderer>,
+    shader_limits: ba_core::shader_limits::Ledger,
 }
 
 struct BloodBakeHost {
@@ -178,6 +179,7 @@ impl Default for BloodRenderer {
         Self {
             store: SceneStore::new(snap),
             live: None,
+            shader_limits: Default::default(),
         }
     }
 }
@@ -223,7 +225,7 @@ impl BloodRenderer {
             self.live = Some(LiveRenderer::start_idle(&self.store, cfg)?);
         }
         let request_id = self.live.as_ref().unwrap().submit_render_with_linear(
-            snapshot,
+            Arc::clone(&snapshot),
             width,
             height,
             vec![target],
@@ -256,7 +258,12 @@ impl BloodRenderer {
             }
         };
         match result {
-            Ok(frame) => Ok(frame),
+            Ok(frame) => {
+                if let Some(live) = &self.live {
+                    self.shader_limits.observe(live, &snapshot);
+                }
+                Ok(frame)
+            }
             Err(err) => {
                 let cancelled = err.to_string() == "The render was cancelled";
                 if self.live.as_ref().is_some_and(LiveRenderer::is_closed) || !cancelled {
@@ -1086,6 +1093,7 @@ struct ProgramRunOutput {
     previews: Vec<String>,
     qa: Value,
     stdout: String,
+    warnings: Vec<String>,
 }
 
 /// Execute `BKU1` `0x1b` `ProgramRun` on the actor thread without JSON on the wire.
@@ -1245,6 +1253,9 @@ pub fn handle_with_runtime(
     if !out.stdout.is_empty() {
         res["stdout"] = json!(out.stdout);
     }
+    if !out.warnings.is_empty() {
+        res["warnings"] = json!(out.warnings);
+    }
     Ok(res)
 }
 
@@ -1262,6 +1273,11 @@ fn run_inner(
     }
     super::session::work_started();
     let _clock_guard = WorkClockGuard;
+    // A failed run can leave warnings nobody took.
+    ctx.state
+        .blood_renderer
+        .shader_limits
+        .take_warnings(Default::default);
 
     let ProgramRunInput {
         source,
@@ -1967,6 +1983,12 @@ fn run_inner(
         Value::Null
     };
     let worker_pid = ctx.state.blood_renderer.worker_pid();
+    let engine = &*ctx.engine;
+    let warnings = ctx
+        .state
+        .blood_renderer
+        .shader_limits
+        .take_warnings(|| engine.material_names());
     let previews = collect_previews(&artifacts);
     let round2 = |v: f64| (v * 100.0).round() / 100.0;
 
@@ -1981,6 +2003,7 @@ fn run_inner(
         previews,
         qa,
         stdout: outcome.stdout,
+        warnings,
     })
 }
 

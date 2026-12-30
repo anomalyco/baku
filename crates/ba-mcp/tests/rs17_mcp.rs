@@ -1891,6 +1891,13 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
                 assert_eq!(value["enum"], json!(["default", "strict", "off"]));
                 continue;
             }
+            if matches!(spec.name.as_str(), "render.frame" | "render.sequence") && key == "denoise"
+            {
+                assert!(props.get(&key).is_none());
+                assert_ne!(schema["additionalProperties"], false);
+                assert_eq!(value["type"], "boolean");
+                continue;
+            }
             if JOB_OPTION_KEYS.contains(&key.as_str()) {
                 continue;
             }

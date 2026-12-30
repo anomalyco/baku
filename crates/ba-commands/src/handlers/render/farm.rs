@@ -876,6 +876,13 @@ impl RenderLane for FarmLane<'_> {
     }
 }
 
+/// A farm worker's Cycles log stays on that machine; this one holds the same shaders.
+fn note_remote_shader_limits(eng: &NativeEngine) {
+    if let Ok(worker) = super::discover_cycles_worker() {
+        super::render_console::note_warnings(&eng.remote_shader_limit_warnings(&worker));
+    }
+}
+
 /// Per-invocation receipt: never infer a job's reason from a shared broker snapshot.
 #[derive(Default)]
 pub(crate) struct Report {
@@ -1268,6 +1275,9 @@ impl SequenceFarm {
             Outcome::Local(_) => unreachable!("handled by DispatchResult::Local"),
         }
         self.rendered_here |= completed.rendered_here;
+        if !is_remote {
+            note_remote_shader_limits(eng);
+        }
         self.batch = Some(Batch {
             stage: completed.stage,
             frames: missing,
@@ -3081,6 +3091,7 @@ pub(crate) fn run_sheet(
         }
         Outcome::Local(_) => unreachable!("handled by DispatchResult::Local"),
     }
+    note_remote_shader_limits(ctx.engine);
     let mut images = Vec::with_capacity(frames.len());
     for (ordinal, frame) in frames.iter().enumerate() {
         let path = completed.stage.path().join(format!("{ordinal:010}.png"));

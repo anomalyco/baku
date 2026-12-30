@@ -30,6 +30,70 @@ fn has_blood() -> bool {
 }
 
 #[test]
+fn ba_run_reports_a_material_over_the_cycles_closure_limit() {
+    let ba = PathBuf::from(env!("CARGO_BIN_EXE_ba"));
+    let Some(daemon) = daemon_bin(&ba) else {
+        eprintln!("skipping: ba-daemon binary not built beside ba");
+        return;
+    };
+    if !has_blood() || ba_core::cycles_live::discover_worker(&[]).is_err() {
+        eprintln!("skipping: blood compiler or ba-cycles-worker not found");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let rt = tmp.path().join("rt");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&rt).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(
+        work.join("layers.blood"),
+        r#"use baku;
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.8, 0.8, 0.8)?
+    let g = s.graph("LayeredRust")?
+    let a = g.mix_shader(0.5)?.input("closure1", g.principled()?, "BSDF")?.input("closure2", g.principled()?, "BSDF")?
+    let b = g.mix_shader(0.5)?.input("closure1", a, "closure")?.input("closure2", g.principled()?, "BSDF")?
+    let c = g.mix_shader(0.5)?.input("closure1", b, "closure")?.input("closure2", g.principled()?, "BSDF")?
+    let d = g.mix_shader(0.5)?.input("closure1", c, "closure")?.input("closure2", g.principled()?, "BSDF")?
+    let e = g.mix_shader(0.5)?.input("closure1", d, "closure")?.input("closure2", g.principled()?, "BSDF")?
+    let _ = g.output("surface", e, "closure")?
+    let _ = s.box("Crate", 1.0, 1.0, 1.0)?.mat(g.mat)?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "Main",
+        camera: baku.camera(35.0).at(0.0, -4.0, 1.0).look_at(0.0, 0.0, 0.0),
+    })?
+}
+"#,
+    )
+    .unwrap();
+    let out = Command::new(&ba)
+        .current_dir(&work)
+        .env("BAKU_RUNTIME_DIR", &rt)
+        .env("BAKU_DAEMON_BIN", &daemon)
+        .env("BA_OFFLINE", "1")
+        .args(["run", "layers.blood", "--device", "CPU", "--size", "64x64"])
+        .args(["--spp", "1", "--render", "layers.png"])
+        .output()
+        .expect("spawn ba run");
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let warnings = result["warnings"].as_array().expect("warnings");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let text = warnings[0].as_str().unwrap();
+    assert!(
+        text.starts_with("Material 'LayeredRust'") && text.contains("72 > 64 closures"),
+        "{text}"
+    );
+    assert!(work.join("layers.png").is_file());
+}
+
+#[test]
 fn ba_run_stdin_mutates_warm_session_in_place_with_workbench() {
     let ba = PathBuf::from(env!("CARGO_BIN_EXE_ba"));
     let Some(daemon) = daemon_bin(&ba) else {

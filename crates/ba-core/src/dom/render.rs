@@ -1153,6 +1153,7 @@ impl NativeEngine {
         if !compatible {
             self.renderer = Some(LiveRenderer::start_idle(&self.store, config.clone())?);
         }
+        let rendered = Arc::clone(&snapshot);
         let request_id = self.renderer.as_ref().unwrap().submit_render_with_linear(
             snapshot,
             config.width,
@@ -1189,7 +1190,12 @@ impl NativeEngine {
             }
         };
         match result {
-            Ok(frame) => Ok(frame),
+            Ok(frame) => {
+                if let Some(live) = &self.renderer {
+                    self.shader_limits().observe(live, &rendered);
+                }
+                Ok(frame)
+            }
             Err(error) => {
                 let cancelled_error = error.message == "The render was cancelled";
                 if self.renderer.as_ref().is_some_and(LiveRenderer::is_closed) || !cancelled_error {
@@ -1272,7 +1278,31 @@ impl NativeEngine {
                 stderr.trim()
             )));
         }
+        self.shader_limits()
+            .observe_stderr(&output.stderr, &snapshot, worker);
         Ok(std::fs::read(&out_exr)?)
+    }
+
+    fn shader_limits(&self) -> std::sync::MutexGuard<'_, crate::shader_limits::Ledger> {
+        self.shader_limits.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Warnings for materials over a fixed Cycles shader limit in the renders since the last
+    /// call (see [`crate::shader_limits`]).
+    pub fn take_shader_limit_warnings(&self) -> Vec<String> {
+        self.shader_limits().take_warnings(|| self.material_names())
+    }
+
+    /// The same for the current scene when another machine renders it.
+    pub fn remote_shader_limit_warnings(&self, worker: &std::path::Path) -> Vec<String> {
+        self.shader_limits().check(&self.snapshot(), worker);
+        self.take_shader_limit_warnings()
+    }
+
+    /// Material names by their ID in [`Self::snapshot`].
+    pub fn material_names(&self) -> HashMap<ba_scene_graph::Id, String> {
+        let evaluated = self.doc.evaluated.iter().flat_map(|s| s.material_names());
+        self.doc.file.material_names().chain(evaluated).collect()
     }
 
     pub fn render_cycles_output_cancellable(

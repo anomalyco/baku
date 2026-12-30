@@ -122,6 +122,11 @@ fn extend_engine_warnings(engine: &NativeEngine, warnings: &mut Vec<String>) {
     }
 }
 
+/// Report materials the last Cycles render found over an upstream shader limit.
+fn note_shader_limits(eng: &NativeEngine) {
+    render_console::note_warnings(&eng.take_shader_limit_warnings());
+}
+
 /// The worker or shim returns the device message, "Error: ...\n", or
 /// `LiveRenderer`'s "live Cycles worker: ..." prefix. Do not match substrings:
 /// a second report may be a permanent error.
@@ -1830,6 +1835,7 @@ fn native_render_one_with(
         let res = eng
             .render_cycles_output_cancellable(config, CYCLES_RENDER_TIMEOUT, cancel_check, |_| {})
             .map_err(render_err);
+        note_shader_limits(eng);
         if res.is_ok() && backend != "CPU" {
             KERNELS_READY.store(true, Ordering::Release);
         }
@@ -1848,11 +1854,11 @@ fn native_render_one_with(
                             crop_rect,
                             &mut comp_passes,
                         ) {
-                            render_console::note_compositor_warnings(&[err]);
+                            render_console::note_warnings(&[err]);
                         }
                     }
                     Err(err) => {
-                        render_console::note_compositor_warnings(&[format!(
+                        render_console::note_warnings(&[format!(
                             "Compositor AOV pass render failed: {err}"
                         )]);
                     }
@@ -1879,7 +1885,7 @@ fn native_render_one_with(
                 &display_view,
                 bloom::is_active(),
             );
-            render_console::note_compositor_warnings(&warnings);
+            render_console::note_warnings(&warnings);
             comp_tonemapped = replaced && !bloom::is_active();
         }
         if bloom::is_active() {
@@ -2654,6 +2660,7 @@ pub(super) fn render_cycles_exr_single_pass(
         let _ = eng.restore(&cp);
     }
     let aov_bytes = aov_res?;
+    note_shader_limits(eng);
     if backend != "CPU" {
         KERNELS_READY.store(true, Ordering::Release);
     }
@@ -2736,6 +2743,7 @@ pub(super) fn collect_extra_exr_passes(
     let aov_bytes = eng
         .render_cycles_aov_exr(&worker, w, h, spp, &backend, denoise, &aov_names)
         .map_err(render_err)?;
+    note_shader_limits(eng);
     let (_, extra) = decode_cycles_aov_exr(
         &aov_bytes,
         w,
@@ -3085,6 +3093,7 @@ fn render_sequence_run_with(
                         },
                     )
                     .map_err(render_err)?;
+                note_shader_limits(eng);
                 if backend != "CPU" {
                     KERNELS_READY.store(true, Ordering::Release);
                 }

@@ -352,6 +352,10 @@ fn pack_remote_scene_inner(
         ba_ffi::actor::required_extensions(ctx.engine)
     };
     let mut warnings = crate::render_export::metal_texture_warnings(ctx.engine);
+    // The submitter never has this scene's materials, so check them here.
+    if let Ok(worker) = ba_core::cycles_live::discover_worker(&[]) {
+        warnings.extend(ctx.engine.remote_shader_limit_warnings(&worker));
+    }
     let scratch = ctx.state.scratch_dir.clone();
     let bundle = crate::render_export::fluids::Bundle::capture_reporting_with_actors_compressed(
         ctx.engine,
