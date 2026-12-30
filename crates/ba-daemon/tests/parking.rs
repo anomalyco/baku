@@ -1406,3 +1406,77 @@ fn idle_park_and_resume_preserves_bsnow_for_render() {
         "resumed frame 1 must bind distinct half-covered snow: f0={luma_f0:.2}, f1={luma_f1:.2}, bare={luma_bare:.2}"
     );
 }
+
+/// A linked scene wakes as it was parked, and still refuses to render once its library was
+/// edited in between: the wake must not take the edited file for the one the session read.
+#[test]
+fn idle_park_and_resume_keeps_linked_libraries() {
+    use ba_core::dom::{Kind, NativeEngine, ResetSpec};
+
+    let tmp = Tmp::new("linked-park");
+    let root = tmp.0.canonicalize().unwrap();
+    let bytes = ResetSpec {
+        factory: true,
+        ..Default::default()
+    }
+    .encode()
+    .unwrap();
+    let mut engine = NativeEngine::from_bytes(&bytes).unwrap();
+    let (master, shot) = (root.join("master.blend"), root.join("shot.blend"));
+    engine.file_save_exact(&shot).unwrap();
+    // An action holds arrays of pointers, which the digest hashes as they are.
+    let cube = engine.find(Kind::Object, "Cube").unwrap();
+    engine
+        .keyframe_insert(cube, "location", -1, Some(1.0))
+        .unwrap();
+    engine.file_save_exact(&master).unwrap();
+    drop(engine);
+
+    let manager = manager_with(&root, false, 1, IDLE, 4 * GIB);
+    let _cleanup = Cleanup(manager.clone());
+    let name = NAMES[0];
+    let digest = |client: &SessionClient| {
+        call(client, "session.info", json!({"digest": true}))["digest"].clone()
+    };
+    let render = |client: &SessionClient, file: &str| {
+        client.call(
+            "render.frame",
+            json!({
+                "preset": "workbench",
+                "width": 64,
+                "height": 64,
+                "attach": "none",
+                "path": root.join(file),
+            }),
+        )
+    };
+
+    let client = open(&manager, name);
+    call(&client, "session.open", json!({"path": shot}));
+    call(
+        &client,
+        "asset.load",
+        json!({
+            "path": master,
+            "link": true,
+            "override": true,
+            "datablocks": {"objects": ["Cube"]},
+        }),
+    );
+    let parked = digest(&client);
+    render(&client, "live.png").expect("render before the park");
+    wait_until_parked(&manager, name);
+
+    let resumed = open(&manager, name);
+    assert_eq!(digest(&resumed), parked);
+    render(&resumed, "woken.png").expect("render after the wake");
+    wait_until_parked(&manager, name);
+
+    let mut edited = std::fs::read(&master).unwrap();
+    edited.push(0);
+    std::fs::write(&master, edited).unwrap();
+    let resumed = open(&manager, name);
+    assert_eq!(digest(&resumed), parked);
+    let error = render(&resumed, "stale.png").unwrap_err().to_string();
+    assert!(error.contains("linked library changed"), "{error}");
+}

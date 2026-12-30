@@ -909,7 +909,7 @@ fn serve_in_runtime(
         }
         ba_commands::checkpoint::restore(dir, meta, &mut engine, &mut state)
             .and_then(|()| queue.restore(&meta["job_history"]))
-            .and_then(|()| state.inputs.rebase(&engine).map_err(|e| e.message))
+            .and_then(|()| state.inputs.imported(&engine).map_err(|e| e.message))
             .map_err(retained)?;
     }
     boot::enter(Stage::Socket);

@@ -3401,7 +3401,7 @@ pub unsafe fn eng_checkpoint(handle: u64, op: u32, args_bin: &[u8]) -> Result<Ve
                     .map_err(retained)?;
                 }
                 ba_commands::checkpoint::restore(&dir, &meta, &mut eng.engine, &mut eng.state)
-                    .and_then(|()| eng.state.inputs.rebase(&eng.engine).map_err(|e| e.message))
+                    .and_then(|()| eng.state.inputs.imported(&eng.engine).map_err(|e| e.message))
                     .map_err(retained)?;
                 eng.cached_entities = None;
                 let bjhb = encode_bjhb(&meta["job_history"]).map_err(retained)?;

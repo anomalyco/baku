@@ -28,6 +28,9 @@ use std::time::Instant;
 /// file there, never a path.
 const SCENE_FILE: &str = "scene.blend";
 
+/// Which bytes of its linked libraries the session had read; absent when it links none.
+const LIBRARIES_FILE: &str = "libraries.blrc";
+
 /// Version of the metadata [`save`] returns and [`restore`] reads.
 const FORMAT: u64 = 1;
 
@@ -62,6 +65,7 @@ pub fn save(
         tmp: dir.join(format!(".{SCENE_FILE}.{}.tmp", std::process::id())),
         scene: None,
         snapshots: None,
+        libraries: None,
         #[cfg(feature = "farm")]
         remote_pin: None,
     };
@@ -79,6 +83,8 @@ struct Staged {
     scene: Option<PathBuf>,
     /// The manifest of the snapshot blobs copied beside it.
     snapshots: Option<Value>,
+    /// The linked libraries' receipts, once started.
+    libraries: Option<PathBuf>,
     /// Packed LE pinned remote scene sidecar, once committed.
     #[cfg(feature = "farm")]
     remote_pin: Option<PathBuf>,
@@ -90,6 +96,9 @@ impl Staged {
         let _ = std::fs::remove_file(&self.tmp);
         if let Some(scene) = &self.scene {
             let _ = std::fs::remove_file(scene);
+        }
+        if let Some(libraries) = &self.libraries {
+            let _ = std::fs::remove_file(libraries);
         }
         #[cfg(feature = "farm")]
         if let Some(pin) = &self.remote_pin {
@@ -217,6 +226,17 @@ fn save_into(
     ba_protocol::platform::replace_file(tmp, &scene_file)
         .map_err(|e| format!("checkpoint: could not commit {}: {e}", scene_file.display()))?;
     staged.scene = Some(scene_file);
+    if let Some(bytes) = state
+        .inputs
+        .encode_libraries()
+        .map_err(|e| format!("checkpoint: {e}"))?
+    {
+        let sidecar = staged.libraries.insert(dir.join(LIBRARIES_FILE));
+        std::fs::write(&*sidecar, bytes)
+            .and_then(|()| private(sidecar))
+            .and_then(|()| sync_file(sidecar))
+            .map_err(|e| format!("checkpoint: could not write {}: {e}", sidecar.display()))?;
+    }
     #[cfg(feature = "farm")]
     {
         let sidecar = dir.join("remote_scene.brsp");
@@ -336,6 +356,18 @@ pub fn restore(
         .unwrap_or_default();
     check_build(fields, &engine.version())?;
     check_capability(fields, engine.gpu_enabled())?;
+    let sidecar = dir.join(LIBRARIES_FILE);
+    let inputs = match std::fs::read(&sidecar) {
+        Ok(bytes) => crate::render_inputs::Inputs::from_libraries(&bytes)
+            .map_err(|e| format!("checkpoint: {}: {e}", sidecar.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(e) => {
+            return Err(format!(
+                "checkpoint: could not read {}: {e}",
+                sidecar.display()
+            ));
+        }
+    };
     #[cfg(feature = "farm")]
     let remote_pin = {
         let sidecar = dir.join("remote_scene.brsp");
@@ -400,7 +432,7 @@ pub fn restore(
     state.oracle_cache = None;
     state.shot_tiles = Default::default();
     state.shutdown_requested = false;
-    state.inputs = Default::default();
+    state.inputs = inputs;
     state.dirty = dirty;
     state.loaded_source = loaded_source;
     state.command_count = command_count;
@@ -420,7 +452,9 @@ fn load_scene(
     expected: &Identity,
     engine: &mut NativeEngine,
 ) -> Result<(), String> {
-    engine.file_open_copy(path).map_err(|e| {
+    // The parked bytes are the scene: a library read again from disk would renumber its
+    // datablocks, or bring in edits made to it since the park.
+    engine.file_open_exact(path).map_err(|e| {
         format!(
             "checkpoint: could not open {}: {}; the checkpoint stays, do not edit or discard it",
             path.display(),
@@ -1117,5 +1151,142 @@ mod tests {
         let moved = h.path("moved.blend");
         restore(&park, &with("file", json!(moved)), &mut engine, &mut state).expect("wake");
         assert_eq!(engine.file_path(), moved);
+    }
+
+    /// Linked libraries come back as they were parked, not as their files are now: reading them
+    /// again gives their datablocks new addresses, and edits made since the park.
+    #[test]
+    fn a_parked_scene_with_linked_libraries_wakes_as_it_was() {
+        use ba_blend::{Blend, Compression, linker::Mode, writer};
+        let master = |width: f32| {
+            let mut scene = writer::Scene::default();
+            for i in 0..12 {
+                let name = format!("Pine.{i:03}");
+                scene.materials.push(writer::Shader {
+                    name: name.clone(),
+                    ..Default::default()
+                });
+                scene.meshes.push(writer::MeshObject {
+                    name,
+                    geometry: writer::Geometry {
+                        positions: vec![[0., 0., 0.], [width, 0., 0.], [0., 1., 0.]],
+                        edges: vec![[0, 1], [1, 2], [2, 0]],
+                        face_offsets: vec![0, 3],
+                        corner_verts: vec![0, 1, 2],
+                        material_indices: vec![i],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            }
+            scene.encode(Compression::Raw).unwrap()
+        };
+        let mut h = Harness::factory();
+        let library = h.path("pines.blend");
+        let bytes = master(1.0);
+        std::fs::write(&library, &bytes).unwrap();
+        let source = Blend::parse(&bytes).unwrap();
+        let roots: Vec<u64> = source
+            .ids("OB")
+            .filter(|object| object.id_name().starts_with("Pine."))
+            .map(|object| object.old())
+            .collect();
+        assert_eq!(roots.len(), 12);
+        h.engine
+            .load_ids(&source, &library, &roots, Mode::Override)
+            .expect("link");
+
+        let park = h.dir.path().join("epoch");
+        std::fs::create_dir_all(&park).unwrap();
+        let meta = save(&park, &mut h.engine, &mut h.state).expect("park");
+        let parked = h.engine.document().as_bytes().to_vec();
+        let wake = |when: &str| {
+            let (mut engine, mut state) = fresh_process(h.dir.path(), &h.state.session_id);
+            restore(&park, &meta, &mut engine, &mut state)
+                .unwrap_or_else(|error| panic!("{when}: {error}"));
+            assert!(
+                engine.document().as_bytes() == parked,
+                "{when}: other bytes"
+            );
+            let cameras = read_identity(&engine).unwrap().cameras;
+            assert_eq!(
+                digest_of(engine.document(), &cameras).unwrap(),
+                meta["digest"],
+                "{when}"
+            );
+        };
+        for _ in 0..4 {
+            wake("library unchanged");
+        }
+        std::fs::write(&library, master(2.0)).unwrap();
+        wake("library edited since the park");
+        std::fs::remove_file(&library).unwrap();
+        wake("library gone");
+    }
+
+    /// A library edited while its session is parked must not become the verified one.
+    #[test]
+    fn a_woken_session_refuses_a_library_edited_while_it_was_parked() {
+        use ba_blend::{Blend, Compression, linker::Mode, writer};
+        let mut h = Harness::factory();
+        let library = h.path("master.blend");
+        let bytes = writer::Scene {
+            meshes: vec![writer::MeshObject {
+                name: "Hero".into(),
+                geometry: writer::Geometry {
+                    positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                    edges: vec![[0, 1], [1, 2], [2, 0]],
+                    face_offsets: vec![0, 3],
+                    corner_verts: vec![0, 1, 2],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode(Compression::Raw)
+        .unwrap();
+        std::fs::write(&library, &bytes).unwrap();
+        let source = Blend::parse(&bytes).unwrap();
+        let hero = source
+            .ids("OB")
+            .find(|object| object.id_name() == "Hero")
+            .unwrap()
+            .old();
+        h.engine
+            .load_ids(&source, &library, &[hero], Mode::Override)
+            .expect("link");
+        h.state.inputs.imported(&h.engine).unwrap();
+        h.state.inputs.verify_libraries().expect("just linked");
+        let receipts = h.state.inputs.library_receipts().clone();
+        assert_eq!(receipts.len(), 1);
+
+        let park = h.dir.path().join("epoch");
+        std::fs::create_dir_all(&park).unwrap();
+        let meta = save(&park, &mut h.engine, &mut h.state).expect("park");
+        let wake = || {
+            let (mut engine, mut state) = fresh_process(h.dir.path(), &h.state.session_id);
+            restore(&park, &meta, &mut engine, &mut state).expect("wake");
+            // What the daemon does next.
+            state.inputs.imported(&engine).unwrap();
+            state.inputs.refresh_libraries(&engine).unwrap();
+            state.inputs.clone()
+        };
+        let inputs = wake();
+        assert_eq!(*inputs.library_receipts(), receipts);
+        inputs.verify_libraries().expect("library unchanged");
+
+        let mut edited = bytes.clone();
+        edited.push(0);
+        std::fs::write(&library, edited).unwrap();
+        let error = wake().verify_libraries().unwrap_err();
+        assert!(error.message.contains("changed or missing"), "{error:?}");
+
+        let sidecar = park.join(LIBRARIES_FILE);
+        let whole = std::fs::read(&sidecar).unwrap();
+        std::fs::write(&sidecar, &whole[..whole.len() - 1]).unwrap();
+        let (mut engine, mut state) = fresh_process(h.dir.path(), &h.state.session_id);
+        let error = restore(&park, &meta, &mut engine, &mut state).unwrap_err();
+        assert!(error.contains("truncated library receipts"), "{error}");
     }
 }

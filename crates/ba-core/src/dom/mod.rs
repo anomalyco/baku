@@ -2219,15 +2219,28 @@ impl NativeEngine {
     pub fn file_open_copy(&mut self, path: impl AsRef<Path>) -> Result<i32> {
         self.file_open_copy_with_home(path, None)
     }
+    /// Read back what [`Self::file_save_exact`] wrote. Unlike [`Self::file_open_copy`], linked
+    /// libraries stay as the copy holds them instead of being read again from disk.
+    pub fn file_open_exact(&mut self, path: impl AsRef<Path>) -> Result<i32> {
+        self.open_copy(path.as_ref(), None, false)
+    }
     pub fn file_open_copy_with_home(
         &mut self,
         path: impl AsRef<Path>,
         document_path: Option<&Path>,
     ) -> Result<i32> {
+        self.open_copy(path.as_ref(), document_path, true)
+    }
+    fn open_copy(
+        &mut self,
+        path: &Path,
+        document_path: Option<&Path>,
+        reload_libraries: bool,
+    ) -> Result<i32> {
         // Parse once, transferring ownership of uncompressed file bytes
         // straight into `Blend` so reading `GLOB.filename` never duplicates or
         // re-parses the `.blend` stream.
-        let (authored, original) = read_and_parse_blend(path.as_ref())?;
+        let (authored, original) = read_and_parse_blend(path)?;
         // Prefer the authoring session's live document path (for resolving //
         // relative caches/textures when a .blend was moved between directories
         // or machines), falling back to self.doc.path or GLOB.filename.
@@ -2240,12 +2253,16 @@ impl NativeEngine {
         {
             home = PathBuf::from(global.string("filename"));
         }
-        let reload_base = if home.as_os_str().is_empty() {
-            path.as_ref()
+        let (authored, original) = if reload_libraries {
+            let reload_base = if home.as_os_str().is_empty() {
+                path
+            } else {
+                home.as_path()
+            };
+            reload_linked_libraries(authored, original, reload_base)?
         } else {
-            home.as_path()
+            (authored, original)
         };
-        let (authored, original) = reload_linked_libraries(authored, original, reload_base)?;
         let doc = Document::from_parsed_blend(
             authored,
             original,
