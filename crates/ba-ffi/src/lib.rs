@@ -1198,7 +1198,9 @@ pub unsafe extern "C" fn ba_render_bsg1_with_options(
         // Arguments are judged before the search: a missing worker never
         // hides an invalid call.
         let worker = worker::resolve(worker)?;
-        let result = Command::new(worker).args(args).output().map_err(io)?;
+        let mut command = Command::new(worker);
+        ba_protocol::platform::suppress_console_window(&mut command);
+        let result = command.args(args).output().map_err(io)?;
         if !result.status.success() {
             return Err(engine(format!(
                 "worker {}: {}",

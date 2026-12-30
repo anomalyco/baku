@@ -1857,7 +1857,9 @@ fn probe_worker_for_device(
             "Unsupported Cycles compute device '{requested}'"
         )));
     }
-    let version_out = Command::new(worker)
+    let mut version_cmd = Command::new(worker);
+    ba_protocol::platform::suppress_console_window(&mut version_cmd);
+    let version_out = version_cmd
         .args(["--version", "--features"])
         .env_remove("LD_LIBRARY_PATH")
         .env_remove("DYLD_LIBRARY_PATH")
@@ -1898,7 +1900,9 @@ fn probe_worker_for_device(
     }
     let mut errors = Vec::new();
     for device in candidates {
-        let out = Command::new(worker)
+        let mut probe_cmd = Command::new(worker);
+        ba_protocol::platform::suppress_console_window(&mut probe_cmd);
+        let out = probe_cmd
             .args(["--serve", "stdio", "--device", device])
             .env_remove("LD_LIBRARY_PATH")
             .env_remove("DYLD_LIBRARY_PATH")

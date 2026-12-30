@@ -664,6 +664,7 @@ pub fn bake(binary: &Path, blend: &Path, p: &Value) -> Result<Value> {
         .tempfile_in(parent)?
         .into_temp_path();
     let mut command = Command::new(binary);
+    ba_protocol::platform::suppress_console_window(&mut command);
     command
         .arg("--scene")
         .arg(&input.bsg)

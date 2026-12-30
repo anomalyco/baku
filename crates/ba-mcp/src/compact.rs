@@ -40,6 +40,7 @@ pub fn default_exec() -> CliExec {
     Arc::new(|args, stdin_text, cwd| {
         let exe = std::env::current_exe().map_err(|e| format!("resolve ba binary: {e}"))?;
         let mut cmd = Command::new(exe);
+        ba_protocol::platform::suppress_console_window(&mut cmd);
         cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(dir) = cwd {
             cmd.current_dir(dir);

@@ -313,6 +313,7 @@ fn spawn_lane(
     fs::create_dir_all(&runtime_root)?;
 
     let mut cmd = Command::new(exe);
+    ba_protocol::platform::suppress_console_window(&mut cmd);
     cmd.arg("--remote-run-child")
         .current_dir(&project_root)
         .stdin(Stdio::piped())

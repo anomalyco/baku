@@ -311,7 +311,9 @@ impl WorkerSession {
             "METAL" => "METAL",
             _ => "CPU",
         };
-        let spawned = Command::new(exe)
+        let mut command = Command::new(exe);
+        ba_protocol::platform::suppress_console_window(&mut command);
+        let spawned = command
             .args(["--serve", "stdio", "--device", worker_device])
             .current_dir(scratch.path())
             .env("BA_CYCLES_PRIVATE_SLOTS", "1")

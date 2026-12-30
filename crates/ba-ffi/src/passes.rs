@@ -868,6 +868,7 @@ fn job(
         fs::create_dir_all(parent).map_err(crate::io_at(parent))?;
     }
     let mut command = Command::new(worker::resolve(None)?);
+    ba_protocol::platform::suppress_console_window(&mut command);
     if denoise {
         command.arg("--denoise");
     }

@@ -764,6 +764,7 @@ async fn render(
 /// Only losslessly re-encoded bytes enter the journal and home finishing path.
 pub(super) fn decode(png: &[u8], dimensions: [u32; 2]) -> Result<Vec<u8>> {
     let mut command = Command::new(std::env::current_exe()?);
+    ba_protocol::platform::suppress_console_window(&mut command);
     command
         .arg("--farm-verify")
         .env_clear()

@@ -1492,6 +1492,7 @@ fn compile_blood_source_in(ext_dir: &Path, cache_root: Option<&Path>) -> Result<
         fs::create_dir_all(parent)?;
     }
     let mut cmd = Command::new(&blood);
+    ba_protocol::platform::suppress_console_window(&mut cmd);
     if std::env::var_os("BLOOD_TOOLCHAIN").is_none() {
         cmd.env("BLOOD_TOOLCHAIN", "local");
     }
@@ -3946,6 +3947,7 @@ fn try_git_source(
             .join(format!(".git-{key}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let mut cmd = Command::new("git");
+        ba_protocol::platform::suppress_console_window(&mut cmd);
         cmd.env("GIT_TERMINAL_PROMPT", "0")
             .args(["clone", "--depth", "1"]);
         if commit.is_none()
@@ -3975,13 +3977,17 @@ fn try_git_source(
             return None;
         }
         if let Some(rev) = commit {
-            let fetch = Command::new("git")
+            let mut fetch_cmd = Command::new("git");
+            ba_protocol::platform::suppress_console_window(&mut fetch_cmd);
+            let fetch = fetch_cmd
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .current_dir(&tmp)
                 .args(["fetch", "--depth", "1", "origin", rev])
                 .output();
             let checkout = fetch.ok().filter(|o| o.status.success()).and_then(|_| {
-                Command::new("git")
+                let mut checkout_cmd = Command::new("git");
+                ba_protocol::platform::suppress_console_window(&mut checkout_cmd);
+                checkout_cmd
                     .current_dir(&tmp)
                     .args(["checkout", "FETCH_HEAD"])
                     .output()

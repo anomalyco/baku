@@ -416,6 +416,7 @@ impl CloudBrokerBackend for HomeCloudBackend {
             })?;
             let args = build_lease_args(&session, &selection);
             let mut cmd = Command::new(&ba_bin);
+            platform::suppress_console_window(cmd.as_std_mut());
             cmd.args(&args)
                 .env("BAKU_RUNTIME_DIR", &this.root)
                 .env(&key_env, secret)

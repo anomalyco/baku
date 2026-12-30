@@ -323,7 +323,9 @@ fn binary_stamp(path: &Path) -> (u64, u128) {
 }
 
 fn verify_blood_version(blood_bin: &Path) -> Result<()> {
-    let out = Command::new(blood_bin).arg("--version").output().map_err(|e| {
+    let mut cmd = Command::new(blood_bin);
+    ba_protocol::platform::suppress_console_window(&mut cmd);
+    let out = cmd.arg("--version").output().map_err(|e| {
         BloodToolchainError {
             message: format!("failed to execute '{} --version': {e}", blood_bin.display()),
             fix_hint: blood_version_fix_hint(),
@@ -1230,6 +1232,7 @@ fn compile_or_cached_with_bin_and_modules(
     let tmp_hdr = tmp_build_dir.path().join("plugin.h");
 
     let mut cmd = Command::new(blood_bin);
+    ba_protocol::platform::suppress_console_window(&mut cmd);
     cmd.current_dir(&ws_dir)
         // Line tables let a failed run name the script line.
         .args(["--no-color", "build", "ba_script", "--dev", "--symbols", "--emit", "cdylib"])

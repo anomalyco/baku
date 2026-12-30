@@ -389,6 +389,29 @@ pub fn vendor_of_env(name: &str) -> Option<GpuVendor> {
     name.starts_with("__GL_").then_some(GpuVendor::Nvidia)
 }
 
+/// Windows `CreateProcess` flag that runs a console-subsystem child without
+/// allocating a visible console window (`CREATE_NO_WINDOW`).
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Prevent Windows from opening a visible console window when spawning a
+/// background console-subsystem child (such as `ba-daemon` or
+/// `ba-cycles-worker`) from a detached or GUI parent.
+///
+/// This overwrites any previously set Windows creation flags on `command`, so
+/// callers that also need `CREATE_NEW_PROCESS_GROUP` must pass
+/// `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` directly. No-op off Windows.
+pub fn suppress_console_window(
+    command: &mut std::process::Command,
+) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -569,6 +569,11 @@ fn run_process(payload: &[u8]) -> i32 {
         }
     };
     let mut cmd = Command::new(&argv[0]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
     cmd.args(&argv[1..]);
     if !cwd.is_empty() {
         cmd.current_dir(cwd);
