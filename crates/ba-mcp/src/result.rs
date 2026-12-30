@@ -19,7 +19,7 @@
 //! is unchanged.
 
 use crate::client::{
-    CODE_CONNECTION_ERROR, CODE_DAEMON_ERROR, CODE_PROTOCOL_ERROR, CODE_TIMEOUT, ClientError,
+    CODE_CONNECTION_ERROR, CODE_TIMEOUT, ClientError,
 };
 use crate::image;
 use crate::tools::{DESCRIBE_TOOL, SESSION_TOOL};
@@ -495,73 +495,7 @@ fn error_line(error: &Value) -> String {
     line.replace('\n', " ")
 }
 
-/// Every error code an agent can see, daemon and MCP client codes alike: `{code, meaning,
-/// fix, retryable}` each (`ba describe --errors`, `ba_describe {"errors": true}`). Errors
-/// carry a `fix_hint` more specific than `fix`.
-pub fn error_catalog() -> Value {
-    let mut codes: Vec<Value> = ErrorCode::ALL
-        .iter()
-        .map(|code| {
-            json!({
-                "code": code.as_str(),
-                "meaning": code.meaning(),
-                "fix": code.fix_hint(),
-                "retryable": code.is_retryable(),
-                "exit": exit_code(code.as_str()),
-            })
-        })
-        .collect();
-    for (code, meaning, fix) in [
-        (
-            CODE_CONNECTION_ERROR,
-            "The client cannot reach the session's daemon, or the daemon closed the connection.",
-            "Check session_list for the original session. A mutating call whose connection dropped may have run: inspect the scene before retrying.",
-        ),
-        (
-            CODE_DAEMON_ERROR,
-            "MCP: the session daemon could not be started.",
-            "Read the message and the daemon log; check the Blender library path and config.",
-        ),
-        (
-            "SERVER_BUSY",
-            "The pooled startup or lock wait budget is full.",
-            "Retry after another startup or wait completes.",
-        ),
-        (
-            "SESSION_RESTORE_FAILED",
-            "The parked scene could not be restored safely.",
-            "Check the build and checkpoint files. The checkpoint is retained on restore failure.",
-        ),
-        (
-            "OUTCOME_UNKNOWN",
-            "The request may have run but its result could not be confirmed.",
-            "Check session_info or job_list. Do not repeat a mutation blindly.",
-        ),
-        (
-            CODE_REPLY_TOO_LARGE,
-            "MCP: the call ran, but its reply was over the MCP reply limit and was replaced by this error.",
-            "Return less per call: write large data to a file and return its path, or narrow the request. Check the scene before repeating a change.",
-        ),
-        (
-            CODE_PROTOCOL_ERROR,
-            "MCP: the daemon answered with a malformed response.",
-            "Report it with the command; client and daemon versions may differ.",
-        ),
-    ] {
-        codes.push(
-            json!({"code": code, "meaning": meaning, "fix": fix, "retryable": retryable(code), "exit": exit_code(code)}),
-        );
-    }
-    json!({
-        "errors": codes,
-        "exit_codes": ba_protocol::error::EXIT_CODES
-            .iter()
-            .map(|(code, meaning)| (code.to_string(), json!(meaning)))
-            .collect::<serde_json::Map<String, Value>>(),
-    })
-}
-
-/// The ba CLI's exit status for an error code (`ba describe --errors`): the daemon's codes
+/// The ba CLI's exit status for an error code: the daemon's codes
 /// map themselves ([`ErrorCode::exit_code`]); of the client's own, SESSION_LIMIT is a state
 /// and the rest (connection, daemon start, protocol, client timeout) are failures.
 pub fn exit_code(code: &str) -> i32 {

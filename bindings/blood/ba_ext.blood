@@ -65,7 +65,7 @@ pub fn ext_load(path: str) -> str needs { Baku, BakuExt } fails { BaError } {
     try {
         std.text.from_utf8_slice(buf.view_of())?
     } catch {
-        std.Malformed { .. } => fail BaError { status: BA_ENGINE }
+        std.Malformed { .. } => fail rejected(BA_ENGINE, "engine returned text that is not valid UTF-8")
     }
 }
 
@@ -285,9 +285,8 @@ pub fn Scene.armature_put(s: Scene, object: Obj, bones: [BoneDef]) needs { Baku,
 pub fn Obj.key_bones(o: Obj, layer: str, mode: u32, frames: [f32], bones: [str], quats: [f32], locations: [f32]) needs { Baku, BakuExt } fails { BaError } {
     let n = frames.len
     let m = bones.len
-    if quats.len != n * m * 4u64 || (locations.len != 0u64 && locations.len != n * m * 3u64) {
-        fail BaError { status: BA_INVALID_ARGUMENT }
-    }
+    counted("quats", quats.len, n * m * 4u64, "x, y, z, w for each of ${m} bones at each of ${n} frames")?
+    if locations.len != 0u64 { counted("locations", locations.len, n * m * 3u64, "x, y, z for each of ${m} bones at each of ${n} frames, or [] for none")? }
     let names: Vec<u8> = []
     for b in bones {
         let j = 0u64

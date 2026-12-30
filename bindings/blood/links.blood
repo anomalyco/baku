@@ -131,9 +131,9 @@ pub fn Links.new(
     triangles: [u32],
     face_groups: [u32],
 ) -> Links needs { Baku } fails { BaError } {
-    if nodes.len % 3u64 != 0u64 || body_points.len % 3u64 != 0u64 || triangles.len % 3u64 != 0u64 {
-        fail BaError { status: BA_INVALID_ARGUMENT }
-    }
+    packed("nodes", nodes.len, 3u64, "x, y, z")?
+    packed("body_points", body_points.len, 3u64, "x, y, z")?
+    packed("triangles", triangles.len, 3u64, "triangle")?
     let out: u64 = 0u64
     expect_ok(Baku.links_new(
         nodes, std.ffi.CSize.from_u64(nodes.len / 3u64),
@@ -152,9 +152,8 @@ pub fn Links.new(
 /// Set node positions (`3 * N`) and body origin poses (`7 * B`: `xyz + xyzw`) at rest,
 /// clearing all prior velocity and contact history.
 pub fn Links.pose(l: Links, nodes: [f32], poses: [f32]) needs { Baku } fails { BaError } {
-    if nodes.len % 3u64 != 0u64 || poses.len % 7u64 != 0u64 {
-        fail BaError { status: BA_INVALID_ARGUMENT }
-    }
+    packed("nodes", nodes.len, 3u64, "x, y, z")?
+    packed("poses", poses.len, 7u64, "location xyz + quaternion xyzw")?
     expect_ok(Baku.links_pose(
         l.handle,
         nodes, std.ffi.CSize.from_u64(nodes.len / 3u64),
@@ -165,9 +164,7 @@ pub fn Links.pose(l: Links, nodes: [f32], poses: [f32]) needs { Baku } fails { B
 /// Set body linear (COM) and angular speeds (`6 * B`: `vx,vy,vz, wx,wy,wz`).
 /// Kinematic bodies are skipped.
 pub fn Links.speed(l: Links, speeds: [f32]) needs { Baku } fails { BaError } {
-    if speeds.len % 6u64 != 0u64 {
-        fail BaError { status: BA_INVALID_ARGUMENT }
-    }
+    packed("speeds", speeds.len, 6u64, "linear xyz + angular xyz")?
     expect_ok(Baku.links_speed(
         l.handle,
         speeds, std.ffi.CSize.from_u64(speeds.len / 6u64),
@@ -182,9 +179,8 @@ pub fn Links.pairs(l: Links, pairs: [LinksPair]) needs { Baku } fails { BaError 
 /// Advance one frame (or solve to rest when `cfg.settle != 0`).
 /// `vertices` has `3 * V` floats; `targets` has `12 * T` floats (row-major 3x4).
 pub fn Links.step(l: Links, cfg: LinksStep, vertices: [f32], targets: [f32]) -> LinksStats needs { Baku } fails { BaError } {
-    if vertices.len % 3u64 != 0u64 || targets.len % 12u64 != 0u64 {
-        fail BaError { status: BA_INVALID_ARGUMENT }
-    }
+    packed("vertices", vertices.len, 3u64, "x, y, z")?
+    packed("targets", targets.len, 12u64, "row-major 3x4 matrix")?
     let s: [LinksStep; 1] = [LinksStep { struct_size: 40u32, ..cfg }]
     let stats: [LinksStats; 1] = [LinksStats { struct_size: 32u32 }]
     expect_ok(Baku.links_step(
@@ -200,9 +196,9 @@ pub fn Links.step(l: Links, cfg: LinksStep, vertices: [f32], targets: [f32]) -> 
 /// Read node positions (`3 * N`), node frame quaternions (`4 * N`, `xyzw`), and
 /// body origin poses (`7 * B`, `xyz + xyzw`). Pass an empty slice to skip an output.
 pub fn Links.read(l: Links, mut nodes: [f32], mut node_quats: [f32], mut poses: [f32]) needs { Baku } fails { BaError } {
-    if nodes.len % 3u64 != 0u64 || node_quats.len % 4u64 != 0u64 || poses.len % 7u64 != 0u64 {
-        fail BaError { status: BA_INVALID_ARGUMENT }
-    }
+    packed("nodes", nodes.len, 3u64, "x, y, z")?
+    packed("node_quats", node_quats.len, 4u64, "quaternion xyzw")?
+    packed("poses", poses.len, 7u64, "location xyz + quaternion xyzw")?
     let nc = nodes.len / 3u64
     let qc = node_quats.len / 4u64
     let pc = poses.len / 7u64

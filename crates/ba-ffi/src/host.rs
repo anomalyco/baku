@@ -2096,6 +2096,7 @@ pub unsafe extern "C" fn ba_host_lookup(
 
 pub fn clear_last_error() {
     let _ = ERROR.try_with(|e| e.replace(CString::default()));
+    crate::failure_site::clear();
 }
 
 pub fn last_error_string() -> String {

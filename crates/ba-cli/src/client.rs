@@ -289,7 +289,7 @@ mod tests {
 
     #[test]
     fn a_session_of_another_build_is_named_with_the_way_out() {
-        let error = CliError::new("SCRIPT_ERROR", "Blood script failed with BA_ERROR (100)");
+        let error = CliError::new("SCRIPT_ERROR", "the program was compiled for another Baku build");
         let error = explain_other_build(error, Some("0.7.4 (abc)"), "shot");
         assert!(error.message.contains("session 'shot' runs on Baku build 0.7.4 (abc)"));
         assert!(error.message.contains(crate::output::cli_build()));

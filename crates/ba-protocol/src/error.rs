@@ -34,22 +34,8 @@ pub const EXIT_NOT_FOUND: i32 = 3;
 pub const EXIT_STATE: i32 = 5;
 pub const EXIT_CHECK_FAILED: i32 = 6;
 
-/// Every exit status with its meaning, the one definition `ba guide` and
-/// `ba describe --errors` both print.
-pub const EXIT_CODES: [(i32, &str); 6] = [
-    (0, "ok"),
-    (EXIT_FAILURE, "failure"),
-    (EXIT_USAGE, "usage"),
-    (EXIT_NOT_FOUND, "not found"),
-    (EXIT_STATE, "state or conflict"),
-    (
-        EXIT_CHECK_FAILED,
-        "check failed (the command ran and its result says ok: false)",
-    ),
-];
-
 impl ErrorCode {
-    /// Every code, in declaration order (`ba describe --errors` lists each).
+    /// Every code, in declaration order.
     pub const ALL: [ErrorCode; 14] = [
         Self::AuthError,
         Self::ParseError,
@@ -84,46 +70,6 @@ impl ErrorCode {
             Self::Timeout => "TIMEOUT",
             Self::ScriptError => "SCRIPT_ERROR",
             Self::InternalError => "INTERNAL_ERROR",
-        }
-    }
-
-    /// What the code means, in one line (`ba describe --errors`).
-    pub fn meaning(self) -> &'static str {
-        match self {
-            Self::AuthError => "Missing or invalid session token.",
-            Self::ParseError => {
-                "Malformed request: invalid JSON, a non-object payload or a frame over 32 MiB."
-            }
-            Self::UnknownCommand => "The command (or MCP tool) name is not registered.",
-            Self::ValidationError => {
-                "The params failed the command's schema, or a handler rejected a value."
-            }
-            Self::NotFound => {
-                "A named object, datablock, snapshot, job, RNA path or file does not exist."
-            }
-            Self::InvalidState => {
-                "The scene or session does not allow this now (wrong object type, no camera, failed operator poll, GPU-free session for an EEVEE render)."
-            }
-            Self::DriverUnsafe => {
-                "Blender's native simple-expression evaluator refused the driver's expression \
-                 (it needs Python, or it is not a simple expression): the driver is blocked, \
-                 reports reason \"python_blocked\" in scene.validate, and evaluates to 0."
-            }
-            Self::BlenderError => {
-                "Blender failed while running the command (a native operator error, GPU out of memory)."
-            }
-            Self::JobCancelled => "The job was cancelled.",
-            Self::SessionStopping => {
-                "The session's daemon is shutting down (session.shutdown); the command did not run."
-            }
-            Self::SessionCapacity => {
-                "All GPU resident slots are occupied or the checkpoint budget is exhausted."
-            }
-            Self::Timeout => "The command or job wait passed its deadline.",
-            Self::ScriptError => {
-                "A ba run / program.run program failed with an error no ba command raised (a compile error, runtime failure, or limit other than time)."
-            }
-            Self::InternalError => "Unexpected daemon bug.",
         }
     }
 
@@ -168,7 +114,7 @@ impl ErrorCode {
                 "Increase timeout_ms, or split the work into smaller frame ranges or batches."
             }
             Self::ScriptError => {
-                "Fix the program at the reported line and column; details carry its logs and calls."
+                "Correct the call named in the message and run again; a failed run leaves the scene as it was."
             }
             Self::InternalError => {
                 "Retry once; if it persists, report the command name and daemon log excerpt."

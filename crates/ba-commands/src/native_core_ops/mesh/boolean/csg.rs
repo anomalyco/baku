@@ -56,7 +56,10 @@ fn evaluated_solid(engine: &NativeEngine, objects: &[ObjectInfo], name: &str) ->
     let info = objects
         .iter()
         .find(|object| object.name == name && object.in_scene)
-        .ok_or_else(|| validation(format!("Unknown object: {name}")))?;
+        .ok_or_else(|| {
+            validation(format!("Unknown object: {name}"))
+                .with_hint("Use a mesh object name listed by `scene.inspect`.")
+        })?;
     if info.kind != "MESH" {
         let instancer = info.kind == "EMPTY"
             && author::object_handle(engine, name)

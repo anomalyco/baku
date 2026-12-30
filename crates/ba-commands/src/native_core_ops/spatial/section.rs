@@ -317,7 +317,8 @@ fn handle_section(
         },
     )?;
     let Some(mesh) = mesh else {
-        return Err(validation(format!("Unknown object: {object}")));
+        return Err(validation(format!("Unknown object: {object}"))
+            .with_hint("Use a mesh object name listed by `scene.inspect`."));
     };
     let mut contours = plane.slice(&mesh)?;
     contours.retain(|c| !c.closed || c.area != 0.);

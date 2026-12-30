@@ -5,7 +5,7 @@ const MANIFEST: &str = r##"Baku guide sections (run: ba guide <section>)
   run        `ba run` workflow, `--preset workbench`, multi-file modules, `-- key=val` CLI args & flags
   edit       Native video assembly, contact sheets, multi-stem audio, BS.1770 mastering & inspect
   shape      Modeling, LODs, UVs, vertex colors & attributes (aliases: model, modeling, lod, uv)
-  materials  PBR materials, slots, images, UDIMs & packed saves (aliases: mat, lookdev, studio)
+  materials  PBR materials, slots, images, UDIMs & packed saves (aliases: mat, studio)
   shaders    MatGraph Cycles shader node graphs & wiring (aliases: shader, graph, nodes)
   bake       Cycles bakes, lightmaps & ba bake / ba bake.maps / ba bake.snow (aliases: baking, lightmap, lightmaps)
   assets     `s.link_asset` (linked masters, overrides, live reload), .blend/.glb/.fbx import/export (aliases: asset, export, import, gltf, pipeline)
@@ -13,7 +13,7 @@ const MANIFEST: &str = r##"Baku guide sections (run: ba guide <section>)
   fluid      GPU APIC/FLIP liquids (`s.liquid` presets), smoke, rain, Beer-Lambert optics & `FluidCollider.actor` (aliases: liquid, smoke, rain)
   rig        Skeletal rigging, humanoid staging, armature pose & IK
   scene      Continuous multi-camera `s.shot`, lights, animation, cloth/rigid/hair/soft-body physics & rendering
-  qa         Inline spatial QA, clearance, contact sheets & BA1xx-BA5xx error codes
+  lookdev    Placement, clearance, contact, framing & image checks before final renders (alias: qa)
   farm       LAN & Cloud render farm, pairing, dispatch & P2P extensions (aliases: worker, cloud, lan)
   all        Concatenation of all sections
 "##;
@@ -156,7 +156,7 @@ BUNDLED BLOOD SDK FILES (inspect exact signatures, structs and defaults):
   Installed release: ~/.local/share/baku/current/skills/baku/SKILL.md
                      ~/.local/share/baku/current/bindings/blood/{film,objects,shader,fluid,snow,model,assets,texture,vision,baku}.blood
   Source checkout:   bindings/blood/SKILL.md and bindings/blood/*.blood
-  CLI help:          ba guide shape | materials | shaders | bake | assets | snow | fluid | rig | scene | qa | farm
+  CLI help:          ba guide shape | materials | shaders | bake | assets | snow | fluid | rig | scene | lookdev | farm
                      ba describe program.run --full
 "##;
 
@@ -242,7 +242,7 @@ BAKE & EXPORT QUICK REFERENCE
   See `ba guide bake` for all BakeType passes, lightmaps and selected-to-active; see `ba guide assets`
   for s.import_asset, s.export_asset_ex and animation/vertex-color modes.
 
-More: ba guide materials | shaders | bake | assets | snow | fluid | rig | scene | qa | run | all
+More: ba guide materials | shaders | bake | assets | snow | fluid | rig | scene | lookdev | run | all
 "##;
 
 const MATERIALS: &str = r##"materials — Blood PBR materials, slots, images, UDIMs & packed saves
@@ -572,7 +572,7 @@ SMOKE, FIRE & REPLAY:
   CLI: ba fluid solve --scene rain --frames 8 --out-dir /tmp/rain-cache; ba fluid presets.
   See ba describe fluid.solve --full for raw physics/optics fields and receiver recipes.
 
-More: ba guide snow | scene | bake | qa | all
+More: ba guide snow | scene | bake | lookdev | all
 "##;
 
 const RIG: &str = r##"rig — Blood skeletal rigging, humanoid staging, armature pose & IK
@@ -609,7 +609,7 @@ ASSET INTEROP:
   Keep the prop separate from the character mesh; check hand, foot and garment contact with
   s.clearance(hand, prop) and s.overlaps([...]) from two views before rendering.
 
-More: ba guide assets | scene | qa | all
+More: ba guide assets | scene | lookdev | all
 "##;
 
 const SCENE: &str = r##"scene — Blood scene hierarchy, continuous multi-camera shots, animation, physics, lighting & rendering
@@ -702,12 +702,12 @@ RENDERING & FAST BLOCKING
   //   ba image resize in.png out.jpg --model   # or --max-edge N | --width W --height H
   s.save_blend_current("shot.blend")?, s.save_blend("frame.blend", frame)?, s.open_native("scene.blend")
 
-More: ba guide shape | materials | shaders | bake | assets | snow | fluid | rig | qa | all
+More: ba guide shape | materials | shaders | bake | assets | snow | fluid | rig | lookdev | all
 "##;
 
-const QA: &str = r##"qa — Blood inline QA, clearance, contact sheets & error codes
+const LOOKDEV: &str = r##"lookdev — check placement, contact, framing & images before the final render
 
-INLINE QA INSIDE BLOOD PROGRAMS:
+INSIDE BLOOD PROGRAMS:
   s.lint()?                               // validates scene export before save/render
   s.clearance(a, b)                       // signed clearance report (metres)
   baku.clearance(a, b)                    // fast AABB signed distance in metres
@@ -726,6 +726,7 @@ CLI & MCP CHECKS (same params/results as commands):
   ba spatial.section --object Pipe --axis z --value 1
   ba scene.inspect --type_filter MESH --name_prefix Hero
   ba scene.validate ; ba scene.overlaps --objects A,B --exact true
+  ba camera.project --objects Hero,Lamp   # share of each object in frame, cropping & depth
   ba camera.fit --points '[...]' --reference target.png --render last.png
   ba render.contact_sheet --path check.png --cols 2 --preset workbench --views '[...]'
   ba image stats frame.png --box 0,0,399,299 --luma-above 200
@@ -733,24 +734,12 @@ CLI & MCP CHECKS (same params/results as commands):
   ba image resize in.png out.jpg --model   # or --max-edge 640 | --width W --height H (PNG/JPEG/EXR)
   Note: render receipts already include a model-sized preview.path (<= 1568 px long edge).
   MCP: ba_describe {command:"spatial.clearance", full:true}; ba_exec {command, params}.
-  Advisory JSON only: no render depends on lint; --fail-on error|warning makes findings exit 6.
+  Advisory JSON only: no render depends on lint; --fail-on error|warning fails the command on findings.
   Contact thresholds: < -0.0005 intersecting | <= 0.0005 contact | <= 0.005 near | else clear.
   Thresholds use metres; clearance measures surfaces, not whole-body bounding boxes.
-
-ERROR CODES (single-line diagnostics with got, help and copy-pasteable fix):
-  BA1xx  Lookdev/Material (BA101 color, BA102 preset, BA103 material key, BA104 range, BA105 image path)
-  BA2xx  Scene/Identity/Camera (BA201 duplicate name, BA202 missing part, BA203 anchor, BA204 empty scene,
-         BA205 frame/camera)
-  BA3xx  Geometry/Ops (BA301 op/key, BA302 dim/count/axis, BA303 empty boolean, BA304 bevel radius,
-         BA305 degenerate/solid, BA306 edge mask, BA307 face selector, BA308 disjoint cut)
-  BA4xx  CLI/Discovery/Worker (BA401 guide topic, BA402 native strict violation, BA403 missing worker,
-         BA404 view preset)
-  BA5xx  QA warnings (BA501 floating, BA502 intersecting, BA504 open/non-watertight mesh, BA505 scale,
-         BA506 zero lights)
-  First difference: inspect error.details.first_difference (kind, name, section, block) and run scene.validate.
   Compositor search cue: compositing_node_group; see ba search compositor.
 
-More: ba guide scene | bake | assets | snow | fluid | all
+More: ba guide materials | scene | bake | assets | snow | fluid | all
 "##;
 
 const EDIT: &str = r##"edit
@@ -1006,7 +995,7 @@ pub const SECTION_NAMES: &[&str] = &[
     "fluid",
     "rig",
     "scene",
-    "qa",
+    "lookdev",
     "farm",
     "all",
 ];
@@ -1232,7 +1221,7 @@ pub fn lookup(name: &str) -> Option<String> {
         "run" | "cli" => Some(RUN.to_owned()),
         "edit" | "video" | "audio" | "mix" | "conform" => Some(edit_section()),
         "shape" | "model" | "modeling" | "lod" | "uv" => Some(CORE.to_owned()),
-        "materials" | "mat" | "lookdev" | "studio" => Some(MATERIALS.to_owned()),
+        "materials" | "mat" | "studio" => Some(MATERIALS.to_owned()),
         "shaders" | "shader" | "graph" | "nodes" => Some(SHADERS.to_owned()),
         "bake" | "baking" | "lightmap" | "lightmaps" => Some(BAKE.to_owned()),
         "assets" | "asset" | "export" | "import" | "gltf" | "pipeline" => Some(ASSETS.to_owned()),
@@ -1240,10 +1229,10 @@ pub fn lookup(name: &str) -> Option<String> {
         "fluid" | "liquid" | "smoke" | "rain" => Some(FLUID.to_owned()),
         "rig" | "rigging" | "armature" | "skin" | "ik" | "pose" => Some(RIG.to_owned()),
         "scene" | "anim" | "doc" | "groups" | "render" => Some(SCENE.to_owned()),
-        "qa" | "errors" | "diagnostics" | "image" => Some(QA.to_owned()),
+        "lookdev" | "qa" | "diagnostics" | "image" => Some(LOOKDEV.to_owned()),
         "farm" | "worker" | "cloud" | "lan" => Some(FARM.to_owned()),
         "all" => Some(format!(
-            "{BLOOD}\n{RUN}\n{}\n{CORE}\n{MATERIALS}\n{SHADERS}\n{BAKE}\n{ASSETS}\n{SNOW}\n{FLUID}\n{RIG}\n{SCENE}\n{QA}\n{FARM}",
+            "{BLOOD}\n{RUN}\n{}\n{CORE}\n{MATERIALS}\n{SHADERS}\n{BAKE}\n{ASSETS}\n{SNOW}\n{FLUID}\n{RIG}\n{SCENE}\n{LOOKDEV}\n{FARM}",
             edit_section()
         )),
         _ => None,

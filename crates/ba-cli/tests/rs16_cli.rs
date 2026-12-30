@@ -521,23 +521,6 @@ fn describe_search_and_unknown_command() {
     let none = stdout_json(&none);
     assert_eq!(none["count"], 0);
     assert!(!none["nearest"].as_array().unwrap().is_empty());
-
-    // Exit codes are documented with the error codes.
-    let errors = stdout_json(&ba(runtime.path(), &["describe", "--errors", "--json"]));
-    let exit_of = |code: &str| {
-        errors["errors"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|entry| entry["code"] == code)
-            .unwrap()["exit"]
-            .clone()
-    };
-    assert_eq!(exit_of("VALIDATION_ERROR"), 2);
-    assert_eq!(exit_of("NOT_FOUND"), 3);
-    assert_eq!(exit_of("INVALID_STATE"), 5);
-    assert_eq!(exit_of("BLENDER_ERROR"), 1);
-    assert_eq!(exit_of("SESSION_CAPACITY"), 1);
 }
 
 // ---------------------------------------------------------------------------

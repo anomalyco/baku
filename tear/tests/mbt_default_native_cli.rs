@@ -1054,7 +1054,7 @@ cloth("Drape", {preset: "linen", frames: 2});
     let out = child.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     // Without a graphics adapter the solve says so; it never queues behind itself.
-    assert!(out.status.success() || stderr.contains("BA403"), "{stderr}");
+    assert!(out.status.success() || stderr.contains("wgpu adapter"), "{stderr}");
     assert!(!stderr.contains("gpu_wait"), "{stderr}");
 }
 /// One request to the session's daemon on its own socket, and the reply.

@@ -4287,7 +4287,7 @@ fn connect_sockets(
     replace: bool,
 ) -> Result<()> {
     if output_has_cycle(engine, tree, from_node, to_node)? {
-        return Err(invalid("shader cycle"));
+        return Err(invalid("this link would feed the node back into itself | fix: link from a node that does not depend on the target"));
     }
     if replace && has_incoming_link(engine, tree, to_socket)? {
         unlink_incoming(engine, tree, to_socket)?;
@@ -4419,6 +4419,33 @@ fn resolve_shader_node(
     Err(invalid("unknown shader node"))
 }
 
+const NODE_KINDS: &[&str] = &[
+    "principled", "principled_bsdf", "principled_hair", "principled_hair_bsdf", "hair_bsdf",
+    "glass", "glass_bsdf", "transparent", "transparent_bsdf", "diffuse", "diffuse_bsdf", "glossy",
+    "glossy_bsdf", "refraction", "refraction_bsdf", "translucent", "translucent_bsdf", "toon",
+    "toon_bsdf", "sheen", "sheen_bsdf", "metallic_bsdf", "subsurface_scattering",
+    "subsurface_scattering_bsdf", "emission", "background_shader", "background", "mix_shader",
+    "mix_closure", "add_shader", "add_closure", "holdout", "volume_scatter", "scatter_volume",
+    "volume_absorption", "absorption_volume", "principled_volume", "volume_coefficients", "noise",
+    "noise_texture", "voronoi", "voronoi_texture", "wave", "wave_texture", "brick",
+    "brick_texture", "checker", "checker_texture", "gradient", "gradient_texture", "white_noise",
+    "white_noise_texture", "gabor", "gabor_texture", "magic", "magic_texture", "image_tex",
+    "image_texture", "environment_texture", "sky_texture", "ies_light", "color_ramp", "rgb_ramp",
+    "curve_rgb", "rgb_curves", "vector_curves", "vector_curve", "curve_float", "float_curve", "ao",
+    "ambient_occlusion", "bevel_node", "bevel", "tex_coord", "texture_coordinate", "uv_map",
+    "uvmap", "vertex_color", "attribute", "mapping", "math", "vector_math", "mix_shader_color",
+    "mix_color", "mix", "mix_float", "mix_vector", "mix_vector_non_uniform", "mix_rgb",
+    "mix_rgb_legacy", "map_range", "vector_map_range", "clamp", "combine_xyz", "separate_xyz",
+    "combine_color", "combine_rgb", "separate_color", "separate_rgb", "hsv", "hue_saturation",
+    "bright_contrast", "brightness_contrast", "gamma", "invert", "light_falloff", "fresnel",
+    "layer_weight", "bump", "normal_map", "normal", "displacement", "vector_displacement",
+    "geometry", "new_geometry", "light_path", "camera_info", "hair_info", "object_info",
+    "particle_info", "point_info", "wireframe", "blackbody", "wavelength", "rgb_to_bw", "color",
+    "rgb", "value", "vector_rotate", "vector_transform", "scene_time", "set_normal", "tangent",
+    "volume_info", "ray_portal_bsdf", "raycast", "radial_tiling", "boolean_math", "integer_math",
+    "get_vector_component", "mix_closure_weight", "output", "material_output",
+];
+
 fn blender_idname(kind: &str) -> Result<String> {
     if kind.is_empty() {
         return Err(invalid("empty shader node kind"));
@@ -4537,7 +4564,12 @@ fn blender_idname(kind: &str) -> Result<String> {
         "mix_closure_weight" => "ShaderNodeMixShader",
         "output" | "material_output" => "ShaderNodeOutputMaterial",
         other => {
-            return Err(invalid(&format!("unknown shader node kind {other:?}")));
+            let close = ba_shape::shape::diag::nearest(other, NODE_KINDS, 3).join("\", \"");
+            return Err(invalid(&if close.is_empty() {
+                format!("shader node \"{other}\" does not exist | fix: pick a node name from `ba guide shaders`")
+            } else {
+                format!("shader node \"{other}\" does not exist; the closest is \"{close}\" | fix: use the exact name")
+            }));
         }
     };
     Ok(mapped.to_owned())
@@ -4773,7 +4805,7 @@ fn normalize_property_text(idname: &str, path: &str, value: &str) -> Result<Stri
             "closest" => Ok("Closest"),
             "cubic" => Ok("Cubic"),
             "smart" => Ok("Smart"),
-            _ => Err(invalid(&format!("invalid interpolation {value:?}"))),
+            _ => Err(invalid(&format!("image interpolation {value:?} does not exist | fix: pass \"linear\", \"closest\", \"cubic\" or \"smart\""))),
         }
         .map(str::to_owned),
         "extension" => match lower.as_str() {
@@ -4781,14 +4813,14 @@ fn normalize_property_text(idname: &str, path: &str, value: &str) -> Result<Stri
             "clamp" | "extend" => Ok("EXTEND"),
             "black" | "clip" => Ok("CLIP"),
             "mirror" => Ok("MIRROR"),
-            _ => Err(invalid(&format!("invalid extension {value:?}"))),
+            _ => Err(invalid(&format!("image extension {value:?} does not exist | fix: pass \"repeat\", \"extend\", \"clip\" or \"mirror\""))),
         }
         .map(str::to_owned),
         "projection" if idname == "ShaderNodeTexEnvironment" => match lower.as_str() {
             "equirectangular" => Ok("EQUIRECTANGULAR"),
             "mirror_ball" => Ok("MIRROR_BALL"),
             _ => Err(invalid(&format!(
-                "invalid environment projection {value:?}"
+                "environment projection {value:?} does not exist | fix: pass \"equirectangular\" or \"mirror_ball\""
             ))),
         }
         .map(str::to_owned),
@@ -4796,7 +4828,7 @@ fn normalize_property_text(idname: &str, path: &str, value: &str) -> Result<Stri
             "sin" | "sine" => Ok("SIN"),
             "saw" => Ok("SAW"),
             "tri" | "triangle" => Ok("TRI"),
-            _ => Err(invalid(&format!("invalid wave profile {value:?}"))),
+            _ => Err(invalid(&format!("wave profile {value:?} does not exist | fix: pass \"sine\", \"saw\" or \"triangle\""))),
         }
         .map(str::to_owned),
         "rotation_type" => match lower.as_str() {
@@ -4815,13 +4847,13 @@ fn normalize_property_text(idname: &str, path: &str, value: &str) -> Result<Stri
             "color" | "direct coloring" => Ok("COLOR"),
             "melanin" | "melanin concentration" => Ok("MELANIN"),
             "absorption" | "absorption coefficient" => Ok("ABSORPTION"),
-            _ => Err(invalid(&format!("invalid hair parametrization {value:?}"))),
+            _ => Err(invalid(&format!("hair parametrization {value:?} does not exist | fix: pass \"color\", \"melanin\" or \"absorption\""))),
         }
         .map(str::to_owned),
         "component" if idname == "ShaderNodeBsdfHair" => match lower.as_str() {
             "reflection" => Ok("Reflection"),
             "transmission" => Ok("Transmission"),
-            _ => Err(invalid(&format!("invalid hair component {value:?}"))),
+            _ => Err(invalid(&format!("hair component {value:?} does not exist | fix: pass \"reflection\" or \"transmission\""))),
         }
         .map(str::to_owned),
         _ => Ok(text
@@ -4870,13 +4902,13 @@ fn validate_alpha(alpha: &str) -> Result<()> {
     if matches!(alpha, "straight" | "premul" | "none" | "auto") {
         Ok(())
     } else {
-        Err(invalid("expected straight, premul, none or auto"))
+        Err(invalid(&format!("image alpha \"{alpha}\" does not exist | fix: pass \"straight\", \"premul\", \"none\" or \"auto\"")))
     }
 }
 
 fn set_image_colorspace(engine: &mut NativeEngine, image: Handle, space: &str) -> Result<()> {
     if space.is_empty() {
-        return Err(invalid("empty color space"));
+        return Err(invalid("the color space is empty | fix: pass \"sRGB\" for colors or \"Non-Color\" for data"));
     }
     engine
         .set_json(image, "colorspace_settings.name", json!(space))
@@ -4923,7 +4955,7 @@ fn set_node_idprop(
 fn set_node_image(engine: &mut NativeEngine, node: Handle, path: &str) -> Result<()> {
     let idname = node_idname(engine, node)?;
     let resolved = resolve_host_path(path.to_owned());
-    let bytes = std::fs::read(&resolved).map_err(crate::io)?;
+    let bytes = std::fs::read(&resolved).map_err(crate::io_at(&resolved))?;
     if idname == "ShaderNodeTexIES" {
         engine
             .set_json(node, "mode", json!("EXTERNAL"))
@@ -4937,7 +4969,7 @@ fn set_node_image(engine: &mut NativeEngine, node: Handle, path: &str) -> Result
         idname.as_str(),
         "ShaderNodeTexImage" | "ShaderNodeTexEnvironment"
     ) {
-        return Err(invalid("not an image or IES node"));
+        return Err(invalid("this node holds no image | fix: call it on an image_texture, environment_texture or ies_light node"));
     }
     let name = image_name_for_path(&resolved);
     let image = engine
@@ -4980,7 +5012,9 @@ pub(crate) fn find_material(ctx: &mut EngineCtx<'_>, name: &str) -> Result<u32> 
             return Ok(ctx.intern_material(material));
         }
     }
-    Err(invalid("unknown material name"))
+    let materials = ctx.engine.items(Kind::Material);
+    let names: Vec<_> = materials.iter().map(|&mat| read_id_name(ctx.engine, mat)).collect();
+    Err(crate::unknown_name("material", name, &names))
 }
 
 pub(crate) fn material_name(ctx: &mut EngineCtx<'_>, mat_id: u32) -> Result<String> {
@@ -4992,58 +5026,70 @@ fn material_name_exists(engine: &NativeEngine, name: &str) -> bool {
     engine.document().has_id_name("MA", name)
 }
 
-fn validate_ba_material(mat: &crate::film::BaMaterial) -> Result<()> {
-    let nonnegative = |values: [f32; 3]| values.into_iter().all(|v| v.is_finite() && v >= 0.0);
-    if !nonnegative(mat.rgb)
-        || !nonnegative(mat.emission)
-        || ![mat.strength, mat.noise_scale]
-            .into_iter()
-            .all(|v| v.is_finite() && v >= 0.0)
-        || ![mat.metallic, mat.roughness, mat.transmission, mat.bump]
-            .into_iter()
-            .all(|v| v.is_finite() && (0.0..=1.0).contains(&v))
-    {
-        return Err(invalid("invalid material"));
+fn material_ranges(
+    colors: &[(&str, [f32; 3])],
+    shares: &[(&str, f32)],
+    amounts: &[(&str, f32)],
+) -> Result<()> {
+    for &(name, color) in colors {
+        if color.iter().any(|v| !v.is_finite() || *v < 0.0) {
+            return Err(invalid(&format!(
+                "material {name} is {color:?} | fix: pass three numbers of 0 or more"
+            )));
+        }
+    }
+    for &(name, value) in shares {
+        crate::within(&format!("material {name}"), value, 0.0, 1.0)?;
+    }
+    for &(name, value) in amounts {
+        crate::within(&format!("material {name}"), value, 0.0, f32::MAX)?;
     }
     Ok(())
 }
 
+fn validate_ba_material(mat: &crate::film::BaMaterial) -> Result<()> {
+    material_ranges(
+        &[("base color", mat.rgb), ("emission color", mat.emission)],
+        &[
+            ("metallic", mat.metallic),
+            ("roughness", mat.roughness),
+            ("transmission", mat.transmission),
+            ("bump", mat.bump),
+        ],
+        &[("emission strength", mat.strength), ("noise scale", mat.noise_scale)],
+    )
+}
+
 fn validate_pbr(spec: &crate::physical::BaPbr) -> Result<()> {
-    let colors = || {
-        spec.base_color
-            .into_iter()
-            .chain(spec.emission)
-            .chain(spec.volume_absorption_color)
-            .chain(spec.volume_scatter_color)
-    };
-    if !(spec.ior.is_finite()
-        && spec.ior >= 1.0
-        && spec.thin_wall <= 1
-        && (-1.0..=1.0).contains(&spec.volume_anisotropy)
-        && [
-            spec.roughness,
-            spec.metallic,
-            spec.specular,
-            spec.coat,
-            spec.coat_roughness,
-            spec.transmission,
-            spec.sss,
-            spec.aniso,
-            spec.bump,
-        ]
-        .into_iter()
-        .all(|v| (0.0..=1.0).contains(&v))
-        && colors().all(|v| v.is_finite() && v >= 0.0)
-        && [
-            spec.emission_strength,
-            spec.volume_scatter_density,
-            spec.volume_absorption_density,
-            spec.noise_scale,
-        ]
-        .into_iter()
-        .all(|v| v.is_finite() && v >= 0.0))
-    {
-        return Err(invalid("invalid physical material"));
+    material_ranges(
+        &[
+            ("base color", spec.base_color),
+            ("emission color", spec.emission),
+            ("volume absorption color", spec.volume_absorption_color),
+            ("volume scatter color", spec.volume_scatter_color),
+        ],
+        &[
+            ("roughness", spec.roughness),
+            ("metallic", spec.metallic),
+            ("specular", spec.specular),
+            ("coat", spec.coat),
+            ("coat roughness", spec.coat_roughness),
+            ("transmission", spec.transmission),
+            ("subsurface", spec.sss),
+            ("anisotropy", spec.aniso),
+            ("bump", spec.bump),
+        ],
+        &[
+            ("emission strength", spec.emission_strength),
+            ("volume scatter density", spec.volume_scatter_density),
+            ("volume absorption density", spec.volume_absorption_density),
+            ("noise scale", spec.noise_scale),
+        ],
+    )?;
+    crate::within("material index of refraction", spec.ior, 1.0, f32::MAX)?;
+    crate::within("material volume anisotropy", spec.volume_anisotropy, -1.0, 1.0)?;
+    if spec.thin_wall > 1 {
+        return Err(invalid(&format!("material thin_wall is {} | fix: pass 0 or 1", spec.thin_wall)));
     }
     Ok(())
 }
@@ -5108,13 +5154,11 @@ fn add_bump_chain(
 
 fn create_material_handle(engine: &mut NativeEngine, name: &str) -> Result<Handle> {
     if name.is_empty() || name.contains('\0') {
-        return Err(invalid(&format!(
-            "invalid material name '{name}': name must be non-empty and contain no NUL bytes"
-        )));
+        return Err(invalid("the material name is empty | fix: pass a non-empty name"));
     }
     if material_name_exists(engine, name) {
         return Err(invalid(&format!(
-            "duplicate material name '{name}': a material named '{name}' already exists in this scene"
+            "duplicate material name '{name}': this scene already has it | fix: edit it with s.find_material(\"{name}\")?.update(...), or start from an empty scene with `ba run --reset`"
         )));
     }
     engine.create(Kind::Material, name).map_err(shim_err)
@@ -5127,7 +5171,7 @@ fn apply_ba_material(
 ) -> Result<()> {
     let tree = ensure_node_tree(engine, mat)?;
     let (bsdf, _) = find_principled_bsdf(engine, mat)?
-        .ok_or_else(|| invalid("material has no Principled BSDF"))?;
+        .ok_or_else(|| invalid("this material has no Principled BSDF, which this call edits | fix: edit its own nodes with .graph(), or make a new material with s.material(...)"))?;
     let base = [material.rgb[0], material.rgb[1], material.rgb[2], 1.0];
     set_principled_color(engine, bsdf, "Base Color", base)?;
     set_principled_float(engine, bsdf, "Metallic", material.metallic)?;
@@ -5900,7 +5944,7 @@ pub(crate) fn create_pbr(
     let handle = create_material_handle(ctx.engine, name)?;
     let tree = ensure_node_tree(ctx.engine, handle)?;
     let (bsdf, _) = find_principled_bsdf(ctx.engine, handle)?
-        .ok_or_else(|| invalid("material has no Principled BSDF"))?;
+        .ok_or_else(|| invalid("this material has no Principled BSDF, which this call edits | fix: edit its own nodes with .graph(), or make a new material with s.material(...)"))?;
     apply_pbr_sockets(ctx.engine, bsdf, spec)?;
     let base = [
         spec.base_color[0],
@@ -5927,7 +5971,7 @@ pub(crate) fn set_pbr(
     let mat = ctx.resolve_material(mat_id)?;
     let tree = ensure_node_tree(ctx.engine, mat)?;
     let (bsdf, _) = find_principled_bsdf(ctx.engine, mat)?
-        .ok_or_else(|| invalid("material has no Principled BSDF"))?;
+        .ok_or_else(|| invalid("this material has no Principled BSDF, which this call edits | fix: edit its own nodes with .graph(), or make a new material with s.material(...)"))?;
     apply_pbr_sockets(ctx.engine, bsdf, spec)?;
     let base = [
         spec.base_color[0],
@@ -6113,15 +6157,13 @@ pub(crate) fn material_set_float(
     param: u32,
     value: f32,
 ) -> Result {
-    if !value.is_finite() {
-        return Err(invalid("non-finite material parameter"));
-    }
     let (socket_name, legacy_path) = material_float_param(param)?;
+    super::check_finite(value, socket_name)?;
     let mat = ctx.resolve_material(mat_id)?;
     let has_tree = material_has_tree(ctx.engine, mat)?;
     if has_tree {
         let (bsdf, _) = find_principled_bsdf(ctx.engine, mat)?
-            .ok_or_else(|| invalid("material has no Principled BSDF"))?;
+            .ok_or_else(|| invalid("this material has no Principled BSDF, which this call edits | fix: edit its own nodes with .graph(), or make a new material with s.material(...)"))?;
         let socket = principled_socket_name(ctx.engine, bsdf, socket_name)?;
         ctx.engine
             .set_socket_float(socket, value)
@@ -6129,7 +6171,7 @@ pub(crate) fn material_set_float(
     } else if material_use_nodes(ctx.engine, mat)? {
         ensure_node_tree(ctx.engine, mat)?;
         let (bsdf, _) = find_principled_bsdf(ctx.engine, mat)?
-            .ok_or_else(|| invalid("material has no Principled BSDF"))?;
+            .ok_or_else(|| invalid("this material has no Principled BSDF, which this call edits | fix: edit its own nodes with .graph(), or make a new material with s.material(...)"))?;
         let socket = principled_socket_name(ctx.engine, bsdf, socket_name)?;
         ctx.engine
             .set_socket_float(socket, value)
@@ -6151,7 +6193,7 @@ pub(crate) fn material_get_float(ctx: &mut EngineCtx<'_>, mat_id: u32, param: u3
     let has_tree = material_has_tree(ctx.engine, mat)?;
     let value = if has_tree {
         let (bsdf, _) = find_principled_bsdf(ctx.engine, mat)?
-            .ok_or_else(|| invalid("material has no Principled BSDF"))?;
+            .ok_or_else(|| invalid("this material has no Principled BSDF, which this call edits | fix: edit its own nodes with .graph(), or make a new material with s.material(...)"))?;
         let socket = principled_socket_name(ctx.engine, bsdf, socket_name)?;
         socket_float_value(ctx.engine, socket)?
     } else if material_use_nodes(ctx.engine, mat)? {
@@ -6180,14 +6222,14 @@ pub(crate) fn material_set_color(
     rgba: [f32; 4],
 ) -> Result {
     if !rgba.iter().all(|v| v.is_finite()) {
-        return Err(invalid("non-finite material color"));
+        return Err(invalid(&format!("the material color is {rgba:?} | fix: pass finite numbers")));
     }
     let (socket_name, is_vector, legacy_path) = material_color_param(param)?;
     let mat = ctx.resolve_material(mat_id)?;
     let has_tree = material_has_tree(ctx.engine, mat)?;
     if has_tree {
         let (bsdf, _) = find_principled_bsdf(ctx.engine, mat)?
-            .ok_or_else(|| invalid("material has no Principled BSDF"))?;
+            .ok_or_else(|| invalid("this material has no Principled BSDF, which this call edits | fix: edit its own nodes with .graph(), or make a new material with s.material(...)"))?;
         let socket = principled_socket_name(ctx.engine, bsdf, socket_name)?;
         if is_vector {
             ctx.engine
@@ -6201,7 +6243,7 @@ pub(crate) fn material_set_color(
     } else if material_use_nodes(ctx.engine, mat)? {
         ensure_node_tree(ctx.engine, mat)?;
         let (bsdf, _) = find_principled_bsdf(ctx.engine, mat)?
-            .ok_or_else(|| invalid("material has no Principled BSDF"))?;
+            .ok_or_else(|| invalid("this material has no Principled BSDF, which this call edits | fix: edit its own nodes with .graph(), or make a new material with s.material(...)"))?;
         let socket = principled_socket_name(ctx.engine, bsdf, socket_name)?;
         if is_vector {
             ctx.engine
@@ -6239,7 +6281,7 @@ pub(crate) fn material_get_color(
     let has_tree = material_has_tree(ctx.engine, mat)?;
     let value = if has_tree {
         let (bsdf, _) = find_principled_bsdf(ctx.engine, mat)?
-            .ok_or_else(|| invalid("material has no Principled BSDF"))?;
+            .ok_or_else(|| invalid("this material has no Principled BSDF, which this call edits | fix: edit its own nodes with .graph(), or make a new material with s.material(...)"))?;
         let socket = principled_socket_name(ctx.engine, bsdf, socket_name)?;
         if is_vector {
             let [r, g, b] = socket_vec3_value(ctx.engine, socket)?;
@@ -6297,9 +6339,7 @@ pub(crate) fn shader_set_float(
     key: &str,
     value: f32,
 ) -> Result {
-    if !value.is_finite() {
-        return Err(invalid("non-finite shader parameter"));
-    }
+    super::check_finite(value, key)?;
     let (tree, node) = shader_node_handles(ctx, mat_id, node_id)?;
     let idname = node_idname(ctx.engine, node)?;
     if let Some((socket, is_input)) = resolve_writable_socket(ctx.engine, node, &idname, key)? {
@@ -6460,9 +6500,7 @@ pub(crate) fn shader_set_vec(
     key: &str,
     value: [f32; 3],
 ) -> Result {
-    if !value.iter().all(|component| component.is_finite()) {
-        return Err(invalid("non-finite shader vector"));
-    }
+    super::check_finite3(value, key)?;
     let (tree, node) = shader_node_handles(ctx, mat_id, node_id)?;
     let idname = node_idname(ctx.engine, node)?;
     if let Some((socket, is_input)) = resolve_writable_socket(ctx.engine, node, &idname, key)? {
@@ -6478,7 +6516,7 @@ pub(crate) fn shader_set_vec(
                 .set_socket_vector(socket, value)
                 .map_err(shim_err)?;
         } else {
-            return Err(invalid(&format!("input {key:?} is not a vector or color")));
+            return Err(invalid(&format!("input {key:?} takes one number, not three | fix: set it with .float(\"{key}\", value)")));
         }
     } else if idname == "ShaderNodeAttribute" && key == "missing" {
         // Cycles Attribute nodes default missing attributes to [0, 0, 0] in engine
@@ -6519,7 +6557,7 @@ pub(crate) fn shader_set_str(
         )
     {
         if value.is_empty() {
-            return Err(invalid("empty color space"));
+            return Err(invalid("the color space is empty | fix: pass \"sRGB\" for colors or \"Non-Color\" for data"));
         }
         if let Some(image) = read_image_handle(ctx.engine, node)? {
             set_image_colorspace(ctx.engine, image, value)?;
@@ -6637,7 +6675,7 @@ pub(crate) fn shader_set_image_id(
         idname.as_str(),
         "ShaderNodeTexImage" | "ShaderNodeTexEnvironment"
     ) {
-        return Err(invalid("not an image node"));
+        return Err(invalid("this node holds no image | fix: call it on an image_texture or environment_texture node"));
     }
     if let Some(space) = node_idprop(ctx.engine, node, "baku_colorspace")? {
         if let Some(space) = space.as_str() {
@@ -6720,23 +6758,27 @@ pub(crate) fn shader_set_ramp<R: RgbaStops + ?Sized>(
 ) -> Result {
     let colors = rgba.rgba_colors()?;
     if pos.is_empty() || colors.len() != pos.len() {
-        return Err(invalid("color ramp positions and colors do not match"));
+        return Err(invalid(&format!(
+            "the color ramp has {} positions and {} colors | fix: pass r, g, b, a for every position",
+            pos.len(),
+            colors.len()
+        )));
     }
     if pos
         .iter()
         .any(|position| !position.is_finite() || !(0.0..=1.0).contains(position))
         || pos.windows(2).any(|pair| pair[0] > pair[1])
     {
-        return Err(invalid(
-            "expected sorted ramp positions [0,1] and finite RGBA",
-        ));
+        return Err(invalid(&format!(
+            "the color ramp positions are {pos:?} | fix: pass them in rising order from 0 to 1"
+        )));
     }
     if colors
         .iter()
         .flatten()
         .any(|component| !component.is_finite())
     {
-        return Err(invalid("non-finite color ramp stop"));
+        return Err(invalid("a color ramp color is not finite | fix: pass finite r, g, b, a"));
     }
     let (_, node) = shader_node_handles(ctx, mat_id, node_id)?;
     let idname = node_idname(ctx.engine, node)?;
@@ -6782,7 +6824,7 @@ pub(crate) fn shader_set_ramp<R: RgbaStops + ?Sized>(
                 .write_curve_mapping(node, true, "EXTRAPOLATED", &curves)
                 .map_err(shim_err)?;
         }
-        _ => return Err(invalid("node is not a color ramp or curve")),
+        _ => return Err(invalid("this node has no ramp or curve | fix: call .ramp(...) on a color_ramp, rgb_curves or float_curve node")),
     }
     ctx.mark_edited();
     Ok(())
@@ -6809,7 +6851,7 @@ pub(crate) fn shader_link(
     let from_type = ctx.engine.value(from).map_err(shim_err)?.int("type");
     let to_type = ctx.engine.value(to).map_err(shim_err)?.int("type");
     if (from_type == 3) != (to_type == 3) {
-        return Err(invalid("incompatible shader sockets"));
+        return Err(mixed_sockets(out_name, from_type == 3, in_name));
     }
     connect_sockets(ctx.engine, tree, src_node, from, dst_node, to, true)?;
     ctx.mark_edited();
@@ -6833,21 +6875,33 @@ pub(crate) fn shader_output(
         "volume" => "Volume",
         "displacement" => "Displacement",
         "thickness" => "Thickness",
-        _ => return Err(invalid("invalid shader output slot or type")),
+        _ => {
+            return Err(invalid(&format!(
+                "material output slot \"{slot}\" does not exist | fix: pass \"surface\", \"volume\", \"displacement\" or \"thickness\""
+            )));
+        }
     };
     let src_node = resolve_shader_node(ctx, mat_id, tree, src_id)?;
     let from = required_output_for(ctx.engine, src_node, src_id, out_name)?;
     let to = required_input(ctx.engine, output, input_name)?;
     let from_type = ctx.engine.value(from).map_err(shim_err)?.int("type");
     if matches!(slot_norm.as_str(), "surface" | "volume") && from_type != 3 {
-        return Err(invalid("incompatible shader sockets"));
+        return Err(mixed_sockets(out_name, from_type == 3, input_name));
     }
     if matches!(slot_norm.as_str(), "displacement" | "thickness") && from_type == 3 {
-        return Err(invalid("incompatible shader sockets"));
+        return Err(mixed_sockets(out_name, from_type == 3, input_name));
     }
     connect_sockets(ctx.engine, tree, src_node, from, output, to, true)?;
     ctx.mark_edited();
     Ok(())
+}
+
+fn mixed_sockets(from: &str, from_shader: bool, to: &str) -> crate::Failure {
+    invalid(&if from_shader {
+        format!("output {from:?} carries a shader but {to:?} takes a color or number | fix: link a texture, color or value node")
+    } else {
+        format!("output {from:?} carries a color or number but {to:?} takes a shader | fix: feed it into a BSDF or emission node and link that node")
+    })
 }
 
 fn read_uv_scale(engine: &NativeEngine, mat: Handle) -> Result<Option<[f32; 2]>> {
@@ -6932,13 +6986,13 @@ pub(crate) fn scene_texture(ctx: &mut EngineCtx<'_>, mat_id: u32, path: &str) ->
     let mat = ctx.resolve_material(mat_id)?;
     let tree = ensure_node_tree(ctx.engine, mat)?;
     let (bsdf, _) = find_principled_bsdf(ctx.engine, mat)?
-        .ok_or_else(|| invalid("material has no Principled BSDF"))?;
+        .ok_or_else(|| invalid("this material has no Principled BSDF, which this call edits | fix: edit its own nodes with .graph(), or make a new material with s.material(...)"))?;
     let base = required_input(ctx.engine, bsdf, "Base Color")?;
     if has_incoming_link(ctx.engine, tree, base)? {
-        return Err(invalid("material already has a base color texture"));
+        return Err(invalid("this material already has a base color texture | fix: replace it through .graph(), or make a new material"));
     }
     let resolved = resolve_host_path(path.to_owned());
-    let bytes = std::fs::read(&resolved).map_err(crate::io)?;
+    let bytes = std::fs::read(&resolved).map_err(crate::io_at(&resolved))?;
     let name = image_name_for_path(&resolved);
     let image = store_image_for_node(ctx.engine, &name, &resolved, &bytes, "sRGB")?;
     ctx.intern_image(image);
@@ -6977,10 +7031,10 @@ fn prepare_map_target(engine: &mut NativeEngine, mat: Handle, channel: u32) -> R
     };
     let tree = ensure_node_tree(engine, mat)?;
     let (bsdf, _) = find_principled_bsdf(engine, mat)?
-        .ok_or_else(|| invalid("material has no Principled BSDF"))?;
+        .ok_or_else(|| invalid("this material has no Principled BSDF, which this call edits | fix: edit its own nodes with .graph(), or make a new material with s.material(...)"))?;
     let target = required_input(engine, bsdf, inlet)?;
     if has_incoming_link(engine, tree, target)? {
-        return Err(invalid("duplicate texture channel"));
+        return Err(invalid(&format!("this material already has a {inlet} texture | fix: replace it through .graph(), or make a new material")));
     }
     Ok(MapTarget { tree, bsdf, inlet })
 }
@@ -7023,12 +7077,12 @@ pub(crate) fn scene_map(
     strength: f32,
 ) -> Result {
     if channel > 4 || !strength.is_finite() || strength < 0.0 {
-        return Err(invalid("map channel or strength"));
+        return Err(invalid(&format!("the texture map got channel {channel} and strength {strength} | fix: pass a channel from 0 to 4 and a strength of 0 or more")));
     }
     let mat = ctx.resolve_material(mat_id)?;
     let target = prepare_map_target(ctx.engine, mat, channel)?;
     let resolved = resolve_host_path(path.to_owned());
-    let bytes = std::fs::read(&resolved).map_err(crate::io)?;
+    let bytes = std::fs::read(&resolved).map_err(crate::io_at(&resolved))?;
     let name = image_name_for_path(&resolved);
     let space = if matches!(channel, 0 | 4) {
         "sRGB"
@@ -7058,7 +7112,7 @@ pub(crate) fn scene_map_image(
     strength: f32,
 ) -> Result {
     if channel > 4 || !strength.is_finite() || strength < 0.0 {
-        return Err(invalid("map channel or strength"));
+        return Err(invalid(&format!("the texture map got channel {channel} and strength {strength} | fix: pass a channel from 0 to 4 and a strength of 0 or more")));
     }
     let mat = ctx.resolve_material(mat_id)?;
     let image = ctx.resolve_image(image_id)?;
@@ -7097,7 +7151,7 @@ pub(crate) fn scene_uv_scale(ctx: &mut EngineCtx<'_>, mat_id: u32, u: f32, v: f3
 
 fn expected_rgba_len(width: u32, height: u32) -> Result<usize> {
     if width == 0 || height == 0 {
-        return Err(invalid("empty image"));
+        return Err(invalid(&format!("the image is {width} x {height} pixels | fix: pass a width and height of 1 or more")));
     }
     usize::try_from(width)
         .ok()
@@ -7114,10 +7168,10 @@ pub(crate) fn image_load(
 ) -> Result<u32> {
     validate_alpha(alpha)?;
     if space.is_empty() {
-        return Err(invalid("empty color space"));
+        return Err(invalid("the color space is empty | fix: pass \"sRGB\" for colors or \"Non-Color\" for data"));
     }
     let resolved = resolve_host_path(path.to_owned());
-    let bytes = std::fs::read(&resolved).map_err(crate::io)?;
+    let bytes = std::fs::read(&resolved).map_err(crate::io_at(&resolved))?;
     let pixels = decode_image_pixels(&bytes).map_err(shim_err)?;
     let name = image_name_for_path(&resolved);
     let image = ctx
@@ -7145,11 +7199,11 @@ pub(crate) fn image_from_rgba8(
 ) -> Result<u32> {
     validate_alpha(alpha)?;
     if space.is_empty() {
-        return Err(invalid("empty color space"));
+        return Err(invalid("the color space is empty | fix: pass \"sRGB\" for colors or \"Non-Color\" for data"));
     }
     let expected = expected_rgba_len(width, height)?;
     if rgba.len() != expected {
-        return Err(invalid("RGBA buffer length does not match dimensions"));
+        return Err(invalid(&format!("got {} pixel numbers for a {width} x {height} image | fix: pass {expected}: r, g, b, a for every pixel", rgba.len())));
     }
     let row = usize::try_from(width).map_err(|_| invalid("image width overflow"))? * 4;
     let height_usize = usize::try_from(height).map_err(|_| invalid("image height overflow"))?;
@@ -7184,14 +7238,14 @@ pub(crate) fn image_from_rgba32f(
 ) -> Result<u32> {
     validate_alpha(alpha)?;
     if space.is_empty() {
-        return Err(invalid("empty color space"));
+        return Err(invalid("the color space is empty | fix: pass \"sRGB\" for colors or \"Non-Color\" for data"));
     }
     let expected = expected_rgba_len(width, height)?;
     if rgba.len() != expected {
-        return Err(invalid("RGBA buffer length does not match dimensions"));
+        return Err(invalid(&format!("got {} pixel numbers for a {width} x {height} image | fix: pass {expected}: r, g, b, a for every pixel", rgba.len())));
     }
     if rgba.iter().any(|value| !value.is_finite()) {
-        return Err(invalid("nonfinite pixel"));
+        return Err(invalid("a pixel value is not finite | fix: pass finite numbers"));
     }
     let row = usize::try_from(width).map_err(|_| invalid("image width overflow"))? * 4;
     let height_usize = usize::try_from(height).map_err(|_| invalid("image height overflow"))?;

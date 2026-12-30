@@ -135,13 +135,11 @@ pub unsafe extern "C" fn ba_scene_pbr(
         let (name, p, out) =
             unsafe { (text(name)?, pointer(spec.cast_mut())?.read(), pointer(out)?) };
         if name.is_empty() || name.contains('\0') {
-            return Err(invalid(&format!(
-                "invalid material name '{name}': name must be non-empty and contain no NUL bytes"
-            )));
+            return Err(invalid("the material name is empty | fix: pass a non-empty name"));
         }
         if d.scene.materials.iter().any(|m| m.name == name) {
             return Err(invalid(&format!(
-                "duplicate material name '{name}': a material named '{name}' already exists in this scene"
+                "duplicate material name '{name}': this scene already has it | fix: edit it with s.find_material(\"{name}\")?.update(...), or start from an empty scene with `ba run --reset`"
             )));
         }
         let graph = p

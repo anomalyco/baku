@@ -989,9 +989,9 @@ pub fn compile_or_cached(
 pub fn parse_script_kv(raw: &str) -> Result<(String, String)> {
     let (k, v) = raw
         .split_once('=')
-        .with_context(|| format!("error[BA404]: expected key=value argument, got '{raw}'"))?;
+        .with_context(|| format!("the script argument is '{raw}' | fix: write it as name=value"))?;
     let key = k.trim();
-    ensure!(!key.is_empty(), "error[BA404]: argument key cannot be empty");
+    ensure!(!key.is_empty(), "the script argument '{raw}' has no name before the = | fix: write it as name=value");
     Ok((key.to_owned(), v.to_owned()))
 }
 
@@ -1002,10 +1002,10 @@ pub fn parse_trailing_script_args(tokens: &[String], out: &mut Vec<(String, Stri
         let tok = tokens[i].as_str();
         if let Some(rest) = tok.strip_prefix("--") {
             if let Some((k, v)) = rest.split_once('=') {
-                ensure!(!k.is_empty(), "error[BA404]: argument key cannot be empty");
+                ensure!(!k.is_empty(), "the script argument '{tok}' has no name before the = | fix: write it as name=value");
                 out.push((k.to_owned(), v.to_owned()));
             } else {
-                ensure!(!rest.is_empty(), "error[BA404]: empty '--' script argument");
+                ensure!(!rest.is_empty(), "there is a second -- among the script arguments | fix: keep one -- and write each argument as name=value");
                 let next_is_val = tokens.get(i + 1).is_some_and(|n| !n.starts_with("--"));
                 if next_is_val {
                     i += 1;
@@ -1060,7 +1060,7 @@ pub fn prepare_and_hash_artifact(
     let entry_source = generate_entry_trampoline(&ns);
 
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"baku-blood-artifact/v1\0");
+    hasher.update(b"baku-blood-artifact/v2\0");
     hasher.update(combined_sdk_hex.as_bytes());
     hasher.update(&bin_size.to_le_bytes());
     hasher.update(&bin_mtime.to_le_bytes());
@@ -1231,7 +1231,8 @@ fn compile_or_cached_with_bin_and_modules(
 
     let mut cmd = Command::new(blood_bin);
     cmd.current_dir(&ws_dir)
-        .args(["--no-color", "build", "ba_script", "--dev", "--emit", "cdylib"])
+        // Line tables let a failed run name the script line.
+        .args(["--no-color", "build", "ba_script", "--dev", "--symbols", "--emit", "cdylib"])
         .arg("--emit-header")
         .arg(&tmp_hdr)
         .arg("-o")

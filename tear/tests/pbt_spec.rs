@@ -523,7 +523,7 @@ fn safe_params(name: &str, mut params: Value) -> Value {
 
 /// The daemon side of P-SPEC-3: the daemon validates every request with the same validator, so
 /// params the command's schema rejects come back as VALIDATION_ERROR on every request path
-/// (ba describe --errors: VALIDATION_ERROR = the params failed the command's schema).
+/// (VALIDATION_ERROR: the params failed the command's schema).
 #[tear_pbt::test]
 fn p_spec_daemon_rejects_invalid_params_on_every_path() {
     let _stop = DaemonStop;

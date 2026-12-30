@@ -45,7 +45,7 @@ ba --session s01 session.shutdown
 | GPU fluids, smoke, rain & coupling | `s.liquid`, `baku.liquid(.Water\|.ArterialBlood\|...)`, `s.couple_snow_liquid`, `s.snow_liquid_coupling` | `ba guide fluid` |
 | Cloth, hair, soft-body, rigs & people | `o.cloth`, `s.wardrobe`, `o.hair`, `o.soft_body`, armatures/IK, `baku.humanoid` extension | `ba guide rig` · `ba guide baku.humanoid` |
 | Workbench blocking & Cycles render | `--preset workbench`, `baku.Film`, `s.render`, `s.render_exr`, `s.render_settings`, `s.color_config`, `render.contact_sheet` | `ba guide scene` · `ba guide run` |
-| QA, clearance & image metrics | `s.lint`, `s.clearance`, `s.overlaps`, `s.views`, `baku.image_stats`, `baku.visual_diff` | `ba guide qa` |
+| Look-dev checks: placement, framing & images | `s.lint`, `s.clearance`, `s.overlaps`, `s.views`, `baku.image_stats`, `baku.visual_diff` | `ba guide lookdev` |
 | MP4s, contact sheets & audio | `ba edit conform`, `ba edit sheet`, `ba edit stem`, `ba edit master`, `ba edit inspect`, `ba edit verify` | `ba guide edit` |
 | LAN & cloud farm, URL extensions | `ba run --cloud-only`, `--ext-source`, `ba farm`, `ba farm ext add`, `ba worker` | `ba guide farm` |
 

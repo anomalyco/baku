@@ -1429,7 +1429,6 @@ fn legacy_instructions_leave_out_the_stateless_guide() {
     assert_eq!(modern.matches("Save before session_shutdown").count(), 1);
     for text in [
         "await tools.baku.<tool>(args)",
-        r#"{"errors":true}"#,
         "isError",
         "program_run: Blood 0.0.26",
     ] {
@@ -2143,31 +2142,6 @@ fn ba_describe_answers_the_short_form_by_default() {
     assert!(short["signature"].is_string());
     assert!(short.get("params_schema").is_none());
     assert_eq!(responses[0]["result"]["structuredContent"], short);
-}
-
-/// ba_describe {"errors": true} lists the error codes, typed by the tool's outputSchema.
-#[test]
-fn ba_describe_lists_error_codes() {
-    let fake = FakeClient::ok(json!({}));
-    let mut mcp = McpServer::try_new(Box::new(fake.clone()), SpecRegistry::load_all()).unwrap();
-    initialize_legacy(&mut mcp);
-    let responses = roundtrip(
-        &mut mcp,
-        &[
-            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": DESCRIBE_TOOL, "arguments": {"errors": true}}}),
-        ],
-    );
-    assert_eq!(responses[0]["result"]["isError"], false);
-    let catalog = &responses[0]["result"]["structuredContent"];
-    assert_eq!(*catalog, ba_mcp::result::error_catalog());
-    let codes: Vec<&str> = catalog["errors"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|entry| entry["code"].as_str().unwrap())
-        .collect();
-    assert!(codes.contains(&"VALIDATION_ERROR") && codes.contains(&"CONNECTION_ERROR"));
-    assert!(fake.calls().is_empty());
 }
 
 /// ba_describe also describes the server's own tools, and takes names with a client's "ba_"

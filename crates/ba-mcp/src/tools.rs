@@ -863,13 +863,12 @@ fn describe_tool_definition() -> Value {
     json!({
         "name": DESCRIBE_TOOL,
         "title": "ba describe",
-        "description": "Signatures/examples, schemas (full), guides (topic), errors.",
+        "description": "Signatures/examples, schemas (full), guides (topic).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
                 "full": {"type": "boolean"},
-                "errors": {"type": "boolean"},
                 "topic": {"type":"string", "enum":guide_sections().map(|(name,_)|name).collect::<Vec<_>>()}
             }
         },
@@ -967,8 +966,7 @@ pub fn server_tool_describe(name: &str, modern: bool) -> Option<Value> {
             describe_tool_definition(),
             json!([
                 {"params": {"command": "camera.fit"}, "note": "Signature and an example of camera.fit."},
-                {"params": {"command": "camera.fit", "full": true}, "note": "Full spec of camera.fit."},
-                {"params": {"errors": true}, "note": "Every error code with its meaning, fix and retryability."}
+                {"params": {"command": "camera.fit", "full": true}, "note": "Full spec of camera.fit."}
             ]),
         ),
         crate::sessions::LIST => (crate::sessions::list_definition(modern), json!([])),
@@ -1036,8 +1034,7 @@ pub(crate) fn check_session_name(name: &str) -> Result<(), crate::client::Client
     })
 }
 
-/// The keys of the short form and of [`describe_value`] (`full: true`) a script reads (the spec's other fields pass through), or
-/// `errors`, the error catalog `{"errors": true}` returns instead. `more` is a pointer to further help, or in an extension
+/// The keys of the short form and of [`describe_value`] (`full: true`) a script reads (the spec's other fields pass through). `more` is a pointer to further help, or in an extension
 /// search whether matches were left out.
 pub fn describe_output_schema() -> Value {
     json!({
@@ -1055,20 +1052,7 @@ pub fn describe_output_schema() -> Value {
             "examples": {"type": "array"},
             "mutating": {"type": "boolean"},
             "topic": {"type": "string"},
-            "guide": {"type": "string"},
-            "errors": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "code": {"type": "string"},
-                        "meaning": {"type": "string"},
-                        "fix": {"type": "string"},
-                        "retryable": {"type": "boolean"}
-                    },
-                    "required": ["code", "meaning", "fix", "retryable"]
-                }
-            }
+            "guide": {"type": "string"}
         }
     })
 }

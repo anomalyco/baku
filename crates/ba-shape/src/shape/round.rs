@@ -41,7 +41,7 @@ pub fn rounded(g: &Geometry, r: f32, n: usize) -> Result<Geometry> {
     if inner.min_element() <= 0. {
         let safe = super::edges::format_strictly_below(f64::from(limit));
         anyhow::bail!(
-            "use a width smaller than half the shortest side (requested width {r}, max safe width {safe})"
+            "the bevel width {r} is wider than half the shortest side (max safe width {safe}) | fix: pass at most {safe}"
         );
     }
     let mid = (hi + lo) * 0.5;

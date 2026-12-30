@@ -72,7 +72,7 @@ fn writer_triangles(positions: Vec<[f32; 3]>, indices: Vec<u32>) -> Result<Write
             .any(|&v| v as usize >= positions.len() || v > i32::MAX as u32)
         || !finite_positions(&positions)
     {
-        return Err(invalid("invalid geometry"));
+        return Err(invalid("the operation produced an empty or non-finite mesh | fix: use dimensions between 0.0001 and 100000 metres"));
     }
     Ok(WriterGeometry {
         positions,
@@ -87,7 +87,7 @@ fn geometry_from_triangles(triangles: ba_shape::Geometry) -> Result<MeshGeometry
         || triangles.indices.is_empty()
         || !finite_positions(&triangles.positions)
     {
-        return Err(invalid("invalid geometry"));
+        return Err(invalid("the operation left no geometry | fix: check that it does not remove the whole object"));
     }
     let corner_count = triangles
         .indices
@@ -182,11 +182,42 @@ fn edge_count(geometry: &MeshGeometry) -> usize {
     seen.len()
 }
 
+fn normals_count(got: usize, vertices: usize, corners: usize) -> crate::Failure {
+    invalid(&format!(
+        "got {got} normals for a mesh with {vertices} vertices and {corners} face corners | fix: pass one xyz normal per vertex or one per face corner"
+    ))
+}
+
+fn check_bevel(size: &str, value: f32, segments: u32) -> Result<()> {
+    if !value.is_finite() || value <= 0.0 {
+        return Err(invalid(&format!(
+            "bevel {size} is {value} | fix: pass a {size} above 0 in metres, such as 0.02"
+        )));
+    }
+    if segments == 0 {
+        return Err(invalid(
+            "bevel segments is 0 | fix: pass 1 for a flat chamfer or 3 or more for a rounded edge",
+        ));
+    }
+    Ok(())
+}
+
 fn primitive_geometry(kind: u32, a: f32, b: f32, c: f32, segments: u32) -> Result<WriterGeometry> {
     use manifold_rust::{linalg::Vec3 as Size, manifold::Manifold};
 
-    if ![a, b, c].into_iter().all(f32::is_finite) || a <= 0. || (kind != 2 && b <= 0.) {
-        return Err(invalid("invalid primitive dimensions"));
+    let sizes: &[(&str, f32)] = match kind {
+        0 => &[("x", a), ("y", b), ("z", c)],
+        1 => &[("x", a), ("y", b)],
+        2 => &[("radius", a)],
+        3 | 4 => &[("radius", a), ("height", b)],
+        _ => &[("outer radius", a), ("height", b), ("inner radius", c)],
+    };
+    for &(size, value) in sizes {
+        if !value.is_finite() || value <= 0. {
+            return Err(invalid(&format!(
+                "{size} is {value} | fix: pass a size above 0 in metres; place the object with .at(x, y, z)"
+            )));
+        }
     }
     if kind == 1 {
         let (x, y) = (a / 2., b / 2.);
@@ -209,9 +240,9 @@ fn primitive_geometry(kind: u32, a: f32, b: f32, c: f32, segments: u32) -> Resul
     };
     let max_triangles = i32::MAX as u64 / 3;
     if kind != 0 && (segments < 3 || triangles_needed > max_triangles) {
-        return Err(invalid(
-            "invalid segment count or unrepresentable corner count",
-        ));
+        return Err(invalid(&format!(
+            "segments is {segments} | fix: pass 3 or more (32 to 96 looks round)"
+        )));
     }
     let (x, y, z) = (a as f64, b as f64, c as f64);
     let cylinder = |r, top| Manifold::cylinder_centered(y, r, top, n, true);
@@ -221,7 +252,12 @@ fn primitive_geometry(kind: u32, a: f32, b: f32, c: f32, segments: u32) -> Resul
         3 => cylinder(x, x),
         4 => cylinder(x, 0.),
         5 if c > 0. && c < a => cylinder(x, x).difference(&cylinder(z, z)),
-        _ => return Err(invalid("invalid primitive or inner radius")),
+        5 => {
+            return Err(invalid(&format!(
+                "inner radius {c} is not smaller than outer radius {a} | fix: pass the outer radius first, then a smaller inner radius"
+            )));
+        }
+        _ => return Err(invalid(&format!("unknown primitive kind {kind}"))),
     };
     let mesh = solid.get_mesh_gl(-1);
     writer_triangles(
@@ -251,7 +287,11 @@ pub(crate) fn add_mesh(
     tris: &[[u32; 3]],
 ) -> Result<u32> {
     if xyz.len() < 3 || tris.is_empty() || !finite_positions(xyz) {
-        return Err(invalid("invalid mesh name or counts"));
+        return Err(invalid(&format!(
+            "mesh '{name}' has {} vertices and {} triangles, or a position that is not finite | fix: pass at least 3 finite xyz positions and 1 triangle",
+            xyz.len(),
+            tris.len()
+        )));
     }
     let corner_count = tris
         .len()
@@ -268,7 +308,10 @@ pub(crate) fn add_mesh(
             || b > i32::MAX as u32
             || c > i32::MAX as u32
         {
-            return Err(invalid("nonfinite position or invalid triangle"));
+            return Err(invalid(&format!(
+                "mesh '{name}' triangle [{a}, {b}, {c}] repeats a vertex or points past the last vertex index {} | fix: use three different zero-based vertex indices",
+                xyz.len() - 1
+            )));
         }
         corner_verts.extend([a as i32, b as i32, c as i32]);
     }
@@ -308,9 +351,7 @@ pub(crate) fn rounded_box(
     radius: f32,
     segments: u32,
 ) -> Result<u32> {
-    if !radius.is_finite() || radius <= 0.0 || segments == 0 {
-        return Err(invalid("invalid bevel"));
-    }
+    check_bevel("radius", radius, segments)?;
     let base = dom_to_triangles(&writer_geo_to_dom(&primitive_geometry(0, x, y, z, 0)?))?;
     let baked = geometry_from_triangles(engine_result(
         model::bevel(&base, radius, segments as usize)
@@ -328,11 +369,11 @@ pub(crate) fn profile(
     closed: bool,
 ) -> Result<u32> {
     if ring.is_empty() || !ring.iter().flatten().all(|value| value.is_finite()) {
-        return Err(invalid("nonfinite profile or path"));
+        return Err(invalid("the profile is empty or has a number that is not finite | fix: pass finite number pairs"));
     }
     let result = if segments == 0 {
         if path.is_empty() || !finite_positions(path) {
-            return Err(invalid("nonfinite profile or path"));
+            return Err(invalid("the sweep path is empty or has a number that is not finite | fix: pass two or more finite x, y, z points"));
         }
         engine_result(model::sweep(ring, path))?
     } else {
@@ -364,9 +405,7 @@ fn set_mesh_normals(
             } else if normals.len() == corner_count {
                 MeshAttributeDomain::Corner
             } else {
-                return Err(invalid(
-                    "normals_len must match xyz_len (per-vertex) or corner_count * 3 (per-corner)",
-                ));
+                return Err(normals_count(normals.len(), vertex_count, corner_count));
             };
             let flat: Vec<f32> = normals.iter().flatten().copied().collect();
             dom(ctx.engine.mesh_attribute_set(
@@ -390,21 +429,27 @@ pub(crate) fn update_mesh(
     tris: Option<&[[u32; 3]]>,
 ) -> Result {
     if positions.len() < 3 || !finite_positions(positions) {
-        return Err(invalid("nonfinite vertex position"));
+        return Err(invalid(&format!(
+            "got {} positions, or one that is not finite | fix: pass at least 3 finite xyz positions",
+            positions.len()
+        )));
     }
     let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
     if let Some(norms) = normals
         && !norms.iter().flatten().all(|value| value.is_finite())
     {
-        return Err(invalid("nonfinite normal"));
+        return Err(invalid("a normal is not finite | fix: pass finite xyz normals"));
     }
     if let Some(tris) = tris {
         if tris.is_empty() {
-            return Err(invalid("triangle count out of range"));
+            return Err(invalid("the triangle list is empty | fix: pass at least one triangle"));
         }
         for &[a, b, c] in tris {
             if a == b || a == c || b == c || a.max(b).max(c) as usize >= positions.len() {
-                return Err(invalid("invalid or degenerate triangle index"));
+                return Err(invalid(&format!(
+                    "triangle [{a}, {b}, {c}] repeats a vertex or points past the last vertex index {} | fix: use three different zero-based vertex indices",
+                    positions.len() - 1
+                )));
             }
         }
         let old = dom(ctx.engine.mesh_geometry(mesh_h))?;
@@ -413,9 +458,7 @@ pub(crate) fn update_mesh(
             && norms.len() != positions.len()
             && norms.len() != corner_count
         {
-            return Err(invalid(
-                "normals_len must match xyz_len (per-vertex) or corner_count * 3 (per-corner)",
-            ));
+            return Err(normals_count(norms.len(), positions.len(), corner_count));
         }
         i32::try_from(corner_count).map_err(|_| invalid("too many corners"))?;
         let mut corner_verts = Vec::with_capacity(corner_count);
@@ -461,9 +504,7 @@ pub(crate) fn update_mesh(
         && norms.len() != positions.len()
         && norms.len() != corner_count
     {
-        return Err(invalid(
-            "normals_len must match xyz_len (per-vertex) or corner_count * 3 (per-corner)",
-        ));
+        return Err(normals_count(norms.len(), positions.len(), corner_count));
     }
     if old.positions.len() == positions.len() {
         let flat: Vec<f32> = positions.iter().flatten().copied().collect();
@@ -476,9 +517,11 @@ pub(crate) fn update_mesh(
             .iter()
             .any(|&vertex| vertex < 0 || vertex as usize >= positions.len())
         {
-            return Err(invalid(
-                "existing topology references vertex outside updated xyz buffer",
-            ));
+            return Err(invalid(&format!(
+                "got {} positions but the mesh's faces use {} vertices | fix: pass every vertex, or pass new triangle indices too",
+                positions.len(),
+                old.positions.len()
+            )));
         }
         let mut geometry = old;
         geometry.positions = positions.to_vec();
@@ -517,9 +560,9 @@ fn face_normal(geometry: &MeshGeometry, face: usize) -> Vec3 {
 
 pub(crate) fn shading(ctx: &mut EngineCtx<'_>, id: u32, angle_deg: f32) -> Result {
     if !angle_deg.is_finite() || (angle_deg != -1.0 && !(0.0..=180.0).contains(&angle_deg)) {
-        return Err(invalid(
-            "smooth angle must be 0..180 degrees or -1 for flat",
-        ));
+        return Err(invalid(&format!(
+            "smooth angle is {angle_deg} degrees | fix: pass 0 to 180 degrees, or call .flat() for flat shading"
+        )));
     }
     let (obj_h, mesh_h) = ctx.resolve_mesh_object(id)?;
     let geometry = dom(ctx.engine.mesh_geometry(mesh_h))?;
@@ -612,13 +655,11 @@ pub(crate) fn bevel(
     profile: f32,
     affect_verts: bool,
 ) -> Result {
-    if !width.is_finite()
-        || width <= 0.0
-        || segments == 0
-        || !profile.is_finite()
-        || !(0.0..=1.0).contains(&profile)
-    {
-        return Err(invalid("invalid bevel parameters"));
+    check_bevel("width", width, segments)?;
+    if !(0.0..=1.0).contains(&profile) {
+        return Err(invalid(&format!(
+            "bevel profile is {profile} | fix: pass 0 to 1, where 0.5 is round"
+        )));
     }
     let affect = if affect_verts { "VERTICES" } else { "EDGES" };
     run_bmesh_op(
@@ -639,7 +680,9 @@ pub(crate) fn bevel(
 
 pub(crate) fn subdivide(ctx: &mut EngineCtx<'_>, id: u32, cuts: u32, smoothness: f32) -> Result {
     if cuts == 0 || !smoothness.is_finite() || smoothness < 0.0 {
-        return Err(invalid("invalid subdivide parameters"));
+        return Err(invalid(&format!(
+            "subdivide got {cuts} cuts and smoothness {smoothness} | fix: pass 1 or more cuts and a smoothness of 0 or more"
+        )));
     }
     run_bmesh_op(
         ctx,
@@ -662,7 +705,9 @@ pub(crate) fn extrude(
     scale: f32,
 ) -> Result {
     if ![ox, oy, oz, scale].into_iter().all(f32::is_finite) || scale <= 0.0 {
-        return Err(invalid("invalid extrude parameters"));
+        return Err(invalid(&format!(
+            "extrude got offset [{ox}, {oy}, {oz}] and scale {scale} | fix: pass finite numbers and a scale above 0"
+        )));
     }
     run_bmesh_op(
         ctx,
@@ -807,7 +852,9 @@ fn replace_with_gn(
 
 pub(crate) fn solidify(ctx: &mut EngineCtx<'_>, id: u32, thickness: f32, offset: f32) -> Result {
     if !thickness.is_finite() || thickness == 0.0 || !offset.is_finite() {
-        return Err(invalid("invalid solidify parameters"));
+        return Err(invalid(&format!(
+            "solidify got thickness {thickness} and offset {offset} | fix: pass a thickness other than 0 in metres and an offset from -1 to 1"
+        )));
     }
     let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
     let old = dom(ctx.engine.mesh_geometry(mesh_h))?;
@@ -835,7 +882,9 @@ pub(crate) fn smooth_verts(
     iterations: u32,
 ) -> Result {
     if !factor.is_finite() || !(0.0..=1.0).contains(&factor) || iterations == 0 {
-        return Err(invalid("invalid smooth_verts parameters"));
+        return Err(invalid(&format!(
+            "smooth_verts got factor {factor} and {iterations} iterations | fix: pass a factor from 0 to 1 and 1 or more iterations"
+        )));
     }
     run_bmesh_op(
         ctx,
@@ -865,7 +914,9 @@ pub(crate) fn recalc_normals(ctx: &mut EngineCtx<'_>, id: u32, inside: bool) -> 
 
 pub(crate) fn merge_by_distance(ctx: &mut EngineCtx<'_>, id: u32, distance: f32) -> Result {
     if !distance.is_finite() || distance <= 0.0 {
-        return Err(invalid("invalid merge distance"));
+        return Err(invalid(&format!(
+            "merge distance is {distance} | fix: pass a distance above 0 in metres, such as 0.0001"
+        )));
     }
     run_bmesh_op(
         ctx,
@@ -880,7 +931,9 @@ pub(crate) fn merge_by_distance(ctx: &mut EngineCtx<'_>, id: u32, distance: f32)
 
 pub(crate) fn remesh(ctx: &mut EngineCtx<'_>, id: u32, voxel_size: f32) -> Result {
     if !voxel_size.is_finite() || voxel_size <= 0.0 {
-        return Err(invalid("invalid remesh voxel_size"));
+        return Err(invalid(&format!(
+            "remesh voxel_size is {voxel_size} | fix: pass a size above 0 in metres, such as 0.02"
+        )));
     }
     let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
     let old = dom(ctx.engine.mesh_geometry(mesh_h))?;
@@ -912,7 +965,9 @@ pub(crate) fn remesh(ctx: &mut EngineCtx<'_>, id: u32, voxel_size: f32) -> Resul
 
 pub(crate) fn decimate(ctx: &mut EngineCtx<'_>, id: u32, ratio: f32) -> Result {
     if !ratio.is_finite() || ratio <= 0.0 || ratio > 1.0 {
-        return Err(invalid("decimate ratio must be in (0, 1]"));
+        return Err(invalid(&format!(
+            "decimate ratio is {ratio} | fix: pass the share of triangles to keep, above 0 and up to 1 (0.5 keeps half)"
+        )));
     }
     let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
     let old = dom(ctx.engine.mesh_geometry(mesh_h))?;
@@ -1134,7 +1189,9 @@ fn world_triangles(
 
 pub(crate) fn shrinkwrap(ctx: &mut EngineCtx<'_>, id: u32, target_id: u32, offset: f32) -> Result {
     if id == target_id || !offset.is_finite() {
-        return Err(invalid("invalid shrinkwrap target or offset"));
+        return Err(invalid(&format!(
+            "shrinkwrap targets the object itself or has offset {offset} | fix: pass another object and a finite offset in metres"
+        )));
     }
     let (obj_h, mesh_h) = ctx.resolve_mesh_object(id)?;
     let (target_obj, _) = ctx.resolve_mesh_object(target_id)?;
@@ -1157,7 +1214,9 @@ pub(crate) fn array(
     oz: f32,
 ) -> Result {
     if count == 0 || ![ox, oy, oz].into_iter().all(f32::is_finite) {
-        return Err(invalid("invalid array parameters"));
+        return Err(invalid(&format!(
+            "array got count {count} and offset [{ox}, {oy}, {oz}] | fix: pass a count of 1 or more and finite offsets in metres"
+        )));
     }
     let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
     let old = dom(ctx.engine.mesh_geometry(mesh_h))?;
@@ -1182,9 +1241,9 @@ pub(crate) fn array(
 
 pub(crate) fn mirror_axes(ctx: &mut EngineCtx<'_>, id: u32, axis_mask: u32) -> Result {
     if axis_mask == 0 || axis_mask > 7 {
-        return Err(invalid(
-            "axis_mask must be non-zero bitmask of X(1)|Y(2)|Z(4)",
-        ));
+        return Err(invalid(&format!(
+            "axis_mask is {axis_mask} | fix: add up the axes to mirror: X is 1, Y is 2, Z is 4"
+        )));
     }
     let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
     let old = dom(ctx.engine.mesh_geometry(mesh_h))?;
@@ -1215,7 +1274,7 @@ fn replace_with_triangles(
     let faces = new.face_offsets.len().saturating_sub(1);
     if let Some(&material) = old.material_indices.first() {
         if old.material_indices.iter().any(|&other| other != material) {
-            return Err(invalid("model before assigning multiple materials"));
+            return Err(invalid("the object has more than one material, which this operation cannot keep | fix: run it before assigning the second material"));
         }
         new.material_indices = vec![material; faces];
     }
@@ -1232,7 +1291,12 @@ fn replace_with_triangles(
 
 pub(crate) fn boolean(ctx: &mut EngineCtx<'_>, id: u32, other_id: u32, op: &str) -> Result {
     if id == other_id {
-        return Err(invalid("self boolean"));
+        return Err(invalid("the cutter is the object itself | fix: pass another object as the cutter"));
+    }
+    if !matches!(op, "union" | "difference" | "intersect") {
+        return Err(invalid(&format!(
+            "boolean operation \"{op}\" does not exist | fix: pass \"union\", \"difference\" or \"intersect\""
+        )));
     }
     let (target_obj, target_mesh) = ctx.resolve_mesh_object(id)?;
     let (other_obj, _) = ctx.resolve_mesh_object(other_id)?;
@@ -1241,7 +1305,7 @@ pub(crate) fn boolean(ctx: &mut EngineCtx<'_>, id: u32, other_id: u32, op: &str)
     let mut output = engine_result(model::boolean(&first, &second, op))?;
     let inverse = matrix.inverse();
     if !inverse.is_finite() {
-        return Err(invalid("mesh transform is not invertible"));
+        return Err(invalid("the object's scale is 0 on an axis | fix: give it a scale other than 0 first"));
     }
     for position in &mut output.positions {
         *position = inverse.transform_point3(Vec3::from(*position)).to_array();
@@ -1261,7 +1325,7 @@ pub(crate) fn boolean(ctx: &mut EngineCtx<'_>, id: u32, other_id: u32, op: &str)
 
 pub(crate) fn modify(ctx: &mut EngineCtx<'_>, id: u32, op: &str, x: f32, y: f32, n: u32) -> Result {
     if !(x.is_finite() && y.is_finite()) {
-        return Err(invalid("nonfinite modifier"));
+        return Err(invalid(&format!("{op} got {x} and {y} | fix: pass finite numbers")));
     }
     let (obj_h, mesh_h) = ctx.resolve_mesh_object(id)?;
     let old = dom(ctx.engine.mesh_geometry(mesh_h))?;
@@ -1277,7 +1341,11 @@ pub(crate) fn modify(ctx: &mut EngineCtx<'_>, id: u32, op: &str, x: f32, y: f32,
         "subsurf" => engine_result(model::subsurf(&base, n))?,
         "displace" => engine_result(model::displace(base, x, y, n))?,
         "x" | "y" | "z" | "X" | "Y" | "Z" => engine_result(model::mirror(&base, op, x))?,
-        _ => return Err(invalid("unknown modifier or axis")),
+        _ => {
+            return Err(invalid(&format!(
+                "mirror axis \"{op}\" does not exist | fix: pass \"x\", \"y\" or \"z\""
+            )));
+        }
     };
     replace_with_triangles(ctx, mesh_h, &old, result)?;
     ctx.mark_edited();
@@ -1312,7 +1380,7 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
     seen.insert(target_id);
     for &other_id in other_ids {
         if !seen.insert(other_id) {
-            return Err(invalid("duplicate or self join object"));
+            return Err(invalid("join lists the target itself or the same object twice | fix: list every other object once"));
         }
     }
     if other_ids.is_empty() {
@@ -1329,11 +1397,11 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
     };
     let target_world = ctx.world_matrix(target_obj);
     if target_world.determinant().abs() <= 1e-12 {
-        return Err(invalid("target transform is not invertible"));
+        return Err(invalid("the target's scale is 0 on an axis | fix: give it a scale other than 0 first"));
     }
     let target_inverse = target_world.inverse();
     if !target_inverse.is_finite() {
-        return Err(invalid("target transform is not invertible"));
+        return Err(invalid("the target's scale is 0 on an axis | fix: give it a scale other than 0 first"));
     }
     let mut objects = Vec::with_capacity(other_ids.len() + 1);
     objects.push((target_obj, target_mesh, true));
@@ -1965,7 +2033,7 @@ pub(crate) fn set_modifier_param(
     value: f32,
 ) -> Result {
     if !value.is_finite() {
-        return Err(invalid("non-finite modifier parameter"));
+        return Err(invalid(&format!("{param_name} is {value} | fix: pass a finite number")));
     }
     let (obj_h, _) = ctx.resolve_mesh_object(id)?;
     let modifier = dom(ctx.engine.find_modifier(obj_h, mod_name))?;
@@ -1992,7 +2060,9 @@ pub(crate) fn set_modifier_param(
             } else if existing.is_number() {
                 (param_name, 1)
             } else {
-                return Err(invalid("modifier parameter is not numeric"));
+                return Err(invalid(&format!(
+                    "modifier '{mod_name}' parameter {param_name} does not hold a number | fix: remove the modifier and add it again with the wanted option"
+                )));
             }
         }
     };
@@ -2001,7 +2071,10 @@ pub(crate) fn set_modifier_param(
         0 => {
             let rounded = value.round();
             if !(0.0..=i32::MAX as f32).contains(&rounded) {
-                return Err(invalid("modifier integer parameter out of range"));
+                return Err(invalid(&format!(
+                    "modifier '{mod_name}' parameter {param_name} is {value} | fix: pass 0 to {}",
+                    i32::MAX
+                )));
             }
             json!(rounded as i64)
         }
@@ -2058,10 +2131,14 @@ pub(crate) fn set_attribute(
     data: &[f32],
 ) -> Result {
     if !matches!(components, 1 | 3 | 4) {
-        return Err(invalid("attribute tuple count or width"));
+        return Err(invalid(&format!(
+            "attribute '{name}' has width {components} | fix: pass 1 for a number, 3 for a vector or 4 for a color"
+        )));
     }
     if !data.iter().all(|value| value.is_finite()) {
-        return Err(invalid("nonfinite attribute"));
+        return Err(invalid(&format!(
+            "attribute '{name}' has a value that is not finite | fix: pass finite numbers"
+        )));
     }
     let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
     let geometry = dom(ctx.engine.mesh_geometry(mesh_h))?;
@@ -2076,7 +2153,11 @@ pub(crate) fn set_attribute(
         .checked_mul(components as usize)
         .ok_or_else(|| invalid("attribute overflow"))?;
     if data.len() != expected_len {
-        return Err(invalid("attribute tuple count or width"));
+        let place = ["vertex", "face corner", "face", "edge"][domain as usize];
+        return Err(invalid(&format!(
+            "attribute '{name}' got {} numbers but needs {expected_len} | fix: pass {components} per {place}; the mesh has {expected}",
+            data.len()
+        )));
     }
     let (domain, ty) = match (domain, components) {
         (0, 1) => (MeshAttributeDomain::Point, MeshAttributeType::Float),
@@ -2123,7 +2204,7 @@ fn shape_key_block_by_name(
             return Ok(block);
         }
     }
-    Err(invalid(&format!("shape key {key_name:?}")))
+    Err(invalid(&format!("the object has no shape key {key_name:?} | fix: create it first with .shape_key(name, xyz)")))
 }
 
 pub(crate) fn add_shape_key(
@@ -2133,17 +2214,25 @@ pub(crate) fn add_shape_key(
     xyz: &[[f32; 3]],
 ) -> Result<u32> {
     if !finite_positions(xyz) {
-        return Err(invalid("nonfinite shape key coordinate"));
+        return Err(invalid(&format!(
+            "shape key '{name}' has a coordinate that is not finite | fix: pass finite xyz positions"
+        )));
     }
     let (obj_h, mesh_h) = ctx.resolve_mesh_object(id)?;
     let geometry = dom(ctx.engine.mesh_geometry(mesh_h))?;
     if geometry.positions.len() != xyz.len() {
-        return Err(invalid("shape key point count"));
+        return Err(invalid(&format!(
+            "shape key '{name}' got {} points but the mesh has {} vertices | fix: pass one xyz position per vertex",
+            xyz.len(),
+            geometry.positions.len()
+        )));
     }
     let blocks = shape_key_blocks(ctx.engine, mesh_h)?;
     for &block in &blocks {
         if dom(ctx.engine.value(block))?.string("name") == name {
-            return Err(invalid("duplicate shape key"));
+            return Err(invalid(&format!(
+                "shape key '{name}' already exists on this object | fix: use another name"
+            )));
         }
     }
     if blocks.is_empty() {
@@ -2164,14 +2253,14 @@ pub(crate) fn add_shape_key(
 
 pub(crate) fn set_shape_key(ctx: &mut EngineCtx<'_>, id: u32, key_id: u32, value: f32) -> Result {
     if !value.is_finite() {
-        return Err(invalid("nonfinite weight"));
+        return Err(invalid(&format!("shape key weight is {value} | fix: pass a finite number, usually 0 to 1")));
     }
     let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
     let blocks = shape_key_blocks(ctx.engine, mesh_h)?;
     let block = blocks
         .get(key_id as usize)
         .copied()
-        .ok_or_else(|| invalid("shape key id"))?;
+        .ok_or_else(|| invalid("the shape key no longer exists on this object | fix: use the handle .shape_key(...) returned"))?;
     dom(ctx.engine.set_json(block, "value", json!(f64::from(value))))?;
     ctx.mark_edited();
     Ok(())
@@ -2184,7 +2273,7 @@ pub(crate) fn set_shape_key_name(
     value: f32,
 ) -> Result {
     if !value.is_finite() {
-        return Err(invalid("nonfinite weight"));
+        return Err(invalid(&format!("shape key weight is {value} | fix: pass a finite number, usually 0 to 1")));
     }
     let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
     let block = shape_key_block_by_name(ctx.engine, mesh_h, key_name)?;
@@ -2201,14 +2290,14 @@ pub(crate) fn key_shape_key(
     value: f32,
 ) -> Result {
     if !value.is_finite() {
-        return Err(invalid("nonfinite weight"));
+        return Err(invalid(&format!("shape key weight is {value} | fix: pass a finite number, usually 0 to 1")));
     }
     let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
     let blocks = shape_key_blocks(ctx.engine, mesh_h)?;
     let block = blocks
         .get(key_id as usize)
         .copied()
-        .ok_or_else(|| invalid("shape key id"))?;
+        .ok_or_else(|| invalid("the shape key no longer exists on this object | fix: use the handle .shape_key(...) returned"))?;
     let previous = dom(ctx.engine.get_json(block, "value"))?
         .as_f64()
         .ok_or_else(|| invalid("invalid shape key value"))?;
@@ -2229,7 +2318,7 @@ pub(crate) fn key_shape_key_name(
     value: f32,
 ) -> Result {
     if !value.is_finite() {
-        return Err(invalid("nonfinite weight"));
+        return Err(invalid(&format!("shape key weight is {value} | fix: pass a finite number, usually 0 to 1")));
     }
     let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
     let block = shape_key_block_by_name(ctx.engine, mesh_h, key_name)?;
@@ -2247,12 +2336,16 @@ pub(crate) fn key_shape_key_name(
 
 pub(crate) fn set_uv(ctx: &mut EngineCtx<'_>, id: u32, uv: &[[f32; 2]]) -> Result {
     if !uv.iter().flatten().all(|value| value.is_finite()) {
-        return Err(invalid("non-finite UV"));
+        return Err(invalid("a UV number is not finite | fix: pass finite u, v pairs"));
     }
     let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
     let geometry = dom(ctx.engine.mesh_geometry(mesh_h))?;
     if geometry.corner_verts.len() != uv.len() {
-        return Err(invalid("expected one UV per corner"));
+        return Err(invalid(&format!(
+            "got {} UV pairs but the mesh has {} face corners | fix: pass one u, v pair per face corner",
+            uv.len(),
+            geometry.corner_verts.len()
+        )));
     }
     if uv.is_empty() {
         ctx.mark_edited();
@@ -2273,12 +2366,16 @@ pub(crate) fn set_uv_named(
     uv: &[[f32; 2]],
 ) -> Result {
     if !uv.iter().flatten().all(|value| value.is_finite()) {
-        return Err(invalid("non-finite UV"));
+        return Err(invalid("a UV number is not finite | fix: pass finite u, v pairs"));
     }
     let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
     let geometry = dom(ctx.engine.mesh_geometry(mesh_h))?;
     if geometry.corner_verts.len() != uv.len() {
-        return Err(invalid("expected one UV per corner"));
+        return Err(invalid(&format!(
+            "got {} UV pairs but the mesh has {} face corners | fix: pass one u, v pair per face corner",
+            uv.len(),
+            geometry.corner_verts.len()
+        )));
     }
     if uv.is_empty() {
         ctx.mark_edited();
@@ -2298,9 +2395,9 @@ pub(crate) fn set_uv_named(
 
 fn unwrap_uv(geometry: &MeshGeometry, method: &str, margin: f32) -> Result<Vec<[f32; 2]>> {
     if !(0.0..0.5).contains(&margin) || !matches!(method, "smart" | "angle" | "box") {
-        return Err(invalid(
-            "expected smart, angle or box and margin in [0,0.5)",
-        ));
+        return Err(invalid(&format!(
+            "UV unwrap got method \"{method}\" and margin {margin} | fix: pass \"smart\", \"angle\" or \"box\" and a margin from 0 to below 0.5"
+        )));
     }
     let mut projected = Vec::new();
     let mut bounds = BTreeMap::new();
@@ -2334,7 +2431,7 @@ fn unwrap_uv(geometry: &MeshGeometry, method: &str, margin: f32) -> Result<Vec<[
             .into_iter()
             .fold(Vec3::ZERO, |sum, value| sum + value)
             .try_normalize()
-            .ok_or_else(|| invalid("degenerate UV face"))?;
+            .ok_or_else(|| invalid("a face has zero area, so it cannot be unwrapped | fix: call .merge_by_distance(0.0001) first"))?;
         let axis = normal.abs().max_position();
         let sign = normal[axis].signum();
         let (chart, u, v) = if method == "angle" {
@@ -2406,12 +2503,18 @@ pub(crate) fn set_vertex_group(
         .iter()
         .all(|weight| weight.is_finite() && (0.0..=1.0).contains(weight))
     {
-        return Err(invalid("vertex group weights must be finite in [0, 1]"));
+        return Err(invalid(&format!(
+            "vertex group '{name}' has a weight outside 0 to 1 | fix: pass weights from 0 to 1"
+        )));
     }
     let (obj_h, mesh_h) = ctx.resolve_mesh_object(id)?;
     let geometry = dom(ctx.engine.mesh_geometry(mesh_h))?;
     if weights.len() != geometry.positions.len() {
-        return Err(invalid("vertex group weight count must match vertex count"));
+        return Err(invalid(&format!(
+            "vertex group '{name}' got {} weights but the mesh has {} vertices | fix: pass one weight per vertex",
+            weights.len(),
+            geometry.positions.len()
+        )));
     }
     dom(ctx.engine.vertex_group_assign(obj_h, name, &[], weights, 0))?;
     ctx.mark_edited();
@@ -2423,12 +2526,16 @@ pub(crate) fn set_creases(ctx: &mut EngineCtx<'_>, id: u32, values: &[f32]) -> R
         .iter()
         .all(|value| value.is_finite() && (0.0..=1.0).contains(value))
     {
-        return Err(invalid("crease values must be finite in [0, 1]"));
+        return Err(invalid("a crease value is outside 0 to 1 | fix: pass values from 0 to 1"));
     }
     let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
     let geometry = dom(ctx.engine.mesh_geometry(mesh_h))?;
     if values.len() != edge_count(&geometry) {
-        return Err(invalid("crease values must match edge count"));
+        return Err(invalid(&format!(
+            "got {} crease values but the mesh has {} edges | fix: pass one value per edge",
+            values.len(),
+            edge_count(&geometry)
+        )));
     }
     if values.is_empty() {
         ctx.mark_edited();
@@ -2448,7 +2555,10 @@ pub(crate) fn set_sharp_edges(ctx: &mut EngineCtx<'_>, id: u32, edges: &[[u32; 2
     let mut sharp = BTreeSet::new();
     for &[a, b] in edges {
         if a == b || a as usize >= vertex_count || b as usize >= vertex_count {
-            return Err(invalid("invalid sharp edge vertex index"));
+            return Err(invalid(&format!(
+                "sharp edge [{a}, {b}] repeats a vertex or points past the last vertex index {} | fix: use two different zero-based vertex indices",
+                vertex_count.saturating_sub(1)
+            )));
         }
         sharp.insert((a.min(b), a.max(b)));
     }

@@ -806,22 +806,47 @@ pub extern service Baku {
 }
 
 
-fn expect_ok(status: i32) fails { BaError } {
+fn expect_ok(status: i32) needs { Baku } fails { BaError } {
     if status != BA_OK {
-        fail BaError { status: status }
+        fail BaError { status: status, said: last_error_text() }
+    }
+}
+
+priv fn last_error_text() -> str needs { Baku } {
+    try { Baku.ba_last_error().to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Reject a call before it reaches the engine. `said` names the exact value, why it cannot
+/// work and, after ` | fix: `, what to pass instead.
+priv fn rejected(status: i32, said: str) -> BaError needs { Baku } {
+    set_last_error(said)
+    BaError { status: status, said: said.clone() }
+}
+
+/// Require a flat number list to hold whole groups of `width`.
+priv fn packed(list: str, len: u64, width: u64, layout: str) needs { Baku } fails { BaError } {
+    if len % width != 0u64 {
+        fail rejected(BA_INVALID_ARGUMENT, "`${list}` has ${len} numbers, which is not a whole number of ${layout} groups | fix: pass ${width} numbers per entry")
+    }
+}
+
+/// Require a number list to have the length another argument implies.
+priv fn counted(list: str, len: u64, wanted: u64, rule: str) needs { Baku } fails { BaError } {
+    if len != wanted {
+        fail rejected(BA_INVALID_ARGUMENT, "`${list}` has ${len} numbers but this call needs ${wanted} | fix: pass ${rule}")
     }
 }
 
 /// Decode the first `n` bytes of `buf` as UTF-8.
 priv fn read_utf8_from_buf(buf: Vec<u8>, n: u64) -> str fails { BaError } {
     if n > buf.len() {
-        fail BaError { status: BA_INVALID_ARGUMENT }
+        fail BaError { status: BA_INVALID_ARGUMENT, said: "engine reported ${n} text bytes but the buffer holds ${buf.len()}" }
     }
     let view = buf.view_of()
     let s = try {
         std.text.from_utf8_slice(view[0..n])?
     } catch {
-        std.Malformed { .. } => fail BaError { status: BA_INVALID_ARGUMENT }
+        std.Malformed { .. } => fail BaError { status: BA_INVALID_ARGUMENT, said: "engine returned a name that is not valid UTF-8" }
     }
     s
 }
@@ -830,7 +855,7 @@ priv fn read_utf8_from_buf(buf: Vec<u8>, n: u64) -> str fails { BaError } {
 /// A trailing NUL terminator does not produce a final empty string.
 priv fn split_nul_strings(buf: Vec<u8>, n: u64) -> Vec<str> fails { BaError } {
     if n > buf.len() {
-        fail BaError { status: BA_INVALID_ARGUMENT }
+        fail BaError { status: BA_INVALID_ARGUMENT, said: "engine reported ${n} text bytes but the buffer holds ${buf.len()}" }
     }
     let out: Vec<str> = []
     let view = buf.view_of()
@@ -841,7 +866,7 @@ priv fn split_nul_strings(buf: Vec<u8>, n: u64) -> Vec<str> fails { BaError } {
             let s = try {
                 std.text.from_utf8_slice(view[start..i])?
             } catch {
-                std.Malformed { .. } => fail BaError { status: BA_INVALID_ARGUMENT }
+                std.Malformed { .. } => fail BaError { status: BA_INVALID_ARGUMENT, said: "engine returned a name that is not valid UTF-8" }
             }
             out.push(s)
             start = i + 1u64
@@ -852,7 +877,7 @@ priv fn split_nul_strings(buf: Vec<u8>, n: u64) -> Vec<str> fails { BaError } {
         let s = try {
             std.text.from_utf8_slice(view[start..n])?
         } catch {
-            std.Malformed { .. } => fail BaError { status: BA_INVALID_ARGUMENT }
+            std.Malformed { .. } => fail BaError { status: BA_INVALID_ARGUMENT, said: "engine returned a name that is not valid UTF-8" }
         }
         out.push(s)
     }
@@ -1066,9 +1091,8 @@ pub fn scene_free(scene: u64) needs { Baku } fails { BaError } {
 /// Add a triangle mesh from packed XYZ vertices and zero-based triangle indices.
 pub fn scene_add_mesh(scene: u64, name: std.ffi.CStr,
                       xyz: [f32], indices: [u32]) -> u32 needs { Baku } fails { BaError } {
-    if xyz.len % 3u64 != 0u64 || indices.len % 3u64 != 0u64 {
-        fail BaError { status: BA_INVALID_ARGUMENT }
-    }
+    packed("xyz", xyz.len, 3u64, "x, y, z")?
+    packed("indices", indices.len, 3u64, "triangle")?
     let mesh_id: u32 = 0u32
     expect_ok(Baku.ba_scene_add_mesh(
         scene, name,
@@ -1080,9 +1104,7 @@ pub fn scene_add_mesh(scene: u64, name: std.ffi.CStr,
 
 /// Set translation XYZ, XYZ Euler radians and scale XYZ for a mesh.
 pub fn scene_set_transform(scene: u64, mesh_id: u32, trs: [f32]) needs { Baku } fails { BaError } {
-    if trs.len != 9u64 {
-        fail BaError { status: BA_INVALID_ARGUMENT }
-    }
+    counted("trs", trs.len, 9u64, "location xyz, rotation xyz in radians, scale xyz")?
     expect_ok(Baku.ba_scene_set_transform(scene, mesh_id, trs))?
 }
 
@@ -1096,9 +1118,7 @@ pub fn scene_export_bsg1(scene: u64, descriptor: std.ffi.CStr,
 /// Apply a column-major 4x4 affine matrix and subdivision levels to a mesh.
 pub fn geonodes_eval(scene: u64, mesh_id: u32, matrix: [f32],
                      subdivision_levels: u32) needs { Baku } fails { BaError } {
-    if matrix.len != 16u64 {
-        fail BaError { status: BA_INVALID_ARGUMENT }
-    }
+    counted("matrix", matrix.len, 16u64, "a column-major 4x4 matrix")?
     expect_ok(Baku.ba_geonodes_eval(scene, mesh_id, matrix, subdivision_levels))?
 }
 
@@ -1127,7 +1147,7 @@ pub fn fluid_mask_len(sim: u64, pass_kind: u32) -> u64 needs { Baku } fails { Ba
     let status: i32 = Baku.ba_fluid_read_mask(sim, pass_kind, mut none,
         std.ffi.CSize.from_u64(0u64), mut required)
     if status != BA_OK && status != BA_BUFFER_TOO_SMALL {
-        fail BaError { status: status }
+        expect_ok(status)?
     }
     required.to_u64()
 }
@@ -1512,6 +1532,7 @@ pub struct BaFarmCloudScaleDesc {
 
 /// Raw Farm C ABI operations from `baku.h`.
 pub extern service BakuFarm {
+    fn farm_last_error() -> std.ffi.CStr = "ba_last_error";
     fn ba_bytes_free(mut bytes: BaBytes) -> i32 = "ba_bytes_free";
     fn ba_farm_connect(runtime_dir: Option<std.ffi.CStr>,
                        cap_path: Option<std.ffi.CStr>,
@@ -1584,9 +1605,10 @@ pub extern service BakuFarm {
                                pod_id: Option<std.ffi.CStr>) -> i32 = "ba_farm_cloud_terminate";
 }
 
-priv fn farm_expect_ok(status: i32) fails { BaError } {
+priv fn farm_expect_ok(status: i32) needs { BakuFarm } fails { BaError } {
     if status != BA_OK {
-        fail BaError { status: status }
+        let said = try { BakuFarm.farm_last_error().to_str()? } catch { std.Malformed { .. } => "" }
+        fail BaError { status: status, said: said }
     }
 }
 
@@ -1861,7 +1883,7 @@ pub fn farm_watch_poll(watch: u64, timeout_ms: i64) -> BaFarmWatchEvent needs { 
 pub fn farm_watch_fd(watch: u64) -> i64 needs { BakuFarm } fails { BaError } {
     let fd: i64 = BakuFarm.ba_farm_watch_fd(watch)
     if fd < 0i64 {
-        fail BaError { status: BA_INVALID_HANDLE }
+        farm_expect_ok(BA_INVALID_HANDLE)?
     }
     fd
 }

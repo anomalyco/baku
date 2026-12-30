@@ -103,7 +103,8 @@ pub fn Actor.hold_id(a: Actor, name: str, id: u32) -> Actor needs { Baku, BakuEx
 }
 // Many keys in one edit: rising frames, four floats per key, ids or none.
 pub fn Actor.keys(a: Actor, name: str, kind: u32, frames: [f32], values: [f32], ids: [u32], interpolation: u32) -> Actor needs { Baku, BakuExt } fails { BaError } {
-    if values.len != frames.len * 4 || (ids.len != 0 && ids.len != frames.len) { fail BaError { status: BA_INVALID_ARGUMENT } }
+    counted("values", values.len, frames.len * 4, "four numbers for each of the ${frames.len} frames")?
+    if ids.len != 0 { counted("ids", ids.len, frames.len, "one id per frame, or [] for none")? }
     let some: Option<[u32]> = if ids.len == 0 { .None } else { .Some { value: ids } }
     provide { std.mem.Arena } {
         expect_ok(BakuExt.channel_keys(a.scene.handle,cstr(a.entity)?,cstr(name)?,kind,frames,values,some,std.ffi.CSize.from_u64(frames.len),interpolation))?
@@ -226,6 +227,6 @@ pub fn ext_root(ext_id: str) -> str needs { Baku, BakuExt } fails { BaError } {
     try {
         std.text.from_utf8_slice(buf.view_of())?
     } catch {
-        std.Malformed { .. } => fail BaError { status: BA_ENGINE }
+        std.Malformed { .. } => fail rejected(BA_ENGINE, "engine returned text that is not valid UTF-8")
     }
 }

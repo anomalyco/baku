@@ -4468,26 +4468,13 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
             }
             if !reason.is_empty() || retryable {
                 let mut d = serde_json::Map::new();
-                if reason == "BA_HOTLOAD_OTHER_BUILD" {
+                if reason == "other_build" {
                     d.insert(
                         "status".into(),
                         json!(handlers::blood::BA_HOTLOAD_OTHER_BUILD),
                     );
-                    d.insert(
-                        "status_name".into(),
-                        Value::String("BA_HOTLOAD_OTHER_BUILD".into()),
-                    );
                     d.insert("entry_invoked".into(), Value::Bool(false));
-                    d.insert("trapped".into(), Value::Bool(false));
-                    d.insert("trap_code".into(), json!(0));
                     d.insert("rolled_back".into(), Value::Bool(true));
-                    d.insert(
-                        "ba_last_error".into(),
-                        Value::String(
-                            "direct Blood plugin was compiled for a different Baku build/ABI"
-                                .into(),
-                        ),
-                    );
                 }
                 if !reason.is_empty() {
                     d.insert("reason".into(), Value::String(reason));

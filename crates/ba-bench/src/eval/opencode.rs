@@ -602,7 +602,9 @@ pub fn format_opencode_transcript(tel: &AgentTelemetry, stderr: &str) -> String 
             .unwrap_or_else(|| "-".to_string());
         if is_shell_tool(&ev.tool) {
             let _ = writeln!(out, "\n[turn {} | {} | {} | {}]", ev.turn, ev.tool, ev.status, dur);
-            let _ = writeln!(out, "$ {}", ev.command);
+            for (runs, line) in shell_lines(&ev.command) {
+                let _ = writeln!(out, "{}{line}", if runs { "$ " } else { "" });
+            }
         } else {
             let _ = writeln!(
                 out,
@@ -628,6 +630,43 @@ pub fn format_opencode_transcript(tel: &AgentTelemetry, stderr: &str) -> String 
         let _ = writeln!(out, "\n[stderr]\n{}", stderr.trim_end());
     }
     out
+}
+
+/// The lines of `cmd`, continuations joined, and whether the shell runs them (`true`) or a
+/// heredoc holds them.
+pub fn shell_lines(cmd: &str) -> Vec<(bool, String)> {
+    let mut lines: Vec<(bool, String)> = Vec::new();
+    let mut heredoc: Option<String> = None;
+    let mut continued = false;
+    for line in cmd.lines() {
+        if let Some(end) = &heredoc {
+            let ends = line.trim() == end;
+            lines.push((false, line.to_owned()));
+            if ends {
+                heredoc = None;
+            }
+            continue;
+        }
+        let text = line.strip_suffix('\\').unwrap_or(line);
+        match lines.last_mut() {
+            Some((_, last)) if continued => last.push_str(text),
+            _ => lines.push((true, text.to_owned())),
+        }
+        continued = text.len() < line.len();
+        if let Some((_, tail)) = line.split_once("<<")
+            && !tail.starts_with('<')
+        {
+            let end: String = tail
+                .trim_start_matches('-')
+                .trim_start()
+                .trim_start_matches(['\'', '"'])
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            heredoc = (!end.is_empty()).then_some(end);
+        }
+    }
+    lines
 }
 
 pub fn is_shell_tool(tool: &str) -> bool {
@@ -696,7 +735,7 @@ pub fn scan_for_render_workarounds(cmd: &str, requested_device: Option<&str>) ->
         || lower.contains("until ")
         || lower.contains("xargs ")
         || lower.contains("seq ");
-    if has_shell_loop && (lower.contains("render.frame") || lower.contains("missing()")) {
+    if loops_over_frames(&lower) {
         push("manual_frame_render_loop: manual shell loop around render.frame / missing() instead of native render.sequence".into());
     }
     if lower.contains("missing()") && (lower.contains("render.sequence") || lower.contains("render.frame")) {
@@ -842,7 +881,8 @@ fn scan_shell_command_for_prohibited_into(cmd: &str, depth: usize, found: &mut V
                     push(name, found);
                 }
                 // Do not treat prose arguments to pure print builtins as invocations.
-                skip_bare_words = matches!(lower.as_str(), "echo" | "printf");
+                // `ba search node` looks the word up.
+                skip_bare_words = matches!(lower.as_str(), "echo" | "printf" | "ba");
                 // Recursively inspect `bash -c "..."` / `sh -c '...'` bodies.
                 if depth < 2
                     && matches!(lower.as_str(), "bash" | "sh" | "zsh" | "dash" | "ksh")
@@ -1096,6 +1136,7 @@ fn extract_inline_fix_hint(text: &str) -> Option<String> {
 }
 
 fn detect_qa_signals(cmd: &str) -> Vec<&'static str> {
+    let cmd = &without_lookups(cmd);
     let mut sigs = Vec::new();
     for (needle, label) in [
         ("ba lint", "ba lint"),
@@ -1103,6 +1144,12 @@ fn detect_qa_signals(cmd: &str) -> Vec<&'static str> {
         ("scene.lint", "scene.lint"),
         ("camera.project", "camera.project"),
         ("spatial.clearance", "spatial.clearance"),
+        ("spatial.section", "spatial.section"),
+        ("scene.overlaps", "scene.overlaps"),
+        (".clearance", "Blood clearance"),
+        (".overlaps(", "s.overlaps"),
+        (".bounds()", "o.bounds"),
+        (".project(", "cam.project"),
         ("scene.inspect", "scene.inspect"),
         ("scene.object_inspect", "scene.object_inspect"),
         ("--preview", "--preview"),
@@ -1114,6 +1161,43 @@ fn detect_qa_signals(cmd: &str) -> Vec<&'static str> {
         }
     }
     sigs
+}
+
+/// `cmd` without the segments that only look a command up (`ba describe render.frame`).
+fn without_lookups(cmd: &str) -> String {
+    cmd.lines()
+        .map(|line| {
+            split_shell_segments(line)
+                .into_iter()
+                .filter(|seg| !is_discovery_cmd(seg))
+                .collect::<Vec<_>>()
+                .join(" ; ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Does a shell loop in `cmd` run `render.frame` (or poll `missing()`) in its body?
+fn loops_over_frames(cmd: &str) -> bool {
+    let renders = |seg: &str| seg.contains("render.frame") || seg.contains("missing()");
+    let mut depth = 0u32;
+    let lines = shell_lines(cmd);
+    let run = lines.iter().filter(|(runs, _)| *runs);
+    for seg in run.flat_map(|(_, line)| split_shell_segments(line)) {
+        let head = seg.trim().trim_start_matches("do ").trim_start();
+        if ["for ", "while ", "until "].iter().any(|word| head.starts_with(word)) {
+            depth += 1;
+            // The list of a `for` names things; only the condition of the others runs.
+            if !head.starts_with("for ") && renders(head) {
+                return true;
+            }
+        } else if head.starts_with("done") {
+            depth = depth.saturating_sub(1);
+        } else if (depth > 0 || head.starts_with("xargs ")) && renders(head) && !is_discovery_cmd(head) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_discovery_cmd(cmd: &str) -> bool {
@@ -1325,7 +1409,11 @@ fn is_ba_run_in_execute(code: &str) -> bool {
 }
 
 fn extract_final_render_target(cmd: &str) -> Option<String> {
-    if cmd.contains("--preview") || cmd.contains("--views") {
+    let cmd = &without_lookups(cmd);
+    if ["--preview", "--views", "--preset workbench", "--preset wireframe"]
+        .iter()
+        .any(|draft| cmd.contains(draft))
+    {
         return None;
     }
     let tokens: Vec<&str> = cmd.split_whitespace().collect();
@@ -1479,7 +1567,7 @@ pub fn analyze_tool_events(events: &[ToolEvent]) -> (EfficiencyMetrics, Vec<Fric
             || ev.output.contains("BLOOD_COMPILE_ERROR")
             || ev.output.contains("blood compile error");
 
-        // Ignore `ba run --help` (which returns SHAPE_ERROR in dev-109) as a compile/run attempt.
+        // Ignore `ba run --help` as a compile/run attempt.
         let is_help_only = cmd.trim().ends_with("--help") || cmd.trim().ends_with(" -h");
 
         if is_ba_run && !is_help_only {

@@ -53,6 +53,7 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi
 ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
 
 [target.'cfg(unix)'.dependencies]
+addr2line = { version = "0.27", default-features = false, features = ["loader"] }
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]

@@ -22,11 +22,11 @@ Guide sections (`ba guide <section>` | `ba guide <ext-id> [topic]`):
   fluid      GPU APIC/FLIP liquids (s.liquid presets: Water/ArterialBlood/Honey/...), smoke, rain, Beer-Lambert optics, FluidCollider.actor
   rig        skeletal rigging, humanoid staging, armature pose, IK
   scene      continuous multi-camera s.shot, lights, animation, cloth/rigid/hair/soft-body physics, rendering
-  qa         spatial QA, clearance, contact sheets, BA1xx-BA5xx errors
+  lookdev    placement, clearance, contact, framing & image checks before final renders
   farm       LAN & Cloud render farm, pairing, dispatch, P2P extensions
   all        full concatenation of all guide sections
 
-Discovery: ba commands | ba search <words> | ba describe <cmd> [--full] | ba guide --errors
+Discovery: ba commands | ba search <words> | ba describe <cmd> [--full]
 SDK files: ~/.local/share/baku/current/bindings/blood/*.blood (or bindings/blood/*.blood)
 "#;
 
@@ -201,7 +201,7 @@ fn topic(name: &str) -> Result<String, CliError> {
                         )
                     };
                     CliError::unknown_command(format!(
-                        "error[BA401]: Unknown topic '{}' for extension '{}'",
+                        "extension '{1}' has no guide topic '{0}'",
                         sub_query.trim(),
                         guide.id
                     ))
@@ -229,7 +229,7 @@ fn topic(name: &str) -> Result<String, CliError> {
     }
     hint.push_str(" Try ba guide --list, ba commands or ba search <words>.");
     Err(
-        CliError::unknown_command(format!("error[BA401]: Unknown topic or command '{name}'"))
+        CliError::unknown_command(format!("no guide topic or command is named '{name}'"))
             .with_hint(hint),
     )
 }
@@ -343,15 +343,12 @@ fn lookup(globals: &Globals, args: &[String], allow_topics: bool) -> i32 {
     }
     let mut as_json = false;
     let mut full = false;
-    let mut errors = false;
     let mut name: Option<String> = None;
     for arg in args {
         if arg == "--json" {
             as_json = true;
         } else if arg == "--full" {
             full = true;
-        } else if arg == "--errors" {
-            errors = true;
         } else if arg == "--help" || arg == "-h" {
             continue;
         } else if arg.starts_with('-') {
@@ -365,12 +362,6 @@ fn lookup(globals: &Globals, args: &[String], allow_topics: bool) -> i32 {
         } else {
             name = Some(arg.clone());
         }
-    }
-    if errors {
-        if name.is_some() {
-            return usage("--errors takes no command name");
-        }
-        return describe_errors(globals, as_json);
     }
     let Some(name) = name else {
         return if allow_topics {
@@ -642,41 +633,6 @@ fn ext_v2_help(name: &str) -> Option<&'static str> {
         ),
         _ => return None,
     })
-}
-
-/// `ba describe --errors`: every error code with its meaning, typical fix and retryability.
-fn describe_errors(globals: &Globals, as_json: bool) -> i32 {
-    let catalog = ba_mcp::result::error_catalog();
-    if as_json {
-        output::print_json(&catalog, globals.pretty);
-        return 0;
-    }
-    let exits: Vec<String> = catalog["exit_codes"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .map(|(code, meaning)| format!("{code} {}", meaning.as_str().unwrap_or_default()))
-        .collect();
-    let mut text = format!(
-        "Error shape and retry rules: ba guide.\nExit codes: {}.\n\n",
-        exits.join(", ")
-    );
-    for entry in catalog["errors"].as_array().into_iter().flatten() {
-        text.push_str(&format!(
-            "{} (exit {}{})\n  {}\n  Fix: {}\n",
-            entry["code"].as_str().unwrap_or_default(),
-            entry["exit"],
-            if entry["retryable"] == true {
-                ", retryable"
-            } else {
-                ""
-            },
-            entry["meaning"].as_str().unwrap_or_default(),
-            entry["fix"].as_str().unwrap_or_default()
-        ));
-    }
-    output::print_text(&text);
-    0
 }
 
 /// The UNKNOWN_COMMAND error for `command`, suggesting the commands of its group (else

@@ -186,7 +186,7 @@ test "direct artifact hash input uses distinct domain tag and excludes CLI scrip
         mods,
     )
     assert std.bytes.eq(h1, h2)
-    assert bytes_contains_str(h1, "baku-blood-direct-artifact/v1")
+    assert bytes_contains_str(h1, "baku-blood-direct-artifact/v2")
     assert !bytes_contains_str(h1, "baku-blood-artifact/v1")
     assert !bytes_contains_str(h1, "crimson")
     assert !bytes_contains_str(h1, "azure")
@@ -416,8 +416,7 @@ test "parse_run_opts handles --preset workbench|wireframe, device_explicit, and 
     } catch {
         ArgParseError { message } => message
     }
-    assert err_msg.contains("BA404")
-    assert err_msg.contains("--preset")
+    assert err_msg == "--preset is 'bogus' | fix: pass workbench or wireframe"
 }
 
 test "parse_run_opts accepts --reset and blood_compile_fix_hint is actionable" {

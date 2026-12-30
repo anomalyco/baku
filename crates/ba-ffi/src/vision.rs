@@ -17,7 +17,7 @@ fn tile(img: RgbImage, label: String) -> RgbTile {
 }
 fn sheet(tiles: Vec<RgbTile>, cols: usize, path: &str) -> Result {
     if let Some(parent) = Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(io)?;
+        fs::create_dir_all(parent).map_err(crate::io_at(parent))?;
     }
     compose_contact_sheet_rgb8(
         tiles,
@@ -546,7 +546,7 @@ fn compare(a: RgbaImage, b: RgbaImage, path: &str, visual: bool) -> Result<BaDif
         )?;
     } else {
         if let Some(parent) = Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(io)?;
+            fs::create_dir_all(parent).map_err(crate::io_at(parent))?;
         }
         heat.save_with_format(path, image::ImageFormat::Png)
             .map_err(engine)?;

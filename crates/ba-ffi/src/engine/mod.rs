@@ -600,16 +600,22 @@ fn positions_bound_box(positions: &[[f32; 3]]) -> [[f32; 3]; 8] {
     ]
 }
 
+fn gone(kind: &str) -> crate::Failure {
+    invalid(&format!(
+        "this {kind} handle no longer points to anything in the scene; it was deleted or belongs to another scene | fix: look the {kind} up again by name"
+    ))
+}
+
 pub(crate) fn check_finite(value: f32, what: &str) -> Result {
     if !value.is_finite() {
-        return Err(invalid(&format!("{what} must be finite")));
+        return Err(invalid(&format!("{what} is {value} | fix: pass a finite number")));
     }
     Ok(())
 }
 
 pub(crate) fn check_finite3(value: [f32; 3], what: &str) -> Result {
     if !value.iter().all(|v| v.is_finite()) {
-        return Err(invalid(&format!("{what} must be finite")));
+        return Err(invalid(&format!("{what} is {value:?} | fix: pass finite numbers")));
     }
     Ok(())
 }
@@ -712,11 +718,18 @@ impl EngineCtx<'_> {
             .map
             .objects
             .get(id)
-            .ok_or_else(|| invalid(&format!("unknown object id {id}")))?;
+            .ok_or_else(|| gone("object"))?;
         if self.engine.kind(h).ok() != Some(Kind::Object) {
-            return Err(invalid(&format!("unknown or stale object id {id}")));
+            return Err(gone("object"));
         }
         Ok(h)
+    }
+
+    fn not_a_mesh(&self, obj: Handle) -> crate::Failure {
+        invalid(&format!(
+            "'{}' is not a mesh, which this call needs | fix: pass a mesh object",
+            self.object_name_str(obj)
+        ))
     }
 
     pub fn resolve_mesh_object(&self, id: u32) -> Result<(Handle, Handle)> {
@@ -725,9 +738,9 @@ impl EngineCtx<'_> {
             .engine
             .ptr(obj, "data")
             .map_err(shim_err)?
-            .ok_or_else(|| invalid(&format!("object {id} has no mesh data")))?;
+            .ok_or_else(|| self.not_a_mesh(obj))?;
         if self.engine.kind(data).map_err(shim_err)? != Kind::Mesh {
-            return Err(invalid(&format!("object {id} is not a mesh")));
+            return Err(self.not_a_mesh(obj));
         }
         Ok((obj, data))
     }
@@ -737,9 +750,9 @@ impl EngineCtx<'_> {
             let items = self.engine.items(Kind::Material);
             items.get(id as usize).copied()
         });
-        let h = candidate.ok_or_else(|| invalid(&format!("unknown material id {id}")))?;
+        let h = candidate.ok_or_else(|| gone("material"))?;
         if self.engine.kind(h).map_err(shim_err)? != Kind::Material {
-            return Err(invalid(&format!("unknown or stale material id {id}")));
+            return Err(gone("material"));
         }
         Ok(h)
     }
@@ -752,7 +765,7 @@ impl EngineCtx<'_> {
             .map
             .lights
             .get(id)
-            .ok_or_else(|| invalid(&format!("unknown light id {id}")))?;
+            .ok_or_else(|| gone("light"))?;
         self.resolve_kind_pair(h, Kind::Light, "light")
     }
 
@@ -764,7 +777,7 @@ impl EngineCtx<'_> {
             .map
             .cameras
             .get(id)
-            .ok_or_else(|| invalid(&format!("unknown camera id {id}")))?;
+            .ok_or_else(|| gone("camera"))?;
         self.resolve_kind_pair(h, Kind::Camera, "camera")
     }
 
@@ -809,9 +822,9 @@ impl EngineCtx<'_> {
             let items = self.engine.items(Kind::Collection);
             items.get(id as usize).copied()
         });
-        let h = candidate.ok_or_else(|| invalid(&format!("unknown collection id {id}")))?;
+        let h = candidate.ok_or_else(|| gone("collection"))?;
         if self.engine.kind(h).map_err(shim_err)? != Kind::Collection {
-            return Err(invalid(&format!("unknown or stale collection id {id}")));
+            return Err(gone("collection"));
         }
         Ok(h)
     }
@@ -821,9 +834,9 @@ impl EngineCtx<'_> {
             let items = self.engine.items(Kind::Image);
             items.get(id as usize).copied()
         });
-        let h = candidate.ok_or_else(|| invalid(&format!("unknown image id {id}")))?;
+        let h = candidate.ok_or_else(|| gone("image"))?;
         if self.engine.kind(h).map_err(shim_err)? != Kind::Image {
-            return Err(invalid(&format!("unknown or stale image id {id}")));
+            return Err(gone("image"));
         }
         Ok(h)
     }

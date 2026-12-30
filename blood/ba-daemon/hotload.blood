@@ -228,9 +228,9 @@ priv fn hotload_pack_plugin_bin(
 priv fn hotload_reject_other_build(detail: str) -> HotloadOutcome {
     .Err {
         code: "SCRIPT_ERROR",
-        message: "Blood script failed with BA_HOTLOAD_OTHER_BUILD (100): ${detail}",
+        message: "the program was compiled for another Baku build and did not run: ${detail}",
         status: BA_HOTLOAD_OTHER_BUILD,
-        reason: "BA_HOTLOAD_OTHER_BUILD",
+        reason: "other_build",
     }
 }
 

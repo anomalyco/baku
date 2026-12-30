@@ -45,6 +45,8 @@ pub struct RunOpts {
     pub reset: bool,
 }
 
+const RUN_FLAGS: str = "--render, --preview, --preset, --views, --size, --spp, --device, --denoise, --no-denoise, --at, --target, --steps, --columns, --rulers, --frames, --frame-size, --frame-spp, --out-dir, --out, --save, --in, --root, --arg, --reset"
+
 pub struct ArgParseError {
     pub message: str,
 }
@@ -94,6 +96,19 @@ fn parse_u32_strict(s: str, err_msg: str) -> u32 fails { ArgParseError } {
     v.to_u32()
 }
 
+fn parse_whole(s: str, flag: str) -> u32 fails { ArgParseError } {
+    parse_u32_strict(s, "${flag} is '${s}' | fix: pass a whole number, such as ${flag} 24")?
+}
+
+fn parse_positive(s: str, flag: str) -> u32 fails { ArgParseError } {
+    let rejected = "${flag} is '${s}' | fix: pass a whole number above 0, such as ${flag} 12"
+    let n = parse_u32_strict(s, rejected)?
+    if n == 0 {
+        fail ArgParseError { message: move rejected }
+    }
+    n
+}
+
 fn u32_to_str(v: u32) -> str {
     let s = ""
     std.text.push_u64(mut s, v.to_u64())
@@ -113,21 +128,22 @@ fn bool_flag(v: bool) -> str {
 fn parse_bool_val(s: str, flag: str) -> bool fails { ArgParseError } {
     if s == "true" || s == "1" || s == "yes" { return true }
     if s == "false" || s == "0" || s == "no" { return false }
-    fail ArgParseError { message: "error[BA404]: ${flag} expects true or false, got '${s}'" }
+    fail ArgParseError { message: "${flag} is '${s}' | fix: pass true or false" }
 }
 
 pub fn parse_size(s: str) -> (u32, u32) fails { ArgParseError } {
+    let rejected = "the render size is '${s}' | fix: pass width x height in pixels, such as 960x540"
     let pair = match split_once_byte(s, 120) {
         .Some(p) => Option.Some(move p),
         .None => split_once_byte(s, 88),
     }
     let .Some(wh) = pair else {
-        fail ArgParseError { message: "error[BA404]: --size expects WxH (e.g. 960x960)" }
+        fail ArgParseError { message: move rejected }
     }
-    let w = parse_u32_strict(wh.0, "error[BA404]: invalid width in --size")?
-    let h = parse_u32_strict(wh.1, "error[BA404]: invalid height in --size")?
+    let w = parse_u32_strict(wh.0, rejected)?
+    let h = parse_u32_strict(wh.1, rejected)?
     if w == 0 || h == 0 {
-        fail ArgParseError { message: "error[BA404]: --size must be positive" }
+        fail ArgParseError { message: move rejected }
     }
     (w, h)
 }
@@ -140,17 +156,17 @@ pub fn parse_frame_arg(s: str) -> u32 fails { ArgParseError } {
     }
     parse_u32_strict(
         digits,
-        "error[BA404]: --at/--frame expects a non-negative frame integer (e.g. 6 or f6)",
+        "--at is '${s}' | fix: pass a frame number of 0 or more, such as --at 6",
     )?
 }
 
 pub fn parse_script_kv(raw: str) -> ScriptArg fails { ArgParseError } {
     let .Some(kv) = split_once_byte(raw, 61) else {
-        fail ArgParseError { message: "error[BA404]: expected key=value argument, got '${raw}'" }
+        fail ArgParseError { message: "the script argument is '${raw}' | fix: write it as name=value" }
     }
     let key = kv.0.trim()
     if key.is_empty() {
-        fail ArgParseError { message: "error[BA404]: argument key cannot be empty" }
+        fail ArgParseError { message: "the script argument '${raw}' has no name before the = | fix: write it as name=value" }
     }
     ScriptArg { key: move key, val: kv.1 }
 }
@@ -165,12 +181,12 @@ pub fn parse_trailing_script_args(tokens: Vec<str>, start: u64, mut out: Vec<Scr
             let rest = tok[2..tok.len()].clone()
             if split_once_byte(rest, 61) is .Some(kv) {
                 if kv.0.is_empty() {
-                    fail ArgParseError { message: "error[BA404]: argument key cannot be empty" }
+                    fail ArgParseError { message: "the script argument '${tok}' has no name before the = | fix: write it as name=value" }
                 }
                 out.push(ScriptArg { key: kv.0, val: kv.1 })
             } else {
                 if rest.is_empty() {
-                    fail ArgParseError { message: "error[BA404]: empty '--' script argument" }
+                    fail ArgParseError { message: "there is a second -- among the script arguments | fix: keep one -- and write each argument as name=value" }
                 }
                 let next_is_val = (i + 1 < tokens.len()) && !tokens[i + 1].starts_with("--")
                 if next_is_val {
@@ -191,7 +207,7 @@ pub fn parse_trailing_script_args(tokens: Vec<str>, start: u64, mut out: Vec<Scr
 fn next_arg(args: Vec<str>, mut i: u64, flag: str) -> str fails { ArgParseError } {
     i = i + 1
     if i >= args.len() {
-        fail ArgParseError { message: "error[BA404]: ${flag} expects a value" }
+        fail ArgParseError { message: "${flag} has no value | fix: write the value after it, or leave ${flag} out" }
     }
     args[i].clone()
 }
@@ -201,7 +217,7 @@ fn validate_device(raw: str) -> str fails { ArgParseError } {
     if d == "CPU" || d == "GPU" || d == "AUTO" || d == "OPTIX" || d == "METAL" {
         return d
     }
-    fail ArgParseError { message: "error[BA404]: --device expects CPU, GPU, AUTO, OPTIX, or METAL" }
+    fail ArgParseError { message: "--device is '${raw}' | fix: pass CPU, GPU, AUTO, OPTIX or METAL" }
 }
 
 pub fn validate_preset(raw: str) -> str fails { ArgParseError } {
@@ -209,7 +225,7 @@ pub fn validate_preset(raw: str) -> str fails { ArgParseError } {
     if p == "workbench" || p == "wireframe" {
         return p
     }
-    fail ArgParseError { message: "error[BA404]: --preset expects workbench or wireframe" }
+    fail ArgParseError { message: "--preset is '${raw}' | fix: pass workbench or wireframe" }
 }
 
 pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
@@ -262,18 +278,10 @@ pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
             opts.targets.push(move v)
         } else if a == "--steps" {
             let v = next_arg(args, mut i, "--steps")?
-            let n = parse_u32_strict(v, "error[BA404]: --steps expects a positive integer")?
-            if n == 0 {
-                fail ArgParseError { message: "error[BA404]: --steps must be positive" }
-            }
-            opts.steps = n
+            opts.steps = parse_positive(v, "--steps")?
         } else if a == "--columns" {
             let v = next_arg(args, mut i, "--columns")?
-            let n = parse_u32_strict(v, "error[BA404]: --columns expects a positive integer")?
-            if n == 0 {
-                fail ArgParseError { message: "error[BA404]: --columns must be positive" }
-            }
-            opts.columns = n
+            opts.columns = parse_positive(v, "--columns")?
         } else if a == "--in" || a == "--open" {
             let v = next_arg(args, mut i, a)?
             opts.inputs.push(move v)
@@ -306,7 +314,7 @@ pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
             opts.size = Option.Some(parse_size(v)?)
         } else if a == "--spp" || a == "--samples" {
             let v = next_arg(args, mut i, a)?
-            opts.spp = Option.Some(parse_u32_strict(v, "error[BA404]: --spp expects an integer")?)
+            opts.spp = Option.Some(parse_whole(v, "--spp")?)
         } else if a == "--device" {
             let v = next_arg(args, mut i, "--device")?
             opts.device = validate_device(v)?
@@ -331,13 +339,13 @@ pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
             opts.save_blend = Option.Some(move v)
         } else if a == "--frames" {
             let v = next_arg(args, mut i, "--frames")?
-            opts.frames = Option.Some(parse_u32_strict(v, "error[BA404]: --frames expects an integer")?)
+            opts.frames = Option.Some(parse_whole(v, "--frames")?)
         } else if a == "--frame-size" {
             let v = next_arg(args, mut i, "--frame-size")?
             opts.frame_size = Option.Some(parse_size(v)?)
         } else if a == "--frame-spp" {
             let v = next_arg(args, mut i, "--frame-spp")?
-            opts.frame_spp = Option.Some(parse_u32_strict(v, "error[BA404]: --frame-spp expects an integer")?)
+            opts.frame_spp = Option.Some(parse_whole(v, "--frame-spp")?)
         } else if a == "--out-dir" {
             let v = next_arg(args, mut i, "--out-dir")?
             opts.out_dir = Option.Some(move v)
@@ -361,11 +369,11 @@ pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
             // Accepted compatibility flags (matching crates/ba-cli/src/run_cmd.rs).
         } else if a != "-" && a.starts_with("-") {
             fail ArgParseError {
-                message: "error[BA404]: unknown flag '${a}' for `ba run`\n  help: run `ba guide run` for valid flags",
+                message: "`ba run` has no flag '${a}' | fix: use one of ${RUN_FLAGS}",
             }
         } else {
             if !opts.script.is_empty() {
-                fail ArgParseError { message: "error[BA404]: unexpected extra argument '${a}'" }
+                fail ArgParseError { message: "'${a}' is a second script; `ba run` already has '${opts.script}' | fix: run one script at a time, and pass values to it as --arg name=value" }
             }
             opts.script = a.clone()
         }
@@ -374,7 +382,7 @@ pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
 
     if opts.script.is_empty() && opts.inputs.is_empty() {
         fail ArgParseError {
-            message: "error[BA404]: missing script path (or `-` for stdin / `--in file.blend`)\n  fix:  ba run scene.blood --render hero.png",
+            message: "no script was given | fix: name one, such as `ba run scene.blood --render hero.png`, or use `-` for stdin or `--in file.blend`",
         }
     }
     opts
@@ -656,7 +664,7 @@ pub fn exec_run(g: Globals, args: Vec<str>) -> i32
             .Err(e) => e.message,
             .Ok(_) => "invalid arguments",
         }
-        return print_cli_err("SHAPE_ERROR", msg, "", RUN_EXIT_FAILURE, g.pretty)
+        return print_cli_err("VALIDATION_ERROR", msg, "", RUN_EXIT_USAGE, g.pretty)
     }
 
     if opts.help {
@@ -700,8 +708,8 @@ pub fn exec_run(g: Globals, args: Vec<str>) -> i32
             let t = std.sys.Fs.read_text(entry)?
             Result.Ok(move t)
         } catch {
-            std.sys.IoError { .. } => Result.Err("cannot read Blood script '${entry}'"),
-            std.Malformed { .. } => Result.Err("cannot read Blood script '${entry}': invalid UTF-8"),
+            std.sys.IoError { .. } => Result.Err("Blood script '${entry}' does not exist or cannot be read; paths start at '${cwd}' | fix: pass the path of an existing .blood file"),
+            std.Malformed { .. } => Result.Err("Blood script '${entry}' is not UTF-8 text | fix: save it as UTF-8"),
         }
         match text_res {
             .Ok(t) => { source = t }

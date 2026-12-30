@@ -4,8 +4,9 @@ namespace baku
 @derive(Copy) pub struct Tile { pub number: u32, pub image: Image }
 pub struct ColorSpace { pub space: str = "sRGB", pub alpha: str = "straight" }
 
-priv fn dimensions(w: u32, h: u32, len: u64) fails { BaError } {
-    if w == 0 || h == 0 || len % 4 != 0 || len / 4 != w.to_u64() * h.to_u64() { fail BaError { status: BA_INVALID_ARGUMENT } }
+priv fn dimensions(w: u32, h: u32, len: u64) needs { Baku } fails { BaError } {
+    if w == 0 || h == 0 { fail rejected(BA_INVALID_ARGUMENT, "image size is ${w} x ${h} | fix: pass a width and height of 1 or more") }
+    counted("pixels", len, w.to_u64() * h.to_u64() * 4, "r, g, b, a for every pixel of the ${w} x ${h} image")?
 }
 pub fn Scene.image_from_rgba8(s: Scene, name: str, w: u32, h: u32, pixels: [u8], color: ColorSpace) -> Image needs { Baku } fails { BaError } {
     dimensions(w,h,pixels.len)?
@@ -81,7 +82,7 @@ pub fn Mat.map_image(m: Mat, channel: u32, im: Image, strength: f32) -> Mat need
     m
 }
 pub fn Obj.uv_named(o: Obj, name: str, uv: [f32]) -> Obj needs { Baku } fails { BaError } {
-    if uv.len % 2 != 0 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    packed("uv", uv.len, 2u64, "u, v")?
     provide { std.mem.Arena } {
         expect_ok(Baku.uv_named(o.scene.handle,o.id,cstr(name)?,uv,std.ffi.CSize.from_u64(uv.len/2)))?
     }

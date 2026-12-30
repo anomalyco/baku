@@ -1867,8 +1867,8 @@ pub extern "C" fn ba_farm_watch_fd(watch: BaFarmWatch) -> i64 {
             -1
         }
     })
-    .unwrap_or_else(|_| {
-        set_thread_error("engine panic");
+    .unwrap_or_else(|payload| {
+        set_thread_error(&format!("engine panic: {}", crate::panic_text(payload.as_ref())));
         -1
     })
 }

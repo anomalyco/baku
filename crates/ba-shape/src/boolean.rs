@@ -745,7 +745,7 @@ pub fn trim_plane(g: &Geometry, normal: Vec3, offset: f32, keep_plus: bool) -> R
         f64::from(d),
     ))?;
     if result.is_empty() {
-        bail!("error[BA303]: empty result in cleave() | help: move cut plane inside the shape bounds or flip keep:'+' / '-'");
+        bail!("the cut leaves nothing on the kept side | fix: move the plane inside the shape, or keep the other side");
     }
     geometry_from_mesh(clean_solid(result).get_mesh_gl(-1))
 }

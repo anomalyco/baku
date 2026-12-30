@@ -72,7 +72,7 @@ fn clean_path(points: Vec<Vec3>, values: Vec<f32>, closed: bool) -> Result<(Vec<
     let min = if closed { 3 } else { 2 };
     ensure!(
         path.len() >= min,
-        "path: use at least {min} distinct points"
+        "the path has fewer than {min} distinct points | fix: pass at least {min}"
     );
     Ok((path, attributes))
 }
@@ -148,7 +148,7 @@ fn to_vec3(v: DVec3) -> Vec3 {
 
 fn build_frames(path: &[Vec3], closed: bool, twist_deg: f32, label: &str) -> Result<Vec<Frame>> {
     let n = path.len();
-    ensure!(n >= 2, "{label}: use at least two distinct points");
+    ensure!(n >= 2, "the {label} has fewer than 2 distinct points | fix: pass at least 2");
     ensure!(twist_deg.is_finite(), "twistDeg: use a finite angle");
     let mut tangents = Vec::with_capacity(n);
     for i in 0..n {
@@ -170,19 +170,19 @@ fn build_frames(path: &[Vec3], closed: bool, twist_deg: f32, label: &str) -> Res
         let li = incoming.length();
         let lo = outgoing.length();
         let dir = if li == 0. && lo == 0. {
-            bail!("{label}: remove duplicate points");
+            bail!("the {label} repeats a point | fix: remove the repeated point");
         } else if li == 0. {
             outgoing / lo
         } else if lo == 0. {
             incoming / li
         } else {
             let d = incoming / li + outgoing / lo;
-            ensure!(d.length() > 1e-4, "{label}: avoid a 180-degree reversal");
+            ensure!(d.length() > 1e-4, "the {label} turns straight back on itself | fix: add a point beside the turn, or remove the point it returns from");
             d.normalize()
         };
         ensure!(
             dir.length_squared().is_finite() && dir.length_squared() > 0.,
-            "{label}: reduce coordinates to keep tangents finite"
+            "the {label} has points too far apart to follow | fix: use smaller coordinates"
         );
         tangents.push(to_vec3(dir));
     }
@@ -256,11 +256,11 @@ fn push_grid_faces(indices: &mut Vec<[u32; 3]>, rings: usize, sides: usize, clos
 fn finish(mut g: Geometry, sealed: bool) -> Result<Geometry> {
     ensure!(
         !g.positions.is_empty() && !g.indices.is_empty(),
-        "shape has no faces; check points and caps"
+        "the shape has no faces | fix: pass a profile and path that enclose a volume"
     );
     ensure!(
         g.positions.iter().flatten().all(|v| v.is_finite()),
-        "reduce dimensions to keep coordinates finite"
+        "the shape is too large to store | fix: use smaller dimensions"
     );
     let len = g.positions.len();
     for tri in &g.indices {
@@ -271,7 +271,7 @@ fn finish(mut g: Geometry, sealed: bool) -> Result<Geometry> {
         );
         ensure!(
             i != j && j != k && i != k,
-            "remove duplicate points to avoid degenerate triangles"
+            "two points of the shape coincide, which leaves faces with no area | fix: remove the repeated point"
         );
         let a = Vec3::from_array(g.positions[i as usize]).as_dvec3();
         let b = Vec3::from_array(g.positions[j as usize]).as_dvec3();
@@ -280,7 +280,7 @@ fn finish(mut g: Geometry, sealed: bool) -> Result<Geometry> {
         let area2 = n.length_squared();
         ensure!(
             area2 > 0. && area2.is_finite(),
-            "move points apart or closer to the origin to avoid degenerate triangles"
+            "points of the shape are too close together to form faces | fix: move them further apart"
         );
     }
     if sealed {
@@ -438,6 +438,10 @@ fn sweep_scales(v: Option<&Value>, n: usize) -> Result<Vec<f32>> {
 
 fn sweep(a: &[Value], o: &Value) -> Result<Geometry> {
     let mut profile = super::extrude::ring(&a[0])?;
+    profile.dedup();
+    if profile.first() == profile.last() {
+        profile.pop();
+    }
     if super::extrude::area(&profile) < 0. {
         profile.reverse();
     }
