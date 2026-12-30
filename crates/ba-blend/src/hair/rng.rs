@@ -1,6 +1,7 @@
-//! Blender RandomNumberGenerator and psys_frand tables.
+//! The drand48 generator of particle systems and the per-particle random
+//! tables drawn from it. Random seeds are scattered through the noise hash.
 
-use super::noise_tables::HASH;
+use crate::noise::HASH;
 use std::sync::OnceLock;
 
 #[derive(Clone)]

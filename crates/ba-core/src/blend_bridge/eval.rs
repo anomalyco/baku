@@ -902,7 +902,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
             Step::VectorNoise(settings) => {
                 charge(
                     remaining,
-                    cage.vertex_count().saturating_mul(1 + settings.depth),
+                    cage.vertex_count().saturating_mul(1 + settings.depth as usize),
                 )?;
                 cage = settings.apply(&engine, &cage)?;
             }

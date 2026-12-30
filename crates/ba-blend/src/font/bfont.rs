@@ -1,4 +1,4 @@
-//! Blender built-in Bfont text layout, curve sampling and 2D fill/extrude.
+//! Text layout, curve sampling and 2D fill/extrude with the built-in font.
 //!
 //! Mirrors Blender 5.3's legacy FONT evaluator for the built-in <builtin>
 //! VFont: glyph splines from [super::builtin], f32 text layout, cyclic Bezier
@@ -371,7 +371,7 @@ fn apply_curve_offset(contours: &mut [Vec<[f32; 2]>], widfac: f32) -> Option<()>
         }
         // Collapse local retrograde miter bow-ties at narrow concave crotches.
         let mut orig_cur = orig;
-        for _ in 0..4 {
+        for _ in 0..nr {
             let m = shifted.len();
             if m < 5 || orig_cur.len() != m {
                 break;
@@ -890,14 +890,29 @@ mod tests {
         }
     }
 
-    // Independently evaluated with Blender 5.3.1, default Bfont.
+    /// Samples of the contours of `ch`: one per straight side, `resolu` per curve.
+    fn samples(ch: char, resolu: usize) -> usize {
+        let glyph = builtin::glyph(ch as u32).unwrap();
+        let of = |points: &[Point]| {
+            (0..points.len())
+                .map(|i| {
+                    let next = points[(i + 1) % points.len()];
+                    if points[i].vr && next.vl { 1 } else { resolu }
+                })
+                .sum::<usize>()
+        };
+        glyph.splines.iter().map(|s| of(&s.points)).sum()
+    }
+
     #[test]
     fn tracking_does_not_add_a_trailing_space_and_walls_bisect_the_corner() {
-        for (spacemode, spacing, x) in [
-            (1, 1.5, 0.235),
-            (2, 1.5, -0.01),
-            (1, 0.8, 0.284),
-            (0, 1., 0.48),
+        let width = builtin::glyph('L' as u32).unwrap().advance;
+        let left = build("L", label()).unwrap().positions[0][0];
+        for (spacemode, spacing, shift) in [
+            (1, 1.5, -0.5 * width),
+            (2, 1.5, -width),
+            (1, 0.8, -0.4 * width),
+            (0, 1., 0.),
         ] {
             let mesh = build(
                 "L",
@@ -908,17 +923,20 @@ mod tests {
                 },
             )
             .unwrap();
-            assert!((mesh.positions[0][0] - x).abs() < 1e-6);
-            let [nx, ny, nz] = mesh.normals[12];
-            assert!((nx - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
-            assert!((nx - ny).abs() < 1e-6 && nz == 0.);
+            assert!((mesh.positions[0][0] - left - shift).abs() < 1e-6);
+            let caps = 2 * samples('L', 12);
+            assert_eq!(mesh.positions.len(), 2 * caps);
+            for &[nx, ny, nz] in &mesh.normals[caps..] {
+                assert!((nx.abs() - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+                assert!((nx.abs() - ny.abs()).abs() < 1e-6 && nz == 0.);
+            }
         }
     }
 
     #[test]
     fn fine_side_walls_keep_every_sample() {
         let mesh = build(
-            ".",
+            "O",
             Layout {
                 resolu: 1025,
                 flag: 0,
@@ -926,23 +944,27 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(mesh.positions.len(), 2 * 4 * 1025);
-        assert_eq!(mesh.face_count(), 4 * 1025);
+        let rows = samples('O', 1025);
+        assert!(rows >= 16 * 1025);
+        assert_eq!(mesh.positions.len(), 2 * rows);
+        assert_eq!(mesh.face_count(), rows);
         assert_eq!(mesh.corner_verts.len(), mesh.uvs.len());
     }
 
     #[test]
     fn small_and_finely_sampled_curves_keep_both_caps() {
-        for (text, size, resolu, verts, tris) in [
-            (".", 0.01, 12, 192, 188),
-            ("!", 0.01, 12, 488, 480),
-            ("i", 0.01, 12, 208, 200),
-            ("j", 0.01, 12, 304, 296),
-            ("S", 0.01, 12, 488, 484),
-            (".", 1., 256, 4096, 4092),
+        // Contours and, among them, holes of each character.
+        for (ch, size, resolu, contours, holes) in [
+            ('.', 0.01, 12, 1, 0),
+            ('!', 0.01, 12, 2, 0),
+            ('i', 0.01, 12, 2, 0),
+            ('j', 0.01, 12, 2, 0),
+            ('S', 0.01, 12, 1, 0),
+            ('8', 0.01, 12, 3, 2),
+            ('S', 1., 64, 1, 0),
         ] {
             let mesh = build(
-                text,
+                &ch.to_string(),
                 Layout {
                     size,
                     resolu,
@@ -950,8 +972,93 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(mesh.positions.len(), verts);
-            assert_eq!(mesh.corner_verts.len() - 2 * mesh.face_count(), tris);
+            let n = samples(ch, resolu);
+            assert_eq!(mesh.positions.len(), 4 * n, "{ch}");
+            // A ring of k points fills with k - 2 triangles; bridging a hole adds two.
+            let cap = n - 2 * (contours - holes) + 2 * holes;
+            let triangles = mesh.corner_verts.len() - 2 * mesh.face_count();
+            assert_eq!(triangles, 2 * cap + 2 * n, "{ch}");
+        }
+    }
+
+    #[test]
+    fn every_printable_character_fills_its_outline() {
+        assert!(builtin::glyph(31).is_none() && builtin::glyph(127).is_none());
+        let space = builtin::glyph(' ' as u32).unwrap();
+        assert!(space.splines.is_empty() && space.advance > 0.);
+        for ch in '!'..='~' {
+            let advance = builtin::glyph(ch as u32).unwrap().advance;
+            assert!((0.2..1.1).contains(&advance), "{ch}: advance {advance}");
+            let flat = Layout {
+                extrude: 0.,
+                flag: CU_FRONT,
+                ..label()
+            };
+            let mesh = build(&ch.to_string(), flat).unwrap();
+            for p in &mesh.positions {
+                assert!((-0.1..1.1).contains(&p[0]), "{ch}: {p:?}");
+                assert!((-0.3..0.9).contains(&p[1]), "{ch}: {p:?}");
+            }
+            let corner = |i: usize| mesh.positions[mesh.corner_verts[i] as usize];
+            let mut filled = 0.;
+            for t in 0..mesh.face_count() {
+                let [a, b, c] = [corner(3 * t), corner(3 * t + 1), corner(3 * t + 2)];
+                let area = 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]));
+                assert!(area > -1e-6, "{ch}: flipped triangle {t}");
+                filled += area;
+            }
+            // Boundary edges belong to one triangle; summed they enclose the outline.
+            let mut sides = HashMap::new();
+            for t in 0..mesh.face_count() {
+                for k in 0..3 {
+                    let (a, b) = (
+                        mesh.corner_verts[3 * t + k],
+                        mesh.corner_verts[3 * t + (k + 1) % 3],
+                    );
+                    *sides.entry((a, b)).or_insert(0) += 1;
+                }
+            }
+            let mut outline = 0.;
+            let mut open = 0;
+            for (&(a, b), &count) in &sides {
+                assert_eq!(count, 1, "{ch}: overlapping triangles");
+                if !sides.contains_key(&(b, a)) {
+                    let (p, q) = (mesh.positions[a as usize], mesh.positions[b as usize]);
+                    outline += 0.5 * (p[0] * q[1] - q[0] * p[1]);
+                    open += 1;
+                }
+            }
+            assert_eq!(open, samples(ch, 12), "{ch}: boundary is not the outline");
+            assert!(filled > 0.003 && filled < 0.5, "{ch}: area {filled}");
+            assert!((filled - outline).abs() < 1e-4, "{ch}: {filled} {outline}");
+        }
+    }
+
+    #[test]
+    fn thickened_characters_gain_area_at_every_resolution() {
+        let area = |ch: char, resolu, widfac| {
+            let flat = Layout {
+                extrude: 0.,
+                flag: CU_FRONT,
+                resolu,
+                widfac,
+                ..label()
+            };
+            let mesh = build(&ch.to_string(), flat)
+                .unwrap_or_else(|| panic!("{ch} at resolution {resolu} and offset {widfac}"));
+            let corner = |i: usize| mesh.positions[mesh.corner_verts[i] as usize];
+            (0..mesh.face_count())
+                .map(|t| {
+                    let [a, b, c] = [corner(3 * t), corner(3 * t + 1), corner(3 * t + 2)];
+                    0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+                })
+                .sum::<f32>()
+        };
+        for ch in '!'..='~' {
+            for resolu in [1, 12, 64] {
+                let (plain, thick) = (area(ch, resolu, 0.), area(ch, resolu, 0.003));
+                assert!(thick > plain, "{ch} at {resolu}: {plain} to {thick}");
+            }
         }
     }
 }

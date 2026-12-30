@@ -2,7 +2,7 @@
 name = "ba-tear"
 version = "0.1.0"
 edition = "2024"
-license = "GPL-3.0-or-later"
+license = "MIT"
 publish = false
 description = "tear tests of Baku: model-based tests of real ba-daemon sessions (the host binary) and tear-pbt properties (cargo test)"
 

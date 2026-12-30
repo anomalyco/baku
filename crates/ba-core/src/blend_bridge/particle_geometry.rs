@@ -909,7 +909,7 @@ fn particle_instances(
     }
     // Blender BLI_rng_new_srandom: two warm-up draws, then the seeded stream.
     let reseed = |v: u32| {
-        ((v.wrapping_add(u32::from(super::noise_geometry::HASH[(v & 255) as usize])) as u64) << 16)
+        ((v.wrapping_add(u32::from(ba_blend::noise::HASH[(v & 255) as usize])) as u64) << 16)
             | 0x330e
     };
     let draw_int = |r: &mut u64| {
@@ -1027,7 +1027,7 @@ impl Rng {
         // RandomNumberGenerator::seed_random: three hash-seeded restarts.
         fn seed(v: u32) -> u64 {
             ((u64::from(
-                v.wrapping_add(u32::from(super::noise_geometry::HASH[(v & 255) as usize])),
+                v.wrapping_add(u32::from(ba_blend::noise::HASH[(v & 255) as usize])),
             )) << 16)
                 | 0x330e
         }

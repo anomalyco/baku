@@ -532,6 +532,7 @@ ufbx_license="$root/crates/ufbx-write/vendor/LICENSE"
 [ -f "$ufbx_license" ] || die "vendored ufbx license missing: crates/ufbx-write/vendor/LICENSE"
 mkdir -p "$pkg/lib/license"
 cp "$ufbx_license" "$pkg/lib/license/ufbx-write-LICENSE.txt"
+cp "$root/crates/ba-blend/src/font/LICENSE-DejaVu.txt" "$pkg/lib/license/DejaVu-LICENSE.txt"
 # The Blood SDK agent skill (~/.local/share/baku/skills/baku) and bundled Blood SDK files.
 mkdir -p "$pkg/skills/baku" "$pkg/bindings/blood"
 cp "$root/bindings/blood/SKILL.md" "$pkg/skills/baku/SKILL.md"

@@ -1,5 +1,8 @@
-//! Printable ASCII splines from Blender's GPL built-in Bfont
-//! (release/datafiles/bfont.pfb). Extracted at unit size with no bevel.
+//! Outlines of the printable ASCII characters, for text that names no font.
+//!
+//! `bfont.bin` holds the glyphs of DejaVu Sans 2.37 (Bitstream Vera license,
+//! see `LICENSE-DejaVu.txt`) at one unit per em. Its quadratic curves are
+//! raised to cubic Beziers and its straight sides have vector handles.
 //! In codepoint order: advance (f32 LE), contour count (u8), then each
 //! cyclic contour's point count (u16 LE), left handle, point and right
 //! handle (three float2s), and a two-bit mask of vector handles.
@@ -47,27 +50,14 @@ pub(super) fn glyph(codepoint: u32) -> Option<&'static Glyph> {
                                 let raw = |i: usize| {
                                     [f32::from_le_bytes(p[i]), f32::from_le_bytes(p[i + 1])]
                                 };
+                                let (hl, co, hr) = (raw(0), raw(2), raw(4));
                                 let flags = read(1)[0];
-                                let vl = flags & 1 != 0;
-                                let vr = flags & 2 != 0;
-                                // Blender's evaluated VChar keeps the PFB outline on its
-                                // integer 1/1000-em grid. Curve conversion used to extract
-                                // bfont.bin aligned near-collinear handles, moving them off
-                                // that grid (e.g. glyph '2' point 8's left handle). Restore
-                                // the lattice for non-vector handles; vector handles are not
-                                // sampled and keep their authored values.
-                                let snap = |v: f32| {
-                                    (f64::from(v) * 1000.0).round() as i32 as f32 * 0.001f32
-                                };
-                                let hl = raw(0);
-                                let co = raw(2);
-                                let hr = raw(4);
                                 Point {
-                                    hl: if vl { hl } else { hl.map(snap) },
+                                    hl,
                                     co,
-                                    hr: if vr { hr } else { hr.map(snap) },
-                                    vl,
-                                    vr,
+                                    hr,
+                                    vl: flags & 1 != 0,
+                                    vr: flags & 2 != 0,
                                 }
                             })
                             .collect();

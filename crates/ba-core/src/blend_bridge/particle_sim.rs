@@ -1307,9 +1307,13 @@ fn eval_force(
                 } else {
                     to_pt + eff.nor
                 };
-                let tx = -1.0 + 2.0 * ba_blend::hair::bli_turbulence(eff.size, tc.x, tc.y, tc.z, 2);
-                let ty = -1.0 + 2.0 * ba_blend::hair::bli_turbulence(eff.size, tc.y, tc.z, tc.x, 2);
-                let tz = -1.0 + 2.0 * ba_blend::hair::bli_turbulence(eff.size, tc.z, tc.x, tc.y, 2);
+                let tc = if eff.size == 0.0 { tc } else { tc / eff.size };
+                let turbulence = |p| {
+                    ba_blend::noise::turbulence(p, 2, false, ba_blend::noise::Basis::Improved)
+                };
+                let tx = -1.0 + 2.0 * turbulence([tc.x, tc.y, tc.z]);
+                let ty = -1.0 + 2.0 * turbulence([tc.y, tc.z, tc.x]);
+                let tz = -1.0 + 2.0 * turbulence([tc.z, tc.x, tc.y]);
                 Vec3::new(tx, ty, tz) * (eff.strength * falloff)
             }
             PFIELD_DRAG => {

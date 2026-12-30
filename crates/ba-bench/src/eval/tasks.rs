@@ -2042,7 +2042,7 @@ id = "eval.prop"
 version = "0.1.0"
 name = "Eval Prop"
 summary = "Zero-JSON ba-ext v2 TOML manifest and binary state slot fixture"
-license = "GPL-3.0-or-later"
+license = "MIT"
 tags = ["eval", "prop"]
 
 [native]

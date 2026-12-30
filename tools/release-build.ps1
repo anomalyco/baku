@@ -307,8 +307,8 @@ function Test-Package([string] $Package, [string] $Version) {
     Test-EditCodecs $Package
 
     foreach ($relative in @('LICENSE', 'bin/ba.exe', 'bin/ba-daemon.exe',
-            'lib/edit/ba_media.dll', 'lib/license/ufbx-write-LICENSE.txt', 'skills/baku/SKILL.md',
-            'bindings/blood/film.blood')) {
+            'lib/edit/ba_media.dll', 'lib/license/ufbx-write-LICENSE.txt',
+            'lib/license/DejaVu-LICENSE.txt', 'skills/baku/SKILL.md', 'bindings/blood/film.blood')) {
         if (-not (Test-Path -LiteralPath ([IO.Path]::Combine($Package, $relative)) -PathType Leaf)) {
             $bad.Add("no $relative")
         }
@@ -375,7 +375,7 @@ function Test-Package([string] $Package, [string] $Version) {
     Write-Output ("Checked {0} PE files in bin/: x64, imports resolve to bin/ or Windows, none absolute." -f $checked)
     Write-Output ("Cycles kernels: {0} files in lib/cycles/lib." -f $kernelCount)
     Write-Output ("No CPython: {0} PE files inspected in the package; lib/cycles and lib/edit/ba_media.dll verified; no python3*.dll import, no CPython/boost::python export, no .py/.pyc/.pyo/python/__pycache__." -f $peChecked)
-    Write-Output "Vendored licenses: lib/license/ufbx-write-LICENSE.txt."
+    Write-Output "Vendored licenses: lib/license/ufbx-write-LICENSE.txt, lib/license/DejaVu-LICENSE.txt."
 
     # The packed binaries, with only the system directories on PATH: ba, ba-daemon and
     # ba-cycles-worker must resolve all runtime DLLs from the package itself.
@@ -796,6 +796,8 @@ try {
         $licenseDir = [IO.Path]::Combine($package, 'lib', 'license')
         New-Item -ItemType Directory -Force -Path $licenseDir | Out-Null
         Copy-Item -LiteralPath $ufbxLicense -Destination ([IO.Path]::Combine($licenseDir, 'ufbx-write-LICENSE.txt')) -Force
+        $fontLicense = [IO.Path]::Combine($root, 'crates', 'ba-blend', 'src', 'font', 'LICENSE-DejaVu.txt')
+        Copy-Item -LiteralPath $fontLicense -Destination ([IO.Path]::Combine($licenseDir, 'DejaVu-LICENSE.txt')) -Force
 
         Test-Package $package $Version
         if ($StageOnly) {

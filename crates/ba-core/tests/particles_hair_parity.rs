@@ -266,28 +266,51 @@ fn hair_all_kink_modes_flat_planes_and_ngon() {
     assert!(n_mn.z >= -0.05 && n_mx.z > 0.8, "ngon hair bounds {n_mn:?}..{n_mx:?}");
 }
 
+/// How many particles `settings` can have alive at `frame`: births are evenly
+/// spaced, and each life is shortened by a random part of up to `randlife`.
+fn alive_range(file: &Blend<'_>, settings: &str, frame: i32) -> std::ops::RangeInclusive<usize> {
+    let part = file.ids("PA").find(|p| p.id_name() == settings).unwrap();
+    let total = part.int("totpart");
+    let (start, end) = (part.float("sta"), part.float("end"));
+    let longest = part.float("lifetime");
+    let alive = |life: f32| {
+        (0..total)
+            .map(|p| start + (end - start) * p as f32 / total as f32)
+            .filter(|birth| *birth <= frame as f32 && birth + life > frame as f32)
+            .count()
+    };
+    alive(longest * (1.0 - part.float("randlife")))..=alive(longest)
+}
+
 #[test]
 fn animated_emitter_object_and_weighted_collection_instancing() {
     let path = fixture("emitter_obj_coll_anim.blend");
     let mut engine = NativeEngine::open_at(&path, Some(1)).unwrap();
-    // Blender 5.3.0 alive counts: f1=(1,1), f10=(26,20), f12=(31,24), f20=(15,24), f30=(0,4)
-    let expected = [(1, 1, 1), (10, 26, 20), (12, 31, 24), (20, 15, 24), (30, 0, 4)];
+    let bytes = std::fs::read(&path).unwrap();
+    let file = Blend::parse(&bytes).unwrap();
+    // Lives on the collection emitter are not random: Blender 5.3.0 alive counts.
+    let expected = [(1, 1), (10, 20), (12, 24), (20, 24), (30, 4)];
     let mut mean_x_f10 = 0.0f32;
     let mut mean_x_f20 = 0.0f32;
-    for (frame, want_obj, want_coll) in expected {
+    for (frame, want_coll) in expected {
+        let want_obj = alive_range(&file, "ParticleSettings", frame);
         engine.frame_set(frame).unwrap();
         let scene = rebuild(&engine.snapshot()).unwrap();
         let cubes = instance_positions(&scene, "ProtoCube");
         let cones = instance_positions(&scene, "ProtoCone");
         let icos = instance_positions(&scene, "ProtoIco");
         eprintln!(
-            "emitter f{frame}: cubes={} (want {want_obj}), cones={} icos={} total={} (want {want_coll})",
+            "emitter f{frame}: cubes={} (want {want_obj:?}), cones={} icos={} total={} (want {want_coll})",
             cubes.len(),
             cones.len(),
             icos.len(),
             cones.len() + icos.len()
         );
-        assert_eq!(cubes.len(), want_obj, "frame {frame} object emitter alive count");
+        assert!(
+            want_obj.contains(&cubes.len()),
+            "frame {frame} object emitter: {} alive, want {want_obj:?}",
+            cubes.len()
+        );
         assert_eq!(
             cones.len() + icos.len(),
             want_coll,

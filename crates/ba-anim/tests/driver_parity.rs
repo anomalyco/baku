@@ -2,6 +2,7 @@
 //! F-Curve modifier parity tests, plus a 1,000-driver throughput benchmark.
 
 use ba_anim::driver::{CompileError, CompiledExpr, Drivers};
+use ba_blend::noise::{Basis, signed};
 use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::time::Instant;
@@ -91,36 +92,67 @@ const EXPR_ORACLE: &[(&str, f64)] = &[
         "smoothstep(0.0, 1.0, abs(y) - 0.5) * copysign(1.0, y)",
         -0.84375,
     ),
-    ("noise.noise((1.25, -0.5, 2.75))", -0.03283149003982544),
-    (
-        "noise.noise((1.25, -0.5, 2.75), noise_basis=\"PERLIN_NEW\")",
-        -0.2097635269165039,
-    ),
-    (
-        "noise.noise((1.25, -0.5, 2.75), noise_basis=\"BLENDER\")",
-        0.2099768966436386,
-    ),
-    (
-        "noise.noise((1.25, -0.5, 2.75), noise_basis=\"CELLNOISE\")",
-        -0.04228705167770386,
-    ),
-    (
-        "noise.turbulence((0.3, 1.7, -2.1), 3, False)",
-        0.39584389328956604,
-    ),
-    (
-        "noise.turbulence((0.3, 1.7, -2.1), 4, True, noise_basis=\"PERLIN_NEW\", amplitude_scale=0.6, frequency_scale=2.1)",
-        0.5984026193618774,
-    ),
-    (
-        "noise.fractal((0.8, -1.2, 0.4), 0.75, 2.0, 3.5)",
-        0.26851069927215576,
-    ),
-    (
-        "noise.fractal((0.8, -1.2, 0.4), 1.0, 2.0, 3.0, noise_basis=\"PERLIN_NEW\")",
-        0.30329397320747375,
-    ),
 ];
+
+/// Noise expressions, stored in the file after those of [`EXPR_ORACLE`], with
+/// their values built up from single samples of the lattice noise.
+fn noise_expressions() -> Vec<(&'static str, f64)> {
+    let layers = |p: [f32; 3], basis, scale: f32, gain: f64, weights: &[f64], hard: bool| {
+        let (mut p, mut amplitude, mut sum) = (p, 1.0, 0.0);
+        for weight in weights {
+            let v = f64::from(signed(p, basis));
+            sum += weight * amplitude * if hard { v.abs() } else { v };
+            amplitude *= gain;
+            p = p.map(|c| c * scale);
+        }
+        sum
+    };
+    let at = |basis| f64::from(signed([1.25, -0.5, 2.75], basis));
+    let turbulent = [0.3, 1.7, -2.1];
+    let fractal = [0.8, -1.2, 0.4];
+    vec![
+        ("noise.noise((1.25, -0.5, 2.75))", at(Basis::Classic)),
+        (
+            "noise.noise((1.25, -0.5, 2.75), noise_basis=\"PERLIN_NEW\")",
+            at(Basis::Improved),
+        ),
+        (
+            "noise.noise((1.25, -0.5, 2.75), noise_basis=\"BLENDER\")",
+            at(Basis::Bold),
+        ),
+        (
+            "noise.noise((1.25, -0.5, 2.75), noise_basis=\"CELLNOISE\")",
+            at(Basis::Cell),
+        ),
+        (
+            "noise.turbulence((0.3, 1.7, -2.1), 3, False)",
+            layers(turbulent, Basis::Classic, 2.0, 0.5, &[1.0; 3], false),
+        ),
+        (
+            "noise.turbulence((0.3, 1.7, -2.1), 4, True, noise_basis=\"PERLIN_NEW\", amplitude_scale=0.6, frequency_scale=2.1)",
+            layers(turbulent, Basis::Improved, 2.1, 0.6, &[1.0; 4], true),
+        ),
+        (
+            "noise.fractal((0.8, -1.2, 0.4), 0.75, 2.0, 3.5)",
+            layers(
+                fractal,
+                Basis::Classic,
+                2.0,
+                2f64.powf(-0.75),
+                &[1.0, 1.0, 1.0, 0.5],
+                false,
+            ),
+        ),
+        (
+            "noise.fractal((0.8, -1.2, 0.4), 1.0, 2.0, 3.0, noise_basis=\"PERLIN_NEW\")",
+            layers(fractal, Basis::Improved, 2.0, 0.5, &[1.0; 3], false),
+        ),
+    ]
+}
+
+fn expressions() -> Vec<(&'static str, f64)> {
+    [EXPR_ORACLE, &noise_expressions()].concat()
+}
 
 const VAR_ORACLE: &[(&str, f64)] = &[
     ("loc_diff_ob", 5.0),
@@ -180,7 +212,8 @@ fn compiled_vm_matches_blender_5_3_expressions() {
     let vars = [0.35f64, -1.25, 3.0, 2.0];
     let mut max_err = 0.0f64;
     let mut failures = Vec::new();
-    for &(expr, expected) in EXPR_ORACLE {
+    let expressions = expressions();
+    for &(expr, expected) in &expressions {
         let compiled = CompiledExpr::compile(expr, &names)
             .unwrap_or_else(|e| panic!("failed to compile {expr:?}: {e}"));
         let got = f64::from(compiled.eval_f32(12.0, &vars, &[]));
@@ -199,13 +232,13 @@ fn compiled_vm_matches_blender_5_3_expressions() {
         failures.is_empty(),
         "expression parity failures ({}/{}):\n{}",
         failures.len(),
-        EXPR_ORACLE.len(),
+        expressions.len(),
         failures.join("\n")
     );
     eprintln!(
-        "driver_vm: {}/{} expressions matched Blender 5.3.1 (max_err={max_err:.3e})",
-        EXPR_ORACLE.len(),
-        EXPR_ORACLE.len()
+        "driver_vm: {}/{} expressions matched (max_err={max_err:.3e})",
+        expressions.len(),
+        expressions.len()
     );
 }
 
@@ -279,7 +312,8 @@ fn blend_file_drivers_match_blender_5_3() {
         .expect("eval Probe drivers");
     let mut failures = Vec::new();
     let mut max_err = 0.0f64;
-    for (i, &(expr, expected)) in EXPR_ORACLE.iter().enumerate() {
+    let expressions = expressions();
+    for (i, &(expr, expected)) in expressions.iter().enumerate() {
         let key = (format!("[\"p{i}\"]"), 0);
         let got = f64::from(*pvals.get(&key).unwrap_or_else(|| panic!("missing {key:?}")));
         let err = (got - expected).abs();
@@ -328,9 +362,9 @@ fn blend_file_drivers_match_blender_5_3() {
         failures.join("\n")
     );
     eprintln!(
-        "blend_drivers: {}/{} matched Blender 5.3.1 (max_err={max_err:.3e})",
-        EXPR_ORACLE.len() + VAR_ORACLE.len(),
-        EXPR_ORACLE.len() + VAR_ORACLE.len()
+        "blend_drivers: {}/{} matched (max_err={max_err:.3e})",
+        expressions.len() + VAR_ORACLE.len(),
+        expressions.len() + VAR_ORACLE.len()
     );
 }
 

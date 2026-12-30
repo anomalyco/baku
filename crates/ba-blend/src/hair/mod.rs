@@ -6,14 +6,11 @@
 mod curve;
 mod kdtree;
 mod math;
-mod noise;
-mod noise_tables;
 mod rng;
-
-pub use noise::turbulence as bli_turbulence;
 
 use crate::Value;
 use crate::mesh::Mesh;
+use crate::noise::{Basis, nearest_point, turbulence};
 use curve::Curve;
 use kdtree::KdTree3;
 use math::*;
@@ -992,8 +989,7 @@ fn do_clump(
 ) -> f32 {
     if s.clump_noise && s.clump_noise_size != 0. {
         let noisevec = mul(orco_offset, 1. / s.clump_noise_size);
-        let (_, pa) = noise::voronoi(noisevec[0], noisevec[1], noisevec[2]);
-        let center = add(par_co, mul([pa[0], pa[1], pa[2]], s.clump_noise_size));
+        let center = add(par_co, mul(nearest_point(noisevec), s.clump_noise_size));
         do_clump_level(
             state,
             *state,
@@ -1136,11 +1132,12 @@ fn do_rough(loc: V3, mat: &[V3; 3], t: f32, fac: f32, size: f32, thres: f32, sta
     if thres != 0. && (-1.5 + loc[0] + loc[1] + loc[2]).abs() < 1.5 * thres {
         return;
     }
-    let rco = mul(loc, t);
+    let rco = mul(loc, if size == 0. { t } else { t / size });
+    let turbulence = |p| turbulence(p, 2, false, Basis::Improved);
     let rough = [
-        -1. + 2. * noise::turbulence(size, rco[0], rco[1], rco[2], 2),
-        -1. + 2. * noise::turbulence(size, rco[1], rco[2], rco[0], 2),
-        -1. + 2. * noise::turbulence(size, rco[2], rco[0], rco[1], 2),
+        -1. + 2. * turbulence([rco[0], rco[1], rco[2]]),
+        -1. + 2. * turbulence([rco[1], rco[2], rco[0]]),
+        -1. + 2. * turbulence([rco[2], rco[0], rco[1]]),
     ];
     *state = madd(*state, mat[0], fac * rough[0]);
     *state = madd(*state, mat[1], fac * rough[1]);
