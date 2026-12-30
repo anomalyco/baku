@@ -1254,6 +1254,71 @@ struct CloudGuard {
     root: PathBuf,
 }
 
+impl CloudGuard {
+    /// Join `workers` cloud workers to `home` through single-use invites and wait
+    /// until every one of them advertises idle.
+    fn start(root: &Path, home: Node, blood: &Path, session: &str, workers: usize) -> Self {
+        let mut guard = Self {
+            home,
+            invites: Vec::new(),
+            workers: Vec::new(),
+            root: root.to_path_buf(),
+        };
+        let blood = blood.to_string_lossy();
+        for i in 0..workers {
+            // Invite requires a private stdout pipe; Command::output gives a pipe.
+            let mut invite_cmd = guard.home.ba_command();
+            invite_cmd.args(["--session", session, "worker", "invite"]);
+            let inv = invite_cmd.output().expect("invite worker");
+            assert!(
+                inv.status.success(),
+                "invite {i} failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&inv.stdout),
+                String::from_utf8_lossy(&inv.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&inv.stderr);
+            let id = stderr
+                .split_whitespace()
+                .skip_while(|w| *w != "invite")
+                .nth(1)
+                .unwrap_or_else(|| panic!("missing invite id in stderr: {stderr:?}"))
+                .to_owned();
+            assert_eq!(id.len(), 32, "bad invite id {id:?}");
+            let token = String::from_utf8(inv.stdout).unwrap().trim().to_owned();
+            assert!(token.starts_with("bkt1_"), "bad worker ticket");
+            guard.invites.push(id);
+            let worker_node = Node::new(&root.join(format!("nodes/w{i}")), &blood);
+            let (child, log) = worker_node.spawn_worker(&token);
+            guard.workers.push(WorkerProc { child, log });
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut ready = vec![false; workers];
+        while ready.iter().any(|r| !r) {
+            for (i, id) in guard.invites.iter().enumerate() {
+                if ready[i] {
+                    continue;
+                }
+                let out = guard.home.admin(&["inspect", id]);
+                if String::from_utf8_lossy(&out.stdout).trim() == "idle" {
+                    ready[i] = true;
+                }
+            }
+            if ready.iter().all(|r| *r) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                for (i, w) in guard.workers.iter().enumerate() {
+                    eprintln!("worker {i} log:\n{}", w.log_text());
+                }
+                panic!("cloud workers did not become idle; ready={ready:?}");
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        guard
+    }
+}
+
 impl Drop for CloudGuard {
     fn drop(&mut self) {
         let root = &self.root;
@@ -1359,68 +1424,9 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     );
 
     let home = Node::new(&root.join("nodes/home"), "/nonexistent/blood");
-    let mut guard = CloudGuard {
-        home,
-        invites: Vec::new(),
-        workers: Vec::new(),
-        root: root.clone(),
-    };
-    let real_blood = blood.to_string_lossy().into_owned();
-    for i in 0..3 {
-        // Invite requires a private stdout pipe; Command::output gives a pipe.
-        let mut invite_cmd = guard.home.ba_command();
-        invite_cmd.args(["--session", "s1", "worker", "invite"]);
-        let inv = invite_cmd.output().expect("invite worker");
-        assert!(
-            inv.status.success(),
-            "invite {i} failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&inv.stdout),
-            String::from_utf8_lossy(&inv.stderr)
-        );
-        let stderr = String::from_utf8_lossy(&inv.stderr);
-        let id = stderr
-            .split_whitespace()
-            .skip_while(|w| *w != "invite")
-            .nth(1)
-            .unwrap_or_else(|| panic!("missing invite id in stderr: {stderr:?}"))
-            .to_owned();
-        assert_eq!(id.len(), 32, "bad invite id {id:?}");
-        let token = String::from_utf8(inv.stdout).unwrap().trim().to_owned();
-        assert!(token.starts_with("bkt1_"), "bad worker ticket");
-        guard.invites.push(id);
-        let worker_node = Node::new(&root.join(format!("nodes/w{i}")), &real_blood);
-        let (child, log) = worker_node.spawn_worker(&token);
-        guard.workers.push(WorkerProc { child, log });
-    }
+    let guard = CloudGuard::start(&root, home, &blood, "s1", 3);
     let ids = guard.invites.join(",");
     eprintln!("[test3] invites={ids}");
-
-    // Wait for the three workers to finish probing and advertise idle.
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let mut ready = vec![false; 3];
-    while ready.iter().any(|r| !r) {
-        for (i, id) in guard.invites.iter().enumerate() {
-            if ready[i] {
-                continue;
-            }
-            let out = guard.home.admin(&["inspect", id]);
-            let state = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if state == "idle" {
-                ready[i] = true;
-            }
-        }
-        if ready.iter().all(|r| *r) {
-            break;
-        }
-        if Instant::now() >= deadline {
-            for (i, w) in guard.workers.iter().enumerate() {
-                eprintln!("[test3] worker {i} log:\n{}", w.log_text());
-            }
-            panic!("cloud workers did not become idle; ready={ready:?}");
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    eprintln!("[test3] all three cloud workers idle");
 
     // Step 1: two-step build+bake; Home has no Blood compiler, proving Home never compiles/runs it.
     let run1_out = guard.home.ba(
@@ -1743,61 +1749,8 @@ pub fn run(s: baku.Scene) needs { baku.Baku, baku.BakuExt, std.sys.Stdio } fails
     );
 
     let home = Node::new(&root.join("nodes/home"), "/nonexistent/blood");
-    let mut guard = CloudGuard {
-        home,
-        invites: Vec::new(),
-        workers: Vec::new(),
-        root: root.clone(),
-    };
-    let real_blood = blood.to_string_lossy().into_owned();
-    for i in 0..2 {
-        let mut invite_cmd = guard.home.ba_command();
-        invite_cmd.args(["--session", "s-ext", "worker", "invite"]);
-        let inv = invite_cmd.output().expect("invite worker");
-        assert!(
-            inv.status.success(),
-            "invite {i} failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&inv.stdout),
-            String::from_utf8_lossy(&inv.stderr)
-        );
-        let stderr = String::from_utf8_lossy(&inv.stderr);
-        let id = stderr
-            .split_whitespace()
-            .skip_while(|w| *w != "invite")
-            .nth(1)
-            .unwrap_or_else(|| panic!("missing invite id in stderr: {stderr:?}"))
-            .to_owned();
-        let token = String::from_utf8(inv.stdout).unwrap().trim().to_owned();
-        guard.invites.push(id);
-        let worker_node = Node::new(&root.join(format!("nodes/w{i}")), &real_blood);
-        let (child, log) = worker_node.spawn_worker(&token);
-        guard.workers.push(WorkerProc { child, log });
-    }
+    let guard = CloudGuard::start(&root, home, &blood, "s-ext", 2);
     let ids = guard.invites.join(",");
-
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let mut ready = vec![false; 2];
-    while ready.iter().any(|r| !r) {
-        for (i, id) in guard.invites.iter().enumerate() {
-            if ready[i] {
-                continue;
-            }
-            let out = guard.home.admin(&["inspect", id]);
-            if String::from_utf8_lossy(&out.stdout).trim() == "idle" {
-                ready[i] = true;
-            }
-        }
-        if ready.iter().all(|r| *r) {
-            break;
-        }
-        if Instant::now() >= deadline {
-            for (i, w) in guard.workers.iter().enumerate() {
-                eprintln!("[ext-mb] worker {i} log:\n{}", w.log_text());
-            }
-            panic!("cloud workers did not become idle; ready={ready:?}");
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
 
     let ext_flag = format!("baku.pure_ext={}", ext_dir.display());
     let run_out = guard.home.ba(
@@ -1885,4 +1838,150 @@ pub fn run(s: baku.Scene) needs { baku.Baku, baku.BakuExt, std.sys.Stdio } fails
         job["peer_bytes_transferred"].as_u64().unwrap_or(0) > 0,
         "expected pod-to-pod transfer for multi-MB ext scene: {job}"
     );
+}
+
+/// Share of pixels that clearly differ between two renders of one size.
+fn changed_share(a: &Path, b: &Path) -> f64 {
+    let open = |path: &Path| {
+        image::open(path)
+            .unwrap_or_else(|e| panic!("open {}: {e}", path.display()))
+            .to_rgb8()
+    };
+    let (a, b) = (open(a), open(b));
+    assert_eq!(a.dimensions(), b.dimensions());
+    let changed = a
+        .pixels()
+        .zip(b.pixels())
+        .filter(|(a, b)| a.0.iter().zip(b.0).any(|(a, b)| a.abs_diff(b) > 40))
+        .count();
+    changed as f64 / a.pixels().len() as f64
+}
+
+/// Render frames 2 and 9 of a pure-Blood jet on a cloud worker, with the script
+/// and its simulation run there (`ba run --cloud-only`) or in a local session,
+/// which renders them itself as well.
+fn blood_jet_on_cloud_worker(tag: &str, solve_on_worker: bool) {
+    if !cycles_worker_ready() {
+        eprintln!("skipping {tag}: BA_CYCLES_WORKER not configured");
+        return;
+    }
+    let Some(blood) = real_blood() else {
+        eprintln!("skipping {tag}: blood compiler not found");
+        return;
+    };
+    let root = common::root(tag);
+    let studio = root.join("studio");
+    // Two jets, the second one long after the first; only the liquid ever moves.
+    write(
+        &studio.join("scene.blood"),
+        r#"use baku;
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.fps(24u32)?
+    s.frame_range(0i32, 9i32)?
+    s.sky(0.6, 0.6, 0.65)?
+    let pale = s.material("Pale", baku.pbr(0.8, 0.8, 0.8, 0.0, 0.9))?
+    let _ = s.box("Floor", 4.0, 4.0, 0.1)?.at(0.0, 0.0, -0.05)?.mat(pale)?
+    let _ = s.light(baku.area(120.0, 1.5).at(0.0, -1.2, 2.2).look_at(0.0, 0.0, 0.2))?
+    s.blood_jet(baku.Fluid {
+        min: [-0.5, -0.3, -0.05], max: [0.5, 0.3, 0.6], grid: [48, 28, 32],
+        emitters: [
+            baku.FluidEmitter.jet([-0.25, 0.0, 0.5], [0.0, 0.0, -2.0], 0.06, 0u32, 3u32),
+            baku.FluidEmitter.jet([0.25, 0.0, 0.5], [0.0, 0.0, -2.0], 0.06, 5u32, 9u32),
+        ],
+        colliders: [baku.FluidCollider.box([0.0, 0.0, -0.03], [0.5, 0.3, 0.03], true)],
+    }.air_shear(90.0, 1.8, 0.26).with_splash(baku.FluidSplash { velocity_threshold: 1.6, crest_threshold: 0.10, radius_min: 0.0012, radius_max: 0.0038, lifetime: 0.8, air_drag: 0.3 }))?
+    s.shot(baku.Shot {
+        frame: 0,
+        name: "Main",
+        camera: baku.camera(35.0).at(0.0, -1.6, 0.5).look_at(0.0, 0.0, 0.2),
+    })?
+}
+"#,
+    );
+
+    let home = Node::new(&root.join("nodes/home"), &blood.to_string_lossy());
+    let guard = CloudGuard::start(&root, home, &blood, "s1", 1);
+    let ids = guard.invites.join(",");
+    let cloud = ["--session", "s1", "--invite", &ids, "--cloud-only"];
+    let size = ["--width", "160", "--height", "120", "--samples", "4"];
+
+    if solve_on_worker {
+        let args = [
+            &[
+                "run",
+                "scene.blood",
+                "--frame_start",
+                "0",
+                "--frame_end",
+                "9",
+            ][..],
+            &cloud,
+            &size,
+        ]
+        .concat();
+        let run = parse_json(&guard.home.ba(&args, &studio, None), "cloud-only run");
+        assert_eq!(run["has_sim_bundle"], true, "{run}");
+        assert!(run["sim_bytes"].as_u64().unwrap() > 0, "{run}");
+    } else {
+        let args = ["--session", "s1", "run", "scene.blood"];
+        parse_json(&guard.home.ba(&args, &studio, None), "local run");
+
+        // No worker at all: a sequence must show what single frames show.
+        let still = root.join("still.png").to_string_lossy().into_owned();
+        let local = root.join("local").to_string_lossy().into_owned();
+        for args in [
+            ["render.frame", "--frame", "9", "--path", &still],
+            ["render.sequence", "--frames", "2,9", "--out_dir", &local],
+        ] {
+            let args = [&["--session", "s1"][..], &args, &size].concat();
+            parse_json(&guard.home.ba(&args, &studio, None), "local render");
+        }
+        let [early, late] = ["frame_0002.png", "frame_0009.png"].map(|f| Path::new(&local).join(f));
+        let moved = changed_share(&early, &late);
+        assert!(
+            moved > 0.01,
+            "the jet stands still in a local sequence: {moved}"
+        );
+        let drift = changed_share(Path::new(&still), &late);
+        assert!(
+            drift < 0.001,
+            "a sequence and a still disagree on frame 9: {drift}"
+        );
+    }
+
+    let out_dir = root.join("frames");
+    let out_dir_s = out_dir.to_string_lossy().into_owned();
+    let args = [
+        &[
+            "render.sequence",
+            "--frames",
+            "2,9",
+            "--out_dir",
+            &out_dir_s,
+        ][..],
+        &cloud,
+        if solve_on_worker { &[] } else { &size },
+    ]
+    .concat();
+    let seq = parse_json(
+        &guard.home.ba(&args, &studio, None),
+        "cloud-only render.sequence",
+    );
+    assert_eq!(seq["frames_rendered"], 2);
+    let moved = changed_share(
+        &out_dir.join("frame_0002.png"),
+        &out_dir.join("frame_0009.png"),
+    );
+    eprintln!("[jet] solved on worker: {solve_on_worker}, changed share: {moved:.4}");
+    assert!(moved > 0.01, "the jet stands still on the worker: {moved}");
+}
+
+#[test]
+fn blood_jet_solved_by_a_cloud_run_keeps_flowing_on_workers() {
+    blood_jet_on_cloud_worker("rr-jet-run", true);
+}
+
+#[test]
+fn blood_jet_solved_in_a_local_session_keeps_flowing_on_workers() {
+    blood_jet_on_cloud_worker("rr-jet-local", false);
 }

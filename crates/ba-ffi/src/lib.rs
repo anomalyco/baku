@@ -31,7 +31,7 @@ mod scene;
 mod shader;
 pub mod sim_persist;
 pub use sim_persist::{
-    engine_ensure_snow_frames, engine_persist_sim_sources, engine_persist_sim_sources_for_save,
+    engine_ensure_sim_frames, engine_persist_sim_sources, engine_persist_sim_sources_for_save,
 };
 mod smoke;
 mod soft;

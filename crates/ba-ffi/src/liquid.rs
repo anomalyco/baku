@@ -1403,6 +1403,7 @@ enum Input {
         ballistic_only: bool,
         sim_steps: u64,
         cache_dir: Option<PathBuf>,
+        auto_cache: bool,
         local_cache: Box<LocalLiquidCache>,
     },
     Rain(Box<(RainConfig, PrecipitationField, Option<DropletMesher>)>),
@@ -1476,17 +1477,67 @@ impl Source {
         }
     }
 
-    pub(crate) fn set_cache_dir_if_unset(&mut self, dir: PathBuf) {
+    /// Whether this source steps a GPU solver, whose frames `BFLUID01` holds.
+    /// Rain and replayed takes do not.
+    pub(crate) fn is_gpu_liquid(&self) -> bool {
+        matches!(self.input, Input::Jet { .. })
+    }
+
+    pub(crate) fn is_auto_cache(&self) -> bool {
+        matches!(
+            self.input,
+            Input::Jet {
+                auto_cache: true,
+                ..
+            }
+        )
+    }
+
+    /// Spill solved frames under `dir` from now on, starting with those in memory.
+    pub(crate) fn set_cache_dir_if_unset(
+        &mut self,
+        dir: PathBuf,
+        auto: bool,
+    ) -> anyhow::Result<()> {
         if let Input::Jet {
             cache_dir,
+            auto_cache,
             local_cache,
             ..
         } = &mut self.input
             && cache_dir.is_none()
         {
             *cache_dir = Some(dir);
+            *auto_cache = auto;
             local_cache.set_disk_backed(true);
+            self.flush_cached_frames()?;
         }
+        Ok(())
+    }
+
+    /// Follow an automatic cache that was copied to `dir`.
+    pub(crate) fn move_auto_cache(&mut self, dir: PathBuf) {
+        if let Input::Jet { cache_dir, .. } = &mut self.input {
+            *cache_dir = Some(dir);
+        }
+    }
+
+    /// Write every frame held in memory that is not on disk yet.
+    pub(crate) fn flush_cached_frames(&self) -> anyhow::Result<()> {
+        if let Input::Jet {
+            sim_config_hash,
+            coupled_hash,
+            cache_dir: Some(dir),
+            local_cache,
+            ..
+        } = &self.input
+        {
+            let hash = coupled_hash.unwrap_or(*sim_config_hash);
+            for (&frame, (surface, ..)) in &local_cache.entries {
+                write_bfluid_frame(dir, hash, frame, surface)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn set_coupled_hash(&mut self, hash: [u8; 32]) {
@@ -1629,6 +1680,93 @@ impl Source {
         cache_jet_surface(local_cache, cache_dir.as_deref(), hash, frame, built)
     }
 
+    /// The solved surfaces of `frame`, stepping the solver only as far as no
+    /// cache already reaches.
+    fn jet_surface(&mut self, frame: u32) -> anyhow::Result<Arc<CachedJetSurface>> {
+        let Input::Jet {
+            sim,
+            sim_config_hash,
+            coupled_hash,
+            has_prefill,
+            ballistic_only,
+            sim_steps,
+            cache_dir,
+            local_cache,
+            ..
+        } = &mut self.input
+        else {
+            return Err(anyhow::anyhow!("not a live GPU liquid source"));
+        };
+        let cache_hash = coupled_hash.unwrap_or(*sim_config_hash);
+        let disk_dir = cache_dir.as_deref();
+        if let Some(hit) = lookup_jet_surface(local_cache, disk_dir, cache_hash, frame)? {
+            return Ok(hit);
+        }
+        let target = if *has_prefill {
+            frame
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("fluid frame overflow"))?
+        } else {
+            frame
+        };
+        if target == 0 {
+            if sim.current_frame() > 0 {
+                sim.reset()?;
+            }
+            let built = extract_jet_surface(sim, *ballistic_only)?;
+            cache_jet_surface(local_cache, disk_dir, cache_hash, 0, Arc::clone(&built))?;
+            Ok(built)
+        } else {
+            if target < sim.current_frame() {
+                sim.reset()?;
+            }
+            if !*has_prefill && sim.current_frame() == 0 && !local_cache.contains_key(&0) {
+                let built = extract_jet_surface(sim, *ballistic_only)?;
+                cache_jet_surface(local_cache, disk_dir, cache_hash, 0, built)?;
+            }
+            while sim.current_frame() < target {
+                sim.step_frame()?;
+                *sim_steps += 1;
+                let cur = sim.current_frame();
+                let solved_frame = if *has_prefill { cur - 1 } else { cur };
+                if !local_cache.contains_key(&solved_frame) {
+                    if let Some(_hit) =
+                        lookup_jet_surface(local_cache, disk_dir, cache_hash, solved_frame)?
+                    {
+                        // Keep host-side mesh-skin wetting film advancing frame-by-frame
+                        // even when reusing a previously cached frame mesh.
+                        let _ = sim.wetting_state();
+                    } else {
+                        let built = extract_jet_surface(sim, *ballistic_only)?;
+                        cache_jet_surface(local_cache, disk_dir, cache_hash, solved_frame, built)?;
+                    }
+                }
+            }
+            local_cache
+                .get(&frame)
+                .ok_or_else(|| anyhow::anyhow!("missing cached fluid frame {frame}"))
+        }
+    }
+
+    /// Solve `frame` if needed and leave its `BFLUID01` file on disk.
+    pub(crate) fn ensure_frame_cached(&mut self, frame: u32) -> anyhow::Result<()> {
+        let Input::Jet {
+            sim_config_hash,
+            coupled_hash,
+            cache_dir: Some(dir),
+            ..
+        } = &self.input
+        else {
+            return Ok(());
+        };
+        let (dir, hash) = (dir.clone(), coupled_hash.unwrap_or(*sim_config_hash));
+        if !has_bfluid_frame(&dir, hash, frame) {
+            let surface = self.jet_surface(frame)?;
+            write_bfluid_frame(&dir, hash, frame, &surface)?;
+        }
+        Ok(())
+    }
+
     pub fn append(
         &mut self,
         frame: u32,
@@ -1701,87 +1839,8 @@ impl Source {
             Ok(())
         };
         match &mut self.input {
-            Input::Jet {
-                sim,
-                sim_config_hash,
-                coupled_hash,
-                has_prefill,
-                ballistic_only,
-                sim_steps,
-                cache_dir,
-                local_cache,
-                ..
-            } => {
-                let cache_hash = coupled_hash.unwrap_or(*sim_config_hash);
-                let disk_dir = cache_dir.as_deref();
-                let surface = if let Some(hit) =
-                    lookup_jet_surface(local_cache, disk_dir, cache_hash, frame)?
-                {
-                    hit
-                } else {
-                    let target = if *has_prefill {
-                        frame
-                            .checked_add(1)
-                            .ok_or_else(|| anyhow::anyhow!("fluid frame overflow"))?
-                    } else {
-                        frame
-                    };
-                    if target == 0 {
-                        if sim.current_frame() > 0 {
-                            sim.reset()?;
-                        }
-                        let built = extract_jet_surface(sim, *ballistic_only)?;
-                        cache_jet_surface(
-                            local_cache,
-                            disk_dir,
-                            cache_hash,
-                            0,
-                            Arc::clone(&built),
-                        )?;
-                        built
-                    } else {
-                        if target < sim.current_frame() {
-                            sim.reset()?;
-                        }
-                        if !*has_prefill
-                            && sim.current_frame() == 0
-                            && !local_cache.contains_key(&0)
-                        {
-                            let built = extract_jet_surface(sim, *ballistic_only)?;
-                            cache_jet_surface(local_cache, disk_dir, cache_hash, 0, built)?;
-                        }
-                        while sim.current_frame() < target {
-                            sim.step_frame()?;
-                            *sim_steps += 1;
-                            let cur = sim.current_frame();
-                            let solved_frame = if *has_prefill { cur - 1 } else { cur };
-                            if !local_cache.contains_key(&solved_frame) {
-                                if let Some(_hit) = lookup_jet_surface(
-                                    local_cache,
-                                    disk_dir,
-                                    cache_hash,
-                                    solved_frame,
-                                )? {
-                                    // Keep host-side mesh-skin wetting film advancing frame-by-frame
-                                    // even when reusing a previously cached frame mesh.
-                                    let _ = sim.wetting_state();
-                                } else {
-                                    let built = extract_jet_surface(sim, *ballistic_only)?;
-                                    cache_jet_surface(
-                                        local_cache,
-                                        disk_dir,
-                                        cache_hash,
-                                        solved_frame,
-                                        built,
-                                    )?;
-                                }
-                            }
-                        }
-                        local_cache
-                            .get(&frame)
-                            .ok_or_else(|| anyhow::anyhow!("missing cached fluid frame {frame}"))?
-                    }
-                };
+            Input::Jet { .. } => {
+                let surface = self.jet_surface(frame)?;
                 add("Liquid", surface.liquid.clone(), layers.body, None, None)?;
                 if let Some(spray_mesh) = &surface.spray {
                     add("Spray", spray_mesh.clone(), layers.spray, None, None)?;
@@ -2478,6 +2537,7 @@ pub unsafe extern "C" fn ba_scene_liquid(
                 cache_dir: std::env::var_os("BAKU_LIQUID_CACHE_DIR")
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from),
+                auto_cache: false,
                 local_cache: Box::new(LocalLiquidCache::new(
                     std::env::var_os("BAKU_LIQUID_CACHE_DIR").is_some_and(|v| !v.is_empty()),
                 )),

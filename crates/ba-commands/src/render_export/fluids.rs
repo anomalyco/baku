@@ -907,7 +907,7 @@ impl Bundle {
             writer.check(&dir, false)?;
             let mut map = BTreeMap::new();
             for &frame in frames {
-                let number = u32::try_from(frame)?;
+                let number = frame.max(0) as u32;
                 let path = dir.join(bfluid01_frame_name(number));
                 let data = Some(writer.add(path)?);
                 map.insert(frame, Liquid01Sample { number, data });
@@ -1918,7 +1918,7 @@ impl Local {
                 }
             }
             for (src, dir) in &self.liquid01 {
-                let number = u32::try_from(frame)?;
+                let number = frame.max(0) as u32;
                 let path = dir.join(bfluid01_frame_name(number));
                 let bytes = fs::read(&path)
                     .with_context(|| format!("read BFLUID01 frame {}", path.display()))?;

@@ -190,7 +190,7 @@ pub(crate) fn sync_coupled_cache_keys(doc: &Document) -> anyhow::Result<()> {
         };
         let coupled_hash = hash_coupling(l_hash, s_hash, &cfg, resolved_stain, resolved_temp_c);
         if let Some(dir) = sn.cache_dir() {
-            liq.set_cache_dir_if_unset(dir.join("liquid"));
+            liq.set_cache_dir_if_unset(dir.join("liquid"), sn.is_auto_cache())?;
         }
         liq.set_coupled_hash(coupled_hash);
         sn.set_coupled_hash(coupled_hash);
@@ -272,7 +272,7 @@ pub(crate) fn prepare_coupled_frame_with_scratch(
         let coupled_hash = hash_coupling(l_hash, s_hash, &cfg, resolved_stain, resolved_temp_c);
 
         if let Some(dir) = sn.cache_dir() {
-            liq.set_cache_dir_if_unset(dir.join("liquid"));
+            liq.set_cache_dir_if_unset(dir.join("liquid"), sn.is_auto_cache())?;
         }
         liq.set_coupled_hash(coupled_hash);
         sn.set_coupled_hash(coupled_hash);

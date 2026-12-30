@@ -418,7 +418,7 @@ fn dispatch_timed(
 ) -> Result<Value, CommandError> {
     if matches!(op, Operation::Preview) {
         let frame = ctx.engine.frame();
-        crate::handlers::render::ensure_live_snow_frames(ctx, &[frame])?;
+        crate::handlers::render::ensure_live_sim_frames(ctx, &[frame])?;
     }
     let started = Instant::now();
     ctx.state.inputs.refresh(ctx.engine)?;
