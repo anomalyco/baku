@@ -9,6 +9,7 @@ description = "tear tests of Baku: model-based tests of real ba-daemon sessions 
 # Keep Tear's git dependencies out of the production workspace.
 # Run with tear/run.sh (MBT) and tear/check.sh (PBT + a short MBT run).
 [workspace]
+exclude = ["blackbox"]
 
 [[bin]]
 name = "ba-tear"
