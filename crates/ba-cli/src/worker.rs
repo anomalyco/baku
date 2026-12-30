@@ -585,6 +585,7 @@ impl Admin {
     /// configuration, scratch and platform settings needed by the broker.
     fn disposable(&self) -> Command {
         let mut cmd = Command::new(&self.program);
+        ba_protocol::platform::suppress_console_window(&mut cmd);
         cmd.args(["--farm-worker", "--ephemeral"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -671,8 +672,9 @@ impl Admin {
     /// Run one short admin operation, capturing its stdout (the invite, or the id line) and its
     /// stderr (the public invite id and expiry, or the failure).
     fn capture(&self, args: &[&str]) -> Result<std::process::Output, CliError> {
-        self.command(args)
-            .stdin(Stdio::null())
+        let mut cmd = self.command(args);
+        ba_protocol::platform::suppress_console_window(&mut cmd);
+        cmd.stdin(Stdio::null())
             .output()
             .map_err(|error| self.cannot_run(&error))
     }

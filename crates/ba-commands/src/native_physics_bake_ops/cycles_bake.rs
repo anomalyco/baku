@@ -1861,6 +1861,7 @@ impl Stream {
 /// `scratch`, which outlives a worker that is killed.
 fn worker_command(binary: &Path, args: &[OsString], scratch: &Path) -> Command {
     let mut command = Command::new(binary);
+    ba_protocol::platform::suppress_console_window(&mut command);
     command
         .args(args)
         .env("TMPDIR", scratch)

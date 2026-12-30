@@ -88,6 +88,7 @@ fn reap_failed_spawn(child: &mut Child) {
 
 pub(super) fn spawn(cmd: &mut Command) -> io::Result<(Child, Stream, Job)> {
     let (parent, peer) = transport::pair()?;
+    ba_protocol::platform::suppress_console_window(cmd);
     let mut child = cmd.stdin(Stdio::piped()).spawn()?;
     // Assign before the child is told its socket: if that fails the lane cannot
     // be protected, so fail now instead of leaving an orphanable worker.

@@ -159,6 +159,7 @@ fn daemon_exe() -> Result<std::path::PathBuf> {
 
 fn admin(g: &Globals, args: &[&str]) -> Result<String> {
     let mut cmd = Command::new(daemon_exe()?);
+    ba_protocol::platform::suppress_console_window(&mut cmd);
     cmd.arg("--farm-admin")
         .args(args)
         .env("BAKU_RUNTIME_DIR", crate::session::runtime_root(g))
@@ -201,7 +202,9 @@ fn admin(g: &Globals, args: &[&str]) -> Result<String> {
 pub(super) fn remote_catalog(
     g: &Globals,
 ) -> Result<ba_protocol::farm::cloud_broker::ProviderCatalog> {
-    let output = Command::new(daemon_exe()?)
+    let mut cmd = Command::new(daemon_exe()?);
+    ba_protocol::platform::suppress_console_window(&mut cmd);
+    let output = cmd
         .args(["--farm-admin", "cloud-providers"])
         .env("BAKU_RUNTIME_DIR", crate::session::runtime_root(g))
         .env_remove("BAKU_TOKEN")
@@ -232,7 +235,9 @@ pub(super) fn prepare_remote_forward(
     selection: &ba_protocol::farm::cloud_broker::CloudSelection,
 ) -> Result<String> {
     let encoded = selection.encode_le().map_err(anyhow::Error::msg)?;
-    let mut child = Command::new(daemon_exe()?)
+    let mut cmd = Command::new(daemon_exe()?);
+    ba_protocol::platform::suppress_console_window(&mut cmd);
+    let mut child = cmd
         .args(["--farm-admin", "cloud-forward-prepare"])
         .env("BAKU_RUNTIME_DIR", crate::session::runtime_root(g))
         .env_remove("BAKU_TOKEN")

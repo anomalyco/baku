@@ -2089,8 +2089,8 @@ fn cloexec_inherited_fds() {
     }
 }
 
-/// Start the daemon detached from the supervisor: in its own session on Unix, in no console and
-/// its own process group on Windows, so it outlives the CLI and a Ctrl+C on the terminal.
+/// Start the daemon detached from the supervisor: in its own session on Unix, in a windowless
+/// console and its own process group on Windows, so it outlives the CLI and a Ctrl+C on the terminal.
 #[cfg(unix)]
 fn detach(command: &mut Command) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
@@ -2108,13 +2108,23 @@ fn detach(command: &mut Command) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Windows creation flags for a detached daemon: a windowless console in its own
+/// process group (matching `ba-cli`'s warm worker). Do not use `DETACHED_PROCESS`:
+/// a console-less parent causes Windows to allocate a visible console window for
+/// any console-subsystem child spawned without `CREATE_NO_WINDOW`, and
+/// `CreateProcess` does not allow combining the two flags.
+#[cfg(windows)]
+const DETACH_CREATION_FLAGS: u32 = {
+    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+    CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+};
+
 #[cfg(windows)]
 fn detach(command: &mut Command) -> std::io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
     use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
-    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
 
     // CreateProcess inherits all inheritable handles, even with explicit stdio. A
     // captured CLI's original pipes would otherwise stay open in the daemon and
@@ -2133,7 +2143,7 @@ fn detach(command: &mut Command) -> std::io::Result<()> {
             }
         }
     }
-    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    command.creation_flags(DETACH_CREATION_FLAGS);
     Ok(())
 }
 
@@ -2309,5 +2319,20 @@ mod tests {
             rc, 0,
             "detached child inherited caller flock fd (err: {err})"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detach_uses_create_no_window_without_detached_process() {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
+        };
+        assert_eq!(
+            DETACH_CREATION_FLAGS,
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        );
+        assert_eq!(DETACH_CREATION_FLAGS, 0x0800_0200);
+        assert_eq!(DETACH_CREATION_FLAGS & DETACHED_PROCESS, 0);
+        assert_eq!(ba_protocol::platform::CREATE_NO_WINDOW, CREATE_NO_WINDOW);
     }
 }

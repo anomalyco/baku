@@ -232,7 +232,9 @@ pub(super) fn png(
     let arena = dir.join("scene.bin");
     std::fs::write(&descriptor, desc).map_err(io)?;
     std::fs::write(&arena, data).map_err(io)?;
-    let output = std::process::Command::new(resolve(None)?)
+    let mut cmd = std::process::Command::new(resolve(None)?);
+    ba_protocol::platform::suppress_console_window(&mut cmd);
+    let output = cmd
         .arg("--scene")
         .arg(descriptor)
         .arg("--arena")
@@ -535,7 +537,9 @@ pub(crate) fn normalize_device(raw: &str) -> Result<String> {
         if let Some(existing) = cache.get(&bin) {
             existing.clone()
         } else {
-            let detected = std::process::Command::new(&bin)
+            let mut cmd = std::process::Command::new(&bin);
+            ba_protocol::platform::suppress_console_window(&mut cmd);
+            let detected = cmd
                 .arg("--list-devices")
                 .output()
                 .ok()

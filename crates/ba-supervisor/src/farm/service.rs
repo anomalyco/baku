@@ -215,7 +215,9 @@ impl CommandSpec {
     }
 
     fn run(&self) -> io::Result<()> {
-        let output = Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        ba_protocol::platform::suppress_console_window(&mut command);
+        let output = command
             .args(&self.args)
             .output()
             .map_err(|error| user_error(format!("could not run `{}`: {error}", self.display())))?;

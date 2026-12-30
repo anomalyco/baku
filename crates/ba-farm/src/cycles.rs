@@ -53,8 +53,10 @@ fn private_dir(spool: &Path) -> std::io::Result<tempfile::TempDir> {
 impl Session {
     fn spawn(exe: &Path, device: &str, spool: &Path) -> Result<Self> {
         let scratch = Arc::new(private_dir(spool)?);
+        let mut command = Command::new(exe);
+        ba_protocol::platform::suppress_console_window(&mut command);
         let mut child = Reap(
-            Command::new(exe)
+            command
                 .args(["--serve", "stdio", "--device", device])
                 .current_dir(scratch.path())
                 .env("BA_CYCLES_PRIVATE_SLOTS", "1")

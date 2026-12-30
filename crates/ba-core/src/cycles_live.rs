@@ -579,7 +579,9 @@ fn worker_features(binary: &Path) -> WorkerFeatures {
         return found;
     }
     let mut features = WorkerFeatures::default();
-    if let Ok(output) = Command::new(&key)
+    let mut probe = Command::new(&key);
+    ba_protocol::platform::suppress_console_window(&mut probe);
+    if let Ok(output) = probe
         .arg("--features")
         .env_remove("LD_LIBRARY_PATH")
         .env_remove("DYLD_LIBRARY_PATH")
@@ -840,6 +842,7 @@ impl WorkerProc {
             .prefix("ba-cycles-worker-")
             .tempdir()?;
         let mut command = Command::new(&config.binary);
+        ba_protocol::platform::suppress_console_window(&mut command);
         command
             .arg("--serve")
             .arg("stdio")

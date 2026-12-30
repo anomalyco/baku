@@ -1067,6 +1067,7 @@ fn run_worker_bake(
         "bake.png"
     });
     let mut command = Command::new(binary);
+    ba_protocol::platform::suppress_console_window(&mut command);
     command
         .arg("--scene")
         .arg(&bsg)

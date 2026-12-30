@@ -1254,6 +1254,7 @@ impl NativeEngine {
         let dir = tempfile::tempdir()?;
         let out_exr = dir.path().join("aovs.exr");
         let mut cmd = std::process::Command::new(worker);
+        ba_protocol::platform::suppress_console_window(&mut cmd);
         cmd.arg("--scene")
             .arg(&staged.bsg)
             .arg("--arena")

@@ -164,10 +164,9 @@ fn cached_worker_devices(binary: &Path) -> Option<Vec<String>> {
 }
 
 fn detect_worker_devices(binary: &Path) -> Vec<String> {
-    let output = match std::process::Command::new(binary)
-        .arg("--list-devices")
-        .output()
-    {
+    let mut cmd = std::process::Command::new(binary);
+    ba_protocol::platform::suppress_console_window(&mut cmd);
+    let output = match cmd.arg("--list-devices").output() {
         Ok(output) => output,
         Err(error) => {
             eprintln!(
@@ -265,7 +264,9 @@ fn probe_worker_binary(binary: &Path) -> Result<()> {
             anyhow::bail!("{err}");
         }
     }
-    let probe = std::process::Command::new(binary)
+    let mut probe_cmd = std::process::Command::new(binary);
+    ba_protocol::platform::suppress_console_window(&mut probe_cmd);
+    let probe = probe_cmd
         .args(["--version", "--features"])
         .output()
         .with_context(|| format!("probing {}", binary.display()));

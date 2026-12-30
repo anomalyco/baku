@@ -361,9 +361,10 @@ pub fn start_trial_watchdog() {
     command.process_group(0);
     #[cfg(windows)]
     {
-        // Its own process group, so a console Ctrl+C to the host's group misses it.
+        // Windowless console and its own process group, so Ctrl+C misses it and
+        // no console window flashes when spawned from a detached host.
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        command.creation_flags(ba_protocol::platform::CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
     let spawned = command.spawn();
     if spawned.is_ok() {
@@ -728,6 +729,7 @@ impl Daemon {
                 let log = std::fs::File::create(&d.log).map_err(|e| fail(e.to_string()))?;
                 let log2 = log.try_clone().map_err(|e| fail(e.to_string()))?;
                 let mut cmd = Command::new(&bin);
+                ba_protocol::platform::suppress_console_window(&mut cmd);
                 cmd.arg("--socket")
                     .arg(&socket)
                     .arg("--session")
