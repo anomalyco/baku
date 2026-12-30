@@ -101,12 +101,29 @@ fn local(raw: Value<'_>, o: &Object, values: &action::Values) -> Option<Mat4> {
 
 /// Sampled `parentinv * BKE_object_to_mat4(ob)` at `frame`, used by bone and
 /// vertex parenting so saved `obmat` poses are never applied twice.
+/// Decode only the actions `data` refers to (its active action and its NLA strips' actions),
+/// sorted by address. Decoding every action in the file for each object made each frame of a
+/// scene with many animated, constrained objects O(objects x actions).
+fn referenced_actions<'a>(file: &Blend<'_>, data: impl IntoIterator<Item = &'a ba_blend::rig::AnimData>) -> Vec<ba_blend::rig::Action> {
+    let mut olds: Vec<u64> = Vec::new();
+    for d in data {
+        olds.push(d.action);
+        olds.extend(d.tracks.iter().flat_map(|t| t.strips.iter().map(|s| s.action)));
+    }
+    olds.retain(|&o| o != 0);
+    olds.sort_unstable();
+    olds.dedup();
+    olds.into_iter()
+        .filter_map(|o| file.get(o).and_then(ba_blend::rig::action))
+        .collect()
+}
+
 pub(super) fn parent_local(file: &Blend<'_>, raw: Value<'_>, frame: f32) -> Option<Mat4> {
     let o = file.object(raw.old())?;
     if let Some(data) = action::anim_data(raw)
         && (data.action != 0 || !data.tracks.is_empty())
     {
-        let actions: Vec<_> = file.actions().collect();
+        let actions = referenced_actions(file, [&data]);
         let stacks = fmodifier::stacks(file, &actions);
         if let Ok(values) =
             action::evaluate_with(&data, &actions, frame, &action::Values::new(), &stacks)
@@ -153,7 +170,7 @@ pub(in crate::blend_bridge) fn object_world_samples(
         return None;
     }
     chain.reverse();
-    let actions: Vec<_> = file.actions().collect();
+    let actions = referenced_actions(file, chain.iter().filter_map(|(_, _, adt)| adt.as_ref()));
     let stacks = fmodifier::stacks(file, &actions);
     let empty = action::Values::new();
     let count = usize::try_from((i64::from(end_frame) - i64::from(start_frame) + 1).max(0)).ok()?;
