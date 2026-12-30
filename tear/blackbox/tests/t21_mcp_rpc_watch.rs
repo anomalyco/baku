@@ -19,8 +19,9 @@
 use ba_tear_bb::locks::{is_flock_held, life_lock_path, lock_holder_pid, session_record_path};
 use ba_tear_bb::oracles::{read_image, write_solid_png};
 use ba_tear_bb::{
-    Bku1Client, Bku1Frame, Bku1Reader, Bku1Writer, Daemon, DaemonOpts, McpClient, Sandbox,
-    SandboxOpts, bb_property, read_frame, require_gpu, wait_until, write_frame,
+    Bku1Client, Bku1Frame, Bku1Reader, Bku1Writer, Daemon, DaemonOpts, McpClient,
+    Sandbox, SandboxOpts, bb_property, read_frame, require_blood, require_gpu, run_command,
+    wait_until, write_frame,
 };
 use base64::Engine;
 use serde_json::{Value, json};
@@ -259,6 +260,217 @@ fn bku1_frame_chunked(
         stream.flush()?;
     }
     read_bku1_reply(&mut stream)
+}
+
+const BKU2_SCHEMA: &[u8; 32] = b"BKU2_BSG1_BMOT1_V2_SCHEMA_000001";
+
+fn bku2_send_chunk(
+    stream: &mut UnixStream,
+    frame_kind: u8,
+    prio: u8,
+    lane: u8,
+    stream_id: u32,
+    payload: &[u8],
+) -> anyhow::Result<()> {
+    let len = u32::try_from(payload.len())?;
+    let mut header = [0u8; 12];
+    header[0] = frame_kind;
+    header[1] = prio;
+    header[2] = 0x03;
+    header[3] = lane;
+    header[4..8].copy_from_slice(&stream_id.to_le_bytes());
+    header[8..12].copy_from_slice(&len.to_le_bytes());
+    stream.write_all(&header)?;
+    stream.write_all(payload)?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn bku2_read_chunk(stream: &mut UnixStream) -> anyhow::Result<(u8, u8, Vec<u8>)> {
+    let mut header = [0u8; 12];
+    stream.read_exact(&mut header)?;
+    let frame_kind = header[0];
+    let flags = header[2];
+    let len = u32::from_le_bytes(header[8..12].try_into()?);
+    let mut payload = vec![0u8; len as usize];
+    stream.read_exact(&mut payload)?;
+    Ok((frame_kind, flags, payload))
+}
+
+fn bku2_send_hello(stream: &mut UnixStream, token: &str) -> anyhow::Result<()> {
+    let mut w = Bku1Writer::new();
+    w.u32(2);
+    w.raw(BKU2_SCHEMA);
+    w.u32(0x0c);
+    w.u32(32_768);
+    w.u64(16_777_216);
+    w.bytes(token.as_bytes());
+    let payload = w.finish();
+    stream.write_all(b"BKU2")?;
+    bku2_send_chunk(stream, 1, 100, 0, 1, &payload)
+}
+
+fn bku2_handshake(socket: &Path, token: &str) -> anyhow::Result<UnixStream> {
+    let mut stream = raw_unix(socket);
+    bku2_send_hello(&mut stream, token)?;
+    let (kind, flags, payload) = bku2_read_chunk(&mut stream)?;
+    assert_eq!(kind, 1, "P-BB-21-12: server Hello frame_kind: {kind}");
+    assert_eq!(
+        flags & 0x03,
+        0x03,
+        "P-BB-21-12: server Hello must arrive as one chunk: flags=0x{flags:02x}"
+    );
+    let mut r = Bku1Reader::new(&payload);
+    let proto = r.u32()?;
+    let schema = r.take(32)?;
+    let caps = r.u32()?;
+    let inline_limit = r.u32()?;
+    let credit = r.u64()?;
+    let auth_cap = r.bytes()?;
+    assert_eq!(r.remaining(), 0, "P-BB-21-12: trailing bytes in server Hello");
+    assert_eq!(proto, 2, "P-BB-21-12: server Hello proto");
+    assert_eq!(schema, &BKU2_SCHEMA[..], "P-BB-21-12: server Hello schema hash");
+    assert_eq!(caps, 0x0c, "P-BB-21-12: server Hello negotiated caps");
+    assert_eq!(inline_limit, 32_768, "P-BB-21-12: server Hello inline_limit");
+    assert_eq!(
+        credit, 16_777_216,
+        "P-BB-21-12: server Hello credit_bytes must be the exact 16 MiB default"
+    );
+    assert!(auth_cap.is_empty(), "P-BB-21-12: server Hello auth_cap");
+    Ok(stream)
+}
+
+fn bku2_meta_pair(a: &str, b: &str) -> Vec<u8> {
+    let mut w = Bku1Writer::new();
+    w.str(a);
+    w.str(b);
+    w.finish()
+}
+
+fn bku2_send_credit(stream: &mut UnixStream, bytes: u64) -> anyhow::Result<()> {
+    let mut w = Bku1Writer::new();
+    w.u8(4);
+    w.u64(bytes);
+    bku2_send_chunk(stream, 2, 100, 0, 2, &w.finish())
+}
+
+fn bku2_send_ephemeral(
+    stream: &mut UnixStream,
+    kind: u8,
+    topic: u8,
+    meta: &[u8],
+    data: &[u8],
+) -> anyhow::Result<()> {
+    let seq = u64::from(kind);
+    let mut w = Bku1Writer::new();
+    w.u8(topic);
+    w.u32(0);
+    w.u64(seq);
+    w.u64(0);
+    w.u64(seq);
+    w.u8(kind);
+    w.bytes(meta);
+    w.u8(0);
+    w.bytes(data);
+    let payload = w.finish();
+    let (prio, lane) = if matches!(kind, 5 | 6) {
+        (80, 1)
+    } else {
+        (40, 2)
+    };
+    bku2_send_chunk(stream, 6, prio, lane, 2 + u32::from(kind), &payload)
+}
+
+fn bku2_send_ext_v2_list(stream: &mut UnixStream, seq: u64) -> anyhow::Result<()> {
+    let mut w = Bku1Writer::new();
+    w.u64(seq);
+    w.u64(seq);
+    w.u8(1);
+    w.u32(0);
+    w.u8(0);
+    w.u16(19);
+    w.u32(0);
+    bku2_send_chunk(stream, 7, 80, 1, 10, &w.finish())
+}
+
+fn bku2_read_reply_seq(stream: &mut UnixStream) -> anyhow::Result<u64> {
+    loop {
+        let (kind, flags, payload) = bku2_read_chunk(stream)?;
+        if kind != 8 {
+            continue;
+        }
+        assert_eq!(
+            flags & 0x03,
+            0x03,
+            "P-BB-21-12: Reply must arrive as one chunk: flags=0x{flags:02x}"
+        );
+        let mut r = Bku1Reader::new(&payload);
+        let seq = r.u64()?;
+        let _trace = r.u64()?;
+        let _rev = r.u64()?;
+        let status = r.u8()?;
+        assert!(status <= 3, "P-BB-21-12: unknown Reply status {status}");
+        match r.u8()? {
+            0 => {}
+            1 => {
+                let _code = r.str()?;
+                let _message = r.str()?;
+            }
+            tag => anyhow::bail!("invalid Reply error option tag {tag}"),
+        }
+        match r.u8()? {
+            0 => {}
+            1 => {
+                let _value = r.bytes()?;
+            }
+            tag => anyhow::bail!("invalid Reply value option tag {tag}"),
+        }
+        assert_eq!(r.remaining(), 0, "P-BB-21-12: trailing bytes in Reply");
+        return Ok(seq);
+    }
+}
+
+fn bku2_expect_close_after_ephemeral(socket: &Path, token: &str, kind: u8, topic: u8) {
+    let mut stream = bku2_handshake(socket, token).expect("BKU2 handshake before close probe");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("BKU2 close read timeout");
+    let meta = bku2_meta_pair("ActorA", "state.v2");
+    bku2_send_ephemeral(&mut stream, kind, topic, &meta, &[1, 2, 3])
+        .expect("send BKU2 ephemeral");
+    let mut buf = [0u8; 256];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => return,
+            Ok(_) => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                return;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                panic!("P-BB-21-12: daemon did not close after Ephemeral kind {kind}: {e}")
+            }
+        }
+    }
+}
+
+fn copy_dir_files(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_files(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 fn parse_error_body(body: &[u8]) -> anyhow::Result<(String, String, String)> {
@@ -1037,7 +1249,7 @@ fn p_bb_21_1_mcp_legacy_framing_and_jsonrpc_errors() {
     let exit = no_schema.close(Duration::from_secs(15)).expect("close");
     assert_eq!(exit, Some(0), "P-BB-21-1: no-schema exit");
 
-    // --edit validates its path before serving; a valid dir keeps the 4-tool catalog.
+    // --edit validates its path before serving; a valid dir lists edit with outputSchema.
     let missing = sb.path("no-such-project-dir");
     let missing_s = missing.to_string_lossy().into_owned();
     let out = sb
@@ -1077,6 +1289,120 @@ fn p_bb_21_1_mcp_legacy_framing_and_jsonrpc_errors() {
     let list = edit
         .request("tools/list", json!({}))
         .expect("tools/list edit");
+    let tools = list["result"]["tools"].as_array().expect("tools");
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["ba_run", "ba_call", "ba_guide", "ba_status", "edit"],
+        "P-BB-21-1: compact catalog with --edit lists edit as the 5th tool"
+    );
+    let edit_tool = tools
+        .iter()
+        .find(|t| t["name"] == "edit")
+        .expect("P-BB-21-1: edit tool listed");
+    assert!(
+        edit_tool.get("outputSchema").is_some(),
+        "P-BB-21-1: edit must expose outputSchema by default: {edit_tool}"
+    );
+    let exit = edit.close(Duration::from_secs(15)).expect("close edit");
+    assert_eq!(exit, Some(0), "P-BB-21-1: edit client exit");
+
+    // --edit combined with --no-output-schema lists all 5 tools without outputSchema.
+    let mut edit_no_schema = start_mcp(
+        &sb,
+        &["--edit", project_s.as_str(), "--no-output-schema"],
+        &[("BAKU_MCP_AUTOSTART", "0")],
+    );
+    edit_no_schema
+        .initialize()
+        .expect("initialize edit no-schema");
+    let list = edit_no_schema
+        .request("tools/list", json!({}))
+        .expect("tools/list edit no-schema");
+    let tools = list["result"]["tools"].as_array().expect("tools");
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["ba_run", "ba_call", "ba_guide", "ba_status", "edit"],
+        "P-BB-21-1: --edit --no-output-schema still lists all 5 tools"
+    );
+    for tool in tools {
+        assert!(
+            tool.get("outputSchema").is_none(),
+            "P-BB-21-1: --edit --no-output-schema omits outputSchema on every tool: {tool}"
+        );
+    }
+    let exit = edit_no_schema
+        .close(Duration::from_secs(15))
+        .expect("close edit no-schema");
+    assert_eq!(exit, Some(0), "P-BB-21-1: edit no-schema client exit");
+}
+
+// ---------------------------------------------------------------------------
+// P-BB-21-11: compact edit/tasks catalog and ba_status wait deadlines
+// ---------------------------------------------------------------------------
+
+/// P-BB-21-11: BAKU_TASKS=true lists the 4 task tools with the compact catalog,
+/// --edit adds the 9th tool, ba_status advertises timeout_ms minimum 0, and
+/// ba_status wait against a real background daemon.selftest job handles 0/short/
+/// long timeouts, rejects negative deadlines, and succeeds for any bounded wait.
+#[test]
+fn p_bb_21_11_mcp_compact_edit_tasks_list_and_status_wait() {
+    let sb = Sandbox::new("t21-mcp-tasks").expect("sandbox");
+
+    let mut tasks = start_mcp(
+        &sb,
+        &[],
+        &[("BAKU_MCP_AUTOSTART", "0"), ("BAKU_TASKS", "true")],
+    );
+    tasks.initialize().expect("initialize tasks");
+    let list = tasks
+        .request("tools/list", json!({}))
+        .expect("tools/list tasks");
+    let tools = list["result"]["tools"].as_array().expect("tools");
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "ba_run", "ba_call", "ba_guide", "ba_status", "task", "put", "wait", "status"
+        ],
+        "P-BB-21-11: BAKU_TASKS=true must list 8 distinct tools"
+    );
+    assert_eq!(
+        names.iter().copied().collect::<BTreeSet<_>>().len(),
+        names.len(),
+        "P-BB-21-11: compact and task tool names must not duplicate: {names:?}"
+    );
+    let status = mcp_tool_raw(&mut tasks, "status", json!({}));
+    assert_ne!(
+        status["isError"].as_bool(),
+        Some(true),
+        "P-BB-21-11: task status tool must succeed, not UNKNOWN_COMMAND: {status}"
+    );
+    let ba_status = tools
+        .iter()
+        .find(|t| t["name"] == "ba_status")
+        .expect("P-BB-21-11: ba_status listed");
+    assert_eq!(
+        ba_status["inputSchema"]["properties"]["timeout_ms"]["minimum"],
+        json!(0),
+        "P-BB-21-11: ba_status timeout_ms minimum schema"
+    );
+    let exit = tasks.close(Duration::from_secs(15)).expect("close tasks mcp");
+    assert_eq!(exit, Some(0), "P-BB-21-11: tasks mcp exit");
+
+    let project = sb.path("proj");
+    fs::create_dir_all(&project).expect("project dir");
+    let project_s = project.to_string_lossy().into_owned();
+    let mut edit = start_mcp(
+        &sb,
+        &["--edit", project_s.as_str()],
+        &[("BAKU_MCP_AUTOSTART", "0"), ("BAKU_TASKS", "true")],
+    );
+    edit.initialize().expect("initialize edit+tasks");
+    let list = edit
+        .request("tools/list", json!({}))
+        .expect("tools/list edit+tasks");
     let names: Vec<&str> = list["result"]["tools"]
         .as_array()
         .expect("tools")
@@ -1085,11 +1411,164 @@ fn p_bb_21_1_mcp_legacy_framing_and_jsonrpc_errors() {
         .collect();
     assert_eq!(
         names,
-        vec!["ba_run", "ba_call", "ba_guide", "ba_status"],
-        "P-BB-21-1: compact catalog stays the 4 tools with --edit (edit is callable but unlisted)"
+        vec![
+            "ba_run", "ba_call", "ba_guide", "ba_status", "task", "put", "wait", "status", "edit"
+        ],
+        "P-BB-21-11: --edit with BAKU_TASKS=true must list all 9 tools"
     );
-    let exit = edit.close(Duration::from_secs(15)).expect("close edit");
-    assert_eq!(exit, Some(0), "P-BB-21-1: edit client exit");
+    let exit = edit.close(Duration::from_secs(15)).expect("close edit mcp");
+    assert_eq!(exit, Some(0), "P-BB-21-11: edit mcp exit");
+
+    let mut daemon =
+        Daemon::start_in(&sb, DaemonOpts::supervised("wait")).expect("wait daemon");
+    let mut client = daemon.client().expect("daemon client");
+    let submitted = client
+        .call(
+            "daemon.selftest",
+            json!({"background": true, "steps": 6, "step_ms": 120}),
+        )
+        .unwrap_or_else(|e| panic!("P-BB-21-11: submit daemon.selftest: {e}"))
+        .expect_ok("P-BB-21-11")
+        .unwrap_or_else(|e| panic!("P-BB-21-11: background submit result: {e}"));
+    let jid = submitted["job_id"]
+        .as_str()
+        .expect("P-BB-21-11: background job_id")
+        .to_owned();
+    drop(client);
+
+    let mut c = start_mcp(
+        &sb,
+        &["--session", "wait"],
+        &[("BAKU_MCP_AUTOSTART", "0")],
+    );
+    c.initialize().expect("initialize wait mcp");
+    for timeout_ms in [0u64, 20] {
+        let res = mcp_tool_raw(
+            &mut c,
+            "ba_status",
+            json!({
+                "action": "wait",
+                "session": "wait",
+                "job_id": jid.as_str(),
+                "timeout_ms": timeout_ms
+            }),
+        );
+        assert_ne!(
+            res["isError"].as_bool(),
+            Some(true),
+            "P-BB-21-11: ba_status wait timeout_ms={timeout_ms} errored: {res}"
+        );
+        let parsed = compact_json(&res);
+        assert_eq!(
+            parsed["job_id"].as_str(),
+            Some(jid.as_str()),
+            "P-BB-21-11: timeout_ms={timeout_ms} job_id: {parsed}"
+        );
+        assert!(
+            parsed["timed_out"].is_boolean(),
+            "P-BB-21-11: timeout_ms={timeout_ms} must return boolean timed_out: {parsed}"
+        );
+    }
+
+    let done = mcp_tool_raw(
+        &mut c,
+        "ba_status",
+        json!({
+            "action": "wait",
+            "session": "wait",
+            "job_id": jid.as_str(),
+            "timeout_ms": 15_000
+        }),
+    );
+    assert_ne!(
+        done["isError"].as_bool(),
+        Some(true),
+        "P-BB-21-11: long ba_status wait errored: {done}"
+    );
+    let parsed = compact_json(&done);
+    assert_eq!(
+        parsed["job_id"].as_str(),
+        Some(jid.as_str()),
+        "P-BB-21-11: long wait job_id: {parsed}"
+    );
+    assert_eq!(
+        parsed["state"].as_str(),
+        Some("succeeded"),
+        "P-BB-21-11: long wait must finish the job: {parsed}"
+    );
+    assert_eq!(
+        parsed["timed_out"].as_bool(),
+        Some(false),
+        "P-BB-21-11: long wait must not time out: {parsed}"
+    );
+
+    let bad = mcp_tool_raw(
+        &mut c,
+        "ba_status",
+        json!({
+            "action": "wait",
+            "session": "wait",
+            "job_id": jid.as_str(),
+            "timeout_ms": -1
+        }),
+    );
+    assert_eq!(
+        bad["isError"].as_bool(),
+        Some(true),
+        "P-BB-21-11: negative timeout_ms must be rejected: {bad}"
+    );
+    assert_eq!(
+        compact_err_code(&bad),
+        "VALIDATION_ERROR",
+        "P-BB-21-11: negative timeout_ms error code: {bad}"
+    );
+
+    bb_property(
+        "P-BB-21-11",
+        6,
+        gens::u32_range(0..=500),
+        |_cx, ms| {
+            let timeout_ms = u64::from(ms);
+            let res = mcp_tool_raw(
+                &mut c,
+                "ba_status",
+                json!({
+                    "action": "wait",
+                    "session": "wait",
+                    "job_id": jid.as_str(),
+                    "timeout_ms": timeout_ms
+                }),
+            );
+            prop_assert_eq!(
+                res["isError"].as_bool(),
+                Some(false),
+                "P-BB-21-11: timeout_ms {timeout_ms} errored: {res}"
+            );
+            let parsed = compact_json(&res);
+            prop_assert_eq!(
+                parsed["job_id"].as_str(),
+                Some(jid.as_str()),
+                "job_id"
+            );
+            prop_assert_eq!(
+                parsed["timed_out"].as_bool(),
+                Some(false),
+                "timeout_ms {timeout_ms}: {parsed}"
+            );
+            prop_assert_eq!(
+                parsed["state"].as_str(),
+                Some("succeeded"),
+                "timeout_ms {timeout_ms}: {parsed}"
+            );
+        },
+    )
+    .check();
+
+    let exit = c.close(Duration::from_secs(15)).expect("close wait mcp");
+    assert_eq!(exit, Some(0), "P-BB-21-11: wait mcp exit");
+    daemon
+        .finish()
+        .expect("P-BB-21-11 M-ALL-3 daemon finish");
 }
 
 // ---------------------------------------------------------------------------
@@ -3220,6 +3699,82 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     assert_eq!(rejected.err_code().as_deref(), Some("VALIDATION_ERROR"));
 
     daemon.finish().expect("P-BB-21-10 M-ALL-3 daemon finish");
+}
+
+// ---------------------------------------------------------------------------
+// P-BB-21-12: BKU2 wire Hello credit and Ephemeral kind parity
+// ---------------------------------------------------------------------------
+
+/// P-BB-21-12: raw BKU2 handshake pins frame_kind 1 Hello with proto 2, exact
+/// schema hash and 16 MiB credit; Control::Credit refills; client Ephemeral
+/// ExtState(5)/ExtOverlay(6) keep the session alive for a matching Action Reply,
+/// while client FarmWatchDelta(3)/LogTail(4) make the daemon close the socket;
+/// the standalone baku_client wire-constants Blood test passes on a copied SDK.
+#[test]
+fn p_bb_21_12_bku2_wire_credit_and_ephemeral_kinds() {
+    let sb = Sandbox::new("t21-bku2-wire").expect("sandbox");
+    let mut daemon =
+        Daemon::start_in(&sb, DaemonOpts::supervised("bku2")).expect("bku2 daemon");
+    let token = daemon.token().expect("bku2 token").to_owned();
+
+    let mut stream = bku2_handshake(daemon.socket(), &token).expect("BKU2 handshake");
+    bku2_send_credit(&mut stream, 4_194_304).expect("BKU2 credit refill");
+
+    let ext_state_meta = bku2_meta_pair("ActorA", "state.v2");
+    bku2_send_ephemeral(&mut stream, 5, 9, &ext_state_meta, &[5, 6, 7, 8])
+        .expect("BKU2 ExtState ephemeral");
+    let ext_overlay_meta = bku2_meta_pair("ov.main", "ActorA");
+    bku2_send_ephemeral(&mut stream, 6, 3, &ext_overlay_meta, &[1, 2, 3, 4])
+        .expect("BKU2 ExtOverlay ephemeral");
+
+    let seq = 42u64;
+    bku2_send_ext_v2_list(&mut stream, seq).expect("BKU2 ExtV2List action");
+    let reply_seq = bku2_read_reply_seq(&mut stream).expect("BKU2 Reply for ExtV2List");
+    assert_eq!(
+        reply_seq, seq,
+        "P-BB-21-12: daemon must stay connected and reply to the Action seq"
+    );
+    drop(stream);
+
+    bku2_expect_close_after_ephemeral(daemon.socket(), &token, 3, 6);
+    bku2_expect_close_after_ephemeral(daemon.socket(), &token, 4, 8);
+
+    daemon
+        .finish()
+        .expect("P-BB-21-12 M-ALL-3 daemon finish");
+
+    if sb.bins.blood.is_some()
+        && let Some(sdk) = sb.bins.blood_sdk.as_deref()
+    {
+        let blood = require_blood("P-BB-21-12");
+        let src = sdk.join("baku_client");
+        assert!(
+            src.is_dir(),
+            "P-BB-21-12: baku_client SDK directory missing: {}",
+            src.display()
+        );
+        let probe = sb.path("baku_client_probe");
+        copy_dir_files(&src, &probe).expect("P-BB-21-12: copy baku_client probe");
+        let db = sb.path("bc_db");
+        fs::create_dir_all(&db).expect("P-BB-21-12: bc_db");
+        let mut cmd = sb.command(&blood);
+        cmd.current_dir(&probe);
+        cmd.arg("--no-color")
+            .arg("--db")
+            .arg(&db)
+            .arg("test")
+            .arg("--engine")
+            .arg("native")
+            .arg("-k")
+            .arg("BKU2 wire constants");
+        let out = run_command(cmd, None, Duration::from_secs(180))
+            .expect("P-BB-21-12: run baku_client Blood test");
+        assert!(
+            out.success(),
+            "P-BB-21-12: baku_client wire constants Blood test failed: {}",
+            out.summary()
+        );
+    }
 }
 
 fn mesh_hash_of(mesh: &Value) -> &str {

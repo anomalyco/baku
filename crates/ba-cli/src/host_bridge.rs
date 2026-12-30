@@ -561,16 +561,20 @@ pub fn cli_program_run_rpc(globals: &Globals, req_kv: &[(String, String)]) -> i3
                     .as_deref()
                     .map(abs)
                     .unwrap_or_else(|| cwd.join("contact_sheet.png"));
-                post_render.insert(
-                    "views".into(),
-                    json!({
-                        "preset": preset,
-                        "path": out_sheet,
-                        "width": w,
-                        "height": h,
-                        "samples": spp,
-                    }),
-                );
+                let mut vmap = Map::new();
+                vmap.insert("preset".into(), json!(preset));
+                vmap.insert("path".into(), json!(out_sheet));
+                vmap.insert("width".into(), json!(w));
+                vmap.insert("height".into(), json!(h));
+                vmap.insert("samples".into(), json!(spp));
+                vmap.insert("columns".into(), json!(opts.columns));
+                vmap.insert("rulers".into(), json!(opts.rulers));
+                vmap.insert("steps".into(), json!(opts.steps));
+                vmap.insert("targets".into(), json!(opts.targets));
+                if let Some(f) = opts.at_frame {
+                    vmap.insert("frame".into(), json!(f));
+                }
+                post_render.insert("views".into(), Value::Object(vmap));
             } else if let Some(ref still) = opts.render {
                 post_render.insert(
                     "still".into(),

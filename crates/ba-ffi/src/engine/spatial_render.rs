@@ -1200,6 +1200,14 @@ pub(crate) fn render_views_direct(
         })
     });
     let prepared = prepared.map_err(|(_, msg)| msg)?;
+    let columns = if columns == 0
+        && (prepared.frames.len() > 1 || (rulers && !prepared.frames.is_empty()))
+    {
+        u32::try_from(ba_imaging::auto_cols(prepared.frames.len()))
+            .map_err(|_| "view count overflow".to_owned())?
+    } else {
+        columns
+    };
     if rulers {
         return render_ruler_views(prepared, width, height, samples, columns, device, out_png);
     }

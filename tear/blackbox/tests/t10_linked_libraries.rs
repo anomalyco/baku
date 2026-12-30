@@ -1,13 +1,13 @@
 #![cfg(unix)]
 //! T10: Linked libraries, asset masters and cross-file overrides.
 //!
-//! Properties: P-BB-10-1 .. P-BB-10-14 (plus MBT M-BB-10-1 in
+//! Properties: P-BB-10-1 .. P-BB-10-15 (plus MBT M-BB-10-1 in
 //! `src/mbt/t10_linked_libraries.rs`). Everything here runs against the public
 //! `ba` CLI / Blood 0.0.26 SDK with zero internal Baku crate imports.
 
 use ba_tear_bb::CmdOut;
 use ba_tear_bb::oracles::{GlbInfo, read_blend, read_glb, read_image, write_solid_png};
-use ba_tear_bb::{Sandbox, bb_property, require_cycles, require_gpu};
+use ba_tear_bb::{Daemon, DaemonOpts, ErrorCode, Sandbox, bb_property, require_cycles, require_gpu};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;
@@ -2032,6 +2032,181 @@ fn p_bb_10_13_linked_materials_and_override_transform_pixels() {
         opaque_pixel_count(&left) > 200 && opaque_pixel_count(&right) > 200,
         "P-BB-10-13 silhouettes non-empty"
     );
+}
+
+/// P-BB-10-15: A direct, GPU-free daemon (`--no-gpu`, `BAKU_GPU=0`) renders
+/// Workbench on the CPU through `render.frame` with no Cycles worker, while
+/// GPU-device, Cycles-GPU and EEVEE requests fail closed with INVALID_STATE.
+#[test]
+fn p_bb_10_15_direct_daemon_workbench_gpu_free_parity() {
+    let prop = "P-BB-10-15";
+    let sb = Sandbox::new("t10-gpu-free-wb").expect("sandbox");
+    let mut daemon = Daemon::start_in(&sb, DaemonOpts::direct("gpu0")).expect("direct daemon");
+    let mut client = daemon.client().expect("connect direct daemon");
+
+    let info = client
+        .ok("session.info", json!({}))
+        .unwrap_or_else(|failure| panic!("{prop}: session.info: {failure:?}"));
+    assert_eq!(
+        info["gpu"]["enabled"].as_bool(),
+        Some(false),
+        "{prop}: direct daemon must report GPU disabled: {info}"
+    );
+
+    let cwd = sb.work_dir.to_string_lossy().into_owned();
+    let _ = client
+        .ok(
+            "program.run",
+            json!({"code": MASTER_BLOOD, "args": [], "cwd": cwd, "include_qa": false}),
+        )
+        .unwrap_or_else(|failure| panic!("{prop}: author box: {failure:?}"));
+    let _ = client
+        .ok(
+            "program.run",
+            json!({"code": CAMERA_BLOOD, "args": [], "cwd": cwd, "include_qa": false}),
+        )
+        .unwrap_or_else(|failure| panic!("{prop}: author camera: {failure:?}"));
+
+    let wb_auto = sb.path("shots/wb_auto.png");
+    let res = client
+        .ok(
+            "render.frame",
+            json!({
+                "path": wb_auto,
+                "preset": "workbench",
+                "width": 64,
+                "height": 48,
+                "frame": 0,
+                "film_transparent": false,
+                "attach": "none",
+            }),
+        )
+        .unwrap_or_else(|failure| panic!("{prop}: workbench preset render: {failure:?}"));
+    assert_eq!(res["width"], json!(64), "{prop}: workbench preset width: {res}");
+    assert_eq!(res["height"], json!(48), "{prop}: workbench preset height: {res}");
+    let stats = read_image(&wb_auto)
+        .unwrap_or_else(|error| panic!("{prop}: decode workbench preset PNG: {error:#}"));
+    assert_eq!((stats.width, stats.height), (64, 48), "{prop}: workbench preset PNG size");
+    assert!(
+        stats.mean_luma > 0.5 && stats.luma_stddev > 0.01,
+        "{prop}: workbench preset render blank: mean_luma={} stddev={}",
+        stats.mean_luma,
+        stats.luma_stddev
+    );
+
+    let wb_cpu = sb.path("shots/wb_cpu.png");
+    let res = client
+        .ok(
+            "render.frame",
+            json!({
+                "path": wb_cpu,
+                "engine": "BLENDER_WORKBENCH",
+                "device": "CPU",
+                "width": 64,
+                "height": 48,
+                "frame": 0,
+                "film_transparent": false,
+                "attach": "none",
+            }),
+        )
+        .unwrap_or_else(|failure| panic!("{prop}: workbench CPU render: {failure:?}"));
+    assert_eq!(
+        res["engine"],
+        json!("BLENDER_WORKBENCH"),
+        "{prop}: workbench CPU engine: {res}"
+    );
+    assert_eq!(res["device"], json!("CPU"), "{prop}: workbench CPU device: {res}");
+    let stats = read_image(&wb_cpu)
+        .unwrap_or_else(|error| panic!("{prop}: decode workbench CPU PNG: {error:#}"));
+    assert_eq!((stats.width, stats.height), (64, 48), "{prop}: workbench CPU PNG size");
+    assert!(
+        stats.mean_luma > 0.5 && stats.luma_stddev > 0.01,
+        "{prop}: workbench CPU render blank: mean_luma={} stddev={}",
+        stats.mean_luma,
+        stats.luma_stddev
+    );
+
+    let wb_gpu = sb.path("shots/wb_gpu.png");
+    let err = client
+        .err(
+            prop,
+            "render.frame",
+            json!({
+                "path": wb_gpu,
+                "preset": "workbench",
+                "device": "GPU",
+                "width": 64,
+                "height": 48,
+                "frame": 0,
+                "film_transparent": false,
+                "attach": "none",
+            }),
+            ErrorCode::InvalidState,
+        )
+        .unwrap_or_else(|failure| panic!("{prop}: workbench GPU device must fail: {failure:?}"));
+    assert!(
+        !err.message.trim().is_empty(),
+        "{prop}: workbench GPU device refusal must explain itself"
+    );
+    assert!(
+        !wb_gpu.exists(),
+        "{prop}: refused workbench GPU render must not write a file"
+    );
+
+    let cycles_gpu = sb.path("shots/cycles_gpu.png");
+    let err = client
+        .err(
+            prop,
+            "render.frame",
+            json!({
+                "path": cycles_gpu,
+                "engine": "CYCLES",
+                "device": "GPU",
+                "width": 32,
+                "height": 24,
+                "frame": 0,
+                "samples": 1,
+                "attach": "none",
+            }),
+            ErrorCode::InvalidState,
+        )
+        .unwrap_or_else(|failure| panic!("{prop}: Cycles GPU device must fail: {failure:?}"));
+    assert!(
+        !err.message.trim().is_empty(),
+        "{prop}: Cycles GPU device refusal must explain itself"
+    );
+    assert!(
+        !cycles_gpu.exists(),
+        "{prop}: refused Cycles GPU render must not write a file"
+    );
+
+    let eevee = sb.path("shots/eevee.png");
+    let err = client
+        .err(
+            prop,
+            "render.frame",
+            json!({
+                "path": eevee,
+                "engine": "BLENDER_EEVEE",
+                "width": 32,
+                "height": 24,
+                "frame": 0,
+                "samples": 1,
+                "attach": "none",
+            }),
+            ErrorCode::InvalidState,
+        )
+        .unwrap_or_else(|failure| panic!("{prop}: EEVEE must fail without GPU: {failure:?}"));
+    assert!(
+        !err.message.trim().is_empty(),
+        "{prop}: EEVEE refusal must explain itself"
+    );
+    assert!(
+        !eevee.exists(),
+        "{prop}: refused EEVEE render must not write a file"
+    );
+
+    daemon.finish().expect("M-ALL-3: clean direct daemon teardown");
 }
 
 /// P-BB-10-14 (gpu): Cycles render samples the linked master's red texture

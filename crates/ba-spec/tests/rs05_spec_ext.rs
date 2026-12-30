@@ -287,10 +287,11 @@ fn rs05_asset_export_formats_match_contract() {
         .and_then(|v| v.as_array())
         .expect("format enum");
     let listed: Vec<&str> = listed.iter().filter_map(|v| v.as_str()).collect();
-    for f in ["GLB", "GLTF", "USD", "ALEMBIC", "OBJ", "STL", "FBX"] {
+    for f in ["GLB", "GLTF", "USD", "OBJ", "STL", "PLY", "FBX"] {
         assert!(listed.contains(&f), "asset.export: missing format {f}");
     }
     assert!(!listed.contains(&"BLEND"), "asset.export writes no .blend");
+    assert!(!listed.contains(&"ALEMBIC"), "asset.export has no native Alembic writer");
     // Omitted, the path's extension sets the format: no default to disagree with it.
     assert_eq!(format.get("default"), None);
     assert!(param_property(export, "path").get("minLength").is_some());

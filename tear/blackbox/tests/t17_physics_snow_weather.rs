@@ -11,7 +11,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use ba_tear_bb::oracles::{image_diff, read_exr, read_image};
-use ba_tear_bb::{CmdOut, Sandbox, bb_property, require_gpu};
+use ba_tear_bb::{CmdOut, Sandbox, assert_no_legacy_ba_code, bb_property, require_gpu};
 use flate2::read::ZlibDecoder;
 use serde_json::{Value, json};
 use std::fs;
@@ -2296,8 +2296,7 @@ fn p_bb_17_2_snow_validation_and_gpu_off_refusal() {
     assert_eq!(out.err_code().as_deref(), Some("INVALID_STATE"), "{prop}\n{}", out.summary());
     assert_eq!(snow_files_in(&out_path), 0, "{prop}");
 
-    // bake.snow validation (cached path with a valid frame 1 so handler-side
-    // validation runs; see known-bug test below for empty_cache validation order).
+    // bake.snow validation on the cached path with a valid frame 1 present.
     let cache_dir = sb.path("val_cache");
     write_frame_bytes(&cache_dir, 1, &encode_bsnow002_inline(&sample_frame(1)));
     let cache = cache_dir.to_string_lossy().into_owned();
@@ -2321,36 +2320,212 @@ fn p_bb_17_2_snow_validation_and_gpu_off_refusal() {
     val_bake(json!({"cache_dir": cache, "frame": 1}));
     val_bake(json!({"output_dir": maps, "frame": 1}));
     val_bake(json!({"cache_dir": cache, "output_dir": maps}));
-    // region_min without region_max is pinned in p_bb_17_2_bake_snow_validation_order_and_region_error.
     val_bake(json!({"cache_dir": cache, "output_dir": maps, "frame": 1, "bogus": 1}));
     val_bake(json!({"cache_dir": cache, "output_dir": maps, "frame": 1, "normal_space": "object"}));
     assert!(!sb.path("maps_val").exists(), "{prop}: no map files on validation failure");
 }
 
-/// P-BB-17-2 (known-bug pin): `bake.snow` reads frame 1 before validating `maps`
-/// (`crates/ba-commands/src/native_physics_bake_ops/snow_bake.rs:58`, returning
-/// `NOT_FOUND` instead of `VALIDATION_ERROR`), and maps `region_min` without
-/// `region_max` to `INTERNAL_ERROR` (`snow_bake.rs:230`).
+/// P-BB-17-2: `bake.snow` validation runs before any cache read, covering the
+/// full parameter matrix (maps, format, dimensions, margin, regions, names)
+/// on both an empty and a populated cache.
 #[test]
-#[ignore = "known-bug: crates/ba-commands/src/native_physics_bake_ops/snow_bake.rs:58,230 validation order and INTERNAL_ERROR on unpaired region_min"]
 fn p_bb_17_2_bake_snow_validation_order_and_region_error() {
-    let sb = Sandbox::new("t17-snow-val-bug").unwrap();
+    let sb = Sandbox::new("t17-snow-val").unwrap();
     let prop = "P-BB-17-2";
     let empty = work_str(&sb, "empty_cache");
-    let maps = work_str(&sb, "maps_val");
-    let out = sb
-        .ba_json("s", "bake.snow", &json!({"cache_dir": empty, "output_dir": maps, "frame": 1, "maps": []}))
-        .expect("spawn bake.snow");
-    out.assert_exit(prop, 2);
-    assert_eq!(out.err_code().as_deref(), Some("VALIDATION_ERROR"));
     let cache_dir = sb.path("val_cache");
     write_frame_bytes(&cache_dir, 1, &encode_bsnow002_inline(&sample_frame(1)));
     let cache = cache_dir.to_string_lossy().into_owned();
-    let out2 = sb
-        .ba_json("s", "bake.snow", &json!({"cache_dir": cache, "output_dir": maps, "frame": 1, "region_min": [0.0, 0.0, 0.0]}))
+    let maps = work_str(&sb, "maps_val");
+
+    let check_invalid = |params: Value| {
+        let out = sb.ba_json("s", "bake.snow", &params).expect("spawn bake.snow");
+        out.assert_exit(prop, 2);
+        assert_eq!(
+            out.err_code().as_deref(),
+            Some("VALIDATION_ERROR"),
+            "{prop}: expected VALIDATION_ERROR for {params}\n{}",
+            out.summary()
+        );
+        let env = out
+            .err_json()
+            .unwrap_or_else(|e| panic!("{prop}: error envelope for {params}: {e}\n{}", out.summary()));
+        let hint = env["error"]["fix_hint"].as_str().unwrap_or("");
+        assert!(
+            !hint.trim().is_empty(),
+            "{prop}: validation error needs a non-empty fix_hint for {params}: {env}"
+        );
+        out.assert_no_legacy_error_codes(prop);
+        assert_no_legacy_ba_code(prop, &out.summary());
+        assert!(
+            !sb.path("maps_val").exists(),
+            "{prop}: rejected request created map files: {params}"
+        );
+    };
+
+    let cases = [
+        json!({"maps": []}),
+        json!({"maps": ["height", "height"]}),
+        json!({"maps": ["gloss"]}),
+        json!({"maps": [123]}),
+        json!({"format": "jpg"}),
+        json!({"normal_space": "object"}),
+        json!({"resolution": 0}),
+        json!({"resolution": 0, "width": 16, "height": 16}),
+        json!({"width": 0}),
+        json!({"height": 0}),
+        json!({"margin_px": -1}),
+        json!({"margin_px": 5_000_000_000u64}),
+        json!({"region_min": [0.0, 0.0, 0.0]}),
+        json!({"region_max": [1.0, 1.0, 1.0]}),
+        json!({"region_min": [0.0, 0.0], "region_max": [1.0, 1.0, 1.0]}),
+        json!({"region_min": [0.0, 0.0, 0.0], "region_max": [1.0, 1.0, 1.0, 1.0]}),
+        json!({"region_min": [0.0, 0.0, 0.0], "region_max": [1e300, 1.0, 1.0]}),
+        json!({"region_min": [1.0, 0.0, 0.0], "region_max": [1.0, 1.0, 1.0]}),
+        json!({"region_min": [2.0, 0.0, 0.0], "region_max": [1.0, 1.0, 1.0]}),
+        json!({"region_min": [0.0, 1.0, 0.0], "region_max": [1.0, 1.0, 1.0]}),
+        json!({"region_min": [0.0, 2.0, 0.0], "region_max": [1.0, 1.0, 1.0]}),
+        json!({"region_min": [0.0, 0.0, 1.0], "region_max": [1.0, 1.0, 0.0]}),
+        json!({"target": "   "}),
+        json!({"uv_map": ""}),
+    ];
+    for cache_dir in [&empty, &cache] {
+        for extra in &cases {
+            let mut params = json!({
+                "cache_dir": cache_dir,
+                "output_dir": maps,
+                "frame": 1,
+            });
+            let obj = params.as_object_mut().expect("params object");
+            for (k, v) in extra.as_object().expect("case object") {
+                obj.insert(k.clone(), v.clone());
+            }
+            check_invalid(params);
+        }
+    }
+
+    // Valid params against an empty cache reach the cache read and report NOT_FOUND.
+    let empty_valid_maps = work_str(&sb, "maps_empty_valid");
+    let missing = sb
+        .ba_json(
+            "s",
+            "bake.snow",
+            &json!({
+                "cache_dir": empty,
+                "output_dir": empty_valid_maps,
+                "frame": 1,
+                "maps": ["height"],
+            }),
+        )
         .expect("spawn bake.snow");
-    out2.assert_exit(prop, 2);
-    assert_eq!(out2.err_code().as_deref(), Some("VALIDATION_ERROR"));
+    missing.assert_exit(prop, 3);
+    assert_eq!(
+        missing.err_code().as_deref(),
+        Some("NOT_FOUND"),
+        "{prop}: valid request on empty cache should report NOT_FOUND\n{}",
+        missing.summary()
+    );
+    assert_no_legacy_ba_code(prop, &missing.summary());
+    assert!(
+        !sb.path("maps_empty_valid").exists(),
+        "{prop}: no map files when cache lookup fails"
+    );
+
+    // A flat-Z region (max.z == min.z) is valid and bakes a height map.
+    let flat_maps = work_str(&sb, "maps_flat");
+    let flat = sb
+        .ba_json(
+            "s",
+            "bake.snow",
+            &json!({
+                "cache_dir": cache,
+                "output_dir": flat_maps,
+                "frame": 1,
+                "maps": ["height"],
+                "resolution": 8,
+                "region_min": [-2.0, -2.0, 0.0],
+                "region_max": [2.0, 2.0, 0.0],
+            }),
+        )
+        .expect("spawn bake.snow");
+    cmd_ok(&flat, prop);
+    let height_path = sb.path("maps_flat/height.exr");
+    assert!(
+        height_path.is_file() && fs::metadata(&height_path).is_ok_and(|m| m.len() > 0),
+        "{prop}: flat-Z region should bake a non-empty height.exr at {}",
+        height_path.display()
+    );
+}
+
+/// P-BB-17-2: generated invalid region bounds are rejected before any cache read.
+#[test]
+fn p_bb_17_2_bake_snow_region_validation_property() {
+    let sb = Sandbox::new("t17-snow-region-prop").unwrap();
+    let prop = "P-BB-17-2-region";
+    let empty = work_str(&sb, "empty_cache");
+    let cache_dir = sb.path("val_cache");
+    write_frame_bytes(&cache_dir, 1, &encode_bsnow002_inline(&sample_frame(1)));
+    let cache = cache_dir.to_string_lossy().into_owned();
+    let maps = work_str(&sb, "maps_val");
+    bb_property(
+        prop,
+        12,
+        gens::tuple((
+            gens::u8_range(0..=5),
+            gens::f32_range(-8.0..=8.0),
+            gens::f32_range(-8.0..=8.0),
+            gens::f32_range(-8.0..=8.0),
+            gens::f32_range(0.01..=2.0),
+            gens::bool(),
+        )),
+        |_cx, (kind, x_raw, y_raw, z_raw, delta_raw, populated)| {
+            let r2 = |v: f32| (f64::from(v) * 100.0).round() / 100.0;
+            let x = r2(x_raw);
+            let y = r2(y_raw);
+            let z = r2(z_raw);
+            let d = r2(delta_raw).max(0.01);
+            let mut params = json!({
+                "cache_dir": if populated { cache.as_str() } else { empty.as_str() },
+                "output_dir": maps,
+                "frame": 1,
+                "maps": ["height"],
+            });
+            let region = match kind {
+                0 => json!({"region_min": [x, y, z]}),
+                1 => json!({"region_max": [x + d, y + d, z + d]}),
+                2 => json!({"region_min": [x, y, z], "region_max": [x, y + d, z + d]}),
+                3 => json!({"region_min": [x, y, z], "region_max": [x + d, y, z + d]}),
+                4 => json!({"region_min": [x, y, z], "region_max": [x + d, y + d, z - d]}),
+                _ => json!({"region_min": [x, y], "region_max": [x + d, y + d, z + d]}),
+            };
+            let obj = params.as_object_mut().expect("params object");
+            for (key, value) in region.as_object().expect("region object") {
+                obj.insert(key.clone(), value.clone());
+            }
+            let out = sb.ba_json("s", "bake.snow", &params).expect("spawn bake.snow");
+            prop_assert_eq!(
+                out.code,
+                Some(2),
+                "{prop}: kind={kind} params={params}\n{}",
+                out.summary()
+            );
+            prop_assert_eq!(
+                out.err_code().as_deref(),
+                Some("VALIDATION_ERROR"),
+                "{prop}: kind={kind} params={params}\n{}",
+                out.summary()
+            );
+            let env = out.err_json().unwrap_or_else(|e| panic!("{prop}: error envelope: {e}"));
+            let hint = env["error"]["fix_hint"].as_str().unwrap_or("");
+            prop_assert!(!hint.trim().is_empty(), "{prop}: empty fix_hint for {params}");
+            assert_no_legacy_ba_code(prop, &out.summary());
+            prop_assert!(
+                !sb.path("maps_val").exists(),
+                "{prop}: rejected region created map files: {params}"
+            );
+        },
+    )
+    .check();
 }
 
 /// P-BB-17-2: generated snow.solve params validate before GPU work and valid ones refuse GPU-off.

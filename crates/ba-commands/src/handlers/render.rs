@@ -46,7 +46,7 @@ use views::{View, ViewCamera};
 #[cfg(feature = "farm")]
 pub(crate) mod farm;
 #[cfg(feature = "farm")]
-pub use farm::render_farm_unit;
+pub use farm::{FarmFrameFormat, farm_unit_format, render_farm_unit};
 
 // --------------------------------------------------------------------------- //
 // Constants
@@ -220,8 +220,9 @@ fn with_gpu_free_retry(err: CommandError, cmd: &str) -> CommandError {
 /// Gate in front of every `ba_render_*` / `render_result_pixels` call: a GPU-free process
 /// never opens a GPU device.
 ///
-/// EEVEE and Workbench need Vulkan, which the shim would otherwise bring up lazily (and keep
-/// for the daemon's lifetime), so they fail fast with `INVALID_STATE`. Cycles renders run on
+/// EEVEE needs Vulkan, which the shim would otherwise bring up lazily (and keep for the
+/// daemon's lifetime), so it fails fast with `INVALID_STATE`. Workbench previews render on
+/// the CPU unless the caller explicitly asked for a GPU preview device. Cycles renders run on
 /// the CPU because the process has no compute device type, whatever `scene.cycles.device`
 /// says; ba never writes the scene's value.
 ///
@@ -268,7 +269,9 @@ fn admit_render(eng: &NativeEngine, engine: Option<&str>) -> Result<(), CommandE
     let daemon_gpu_free = !eng.gpu_enabled()
         && !crate::render_executor::enabled()
         && super::gpu::has_daemon_session();
-    if effective == "BLENDER_WORKBENCH" && (!daemon_gpu_free || ALLOW_CPU_PREVIEW.get()) {
+    if effective == "BLENDER_WORKBENCH"
+        && (!daemon_gpu_free || PREVIEW_DEVICE.get() != Some(preview_raster::Device::Gpu))
+    {
         if !super::gpu::cpu_renders_queue() {
             super::gpu::skip_slot();
         }
@@ -1043,7 +1046,6 @@ fn film_transparent(eng: &NativeEngine) -> bool {
 
 thread_local! {
     static WIREFRAME_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static ALLOW_CPU_PREVIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PREVIEW_BEAUTY_EXR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PREVIEW_DEVICE: std::cell::Cell<Option<preview_raster::Device>> = const { std::cell::Cell::new(None) };
     static LAST_PREVIEW_BACKEND: std::cell::Cell<Option<preview_raster::Backend>> = const { std::cell::Cell::new(None) };
@@ -1061,18 +1063,6 @@ impl WireframeGuard {
 impl Drop for WireframeGuard {
     fn drop(&mut self) {
         WIREFRAME_MODE.set(self.0);
-    }
-}
-
-struct AllowCpuPreviewGuard(bool);
-impl AllowCpuPreviewGuard {
-    fn apply(enabled: bool) -> Self {
-        Self(ALLOW_CPU_PREVIEW.replace(enabled))
-    }
-}
-impl Drop for AllowCpuPreviewGuard {
-    fn drop(&mut self) {
-        ALLOW_CPU_PREVIEW.set(self.0);
     }
 }
 
@@ -8124,7 +8114,6 @@ pub fn render_sequence_binary(
     let format = bin_format(req.file_format)?;
     let is_preview = matches!(req.engine, 2 | 3);
     let _wireframe = WireframeGuard::apply(wireframe);
-    let _allow_cpu_preview = AllowCpuPreviewGuard::apply(is_preview && matches!(req.device, 0 | 1));
     let _preview_beauty_exr = PreviewBeautyExrGuard::apply(is_preview);
     let _preview_device =
         PreviewDeviceGuard::apply(is_preview.then(|| bin_preview_device(req.device)));
@@ -8239,7 +8228,6 @@ pub fn render_frame_binary(
     let format = bin_format(req.file_format)?;
     let is_preview = matches!(req.engine, 2 | 3);
     let _wireframe = WireframeGuard::apply(wireframe);
-    let _allow_cpu_preview = AllowCpuPreviewGuard::apply(is_preview && matches!(req.device, 0 | 1));
     let _preview_beauty_exr = PreviewBeautyExrGuard::apply(is_preview);
     let _preview_device =
         PreviewDeviceGuard::apply(is_preview.then(|| bin_preview_device(req.device)));
@@ -11432,6 +11420,54 @@ mod tests {
             Some(d) => record_cycles_device(&d, saved.1),
             None => clear_last_cycles_device(),
         }
+    }
+
+    #[test]
+    fn workbench_preview_accepts_cpu_and_rejects_explicit_gpu_when_gpu_off() {
+        let mut eng = NativeEngine::init_default(false).unwrap();
+        let mut state = crate::SessionState::new("workbench-device-test");
+        let mut cfg = ba_protocol::BaConfig {
+            gpu: ba_protocol::GpuMode::Off,
+            ..Default::default()
+        };
+        let specs = ba_spec::SpecRegistry::load_all();
+        let mut ctx = CommandContext {
+            engine: &mut eng,
+            state: &mut state,
+            config: &mut cfg,
+            registry: &specs,
+            registered_commands: &[],
+        };
+        assert!(
+            DeviceOverride::apply(&mut ctx, &json!({}), Some("BLENDER_WORKBENCH"), "test")
+                .unwrap()
+                .is_none()
+        );
+        assert!(!ctx.engine.gpu_enabled());
+        {
+            let guard = DeviceOverride::apply(
+                &mut ctx,
+                &json!({"device": "CPU"}),
+                Some("BLENDER_WORKBENCH"),
+                "test",
+            )
+            .unwrap()
+            .expect("CPU guard");
+            assert_eq!(PREVIEW_DEVICE.get(), Some(preview_raster::Device::Cpu));
+            drop(guard);
+        }
+        assert_eq!(PREVIEW_DEVICE.get(), None);
+        let err = DeviceOverride::apply(
+            &mut ctx,
+            &json!({"device": "GPU"}),
+            Some("BLENDER_WORKBENCH"),
+            "test",
+        )
+        .err()
+        .expect("GPU workbench on GpuMode::Off must be rejected");
+        assert_eq!(err.code, ErrorCode::InvalidState);
+        assert_eq!(err.fix_hint.as_deref(), Some(GPU_OPT_IN_HINT));
+        assert!(!ctx.engine.gpu_enabled());
     }
 
     #[test]

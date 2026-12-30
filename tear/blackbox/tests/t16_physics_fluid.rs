@@ -1250,6 +1250,26 @@ fn p_bb_16_1_fluid_presets_contract_and_cli_errors() {
         }
     }
 
+    // P-BB-16-1: help must advertise the real 4M default particle budget, not a stale value.
+    let fluid_help = sb.ba(&["fluid", "--help"]).unwrap();
+    fluid_help.assert_exit(prop, 0);
+    let default_re = regex_lite::Regex::new(r"Defaults: solve[^\n]*\b(\d+) particles").unwrap();
+    let default_particles = default_re
+        .captures(&fluid_help.stdout)
+        .and_then(|caps| caps.get(1))
+        .and_then(|m| m.as_str().parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            panic!(
+                "{prop}: ba fluid --help stdout lacks a parsable 'Defaults: solve ... <N> particles' line\n{}",
+                fluid_help.summary()
+            )
+        });
+    assert_eq!(
+        default_particles, 4_000_000u64,
+        "{prop}: ba fluid --help must advertise DEFAULT_PARTICLES=4000000\n{}",
+        fluid_help.summary()
+    );
+
     for args in [
         &["fluid", "presets", "extra"][..],
         &["fluid", "presets", "--verbose"][..],
@@ -2238,6 +2258,131 @@ fn bfluid_file_for(files: &[PathBuf], frame: u32) -> PathBuf {
         .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(suffix.as_str()))
         .unwrap_or_else(|| panic!("missing {suffix} in {files:?}"))
         .clone()
+}
+
+fn scene_object_names(sb: &Sandbox, session: &str, prop: &str) -> Vec<String> {
+    let out = sb
+        .ba_json(session, "scene.inspect", &json!({"detail": true}))
+        .unwrap_or_else(|e| panic!("{prop}: spawn scene.inspect: {e:#}"));
+    out.assert_ok(prop);
+    let detail = out
+        .result()
+        .unwrap_or_else(|e| panic!("{prop}: parse scene.inspect: {e}\n{}", out.summary()));
+    let mut names: Vec<String> = detail["objects"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{prop}: scene.inspect has no objects array: {detail}"))
+        .iter()
+        .filter_map(|row| row["name"].as_str().map(str::to_owned))
+        .collect();
+    names.sort();
+    names
+}
+
+fn run_sequence_at(sb: &Sandbox, session: &str, take: &Path, frame: u32) -> CmdOut {
+    let frame_s = frame.to_string();
+    sb.run_blood_args(
+        session,
+        SEQUENCE_BLOOD,
+        &[],
+        &[("take", &pstr(take)), ("start", &frame_s)],
+    )
+    .expect("spawn ba run s.sequence")
+}
+
+fn assert_overlay_invalid_state(out: &CmdOut, prop: &str, what: &str) {
+    let envelope = error_envelope(out, prop);
+    assert_eq!(
+        out.code,
+        Some(5),
+        "{prop}: {what}: INVALID_STATE must exit 5\n{}",
+        out.summary()
+    );
+    assert_eq!(
+        envelope["error"]["code"].as_str(),
+        Some("INVALID_STATE"),
+        "{prop}: {what}: expected INVALID_STATE, not INTERNAL_ERROR: {envelope}"
+    );
+    assert_eq!(
+        envelope["error"]["retryable"],
+        json!(false),
+        "{prop}: {what}: INVALID_STATE must not be retryable: {envelope}"
+    );
+}
+
+/// P-BB-16-14: corrupt .bfluid frames and out-of-range sequence frames fail Blood overlay materialization as non-retryable INVALID_STATE (exit 5) and roll the scene back.
+#[test]
+fn p_bb_16_14_fluid_overlay_errors_are_invalid_state_not_internal() {
+    let sb = Sandbox::new("t16-overlay-err").unwrap();
+    let prop = "P-BB-16-14";
+
+    // Positive control: a valid synthetic take materializes a fluid overlay object GPU-free.
+    let ok_dir = sb.path("take_ok");
+    write_take(&ok_dir, 1, 2, 1, true, FLAW_NONE).unwrap();
+    let ok_before = scene_object_names(&sb, "ok", prop);
+    run_sequence_at(&sb, "ok", &ok_dir, 1).assert_ok(prop);
+    let ok_after = scene_object_names(&sb, "ok", prop);
+    assert!(
+        ok_after.iter().any(|name| !ok_before.contains(name)),
+        "{prop}: valid take did not materialize a fluid overlay object: before={ok_before:?} after={ok_after:?}"
+    );
+
+    // Corrupt .bfluid payloads with a re-signed manifest so s.sequence succeeds and
+    // overlay materialization is the failing step.
+    for kind in ["bad_magic", "truncated"] {
+        let dir = sb.path(format!("take_{kind}"));
+        write_take(&dir, 1, 2, 1, true, FLAW_NONE).unwrap();
+        let frame_path = dir.join("frame_0001.bfluid");
+        let mut bfluid = fs::read(&frame_path).unwrap();
+        match kind {
+            "bad_magic" => bfluid[..4].copy_from_slice(b"BAD!"),
+            _ => bfluid.truncate(12),
+        }
+        fs::write(&frame_path, &bfluid).unwrap();
+        let mut manifest = read_manifest(&dir).unwrap();
+        let liquid = manifest
+            .sequence
+            .layers
+            .get_mut(&LayerWire::Liquid)
+            .and_then(|track| track.first_mut())
+            .unwrap_or_else(|| panic!("{prop}: {kind}: synthetic liquid track missing"));
+        liquid.blake3 = digest_hex(&bfluid);
+        liquid.bytes = bfluid.len();
+        reseal_manifest(&dir, &manifest.sequence).unwrap();
+
+        let session = format!("corrupt_{kind}");
+        let before = scene_object_names(&sb, &session, prop);
+        assert!(
+            before.iter().all(|name| !name.starts_with("Fluid.")),
+            "{prop}: {kind}: unexpected pre-run Fluid object: {before:?}"
+        );
+        let out = run_sequence_at(&sb, &session, &dir, 1);
+        assert_overlay_invalid_state(&out, prop, kind);
+        let after = scene_object_names(&sb, &session, prop);
+        assert_eq!(
+            after, before,
+            "{prop}: {kind}: failed overlay materialization mutated the scene"
+        );
+        assert!(
+            after.iter().all(|name| !name.starts_with("Fluid.")),
+            "{prop}: {kind}: failed overlay materialization left a Fluid object: {after:?}"
+        );
+    }
+
+    // Scene frame outside the manifest's cached 1..=2 range must fail materialization too.
+    let range_dir = sb.path("take_range");
+    write_take(&range_dir, 1, 2, 1, true, FLAW_NONE).unwrap();
+    let before = scene_object_names(&sb, "out_of_range", prop);
+    let out = run_sequence_at(&sb, "out_of_range", &range_dir, 99);
+    assert_overlay_invalid_state(&out, prop, "out_of_range");
+    let after = scene_object_names(&sb, "out_of_range", prop);
+    assert_eq!(
+        after, before,
+        "{prop}: out_of_range: failed overlay materialization mutated the scene"
+    );
+    assert!(
+        after.iter().all(|name| !name.starts_with("Fluid.")),
+        "{prop}: out_of_range: failed overlay materialization left a Fluid object: {after:?}"
+    );
 }
 
 /// P-BB-16-8: tiny CLI `ba fluid solve --scene blood` writes a valid v1 sequence, verified BFLD frames, finite bounds, valid indices and frame-to-frame motion.

@@ -1740,6 +1740,260 @@ fn p_bb_12_9_missing_and_bad_cycles_worker_fail_closed() {
     }
 }
 
+/// P-BB-12-15: On a GPU-free direct daemon (BAKU_GPU=0, --no-gpu), Workbench
+/// preview renders through JSON-RPC stay CPU-only at arbitrary sizes, presets
+/// and device choices, contact sheets with ad-hoc views render Workbench on the
+/// CPU, and every GPU-only render path fails closed with INVALID_STATE naming
+/// BAKU_GPU=1 without writing a file or mutating scene state.
+#[test]
+fn p_bb_12_15_rpc_workbench_gpu_free_and_gpu_gate_pbt() {
+    const PROP: &str = "P-BB-12-15";
+    let sb = Sandbox::new("t12-wb-gpufree").expect("sandbox");
+    let mut daemon = Daemon::start_in(&sb, DaemonOpts::direct("wb-gpu-free"))
+        .expect("start direct GPU-free daemon");
+    {
+        let mut client = daemon.client().expect("client");
+        rpc_ok(
+            &mut client,
+            "program.run",
+            json!({"code": SCENE_BLOOD, "include_qa": false}),
+            PROP,
+        );
+    }
+
+    let mut case = 0u32;
+    let prop = bb_property(
+        PROP,
+        8,
+        gens::tuple((
+            gens::u32_range(32..=96),
+            gens::u32_range(32..=96),
+            gens::u32_range(0..=2),
+            gens::u32_range(0..=2),
+        )),
+        |_cx, (width, height, variant, device_choice)| {
+            case += 1;
+            let prop_id = format!("{PROP}#{case}");
+            let out = unique_path(&sb, &format!("wb_gpu_free_{case}.png"));
+            let mut params = json!({
+                "width": width,
+                "height": height,
+                "path": out,
+                "attach": "none",
+            });
+            match variant {
+                0 => params["preset"] = json!("workbench"),
+                1 => params["preset"] = json!("wireframe"),
+                _ => params["engine"] = json!("BLENDER_WORKBENCH"),
+            }
+            match device_choice {
+                0 => {}
+                1 => params["device"] = json!("AUTO"),
+                _ => params["device"] = json!("CPU"),
+            }
+            let mut client = daemon
+                .client()
+                .unwrap_or_else(|f| panic!("{prop_id}: connect: {f:?}"));
+            let res = rpc_ok(&mut client, "render.frame", params, &prop_id);
+            prop_assert_eq!(
+                res["width"].as_u64(),
+                Some(u64::from(width)),
+                "{}: result width",
+                prop_id
+            );
+            prop_assert_eq!(
+                res["height"].as_u64(),
+                Some(u64::from(height)),
+                "{}: result height",
+                prop_id
+            );
+            prop_assert_eq!(
+                res["device"].as_str(),
+                Some("CPU"),
+                "{}: GPU-free Workbench render must report CPU",
+                prop_id
+            );
+            let img = assert_png_file(Path::new(&out), &prop_id);
+            prop_assert_eq!(img.width, width, "{}: PNG width", prop_id);
+            prop_assert_eq!(img.height, height, "{}: PNG height", prop_id);
+            prop_assert!(
+                img.mean_luma > 0.5 && img.luma_stddev > 0.01,
+                "{}: preview is blank (mean {} stddev {})",
+                prop_id,
+                img.mean_luma,
+                img.luma_stddev
+            );
+            prop_assert!(
+                img.distinct_colors >= 2,
+                "{}: preview has only {} color(s)",
+                prop_id,
+                img.distinct_colors
+            );
+        },
+    );
+    prop.check();
+
+    // render.contact_sheet with preset workbench and 1-2 ad-hoc views renders
+    // its tiles on the CPU in the GPU-free session.
+    for (views, exp_w) in [
+        (
+            vec![json!({
+                "label": "Hero",
+                "location": [0.0, -5.0, 2.0],
+                "target": [0.0, 0.0, 0.5],
+                "lens": 35
+            })],
+            48u32,
+        ),
+        (
+            vec![
+                json!({
+                    "label": "Hero",
+                    "location": [0.0, -5.0, 2.0],
+                    "target": [0.0, 0.0, 0.5],
+                    "lens": 35
+                }),
+                json!({
+                    "label": "Side",
+                    "location": [4.0, -5.0, 2.0],
+                    "target": [0.0, 0.0, 0.5]
+                }),
+            ],
+            96u32,
+        ),
+    ] {
+        let prop_id = format!("{PROP}#sheet_{exp_w}");
+        let sheet = unique_path(&sb, &format!("wb_sheet_{exp_w}.png"));
+        let cols = views.len() as u32;
+        let mut client = daemon
+            .client()
+            .unwrap_or_else(|f| panic!("{prop_id}: connect: {f:?}"));
+        let res = rpc_ok(
+            &mut client,
+            "render.contact_sheet",
+            json!({
+                "preset": "workbench",
+                "views": views,
+                "cols": cols,
+                "tile_width": 48,
+                "tile_height": 36,
+                "gutter": 0,
+                "label_position": "none",
+                "path": sheet,
+            }),
+            &prop_id,
+        );
+        assert_eq!(res["width"].as_u64(), Some(u64::from(exp_w)), "{prop_id}: sheet width");
+        assert_eq!(res["height"].as_u64(), Some(36), "{prop_id}: sheet height");
+        assert_eq!(res["cols"].as_u64(), Some(u64::from(cols)), "{prop_id}: sheet cols");
+        let img = assert_png_file(Path::new(&sheet), &prop_id);
+        assert_eq!((img.width, img.height), (exp_w, 36), "{prop_id}: PNG dims");
+        assert!(
+            img.mean_luma > 0.5 && img.luma_stddev > 0.01 && img.distinct_colors >= 2,
+            "{prop_id}: sheet is blank (mean {} stddev {} colors {})",
+            img.mean_luma,
+            img.luma_stddev,
+            img.distinct_colors
+        );
+    }
+
+    // Every GPU-only render path fails closed on the GPU-free daemon before any
+    // cycles worker is needed, with a BAKU_GPU=1 hint and no output file.
+    let mut client = daemon.client().expect("client");
+    let before = rpc_ok(&mut client, "scene.inspect", json!({}), PROP);
+    let gated = [
+        (
+            "workbench_device_gpu",
+            "render.frame",
+            json!({"preset": "workbench", "device": "GPU", "width": 32, "height": 24, "path": unique_path(&sb, "gate_wb_gpu.png")}),
+        ),
+        (
+            "workbench_device_optix",
+            "render.frame",
+            json!({"preset": "workbench", "device": "OPTIX", "width": 32, "height": 24, "path": unique_path(&sb, "gate_wb_optix.png")}),
+        ),
+        (
+            "workbench_device_metal",
+            "render.frame",
+            json!({"preset": "workbench", "device": "METAL", "width": 32, "height": 24, "path": unique_path(&sb, "gate_wb_metal.png")}),
+        ),
+        (
+            "wireframe_device_gpu",
+            "render.frame",
+            json!({"preset": "wireframe", "device": "GPU", "width": 32, "height": 24, "path": unique_path(&sb, "gate_wire_gpu.png")}),
+        ),
+        (
+            "engine_workbench_device_gpu",
+            "render.frame",
+            json!({"engine": "BLENDER_WORKBENCH", "device": "GPU", "width": 32, "height": 24, "path": unique_path(&sb, "gate_eng_wb_gpu.png")}),
+        ),
+        (
+            "cycles_device_gpu",
+            "render.frame",
+            json!({"preset": "scene", "engine": "CYCLES", "device": "GPU", "width": 32, "height": 24, "samples": 1, "path": unique_path(&sb, "gate_cycles_gpu.png")}),
+        ),
+        (
+            "preset_eevee_fast",
+            "render.frame",
+            json!({"preset": "eevee_fast", "width": 32, "height": 24, "samples": 1, "path": unique_path(&sb, "gate_eevee_fast.png")}),
+        ),
+        (
+            "preset_eevee_full",
+            "render.frame",
+            json!({"preset": "eevee_full", "width": 32, "height": 24, "samples": 1, "path": unique_path(&sb, "gate_eevee_full.png")}),
+        ),
+        (
+            "engine_eevee",
+            "render.frame",
+            json!({"engine": "BLENDER_EEVEE", "width": 32, "height": 24, "samples": 1, "path": unique_path(&sb, "gate_eng_eevee.png")}),
+        ),
+        (
+            "sheet_workbench_device_gpu",
+            "render.contact_sheet",
+            json!({
+                "preset": "workbench",
+                "device": "GPU",
+                "views": [{
+                    "label": "Hero",
+                    "location": [0.0, -5.0, 2.0],
+                    "target": [0.0, 0.0, 0.5],
+                    "lens": 35
+                }],
+                "cols": 1,
+                "tile_width": 32,
+                "tile_height": 24,
+                "gutter": 0,
+                "label_position": "none",
+                "path": unique_path(&sb, "gate_sheet_gpu.png")
+            }),
+        ),
+    ];
+    for (label, cmd, params) in gated {
+        let prop_id = format!("{PROP}#gate_{label}");
+        let path = params["path"].as_str().expect("gated path").to_owned();
+        let err = rpc_err(&mut client, cmd, params, &prop_id, ErrorCode::InvalidState);
+        assert!(
+            err.fix_hint
+                .as_deref()
+                .is_some_and(|h| h.contains("BAKU_GPU=1")),
+            "{prop_id}: GPU-free refusal hint must mention BAKU_GPU=1: {err:?}"
+        );
+        assert!(
+            !Path::new(&path).exists(),
+            "{prop_id}: rejected render must not write an output file"
+        );
+    }
+    let after = rpc_ok(&mut client, "scene.inspect", json!({}), PROP);
+    for key in ["engine", "frame_current", "resolution", "camera"] {
+        assert_eq!(
+            after[key], before[key],
+            "{PROP}: preview or rejected renders mutated scene.{key}"
+        );
+    }
+
+    daemon.finish().expect("M-ALL-3: clean daemon teardown after GPU-free Workbench PBT");
+}
+
 // ---------------------------------------------------------------------------
 // GPU-required properties (only run with --gpu)
 // ---------------------------------------------------------------------------

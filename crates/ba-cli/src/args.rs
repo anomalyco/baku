@@ -880,7 +880,7 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "Authoring rules (enforced fail-closed with fix_hint):\n",
             "  1) Use ONE clean connected emitter (or a scenario preset) — NEVER stack overlapping spheres.\n",
             "  2) Every emitter must start strictly OUTSIDE solid colliders (never inside a wall).\n",
-            "Defaults: solve blood, 24 frames, 128^3, 200000 particles; bench blood, 100 frames.\n",
+            "Defaults: solve blood, 24 frames, 128^3, 4000000 particles; bench blood, 100 frames.\n",
             "Only solve and bench initialize the GPU; presets and help never touch the GPU.\n"
         ),
         "mcp" => concat!(

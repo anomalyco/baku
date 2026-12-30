@@ -3040,6 +3040,98 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     shutdown_clean(&sb, "artp", PROP);
 }
 
+/// P-BB-05-24: `ba run --views` without `--columns` picks an automatic grid
+/// (ceil(sqrt(tiles)) columns) that matches the explicit column choice for
+/// four_angles, six_angles and ortho3, while an explicit `--columns` still wins.
+#[test]
+fn p_bb_05_24_views_default_columns_and_override() {
+    const PROP: &str = "P-BB-05-24";
+    let sb = Sandbox::new("t05-views").expect("sandbox");
+    let script = r#"use baku;
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.08, 0.1, 0.14)?
+    let mat = s.material("ViewsMat", baku.pbr(0.8, 0.25, 0.1, 0.05, 0.4))?
+    let _ = s.box("ViewsBox", 1.2, 1.0, 0.8)?.at(0.0, 0.0, 0.5)?.mat(mat)?
+    let _ = s.light(baku.point(350.0, 0.2).at(2.0, -2.5, 3.0))?
+    s.shot(baku.Shot { frame: 0u32, name: "ViewsCam", camera: baku.camera(40.0).at(0.0, -5.0, 2.0).look_at(0.0, 0.0, 0.5) })?
+}
+"#;
+    sb.write_file("views_scene.blood", script)
+        .expect("write views script");
+
+    let render_views = |views: &str, columns: Option<&str>, file: &str| -> ImageStats {
+        let mut args = vec![
+            "run",
+            "views_scene.blood",
+            "--session",
+            "views",
+            "--reset",
+            "--preset",
+            "workbench",
+            "--device",
+            "CPU",
+            "--size",
+            "64x64",
+            "--views",
+            views,
+        ];
+        if let Some(cols) = columns {
+            args.push("--columns");
+            args.push(cols);
+        }
+        args.push("--render");
+        args.push(file);
+        let out = sb.ba(&args).expect("views run");
+        let env = ok_result(&out, PROP);
+        let sheet = &env["artifacts"]["contact_sheet"];
+        assert_eq!(sheet["is_blank"], false, "{PROP}: {views} {sheet}");
+        let path = PathBuf::from(sheet["path"].as_str().expect("sheet path"));
+        assert!(path.is_file(), "{PROP}: missing sheet for {views}");
+        read_image(&path).expect("decode contact sheet")
+    };
+
+    let auto4 = render_views("four_angles", None, "auto4.png");
+    let exp4 = render_views("four_angles", Some("2"), "exp4.png");
+    assert!(
+        auto4.width >= 128 && auto4.height >= 128,
+        "{PROP}: four_angles default grid too small: {}x{}",
+        auto4.width,
+        auto4.height
+    );
+    assert_eq!(
+        (auto4.width, auto4.height),
+        (exp4.width, exp4.height),
+        "{PROP}: four_angles default columns must match --columns 2"
+    );
+
+    let wide4 = render_views("four_angles", Some("4"), "wide4.png");
+    assert!(
+        wide4.width > auto4.width && wide4.height < auto4.height,
+        "{PROP}: --columns 4 not honored: auto {}x{}, wide {}x{}",
+        auto4.width,
+        auto4.height,
+        wide4.width,
+        wide4.height
+    );
+
+    let auto6 = render_views("six_angles", None, "auto6.png");
+    let exp6 = render_views("six_angles", Some("3"), "exp6.png");
+    assert_eq!(
+        (auto6.width, auto6.height),
+        (exp6.width, exp6.height),
+        "{PROP}: six_angles default columns must match --columns 3"
+    );
+
+    let auto3 = render_views("ortho3", None, "auto3.png");
+    let exp3 = render_views("ortho3", Some("2"), "exp3.png");
+    assert_eq!(
+        (auto3.width, auto3.height),
+        (exp3.width, exp3.height),
+        "{PROP}: ortho3 default columns must match --columns 2"
+    );
+}
+
 /// P-BB-05-23: GPU workbench render through a warm Blood session stays non-blank,
 /// and a failed edit rolls back so the GPU workbench pixels remain identical to
 /// the baseline.
