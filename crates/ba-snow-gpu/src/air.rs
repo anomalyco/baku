@@ -120,6 +120,7 @@ pub struct AirField {
     sky: Buffer,
     pool: Buffer,
     pool_next: Buffer,
+    deposits: Buffer,
     tally: Buffer,
     kernels: Vec<Kernel>,
     grains: u32,
@@ -132,6 +133,7 @@ const SHED: usize = 2;
 const GRAINS: usize = 3;
 const KEEP: usize = 4;
 const FINISH: usize = 5;
+const DEPOSIT: usize = 6;
 
 fn check(ok: bool, what: &str) -> SnowResult<()> {
     ok.then_some(())
@@ -200,9 +202,17 @@ impl AirField {
         ]
         .concat();
         let module = shader(ctx, "snow air", &source);
-        let kernels = ["seed_flakes", "flakes", "shed", "grains", "keep", "finish"]
-            .map(|entry| Kernel::new(ctx, &module, entry, &bindings(entry), None))
-            .into();
+        let kernels = [
+            "seed_flakes",
+            "flakes",
+            "shed",
+            "grains",
+            "keep",
+            "finish",
+            "deposit",
+        ]
+        .map(|entry| Kernel::new(ctx, &module, entry, &bindings(entry), None))
+        .into();
         Ok(Some(Self {
             wind,
             fall,
@@ -220,6 +230,12 @@ impl AirField {
                 ctx,
                 "airborne snow",
                 if grain_capacity > 0 { total * 64 } else { 64 },
+                Usage::empty(),
+            )?,
+            deposits: storage(
+                ctx,
+                "snow deposits",
+                u64::from(grain_capacity) * 16,
                 Usage::empty(),
             )?,
             tally: storage(ctx, "airborne count", 16, Usage::empty())?,
@@ -279,7 +295,9 @@ impl AirField {
                 fall.material as f32,
                 f32::from(u8::from(preroll)),
             ],
-            lo: Vec3::from(c.min).extend(0.0).to_array(),
+            lo: Vec3::from(c.min)
+                .extend(f32::from(u8::from(solver.coupling.is_some())))
+                .to_array(),
             hi: Vec3::from(c.max).extend(0.0).to_array(),
         }
     }
@@ -305,7 +323,12 @@ impl AirField {
                 14 => solver.buffer(Slot::Poses),
                 15 => solver.buffer(Slot::Lattice),
                 16 => self.wind.uniform(),
-                _ => self.wind.field(),
+                17 => self.wind.field(),
+                19 => &self.deposits,
+                // Dry runs never access this binding. Reuse a disjoint buffer
+                // already owned by the solver instead of allocating wet state.
+                _ if solver.coupling.is_some() => solver.buffer(Slot::WetStain(p)),
+                _ => solver.buffer(Slot::Load),
             }
         };
         let list: Vec<_> = bindings(entry).iter().map(|&(b, _)| (b, pick(b))).collect();
@@ -349,12 +372,14 @@ impl AirField {
         if self.powder.is_some() {
             let points = solver.stats().active.div_ceil(256).max(1);
             let grains = self.grain_capacity.div_ceil(64);
+            encoder.clear_buffer(&self.deposits, 0, None);
             self.run(
                 solver,
                 &mut encoder,
                 &[
                     (SHED, "shed", points),
                     (GRAINS, "grains", grains),
+                    (DEPOSIT, "deposit", grains),
                     (KEEP, "keep", grains),
                     (FINISH, "finish", 1),
                 ],
@@ -370,8 +395,9 @@ impl AirField {
                 capacity: solver.stats().particles.into(),
             });
         }
-        solver.disturbed();
-        Ok(())
+        // Reconcile GPU appends and dead donors before a particle read or
+        // the empty-mesh fast path can see the old host count.
+        solver.sort_all()
     }
 
     fn run(
@@ -418,12 +444,22 @@ fn bindings(entry: &str) -> Vec<(u32, Access)> {
         (16, U),
         (17, R),
     ];
-    let points = [(5, W), (6, W), (7, W), (8, W), (9, W), (12, R)];
+    let points = [(5, W), (6, W), (7, W), (8, W), (9, W), (12, R), (18, W)];
     let mut list = match entry {
         "seed_flakes" => vec![(1, U), (2, W), (16, U)],
         "flakes" => [&solids[..], &points, &[(1, U), (2, W), (4, W)]].concat(),
-        "shed" => [&points[..], &[(0, U), (1, U), (2, W), (4, W)]].concat(),
-        "grains" => [&solids[..], &points, &[(1, U), (2, W), (3, W), (4, W)]].concat(),
+        "shed" => [
+            &points[..],
+            &[(0, U), (1, U), (2, W), (4, W), (13, R), (14, R), (15, R)],
+        ]
+        .concat(),
+        "grains" => [
+            &solids[..],
+            &points,
+            &[(1, U), (2, W), (3, W), (4, W), (19, W)],
+        ]
+        .concat(),
+        "deposit" => [&points[..], &[(0, U), (1, U), (2, W), (4, W), (19, W)]].concat(),
         "keep" => vec![(1, U), (2, W), (3, W), (4, W)],
         _ => vec![(4, W)],
     };

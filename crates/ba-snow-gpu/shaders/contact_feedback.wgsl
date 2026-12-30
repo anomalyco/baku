@@ -112,6 +112,27 @@ fn accumulate_contact(
     }
   }
 
+  // The contact attribute is an apparent coverage fraction. Local supply
+  // sets an equilibrium; repeated contact with a trace cannot saturate it.
+  // Use the exact constant-rate update so kicks also shed during contact.
+  if (!has_ws && wet_sum <= 0.06 * w_sum && c_out[vi].pack_wet.y <= 0.06) {
+    var coat = c_out[vi];
+    let supply = 1.0 - exp(-w_sum);
+    let wet = wet_sum / max(w_sum, 1e-6);
+    let facing = 0.65 + 0.35 * smoothstep(-0.8, 0.6, n_z);
+    let capacity = facing * supply * (0.55 + 0.45 * pack_sum / max(w_sum, 1e-6));
+    let gain = supply * (6.0 + 0.06 * adhesion) * (1.0 + wet);
+    let release = 9.81 + adhesion / (130.0 * c_frame.origin_dx.w);
+    let loss = 4.5 * max(accel / release - 1.0, 0.0) * (1.0 - 0.8 * coat.pack_wet.y);
+    let rate = gain + loss;
+    if (rate > 0.0) {
+      let equilibrium = capacity * gain / rate;
+      coat.pack_wet.x = mix(equilibrium, coat.pack_wet.x, exp(-rate * dt_f));
+    }
+    coat.pack_wet.y = mix(max(wet, coat.pack_wet.y), coat.pack_wet.y, exp(-9.0 * supply * dt_f)) * exp(-0.12 * loss * dt_f);
+    c_out[vi] = coat;
+    return;
+  }
   if (w_sum <= 1e-6) {
     // Foot lifted clear of snow or outside the domain: keep accumulated snow
     // and shed only under high acceleration / vigorous shake.

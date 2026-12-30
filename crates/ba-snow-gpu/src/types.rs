@@ -55,6 +55,7 @@ pub struct AirborneSnow {
     pub age: f32,
     /// Stable for the lifetime of the element.
     pub id: u32,
+    /// Powder and fragments store the donor material in the upper byte.
     pub seed: u32,
 }
 
@@ -66,6 +67,8 @@ pub enum AirKind {
     Graupel = 2,
     Aggregate = 3,
     Powder = 4,
+    /// Released porous clod. Shares powder shading but retains its orientation.
+    Fragment = 5,
 }
 
 /// Accumulated per-vertex snow contact feedback on a tracked solid or actor mesh.

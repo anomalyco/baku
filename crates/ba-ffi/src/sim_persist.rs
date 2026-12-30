@@ -1324,10 +1324,13 @@ pub fn apply_snow_frame_to_engine(
 
     let (eye, lens) = active_camera_eye_and_lens(engine);
     let pixel_angle = 36.0 / (lens.max(1.0) * 1280.0);
-    let (powder, flakes): (Vec<AirborneSnow>, Vec<AirborneSnow>) = frame
+    let (fragments, rest): (Vec<AirborneSnow>, Vec<AirborneSnow>) = frame
         .air
         .iter()
         .copied()
+        .partition(|a| a.kind == AirKind::Fragment as u32);
+    let (powder, flakes): (Vec<_>, Vec<_>) = rest
+        .into_iter()
         .partition(|a| a.kind == AirKind::Powder as u32);
 
     let emit_air = |engine: &mut NativeEngine,
@@ -1370,6 +1373,12 @@ pub fn apply_snow_frame_to_engine(
     };
 
     emit_air(engine, "Flakes", &flakes, spec.flake_material)?;
+    let visible = if spec.show_powder_mesh {
+        fragments.as_slice()
+    } else {
+        &[]
+    };
+    emit_air(engine, "Fragments", visible, spec.powder_material)?;
     let powder_name = format!("Snow.{}.Powder", spec.index);
     if spec.show_powder_mesh && !powder.is_empty() {
         emit_native_powder(engine, &powder_name, &powder, spec.powder_material)?;
@@ -1891,7 +1900,16 @@ mod tests {
         let frame = SnowFrame {
             frame: 0,
             mesh: empty_mesh(),
-            air: vec![powder[0], flake, powder[1]],
+            air: vec![
+                powder[0],
+                flake,
+                powder[1],
+                AirborneSnow {
+                    kind: AirKind::Fragment as u32,
+                    id: 12,
+                    ..powder[1]
+                },
+            ],
             contacts: Vec::new(),
             cling: Vec::new(),
         };
@@ -1910,6 +1928,7 @@ mod tests {
         let mut engine = NativeEngine::new().unwrap();
         apply_snow_frame_to_engine(&mut engine, &spec, &frame, None).unwrap();
         assert!(engine.find(Kind::Object, "Snow.0.Flakes").is_ok());
+        assert!(engine.find(Kind::Object, "Snow.0.Fragments").is_ok());
         let object = engine.find(Kind::Object, "Snow.0.Powder").unwrap();
         assert_eq!(
             crate::engine::object_kind_code(&engine, object),

@@ -18,7 +18,7 @@ struct Sky {
   size: vec4<f32>,    // flake diameter range, grain radius range
   mix_to: vec4<f32>,  // cumulative kind shares
   shed: vec4<f32>,    // speed threshold, rate, material, preroll
-  lo: vec4<f32>,
+  lo: vec4<f32>,   // xyz bounds, w coupled
   hi: vec4<f32>,
 };
 
@@ -41,7 +41,23 @@ struct Sky {
 @group(0) @binding(16) var<uniform> wind_grid: WindGrid;
 @group(0) @binding(17) var<storage, read> wind_field: array<vec4<f32>>;
 
+// Same packed layout as the coupled step: saturation/glaze, pigment,
+// color, blue/melt. An appended point must never inherit stale water.
+@group(0) @binding(18) var<storage, read_write> wet_stain: array<vec4<u32>>;
+
+// Combine sub-particle returns in a half-cell, per material and frame.
+// The hash only chooses a candidate: both halves of the key must match.
+// A collision simply falls back to an individual point.
+struct Deposit {
+  xy: atomic<u32>,
+  zm: atomic<u32>,
+  units: atomic<u32>,
+  sample: atomic<u32>,
+};
+@group(0) @binding(19) var<storage, read_write> deposits: array<Deposit>;
+
 const POWDER: u32 = 4u;
+const FRAGMENT: u32 = 5u;
 
 fn mix_bits(v: u32) -> u32 {
   var x = v;
@@ -77,6 +93,8 @@ fn fall_speed(kind: u32, radius: f32) -> f32 {
   }
 }
 
+var<private> wall: vec3<f32>;
+var<private> penetration: f32;
 // Snow or solid at a world point: x = 1 solid, 2 snow; yzw = normal.
 fn contact(x: vec3<f32>, r: f32) -> vec4<f32> {
   let g = (x - frame.origin_dx.xyz) / frame.origin_dx.w - 0.5;
@@ -86,12 +104,30 @@ fn contact(x: vec3<f32>, r: f32) -> vec4<f32> {
     if (slot != 0u) {
       let l = c & vec3(3u);
       let bin = (slot - 1u) * 64u + l.x + 4u * l.y + 16u * l.z;
-      if (cells[bin + 1u] - cells[bin] >= 3u) { return vec4(2.0, 0.0, 0.0, 1.0); }
+      // A few fine deposits do not make a load-bearing bed. Use the
+      // same three-point threshold in full particle equivalents.
+      let end = cells[bin + 1u];
+      if (end - cells[bin] >= 3u) {
+        var fill = 0.0;
+        for (var j = cells[bin]; j < end; j++) {
+          let attr = bitcast<u32>(strain_b[j].w);
+          // A translating slab cannot arrest its own spray. Count
+          // only points travelling less than a cell per frame.
+          if (attr != DEAD && length(motion[j].xyz) * sky.time.x < frame.origin_dx.w) {
+            fill += fill_of(attr);
+          }
+          if (fill >= 3.0) { return vec4(2.0, 0.0, 0.0, 1.0); }
+        }
+      }
     }
   }
   for (var c = 0u; c < frame.pages.w; c++) {
     let h = collide(c, u32(frame.wake.w) - 1u, x);
-    if (h.phi < r) { return vec4(1.0, h.normal); }
+    if (h.phi < r) {
+      wall = h.velocity;
+      penetration = r - h.phi;
+      return vec4(1.0, h.normal);
+    }
   }
   return vec4(0.0);
 }
@@ -137,13 +173,14 @@ fn seed_flakes(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
   pool[i] = a;
 }
 
-// Puts landed mass back into the snow as whole points, unbiased on average.
-fn settle(x: vec3<f32>, mass: f32) {
-  let m = materials[u32(sky.shed.z)];
+// Only snowfall has a statistical flux. Powder was debited from a
+// specific material in integral 10-bit fill units, so return it exactly.
+fn settle(x: vec3<f32>, mass: f32, source: u32, precipitation: bool) {
+  let m = materials[source];
   let full = m.bond.z * frame.unit.w;
   let least = 0.2;
   var fill = mass / full;
-  if (fill < least) {
+  if (precipitation && fill < least) {
     if (dice() * least > fill) { return; }
     fill = least;
   }
@@ -157,21 +194,38 @@ fn settle(x: vec3<f32>, mass: f32) {
   }
   place[n] = vec4(vec3<u32>(g * FX), 0u);
   strain_a[n] = vec4(0.0, 0.0, 0.0, 1.0);
-  strain_b[n] = vec4(0.0, 0.0, 0.0, bitcast<f32>(u32(sky.shed.z) | (u32(round(min(fill, 1.0) * 1023.0)) << 8u) | (u32(dice() * 255.0) << 18u) | (u32(dice() * 15.99) << 28u)));
+  strain_b[n] = vec4(0.0, 0.0, 0.0, bitcast<f32>(source | select(FRESH, 0u, precipitation) | (u32(round(min(fill, 1.0) * 1023.0)) << 8u) | (u32(dice() * 255.0) << 18u) | (u32(dice() * 15.99) << 28u)));
   motion[n] = vec4(0.0);
+  if (sky.lo.w != 0.0) {
+    wet_stain[n] = vec4(pack2x16unorm(vec2(m.limits.y, 0.0)), 0u, 0u, 0u);
+  }
 }
 
 var<private> body: Air;
 fn fly() -> bool {
   let steps = u32(sky.time.y);
   let dt = sky.time.x / sky.time.y;
-  let vt = fall_speed(body.kind, body.radius);
+  let pellet = body.kind == FRAGMENT;
+  // Larger fragments keep their ballistic inertia. Fine powder follows
+  // the local, moving-solid wind field on a shorter relaxation time.
+  let vt = select(fall_speed(body.kind, body.radius), sqrt(9.81 * body.radius * 750.0), pellet);
   let h1 = f32(body.seed & 1023u) / 1023.0;
   let h2 = f32((body.seed >> 10u) & 1023u) / 1023.0;
   let flat_kind = body.kind < 2u || body.kind == 3u;
   for (var s = 0u; s < steps; s++) {
     let t = body.age;
     var air = wind_at(body.position);
+    if (body.kind == POWDER) {
+      for (var j = 0u; j < frame.pages.w; j++) {
+        let h = collide(j, u32(frame.wake.w) - 1u, body.position);
+        let d = h.phi / frame.origin_dx.w;
+        // Beyond two cells a deforming SDF reports a speed bound only.
+        if (d > 0.0 && d < 2.0) {
+          let wake = 1.0 - smoothstep(0.0, 2.0, d);
+          air += (h.velocity - air) * wake;
+        }
+      }
+    }
     if (flat_kind) {
       // Flat crystals sideslip as they rock.
       let w = 4.0 + 7.0 * h1;
@@ -183,8 +237,30 @@ fn fly() -> bool {
     body.age += dt;
     let hit = contact(to, body.radius);
     if (hit.x > 0.0) {
-      body.rotation = hit;
-      return true;
+      if (body.kind != POWDER && !pellet) {
+        body.rotation = hit;
+        return true;
+      }
+      let n = hit.yzw;
+      let surface = select(vec3(0.0), wall, hit.x == 1.0);
+      let rel = body.velocity - surface;
+      let vn = dot(rel, n);
+      let slip = rel - vn * n;
+      // Deposit only onto a supporting surface. A receding boot or a
+      // steep wall deflects loose snow instead of seeding a new sheet.
+      let resting = dot(surface, surface) < 0.01 && n.z > 0.75;
+      // Rebound only if the outgoing apex clears the fragment radius.
+      let rebound = pellet && -0.24 * vn > sqrt(2.0 * sky.time.w * body.radius);
+      if (resting && !rebound) { return true; }
+      let restitution = select(0.0, 0.24, pellet);
+      let slide = max(0.0, 1.0 + 0.38 * min(vn, 0.0) / max(length(slip), 1e-6));
+      body.velocity = surface + slide * slip + n * max(vn, -restitution * vn);
+      if (hit.x == 1.0) {
+        body.position = to + n * penetration;
+      } else {
+        body.position += n * body.radius;
+      }
+      continue;
     }
     body.position = to;
     let spin = (vec3(h1, h2, fract(h1 * 7.3 + h2)) - 0.5) * (4.0 + 10.0 * h2) * dt;
@@ -204,7 +280,7 @@ fn flakes(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
   let out = any(body.position < sky.lo.xyz) || any(body.position > sky.hi.xyz);
   if (landed || out) {
     if (landed && sky.shed.w == 0.0 && sky.time.z > 0.0 && body.rotation.w > 0.25) {
-      settle(body.position, sky.time.z);
+      settle(body.position, sky.time.z, u32(sky.shed.z), true);
     }
     body = enter(false);
     // Spread the re-entry over the frame so arrivals do not form sheets.
@@ -214,8 +290,8 @@ fn flakes(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
   pool[i] = body;
 }
 
-// Loose, fast snow at the surface sheds grains; points left alone in the air
-// turn into grains entirely.
+// Loose, fast snow at the surface sheds grains. Retain liquid-bearing
+// donors until the airborne representation can carry water and pigment.
 @compute @workgroup_size(256)
 fn shed(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let i = (wg.x + wg.y * ROW) * 256u + li;
@@ -226,18 +302,46 @@ fn shed(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   let speed = length(v);
   if (speed < sky.shed.x * 0.5) { return; }
   let m = materials[attr & 255u];
-  // Only slush holds its grains back.
-  let loose = 1.0 - 0.85 * smoothstep(0.25, 0.75, m.limits.y);
+  if (m.limits.y > 0.06) { return; }
+  if (sky.lo.w != 0.0) {
+    let ws = wet_stain[i];
+    if ((ws.x | ws.y | (ws.w >> 16u)) != 0u) { return; }
+  }
   let share = motion[i].w / (8.0 * m.bond.z);
   let fill = fill_of(attr);
   let damage = strain_a[i].w;
   stream = mix_bits(i ^ mix_bits(sky.count.z ^ mix_bits(sky.count.w + 13u)));
   let alone = share < 0.2 && damage > 0.3;
-  var want = sky.shed.y * sky.time.x * max(speed / sky.shed.x - 1.0, 0.0) * clamp(1.6 - 2.0 * share, 0.0, 1.0) * (0.15 + 0.85 * damage) * loose;
-  if (alone) { want = 8.0; }
-  let n = min(u32(want + dice()), 24u);
+  // Release exposed, broken clusters as tumbling aggregates. Dense
+  // supports stay on the grid; the probability is a per-second hazard.
+  // The supporting surface matters even in a dense patch. A rapidly
+  // moving face can lift fractured snow on its upper side. On a steep
+  // face the grains slide under gravity instead of moving as one sheet.
+  let x = frame.origin_dx.xyz + vec3<f32>(place[i].xyz) / FX * frame.origin_dx.w;
+  var exposed = 1.0 - smoothstep(0.20, 0.38, share);
+  if (damage > 0.7 && speed > sky.shed.x) {
+    for (var c = 0u; c < frame.pages.w; c++) {
+      let h = collide(c, u32(frame.wake.w) - 1u, x);
+      let d = h.phi / frame.origin_dx.w;
+      if (d >= 2.0 || dot(h.velocity, h.velocity) == 0.0) { continue; }
+      let slope = 1.0 - smoothstep(0.0, 0.85, h.normal.z);
+      let slip = length(h.velocity - v) * sky.time.x / frame.origin_dx.w;
+      exposed = max(exposed, slope * smoothstep(0.0, 1.0, slip) * (1.0 - smoothstep(0.5, 2.0, d)));
+    }
+  }
+  let release = smoothstep(0.7, 1.0, damage) * exposed * (1.0 - m.extra.w);
+  let pellet = (alone || dice() < 1.0 - exp(-release * speed * sky.time.x / frame.origin_dx.w)) && fill > 0.25;
+  // A cohesive aggregate can tumble whole without atomising into
+  // fresh powder. Scale the fine fraction by the remaining grain bonds.
+  let friable = 1.0 - smoothstep(0.0, 0.06, m.limits.y);
+  var want = friable * sky.shed.y * sky.time.x * max(speed / sky.shed.x - 1.0, 0.0) * clamp(1.6 - 2.0 * share, 0.0, 1.0) * (0.15 + 0.85 * damage);
+  // Do not split fine returns into ever smaller donors on each bounce.
+  if (fill < 0.2 && !alone) { return; }
+  if (alone || pellet) { want = 1.0; }
+  let available = (attr >> 8u) & 1023u;
+  let n = min(min(u32(want + dice()), 24u), available);
   if (n == 0u) { return; }
-  let point_mass = m.bond.z * frame.unit.w * fill;
+
   var grain = array<f32, 24>();
   var total = 0.0;
   for (var k = 0u; k < n; k++) {
@@ -245,20 +349,33 @@ fn shed(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     grain[k] = r;
     total += 4.18879 * r * r * r * 350.0;
   }
-  let whole = alone || total > 0.7 * point_mass;
+  let unit = m.bond.z * frame.unit.w / 1023.0;
+  let debit = select(min(available, u32(round(total / unit))), available, alone || pellet);
+  if (debit < n) { return; }
+  let whole = debit == available;
   let at = atomicAdd(&tally[0], n);
   if (at + n > sky.count.y) { atomicSub(&tally[0], n); return; }
-  let scale = select(1.0, point_mass / total, whole);
+  var remaining = debit;
   if (whole) {
     strain_b[i].w = bitcast<f32>(DEAD);
   } else {
-    let left = u32(max(round((1.0 - total / point_mass) * fill * 1023.0), 1.0));
+    let left = available - debit;
     strain_b[i].w = bitcast<f32>((attr & ~(1023u << 8u)) | (left << 8u));
   }
-  let x = frame.origin_dx.xyz + vec3<f32>(place[i].xyz) / FX * frame.origin_dx.w;
   for (var k = 0u; k < n; k++) {
     var a: Air;
-    let r = grain[k];
+    let trial = grain[k];
+    let mass = 4.18879 * trial * trial * trial * 350.0;
+    let share_units = u32(round(mass / max(total, 1e-20) * f32(remaining)));
+    let tail = n - k - 1u;
+    let units = select(clamp(share_units, 1u, remaining - tail), remaining, tail == 0u);
+    a.mass = f32(units) * unit;
+    total -= mass;
+    remaining -= units;
+    // Volume-equivalent radius, including the lower packing density of
+    // a fragment that still has internal pores.
+    let rho = select(350.0, m.bond.z * frame.unit.w * 8.0 / pow(frame.origin_dx.w, 3.0), pellet);
+    let r = pow(a.mass / (4.18879 * rho), 1.0 / 3.0);
     var p = x + ball() * frame.origin_dx.w * 0.6;
     if (all(sky.hi.xyz > sky.lo.xyz)) {
       p = clamp(p, sky.lo.xyz + vec3(r), sky.hi.xyz - vec3(r));
@@ -266,13 +383,13 @@ fn shed(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     a.position = p;
     a.radius = r;
     a.velocity = v * (0.75 + 0.45 * dice()) + ball() * speed * 0.28;
-    a.kind = POWDER;
+    a.kind = select(POWDER, FRAGMENT, pellet);
     let q = vec4(ball(), dice() * 2.0 - 1.0);
     a.rotation = q / max(length(q), 1e-6);
-    a.mass = 4.18879 * r * r * r * 350.0 * scale;
+    if (pellet) { a.velocity = v; }
     a.age = 0.0;
     a.id = mix_bits(i ^ (sky.count.z << 12u)) + k;
-    a.seed = mix_bits(stream + k);
+    a.seed = (mix_bits(stream + k) & 0xffffffu) | ((attr & 255u) << 24u);
     pool[sky.count.x + at + k] = a;
   }
 }
@@ -283,9 +400,47 @@ fn grains(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
   if (i >= atomicLoad(&tally[0])) { return; }
   body = pool[sky.count.x + i];
   stream = mix_bits(body.id ^ mix_bits(sky.count.z + 29u));
-  if (fly()) { settle(body.position, body.mass); return; }
+  if (fly()) {
+    let source = body.seed >> 24u;
+    let full = materials[source].bond.z * frame.unit.w;
+    if (body.mass < 0.2 * full) {
+      let key = vec3<u32>((body.position - frame.origin_dx.xyz) * (2.0 / frame.origin_dx.w));
+      let xy = 1u + key.x + (key.y << 16u);
+      let zm = 1u + key.z + (source << 16u);
+      let b = mix_bits(xy ^ mix_bits(zm)) % sky.count.y;
+      let col = atomicCompareExchangeWeak(&deposits[b].xy, 0u, xy);
+      if (col.exchanged || col.old_value == xy) {
+        let row = atomicCompareExchangeWeak(&deposits[b].zm, 0u, zm);
+        if (row.exchanged || row.old_value == zm) {
+          let units = u32(round(body.mass / full * 1023.0));
+          let prior = atomicAdd(&deposits[b].units, units);
+          if (prior == 0u) {
+            pool[sky.count.x + i] = body;
+            atomicStore(&deposits[b].sample, i);
+          }
+          // A full point is emitted where the quantum boundary was crossed.
+          if (prior % 1023u + units >= 1023u) { settle(body.position, full, source, false); }
+          return;
+        }
+      }
+    }
+    settle(body.position, body.mass, source, false);
+    return;
+  }
   if (any(body.position < sky.lo.xyz) || any(body.position > sky.hi.xyz)) { return; }
   pool_next[sky.count.x + atomicAdd(&tally[1], 1u)] = body;
+}
+
+@compute @workgroup_size(64)
+fn deposit(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let i = (wg.x + wg.y * ROW) * 64u + li;
+  if (i >= sky.count.y) { return; }
+  let units = atomicLoad(&deposits[i].units) % 1023u;
+  if (units == 0u) { return; }
+  let a = pool[sky.count.x + atomicLoad(&deposits[i].sample)];
+  let source = a.seed >> 24u;
+  stream = mix_bits(a.id ^ sky.count.z);
+  settle(a.position, f32(units) * materials[source].bond.z * frame.unit.w / 1023.0, source, false);
 }
 
 @compute @workgroup_size(64)

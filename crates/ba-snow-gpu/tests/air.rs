@@ -107,3 +107,107 @@ fn a_burst_snowball_keeps_its_mass() {
     }
     assert!(most > 1000, "impact must raise powder, saw {most}");
 }
+
+#[test]
+fn powder_returns_damaged_to_its_donor_material_in_either_order() {
+    if !gpu() {
+        return;
+    }
+    for source in [0, 1] {
+        let mut config = scene();
+        config.solver.materials = vec![SnowMaterial::packed(), SnowMaterial::packed()];
+        config.solver.materials[source as usize] = SnowMaterial::powder();
+        config.powder = Some(PowderConfig::default());
+        let mut s = SnowSession::new(config).unwrap();
+        let donor = SnowParticle {
+            position: [0.0, 0.0, 0.35],
+            velocity: [0.6, 0.0, -2.0],
+            fill: 1.0,
+            compaction: 0.0,
+            damage: 1.0,
+            overburden: 0.0,
+            material: source,
+            reserved: 0,
+        };
+        s.solver_mut().add(&[donor], false).unwrap();
+        let initial = snow_mass(&s);
+        let mut first = None;
+        let mut spun = false;
+        let mut returned = false;
+        for _ in 0..24 {
+            s.step().unwrap();
+            let frame = s.frame().unwrap();
+            let points = s.solver().read_particles().unwrap();
+            let flying: f64 = frame.air.iter().map(|p| f64::from(p.mass)).sum();
+            assert!((snow_mass(&s) + flying - initial).abs() < initial * 1e-5);
+            assert!(points.iter().all(|p| p.material == source));
+            if let Some(grain) = frame.air.first() {
+                assert_eq!(grain.seed >> 24, source);
+                assert_eq!(grain.kind, AirKind::Fragment as u32);
+                assert_eq!(frame.air.len(), 1);
+                assert!(points.is_empty());
+                let prev = first.get_or_insert((grain.id, grain.rotation));
+                spun |= prev.0 == grain.id && prev.1 != grain.rotation;
+            } else if first.is_some() {
+                assert_eq!(points.len(), 1);
+                assert_eq!(points[0].damage, 1.0);
+                assert_eq!(points[0].compaction, 0.0);
+                returned = true;
+                break;
+            }
+        }
+        assert!(spun && returned, "expected a tumbling fragment and landing");
+    }
+}
+
+#[test]
+fn fine_returns_share_space_without_swapping_material_or_losing_fill() {
+    if !gpu() {
+        return;
+    }
+    let mut config = scene();
+    config.solver.materials.push(SnowMaterial::packed());
+    config.powder = Some(PowderConfig::default());
+    let mut s = SnowSession::new(config).unwrap();
+    let mut donors = Vec::new();
+    for i in 0..96 {
+        donors.push(SnowParticle {
+            position: [0.0, 0.0, 0.27],
+            velocity: [0.0, 0.0, -1.5],
+            fill: 1.0 / 1023.0,
+            material: i % 2,
+            damage: 1.0,
+            ..bytemuck::Zeroable::zeroed()
+        });
+    }
+    s.solver_mut().add(&donors, false).unwrap();
+    let initial = snow_mass(&s);
+    let mut merged = false;
+    let mut landed = false;
+    for frame in 1..=24 {
+        s.step().unwrap();
+        let air = s.frame().unwrap().air;
+        if frame == 1 {
+            assert_eq!(air.len(), donors.len());
+        }
+        let mut units = [0; 2];
+        for grain in &air {
+            assert_eq!(grain.kind, AirKind::Powder as u32);
+            units[(grain.seed >> 24) as usize] += 1;
+        }
+        let points = s.solver().read_particles().unwrap();
+        for point in points {
+            let count = (1023.0 * point.fill).round() as u32;
+            merged |= count > 1;
+            units[point.material as usize] += count;
+        }
+        assert_eq!(units, [48, 48]);
+        let flying: f64 = air.iter().map(|a| f64::from(a.mass)).sum();
+        assert!((snow_mass(&s) + flying - initial).abs() < initial * 1e-5);
+        if air.is_empty() {
+            landed = true;
+            break;
+        }
+    }
+    assert!(merged && landed);
+}

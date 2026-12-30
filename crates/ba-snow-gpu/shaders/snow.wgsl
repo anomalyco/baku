@@ -154,6 +154,13 @@ fn snow_flow_wet(m: Material, spread: f32, strain: Sym, compaction: f32, damage:
   return f;
 }
 
-fn snow_flow(m: Material, spread: f32, strain: Sym, compaction: f32, damage: f32) -> Flow {
-  return snow_flow_wet(m, spread, strain, compaction, damage, 0.0, 0.0, 0.0);
+fn snow_flow(m: Material, spread: f32, strain: Sym, compaction: f32, damage: f32, support: f32) -> Flow {
+  // In dry snow residual interlock requires confinement. On an opening
+  // crack, remove residual tension and shear; compression still sees the cap.
+  var dry = m;
+  let opening = 1.0 - smoothstep(0.15, 0.45, support);
+  let loose = smoothstep(0.5, 1.0, damage) * (1.0 - smoothstep(0.0, 0.25, m.limits.y));
+  dry.extra.w *= 1.0 - loose * opening;
+  dry.limits.z *= 1.0 - loose * opening;
+  return snow_flow_wet(dry, spread, strain, compaction, damage, 0.0, 0.0, 0.0);
 }

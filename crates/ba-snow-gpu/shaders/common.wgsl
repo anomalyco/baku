@@ -51,6 +51,8 @@ fn unpage(key: u32, pages: vec3<u32>) -> vec3<u32> {
 fn local_of(x: vec3<u32>, b: vec3<u32>) -> vec3<f32> {
   return vec3<f32>(bitcast<vec3<i32>>(x - (b << vec3(BLOCK_SHIFT)))) / FX;
 }
+// carry.w flags: force active, retain motion, liquid coupling.
+fn coupled(f: Frame) -> bool { return (bitcast<u32>(f.carry.w) & 4u) != 0u; }
 fn fill_of(attr: u32) -> f32 { return f32((attr >> 8u) & 1023u) / 1023.0; }
 // Size of the crumb this point becomes once its bonds are gone.
 fn crumb_of(attr: u32) -> f32 { return 0.5 + 0.7 * f32(attr >> 28u) / 15.0; }

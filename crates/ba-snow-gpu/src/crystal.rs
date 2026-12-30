@@ -90,6 +90,16 @@ impl Rng {
     }
 }
 
+// Clods use the irregular powder template, with their own spin, radius
+// and velocities. Only fine spray participates in the mist density grid.
+fn template_kind(kind: u32) -> usize {
+    if kind == AirKind::Fragment as u32 {
+        AirKind::Powder as usize
+    } else {
+        kind as usize
+    }
+}
+
 fn variant_seed(kind: usize, variant: usize, lod: usize) -> u64 {
     let mut x =
         0xD1B5_4A32_D192_ED03u64 ^ ((kind as u64) << 40) ^ ((variant as u64) << 16) ^ (lod as u64);
@@ -589,7 +599,7 @@ fn prepare_chunk(
     out: PrepOut<'_>,
 ) -> SnowResult<()> {
     for (index, record) in records.iter().enumerate() {
-        let kind = record.kind as usize;
+        let kind = template_kind(record.kind);
         if kind >= KINDS {
             return Err(invalid("unknown airborne snow kind"));
         }
@@ -622,11 +632,26 @@ fn prepare_chunk(
         let variant = (hash % VARIANTS as u32) as usize;
         let random = ((hash >> 8) & 0x00FF_FFFF) as f32 / 16_777_216.0;
 
+        // The collision envelope includes pore air. Filling that envelope
+        // with opaque geometry makes the smallest lifted clods look like a
+        // solid white curtain. Use their ice-equivalent core for shading and
+        // LOD, keeping the porous radius for drag and collisions.
+        let radius = if record.kind == AirKind::Fragment as u32 {
+            if !record.mass.is_finite() || record.mass <= 0.0 {
+                return Err(invalid("snow fragment needs positive finite mass"));
+            }
+            let volume = record.mass / crate::config::ICE_DENSITY;
+            record
+                .radius
+                .min((volume * 0.75 / std::f32::consts::PI).cbrt())
+        } else {
+            record.radius
+        };
         let (lod, rendered_radius) = match eye {
             Some(e) => {
                 let distance = Vec3::from(record.position).distance(Vec3::from(e));
                 let projected = if distance > 0.0 {
-                    record.radius / (distance * pixel_angle)
+                    radius / (distance * pixel_angle)
                 } else {
                     f32::INFINITY
                 };
@@ -638,10 +663,10 @@ fn prepare_chunk(
                 } else {
                     2
                 };
-                let grown = (MIN_PIXEL_RADIUS * distance * pixel_angle).max(record.radius);
+                let grown = (MIN_PIXEL_RADIUS * distance * pixel_angle).max(radius);
                 (lod, grown)
             }
-            None => (0, record.radius),
+            None => (0, radius),
         };
 
         let template = &templates[kind][variant][lod];
@@ -812,7 +837,7 @@ pub fn mesh(air: &[AirborneSnow], eye: Option<[f32; 3]>, pixel_angle: f32) -> Sn
             scope.spawn(move || {
                 for f in start..end {
                     let record = &air[f];
-                    let kind = record.kind as usize;
+                    let kind = template_kind(record.kind);
                     let lod = lods[f] as usize;
                     let variant = variants[f] as usize;
                     let template = &templates[kind][variant][lod];
@@ -1032,6 +1057,23 @@ mod tests {
             age: 2.0,
             id: seed,
             seed,
+        }
+    }
+
+    #[test]
+    fn fragment_core_tracks_mass_and_keeps_its_spin() {
+        let mut a = flake([0.0; 3], 0.004, AirKind::Fragment as u32, 7);
+        a.mass = 4.0 / 3.0 * std::f32::consts::PI * 0.002_f32.powi(3) * crate::config::ICE_DENSITY;
+        let initial = mesh(&[a], None, 0.001).unwrap();
+        let rotation = Quat::from_rotation_y(0.7);
+        a.rotation = (rotation * Quat::from_array(a.rotation)).to_array();
+        a.mass /= 8.0;
+        let turned = mesh(&[a], None, 0.001).unwrap();
+        assert!(!initial.positions.is_empty());
+        assert_eq!(initial.indices, turned.indices);
+        for (p, q) in initial.positions.iter().zip(&turned.positions) {
+            assert!(Vec3::from(*p).length() <= 0.002001);
+            assert!((rotation * Vec3::from(*p) * 0.5 - Vec3::from(*q)).length() < 1e-7);
         }
     }
 
