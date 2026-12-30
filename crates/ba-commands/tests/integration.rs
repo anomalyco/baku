@@ -31,6 +31,8 @@ mod rs13_oracle_python;
 mod scratch_owner;
 #[path = "sequence_influence.rs"]
 mod sequence_influence;
+#[path = "shader_limits.rs"]
+mod shader_limits;
 #[path = "skeleton_in_process.rs"]
 mod skeleton_in_process;
 #[path = "spatial_lasso.rs"]

@@ -251,6 +251,11 @@ impl BlendSidecar {
             .find(|m| m.name == name)
             .map(|m| key(self.namespace, b"MA", m.old))
     }
+    pub fn material_names(&self) -> impl Iterator<Item = (Id, String)> + '_ {
+        self.blend
+            .materials()
+            .map(|m| (key(self.namespace, b"MA", m.old), m.name))
+    }
 }
 
 /// The standalone graph store can be initialized before it is shared. The

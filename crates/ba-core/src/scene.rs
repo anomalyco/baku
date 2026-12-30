@@ -238,7 +238,11 @@ fn copy_motion(s: &Snapshot, r: &mut Resources, h: H, what: &str) -> Result<()> 
     Ok(())
 }
 
-fn copy_graph_resources(s: &Snapshot, r: &mut Resources, graph: &MaterialGraph) -> Result<()> {
+pub(crate) fn copy_graph_resources(
+    s: &Snapshot,
+    r: &mut Resources,
+    graph: &MaterialGraph,
+) -> Result<()> {
     for node in graph.nodes.values() {
         for value in node.params.values() {
             match value {

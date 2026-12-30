@@ -491,7 +491,14 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
         let advanced: &[&str] = match spec.name.as_str() {
             "scene.validate" => &["profile", "suppress"],
             "image.save" => &["raw", "bit_depth"],
-            "render.frame" => &["view", "strict_warnings", "bloom", "isolate", "auto_bake"],
+            "render.frame" => &[
+                "view",
+                "strict_warnings",
+                "bloom",
+                "isolate",
+                "auto_bake",
+                "denoise",
+            ],
             "render.contact_sheet" => {
                 &["views", "targets", "stats_overlay", "isolate", "auto_bake"]
             }
@@ -501,6 +508,7 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
                 "worker",
                 "bloom",
                 "auto_bake",
+                "denoise",
             ],
             "session.open" => &["read_only"],
             _ => &[],

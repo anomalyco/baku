@@ -324,6 +324,9 @@ pub(crate) fn register_edit_lib_dirs() {
 pub(crate) struct WarmCycles {
     store: ba_core::SceneStore,
     live: Option<ba_core::cycles_live::LiveRenderer>,
+    shader_limits: ba_core::shader_limits::Ledger,
+    /// Shader limit warnings already printed.
+    warned: std::collections::BTreeSet<String>,
 }
 
 impl WarmCycles {
@@ -334,6 +337,8 @@ impl WarmCycles {
         Self {
             store: ba_core::SceneStore::new(snap),
             live: None,
+            shader_limits: Default::default(),
+            warned: Default::default(),
         }
     }
 
@@ -370,7 +375,7 @@ impl WarmCycles {
             .live
             .as_ref()
             .unwrap()
-            .submit_render(snapshot, width, height, vec![target], denoise)
+            .submit_render(snapshot.clone(), width, height, vec![target], denoise)
             .map_err(crate::engine)?;
         let started = Instant::now();
         let timeout = Duration::from_secs(600);
@@ -393,13 +398,23 @@ impl WarmCycles {
             }
         };
         match res {
-            Ok(frame) => Ok(RenderedFrame {
-                width: frame.width,
-                height: frame.height,
-                rgba8: frame.rgba8,
-                linear: frame.linear,
-                elapsed_ms: frame.elapsed_ms,
-            }),
+            Ok(frame) => {
+                if let Some(live) = &self.live {
+                    self.shader_limits.observe(live, &snapshot);
+                }
+                for warning in self.shader_limits.take_warnings(Default::default) {
+                    if self.warned.insert(warning.clone()) {
+                        eprintln!("[baku] {warning}");
+                    }
+                }
+                Ok(RenderedFrame {
+                    width: frame.width,
+                    height: frame.height,
+                    rgba8: frame.rgba8,
+                    linear: frame.linear,
+                    elapsed_ms: frame.elapsed_ms,
+                })
+            }
             Err(err) => {
                 self.live.take();
                 Err(crate::engine(err))

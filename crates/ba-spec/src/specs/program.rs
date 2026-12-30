@@ -120,6 +120,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "artifacts": {"type": "object", "additionalProperties": true},
                 "previews": {"type": "array", "items": {"type": "string"}},
                 "stdout": {"type": "string", "description": "Captured stdout written by the Blood program during execution (omitted when empty)."},
+                "warnings": {"type": "array", "items": {"type": "string"}, "description": "Materials the program's Cycles renders found over an upstream shader limit, with the fix (omitted when empty)."},
                 "qa": {}
             },
             "required": ["ok"],

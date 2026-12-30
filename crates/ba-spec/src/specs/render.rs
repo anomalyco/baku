@@ -138,7 +138,7 @@ fn shot_cache_schema() -> Value {
 }
 
 fn render_warnings_schema() -> Value {
-    json!({"type": "array", "items": {"type": "string"}, "description": "Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. an image MCP could not attach). No judgement of image content: read stats for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result."})
+    json!({"type": "array", "items": {"type": "string"}, "description": "Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), materials over a Cycles shader limit with the fix, plus notes about the request itself (e.g. an image MCP could not attach). No judgement of image content: read stats for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result."})
 }
 
 fn bloom_schema() -> Value {
@@ -189,6 +189,10 @@ fn degraded_warnings_schema(sequence: bool) -> Value {
         "description":"Severe console warnings that can mean missing shadows, lighting or passes. Up to 20 diagnostics, deduplicated within each rendered frame or chunk. Absent when none were detected.",
         "items":{"type":"object", "properties":properties, "required":required, "additionalProperties":false}
     })
+}
+
+fn denoise_schema() -> Value {
+    json!({"type": "boolean", "description": "Cycles denoising override for this call; the scene is unchanged. Default: the scene's cycles.use_denoising (Blender turns it on)."})
 }
 
 fn first_render_schema() -> Value {
@@ -400,6 +404,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "passes": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "description": "Optional AOV pass names for OPEN_EXR / OPEN_EXR_MULTILAYER (beauty, alpha, depth, normal, albedo, emission, diffuse_direct, glossy_direct, transmittance, holdout)."},
                     "bloom": bloom_schema(),
                     "film_transparent": {"type": "boolean", "description": "Transparent-film override."},
+                    "denoise": denoise_schema(),
                     "device": device_schema(),
                     "worker": {"type":"string","description":"Render this frame on this worker only: hostname, label, unique ID prefix (8+ hex), home or local. No fallback. Requires preset scene, CYCLES and PNG/OPEN_EXR."},
                     "farm": {"type":"boolean","default":false,"description":"Dispatch this still to an available paired farm worker (implied by a remote --worker). Default false renders locally."},
@@ -687,6 +692,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "file_format": {"type": "string", "enum": ["PNG", "OPEN_EXR", "OPEN_EXR_MULTILAYER"], "default": "PNG", "description": "Output frame format (PNG writes frame_####.png; OPEN_EXR and OPEN_EXR_MULTILAYER write frame_####.exr)."},
                     "passes": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "description": "Optional AOV pass names for OPEN_EXR / OPEN_EXR_MULTILAYER (beauty, alpha, depth, normal, albedo, emission, diffuse_direct, glossy_direct, transmittance, holdout)."},
                     "film_transparent": {"type": "boolean", "description": "Transparent-film override, restored after the call."},
+                    "denoise": denoise_schema(),
                     "out_dir": {
                         "type": "string",
                         "minLength": 1,

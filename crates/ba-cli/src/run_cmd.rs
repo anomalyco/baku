@@ -907,6 +907,9 @@ fn exec_blood_inner(
     {
         env["stdout"] = json!(stdout);
     }
+    if let Some(warnings) = daemon_res.get("warnings") {
+        env["warnings"] = warnings.clone();
+    }
     Ok(env)
 }
 
