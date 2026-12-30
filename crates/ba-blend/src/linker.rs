@@ -1849,10 +1849,15 @@ pub fn reload_libraries_with(
             let mut hier_seen: HashSet<usize> = HashSet::new();
             let mut hier_queue: VecDeque<usize> = VecDeque::new();
             let mut local_map: HashMap<usize, u64> = HashMap::new();
-            for key in ov_by_name.keys() {
-                if let Some(&src_owner) = src_owner_by_name.get(key)
-                    && hier_seen.insert(src_owner)
-                {
+            // The queue's order is the order of the new addresses: seed it in file order, so
+            // reloading the same files always gives the same bytes.
+            let mut seeds: Vec<usize> = ov_by_name
+                .keys()
+                .filter_map(|key| src_owner_by_name.get(key).copied())
+                .collect();
+            seeds.sort_unstable();
+            for src_owner in seeds {
+                if hier_seen.insert(src_owner) {
                     hier_queue.push_back(src_owner);
                 }
             }
@@ -2741,6 +2746,52 @@ mod review5_checks {
         let mat_ptrs: Vec<u64> = mesh.pointers("mat").collect();
         let mat = reloaded.get(mat_ptrs[0]).expect("updated material");
         assert_eq!(mat.id_name(), "HeroRed", "new master material propagated");
+        Ok(())
+    }
+
+    /// Reloading must not depend on hash order: new addresses are bytes of the document.
+    #[test]
+    fn reload_libraries_gives_the_same_bytes_every_time() -> Result<()> {
+        let mut master = writer::Scene::default();
+        let names: Vec<String> = (0..12).map(|i| format!("Pine.{i:03}")).collect();
+        for name in &names {
+            master.materials.push(writer::Shader {
+                name: name.clone(),
+                ..Default::default()
+            });
+            master.meshes.push(writer::MeshObject {
+                name: name.clone(),
+                geometry: writer::Geometry {
+                    positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                    edges: vec![[0, 1], [1, 2], [2, 0]],
+                    face_offsets: vec![0, 3],
+                    corner_verts: vec![0, 1, 2],
+                    material_indices: vec![master.materials.len() as i32 - 1],
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+        let master_bytes = master.encode(Compression::Raw)?;
+        let source = Blend::parse(&master_bytes)?;
+        let roots: Vec<u64> = source
+            .ids("OB")
+            .filter(|v| names.iter().any(|name| name == v.id_name()))
+            .map(|v| v.old())
+            .collect();
+        assert_eq!(roots.len(), names.len());
+        let base_bytes = default_bytes()?;
+        let base = Blend::parse(&base_bytes)?;
+        let merged = merge(&base, &source, "/proj/pines.blend", &roots, Mode::Override)?;
+        let shot = Blend::parse(&merged.bytes)?;
+        let reload = || -> Result<Vec<u8>> {
+            Ok(reload_libraries_with(&shot, None, |_| Ok(Some(master_bytes.clone())))?
+                .expect("the library was read"))
+        };
+        let first = reload()?;
+        for _ in 0..8 {
+            assert!(reload()? == first, "a reload gave other bytes");
+        }
         Ok(())
     }
 }

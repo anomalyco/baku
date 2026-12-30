@@ -10,6 +10,9 @@ use ba_blend::{Blend, Value as Record};
 use ba_core::dom::NativeEngine;
 use std::io::Read;
 
+const LIBRARIES_MAGIC: &[u8; 4] = b"BLRC";
+const LIBRARIES_VERSION: u32 = 1;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Boundary {
     Import,
@@ -295,6 +298,69 @@ impl Inputs {
 
     pub(crate) fn library_receipts(&self) -> &BTreeMap<PathBuf, Option<String>> {
         &self.libraries
+    }
+
+    /// The linked libraries' receipts, for a parked session: magic, version, count, then each
+    /// path and hash (empty when unverified) as a length and UTF-8, all little-endian. `None`
+    /// when nothing is linked.
+    pub(crate) fn encode_libraries(&self) -> Result<Option<Vec<u8>>, String> {
+        if self.libraries.is_empty() {
+            return Ok(None);
+        }
+        let len = |n: usize| {
+            u32::try_from(n)
+                .map(u32::to_le_bytes)
+                .map_err(|_| "library receipts are too large".to_string())
+        };
+        let mut out = LIBRARIES_MAGIC.to_vec();
+        out.extend(LIBRARIES_VERSION.to_le_bytes());
+        out.extend(len(self.libraries.len())?);
+        for (path, hash) in &self.libraries {
+            let path = path
+                .to_str()
+                .ok_or_else(|| format!("library path {} is not UTF-8", path.display()))?;
+            for text in [path, hash.as_deref().unwrap_or_default()] {
+                out.extend(len(text.len())?);
+                out.extend(text.as_bytes());
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// The inputs of a woken session: the receipts it parked with, so a library edited since
+    /// is still refused. `imported` adds the rest.
+    pub(crate) fn from_libraries(bytes: &[u8]) -> Result<Self, String> {
+        fn take<'a>(rest: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
+            let (head, tail) = rest
+                .split_at_checked(n)
+                .ok_or("truncated library receipts")?;
+            *rest = tail;
+            Ok(head)
+        }
+        fn number(rest: &mut &[u8]) -> Result<u32, String> {
+            let bytes = take(rest, 4)?.try_into().map_err(|_| "bad length")?;
+            Ok(u32::from_le_bytes(bytes))
+        }
+        fn text(rest: &mut &[u8]) -> Result<String, String> {
+            let n = number(rest)? as usize;
+            String::from_utf8(take(rest, n)?.to_vec()).map_err(|e| e.to_string())
+        }
+        let mut rest = bytes;
+        if take(&mut rest, 4)? != LIBRARIES_MAGIC || number(&mut rest)? != LIBRARIES_VERSION {
+            return Err("unsupported library receipts".into());
+        }
+        let mut inputs = Self::default();
+        for _ in 0..number(&mut rest)? {
+            let path = PathBuf::from(text(&mut rest)?);
+            let hash = text(&mut rest)?;
+            inputs
+                .libraries
+                .insert(path, (!hash.is_empty()).then_some(hash));
+        }
+        if !rest.is_empty() {
+            return Err("trailing bytes in library receipts".into());
+        }
+        Ok(inputs)
     }
 
     pub(crate) fn verify_render(&self) -> Result<(), CommandError> {
