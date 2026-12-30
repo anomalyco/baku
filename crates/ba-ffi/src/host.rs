@@ -1341,6 +1341,7 @@ pub struct BaHostApi {
         *const c_char,
         *const c_char,
     ) -> BaStatus,
+    pub object_key_hidden: extern "C" fn(u64, u32, u32, u32) -> BaStatus,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -1692,6 +1693,7 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     scene_point_cloud: crate::ba_scene_point_cloud,
     object_set_instance_ids: crate::ba_object_set_instance_ids,
     scene_liquid_ex: crate::ba_scene_liquid_ex,
+    object_key_hidden: crate::ba_object_key_hidden,
 };
 
 #[unsafe(no_mangle)]
@@ -2086,6 +2088,7 @@ host_api_slots! {
     scene_point_cloud,
     object_set_instance_ids,
     scene_liquid_ex,
+    object_key_hidden,
 }
 
 /// Resolve a `BaHostApi` slot or host callback by UTF-8 name.
