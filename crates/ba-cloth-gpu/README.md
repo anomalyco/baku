@@ -268,7 +268,7 @@ return await ba.softbody.solve({
   the evaluated surface exactly; softer goals use `goal_spring` or the
   override. Hard targets take precedence over collision.
 - The six presets are passive isotropic estimates in SI units. Density
-  is kg/m³, Young's modulus Pa, Poisson ratio 0–0.495, damping s⁻¹,
+  is kg/m³, Young's modulus Pa, Poisson ratio 0 ≤ ν < 0.5, damping s⁻¹,
   friction dimensionless. Without a preset, point mass scales reference
   density independently of render subdivision, pull/push/bend scale stiffness and damping includes medium drag from
   the modifier. These are approximations, not a spring-by-spring match.
