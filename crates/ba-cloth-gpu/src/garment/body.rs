@@ -154,12 +154,19 @@ fn sides(faces: &[Face], id: impl Fn(u32) -> u32) -> Vec<Side> {
     all
 }
 
+fn bounds(points: impl Iterator<Item = Vec3>) -> (Vec3, Vec3) {
+    points.fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| {
+        (lo.min(p), hi.max(p))
+    })
+}
+
 impl Surface {
-    fn new(bodies: &[Body]) -> Self {
+    fn new(bodies: &[Body], exterior: bool, cloth: &[Point]) -> Self {
         let mut out = Self::default();
         let mut corner_of = vec![];
+        let extent = bounds(cloth.iter().copied().map(Vec3::from));
         for body in bodies {
-            out.add(body, &mut corner_of);
+            out.add(body, &mut corner_of, exterior, extent);
         }
         let n = out.points.len();
         let around = |lists: Vec<Vec<u32>>, base: usize| {
@@ -211,7 +218,7 @@ impl Surface {
         out
     }
 
-    fn add(&mut self, body: &Body, corner_of: &mut Vec<u32>) {
+    fn add(&mut self, body: &Body, corner_of: &mut Vec<u32>, exterior: bool, cloth: (Vec3, Vec3)) {
         let base = self.points.len() as u32;
         let first = self.triangles.len();
         let mut places = HashMap::new();
@@ -284,15 +291,34 @@ impl Surface {
                     a.dot(DVec3::cross(b, c))
                 })
                 .sum();
-            // A closed shell that faces inwards may be a room around the cloth, and
-            // one wound at random says nothing: there the cloth stays on its side.
-            let sound = closed && members.iter().all(|&t| !flip[t]);
+            let oriented = members.iter().all(|&t| !flip[t]);
+            // An inward shell may be a room. Only reverse it when the cloth
+            // starts provably outside, so a thin moving solid has a single
+            // entering side even if both faces lie within the same substep.
+            let mut outside = volume > 0.;
+            if closed && oriented && volume < 0. {
+                let (lo, hi) = bounds(members.iter().flat_map(|&t| faces[t].map(at)));
+                if hi.cmplt(cloth.0).any() || lo.cmpgt(cloth.1).any() {
+                    for &t in &members {
+                        flip[t] = true;
+                    }
+                    outside = true;
+                }
+            }
+            let solid = if closed && oriented && outside {
+                1
+            } else if exterior && !closed && oriented {
+                // No volume: retain the open-edge tests for sharp features.
+                2
+            } else {
+                0
+            };
             shells.push(Shell {
                 lo: [0.; 3],
                 gap: body.gap,
                 hi: [0.; 3],
                 friction: body.friction,
-                solid: (sound && volume > 0.) as u32,
+                solid,
                 first: (first + start) as u32,
                 pad: [0; 2],
             });
@@ -521,7 +547,7 @@ impl Bodies {
             })
             .collect();
 
-        let surface = Surface::new(bodies);
+        let surface = Surface::new(bodies, config.exterior_contact, &cloth.positions);
         let still = homogeneous(&surface.points, &surface.border);
         let start = gpu::upload(ctx, "body start", &still)?;
         let end = gpu::upload(ctx, "body end", &still)?;
@@ -1166,6 +1192,25 @@ mod tests {
             .flat_map(|&[a, b, c, d]| [[a, b, c], [a, c, d]])
             .collect();
         (points, faces)
+    }
+
+    #[test]
+    fn reversed_solid_is_distinct_from_a_room_and_an_open_sheet() {
+        let mut cube = block([1.; 3]);
+        for tri in &mut cube.1 {
+            tri.swap(1, 2);
+        }
+        let bodies = [body(cube, 0.)];
+        for exterior in [true, false] {
+            let room = Surface::new(&bodies, exterior, &[[0.; 3]]);
+            assert_eq!(room.shells[0].solid, 0);
+            let slab = Surface::new(&bodies, exterior, &[[2., 0., 0.]]);
+            assert_eq!(slab.shells[0].solid, 1);
+            assert_eq!(slab.triangles[0], [0, 2, 3, 0]);
+        }
+        let open = [body(sheet(2, 2, [1., 1.], 0.), 0.)];
+        assert_eq!(Surface::new(&open, false, &[[0.; 3]]).shells[0].solid, 0);
+        assert_eq!(Surface::new(&open, true, &[[0.; 3]]).shells[0].solid, 2);
     }
 
     fn place(mesh: &mut Mesh, f: impl Fn(Vec3) -> Vec3) {

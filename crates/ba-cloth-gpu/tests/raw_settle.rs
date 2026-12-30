@@ -492,3 +492,116 @@ fn large_body_collider_builds_quickly() {
 fn testing_material() -> Material {
     Material::named("cotton_poplin").unwrap()
 }
+
+#[test]
+fn exterior_layers_recover_a_sheet_started_below_the_floor() {
+    if !gpu() {
+        return;
+    }
+    let (points, faces) = grid(6, 6, [0.24, 0.24], -0.006);
+    let mut cloth = Garment::new(
+        "outer",
+        points.clone(),
+        faces,
+        Material::named("silk_charmeuse").unwrap(),
+    );
+    cloth.rest = Rest::Shape {
+        positions: points,
+        warp: [0., 1., 0.],
+    };
+    cloth.folds = RestFold::Flat;
+    let plane = |z| {
+        let (positions, triangles) = grid(1, 1, [0.8, 0.8], z);
+        Body {
+            name: "support".into(),
+            positions,
+            triangles,
+            friction: 1.,
+            gap: 0.001,
+        }
+    };
+    let config = Config {
+        exterior_contact: true,
+        self_collision: false,
+        damping: 6.,
+        substeps: Some(12),
+        ..Default::default()
+    };
+    let mut sim = Simulation::new(config, &[cloth], &[plane(0.), plane(0.004)]).unwrap();
+    let (settled, _) = sim.settle(&Frame::default(), 30, 0.).unwrap();
+    for point in settled {
+        assert!(
+            (0.0049..0.006).contains(&point[2]),
+            "expected contact above both surfaces: {point:?}"
+        );
+    }
+}
+
+#[test]
+fn sewn_woven_panels_relax_over_a_supine_support() {
+    use ba_cloth_gpu::garment::{Seam, measure};
+    if !gpu() {
+        return;
+    }
+    let (left, faces) = grid(6, 12, [0.12, 0.24], 0.);
+    let n = left.len() as u32;
+    let rest: Vec<_> = [-0.06, 0.06]
+        .into_iter()
+        .flat_map(|dx| left.iter().map(move |&[x, y, z]| [x + dx, y, z]))
+        .collect();
+    let triangles = faces
+        .iter()
+        .copied()
+        .chain(faces.iter().map(|f| f.map(|i| i + n)))
+        .collect();
+    let mut initial = rest.clone();
+    for [x, y, z] in &mut initial {
+        let r = ((*x).abs() - 0.05).hypot(*y);
+        *z = 0.008 + 0.025 * (1. - r / 0.06).max(0.);
+    }
+    let mut fabric = Material::named("cotton_poplin").unwrap();
+    fabric.max_stretch = [0.01, 0.02];
+    let mut g = Garment::new("joined panels", initial, triangles, fabric);
+    g.rest = Rest::Shape {
+        positions: rest,
+        warp: [0., 1., 0.],
+    };
+    g.folds = RestFold::Flat;
+    let pairs: Vec<_> = (0..=12).map(|j| [7 * j + 6, n + 7 * j]).collect();
+    g.seams.push(Seam {
+        pairs: pairs.clone(),
+        start_frame: 0,
+        frames: 0,
+    });
+    let (positions, triangles) = grid(2, 2, [0.6, 0.6], 0.);
+    let support = Body {
+        name: "support".into(),
+        positions,
+        triangles,
+        friction: 1.,
+        gap: 0.001,
+    };
+    let config = Config {
+        exterior_contact: true,
+        damping: 8.,
+        substeps: Some(16),
+        self_collision: false,
+        ..Default::default()
+    };
+    let cloth = measure::Cloth::new(std::slice::from_ref(&g)).unwrap();
+    let mut sim = Simulation::new(config, &[g], &[support]).unwrap();
+    let (points, _) = sim.settle(&Frame::default(), 36, 1e-5).unwrap();
+    for [a, b] in pairs {
+        assert_eq!(points[a as usize], points[b as usize]);
+    }
+    for p in &points {
+        assert!((0.0009..0.005).contains(&p[2]), "drape {p:?}");
+    }
+    let q = cloth.quality(&points, &[]).unwrap();
+    assert!(q.crossings.is_empty());
+    assert!(
+        q.strain.warp.p99 < 0.01 && q.strain.weft.p99 < 0.02,
+        "{:?}",
+        q.strain
+    );
+}

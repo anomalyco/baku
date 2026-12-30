@@ -15,6 +15,8 @@ pub const BA_CLOTH_RAW_SELF_COLLIDE: u32 = 1;
 /// Flag for [`BaClothRawInput::flags`]: fold to a flat rest shape instead of the
 /// angles of `rest_positions`.
 pub const BA_CLOTH_RAW_FLAT_BEND: u32 = 2;
+/// Open colliders are wound outward. Recover local initial overlap on their front side.
+pub const BA_CLOTH_RAW_EXTERIOR: u32 = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +47,47 @@ pub struct BaClothRawInput {
     pub settle_tol: f32,
     pub dt: f32,
     pub material_name: *const c_char,
+}
+
+/// Optional tail of a raw settle request. Pass `&input.base` with the size of
+/// the complete descriptor. A null field keeps the original material policy.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BaClothRawFit {
+    pub base: BaClothRawInput,
+    /// Extra distance to keep from colliders, in metres, independent of fabric thickness.
+    pub gap: f32,
+    /// Frames over which to close the paired edges (zero starts welded).
+    pub seam_frames: u32,
+    /// Six floats per input triangle: three (weft, warp) coordinates in metres.
+    pub pattern: *const [[f32; 2]; 3],
+    /// Explicit spring constant in N/m per vertex. Zero uses the base pin weights.
+    pub pin_stiffness: *const f32,
+    /// Warp and weft rest-length multiplier per vertex.
+    pub elastic: *const [f32; 2],
+    /// Bending stiffness multiplier per vertex.
+    pub bend_scale: *const f32,
+    pub seam_pairs: *const [u32; 2],
+    pub seam_count: usize,
+}
+
+impl Default for BaClothRawFit {
+    fn default() -> Self {
+        Self {
+            base: BaClothRawInput {
+                struct_size: size_of::<Self>() as u32,
+                ..Default::default()
+            },
+            gap: 0.,
+            seam_frames: 0,
+            pattern: std::ptr::null(),
+            pin_stiffness: std::ptr::null(),
+            elastic: std::ptr::null(),
+            bend_scale: std::ptr::null(),
+            seam_pairs: std::ptr::null(),
+            seam_count: 0,
+        }
+    }
 }
 
 impl Default for BaClothRawInput {
@@ -258,8 +301,20 @@ fn propagate_pinned_slivers(
     }
 }
 
+// Setup and evaluation can request exactly the same fit on the same thread.
+// Retain only the last successful result, never a device or caller pointer.
+struct LastFit {
+    key: [u8; 32],
+    points: Vec<Point>,
+}
+
+thread_local! {
+    static LAST_FIT: std::cell::RefCell<Option<LastFit>> = const { std::cell::RefCell::new(None) };
+}
+
 /// # Safety
-/// The descriptor and all referenced arrays must be readable for their declared
+/// The descriptor (including [`BaClothRawFit`] when its size is supplied)
+/// and all referenced arrays must be readable for their declared
 /// sizes. `out_positions` must hold `vert_count * 3` writable floats, and
 /// `out_folds` when non-null must hold `vert_count` writable floats.
 #[unsafe(no_mangle)]
@@ -271,11 +326,25 @@ pub unsafe extern "C" fn ba_cloth_settle_raw(
     boundary(|| unsafe {
         let raw = pointer(input.cast_mut())?;
         let size = std::ptr::read(raw.as_ptr().cast::<u32>()) as usize;
-        if size != 0 && size != std::mem::size_of::<BaClothRawInput>() {
+        let fit = if size == size_of::<BaClothRawFit>() {
+            raw.cast::<BaClothRawFit>().read()
+        } else if size == 0 || size == size_of::<BaClothRawInput>() {
+            BaClothRawFit {
+                base: raw.read(),
+                ..Default::default()
+            }
+        } else {
             return Err(invalid("BaClothRawInput struct_size mismatch"));
+        };
+        if !fit.gap.is_finite() || fit.gap < 0. {
+            return Err(invalid(
+                "cloth collider gap must be finite and non-negative",
+            ));
         }
-        let c = std::ptr::read(raw.as_ptr());
-        if c.flags & !(BA_CLOTH_RAW_SELF_COLLIDE | BA_CLOTH_RAW_FLAT_BEND) != 0 {
+        let c = fit.base;
+        if c.flags & !(BA_CLOTH_RAW_SELF_COLLIDE | BA_CLOTH_RAW_FLAT_BEND | BA_CLOTH_RAW_EXTERIOR)
+            != 0
+        {
             return Err(invalid("unknown cloth raw flags"));
         }
         if c.vert_count == 0 || c.tri_count == 0 {
@@ -310,6 +379,12 @@ pub unsafe extern "C" fn ba_cloth_settle_raw(
             read_points(c.initial_positions, c.vert_count, "initial positions")?
         };
         let all_tris = read_faces(c.tris, c.tri_count, c.vert_count, "cloth triangles")?;
+        let pattern = if fit.pattern.is_null() {
+            &[][..]
+        } else {
+            slice(fit.pattern, c.tri_count)?
+        };
+        let mut corners = Vec::with_capacity(pattern.len());
         let pins = if c.pins.is_null() {
             vec![]
         } else {
@@ -357,6 +432,9 @@ pub unsafe extern "C" fn ba_cloth_settle_raw(
                 continue;
             }
             tris.push([a, b, c]);
+            if !pattern.is_empty() {
+                corners.push(pattern[t]);
+            }
             if !layer_ids.is_empty() {
                 kept_layers.push(layer_ids[t]);
             }
@@ -408,10 +486,46 @@ pub unsafe extern "C" fn ba_cloth_settle_raw(
         }
         material.validate().map_err(|e| invalid(&e))?;
         let mut g = Garment::new("raw cloth", initial.clone(), tris.clone(), material);
-        g.rest = Rest::Shape {
-            positions: rest.clone(),
-            warp: [0., 0., 1.],
+        g.rest = if corners.is_empty() {
+            Rest::Shape {
+                positions: rest.clone(),
+                warp: [0., 0., 1.],
+            }
+        } else {
+            Rest::Pattern { corners }
         };
+        if !fit.pin_stiffness.is_null() {
+            g.pin_stiffness = slice(fit.pin_stiffness, c.vert_count)?.to_vec();
+            if g.pin_stiffness.iter().any(|k| k.is_nan() || *k < 0.) {
+                return Err(invalid("pin stiffness must be non-negative"));
+            }
+        }
+        if !fit.elastic.is_null() {
+            g.elastic = slice(fit.elastic, c.vert_count)?.to_vec();
+        }
+        if !fit.bend_scale.is_null() {
+            g.stiffness = slice(fit.bend_scale, c.vert_count)?.to_vec();
+        }
+        let mut scales = g.elastic.iter().flatten().chain(&g.stiffness);
+        if scales.any(|k| !k.is_finite() || *k <= 0.) {
+            return Err(invalid(
+                "elastic and bend scales must be finite and positive",
+            ));
+        }
+        if fit.seam_count != 0 {
+            let pairs = slice(fit.seam_pairs, fit.seam_count)?;
+            if pairs
+                .iter()
+                .any(|&[a, b]| a == b || a.max(b) as usize >= c.vert_count)
+            {
+                return Err(invalid("a stitch requires two distinct cloth vertices"));
+            }
+            g.seams.push(ba_cloth_gpu::garment::Seam {
+                pairs: pairs.to_vec(),
+                start_frame: 0,
+                frames: fit.seam_frames,
+            });
+        }
         g.folds = if c.flags & BA_CLOTH_RAW_FLAT_BEND != 0 {
             RestFold::Flat
         } else {
@@ -419,7 +533,7 @@ pub unsafe extern "C" fn ba_cloth_settle_raw(
         };
         g.pins = pins;
         g.triangle_layer = layer_ids;
-        let (raw_collider_positions, raw_collider_triangles) =
+        let (collider_positions, collider_triangles) =
             match (c.collider_vert_count, c.collider_tri_count) {
                 (0, 0) => (vec![], vec![]),
                 (v, t) if v > 0 && t > 0 => (
@@ -432,58 +546,8 @@ pub unsafe extern "C" fn ba_cloth_settle_raw(
                     ));
                 }
             };
-        // Keep only collider triangles whose box meets the cloth's swept reach.
-        // This makes open body shells safe and keeps the body BVH small.
-        let (collider_positions, collider_triangles) = if raw_collider_triangles.is_empty() {
-            (vec![], vec![])
-        } else {
-            let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-            for p in rest.iter().chain(&initial).chain(&targets) {
-                for k in 0..3 {
-                    lo[k] = lo[k].min(p[k]);
-                    hi[k] = hi[k].max(p[k]);
-                }
-            }
-            let [gx, gy, gz] = c.gravity;
-            let seconds = c.settle_steps as f32 * c.dt;
-            let fall = 0.5 * (gx * gx + gy * gy + gz * gz).sqrt() * seconds * seconds;
-            let margin = 0.20f32.max(fall + g.materials[0].thickness * 4.0 + 0.05);
-            for k in 0..3 {
-                lo[k] -= margin;
-                hi[k] += margin;
-            }
-            let mut remap = vec![u32::MAX; raw_collider_positions.len()];
-            let mut kept_positions: Vec<Point> = Vec::new();
-            let mut kept_triangles: Vec<Face> = Vec::new();
-            for &[a, b, c] in &raw_collider_triangles {
-                let (mut tlo, mut thi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-                for v in [a, b, c] {
-                    let p = raw_collider_positions[v as usize];
-                    for k in 0..3 {
-                        tlo[k] = tlo[k].min(p[k]);
-                        thi[k] = thi[k].max(p[k]);
-                    }
-                }
-                if (0..3).any(|k| tlo[k] > hi[k] || thi[k] < lo[k]) {
-                    continue;
-                }
-                let mut map = |v: u32| -> u32 {
-                    let slot = &mut remap[v as usize];
-                    if *slot == u32::MAX {
-                        *slot = kept_positions.len() as u32;
-                        kept_positions.push(raw_collider_positions[v as usize]);
-                    }
-                    *slot
-                };
-                let (na, nb, nc) = (map(a), map(b), map(c));
-                kept_triangles.push([na, nb, nc]);
-            }
-            if kept_triangles.is_empty() {
-                (vec![], vec![])
-            } else {
-                (kept_positions, kept_triangles)
-            }
-        };
+        // Preserve whole shells: clipping individual triangles opens a closed
+        // volume and changes its contact side. The GPU BVH culls distant faces.
         let bodies = if collider_triangles.is_empty() {
             vec![]
         } else {
@@ -492,7 +556,7 @@ pub unsafe extern "C" fn ba_cloth_settle_raw(
                 positions: collider_positions,
                 triangles: collider_triangles,
                 friction: 1.,
-                gap: 0.,
+                gap: fit.gap,
             }]
         };
         let config = Config {
@@ -501,21 +565,50 @@ pub unsafe extern "C" fn ba_cloth_settle_raw(
             damping: c.damping,
             substeps: (c.substeps > 0).then_some(c.substeps),
             self_collision: c.flags & BA_CLOTH_RAW_SELF_COLLIDE != 0,
+            exterior_contact: c.flags & BA_CLOTH_RAW_EXTERIOR != 0,
             ..Default::default()
         };
-        let mut sim = Simulation::new(config, &[g], &bodies).map_err(|e| engine(&e))?;
-        let frame = Frame {
-            targets: &targets,
-            bodies: &[],
-            wind: None,
+        let garments = [g];
+        let key = (size == size_of::<BaClothRawFit>()).then(|| {
+            ba_cloth_gpu::garment::cache::settle_key(
+                &config,
+                &garments,
+                &bodies,
+                &targets,
+                c.settle_steps,
+                c.settle_tol,
+            )
+        });
+        let previous = key.and_then(|key| {
+            LAST_FIT.with_borrow(|last| {
+                last.as_ref()
+                    .filter(|fit| fit.key == key)
+                    .map(|fit| fit.points.clone())
+            })
+        });
+        let points = if let Some(points) = previous {
+            points
+        } else {
+            let mut sim = Simulation::new(config, &garments, &bodies).map_err(|e| engine(&e))?;
+            let frame = Frame {
+                targets: &targets,
+                ..Default::default()
+            };
+            let (mut points, _) = sim
+                .settle(&frame, c.settle_steps, c.settle_tol)
+                .map_err(|e| engine(&e))?;
+            propagate_pinned_slivers(&mut points, &initial, &tris, &sim.pinned_slivers());
+            if points.len() != c.vert_count || !points.iter().flatten().all(|v| v.is_finite()) {
+                return Err(engine("cloth solver returned an invalid result"));
+            }
+            if let Some(key) = key {
+                LAST_FIT.set(Some(LastFit {
+                    key,
+                    points: points.clone(),
+                }));
+            }
+            points
         };
-        let (mut points, _steps) = sim
-            .settle(&frame, c.settle_steps, c.settle_tol)
-            .map_err(|e| engine(&e))?;
-        propagate_pinned_slivers(&mut points, &initial, &tris, &sim.pinned_slivers());
-        if points.len() != c.vert_count || !points.iter().flatten().all(|v| v.is_finite()) {
-            return Err(engine("cloth solver returned an invalid result"));
-        }
         let dst_len = c
             .vert_count
             .checked_mul(3)
@@ -606,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_settle_accepts_flat_bend_and_open_culled_collider() {
+    fn raw_settle_accepts_flat_bend_and_disconnected_collider() {
         if !ba_fluid_gpu::gpu_context::gpu_available() {
             return;
         }
@@ -670,5 +763,73 @@ mod tests {
         let bad = BaClothRawInput { flags: 4, ..zero };
         let status = unsafe { ba_cloth_settle_raw(&bad, out.as_mut_ptr(), std::ptr::null_mut()) };
         assert_eq!(status, BaStatus::InvalidArgument);
+    }
+
+    #[test]
+    fn cloth_fit_accepts_a_pattern_and_stitches_without_changing_the_base() {
+        let mut fit = BaClothRawFit::default();
+        if cfg!(target_pointer_width = "64") {
+            assert_eq!(size_of::<BaClothRawInput>(), 168);
+            assert_eq!(size_of::<BaClothRawFit>(), 224);
+        }
+        let mut out = [0f32; 18];
+        let settle = |fit: &BaClothRawFit, out: &mut [f32; 18]| unsafe {
+            ba_cloth_settle_raw(&fit.base, out.as_mut_ptr(), std::ptr::null_mut())
+        };
+        let rest = [
+            [0f32, 0., 0.],
+            [0.1, 0., 0.],
+            [0., 0.1, 0.],
+            [0.1, 0., 0.],
+            [0.1, 0.1, 0.],
+            [0., 0.1, 0.],
+        ];
+        let triangles = [[0u32, 1, 2], [1, 1, 2], [3, 4, 5]];
+        let pattern = [
+            [[0f32, 0.], [0.1, 0.], [0., 0.1]],
+            [[0.; 2]; 3],
+            [[0.1, 0.], [0.1, 0.1], [0., 0.1]],
+        ];
+        let pairs = [[1u32, 3], [2, 5]];
+        let elastic = [[1f32, 1.]; 6];
+        let bend = [1f32, 1., 1., 2., 2., 2.];
+        let pins = [1f32, 0., 0., 0., 0., 0.];
+        fit.base.rest_positions = rest.as_ptr().cast();
+        fit.base.vert_count = rest.len();
+        fit.base.tris = triangles.as_ptr().cast();
+        fit.base.tri_count = triangles.len();
+        fit.pattern = pattern.as_ptr();
+        fit.seam_count = pairs.len();
+        fit.elastic = elastic.as_ptr();
+        fit.bend_scale = bend.as_ptr();
+        fit.pin_stiffness = pins.as_ptr();
+        assert_eq!(settle(&fit, &mut out), BaStatus::InvalidArgument);
+        fit.seam_pairs = pairs.as_ptr();
+        fit.gap = f32::NAN;
+        assert_eq!(settle(&fit, &mut out), BaStatus::InvalidArgument);
+        fit.gap = 0.002;
+        let bad_pairs = [[1u32, 3], [2, 6]];
+        fit.seam_pairs = bad_pairs.as_ptr();
+        assert_eq!(settle(&fit, &mut out), BaStatus::InvalidArgument);
+        fit.seam_pairs = pairs.as_ptr();
+        if !ba_fluid_gpu::gpu_context::gpu_available() {
+            return;
+        }
+        assert_eq!(
+            settle(&fit, &mut out),
+            BaStatus::Ok,
+            "{}",
+            crate::last_error_string()
+        );
+        assert_eq!(out[3..6], out[9..12]);
+        assert_eq!(out[6..9], out[15..18]);
+        assert!(out[14] < 0.);
+        let original = out;
+        out.fill(f32::NAN);
+        assert_eq!(settle(&fit, &mut out), BaStatus::Ok);
+        assert_eq!(out, original);
+        fit.base.gravity[2] = 9.81;
+        assert_eq!(settle(&fit, &mut out), BaStatus::Ok);
+        assert!(out[14] > 0.);
     }
 }

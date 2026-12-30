@@ -614,8 +614,11 @@ impl Simulation {
             .iter()
             .flat_map(|b| &b.positions)
             .zip(frame.bodies);
-        let way = pins.fold((self.way + fall).max(furthest(bodies)), f32::max);
-        choose(self.edge, seconds, way)
+        let way = pins.fold(self.way + fall, f32::max);
+        // A moving rim can cross the interior of a face between samples.
+        // Resolve its approach and departure on either half of a cloth edge.
+        let sweep = furthest(bodies);
+        choose(self.edge, seconds, way.max(4. * sweep))
     }
 
     /// Forces, free flight, corrections and the new velocity, in order.

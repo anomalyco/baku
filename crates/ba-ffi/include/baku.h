@@ -1940,6 +1940,8 @@ BaStatus ba_fur_children_raw_free(BaFurChildrenRaw *out);
 
 #define BA_CLOTH_RAW_SELF_COLLIDE 1u
 #define BA_CLOTH_RAW_FLAT_BEND 2u
+/* Open collider triangles face outwards; recover shallow initial overlaps. */
+#define BA_CLOTH_RAW_EXTERIOR 8u
 typedef struct BaClothRawInput {
   uint32_t struct_size;
   uint32_t flags;
@@ -1968,6 +1970,19 @@ typedef struct BaClothRawInput {
   float dt;
   const char *material_name;
 } BaClothRawInput;
+/* Optional: pass &fit.base with base.struct_size = sizeof(BaClothRawFit).
+ * Zero-initialize unused fields. All arrays are borrowed for the call. */
+typedef struct BaClothRawFit {
+  BaClothRawInput base;
+  float gap;                  /* additional collider clearance, metres */
+  uint32_t seam_frames;       /* 0: start joined */
+  const float *pattern;       /* 3 (weft, warp) metre pairs per input triangle */
+  const float *pin_stiffness; /* N/m per vertex; 0 uses base.pins */
+  const float *elastic;       /* (warp, weft) rest scale per vertex */
+  const float *bend_scale;    /* bending rigidity multiplier per vertex */
+  const uint32_t *seam_pairs; /* two vertex indices per stitch */
+  size_t seam_count;
+} BaClothRawFit;
 typedef struct BaClothBendHinge {
   float origin[3];
   float axis[3];
