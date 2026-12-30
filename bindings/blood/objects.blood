@@ -37,8 +37,8 @@ priv fn attr_kind_to_u32(k: AttrKind) -> u32 {
 
 pub fn Obj.attribute(o: Obj, name: str, domain: Domain, width: u32, values: [f32]) -> Obj needs { Baku } fails { BaError } {
     let d: u32 = domain_to_u32(domain)
-    let w: u64 = if width == 1 { 1 } else if width == 3 { 3 } else if width == 4 { 4 } else { fail BaError { status: BA_INVALID_ARGUMENT } }
-    if values.len % w != 0 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let w: u64 = if width == 1 { 1 } else if width == 3 { 3 } else if width == 4 { 4 } else { fail rejected(BA_INVALID_ARGUMENT, "attribute '${name}' has width ${width} | fix: pass 1 for a number, 3 for a vector or 4 for a color") }
+    packed("values", values.len, w, "attribute value")?
     provide { std.mem.Arena } {
         expect_ok(Baku.attribute(o.scene.handle,o.id,cstr(name)?,d,width,values,std.ffi.CSize.from_u64(values.len / w)))?
     }
@@ -46,7 +46,7 @@ pub fn Obj.attribute(o: Obj, name: str, domain: Domain, width: u32, values: [f32
 }
 @derive(Copy) pub struct ShapeKey { pub obj: Obj, pub id: u32 }
 pub fn Obj.shape_key(o: Obj, name: str, xyz: [f32]) -> ShapeKey needs { Baku } fails { BaError } {
-    if xyz.len % 3 != 0 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    packed("xyz", xyz.len, 3u64, "x, y, z")?
     let id = 0u32
     provide { std.mem.Arena } {
         expect_ok(Baku.morph(o.scene.handle,o.id,cstr(name)?,xyz,std.ffi.CSize.from_u64(xyz.len / 3),mut id))?
@@ -70,9 +70,13 @@ pub fn Obj.visibility(o: Obj, v: Visibility) -> Obj needs { Baku } fails { BaErr
     expect_ok(Baku.visibility(o.scene.handle,o.id,v.rays,if v.holdout { 1 } else { 0 },if v.shadow_catcher { 1 } else { 0 }))?
     o
 }
+priv fn strands(xyz: [f32], radii: [f32], offsets: [u32]) needs { Baku } fails { BaError } {
+    counted("xyz", xyz.len, radii.len * 3, "x, y, z for each of the ${radii.len} radii")?
+    if offsets.len < 2 { fail rejected(BA_INVALID_ARGUMENT, "`offsets` has ${offsets.len} entries, which describes no strand | fix: pass the first point of every strand plus the total point count, such as [0, 8, 16] for two strands of 8 points") }
+}
 pub fn Scene.curves(s: Scene, name: str, m: Mat, xyz: [f32], radii: [f32], offsets: [u32]) -> Obj needs { Baku } fails { BaError } {
     same(s,m.scene)?
-    if xyz.len != radii.len * 3 || offsets.len < 2 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    strands(xyz, radii, offsets)?
     let id = 0u32
     provide { std.mem.Arena } {
         expect_ok(Baku.curves(s.handle,cstr(name)?,m.id,xyz,radii,offsets,std.ffi.CSize.from_u64(offsets.len - 1),mut id))?
@@ -82,7 +86,8 @@ pub fn Scene.curves(s: Scene, name: str, m: Mat, xyz: [f32], radii: [f32], offse
 // Hair curves with one UV pair per strand: the surface point it grows from.
 pub fn Scene.curves_uv(s: Scene, name: str, m: Mat, xyz: [f32], radii: [f32], offsets: [u32], uv: [f32]) -> Obj needs { Baku } fails { BaError } {
     same(s,m.scene)?
-    if xyz.len != radii.len * 3 || offsets.len < 2 || uv.len != (offsets.len - 1) * 2 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    strands(xyz, radii, offsets)?
+    counted("uv", uv.len, (offsets.len - 1) * 2, "one u, v pair per strand")?
     let id = 0u32
     provide { std.mem.Arena } {
         expect_ok(Baku.curves_uv(s.handle,cstr(name)?,m.id,xyz,radii,offsets,std.ffi.CSize.from_u64(offsets.len - 1),uv,mut id))?
@@ -91,7 +96,7 @@ pub fn Scene.curves_uv(s: Scene, name: str, m: Mat, xyz: [f32], radii: [f32], of
 }
 // Move strands in place. The layout, attributes and renderer geometry stay.
 pub fn Obj.curves_update(o: Obj, xyz: [f32], radii: [f32]) -> Obj needs { Baku } fails { BaError } {
-    if xyz.len != radii.len * 3 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    counted("xyz", xyz.len, radii.len * 3, "x, y, z for each of the ${radii.len} radii")?
     expect_ok(Baku.curves_update(o.scene.handle,o.id,xyz,radii))?
     o
 }
@@ -99,8 +104,8 @@ pub fn Obj.curves_update(o: Obj, xyz: [f32], radii: [f32]) -> Obj needs { Baku }
 // width: 1 float, 2 vec2, 3 vector, 4 linear RGBA.
 pub fn Obj.curves_attribute(o: Obj, name: str, domain: CurveDomain, width: u32, values: [f32]) -> Obj needs { Baku } fails { BaError } {
     let d: u32 = match domain { .Point => 0, .Strand => 1 }
-    let w: u64 = if width == 1 { 1 } else if width == 2 { 2 } else if width == 3 { 3 } else if width == 4 { 4 } else { fail BaError { status: BA_INVALID_ARGUMENT } }
-    if values.len % w != 0 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let w: u64 = if width == 1 { 1 } else if width == 2 { 2 } else if width == 3 { 3 } else if width == 4 { 4 } else { fail rejected(BA_INVALID_ARGUMENT, "attribute '${name}' has width ${width} | fix: pass 1 for a number, 2 for u, v, 3 for a vector or 4 for a color") }
+    packed("values", values.len, w, "attribute value")?
     provide { std.mem.Arena } {
         expect_ok(Baku.curves_attribute(o.scene.handle,o.id,cstr(name)?,d,width,values,std.ffi.CSize.from_u64(values.len / w)))?
     }
@@ -113,7 +118,7 @@ pub fn Scene.curves_shape(s: Scene, shape: u32, subdivisions: u32) needs { Baku 
 
 /// Build an instance cloud from one prototype mesh and packed row-major 3x4 affine transforms (12 floats each).
 pub fn Obj.instances(o: Obj, name: str, transforms: [f32]) -> Obj needs { Baku } fails { BaError } {
-    if transforms.len % 12u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    packed("transforms", transforms.len, 12u64, "row-major 3x4 matrix")?
     let id = 0u32
     provide { std.mem.Arena } {
         expect_ok(Baku.instances(o.scene.handle,cstr(name)?,o.id,transforms,std.ffi.CSize.from_u64(transforms.len / 12u64),mut id))?
@@ -125,17 +130,20 @@ pub fn Scene.instances(s: Scene, name: str, prototype: Obj, transforms: [f32]) -
     same(s, prototype.scene)?
     prototype.instances(name, transforms)?
 }
+priv fn instance_scales(scales: [f32], count: u64) needs { Baku } fails { BaError } {
+    if !scales.is_empty() && scales.len != count { counted("scales", scales.len, count * 3u64, "one number (${count}) or x, y, z (${count * 3u64}) per instance, or [] for none")? }
+}
 /// Place instances at packed xyz positions with identity rotation and unit scale.
 pub fn Obj.instances_at(o: Obj, name: str, positions: [f32]) -> Obj needs { Baku } fails { BaError } {
-    if positions.len % 3u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    packed("positions", positions.len, 3u64, "x, y, z")?
     o.instances_trs(name, positions, [], [])?
 }
 /// Place instances from packed xyz positions, optional XYZ Euler radians (3*N), and optional scales (N uniform or 3*N xyz).
 pub fn Obj.instances_trs(o: Obj, name: str, positions: [f32], rotations: [f32], scales: [f32]) -> Obj needs { Baku } fails { BaError } {
-    if positions.len % 3u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    packed("positions", positions.len, 3u64, "x, y, z")?
     let count: u64 = positions.len / 3u64
-    if !rotations.is_empty() && rotations.len != count * 3u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
-    if !scales.is_empty() && scales.len != count && scales.len != count * 3u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    if !rotations.is_empty() { counted("rotations", rotations.len, count * 3u64, "x, y, z radians per instance, or [] for none")? }
+    instance_scales(scales, count)?
     let rotations_opt: Option<[f32]> = if rotations.is_empty() { .None } else { .Some { value: rotations } }
     let scales_opt: Option<[f32]> = if scales.is_empty() { .None } else { .Some { value: scales } }
     let scale_stride: u32 = if scales.is_empty() { 0u32 } else if scales.len == count { 1u32 } else { 3u32 }
@@ -147,10 +155,10 @@ pub fn Obj.instances_trs(o: Obj, name: str, positions: [f32], rotations: [f32], 
 }
 /// Place instances from packed xyz positions, optional xyzw quaternions (4*N), and optional scales (N uniform or 3*N xyz).
 pub fn Obj.instances_quat(o: Obj, name: str, positions: [f32], quats: [f32], scales: [f32]) -> Obj needs { Baku } fails { BaError } {
-    if positions.len % 3u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    packed("positions", positions.len, 3u64, "x, y, z")?
     let count: u64 = positions.len / 3u64
-    if !quats.is_empty() && quats.len != count * 4u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
-    if !scales.is_empty() && scales.len != count && scales.len != count * 3u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    if !quats.is_empty() { counted("quats", quats.len, count * 4u64, "x, y, z, w per instance, or [] for none")? }
+    instance_scales(scales, count)?
     let quats_opt: Option<[f32]> = if quats.is_empty() { .None } else { .Some { value: quats } }
     let scales_opt: Option<[f32]> = if scales.is_empty() { .None } else { .Some { value: scales } }
     let scale_stride: u32 = if scales.is_empty() { 0u32 } else if scales.len == count { 1u32 } else { 3u32 }
@@ -175,7 +183,7 @@ pub fn Obj.instance_velocities(o: Obj, velocities: [f32]) -> Obj needs { Baku } 
 }
 /// Build a native point cloud with packed xyz positions and one radius per point.
 pub fn Scene.point_cloud(s: Scene, name: str, positions: [f32], radii: [f32]) -> Obj needs { Baku } fails { BaError } {
-    if positions.len != radii.len * 3u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    counted("positions", positions.len, radii.len * 3u64, "x, y, z for each of the ${radii.len} radii")?
     let id = 0u32
     provide { std.mem.Arena } {
         expect_ok(Baku.point_cloud(s.handle,cstr(name)?,positions,radii,std.ffi.CSize.from_u64(radii.len),mut id))?
@@ -318,7 +326,7 @@ pub fn Obj.soft_body(o: Obj, c: Cloth, solid: SoftBody, pins: [f32], colliders: 
     pub pitch: f32 = 0.012
 }
 pub fn Obj.hair(o: Obj, c: Hair, spheres: [f32]) -> Obj needs { Baku } fails { BaError } {
-    if spheres.len % 4 != 0 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    packed("spheres", spheres.len, 4u64, "x, y, z, radius")?
     let cfg: [Hair; 1] = [c.clone()]
     expect_ok(Baku.hair(o.scene.handle,o.id,cfg,spheres,std.ffi.CSize.from_u64(spheres.len / 4)))?
     o
@@ -335,7 +343,7 @@ pub fn Obj.creases(o: Obj, values: [f32]) -> Obj needs { Baku } fails { BaError 
     o
 }
 pub fn Obj.sharp_edges(o: Obj, edge_pairs: [u32]) -> Obj needs { Baku } fails { BaError } {
-    if edge_pairs.len % 2u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    packed("edge_pairs", edge_pairs.len, 2u64, "vertex pair")?
     expect_ok(Baku.mesh_set_sharp_edges(o.scene.handle, o.id, edge_pairs, std.ffi.CSize.from_u64(edge_pairs.len / 2u64)))?
     o
 }
@@ -368,7 +376,7 @@ pub fn Obj.soft_body_vgroup(o: Obj, c: Cloth, solid: SoftBody, pin_group: str, c
     o
 }
 pub fn Obj.hair_ex(o: Obj, c: Hair, spheres: [f32], collider_meshes: [u32]) -> Obj needs { Baku } fails { BaError } {
-    if spheres.len % 4u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    packed("spheres", spheres.len, 4u64, "x, y, z, radius")?
     let cfg: [Hair; 1] = [c.clone()]
     expect_ok(Baku.hair_ex(o.scene.handle, o.id, cfg, spheres, std.ffi.CSize.from_u64(spheres.len / 4u64), collider_meshes))?
     o
@@ -450,14 +458,16 @@ pub const FUR_HAIR: u32 = 3u32
 }
 
 pub fn Obj.hair_groom(o: Obj, c: HairGroom, skin_mesh: u32, spheres: [f32], capsules: [f32], collider_meshes: [u32]) -> Obj needs { Baku } fails { BaError } {
-    if spheres.len % 4u64 != 0u64 || capsules.len % 7u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    packed("spheres", spheres.len, 4u64, "x, y, z, radius")?
+    packed("capsules", capsules.len, 7u64, "start xyz, end xyz, radius")?
     let cfg: [HairGroom; 1] = [c.clone()]
     expect_ok(Baku.hair_groom(o.scene.handle, o.id, cfg, skin_mesh, spheres, std.ffi.CSize.from_u64(spheres.len / 4u64), capsules, std.ffi.CSize.from_u64(capsules.len / 7u64), collider_meshes))?
     o
 }
 
 pub fn Obj.hair_settle(o: Obj, c: HairGroom, skin_mesh: u32, spheres: [f32], capsules: [f32], collider_meshes: [u32]) -> HairSettleStats needs { Baku } fails { BaError } {
-    if spheres.len % 4u64 != 0u64 || capsules.len % 7u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    packed("spheres", spheres.len, 4u64, "x, y, z, radius")?
+    packed("capsules", capsules.len, 7u64, "start xyz, end xyz, radius")?
     let cfg: [HairGroom; 1] = [c.clone()]
     let stats: [HairSettleStats; 1] = [HairSettleStats {}]
     expect_ok(Baku.hair_settle(o.scene.handle, o.id, cfg, skin_mesh, spheres, std.ffi.CSize.from_u64(spheres.len / 4u64), capsules, std.ffi.CSize.from_u64(capsules.len / 7u64), collider_meshes, mut stats))?
@@ -465,14 +475,18 @@ pub fn Obj.hair_settle(o: Obj, c: HairGroom, skin_mesh: u32, spheres: [f32], cap
 }
 
 pub fn Obj.hair_groom_ex(o: Obj, c: HairGroom, skin_mesh: u32, spheres: [f32], capsules: [f32], collider_meshes: [u32], initial_positions: [f32]) -> Obj needs { Baku } fails { BaError } {
-    if spheres.len % 4u64 != 0u64 || capsules.len % 7u64 != 0u64 || initial_positions.len % 3u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    packed("spheres", spheres.len, 4u64, "x, y, z, radius")?
+    packed("capsules", capsules.len, 7u64, "start xyz, end xyz, radius")?
+    packed("initial_positions", initial_positions.len, 3u64, "x, y, z")?
     let cfg: [HairGroom; 1] = [c.clone()]
     expect_ok(Baku.hair_groom_ex(o.scene.handle, o.id, cfg, skin_mesh, spheres, std.ffi.CSize.from_u64(spheres.len / 4u64), capsules, std.ffi.CSize.from_u64(capsules.len / 7u64), collider_meshes, initial_positions, std.ffi.CSize.from_u64(initial_positions.len / 3u64)))?
     o
 }
 
 pub fn Obj.hair_settle_ex(o: Obj, c: HairGroom, skin_mesh: u32, spheres: [f32], capsules: [f32], collider_meshes: [u32], initial_positions: [f32]) -> HairSettleStats needs { Baku } fails { BaError } {
-    if spheres.len % 4u64 != 0u64 || capsules.len % 7u64 != 0u64 || initial_positions.len % 3u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    packed("spheres", spheres.len, 4u64, "x, y, z, radius")?
+    packed("capsules", capsules.len, 7u64, "start xyz, end xyz, radius")?
+    packed("initial_positions", initial_positions.len, 3u64, "x, y, z")?
     let cfg: [HairGroom; 1] = [c.clone()]
     let stats: [HairSettleStats; 1] = [HairSettleStats {}]
     expect_ok(Baku.hair_settle_ex(o.scene.handle, o.id, cfg, skin_mesh, spheres, std.ffi.CSize.from_u64(spheres.len / 4u64), capsules, std.ffi.CSize.from_u64(capsules.len / 7u64), collider_meshes, initial_positions, std.ffi.CSize.from_u64(initial_positions.len / 3u64), mut stats))?
@@ -716,7 +730,7 @@ pub fn Obj.attr_remove(o: Obj, name: str) -> Obj needs { Baku } fails { BaError 
 
 /// Set linear RGBA colors on a mesh color attribute.
 pub fn Obj.attr_set_colors(o: Obj, name: str, domain: Domain, rgba: [f32]) -> Obj needs { Baku } fails { BaError } {
-    if rgba.len % 4u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    packed("rgba", rgba.len, 4u64, "r, g, b, a")?
     provide { std.mem.Arena } {
         expect_ok(Baku.mesh_attr_set_colors(
             o.scene.handle,

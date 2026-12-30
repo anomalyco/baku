@@ -101,29 +101,55 @@ impl Default for Opts {
     }
 }
 
+/// Every flag `ba run` takes, as listed to a caller who used another one.
+const RUN_FLAGS: &str = "--render, --preview, --preset, --views, --size, --spp, --device, --denoise, --no-denoise, --at, --target, --steps, --columns, --rulers, --frames, --frame-size, --frame-spp, --out-dir, --out, --save, --in, --root, --arg, --reset";
+
 pub(crate) fn parse_size(s: &str) -> Result<(u32, u32)> {
-    let (w, h) = s
-        .split_once('x')
-        .or_else(|| s.split_once('X'))
-        .context("error[BA404]: --size expects WxH (e.g. 960x960)")?;
-    let w: u32 = w.parse().context("error[BA404]: invalid width in --size")?;
-    let h: u32 = h.parse().context("error[BA404]: invalid height in --size")?;
-    ensure!(w > 0 && h > 0, "error[BA404]: --size must be positive");
-    Ok((w, h))
+    s.split_once(['x', 'X'])
+        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+        .filter(|&(w, h): &(u32, u32)| w > 0 && h > 0)
+        .with_context(|| format!("the render size is '{s}' | fix: pass width x height in pixels, such as 960x540"))
+}
+
+/// The whole number given to `flag`.
+pub(crate) fn whole<T: std::str::FromStr>(flag: &str, raw: &str) -> Result<T> {
+    let raw = raw.trim();
+    raw.parse()
+        .ok()
+        .with_context(|| format!("{flag} is '{raw}' | fix: pass a whole number, such as {flag} 24"))
+}
+
+/// The whole number above 0 given to `flag`.
+pub(crate) fn positive(flag: &str, raw: &str) -> Result<u32> {
+    let raw = raw.trim();
+    raw.parse()
+        .ok()
+        .filter(|&n| n > 0)
+        .with_context(|| format!("{flag} is '{raw}' | fix: pass a whole number above 0, such as {flag} 12"))
 }
 
 pub(crate) fn parse_frame_arg(s: &str) -> Result<u32> {
     let digits = s.strip_prefix('f').or_else(|| s.strip_prefix('F')).unwrap_or(s);
     digits
         .parse::<u32>()
-        .context("error[BA404]: --at/--frame expects a non-negative frame integer (e.g. 6 or f6)")
+        .ok()
+        .with_context(|| format!("--at is '{s}' | fix: pass a frame number of 0 or more, such as --at 6"))
+}
+
+pub(crate) fn parse_device(s: &str) -> Result<String> {
+    let d = s.trim().to_ascii_uppercase();
+    ensure!(
+        matches!(d.as_str(), "CPU" | "GPU" | "AUTO" | "OPTIX" | "METAL"),
+        "--device is '{s}' | fix: pass CPU, GPU, AUTO, OPTIX or METAL"
+    );
+    Ok(d)
 }
 
 pub(crate) fn parse_preset(s: &str) -> Result<String> {
     let p = s.trim().to_ascii_lowercase();
     ensure!(
         matches!(p.as_str(), "workbench" | "wireframe"),
-        "error[BA404]: --preset expects workbench or wireframe"
+        "--preset is '{s}' | fix: pass workbench or wireframe"
     );
     Ok(p)
 }
@@ -208,7 +234,7 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
             *i += 1;
             args.get(*i)
                 .cloned()
-                .with_context(|| format!("error[BA404]: {flag} expects a value"))
+                .with_context(|| format!("{flag} has no value | fix: write the value after it, or leave {flag} out"))
         };
         match a {
             "-h" | "--help" => bail!("{}", crate::shape_guide::lookup("run").unwrap_or_default()),
@@ -218,15 +244,11 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
             "--target" => opts.targets.push(next(&mut i, "--target")?),
             "--steps" => {
                 let v = next(&mut i, "--steps")?;
-                let n: u32 = v.parse().context("error[BA404]: --steps expects a positive integer")?;
-                ensure!(n > 0, "error[BA404]: --steps must be positive");
-                opts.steps = n;
+                opts.steps = positive("--steps", &v)?;
             }
             "--columns" => {
                 let v = next(&mut i, "--columns")?;
-                let n: u32 = v.parse().context("error[BA404]: --columns expects a positive integer")?;
-                ensure!(n > 0, "error[BA404]: --columns must be positive");
-                opts.columns = n;
+                opts.columns = positive("--columns", &v)?;
             }
             "--in" | "--open" => opts.inputs.push(PathBuf::from(next(&mut i, a)?)),
             "--root" => opts.root = Some(PathBuf::from(next(&mut i, "--root")?)),
@@ -250,15 +272,10 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
             "--size" => opts.size = Some(parse_size(&next(&mut i, "--size")?)?),
             "--spp" | "--samples" => {
                 let v = next(&mut i, a)?;
-                opts.spp = Some(v.parse().context("error[BA404]: --spp expects an integer")?);
+                opts.spp = Some(whole("--spp", &v)?);
             }
             "--device" => {
-                let d = next(&mut i, "--device")?.to_ascii_uppercase();
-                ensure!(
-                    matches!(d.as_str(), "CPU" | "GPU" | "AUTO" | "OPTIX" | "METAL"),
-                    "error[BA404]: --device expects CPU, GPU, AUTO, OPTIX, or METAL"
-                );
-                opts.device = d;
+                opts.device = parse_device(&next(&mut i, "--device")?)?;
                 opts.device_explicit = true;
             }
             "--denoise" => opts.denoise = true,
@@ -271,7 +288,7 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
                 parse_frames_spec(&v, &mut opts)?;
                 #[cfg(not(feature = "farm"))]
                 {
-                    opts.frames = Some(v.parse().context("error[BA404]: --frames expects an integer")?);
+                    opts.frames = Some(whole("--frames", &v)?);
                 }
             }
             other if other.starts_with("--frames=") => {
@@ -280,46 +297,38 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
                 parse_frames_spec(v, &mut opts)?;
                 #[cfg(not(feature = "farm"))]
                 {
-                    opts.frames = Some(v.parse().context("error[BA404]: --frames expects an integer")?);
+                    opts.frames = Some(whole("--frames", &v)?);
                 }
             }
             "--frame_start" | "--frame-start" => {
                 let v = next(&mut i, a)?;
-                opts.frame_start = Some(v.parse().context("error[BA404]: --frame_start expects an integer")?);
+                opts.frame_start = Some(whole("--frame_start", &v)?);
             }
             other if other.starts_with("--frame_start=") || other.starts_with("--frame-start=") => {
                 let v = other.split_once('=').unwrap().1;
-                opts.frame_start = Some(v.parse().context("error[BA404]: --frame_start expects an integer")?);
+                opts.frame_start = Some(whole("--frame_start", v)?);
             }
             "--frame_end" | "--frame-end" => {
                 let v = next(&mut i, a)?;
-                opts.frame_end = Some(v.parse().context("error[BA404]: --frame_end expects an integer")?);
+                opts.frame_end = Some(whole("--frame_end", &v)?);
             }
             other if other.starts_with("--frame_end=") || other.starts_with("--frame-end=") => {
                 let v = other.split_once('=').unwrap().1;
-                opts.frame_end = Some(v.parse().context("error[BA404]: --frame_end expects an integer")?);
+                opts.frame_end = Some(whole("--frame_end", v)?);
             }
             "--width" => {
                 let v = next(&mut i, a)?;
-                let n: u32 = v.parse().context("error[BA404]: --width expects a positive integer")?;
-                ensure!(n > 0, "error[BA404]: --width must be positive");
-                opts.width = Some(n);
+                opts.width = Some(positive("--width", &v)?);
             }
             other if other.starts_with("--width=") => {
-                let n: u32 = other["--width=".len()..].parse().context("error[BA404]: --width expects a positive integer")?;
-                ensure!(n > 0, "error[BA404]: --width must be positive");
-                opts.width = Some(n);
+                opts.width = Some(positive("--width", &other["--width=".len()..])?);
             }
             "--height" => {
                 let v = next(&mut i, a)?;
-                let n: u32 = v.parse().context("error[BA404]: --height expects a positive integer")?;
-                ensure!(n > 0, "error[BA404]: --height must be positive");
-                opts.height = Some(n);
+                opts.height = Some(positive("--height", &v)?);
             }
             other if other.starts_with("--height=") => {
-                let n: u32 = other["--height=".len()..].parse().context("error[BA404]: --height expects a positive integer")?;
-                ensure!(n > 0, "error[BA404]: --height must be positive");
-                opts.height = Some(n);
+                opts.height = Some(positive("--height", &other["--height=".len()..])?);
             }
             "--file_format" | "--file-format" => {
                 opts.file_format = Some(next(&mut i, a)?.to_ascii_uppercase());
@@ -352,7 +361,7 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
             "--frame-spp" => {
                 let v = next(&mut i, "--frame-spp")?;
                 opts.frame_spp =
-                    Some(v.parse().context("error[BA404]: --frame-spp expects an integer")?);
+                    Some(whole("--frame-spp", &v)?);
             }
             "--out-dir" | "--out_dir" => opts.out_dir = Some(PathBuf::from(next(&mut i, a)?)),
             other if other.starts_with("--out-dir=") || other.starts_with("--out_dir=") => {
@@ -377,13 +386,14 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
             "--qa" | "--strict" | "--json" => {}
             other if other != "-" && other.starts_with('-') => {
                 bail!(
-                    "error[BA404]: unknown flag '{other}' for `ba run`\n  help: run `ba guide run` for valid flags"
+                    "`ba run` has no flag '{other}' | fix: use one of {RUN_FLAGS}"
                 );
             }
             pos => {
                 ensure!(
                     opts.script.is_empty(),
-                    "error[BA404]: unexpected extra argument '{pos}'"
+                    "'{pos}' is a second script; `ba run` already has '{}' | fix: run one script at a time, and pass values to it as --arg name=value",
+                    opts.script
                 );
                 opts.script = pos.to_owned();
             }
@@ -392,7 +402,7 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
     }
     ensure!(
         !opts.script.is_empty() || !opts.inputs.is_empty(),
-        "error[BA404]: missing script path (or `-` for stdin / `--in file.blend`)\n  fix:  ba run scene.blood --render hero.png"
+        "no script was given | fix: name one, such as `ba run scene.blood --render hero.png`, or use `-` for stdin or `--in file.blend`"
     );
     Ok(opts)
 }
@@ -598,7 +608,9 @@ fn apply_fallback_source(params: &mut Map<String, Value>, cwd: &Path, fb: &Fallb
     }
 }
 
+/// `script` names a precompiled program in errors; its plugin does not carry the name.
 fn exchange_program_run_with_fallback(
+    script: &str,
     scoped_globals: &Globals,
     cwd: &Path,
     mut req_params: Map<String, Value>,
@@ -606,6 +618,13 @@ fn exchange_program_run_with_fallback(
     fallback: Option<&FallbackSource>,
     expected_abi_tag: Option<u64>,
 ) -> std::result::Result<(Value, bool), CliError> {
+    let run = |params| {
+        daemon_exchange(scoped_globals, "program.run", Value::Object(params)).map_err(|mut err| {
+            let place = format!("{}:", ba_commands::handlers::blood::SCRIPT_PLACEHOLDER);
+            err.message = err.message.replace(&place, &format!("{script}:"));
+            err
+        })
+    };
     if allow_fallback && let Some(fb) = fallback {
         use crate::host_bridge::{DirectHostProbe, cli_probe_direct_host};
         let needs_source_fallback = match cli_probe_direct_host(scoped_globals) {
@@ -617,7 +636,7 @@ fn exchange_program_run_with_fallback(
         };
         if needs_source_fallback {
             apply_fallback_source(&mut req_params, cwd, fb);
-            let res = daemon_exchange(scoped_globals, "program.run", Value::Object(req_params))?;
+            let res = run(req_params)?;
             return Ok((res, true));
         }
     }
@@ -627,14 +646,14 @@ fn exchange_program_run_with_fallback(
     } else {
         None
     };
-    match daemon_exchange(scoped_globals, "program.run", Value::Object(req_params)) {
+    match run(req_params) {
         Ok(res) => Ok((res, false)),
         Err(err) => {
             let should_retry = (allow_fallback && is_hotload_other_build(&err))
                 || (allow_socket_fallback && is_untrusted_plugin_root(&err));
             if should_retry && let (Some(mut retry), Some(fb)) = (retry_params, fallback) {
                 apply_fallback_source(&mut retry, cwd, fb);
-                let res = daemon_exchange(scoped_globals, "program.run", Value::Object(retry))?;
+                let res = run(retry)?;
                 Ok((res, true))
             } else {
                 Err(err)
@@ -809,6 +828,7 @@ fn exec_blood_inner(
         daemon_exchange(&scoped_globals, "session.reset", json!({}))?;
     }
     let (mut daemon_res, used_fallback) = exchange_program_run_with_fallback(
+        &opts.script,
         &scoped_globals,
         &cwd,
         req_params,
@@ -1100,7 +1120,12 @@ fn exec_program_run_inner(
         (scoped, Some(guard))
     };
 
+    let script = match fallback {
+        Some(FallbackSource::Path(path)) => path.display().to_string(),
+        _ => "<inline>".to_owned(),
+    };
     match exchange_program_run_with_fallback(
+        &script,
         &scoped_globals,
         &cwd,
         req_params,
@@ -1132,29 +1157,29 @@ fn parse_frames_spec(raw: &str, opts: &mut Opts) -> Result<()> {
     let mut list = Vec::new();
     for part in raw.split(',') {
         let p = part.trim();
-        ensure!(!p.is_empty(), "error[BA404]: invalid --frames value '{raw}'");
+        ensure!(!p.is_empty(), "--frames is '{raw}' | fix: pass a count such as 24, a range such as 1..48, or a list such as 1,12,24");
         if let Some((a, b)) = p.split_once("..=").or_else(|| p.split_once("..")) {
             let start: i32 = a
                 .trim()
                 .parse()
-                .with_context(|| format!("error[BA404]: invalid frame '{a}' in --frames"))?;
+                .with_context(|| format!("--frames has '{a}' where a frame number belongs | fix: write a range as 1..48"))?;
             let end: i32 = b
                 .trim()
                 .parse()
-                .with_context(|| format!("error[BA404]: invalid frame '{b}' in --frames"))?;
+                .with_context(|| format!("--frames has '{b}' where a frame number belongs | fix: write a range as 1..48"))?;
             ensure!(
                 start <= end,
-                "error[BA404]: --frames range start ({start}) exceeds end ({end})"
+                "--frames runs from {start} back to {end} | fix: write the first frame first, such as {end}..{start}"
             );
             list.extend(start..=end);
         } else {
             let f: i32 = p
                 .parse()
-                .with_context(|| format!("error[BA404]: invalid frame '{p}' in --frames"))?;
+                .with_context(|| format!("--frames has '{p}' where a frame number belongs | fix: write a list as 1,12,24"))?;
             list.push(f);
         }
     }
-    ensure!(!list.is_empty(), "error[BA404]: --frames cannot be empty");
+    ensure!(!list.is_empty(), "--frames is empty | fix: pass a count such as 24 or a range such as 1..48");
     opts.frame_list = list;
     Ok(())
 }
@@ -1164,7 +1189,7 @@ fn parse_bool_flag(raw: &str, flag: &str) -> Result<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(true),
         "0" | "false" | "no" | "off" => Ok(false),
-        _ => bail!("error[BA404]: {flag} expects true or false, got '{raw}'"),
+        _ => bail!("{flag} is '{raw}' | fix: pass true or false"),
     }
 }
 
@@ -1178,13 +1203,15 @@ fn requested_remote_frames(opts: &Opts) -> Result<(Vec<i32>, bool)> {
         let end = opts.frame_end.unwrap_or(start);
         ensure!(
             start <= end,
-            "error[BA404]: --frame_start ({start}) exceeds --frame_end ({end})"
+            "--frame_start is {start} but --frame_end is {end} | fix: pass an end at or after the start"
         );
         return Ok(((start..=end).collect(), true));
     }
     if let Some(n) = opts.frames {
-        ensure!(n > 0, "error[BA404]: --frames must be positive");
-        let end = i32::try_from(n).context("error[BA404]: --frames overflow")?;
+        let end = i32::try_from(n)
+            .ok()
+            .filter(|&n| n > 0)
+            .with_context(|| format!("--frames is {n} | fix: pass a count above 0, such as 24"))?;
         return Ok(((1..=end).collect(), true));
     }
     if opts.render.is_some() {
@@ -1245,7 +1272,7 @@ fn exec_remote_blood(
     }
 
     let (pack_frames, has_frame_range) = requested_remote_frames(&opts)
-        .map_err(|e| CliError::new("SHAPE_ERROR", format!("{e:#}")))?;
+        .map_err(|e| CliError::validation(format!("{e:#}")))?;
     let explicit_session = globals.has_explicit_session();
     let wants_still = opts.render.is_some();
     let wants_sequence = opts.out_dir.is_some()
@@ -1812,7 +1839,7 @@ pub fn run(globals: &Globals, args: &[String]) -> i32 {
                 output::print_text(&msg);
                 return 0;
             }
-            let e = CliError::new("SHAPE_ERROR", msg);
+            let e = CliError::validation(msg);
             output::print_error(&e, globals.pretty);
             return e.exit;
         }

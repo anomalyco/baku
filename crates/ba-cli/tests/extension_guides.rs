@@ -279,7 +279,7 @@ fn guide_precedence_deduplication_and_ambiguous_alias_rejection() {
     assert_eq!(err["error"]["code"], "UNKNOWN_COMMAND");
     assert_eq!(
         err["error"]["message"],
-        "error[BA401]: Unknown topic or command 'widget'"
+        "no guide topic or command is named 'widget'"
     );
 }
 
@@ -311,7 +311,7 @@ fn builtin_sections_topics_and_commands_cannot_be_shadowed() {
 }
 
 #[test]
-fn unknown_topic_returns_ba401_listing_builtins_and_installed_extensions() {
+fn unknown_topic_lists_builtins_and_installed_extensions() {
     let sb = Sandbox::new();
 
     let empty_out = sb.run(&["guide", "no.such.topic"]);
@@ -322,7 +322,7 @@ fn unknown_topic_returns_ba401_listing_builtins_and_installed_extensions() {
     assert_eq!(empty_err["error"]["code"], "UNKNOWN_COMMAND");
     assert_eq!(
         empty_err["error"]["message"],
-        "error[BA401]: Unknown topic or command 'no.such.topic'"
+        "no guide topic or command is named 'no.such.topic'"
     );
     let empty_hint = empty_err["error"]["fix_hint"].as_str().expect("fix_hint");
     let (sections_part, rest) = empty_hint
@@ -331,7 +331,7 @@ fn unknown_topic_returns_ba401_listing_builtins_and_installed_extensions() {
         .expect("Sections and Topics clauses");
     assert_eq!(
         sections_part,
-        "run, edit, shape, materials, shaders, bake, assets, snow, fluid, rig, scene, qa, farm, all"
+        "run, edit, shape, materials, shaders, bake, assets, snow, fluid, rig, scene, lookdev, farm, all"
     );
     let tail = ". Try ba guide --list, ba commands or ba search <words>.";
     let topics_part = rest.strip_suffix(tail).expect("empty hint suffix");
@@ -347,7 +347,7 @@ fn unknown_topic_returns_ba401_listing_builtins_and_installed_extensions() {
     assert_eq!(err["error"]["code"], "UNKNOWN_COMMAND");
     assert_eq!(
         err["error"]["message"],
-        "error[BA401]: Unknown topic or command 'no.such.topic'"
+        "no guide topic or command is named 'no.such.topic'"
     );
     assert_eq!(
         err["error"]["fix_hint"].as_str().expect("fix_hint"),
@@ -381,7 +381,7 @@ fn guide_symlink_escaping_extension_root_is_rejected_while_symlinked_ext_dir_wor
     let err: Value = serde_json::from_slice(&evil_out.stderr).expect("stderr json");
     assert_eq!(
         err["error"]["message"],
-        "error[BA401]: Unknown topic or command 'evil.ext'"
+        "no guide topic or command is named 'evil.ext'"
     );
 
     let good_out = sb.run(&["guide", "good.ext"]);
@@ -599,7 +599,7 @@ fn guide_extension_subtopics_files_all_traversal_and_search() {
         assert_eq!(err["error"]["code"], "UNKNOWN_COMMAND");
         assert_eq!(
             err["error"]["message"],
-            format!("error[BA401]: Unknown topic '{bad}' for extension 'demo.ext'")
+            format!("extension 'demo.ext' has no guide topic '{bad}'")
         );
         assert_eq!(
             err["error"]["fix_hint"],

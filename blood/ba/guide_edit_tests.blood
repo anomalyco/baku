@@ -31,7 +31,7 @@ test "guide topic normalization and aliases" {
     for a in shape_aliases {
         assert guide_normalize_topic(a) == .Some(GuideSection.Shape)
     }
-    let mat_aliases: Vec<str> = ["materials", "mat", "lookdev", "studio"]
+    let mat_aliases: Vec<str> = ["materials", "mat", "studio"]
     for a in mat_aliases {
         assert guide_normalize_topic(a) == .Some(GuideSection.Materials)
     }
@@ -61,9 +61,9 @@ test "guide topic normalization and aliases" {
     for a in scene_aliases {
         assert guide_normalize_topic(a) == .Some(GuideSection.Scene)
     }
-    let qa_aliases: Vec<str> = ["qa", "errors", "diagnostics"]
-    for a in qa_aliases {
-        assert guide_normalize_topic(a) == .Some(GuideSection.Qa)
+    let lookdev_aliases: Vec<str> = ["lookdev", "qa", "diagnostics", "image"]
+    for a in lookdev_aliases {
+        assert guide_normalize_topic(a) == .Some(GuideSection.Lookdev)
     }
     let farm_aliases: Vec<str> = ["farm", "worker", "cloud", "lan", "FARM"]
     for a in farm_aliases {
@@ -109,7 +109,7 @@ test "guide embedded text parity invariants" {
     let all_doc = guide_section_text(GuideSection.All)
     let sections: Vec<GuideSection> = [
         .Blood, .Run, .Edit, .Shape, .Materials, .Shaders,
-        .Bake, .Assets, .Snow, .Fluid, .Rig, .Scene, .Qa, .Farm,
+        .Bake, .Assets, .Snow, .Fluid, .Rig, .Scene, .Lookdev, .Farm,
     ]
     for sec in sections {
         assert all_doc.contains(guide_section_text(sec))
@@ -138,8 +138,6 @@ test "guide arg parsing and routing" {
     assert parse_guide_args(["shape", "--help"]) == .Ok(GuideRoute.Section(GuideSection.Shape))
     assert parse_guide_args(["edit", "-h"]) == .Ok(GuideRoute.Section(GuideSection.Edit))
     assert parse_guide_args(["--search", "render"]) == .Ok(GuideRoute.Search)
-    assert parse_guide_args(["--errors"]) == .Ok(GuideRoute.Errors { as_json: false })
-    assert parse_guide_args(["--errors", "--json"]) == .Ok(GuideRoute.Errors { as_json: true })
 
     assert parse_guide_args(["The", "loop"]) == .Ok(GuideRoute.Registry {
         name: "The loop",
@@ -179,7 +177,6 @@ test "guide arg parsing and routing" {
     assert parse_guide_args(["snow"]) == .Ok(GuideRoute.Section(GuideSection.Snow))
 
     ge_assert_guide_err(parse_guide_args(["--bogus"]), "unknown flag '--bogus' for describe")
-    ge_assert_guide_err(parse_guide_args(["--errors", "render.frame"]), "--errors takes no command name")
     ge_assert_guide_err(parse_guide_args(["--full"]), "Expected a topic or command before --full or --json")
     ge_assert_guide_err(parse_guide_args(["--help"]), "Expected a topic or command before --full or --json")
 }

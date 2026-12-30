@@ -55,7 +55,7 @@ The loop
      includes kitbashing and parent attachments. --crops DIR highlights visible ambiguous cases.
      --allowlist pairs accept * and ? in either order (give a reason). Measured clipping up to
      0.5 mm warns as seam; flush faces appear in seams (info). Collapse/stretch skip solid materials and uniform direct-UV swatches.
-     See ba lint --help. Only explicit --fail-on error|warning makes findings exit 6.
+     See ba lint --help. Only explicit --fail-on error|warning fails the command on findings.
   3. Keep Blood programs as source. Use snapshot.save before risky edits, snapshot.diff
      and snapshot.restore {name} or {steps:-1}. Keep hero assets separate from per-shot .blends
      (session.save {path}) so retakes only need changed shots or frame ranges.
@@ -457,7 +457,6 @@ ba --session s1 program.run --path scene.blood --render /path/to/r1.png
   to a new path. Include engine, device and options in SPEC and every input file in --from.
   On hit:false build the file in that session, then repeat with --record KEY from that reply.
   Keep its scene and inputs fixed during production. The named session must already be running.
-  Exit statuses: {exit_codes}
   ba mcp --no-output-schema drops result schemas from tools/list; keep them for
   code mode. Key signatures:
 {signatures}
@@ -484,14 +483,14 @@ shape
   o.attr_set_colors("COLOR_1", .Corner, rgba), o.attr_read_colors("COLOR_1"), o.attribute(name, domain, width, values).
   Inventory: s.scene_objects(), s.object_remove(obj), s.purge_orphans(), s.object(name), s.objects(pattern).
   Bake quick reference: o.uv_unwrap("Lightmap", "angle", 0.02)?.uv_lightmap_pack(0.02)? then o.bake(baku.BakeOptions { kind: .Diffuse, uv_layer: "Lightmap", width: 2048, height: 2048, samples: 192, device: "GPU", image_name: "HeroDiffuse", margin: 6, format: .Auto })?; s.bake_selected_to_active(low, [high], opts)?.
-  Materials, baking, assets & snow: ba guide materials | shaders | bake | assets | snow | fluid | rig | scene | qa.
+  Materials, baking, assets & snow: ba guide materials | shaders | bake | assets | snow | fluid | rig | scene | lookdev.
 
 MCP primer
   Baku: one live scene/session. Run independent shots concurrently in separate pooled sessions. Open once; never reset or reopen to inspect.
   Start: scene_inspect {} (type_filter, name_prefix, limit); scene_object_inspect for one.
   MCP: typed JSON, underscored names. Code Mode: await tools.baku.<tool>(args).
   Results: structuredContent, text, images. isError: code then JSON; Code Mode throws the text.
-  ba_describe {"command":"render.frame","full":true} for schemas/examples, {"errors":true} for codes.
+  ba_describe {"command":"render.frame","full":true} for schemas/examples.
   RNA: schema_search, schema_describe.
   program_run: Blood 0.0.26 (`pub fn run(s: baku.Scene)`), pass code or path with optional render/views/size/spp/device.
   One round = one program_run against the warm session's NativeEngine, with atomic rollback on failure and automatic preview attachment.

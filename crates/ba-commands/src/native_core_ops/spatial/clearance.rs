@@ -106,7 +106,10 @@ impl<'a> Reader<'a> {
         };
         let mut welder = Welder::default();
         match self.scene.targets.get(name) {
-            None => return Err(validation(format!("Unknown object: {name}"))),
+            None => {
+                return Err(validation(format!("Unknown object: {name}"))
+                    .with_hint("Use a mesh object name listed by `scene.inspect`."));
+            }
             Some((Target::Other, _)) => {
                 return Err(validation(format!(
                     "{name}: Expected a mesh or collection instance"

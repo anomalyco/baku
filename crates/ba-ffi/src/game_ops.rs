@@ -1869,7 +1869,7 @@ fn pack_engine_image(ctx: &mut EngineCtx<'_>, id: u32) -> Result {
         } else {
             PathBuf::from(crate::resolve_host_path(filepath.clone()))
         };
-        std::fs::read(&path).map_err(io)?
+        std::fs::read(&path).map_err(crate::io_at(&path))?
     };
     dom(ctx.engine.set_image_packed_bytes(image, &bytes))?;
     ctx.mark_edited();

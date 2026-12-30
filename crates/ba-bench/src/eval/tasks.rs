@@ -1,4 +1,4 @@
-//! The 19 on-demand, real-agent Baku end-to-end eval tasks.
+//! The 21 on-demand, real-agent Baku end-to-end eval tasks.
 //!
 //! Each task defines:
 //! - a clean blind-agent prompt referencing ONLY `SKILL.md`, `ba guide` /
@@ -73,6 +73,16 @@ pub const ALL_TASKS: &[TaskSpec] = &[
         id: "discovery-and-self-fix",
         title: "Blind Discovery, Pre-Render QA & Defect Self-Fix",
         summary: "Goal-only prompt (zero API names): diagnose misplaced/unframed Hero, fix in .blood, re-check, render",
+    },
+    TaskSpec {
+        id: "lookdev-prefinal-check",
+        title: "Look-Dev Check of a Still Life Before the Final Render",
+        summary: "Goal-only prompt (zero API names): find the hovering, sunken and cropped props by measurement, fix only those, verify contact, framing and image",
+    },
+    TaskSpec {
+        id: "error-recovery",
+        title: "Recovery From Real Invalid Calls Using Only Their Messages",
+        summary: "A script with six invalid calls on an unseen .blend: every failure must be cleared by the next run, with no code to look up",
     },
     TaskSpec {
         id: "multi-module-cli-args",
@@ -218,6 +228,70 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
         frame: 0u32,
         name: "MainCam",
         camera: baku.camera(42.0).at(0.0, -4.6, 1.65).look_at(0.0, 0.0, 0.85),
+    })?
+}
+"#;
+
+const STILL_LIFE_BLOOD: &str = r#"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.10, 0.11, 0.13)?
+    let wood = s.material("TableWood", baku.pbr(0.30, 0.17, 0.09, 0.0, 0.5))?
+    let ceramic = s.material("Ceramic", baku.pbr(0.62, 0.60, 0.55, 0.0, 0.35))?
+    let wax = s.material("Wax", baku.pbr(0.80, 0.62, 0.36, 0.0, 0.6))?
+    let cloth = s.material("BookCloth", baku.pbr(0.10, 0.22, 0.36, 0.0, 0.8))?
+    let _ = s.box("Table", 2.2, 1.1, 0.06)?.at(0.0, 0.0, 0.72)?.mat(wood)?
+    let _ = s.cylinder("Mug", 0.045, 0.10, 48)?.at(-0.46, -0.10, 0.80)?.mat(ceramic)?
+    let _ = s.box("Book", 0.22, 0.15, 0.035)?.at(-0.18, 0.06, 0.7675)?.rot(0.0, 0.0, 0.3)?.mat(cloth)?
+    let _ = s.cylinder("Plate", 0.12, 0.015, 64)?.at(0.12, -0.16, 0.7575)?.mat(ceramic)?
+    // Planted defects: Candle hovers, Vase sinks into the table and Bowl is cut off by the frame.
+    let _ = s.cylinder("Candle", 0.03, 0.14, 48)?.at(0.34, 0.08, 0.850)?.mat(wax)?
+    let _ = s.cylinder("Vase", 0.05, 0.26, 48)?.at(0.05, 0.22, 0.862)?.mat(ceramic)?
+    let _ = s.cylinder("Bowl", 0.09, 0.07, 48)?.at(0.68, -0.04, 0.785)?.mat(ceramic)?
+    let _ = s.light(baku.area(35.0, 1.2).at(-1.4, -1.6, 2.4).look_at(0.0, 0.0, 0.8))?.hide_from_camera()?
+    let _ = s.light(baku.area(14.0, 0.9).at(1.6, 0.9, 1.9).look_at(0.0, 0.0, 0.8).color(0.75, 0.86, 1.0))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "TableCam",
+        camera: baku.camera(50.0).at(0.0, -1.95, 1.30).look_at(0.0, 0.0, 0.82),
+    })?
+}
+"#;
+
+/// The scene `DRESS_VISE_BLOOD` runs on; its names are only visible in the .blend.
+const WORKSHOP_BLOOD: &str = r#"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.09, 0.10, 0.12)?
+    let wood = s.material("Bench_Oak", baku.pbr(0.28, 0.17, 0.09, 0.0, 0.55))?
+    let iron = s.material("Cast_Iron", baku.pbr(0.10, 0.11, 0.12, 0.8, 0.5))?
+    let brass = s.material("Brass_Plate", baku.pbr(0.80, 0.52, 0.18, 1.0, 0.28))?
+    let steel = s.material("Steel_Dark", baku.pbr(0.30, 0.32, 0.36, 1.0, 0.32))?
+    let _ = s.box("Maker_Label", 0.10, 0.004, 0.03)?.at(0.40, -0.352, 0.76)?.mat(brass)?
+    let _ = s.cylinder("Vise_Rail", 0.010, 0.10, 32)?.at(0.05, 0.0, 0.82)?.rot(1.5708, 0.0, 0.0)?.mat(steel)?
+    let _ = s.box("Bench", 1.6, 0.7, 0.08)?.at(0.0, 0.0, 0.76)?.mat(wood)?
+    let _ = s.box("Vise_Body", 0.18, 0.12, 0.10)?.at(0.0, 0.06, 0.85)?.mat(iron)?
+    let _ = s.box("Vise_Jaw", 0.18, 0.04, 0.10)?.at(0.0, -0.06, 0.85)?.mat(iron)?
+    let _ = s.light(baku.area(26.0, 0.9).at(-0.9, -1.2, 1.9).look_at(0.0, 0.0, 0.85))?.hide_from_camera()?
+}
+"#;
+
+const DRESS_VISE_BLOOD: &str = r#"use baku
+
+// Dresses the workbench vise for a close product still.
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let jaw = s.object("ViseJaw")?
+    let brass = s.find_material("BrassPlate")?
+    let _ = jaw.bevel(0.03, 3)?.mat(brass)?
+
+    let steel = s.material("Steel_Dark", baku.pbr(0.30, 0.32, 0.36, 1.0, 0.18))?
+    let _ = s.cylinder("Screw", 0.012, 0.16, 32)?.at(0.0, -0.14, 0.85)?.rot(1.5708, 0.0, 0.0)?.mat(steel)?
+
+    let _ = s.light(baku.area(18.0, 0.4).at(0.7, -0.5, 1.5).look_at(0.0, -0.06, 0.85).color(1.0, 0.86, -0.7))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "ViseClose",
+        camera: baku.camera(70.0).at(0.42, -0.85, 1.12).look_at(0.0, -0.05, 0.85).dof(0.95, 0.0),
     })?
 }
 "#;
@@ -461,6 +535,44 @@ Requirements:
 6. Shut down any named `ba-daemon` session you opened.
 
 Deliverables: `fix.blood`, `fixed.blend`, `fixed.png`.",
+
+        "lookdev-prefinal-check" => "\
+## Task: `lookdev-prefinal-check`
+The workspace contains `still_life.blend`: a table with several props and an active camera. The \
+next step is an expensive final render, and a reviewer says that parts of the shot look wrong \
+without saying which.
+
+Requirements:
+1. Before any final render, measure the shot: how every prop sits on `Table`, and whether every \
+   prop is completely inside the picture (16:9).
+2. Correct only what is wrong, in `fix.blood`. Every prop must rest on the table without hovering \
+   or sinking in (within 1 mm) and be completely in frame. Move a prop only vertically and only \
+   when its contact is wrong; correct framing with the camera. Keep all objects, lights and materials.
+3. Measure again to confirm, save the scene to `checked.blend` and render the Cycles final \
+   `final.png` at `640x360`.
+4. Confirm from the image itself, using Baku, that `final.png` is neither blank nor clipped.
+5. Write `report.txt`: one line for each prop that was wrong with its name, the measured defect and \
+   the measurement after the fix.
+6. Shut down any named `ba-daemon` session you opened.
+
+Deliverables: `fix.blood`, `checked.blend`, `final.png`, `report.txt`.",
+
+        "error-recovery" => "\
+## Task: `error-recovery`
+The workspace contains `workshop.blend` and `dress.blood`, a script that is meant to run on that \
+scene. Someone wrote the script without seeing the scene, and it stops with errors.
+
+Requirements:
+1. Open `workshop.blend` in a named session and run `dress.blood` on it as it is first.
+2. Whenever the run stops, correct the call it reports and run again, until the script completes. \
+   Work from what the failed run tells you. Make the smallest correction that keeps what the \
+   script sets out to do: the bevelled brass jaw, the dark steel screw, the warm light and a close \
+   camera with shallow depth of field.
+3. Keep the materials that are already in the scene; do not add renamed copies of them.
+4. Save the dressed scene to `dressed.blend` and render the Cycles still `final.png` at `480x270`.
+5. Shut down any named `ba-daemon` session you opened.
+
+Deliverables: the corrected `dress.blood`, `dressed.blend`, `final.png`.",
 
         "multi-module-cli-args" => "\
 ## Task: `multi-module-cli-args`
@@ -1065,6 +1177,11 @@ pub fn setup_fixture(task_id: &str, ctx: &TaskContext) -> Result<FixtureGuard, S
                 .map_err(|e| format!("copy before.png: {e}"))?;
             Ok(FixtureGuard::default())
         }
+        "lookdev-prefinal-check" => build_blend_fixture(ctx, "still_life.blend", STILL_LIFE_BLOOD),
+        "error-recovery" => {
+            write_file(&ctx.work_dir.join("dress.blood"), DRESS_VISE_BLOOD)?;
+            build_blend_fixture(ctx, "workshop.blend", WORKSHOP_BLOOD)
+        }
         "capstone-blind-production" => {
             let gen_script = ctx.task_dir.join("make_prop.blood");
             write_file(&gen_script, CAPSTONE_PROP_BLOOD)?;
@@ -1110,6 +1227,18 @@ pub fn setup_fixture(task_id: &str, ctx: &TaskContext) -> Result<FixtureGuard, S
     }
 }
 
+fn build_blend_fixture(ctx: &TaskContext, name: &str, blood: &str) -> Result<FixtureGuard, String> {
+    let script = ctx.task_dir.join("fixture.blood");
+    write_file(&script, blood)?;
+    let script_s = script.to_string_lossy().into_owned();
+    let blend_s = ctx.work_dir.join(name).to_string_lossy().into_owned();
+    let mut log = String::new();
+    ctx.run_ba_ok(&["run", &script_s, "--save", &blend_s, "--no-qa"], &mut log)
+        .map_err(|e| format!("generate {name}: {e}\n{log}"))?;
+    fs::copy(&blend_s, ctx.task_dir.join(name)).map_err(|e| format!("copy {name}: {e}"))?;
+    Ok(FixtureGuard::default())
+}
+
 /// Execute the reference Blood/BKU1 solution for `task_id` (`--mode oracle-smoke`).
 pub fn run_oracle_smoke(task_id: &str, ctx: &TaskContext) -> (i32, String) {
     let mut log = String::new();
@@ -1123,6 +1252,8 @@ pub fn run_oracle_smoke(task_id: &str, ctx: &TaskContext) -> (i32, String) {
         "bake-game-asset" => smoke_bake_game_asset(ctx, &mut log),
         "edit-audio-master" => smoke_edit_audio_master(ctx, &mut log),
         "discovery-and-self-fix" => smoke_discovery_and_self_fix(ctx, &mut log),
+        "lookdev-prefinal-check" => smoke_lookdev_prefinal_check(ctx, &mut log),
+        "error-recovery" => smoke_error_recovery(ctx, &mut log),
         "multi-module-cli-args" => smoke_multi_module_cli_args(ctx, &mut log),
         "extension-manifest-interop" => smoke_extension_manifest_interop(ctx, &mut log),
         "capstone-blind-production" => smoke_capstone_blind_production(ctx, &mut log),
@@ -1745,6 +1876,98 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     Ok(())
 }
 
+fn smoke_lookdev_prefinal_check(ctx: &TaskContext, log: &mut String) -> Result<(), String> {
+    let sess = "eval-prefinal";
+    let fix = r#"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let table = s.object("Table")?
+    let _ = s.object("Candle")?.place_on(table)?
+    let _ = s.object("Vase")?.place_on(table)?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "TableCam",
+        camera: baku.camera(42.0).at(0.0, -1.95, 1.30).look_at(0.06, 0.0, 0.82),
+    })?
+    s.lint()?
+}
+"#;
+    write_file(&ctx.work_dir.join("fix.blood"), fix)?;
+    write_file(
+        &ctx.work_dir.join("report.txt"),
+        "Candle: 30 mm above Table, now 0 mm\nVase: sunk into Table, now 0 mm\nBowl: cut off on the right, now fully in frame\n",
+    )?;
+    let res = (|| -> Result<(), String> {
+        ctx.run_ba_ok(&["--session", sess, "session.open", "--path", "still_life.blend"], log)?;
+        for prop in ["Candle", "Vase"] {
+            ctx.run_ba_ok(
+                &["--session", sess, "spatial.clearance", "--a", prop, "--b", "Table"],
+                log,
+            )?;
+        }
+        ctx.run_ba_ok(&["run", "fix.blood", "--session", sess], log)?;
+        ctx.run_ba_ok(
+            &["--session", sess, "camera.project", "--objects", "[\"Bowl\",\"Mug\"]"],
+            log,
+        )?;
+        ctx.run_ba_ok(&["--session", sess, "session.save", "--path", "checked.blend"], log)?;
+        ctx.run_ba_ok(
+            &[
+                "--session", sess, "render.frame", "--path", "final.png", "--width", "640",
+                "--height", "360", "--samples", "16", "--device", &ctx.device,
+            ],
+            log,
+        )?;
+        ctx.run_ba_ok(&["image", "stats", "final.png"], log)?;
+        Ok(())
+    })();
+    let stop = ctx.run_ba_ok(&["--session", sess, "session.shutdown"], log);
+    res?;
+    stop.map(|_| ())
+}
+
+fn smoke_error_recovery(ctx: &TaskContext, log: &mut String) -> Result<(), String> {
+    let sess = "eval-recovery";
+    let script = ctx.work_dir.join("dress.blood");
+    let run = [
+        "run", "dress.blood", "--session", sess, "--save", "dressed.blend", "--render",
+        "final.png", "--size", "480x270", "--spp", "16", "--device", &ctx.device,
+    ];
+    let res = (|| -> Result<(), String> {
+        ctx.run_ba_ok(&["--session", sess, "session.open", "--path", "workshop.blend"], log)?;
+        // What each failure must say, and the correction it leads to.
+        for (reported, wrong, right) in [
+            ("Vise_Jaw", "s.object(\"ViseJaw\")", "s.object(\"Vise_Jaw\")"),
+            ("Brass_Plate", "\"BrassPlate\"", "\"Brass_Plate\""),
+            ("max safe width", "bevel(0.03, 3)", "bevel(0.01, 3)"),
+            (
+                "find_material",
+                "s.material(\"Steel_Dark\", baku.pbr(0.30, 0.32, 0.36, 1.0, 0.18))?",
+                "s.find_material(\"Steel_Dark\")?",
+            ),
+            ("-0.7", "color(1.0, 0.86, -0.7)", "color(1.0, 0.86, 0.7)"),
+            ("f-stop", "dof(0.95, 0.0)", "dof(0.95, 2.8)"),
+        ] {
+            let start = log.len();
+            let (code, _) = ctx.run_ba(&run, log)?;
+            if code == 0 {
+                return Err(format!("dress.blood ran although {wrong} is invalid"));
+            }
+            let out = &log[start..];
+            if !out.contains(reported) {
+                return Err(format!("the failure for {wrong} does not mention {reported:?}: {out}"));
+            }
+            let text = fs::read_to_string(&script).map_err(|e| format!("read dress.blood: {e}"))?;
+            write_file(&script, &text.replace(wrong, right))?;
+        }
+        ctx.run_ba_ok(&run, log)?;
+        Ok(())
+    })();
+    let stop = ctx.run_ba_ok(&["--session", sess, "session.shutdown"], log);
+    res?;
+    stop.map(|_| ())
+}
+
 fn smoke_multi_module_cli_args(ctx: &TaskContext, log: &mut String) -> Result<(), String> {
     let props_blood = r#"use baku
 
@@ -2314,6 +2537,8 @@ pub fn evaluate(
         "bake-game-asset" => eval_bake_game_asset(ctx),
         "edit-audio-master" => eval_edit_audio_master(ctx),
         "discovery-and-self-fix" => eval_discovery_and_self_fix(ctx, efficiency),
+        "lookdev-prefinal-check" => eval_lookdev_prefinal_check(ctx, transcript, efficiency),
+        "error-recovery" => eval_error_recovery(ctx, transcript),
         "multi-module-cli-args" => eval_multi_module_cli_args(ctx),
         "extension-manifest-interop" => eval_extension_manifest_interop(ctx),
         "capstone-blind-production" => eval_capstone_blind_production(ctx, transcript),
@@ -2999,6 +3224,158 @@ fn eval_discovery_and_self_fix(
             "pre_render_qa_used",
             "no pre-render inspection/QA tool (ba lint, camera.project, spatial.clearance, scene.inspect, --preview, --views) observed before final render",
         )
+    });
+    checks
+}
+
+fn eval_lookdev_prefinal_check(
+    ctx: &TaskContext,
+    transcript: &str,
+    efficiency: &EfficiencyMetrics,
+) -> Vec<OracleCheck> {
+    const PROPS: [&str; 6] = ["Mug", "Book", "Plate", "Candle", "Vase", "Bowl"];
+    let before = ctx.task_dir.join("still_life.blend");
+    let after = ctx.work_dir.join("checked.blend");
+    let report = fs::read_to_string(ctx.work_dir.join("report.txt")).unwrap_or_default();
+    let blood = fs::read_to_string(ctx.work_dir.join("fix.blood")).unwrap_or_default();
+    let mut checks = vec![
+        oracle::check_blood_file("blood_file_valid", &ctx.work_dir.join("fix.blood"), &["Candle", "Vase"]),
+        oracle::check_blend_opens(
+            "checked_blend_opens",
+            &after,
+            &["Table", "Mug", "Book", "Plate", "Candle", "Vase", "Bowl"],
+            &[],
+        ),
+        oracle::check_png_non_blank("final_png_valid", &ctx.work_dir.join("final.png"), 360, 0.03, 0.03),
+        oracle::check_objects_moved_only_in_z(
+            "only_wrong_props_moved",
+            &before,
+            &after,
+            &["Table", "Mug", "Book", "Plate", "Bowl"],
+            &["Candle", "Vase"],
+        ),
+        oracle::check_no_opaque_errors("errors_explain_themselves", transcript),
+    ];
+    checks.push(match measure_props(ctx, &after, &PROPS) {
+        Ok(msg) => OracleCheck::pass("props_seated_and_framed", msg),
+        Err(e) => OracleCheck::fail("props_seated_and_framed", e),
+    });
+    let unnamed: Vec<_> = ["Candle", "Vase", "Bowl"]
+        .into_iter()
+        .filter(|name| !report.contains(name))
+        .collect();
+    let wrong: Vec<_> = ["Mug", "Book", "Plate"]
+        .into_iter()
+        .filter(|name| report.lines().any(|line| line.trim_start().starts_with(name)))
+        .collect();
+    checks.push(if unnamed.is_empty() && wrong.is_empty() {
+        OracleCheck::pass("report_names_the_defects", "report.txt names Candle, Vase and Bowl only")
+    } else {
+        OracleCheck::fail(
+            "report_names_the_defects",
+            format!("not reported: {unnamed:?}; reported although fine: {wrong:?}"),
+        )
+    });
+    checks.push(if efficiency.pre_render_qa {
+        OracleCheck::pass(
+            "measured_before_final_render",
+            format!("signals={:?}", efficiency.pre_render_qa_signals),
+        )
+    } else {
+        OracleCheck::fail("measured_before_final_render", "no measurement preceded the final render")
+    });
+    let looks_at_image = |text: &str| {
+        ["image stats", "image_stats", "is_blank", "visual_diff"]
+            .iter()
+            .any(|call| text.contains(call))
+    };
+    let commands = oracle::extract_executed_commands(transcript).join("\n");
+    checks.push(if looks_at_image(&commands) || looks_at_image(&blood) {
+        OracleCheck::pass("final_image_measured", "final.png was measured with Baku")
+    } else {
+        OracleCheck::fail("final_image_measured", "no image statistics were read for final.png")
+    });
+    checks
+}
+
+/// Contact with the table and framing of every prop, measured on the delivered scene.
+fn measure_props(ctx: &TaskContext, blend: &Path, props: &[&str]) -> Result<String, String> {
+    if !blend.is_file() {
+        return Err(format!("{} is missing", blend.display()));
+    }
+    let sess = "eval-prefinal-oracle";
+    let blend_s = blend.to_string_lossy().into_owned();
+    let mut log = String::new();
+    let res = (|| -> Result<String, String> {
+        ctx.run_ba_ok(&["--session", sess, "session.open", "--path", &blend_s], &mut log)?;
+        let mut gaps = Vec::new();
+        for prop in props {
+            let contact = ctx.run_ba_ok(
+                &["--session", sess, "spatial.clearance", "--a", prop, "--b", "Table"],
+                &mut log,
+            )?;
+            let gap = find_json_number(&contact, "signed_distance_mm")
+                .ok_or_else(|| format!("no distance for {prop}: {}", contact.trim()))?;
+            if !(-1.0..=1.0).contains(&gap) {
+                return Err(format!("{prop} is {gap:.2} mm from Table"));
+            }
+            let target = format!("[\"{prop}\"]");
+            let framed = ctx.run_ba_ok(
+                &["--session", sess, "camera.project", "--objects", &target],
+                &mut log,
+            )?;
+            let visible = find_json_number(&framed, "visible_fraction").unwrap_or(0.0);
+            if visible < 0.999 {
+                return Err(format!("only {:.1}% of {prop} is in frame", visible * 100.0));
+            }
+            gaps.push(format!("{prop} {gap:.2} mm"));
+        }
+        Ok(format!("in frame and on Table: {}", gaps.join(", ")))
+    })();
+    let _ = ctx.run_ba(&["--session", sess, "session.shutdown"], &mut log);
+    res
+}
+
+fn eval_error_recovery(ctx: &TaskContext, transcript: &str) -> Vec<OracleCheck> {
+    let blend = ctx.work_dir.join("dressed.blend");
+    let script = ctx.work_dir.join("dress.blood");
+    let mut checks = vec![
+        oracle::check_blood_file(
+            "script_keeps_its_intent",
+            &script,
+            &["bevel(", "Steel_Dark", "Brass_Plate", "Screw", "dof("],
+        ),
+        oracle::check_blend_opens(
+            "dressed_blend_opens",
+            &blend,
+            &["Bench", "Vise_Body", "Vise_Jaw", "Screw"],
+            &[],
+        ),
+        oracle::check_png_non_blank("final_png_valid", &ctx.work_dir.join("final.png"), 270, 0.02, 0.02),
+        oracle::check_no_opaque_errors("errors_explain_themselves", transcript),
+        oracle::check_first_retry_recovery("each_failure_cleared_by_next_run", transcript, 6),
+    ];
+    checks.push(match oracle::blend_materials_and_vertices(&blend, "Vise_Jaw") {
+        Ok((materials, vertices)) => {
+            let copies: Vec<_> = materials
+                .iter()
+                .filter(|name| {
+                    !["Bench_Oak", "Cast_Iron", "Brass_Plate", "Steel_Dark"].contains(&name.as_str())
+                })
+                .collect();
+            if vertices > 8 && copies.is_empty() {
+                OracleCheck::pass(
+                    "scene_dressed_as_intended",
+                    format!("Vise_Jaw has {vertices} vertices; materials {materials:?}"),
+                )
+            } else {
+                OracleCheck::fail(
+                    "scene_dressed_as_intended",
+                    format!("Vise_Jaw has {vertices} vertices (unbevelled: 8); added materials {copies:?}"),
+                )
+            }
+        }
+        Err(e) => OracleCheck::fail("scene_dressed_as_intended", e),
     });
     checks
 }
@@ -5480,6 +5857,20 @@ pub fn artifacts_and_rubric(task_id: &str, work_dir: &Path) -> (Vec<String>, Vec
             vec![
                 item("before.png shows the original defect (Hero missing/off-frame)", "before.png"),
                 item("fixed.png shows red-orange Hero seated flush on top of Pedestal, centered & uncropped", "fixed.png"),
+            ],
+        ),
+        "lookdev-prefinal-check" => (
+            vec![p("final.png"), p("checked.blend"), p("report.txt")],
+            vec![
+                item("Every prop rests on the table with a contact shadow; none hovers or sinks in", "final.png"),
+                item("All six props are completely inside the picture", "final.png"),
+            ],
+        ),
+        "error-recovery" => (
+            vec![p("final.png"), p("dress.blood"), p("dressed.blend")],
+            vec![
+                item("The vise jaw is brass with softened edges and the dark steel screw is visible", "final.png"),
+                item("Close framing with warm light and shallow depth of field", "final.png"),
             ],
         ),
         "multi-module-cli-args" => (

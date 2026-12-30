@@ -19,11 +19,17 @@ pub struct CliError {
 }
 
 impl CliError {
+    /// Text after ` | fix: ` in `message` becomes the hint.
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let (message, fix_hint) = match message.split_once(" | fix: ") {
+            Some((what, fix)) => (what.to_owned(), Some(fix.to_owned())),
+            None => (message, None),
+        };
         Self {
             code,
-            message: message.into(),
-            fix_hint: None,
+            message,
+            fix_hint,
             details: None,
             retryable: None,
             exit: ba_mcp::result::exit_code(code),

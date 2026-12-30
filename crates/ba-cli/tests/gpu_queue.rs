@@ -146,7 +146,7 @@ fn in_process_solves_queue_before_touching_the_gpu() {
         let done = solve.wait_with_output().unwrap();
         let stderr = String::from_utf8_lossy(&done.stderr);
         assert!(
-            done.status.success() || stderr.contains("BA403"),
+            done.status.success() || stderr.contains("wgpu adapter"),
             "{stderr}"
         );
         if done.status.success() {

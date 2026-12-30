@@ -23,7 +23,6 @@ pub(super) fn orient_axis(g: &mut Geometry, axis: Option<&str>) -> Result<()> {
             Ok(())
         }
         Some(other) => Err(diag::unknown(
-            "BA302",
             "axis",
             other,
             &["x", "y", "z"],
@@ -32,21 +31,60 @@ pub(super) fn orient_axis(g: &mut Geometry, axis: Option<&str>) -> Result<()> {
     }
 }
 
+/// Turn `[radius, z]` points around Z.
+pub(crate) fn revolve(
+    mut profile: Vec<[f32; 2]>,
+    segments: usize,
+    closed: bool,
+    flutes: usize,
+    flute_depth: f32,
+) -> Result<Geometry> {
+    ensure!(
+        profile.len() >= 2,
+        "the profile has {} points | fix: pass at least 2 [radius, z] points",
+        profile.len()
+    );
+    for (i, &[r, z]) in profile.iter().enumerate() {
+        ensure!(
+            r >= 0. && r.is_finite() && z.is_finite(),
+            "profile point {i} is [{r}, {z}] | fix: pass a radius of 0 or more and a finite height"
+        );
+    }
+    profile.dedup();
+    if profile.first() == profile.last() {
+        profile.pop();
+    }
+    let mut contour = profile.clone();
+    if !closed {
+        if contour[0][0] > 0. {
+            contour.insert(0, [0., contour[0][1]]);
+        }
+        let last = *contour.last().unwrap();
+        if last[0] > 0. {
+            contour.push([0., last[1]]);
+        }
+    }
+    super::extrude::triangulate(&contour).map_err(|_| {
+        anyhow::anyhow!("the profile crosses itself or encloses no area | fix: list [radius, z] points in order along the outline")
+    })?;
+    lathe(profile, segments, closed, flutes, flute_depth)
+}
+
 fn lathe(mut profile: Vec<[f32; 2]>, n: usize, mut closed: bool, flutes: usize, flute_depth: f32) -> Result<Geometry> {
-    ensure!(profile.len() >= 2, "error[BA305]: revolve needs at least 2 [radius, z] points");
+    ensure!(profile.len() >= 2, "the profile has one distinct point | fix: pass at least 2 [radius, z] points");
     if closed && profile.iter().any(|p| p[0] == 0.) {
         let start = (0..profile.len())
             .find(|&i| profile[i][0] == 0. && profile[(i + 1) % profile.len()][0] > 0.)
-            .context("error[BA305]: include a positive profile radius")?;
+            .context("every profile radius is 0 | fix: give at least one point a radius above 0")?;
         profile.rotate_left(start);
         ensure!(
             profile.last().unwrap()[0] == 0.,
-            "error[BA305]: closed ring touching the axis needs two adjacent poles"
+            "the closed profile touches the axis at one point | fix: give it two neighbouring points with radius 0, or keep every radius above 0"
         );
         closed = false;
     }
     if closed {
-        ensure!(profile.len() >= 3, "error[BA305]: closed revolve ring needs at least 3 distinct points");
+        ensure!(profile.len() >= 3, "the closed profile has fewer than 3 distinct points | fix: pass at least 3");
     } else {
         let first = profile[0];
         let last = *profile.last().unwrap();
@@ -58,12 +96,12 @@ fn lathe(mut profile: Vec<[f32; 2]>, n: usize, mut closed: bool, flutes: usize, 
         }
         ensure!(
             profile.len() >= 3 && profile[1..profile.len() - 1].iter().all(|p| p[0] > 0.),
-            "error[BA305]: keep zero radius only at profile ends"
+            "a point between the profile ends has radius 0 | fix: use radius 0 only for the first and last points"
         );
     }
     ensure!(
         profile.windows(2).all(|w| w[0] != w[1]),
-        "error[BA305]: remove duplicate adjacent profile points"
+        "two neighbouring profile points are the same | fix: remove one of them"
     );
     let rings = profile.len() - usize::from(!closed);
     let max_r = profile.iter().map(|p| p[0]).fold(0.0f32, f32::max);
@@ -158,9 +196,9 @@ fn rounded_rect_ring(w: f32, d: f32, r: f32, corner_segs: usize) -> Vec<[f32; 2]
 
 fn skin_rings_closed(rings: &[Vec<[f32; 3]>]) -> Result<Geometry> {
     let m = rings.len();
-    ensure!(m >= 2, "error[BA305]: need at least 2 rings");
+    ensure!(m >= 2, "need at least 2 rings");
     let n = rings[0].len();
-    ensure!(n >= 3 && rings.iter().all(|r| r.len() == n), "error[BA305]: mismatched ring lengths");
+    ensure!(n >= 3 && rings.iter().all(|r| r.len() == n), "mismatched ring lengths");
     let v_cnt = m.checked_add(2).and_then(|x| x.checked_mul(n)).and_then(|x| x.checked_add(2)).context("rbox vertex count overflow")?;
     let t_cnt = (m + 2).checked_mul(n).and_then(|x| x.checked_mul(2)).context("rbox triangle count overflow")?;
     check_size(v_cnt, t_cnt)?;
@@ -259,7 +297,7 @@ fn rbox(w: f32, d: f32, h: f32, r_val: &Value, segs: usize) -> Result<Geometry> 
     };
     ensure!(
         r_xy >= 0. && r_top >= 0. && r_bot >= 0.,
-        "error[BA302]: rbox radii must be nonnegative"
+        "rbox radii must be nonnegative"
     );
     if r_xy == 0. && r_top == 0. && r_bot == 0. {
         let mut g = crate::unit_cube();
@@ -273,12 +311,12 @@ fn rbox(w: f32, d: f32, h: f32, r_val: &Value, segs: usize) -> Result<Geometry> 
     let max_xy = w.min(d) * 0.495;
     if r_xy > max_xy {
         if r_val.is_object() && d < w * 0.3 && r_xy <= w.min(h) * 0.48 {
-            return Err(diag::err("BA304", format!("rbox xy radius {r_xy} exceeds half shortest horizontal side ({max_xy:.4})"), Some(&r_xy.to_string()), "for a thin front-facing upright panel use { xz: r } (or { yz: r } for side-facing)", Some(&format!("rbox({w}, {d}, {h}, {{ xz: {r_xy} }})"))));
+            return Err(diag::err(format!("rbox xy radius {r_xy} exceeds half shortest horizontal side ({max_xy:.4})"), Some(&r_xy.to_string()), "for a thin front-facing upright panel use { xz: r } (or { yz: r } for side-facing)", Some(&format!("rbox({w}, {d}, {h}, {{ xz: {r_xy} }})"))));
         }
         let safe = (max_xy * 0.92).max(1e-5);
-        return Err(diag::err("BA304", format!("rbox radius {r_xy} exceeds half shortest horizontal side ({max_xy:.4})"), Some(&r_xy.to_string()), format!("radius must be <= {max_xy:.4} (for upright panels pass {{ xz: r }} or {{ yz: r }})"), Some(&format!("rbox({w}, {d}, {h}, {safe:.5})"))));
+        return Err(diag::err(format!("rbox radius {r_xy} exceeds half shortest horizontal side ({max_xy:.4})"), Some(&r_xy.to_string()), format!("radius must be <= {max_xy:.4} (for upright panels pass {{ xz: r }} or {{ yz: r }})"), Some(&format!("rbox({w}, {d}, {h}, {safe:.5})"))));
     }
-    ensure!(r_top + r_bot < h * 0.99, "error[BA304]: rbox top+bottom radii ({:.4}) exceed height ({h:.4})", r_top + r_bot);
+    ensure!(r_top + r_bot < h * 0.99, "rbox top+bottom radii ({:.4}) exceed height ({h:.4})", r_top + r_bot);
     // Exact constant-radius octant cube when all three match.
     if (r_xy - r_top).abs() < 1e-6 && (r_xy - r_bot).abs() < 1e-6 {
         let mut g = crate::unit_cube();
@@ -439,7 +477,7 @@ fn gear(teeth: usize, module: f32, h: f32, bore: f32) -> Result<Geometry> {
     let r_pitch = module * teeth as f32 * 0.5;
     let r_add = r_pitch + module;
     let r_ded = (r_pitch - 1.25 * module).max(module * 0.5);
-    ensure!(bore < r_ded * 0.9, "error[BA302]: gear bore ({bore}) must be smaller than root radius ({r_ded:.4})");
+    ensure!(bore < r_ded * 0.9, "gear bore ({bore}) must be smaller than root radius ({r_ded:.4})");
     let mut outer = Vec::with_capacity(teeth * 4);
     for i in 0..teeth {
         let base = TAU * i as f32 / teeth as f32;
@@ -467,7 +505,7 @@ fn gear(teeth: usize, module: f32, h: f32, bore: f32) -> Result<Geometry> {
 fn strut(a: Vec3, b: Vec3, r: f32, segs: usize) -> Result<Geometry> {
     let diff = b - a;
     let len = diff.length();
-    ensure!(len > 1e-6, "error[BA302]: strut endpoints must be distinct");
+    ensure!(len > 1e-6, "strut endpoints must be distinct");
     let mut g = lathe(vec![[r, -len * 0.5], [r, len * 0.5]], segs, false, 0, 0.)?;
     let dir = diff / len;
     let q = Quat::from_rotation_arc(Vec3::Z, dir);
@@ -503,18 +541,18 @@ fn wedge(w: f32, d: f32, h: f32) -> Result<Geometry> {
 }
 
 fn sheet(grid_val: &Value, thickness: f32, wrap_u: bool) -> Result<Geometry> {
-    let rows = grid_val.as_array().context("error[BA305]: sheet expects a 2D array of [x,y,z] points")?;
+    let rows = grid_val.as_array().context("sheet expects a 2D array of [x,y,z] points")?;
     let m = rows.len();
-    ensure!(m >= 2, "error[BA305]: sheet needs at least 2 rows");
+    ensure!(m >= 2, "sheet needs at least 2 rows");
     let mut pts = Vec::with_capacity(m);
     let mut n = 0usize;
     for (ri, row) in rows.iter().enumerate() {
-        let cols = row.as_array().with_context(|| format!("error[BA305]: sheet row {ri} must be an array"))?;
+        let cols = row.as_array().with_context(|| format!("sheet row {ri} must be an array"))?;
         if ri == 0 {
             n = cols.len();
-            ensure!(n >= 2 + usize::from(wrap_u), "error[BA305]: sheet needs at least 2 columns");
+            ensure!(n >= 2 + usize::from(wrap_u), "sheet needs at least 2 columns");
         } else {
-            ensure!(cols.len() == n, "error[BA305]: sheet row {ri} has mismatched column count");
+            ensure!(cols.len() == n, "sheet row {ri} has mismatched column count");
         }
         let mut r = Vec::with_capacity(n);
         for c in cols {
@@ -634,7 +672,7 @@ pub fn build(kind: &str, a: &[Value], o: &Value) -> Result<Geometry> {
         "capsule" => {
             let r = positive(&a[0], "radius")?;
             let h = positive(&a[1], "height")?;
-            ensure!(h >= r * 2. - 1e-6, "error[BA302]: capsule height ({h}) must be >= 2 * radius ({})", r * 2.);
+            ensure!(h >= r * 2. - 1e-6, "capsule height ({h}) must be >= 2 * radius ({})", r * 2.);
             let half_cyl = (h * 0.5 - r).max(0.);
             let cap_rings = (rings / 2).max(4);
             let mut profile = Vec::with_capacity(cap_rings * 2 + 2);
@@ -702,7 +740,7 @@ pub fn build(kind: &str, a: &[Value], o: &Value) -> Result<Geometry> {
         "torus" => {
             let major = positive(&a[0], "major radius")?;
             let minor = positive(&a[1], "minor radius")?;
-            ensure!(major > minor, "error[BA302]: torus major radius ({major}) must exceed minor radius ({minor})");
+            ensure!(major > minor, "torus major radius ({major}) must exceed minor radius ({minor})");
             let profile = (0..rings)
                 .map(|i| {
                     let (s, c) = (TAU * i as f32 / rings as f32).sin_cos();
@@ -717,7 +755,7 @@ pub fn build(kind: &str, a: &[Value], o: &Value) -> Result<Geometry> {
             let ro = positive(&a[0], "outer radius")?;
             let ri = positive(&a[1], "inner radius")?;
             let z = positive(&a[2], "height")? * 0.5;
-            ensure!(ro > ri, "error[BA302]: pipe outer radius ({ro}) must exceed inner radius ({ri})");
+            ensure!(ro > ri, "pipe outer radius ({ro}) must exceed inner radius ({ri})");
             let mut g = lathe(vec![[ro, -z], [ro, z], [ri, z], [ri, -z]], n, true, 0, 0.)?;
             orient_axis(&mut g, o.get("axis").and_then(Value::as_str))?;
             Ok(g)
@@ -735,14 +773,13 @@ pub fn build(kind: &str, a: &[Value], o: &Value) -> Result<Geometry> {
             let r0 = num(&a[0], "bottom radius")?;
             let r1 = num(&a[1], "top radius")?;
             let z = positive(&a[2], "height")? * 0.5;
-            ensure!(r0 >= 0. && r1 >= 0. && r0 + r1 > 0., "error[BA302]: cone radii must be nonnegative with at least one positive");
+            ensure!(r0 >= 0. && r1 >= 0. && r0 + r1 > 0., "cone radii must be nonnegative with at least one positive");
             let mut g = lathe(vec![[r0, -z], [r1, z]], n, false, 0, 0.)?;
             orient_axis(&mut g, o.get("axis").and_then(Value::as_str))?;
             Ok(g)
         }
         "revolve" => {
-            let pts = a[0].as_array().context("error[BA305]: revolve expects [[radius, z], ...]")?;
-            ensure!(pts.len() >= 2, "error[BA305]: provide at least 2 [radius, z] profile points");
+            let pts = a[0].as_array().context("revolve expects [[radius, z], ...]")?;
             let mut profile = Vec::with_capacity(pts.len());
             for p in pts {
                 let (r, z) = if let Some(arr) = p.as_array().filter(|v| v.len() == 2) {
@@ -750,32 +787,17 @@ pub fn build(kind: &str, a: &[Value], o: &Value) -> Result<Geometry> {
                 } else if let Some(obj) = p.as_object() {
                     (num(&obj["r"], "r")?, num(&obj["z"], "z")?)
                 } else {
-                    anyhow::bail!("error[BA305]: revolve points must be [radius, z] or {{ r, z }}");
+                    anyhow::bail!("revolve points must be [radius, z] or {{ r, z }}");
                 };
-                ensure!(r >= 0., "error[BA302]: revolve radius must be nonnegative");
                 profile.push([r, z]);
             }
             let closed = o.get("closed").and_then(Value::as_bool).unwrap_or_else(|| profile.first() == profile.last());
-            if profile.first() == profile.last() {
-                profile.pop();
-            }
             let flutes = count(&o["flutes"], 0, 0, usize::MAX, "flutes")?;
             let flute_depth = o.get("fluteDepth").map(|v| num(v, "fluteDepth")).transpose()?.unwrap_or(0.);
-            let mut contour = profile.clone();
-            if !closed {
-                if contour[0][0] > 0. {
-                    contour.insert(0, [0., contour[0][1]]);
-                }
-                let last = *contour.last().unwrap();
-                if last[0] > 0. {
-                    contour.push([0., last[1]]);
-                }
-            }
-            super::extrude::triangulate(&contour).context("error[BA305]: revolve profile must be simple and nonzero-area")?;
-            lathe(profile, n, closed, flutes, flute_depth)
+            revolve(profile, n, closed, flutes, flute_depth)
         }
         "text3d" => {
-            let text = a[0].as_str().context("error[BA302]: text3d expects a string")?;
+            let text = a[0].as_str().context("text3d expects a string")?;
             let size = o.get("size").map(|v| positive(v, "size")).transpose()?.unwrap_or(0.1);
             let depth = o.get("depth").map(|v| positive(v, "depth")).transpose()?.unwrap_or(0.02);
             let align = o.get("align").and_then(Value::as_str).unwrap_or("center").to_ascii_uppercase();
@@ -788,7 +810,7 @@ pub fn build(kind: &str, a: &[Value], o: &Value) -> Result<Geometry> {
             });
             let mut g = crate::text::geometry(&fields)?;
             if g.positions.is_empty() {
-                anyhow::bail!("error[BA305]: text3d produced empty geometry for '{text}'");
+                anyhow::bail!("text3d produced empty geometry for '{text}'");
             }
             let (lo, hi) = super::bounds(&g);
             let mid = (lo + hi) * 0.5;
@@ -800,6 +822,6 @@ pub fn build(kind: &str, a: &[Value], o: &Value) -> Result<Geometry> {
             orient(&mut g);
             Ok(g)
         }
-        other => Err(diag::unknown("BA301", "solid", other, &["box","rbox","cyl","cone","sphere","icosphere","capsule","dome","wedge","torus","pipe","polygon","plane","cushion","gear","text3d","strut","revolve","sheet"], |h| format!("{h}(...)"))),
+        other => Err(diag::unknown("solid", other, &["box","rbox","cyl","cone","sphere","icosphere","capsule","dome","wedge","torus","pipe","polygon","plane","cushion","gear","text3d","strut","revolve","sheet"], |h| format!("{h}(...)"))),
     }
 }

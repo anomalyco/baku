@@ -1415,9 +1415,15 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
         runtime_err["error"]["details"]["rolled_back"], true,
         "{label}: runtime failure did not report atomic rollback: {runtime_err}"
     );
-    assert_eq!(
-        runtime_err["error"]["details"]["trapped"], false,
+    assert!(
+        runtime_err["error"]["details"].get("trapped").is_none(),
         "{label}: failed operation should not be a trap: {runtime_err}"
+    );
+    assert!(
+        runtime_err["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Missing_Trigger_Object_42") && m.contains("\"AnchorBox\"")),
+        "{label}: failure must name the missing object and those that exist: {runtime_err}"
     );
     check_unchanged(&detail0, "runtime failed op");
 

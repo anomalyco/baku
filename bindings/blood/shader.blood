@@ -39,13 +39,17 @@ pub fn ShaderNode.image(n: ShaderNode, path: str) -> ShaderNode needs { Baku } f
     n
 }
 pub fn ShaderNode.ramp(n: ShaderNode, pos: [f32], rgba: [f32]) -> ShaderNode needs { Baku } fails { BaError } {
-    if pos.len == 0 || rgba.len != pos.len * 4 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    if pos.len == 0 { fail rejected(BA_INVALID_ARGUMENT, "color ramp has no stops | fix: pass one or more positions from 0 to 1") }
+    counted("rgba", rgba.len, pos.len * 4, "r, g, b, a for each of the ${pos.len} stops")?
     expect_ok(Baku.shader_ramp(n.mat.scene.handle,n.mat.id,n.id,pos,rgba,std.ffi.CSize.from_u64(pos.len)))?
     n
 }
+priv fn same_material(to: Mat, from: Mat) needs { Baku } fails { BaError } {
+    if to.id != from.id { fail rejected(BA_INVALID_HANDLE, "the source node belongs to another material's graph | fix: create the node in the graph it feeds") }
+}
 pub fn ShaderNode.input(n: ShaderNode, inlet: str, src: ShaderNode, outlet: str) -> ShaderNode needs { Baku } fails { BaError } {
     same(n.mat.scene,src.mat.scene)?
-    if n.mat.id != src.mat.id { fail BaError { status: BA_INVALID_HANDLE } }
+    same_material(n.mat, src.mat)?
     provide { std.mem.Arena } {
         expect_ok(Baku.shader_link(n.mat.scene.handle,n.mat.id,src.id,cstr(outlet)?,n.id,cstr(inlet)?))?
     }
@@ -53,7 +57,7 @@ pub fn ShaderNode.input(n: ShaderNode, inlet: str, src: ShaderNode, outlet: str)
 }
 pub fn MatGraph.output(g: MatGraph, slot: str, src: ShaderNode, outlet: str) -> MatGraph needs { Baku } fails { BaError } {
     same(g.mat.scene,src.mat.scene)?
-    if g.mat.id != src.mat.id { fail BaError { status: BA_INVALID_HANDLE } }
+    same_material(g.mat, src.mat)?
     provide { std.mem.Arena } {
         expect_ok(Baku.shader_output(g.mat.scene.handle,g.mat.id,cstr(slot)?,src.id,cstr(outlet)?))?
     }
@@ -120,7 +124,7 @@ pub fn MatGraph.gabor(g: MatGraph, scale: f32, frequency: f32) -> ShaderNode nee
 }
 
 pub fn MatGraph.color_ramp(g: MatGraph, stops: [RampStop]) -> ShaderNode needs { Baku } fails { BaError } {
-    if stops.len == 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    if stops.len == 0u64 { fail rejected(BA_INVALID_ARGUMENT, "color ramp has no stops | fix: pass one or more `RampStop` values") }
     let pos: Vec<f32> = []
     let rgba: Vec<f32> = []
     for st in stops {

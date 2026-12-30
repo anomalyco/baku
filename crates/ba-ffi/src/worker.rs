@@ -226,7 +226,7 @@ pub(super) fn png(
 ) -> Result {
     use crate::{engine, invalid, io};
     if !matches!(device, "CPU" | "METAL" | "OPTIX" | "CUDA" | "HIP" | "ONEAPI") {
-        return Err(invalid("invalid device"));
+        return Err(invalid(&format!("the render worker has no device \"{device}\"")));
     }
     let descriptor = dir.join("scene.bsg");
     let arena = dir.join("scene.bin");
@@ -516,7 +516,9 @@ pub(crate) fn normalize_device(raw: &str) -> Result<String> {
     match up.as_str() {
         "CPU" | "OPTIX" | "METAL" | "CUDA" | "HIP" | "ONEAPI" => return Ok(up),
         "GPU" | "AUTO" => {}
-        _ => return Err(crate::invalid("invalid device")),
+        _ => return Err(crate::invalid(&format!(
+            "device \"{raw}\" does not exist | fix: pass \"CPU\", \"GPU\", \"AUTO\", \"OPTIX\", \"CUDA\", \"HIP\", \"METAL\" or \"ONEAPI\""
+        ))),
     }
     if std::env::var("BAKU_GPU").as_deref() == Ok("0") {
         return Ok("CPU".to_owned());

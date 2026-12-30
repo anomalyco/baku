@@ -918,7 +918,7 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "Usage: ba commands [--full] [--json] [--category NAME]\n\nList each category with its commands; --full adds every summary (or every spec with --json).\n"
         }
         "describe" => {
-            "Usage: ba describe <command> [--full] [--json]\n       ba describe --errors [--json]\n\nPrint a command's signature (parameters with types, units and defaults, result keys)\nand one example; --full adds the full description, parameter texts, result schema and\nevery example. --errors lists every error code with its meaning, fix and retryability.\n"
+            "Usage: ba describe <command> [--full] [--json]\n\nPrint a command's signature (parameters with types, units and defaults, result keys)\nand one example; --full adds the full description, parameter texts, result schema and\nevery example.\n"
         }
         "search" => {
             "Usage: ba search <term> [--json]\n\nFind commands whose name, summary or description matches.\n"

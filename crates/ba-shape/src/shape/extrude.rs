@@ -41,7 +41,7 @@ fn check_segments(segments: &mut [(usize, usize, DVec2, DVec2)]) -> Result<()> {
             if u != y && v != x {
                 ensure!(
                     !intersects(a, b, c, d),
-                    "use simple contours without touching or crossing edges"
+                    "the profile outline touches or crosses itself | fix: list the points in order around the outline"
                 );
             }
         }
@@ -57,7 +57,7 @@ fn nesting(rings: &[Vec<[f32; 2]>]) -> Result<Vec<Option<usize>>> {
     for ring in rings {
         ensure!(
             ring.len() >= 3,
-            "reduce width to keep each contour nondegenerate"
+            "the bevel is too wide for this outline | fix: use a smaller width"
         );
         let start = segments.len();
         for (i, (a, b)) in edges(ring).enumerate() {
@@ -74,7 +74,7 @@ fn nesting(rings: &[Vec<[f32; 2]>]) -> Result<Vec<Option<usize>>> {
             areas[i].is_finite()
                 && areas[i] != 0.
                 && (areas[i] > 0.) == parent.is_none_or(|j| areas[j] < 0.),
-            "reduce width to prevent overlapping islands or holes"
+            "the bevel is so wide that parts of the outline overlap | fix: use a smaller width"
         );
         parents.push(parent);
     }
@@ -86,27 +86,27 @@ fn caps(rings: &[&[[f32; 2]]]) -> Result<Vec<[u32; 3]>> {
     let mut segments = Vec::new();
     let mut base: usize = 0;
     for (i, &p) in rings.iter().enumerate() {
-        ensure!(p.len() >= 3, "use 3 or more points per contour");
+        ensure!(p.len() >= 3, "the profile has {} points | fix: pass 3 or more", p.len());
         let _ = base.checked_add(p.len()).and_then(|t| u32::try_from(t).ok()).context("contour point count overflow")?;
         let signed = area(p);
         ensure!(
             signed.is_finite() && signed != 0.,
-            "use a nonzero-area profile with distinct points"
+            "the profile encloses no area | fix: pass 3 or more distinct points that are not in one line"
         );
         for (j, (a, b)) in edges(p).enumerate() {
-            ensure!(a != b, "remove repeated adjacent profile points");
+            ensure!(a != b, "two neighbouring profile points are the same | fix: remove one of them");
             let e = (base + j, base + (j + 1) % p.len(), a, b);
             segments.push(e);
         }
         if i > 0 {
             ensure!(
                 contains(rings[0], p[0]),
-                "keep holes inside the outer contour"
+                "a hole reaches outside the outline | fix: keep every hole inside it"
             );
             for other in &rings[1..i] {
                 ensure!(
                     !contains(other, p[0]) && !contains(p, other[0]),
-                    "use disjoint holes"
+                    "two holes overlap | fix: keep the holes apart"
                 );
             }
         }
@@ -128,7 +128,7 @@ fn caps(rings: &[&[[f32; 2]]]) -> Result<Vec<[u32; 3]>> {
     let tris = triangulate_idx(&contours, 0., false);
     ensure!(
         tris.len() == base + 2 * rings.len() - 4,
-        "remove collinear points or overlapping edges"
+        "the profile has points in one line or overlapping edges | fix: remove the extra points"
     );
     Ok(tris
         .into_iter()
@@ -220,7 +220,7 @@ pub(super) fn vertical(g: &Geometry, width: f32, segs: usize) -> Result<Geometry
     };
     ensure!(
         crate::topology::inspect(&input)?["watertight"] == true,
-        "round closed prisms; cap the path or use solidify before beveling"
+        "the mesh is open, so its edges cannot be rounded | fix: close it, or call .solidify(...) before .bevel(...)"
     );
     drop(input);
     for face in &g.indices {
@@ -291,7 +291,7 @@ pub(super) fn vertical(g: &Geometry, width: f32, segs: usize) -> Result<Geometry
             if w >= limit {
                 let safe = super::edges::format_strictly_below(limit);
                 anyhow::bail!(
-                    "use a width smaller than half the neighboring edge length (requested width {width}, max safe width {safe})"
+                    "the bevel width {width} is wider than half a neighbouring edge (max safe width {safe}) | fix: pass at most {safe}"
                 );
             }
             changed = true;
@@ -312,7 +312,7 @@ pub(super) fn vertical(g: &Geometry, width: f32, segs: usize) -> Result<Geometry
     let parents = nesting(&rings)?;
     ensure!(
         parents == nesting(&original)?,
-        "reduce width to preserve island and hole clearance"
+        "the bevel closes the gap between parts of the outline | fix: use a smaller width"
     );
     let mut islands = std::collections::BTreeMap::new();
     let mut holes = Vec::new();

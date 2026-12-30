@@ -891,7 +891,9 @@ pub unsafe extern "C" fn ba_scene_get_frame(scene: u64, out_frame: *mut i32) -> 
 pub extern "C" fn ba_scene_set_frame_range(scene: u64, start: i32, end: i32) -> BaStatus {
     crate::boundary(|| {
         if start < 0 || end < start {
-            return Err(invalid("invalid frame range"));
+            return Err(invalid(&format!(
+                "the frame range is {start} to {end} | fix: pass a first frame of 0 or more, then a last frame at or after it"
+            )));
         }
         if super::is_engine_scene(scene) {
             return super::with_engine(scene, |ctx| {
@@ -909,10 +911,10 @@ pub extern "C" fn ba_scene_set_frame_range(scene: u64, start: i32, end: i32) -> 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_scene_set_fps(scene: u64, fps: u32, fps_base: f32) -> BaStatus {
     crate::boundary(|| {
-        super::check_finite(fps_base, "fps_base")?;
-        if fps == 0 || fps_base <= 0.0 {
-            return Err(invalid("fps and fps_base must be positive"));
+        if fps == 0 {
+            return Err(invalid("the frame rate is 0 | fix: pass 1 or more frames per second, such as 24"));
         }
+        crate::above_zero("fps_base", fps_base)?;
         if super::is_engine_scene(scene) {
             return super::with_engine(scene, |ctx| super::scene_ops::set_fps(ctx, fps, fps_base));
         }

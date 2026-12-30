@@ -177,10 +177,9 @@ pub(crate) fn set_frame_range(ctx: &mut EngineCtx<'_>, start: i32, end: i32) -> 
 
 pub(crate) fn set_fps(ctx: &mut EngineCtx<'_>, fps: u32, fps_base: f32) -> Result {
     let scene = dom(ctx.engine.active_scene())?;
-    let fps = i32::try_from(fps).map_err(|_| invalid("invalid frame rate"))?;
-    if !fps_base.is_finite() {
-        return Err(invalid("invalid frame rate base"));
-    }
+    let fps = i32::try_from(fps).map_err(|_| {
+        invalid(&format!("the frame rate is {fps} | fix: pass a rate such as 24"))
+    })?;
     dom(ctx.engine.set_i32(scene, "render.fps", fps))?;
     dom(ctx
         .engine
@@ -194,8 +193,15 @@ pub(crate) fn find_object(ctx: &mut EngineCtx<'_>, name: &str) -> Result<u32> {
         let frame = ctx.engine.frame().max(0) as u32;
         super::overlay::materialize_overlay_to_engine(ctx.engine, ctx.overlay, frame)?;
     }
-    let object = dom(ctx.engine.find(Kind::Object, name))?;
-    Ok(ctx.intern_object(object))
+    match ctx.engine.find(Kind::Object, name) {
+        Ok(object) => Ok(ctx.intern_object(object)),
+        Err(error) if error.code == ba_core::dom::BA_ERR_NOT_FOUND => {
+            let objects = ctx.engine.items(Kind::Object);
+            let names: Vec<_> = objects.iter().map(|&object| ctx.object_name_str(object)).collect();
+            Err(crate::unknown_name("object", name, &names))
+        }
+        Err(error) => Err(shim_err(error)),
+    }
 }
 
 pub(crate) fn find_mesh(ctx: &mut EngineCtx<'_>, name: &str) -> Result<u32> {
@@ -206,7 +212,7 @@ pub(crate) fn find_mesh(ctx: &mut EngineCtx<'_>, name: &str) -> Result<u32> {
     let id = find_object(ctx, name)?;
     let object = ctx.resolve_object(id)?;
     if object_kind_code(ctx.engine, object) != BA_OBJ_MESH {
-        return Err(invalid("object is not a mesh"));
+        return Err(invalid(&format!("'{name}' is not a mesh, which this call needs | fix: pass the name of a mesh object")));
     }
     Ok(id)
 }
@@ -331,7 +337,7 @@ pub(crate) fn cameras(ctx: &mut EngineCtx<'_>) -> Result<Vec<u32>> {
 
 pub(crate) fn save_blend(ctx: &mut EngineCtx<'_>, path: &str) -> Result {
     if path.is_empty() {
-        return Err(invalid("save path must not be empty"));
+        return Err(invalid("the save path is empty | fix: pass a file name ending in .blend"));
     }
     if ctx.overlay.has_liquids() {
         let frame = ctx.engine.frame().max(0) as u32;
@@ -416,7 +422,7 @@ pub(crate) fn lint(ctx: &mut EngineCtx<'_>) -> Result {
         )
     });
     if !has_content {
-        return Err(invalid("empty scene"));
+        return Err(invalid("the scene has nothing to render | fix: add an object first"));
     }
     let snapshot = ctx.snapshot_for_render(None)?;
     crate::scene::encode_snapshot(&snapshot).map_err(crate::engine)?;
@@ -629,7 +635,7 @@ fn apply_sky(ctx: &mut EngineCtx<'_>, sky: BaWorldSky) -> Result {
 
 pub(crate) fn world_sky_color(ctx: &mut EngineCtx<'_>, r: f32, g: f32, b: f32) -> Result {
     if !nonnegative([r, g, b]) {
-        return Err(invalid("invalid sky radiance"));
+        return Err(invalid(&format!("sky color is [{r}, {g}, {b}] | fix: pass three numbers of 0 or more")));
     }
     let world = ensure_world(ctx)?;
     let (_tree, _background, background_color, background_strength) =
@@ -651,7 +657,7 @@ pub(crate) fn world_atmosphere(
     strength: f32,
 ) -> Result {
     if !elevation.is_finite() || !rotation.is_finite() || !nonnegative([aerosol, strength]) {
-        return Err(invalid("invalid sky parameters"));
+        return Err(invalid(&format!("atmosphere got elevation {elevation}, rotation {rotation}, aerosol {aerosol} and strength {strength} | fix: pass finite angles in radians, and an aerosol and strength of 0 or more")));
     }
     apply_sky(
         ctx,
@@ -687,7 +693,7 @@ pub(crate) fn world_sky(ctx: &mut EngineCtx<'_>, cfg: &BaWorldSky) -> Result {
         ])
         || sky.sun_disc > 1
     {
-        return Err(invalid("invalid world sky parameters"));
+        return Err(invalid("a world sky setting is negative or not finite | fix: pass finite angles, and densities, sun values and strength of 0 or more"));
     }
     apply_sky(ctx, sky)?;
     ctx.mark_edited();
@@ -931,7 +937,7 @@ pub(crate) fn world_fog(ctx: &mut EngineCtx<'_>, cfg: &BaWorldFog) -> Result {
         || !nonnegative(fog.emission_color)
         || !(-1.0..=1.0).contains(&fog.anisotropy)
     {
-        return Err(invalid("invalid world fog parameters"));
+        return Err(invalid("a world fog setting is out of range | fix: keep density, emission_strength, start_m, falloff_m and colors at 0 or more, and anisotropy from -1 to 1"));
     }
     let world = ensure_world(ctx)?;
     apply_world_fog(ctx, world, fog)?;
@@ -965,9 +971,9 @@ pub(crate) fn world_hdri(
     tint: [f32; 3],
 ) -> Result {
     if path.is_empty() || !rotation.is_finite() || !nonnegative([strength]) || !nonnegative(tint) {
-        return Err(invalid("invalid HDRI parameters"));
+        return Err(invalid(&format!("HDRI got path '{path}', strength {strength}, rotation {rotation} and tint {tint:?} | fix: pass an image path, a strength and tint of 0 or more and a finite rotation")));
     }
-    let bytes = std::fs::read(path).map_err(crate::io)?;
+    let bytes = std::fs::read(path).map_err(crate::io_at(path))?;
     let image = dom(ctx
         .engine
         .create_packed_image(&hdri_image_name(path), path, &bytes))?;

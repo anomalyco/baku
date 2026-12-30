@@ -514,7 +514,7 @@ pub fn discover_binary(requested: &Path) -> Result<PathBuf> {
 
 fn validate_shape(width: u32, height: u32, samples: &[u32]) -> Result<()> {
     if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
-        bail!("live dimensions must be 1..={MAX_DIMENSION}, got {width}x{height}");
+        bail!("the render size is {width} x {height} pixels | fix: set width and height from 1 to {MAX_DIMENSION}");
     }
     let pixels = u64::from(width) * u64::from(height);
     if pixels > i32::MAX as u64 {

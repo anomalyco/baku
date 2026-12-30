@@ -39,11 +39,10 @@ fn every_command_the_guide_names_exists() {
     );
 }
 
-/// The guide's generated parts come from the registry and ba-protocol, not from the page:
-/// every placeholder is filled, and the exit statuses and key-command signatures are the ones
-/// the code defines.
+/// The guide's generated parts come from the registry, not from the page: every placeholder is
+/// filled, and the key-command signatures are the ones the code defines.
 #[test]
-fn the_guide_generates_its_signatures_exit_codes_and_groups() {
+fn the_guide_generates_its_signatures_and_groups() {
     let registry = SpecRegistry::load_all();
     let text = guide();
     let lines: Vec<_> = text
@@ -53,18 +52,6 @@ fn the_guide_generates_its_signatures_exit_codes_and_groups() {
         .lines()
         .map(str::trim)
         .collect();
-    let codes = lines
-        .iter()
-        .find_map(|l| l.strip_prefix("Exit statuses: "))
-        .unwrap();
-    let codes: Vec<_> = codes
-        .split(", ")
-        .map(|row| {
-            let (number, meaning) = row.split_once(' ').unwrap();
-            (number.parse::<i32>().unwrap(), meaning)
-        })
-        .collect();
-    assert_eq!(codes.as_slice(), ba_protocol::error::EXIT_CODES);
     let mut groups = std::collections::BTreeMap::new();
     let categories = registry.by_category();
     for line in &lines {

@@ -340,51 +340,46 @@ pub fn cli_program_run_rpc(globals: &Globals, req_kv: &[(String, String)]) -> i3
                 }
             }
             "target" if !v.is_empty() => opts.targets.push(v.clone()),
-            "steps" if !v.trim().is_empty() => match v.trim().parse::<u32>() {
-                Ok(n) if n > 0 => opts.steps = n,
-                _ => return fail_parse("error[BA404]: --steps expects a positive integer".into()),
+            "steps" if !v.trim().is_empty() => match run_cmd::positive("--steps", v) {
+                Ok(n) => opts.steps = n,
+                Err(e) => return fail_parse(format!("{e:#}")),
             },
-            "columns" if !v.trim().is_empty() => match v.trim().parse::<u32>() {
+            "columns" if !v.trim().is_empty() => match run_cmd::whole("--columns", v) {
                 Ok(n) => opts.columns = n,
-                Err(_) => {
-                    return fail_parse("error[BA404]: --columns expects a positive integer".into());
-                }
+                Err(e) => return fail_parse(format!("{e:#}")),
             },
             "size" if !v.trim().is_empty() => match run_cmd::parse_size(v.trim()) {
                 Ok(wh) => opts.size = Some(wh),
                 Err(e) => return fail_parse(format!("{e:#}")),
             },
-            "width" if !v.trim().is_empty() => match v.trim().parse::<u32>() {
-                Ok(n) if n > 0 => width = Some(n),
-                _ => return fail_parse("error[BA404]: invalid width".into()),
+            "width" if !v.trim().is_empty() => match run_cmd::positive("--width", v) {
+                Ok(n) => width = Some(n),
+                Err(e) => return fail_parse(format!("{e:#}")),
             },
-            "height" if !v.trim().is_empty() => match v.trim().parse::<u32>() {
-                Ok(n) if n > 0 => height = Some(n),
-                _ => return fail_parse("error[BA404]: invalid height".into()),
+            "height" if !v.trim().is_empty() => match run_cmd::positive("--height", v) {
+                Ok(n) => height = Some(n),
+                Err(e) => return fail_parse(format!("{e:#}")),
             },
-            "samples" | "spp" if !v.trim().is_empty() => match v.trim().parse::<u32>() {
+            "samples" | "spp" if !v.trim().is_empty() => match run_cmd::whole("--spp", v) {
                 Ok(n) => opts.spp = Some(n),
-                Err(_) => return fail_parse("error[BA404]: --spp expects an integer".into()),
+                Err(e) => return fail_parse(format!("{e:#}")),
             },
-            "device" if !v.trim().is_empty() => {
-                let d = v.trim().to_ascii_uppercase();
-                if !matches!(d.as_str(), "CPU" | "GPU" | "AUTO" | "OPTIX" | "METAL") {
-                    return fail_parse(
-                        "error[BA404]: --device expects CPU, GPU, AUTO, OPTIX, or METAL".into(),
-                    );
+            "device" if !v.trim().is_empty() => match run_cmd::parse_device(v) {
+                Ok(d) => {
+                    opts.device = d;
+                    opts.device_explicit = true;
                 }
-                opts.device = d;
-                opts.device_explicit = true;
-            }
+                Err(e) => return fail_parse(format!("{e:#}")),
+            },
             "denoise" => {
                 opts.denoise = parse_bool(v);
                 has_denoise = true;
             }
             "out" | "out_glb" if !v.is_empty() => opts.out_glb = Some(PathBuf::from(v)),
             "save" | "save_blend" if !v.is_empty() => opts.save_blend = Some(PathBuf::from(v)),
-            "frames" if !v.trim().is_empty() => match v.trim().parse::<u32>() {
+            "frames" if !v.trim().is_empty() => match run_cmd::whole("--frames", v) {
                 Ok(n) => opts.frames = Some(n),
-                Err(_) => return fail_parse("error[BA404]: --frames expects an integer".into()),
+                Err(e) => return fail_parse(format!("{e:#}")),
             },
             "frame_size" if !v.trim().is_empty() => match run_cmd::parse_size(v.trim()) {
                 Ok(wh) => opts.frame_size = Some(wh),
@@ -396,9 +391,9 @@ pub fn cli_program_run_rpc(globals: &Globals, req_kv: &[(String, String)]) -> i3
             "frame_height" if !v.trim().is_empty() => {
                 frame_height = v.trim().parse::<u32>().ok().filter(|&n| n > 0);
             }
-            "frame_spp" | "frame_samples" if !v.trim().is_empty() => match v.trim().parse::<u32>() {
+            "frame_spp" | "frame_samples" if !v.trim().is_empty() => match run_cmd::whole("--frame-spp", v) {
                 Ok(n) => opts.frame_spp = Some(n),
-                Err(_) => return fail_parse("error[BA404]: --frame-spp expects an integer".into()),
+                Err(e) => return fail_parse(format!("{e:#}")),
             },
             "out_dir" if !v.is_empty() => opts.out_dir = Some(PathBuf::from(v)),
             "qa" | "include_qa" => {
@@ -654,6 +649,8 @@ pub fn cli_ensure_daemon(globals: &Globals) -> Result<(String, String, String), 
 
 /// Print a protocol-shaped CLI error to stderr without leaking dynamic code strings.
 pub fn cli_print_error(code: &str, message: &str, hint: &str, exit_code: i32, pretty: bool) -> i32 {
+    let (message, fix) = message.split_once(" | fix: ").unwrap_or((message, ""));
+    let hint = if hint.is_empty() { fix } else { hint };
     let mut body = Map::new();
     body.insert("code".to_string(), Value::String(code.to_string()));
     body.insert("message".to_string(), Value::String(message.to_string()));

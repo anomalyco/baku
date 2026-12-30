@@ -471,7 +471,7 @@ pub unsafe extern "C" fn ba_image_apply_glare(
         let mut img = image::open(&input).map_err(engine)?.into_rgba8();
         apply_glare_rgba8(&mut img, c);
         if let Some(parent) = Path::new(&output).parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(io)?;
+            fs::create_dir_all(parent).map_err(crate::io_at(parent))?;
         }
         img.save(&output).map_err(engine)?;
         Ok(())
@@ -603,7 +603,7 @@ fn write_warm_exr_with_depth(
         )));
     }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(io)?;
+        fs::create_dir_all(parent).map_err(crate::io_at(parent))?;
     }
 
     let mut channels: SmallVec<[AnyChannel<FlatSamples>; 4]> = SmallVec::new();
@@ -759,7 +759,7 @@ fn job(
         };
         let out_path = Path::new(&path);
         if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(io)?;
+            fs::create_dir_all(parent).map_err(crate::io_at(parent))?;
         }
         if png {
             crate::preview_output_to_rgba(out)?
@@ -851,7 +851,7 @@ fn job(
         };
         let out_path = Path::new(&path);
         if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(io)?;
+            fs::create_dir_all(parent).map_err(crate::io_at(parent))?;
         }
         if png {
             let img = image::RgbaImage::from_raw(rendered.width, rendered.height, rendered.rgba8)
@@ -865,7 +865,7 @@ fn job(
     }
     let out_path = Path::new(&path);
     if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(io)?;
+        fs::create_dir_all(parent).map_err(crate::io_at(parent))?;
     }
     let mut command = Command::new(worker::resolve(None)?);
     if denoise {

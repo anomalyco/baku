@@ -1518,9 +1518,9 @@ fn p_bh_08_direct_plugin_negotiation_and_abi_guard() {
             "P-BH-8 ({label}): expected status 100, got {details}"
         );
         assert_eq!(
-            details["status_name"],
-            json!("BA_HOTLOAD_OTHER_BUILD"),
-            "P-BH-8 ({label}): expected BA_HOTLOAD_OTHER_BUILD, got {details}"
+            details["entry_invoked"],
+            json!(false),
+            "P-BH-8 ({label}): the program must not have run, got {details}"
         );
         assert!(
             !marker.exists(),

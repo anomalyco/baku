@@ -44,7 +44,7 @@ pub fn Scene.find_mesh(s: Scene, name: str) -> Obj needs { Baku } fails { BaErro
     provide { std.mem.Arena } { expect_ok(Baku.find_mesh(s.handle,cstr(name)?,mut id))? }
     Obj { scene: s, id }
 }
-priv fn selected(s: Scene, targets: [Obj]) -> Vec<u32> fails { BaError } {
+priv fn selected(s: Scene, targets: [Obj]) -> Vec<u32> needs { Baku } fails { BaError } {
     let ids: Vec<u32> = []
     for o in targets { same(s,o.scene)?; ids.push(o.id) }
     ids

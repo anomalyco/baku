@@ -562,27 +562,82 @@ pub fn validate(params: &Value) -> Result<Value, CommandError> {
     Ok(params.clone())
 }
 
-fn status_name(code: i32) -> &'static str {
-    match code {
-        0 => "BA_OK",
-        1 => "BA_INVALID_ARGUMENT",
-        2 => "BA_INVALID_HANDLE",
-        3 => "BA_BUFFER_TOO_SMALL",
-        4 => "BA_IO",
-        5 => "BA_ENGINE",
-        6 => "BA_PANIC",
-        // From hotload_shim.c / direct ABI guard: compiled by a `ba` of another build.
-        BA_HOTLOAD_OTHER_BUILD => "BA_HOTLOAD_OTHER_BUILD",
-        _ => "BA_ERROR",
+/// Name of the main script in a failure until the `ba` that compiled it fills in its path.
+pub const SCRIPT_PLACEHOLDER: &str = "<script>";
+
+/// `file:line:col: call: what failed and why`, plus the text after ` | fix: ` as the hint.
+fn describe_script_failure(
+    script: &str,
+    site: Option<&ba_ffi::FailureSite>,
+    error: &str,
+) -> (String, Option<String>) {
+    let (what, fix) = match error.split_once(" | fix: ") {
+        Some((what, fix)) => (what, Some(fix.to_owned())),
+        None => (error, None),
+    };
+    let what = if what.is_empty() {
+        "the script stopped with an error that carries no message"
+    } else {
+        what
+    };
+    let Some(site) = site else {
+        return (format!("{script}: {what}"), fix);
+    };
+    let place = |(file, line, column): &(Option<String>, u32, u32)| {
+        format!("{}:{line}:{column}", file.as_deref().unwrap_or(script))
+    };
+    let mut message = place(&site.frames[0]);
+    if !site.call.is_empty() {
+        message.push_str(&format!(": {}", site.call));
     }
+    message.push_str(&format!(": {what}"));
+    if let Some(caller) = site.frames.get(1) {
+        message.push_str(&format!(" (called from {})", place(caller)));
+    }
+    (message, fix)
+}
+
+/// Turn `trap: kind in fn at path:line[: detail]` into `file:line: what stopped the script`.
+fn describe_script_trap(script: &str, trap: &str) -> (String, Option<String>) {
+    let text = trap.strip_prefix("trap: ").unwrap_or(trap);
+    let parsed = text.split_once(" in ").and_then(|(kind, rest)| {
+        let (_, place) = rest.split_once(" at ")?;
+        let (place, detail) = place.split_once(": ").unwrap_or((place, ""));
+        let (path, line) = place.rsplit_once(':')?;
+        let file = path.rsplit(['/', '\\']).next()?;
+        Some((kind, file, line, detail))
+    });
+    let Some((kind, file, line, detail)) = parsed else {
+        let what = if text.is_empty() { "the script stopped on a runtime trap" } else { text };
+        return (format!("{script}: {what}"), None);
+    };
+    let (what, fix) = match kind {
+        "assertion_failed" => (
+            "the `assert` on this line is false",
+            "correct the scene, or the condition if it asks for the wrong value",
+        ),
+        "bounds_check" => ("a list was read past its end", "use an index below the list's `len()`"),
+        "division_by_zero" => ("an integer was divided by zero", "make the divisor nonzero"),
+        "integer_overflow" => (
+            "an integer calculation left the range of its type (unsigned values cannot go below 0)",
+            "use a wider or signed integer type, or change the calculation",
+        ),
+        _ => (kind, ""),
+    };
+    let file = if file == "user_script.blood" { script } else { file };
+    let mut message = format!("{file}:{line}: {what}");
+    if !detail.is_empty() {
+        message.push_str(&format!(": {detail}"));
+    }
+    (message, (!fix.is_empty()).then(|| fix.to_owned()))
 }
 
 struct InvokeOutcome {
     status: i32,
     trapped: i32,
-    trap_code: i32,
     trap_msg: String,
     ffi_error: String,
+    site: Option<ba_ffi::FailureSite>,
     stdout: String,
     panicked: bool,
     entry_invoked: bool,
@@ -766,9 +821,9 @@ fn dlopen_and_invoke(plugin: &Path, scene_handle: u64) -> Result<InvokeOutcome, 
             return Ok(InvokeOutcome {
                 status: BA_HOTLOAD_OTHER_BUILD,
                 trapped: 0,
-                trap_code: 0,
                 trap_msg: String::new(),
-                ffi_error: "direct Blood plugin requires a shared libba_ffi host".to_owned(),
+                ffi_error: "this daemon cannot load scripts compiled by the installed `ba`".to_owned(),
+                site: None,
                 stdout: String::new(),
                 panicked: false,
                 entry_invoked: false,
@@ -783,10 +838,10 @@ fn dlopen_and_invoke(plugin: &Path, scene_handle: u64) -> Result<InvokeOutcome, 
             return Ok(InvokeOutcome {
                 status: BA_HOTLOAD_OTHER_BUILD,
                 trapped: 0,
-                trap_code: 0,
                 trap_msg: String::new(),
-                ffi_error: "direct Blood plugin was compiled for a different Baku build/ABI"
+                ffi_error: "the script was compiled by a different Baku build than this daemon"
                     .to_owned(),
+                site: None,
                 stdout: String::new(),
                 panicked: false,
                 entry_invoked: false,
@@ -867,7 +922,6 @@ unsafe fn invoke_preloaded(
     let thread_enter: Option<ThreadEnterFn> = unsafe { cast_fn(plugin.thread_enter_fn) };
     let thread_leave: Option<ThreadLeaveFn> = unsafe { cast_fn(plugin.thread_leave_fn) };
     let cdylib_trap: Option<TrapIntFn> = unsafe { cast_fn(plugin.cdylib_trap_fn) };
-    let last_trap_code: Option<TrapIntFn> = unsafe { cast_fn(plugin.last_trap_code_fn) };
     let last_trap_msg: Option<TrapMsgFn> = unsafe { cast_fn(plugin.last_trap_msg_fn) };
 
     struct BloodThreadGuard(Option<ThreadLeaveFn>);
@@ -904,11 +958,6 @@ unsafe fn invoke_preloaded(
                 unsafe { entry_legacy(&BA_HOST_API, scene_handle) }
             };
             let trapped = cdylib_trap.map_or(0, |f| unsafe { f() });
-            let trap_code = if trapped != 0 {
-                last_trap_code.map_or(trapped, |f| unsafe { f() })
-            } else {
-                0
-            };
             let trap_msg = if trapped != 0 {
                 last_trap_msg
                     .map(|f| unsafe {
@@ -924,17 +973,20 @@ unsafe fn invoke_preloaded(
                 String::new()
             };
             let ffi_error = ba_ffi::last_error_string();
-            (status, trapped, trap_code, trap_msg, ffi_error)
+            let site = (status != BaStatus::Ok as i32)
+                .then(ba_ffi::last_failure_site)
+                .flatten();
+            (status, trapped, trap_msg, ffi_error, site)
         }))
     });
 
     match call {
-        Ok((status, trapped, trap_code, trap_msg, ffi_error)) => Ok(InvokeOutcome {
+        Ok((status, trapped, trap_msg, ffi_error, site)) => Ok(InvokeOutcome {
             status,
             trapped,
-            trap_code,
             trap_msg,
             ffi_error,
+            site,
             stdout,
             panicked: false,
             entry_invoked: true,
@@ -942,9 +994,9 @@ unsafe fn invoke_preloaded(
         Err(_) => Ok(InvokeOutcome {
             status: BaStatus::Panic as i32,
             trapped: 0,
-            trap_code: 0,
             trap_msg: String::new(),
-            ffi_error: "panic caught across ba_blood_entry FFI boundary".to_owned(),
+            ffi_error: "Baku stopped on an internal bug while the script ran".to_owned(),
+            site: None,
             stdout,
             panicked: true,
             entry_invoked: true,
@@ -1227,6 +1279,14 @@ fn run_inner(
         let _ = super::ext_v2::ensure_discovered(&[], project);
     }
 
+    let script = match &source {
+        ProgramSource::Plugin(_) => SCRIPT_PLACEHOLDER.to_owned(),
+        ProgramSource::Code(_) => "<inline>".to_owned(),
+        ProgramSource::Path(path) if cwd.as_deref().unwrap_or(Path::new("")).join(path).is_dir() => {
+            format!("{}/main.blood", path.trim_end_matches('/'))
+        }
+        ProgramSource::Path(path) => (*path).to_owned(),
+    };
     let resolved = resolve_program_plugin(source, cwd.as_deref(), explicit_runtime)?;
     if crate::handlers::jobs::is_cancelled() || crate::handlers::jobs::request_gone() {
         return Err(CommandError::new(
@@ -1399,10 +1459,15 @@ fn run_inner(
                                     };
                                     if st != BaStatus::Ok {
                                         let msg = ba_ffi::last_error_string();
+                                        let (why, fix) = msg.split_once(" | fix: ").unwrap_or((
+                                            &msg,
+                                            "pass `--in` the path of an existing .blend, .glb or .gltf file",
+                                        ));
                                         return Err(CommandError::new(
                                             ErrorCode::ValidationError,
-                                            format!("failed to import '{inp}': {msg}"),
-                                        ));
+                                            format!("--in '{inp}' was not imported: {why}"),
+                                        )
+                                        .with_hint(fix));
                                     }
                                 }
                                 ba_ffi::with_host_args(script_args, || {
@@ -1457,43 +1522,35 @@ fn run_inner(
     if outcome.panicked || outcome.trapped != 0 || outcome.status != BaStatus::Ok as i32 {
         let restore_err = rollback(ctx);
         ctx.state.script_touch_epoch = ctx.state.script_touch_epoch.wrapping_add(1);
-        let msg = if outcome.trapped != 0 {
-            let detail = if outcome.trap_msg.is_empty() {
-                "runtime trap in Blood script".to_owned()
-            } else {
-                outcome.trap_msg.clone()
-            };
-            format!("Blood runtime trap (code {}): {detail}", outcome.trap_code)
+        let other_build = outcome.status == BA_HOTLOAD_OTHER_BUILD && !outcome.entry_invoked;
+        let (msg, fix) = if outcome.trapped != 0 {
+            describe_script_trap(&script, &outcome.trap_msg)
+        } else if other_build {
+            (outcome.ffi_error.clone(), None)
         } else {
-            let code_name = status_name(outcome.status);
-            if outcome.ffi_error.is_empty() {
-                format!("Blood script failed with {code_name} ({})", outcome.status)
-            } else {
-                format!(
-                    "Blood script failed with {code_name} ({}): {}",
-                    outcome.status, outcome.ffi_error
-                )
-            }
+            describe_script_failure(&script, outcome.site.as_ref(), &outcome.ffi_error)
+        };
+        let fix = match fix {
+            Some(fix) if !inputs.is_empty() => Some(format!(
+                "{fix}; pass `--in` again, a failed run also undoes its imports"
+            )),
+            fix => fix,
         };
         let mut details = rollback_details(restore_err);
-        details["status"] = json!(outcome.status);
-        details["status_name"] = json!(status_name(outcome.status));
-        details["entry_invoked"] = json!(outcome.entry_invoked);
-        details["trapped"] = json!(outcome.trapped != 0);
-        details["trap_code"] = json!(outcome.trap_code);
-        details["ba_last_error"] = json!(outcome.ffi_error);
+        if other_build {
+            // The CLI recompiles from source when it sees this pair.
+            details["status"] = json!(outcome.status);
+            details["entry_invoked"] = json!(false);
+        }
+        if outcome.trapped != 0 {
+            details["trapped"] = json!(true);
+        }
         if !outcome.stdout.is_empty() {
             details["stdout"] = json!(outcome.stdout);
         }
         let mut err = CommandError::new(ErrorCode::ScriptError, msg).with_details(details);
-        if outcome.ffi_error.contains("duplicate material name") {
-            err = err.with_hint(
-                "Warm --session runs preserve the existing scene (materials, objects, and lights). To rebuild from scratch while keeping the warm daemon, pass --reset to `ba run` (or run `ba --session <name> session.reset` first). To reuse or edit the existing scene, guard creation with `s.find_object(...)` or update the material via `s.find_material(name)?.update(...)`.",
-            );
-        } else if outcome.ffi_error.contains("invalid material name") {
-            err = err.with_hint(
-                "Pass a non-empty material name without NUL bytes to `s.material(...)` or `s.graph(...)`.",
-            );
+        if let Some(fix) = fix {
+            err = err.with_hint(fix);
         }
         return Err(err);
     }
@@ -2070,17 +2127,8 @@ mod tests {
             .expect_err("BaError with said must fail");
         let expected = "there is no light \"sotf\"; there are: soft, editorial, dark";
         assert_eq!(err.code, ErrorCode::ScriptError);
-        assert_eq!(
-            err.details
-                .as_ref()
-                .and_then(|d| d["ba_last_error"].as_str()),
-            Some(expected),
-            "{err:?}"
-        );
-        assert_eq!(
-            err.message,
-            format!("Blood script failed with BA_INVALID_ARGUMENT (1): {expected}")
-        );
+        assert_eq!(err.message, format!("<inline>: {expected}"), "{err:?}");
+        assert_eq!(err.details.expect("details")["rolled_back"], json!(true));
 
         // 2. Control characters (e.g. ESC/BEL) are stripped by ba_set_last_error.
         let ctrl_src = "use baku\n\
@@ -2090,14 +2138,7 @@ mod tests {
             }\n";
         let ctrl_err = run_with(&rt, &json!({ "code": ctrl_src, "include_qa": false }))
             .expect_err("BaError with control chars must fail");
-        assert_eq!(
-            ctrl_err
-                .details
-                .as_ref()
-                .and_then(|d| d["ba_last_error"].as_str()),
-            Some("bad[31mvalue"),
-            "{ctrl_err:?}"
-        );
+        assert_eq!(ctrl_err.message, "<inline>: bad[31mvalue", "{ctrl_err:?}");
 
         // 3. Existing BaError { status } construction and catch pattern still compile.
         let compat_src = "use baku\n\
@@ -2153,11 +2194,64 @@ mod tests {
             err.details.as_ref().and_then(|d| d["stdout"].as_str()),
             Some("before fail\n")
         );
+        assert_eq!(err.message, "<inline>: stopped");
+    }
+
+    #[test]
+    fn failed_call_names_its_line_value_and_fix() {
+        if crate::blood_compile::discover_blood().is_err() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let failure = |body: &str| {
+            let src = format!(
+                "use baku\n\npub fn run(s: baku.Scene) needs {{ baku.Baku }} fails {{ baku.BaError }} {{\n{body}\n}}\n"
+            );
+            run_with(&rt, &json!({ "code": src, "include_qa": false })).expect_err("must fail")
+        };
+
+        let bevel = failure(
+            "    let body = s.box(\"Body\", 1.0, 1.0, 1.0)?\n    let _ = body.bevel(-0.02, 3)?",
+        );
+        assert!(bevel.message.starts_with("<inline>:5:"), "{bevel:?}");
+        assert!(bevel.message.contains("'Body'"), "{bevel:?}");
+        assert!(bevel.message.contains("-0.02"), "{bevel:?}");
+        assert!(bevel.fix_hint.as_ref().is_some_and(|fix| fix.contains("above 0")), "{bevel:?}");
+
+        let helper = failure(
+            "    build(s)?\n}\n\nfn build(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n    let _ = s.box(\"Body\", 1.0, 1.0, 1.0)?\n    let _ = s.object(\"Bodyy\")?",
+        );
+        assert!(helper.message.starts_with("<inline>:9:"), "{helper:?}");
+        assert!(helper.message.contains("(called from <inline>:4:"), "{helper:?}");
+        assert!(helper.message.contains("\"Body\""), "{helper:?}");
+
+        for error in [bevel, helper] {
+            // `stdout` also holds what tests running beside this one print.
+            let details = error.details.expect("details");
+            let keys: Vec<_> = details.as_object().unwrap().keys().filter(|key| *key != "stdout").collect();
+            assert_eq!(keys, ["rolled_back"], "{details}");
+        }
+
+        let trap = failure("    let list = [1.0f32]\n    assert list[s.box(\"B\", 1.0, 1.0, 1.0)?.id.to_u64() + 6] > 3.0");
+        assert!(trap.message.starts_with("<inline>:5: a list was read past its end"), "{trap:?}");
+        assert!(!trap.message.contains("trap") && trap.fix_hint.is_some(), "{trap:?}");
+    }
+
+    #[test]
+    fn trap_text_names_the_file_line_and_reason() {
+        let (message, fix) = describe_script_trap(
+            "multi/main.blood",
+            "trap: bounds_check in ba_script:ba_script.chair at ba_script/props.blood:4: index 7 out of bounds for len 2",
+        );
         assert_eq!(
-            err.details
-                .as_ref()
-                .and_then(|d| d["ba_last_error"].as_str()),
-            Some("stopped")
+            message,
+            "props.blood:4: a list was read past its end: index 7 out of bounds for len 2"
+        );
+        assert!(fix.unwrap().contains("len()"));
+        assert_eq!(
+            describe_script_trap("a.blood", "stack exhausted").0,
+            "a.blood: stack exhausted"
         );
     }
 

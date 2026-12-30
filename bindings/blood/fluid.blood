@@ -34,7 +34,7 @@ pub struct LiquidLook {
     pub preset: str = "blood"
     pub optics: Option<BeerLambert> = .None
 }
-priv fn material_id(s: Scene, material: Option<Mat>) -> u32 fails { BaError } {
+priv fn material_id(s: Scene, material: Option<Mat>) -> u32 needs { Baku } fails { BaError } {
     match material {
         .None => 4294967295u32,
         .Some { value } => { same(s,value.scene)?; value.id }

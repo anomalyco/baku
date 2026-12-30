@@ -2,7 +2,7 @@ namespace baku
 
 /// Curved primitives and meshes start with a 60 degree crease threshold.
 pub fn Obj.smooth(o: Obj, angle_deg: f32) -> Obj needs { Baku } fails { BaError } {
-    if angle_deg < 0.0 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    if angle_deg < 0.0 { fail rejected(BA_INVALID_ARGUMENT, "smooth angle ${angle_deg} degrees is negative | fix: pass 0 to 180, or call `.flat()` for flat shading") }
     expect_ok(Baku.shading(o.scene.handle, o.id, angle_deg))?
     o
 }
@@ -12,7 +12,8 @@ pub fn Obj.flat(o: Obj) -> Obj needs { Baku } fails { BaError } {
 }
 
 priv fn profile(s: Scene, name: str, ring: [f32], path: [f32], n: u32, closed: bool) -> Obj needs { Baku } fails { BaError } {
-    if ring.len % 2 != 0 || path.len % 3 != 0 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    packed("profile", ring.len, 2u64, "two-number point")?
+    packed("path", path.len, 3u64, "x, y, z")?
     let id = 0u32
     provide { std.mem.Arena } {
         expect_ok(Baku.profile(s.handle, cstr(name)?, ring, std.ffi.CSize.from_u64(ring.len / 2),
@@ -22,7 +23,7 @@ priv fn profile(s: Scene, name: str, ring: [f32], path: [f32], n: u32, closed: b
 }
 /// Packed radius, Z pairs. Open profiles are capped to the Z axis.
 pub fn Scene.lathe(s: Scene, name: str, rz: [f32], segments: u32, closed: bool) -> Obj needs { Baku } fails { BaError } {
-    if segments < 3 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    if segments < 3 { fail rejected(BA_INVALID_ARGUMENT, "lathe '${name}' has ${segments} segments | fix: pass 3 or more (32 to 96 looks round)") }
     let empty: Vec<f32> = []
     profile(s, name, rz, empty, segments, closed)?
 }

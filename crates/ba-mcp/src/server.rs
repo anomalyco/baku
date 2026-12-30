@@ -6,7 +6,7 @@ use crate::jsonrpc::{
     valid_request_id,
 };
 use crate::result::{
-    attach_daemon_stale_notice, error_catalog, error_value, format_tool_result, tool_error_result,
+    attach_daemon_stale_notice, error_value, format_tool_result, tool_error_result,
     tool_text,
 };
 use crate::sessions;
@@ -1352,9 +1352,6 @@ impl McpServer {
 
     /// Answer [`DESCRIBE_TOOL`] from the registry, without the daemon.
     fn describe(&self, arguments: Option<&Value>) -> Value {
-        if arguments.and_then(|arguments| arguments.get("errors")) == Some(&Value::Bool(true)) {
-            return tool_text(&error_catalog());
-        }
         if let Some(topic) = arguments.and_then(|a| a.get("topic")) {
             if let Some((name, guide)) =
                 crate::tools::guide_sections().find(|(name, _)| topic == name)

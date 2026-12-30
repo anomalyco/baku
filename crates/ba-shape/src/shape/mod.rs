@@ -22,7 +22,6 @@ pub(crate) fn num(v: &Value, label: &str) -> Result<f32> {
         .filter(|x| x.is_finite())
         .ok_or_else(|| {
             diag::err(
-                "BA302",
                 format!("{label} must be a finite number"),
                 Some(&v.to_string()),
                 "pass a finite number",
@@ -35,7 +34,6 @@ pub(crate) fn positive(v: &Value, label: &str) -> Result<f32> {
     let n = num(v, label)?;
     if n <= 0. {
         return Err(diag::err(
-            "BA302",
             format!("{label} must be a positive number"),
             Some(&n.to_string()),
             "pass a number strictly greater than 0",
@@ -65,7 +63,6 @@ pub(crate) fn count(
                 format!("an integer in {min}..={max}")
             };
             diag::err(
-                "BA302",
                 format!("{label} must be {range}"),
                 Some(&v.to_string()),
                 "",
@@ -82,7 +79,7 @@ pub(crate) fn point(v: &Value, label: &str) -> Result<Vec3> {
     }
     ensure!(
         v.as_array().is_some_and(|a| a.len() == 3),
-        "error[BA302]: {label} must be [x, y, z] | got: {v}"
+        "{label} must be [x, y, z], got {v}"
     );
     Ok(Vec3::new(
         num(&v[0], label)?,
@@ -97,7 +94,6 @@ pub(crate) fn flag(v: &Value, default: bool, label: &str) -> Result<bool> {
     }
     v.as_bool().ok_or_else(|| {
         diag::err(
-            "BA302",
             format!("{label} must be true or false"),
             Some(&v.to_string()),
             "",
@@ -156,7 +152,7 @@ pub(crate) fn check_size(verts: usize, tris: usize) -> Result<()> {
                 .checked_mul(3)
                 .and_then(|c| u32::try_from(c).ok())
                 .is_some(),
-        "error[BA302]: mesh buffer index overflow ({verts} verts, {tris} tris)"
+        "the mesh would have {verts} vertices and {tris} triangles, more than a mesh can hold | fix: lower the segment count"
     );
     Ok(())
 }
@@ -170,7 +166,6 @@ pub(crate) fn require_solid(geometry: Geometry, fix: &str) -> Result<Geometry> {
     let report = crate::topology::inspect(&obj)?;
     if report["watertight"] != true || !report["signed_volume"].as_f64().is_some_and(|v| v > 0.) {
         return Err(diag::err(
-            "BA305",
             "not a closed positive-volume solid at mesh precision",
             None,
             fix,

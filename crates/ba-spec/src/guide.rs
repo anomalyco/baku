@@ -1,5 +1,5 @@
 //! `ba guide`: one page on what to use when. The hand-written page is `guide.md` next to this
-//! file; its CLI section's key-command signatures, command groups, config keys and exit statuses
+//! file; its CLI section's key-command signatures, command groups and config keys
 //! are filled in from the registry, so they can't drift from the code. MCP serves sections of
 //! [`core`] on demand through ba_describe.
 
@@ -53,16 +53,6 @@ pub fn guide() -> String {
         .replace("{signatures}", &signatures(&registry))
         .replace("{commands}", &commands(&registry))
         .replace("{config_keys}", &config_keys(&registry).join(", "))
-        .replace("{exit_codes}", &exit_codes())
-}
-
-/// The exit statuses, from [`ba_protocol::error::EXIT_CODES`].
-fn exit_codes() -> String {
-    ba_protocol::error::EXIT_CODES
-        .iter()
-        .map(|(code, meaning)| format!("{code} {meaning}"))
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// The width of a key command's signature line in the guide, in bytes.

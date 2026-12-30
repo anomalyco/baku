@@ -8,6 +8,12 @@ use crate::{Result, invalid};
 use ba_core::dom::{FieldEdits, Handle, Kind, NativeEngine};
 use glam::{Mat4, Vec3};
 
+fn zero_scale(scale: [f32; 3]) -> crate::Failure {
+    invalid(&format!(
+        "scale is {scale:?} | fix: use a number other than 0 on every axis; call .hide() to remove an object from view"
+    ))
+}
+
 fn vec3_from_json(value: serde_json::Value, what: &str) -> Result<[f32; 3]> {
     let array = value.as_array().ok_or_else(|| invalid(what))?;
     if array.len() != 3 {
@@ -75,7 +81,7 @@ fn translate_world(ctx: &mut EngineCtx<'_>, object: Handle, delta: [f32; 3]) -> 
         let basis = parent_world * inverse;
         let determinant = basis.determinant();
         if !determinant.is_finite() || determinant.abs() <= 1e-30 {
-            return Err(invalid("parent transform is not invertible"));
+            return Err(invalid("the parent's scale is 0 on an axis | fix: give the parent a scale other than 0 first"));
         }
         basis.inverse().transform_vector3(world_delta)
     } else {
@@ -151,7 +157,7 @@ pub(crate) fn set_pose(
         }
         2 => {
             if value.contains(&0.0) {
-                return Err(invalid("object scale cannot contain zero"));
+                return Err(zero_scale(value));
             }
             write_vec3(ctx, object, "scale", value, "object scale")?;
         }
@@ -171,7 +177,7 @@ pub(crate) fn set_pose(
         }
         5 => {
             if value.contains(&0.0) {
-                return Err(invalid("object scale cannot contain zero"));
+                return Err(zero_scale(value));
             }
             ctx.engine
                 .keyframes_insert(object, "scale", &[(f64::from(frame), value.to_vec())])
@@ -215,7 +221,7 @@ pub(crate) fn rotate_by(ctx: &mut EngineCtx<'_>, id: u32, drx: f32, dry: f32, dr
 
 pub(crate) fn set_transform(ctx: &mut EngineCtx<'_>, id: u32, trs: &[f32]) -> Result {
     if trs.len() != 9 {
-        return Err(invalid("expected 9 TRS floats"));
+        return Err(invalid(&format!("got {} transform numbers | fix: pass 9: location xyz, rotation xyz in radians, scale xyz", trs.len())));
     }
     let location = [trs[0], trs[1], trs[2]];
     let rotation = [trs[3], trs[4], trs[5]];
@@ -224,7 +230,7 @@ pub(crate) fn set_transform(ctx: &mut EngineCtx<'_>, id: u32, trs: &[f32]) -> Re
     check_finite3(rotation, "object rotation")?;
     check_finite3(scale, "object scale")?;
     if scale.contains(&0.0) {
-        return Err(invalid("object scale cannot contain zero"));
+        return Err(zero_scale(scale));
     }
     let object = ctx.resolve_object(id)?;
     write_vec3(ctx, object, "location", location, "object location")?;
@@ -242,7 +248,7 @@ pub(crate) fn get_parent(ctx: &mut EngineCtx<'_>, id: u32) -> Result<Option<u32>
 
 pub(crate) fn set_parent(ctx: &mut EngineCtx<'_>, child_id: u32, parent_id: u32) -> Result {
     if child_id == parent_id {
-        return Err(invalid("an object cannot be its own parent"));
+        return Err(invalid("the parent is the object itself | fix: pass another object as the parent"));
     }
     let child = ctx.resolve_object(child_id)?;
     let parent = ctx.resolve_object(parent_id)?;
@@ -287,7 +293,7 @@ pub(crate) fn duplicate(
     if let Some(name) = new_name
         && (name.is_empty() || name.contains('\0'))
     {
-        return Err(invalid("invalid object name"));
+        return Err(invalid("the new object name is empty | fix: pass a non-empty name"));
     }
     let source = ctx.resolve_object(id)?;
     let source_data = object_data(ctx, source)?;
@@ -401,7 +407,7 @@ pub(crate) fn set_visibility(
     catcher: bool,
 ) -> Result {
     if mask > 63 {
-        return Err(invalid("visibility mask must fit in 6 bits (0..=63)"));
+        return Err(invalid(&format!("ray mask is {mask} | fix: add up RAY_CAMERA, RAY_DIFFUSE, RAY_GLOSSY, RAY_TRANSMISSION, RAY_VOLUME and RAY_SHADOW, or use RAY_ALL")));
     }
     let object = ctx.resolve_object(id)?;
     let flags = [
@@ -434,7 +440,7 @@ pub(crate) fn set_visibility(
 pub(crate) fn place_on(ctx: &mut EngineCtx<'_>, id: u32, target_id: u32, gap: f32) -> Result {
     check_finite(gap, "gap")?;
     if id == target_id {
-        return Err(invalid("an object cannot be placed on itself"));
+        return Err(invalid("the target is the object itself | fix: pass the object it should rest on"));
     }
     let object = ctx.resolve_object(id)?;
     let target = ctx.resolve_object(target_id)?;
@@ -456,15 +462,15 @@ pub(crate) fn align_to(
     mode: u32,
 ) -> Result {
     if axis_mask == 0 || axis_mask > 7 {
-        return Err(invalid(
-            "axis_mask must be a non-zero bitmask of X(1)|Y(2)|Z(4)",
-        ));
+        return Err(invalid(&format!(
+            "axis_mask is {axis_mask} | fix: add up the axes to align: X is 1, Y is 2, Z is 4"
+        )));
     }
     if mode > 4 {
         return Err(invalid("unknown align mode"));
     }
     if id == target_id {
-        return Err(invalid("an object cannot be aligned to itself"));
+        return Err(invalid("the target is the object itself | fix: pass the object to align with"));
     }
     let object = ctx.resolve_object(id)?;
     let target = ctx.resolve_object(target_id)?;
@@ -586,7 +592,9 @@ pub(crate) fn add_constraint(
         || track_axis > 5
         || up_axis > 2
     {
-        return Err(invalid("invalid constraint parameters"));
+        return Err(invalid(&format!(
+            "constraint targets the object itself, or got influence {influence}, track axis {track_axis} or up axis {up_axis} | fix: pass another object, an influence from 0 to 1, a track axis from 0 to 5 and an up axis from 0 to 2"
+        )));
     }
     let object = ctx.resolve_object(id)?;
     let target = ctx.resolve_object(target_id)?;
@@ -622,7 +630,7 @@ pub(crate) fn add_constraint(
         );
         let inverse = world.inverse();
         if !inverse.is_finite() {
-            return Err(invalid(&format!("'{name}' is flat and cannot carry an object")));
+            return Err(invalid(&format!("'{name}' has a scale of 0 on an axis, so nothing can follow it | fix: give it a scale other than 0 first")));
         }
         ctx.engine
             .child_of_set_inverse(constraint, inverse.to_cols_array())

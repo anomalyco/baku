@@ -20,9 +20,6 @@ const ASSET_COUNT_KEY: &str = "ba_asset_count";
 pub(super) fn engine_err(e: impl std::fmt::Display) -> Failure {
     (BaStatus::Engine, format!("{e:#}"))
 }
-fn io_err(e: std::io::Error) -> Failure {
-    (BaStatus::Io, e.to_string())
-}
 pub(super) fn dom<T>(r: ba_core::dom::Result<T>) -> Result<T> {
     r.map_err(super::shim_err)
 }
@@ -101,6 +98,32 @@ fn world_triangles_for(
     Ok((positions, triangles))
 }
 
+fn not_in_library(path: &str, name: &str, names: &[String]) -> Failure {
+    let all: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut close = ba_shape::shape::diag::nearest(name, &all, 3);
+    if close.is_empty() {
+        close = all.into_iter().take(12).collect();
+    }
+    invalid(&if close.is_empty() {
+        format!("'{path}' holds no object or collection | fix: save one into that file first")
+    } else {
+        format!(
+            "'{path}' has no object or collection named \"{name}\" | fix: use one it has, such as \"{}\"",
+            close.join("\", \"")
+        )
+    })
+}
+
+fn hidden_or_repeated(ctx: &EngineCtx<'_>, id: u32) -> Failure {
+    match ctx.resolve_object(id) {
+        Ok(obj) => invalid(&format!(
+            "'{}' is hidden or listed twice | fix: pass visible objects once each",
+            ctx.object_name_str(obj)
+        )),
+        Err(gone) => gone,
+    }
+}
+
 fn world_solid_handle(ctx: &EngineCtx<'_>, obj: Handle, snapshot: &Snapshot) -> Result<Solid> {
     let (positions, triangles) = world_triangles_for(ctx, obj, snapshot)?;
     let points: Vec<[f64; 3]> = positions.iter().map(|p| p.to_array()).collect();
@@ -111,7 +134,12 @@ fn world_solid_handle(ctx: &EngineCtx<'_>, obj: Handle, snapshot: &Snapshot) -> 
     welder
         .finish()
         .and_then(Solid::new)
-        .ok_or_else(|| invalid("no measurable surface"))
+        .ok_or_else(|| {
+            invalid(&format!(
+                "'{}' has no surface to measure | fix: pass a mesh with faces and a size above 0",
+                ctx.object_name_str(obj)
+            ))
+        })
 }
 
 fn measure_pair(a: &Solid, b: &Solid) -> BaClearance {
@@ -185,11 +213,11 @@ pub(crate) fn overlaps(ctx: &mut EngineCtx<'_>, ids: &[u32]) -> Result<Vec<BaOve
     } else {
         for &id in ids {
             if !seen.insert(id) {
-                return Err(invalid("unknown, hidden or duplicate target"));
+                return Err(hidden_or_repeated(ctx, id));
             }
             let (obj, _) = ctx.resolve_mesh_object(id)?;
             if object_hidden(ctx, obj) {
-                return Err(invalid("unknown, hidden or duplicate target"));
+                return Err(hidden_or_repeated(ctx, id));
             }
             selected.push((id, obj));
         }
@@ -224,11 +252,11 @@ pub(crate) fn section(
     origin: [f64; 3],
     normal: [f64; 3],
 ) -> Result<Vec<BaSegment>> {
-    let origin = DVec3::from_array(origin);
+    let (origin, normal_in) = (DVec3::from_array(origin), normal);
     let normal = DVec3::from_array(normal)
         .try_normalize()
         .filter(|_| origin.is_finite())
-        .ok_or_else(|| invalid("invalid section plane"))?;
+        .ok_or_else(|| invalid(&format!("the section plane passes through {origin} with normal {normal_in:?} | fix: pass finite numbers and a normal other than [0, 0, 0]")))?;
     let (obj, _) = ctx.resolve_mesh_object(id)?;
     let snapshot = ctx.engine.snapshot();
     let (positions, triangles) = world_triangles_for(ctx, obj, &snapshot)?;
@@ -287,7 +315,7 @@ pub(crate) fn color_config(ctx: &mut EngineCtx<'_>, cfg: &BaColorConfig) -> Resu
         "AgX" | "Filmic" | "Khronos PBR Neutral" | "ACES" | "Standard" | "Raw" | "False Color"
     ) {
         return Err(invalid(
-            "unsupported OCIO view transform (expected AgX, Filmic, Khronos PBR Neutral, ACES, Standard, Raw, or False Color)",
+            &format!("view transform \"{view}\" does not exist | fix: use AgX, Filmic, Khronos PBR Neutral, ACES, Standard, Raw or False Color"),
         ));
     }
     let look = unsafe { super::optional_cstr(cfg.look)? }
@@ -295,7 +323,7 @@ pub(crate) fn color_config(ctx: &mut EngineCtx<'_>, cfg: &BaColorConfig) -> Resu
         .unwrap_or("")
         .to_owned();
     if !cfg.exposure.is_finite() || !cfg.gamma.is_finite() || cfg.gamma <= 0.0 {
-        return Err(invalid("exposure must be finite and gamma must be > 0"));
+        return Err(invalid(&format!("color config has exposure {} and gamma {} | fix: pass a finite exposure and a gamma above 0", cfg.exposure, cfg.gamma)));
     }
     let settings = crate::passes::ColorSettings {
         view_transform: view,
@@ -373,7 +401,7 @@ pub(crate) fn set_render_settings(ctx: &mut EngineCtx<'_>, new: &BaRenderSetting
     ] {
         if new != old {
             if new > 1024 {
-                return Err(invalid(&format!("{name} is {new}, expected 0..1024")));
+                return Err(invalid(&format!("{name} is {new} | fix: pass 0 to 1024")));
             }
             changes.push((name, new.into()));
         }
@@ -385,7 +413,7 @@ pub(crate) fn set_render_settings(ctx: &mut EngineCtx<'_>, new: &BaRenderSetting
     ] {
         if new != old {
             if !(0. ..=most).contains(&new) {
-                return Err(invalid(&format!("{name} is out of range: {new}")));
+                return Err(invalid(&format!("{name} is {new} | fix: pass {}", if most == 1. { "0 to 1" } else { "0 or more" })));
             }
             changes.push((name, new.into()));
         }
@@ -418,7 +446,7 @@ pub(crate) fn glare(ctx: &mut EngineCtx<'_>, cfg: &BaGlareConfig) -> Result {
         || !(-1.0..=1.0).contains(&cfg.mix)
         || cfg.tint.iter().any(|&v| v < 0.0)
     {
-        return Err(invalid("invalid glare parameters"));
+        return Err(invalid("a glare setting is out of range | fix: keep threshold, intensity and tint at 0 or more, and mix from -1 to 1"));
     }
     let value = if cfg.enabled != 0 { Some(*cfg) } else { None };
     ctx.map.glare = value;
@@ -450,7 +478,7 @@ pub(crate) fn prepare_render_frames(
     frames: &[u32],
 ) -> Result<(Vec<(Arc<Snapshot>, String)>, Option<BaGlareConfig>)> {
     if frames.is_empty() {
-        return Err(invalid("invalid device or frame list"));
+        return Err(invalid("the frame list is empty, or lists several frames without a sheet layout | fix: pass at least one frame, and set `columns` to 1 or more for several"));
     }
     let glare_cfg = ctx
         .map
@@ -522,11 +550,11 @@ fn collect_view_points(
         let mut seen = HashSet::new();
         for &id in targets {
             if !seen.insert(id) {
-                return Err(invalid("unknown, hidden or duplicate target"));
+                return Err(hidden_or_repeated(ctx, id));
             }
             let (obj, _) = ctx.resolve_mesh_object(id)?;
             if object_hidden(ctx, obj) {
-                return Err(invalid("unknown, hidden or duplicate target"));
+                return Err(hidden_or_repeated(ctx, id));
             }
             let em = eval_mesh_for(ctx, obj, snapshot)?;
             selected.insert(em.entity);
@@ -537,7 +565,7 @@ fn collect_view_points(
         }
     }
     if points.is_empty() || points.iter().any(|p| !p.is_finite()) {
-        return Err(invalid("empty or invalid target"));
+        return Err(invalid("there is no visible object to frame | fix: add or show an object first"));
     }
     Ok(points)
 }
@@ -573,7 +601,7 @@ fn prepare_views_impl(
     rulers: bool,
 ) -> Result<PreparedViews> {
     if width == 0 || height == 0 {
-        return Err(invalid("invalid rulers or dimensions"));
+        return Err(invalid(&format!("the view size is {width} x {height} pixels | fix: set width and height to 1 or more")));
     }
     let is_orbit = matches!(preset, "turntable" | "orbit");
     let views = match preset {
@@ -583,9 +611,9 @@ fn prepare_views_impl(
         "orbit" => steps.max(8),
         "ortho3" => 3u32,
         _ => {
-            return Err(invalid(
-                "expected four_angles, six_angles, turntable with steps, orbit or ortho3",
-            ));
+            return Err(invalid(&format!(
+                "view preset \"{preset}\" with {steps} steps does not exist | fix: pass \"four_angles\", \"six_angles\", \"ortho3\", \"orbit\", or \"turntable\" with 1 or more steps"
+            )));
         }
     };
     let checkpoint = ctx.engine.checkpoint();
@@ -598,7 +626,7 @@ fn prepare_views_impl(
         let center = (lo + hi) * 0.5;
         let size = (hi - lo).max_element();
         if size <= 0.0 {
-            return Err(invalid("point target"));
+            return Err(invalid("the target has no size to frame | fix: pass an object with a size above 0"));
         }
         let dims = Vec2::new(width as f32, height as f32);
         let span =
@@ -781,7 +809,7 @@ pub(crate) fn render_preview_engine_frames_to_png(
     out_png: &str,
 ) -> Result {
     if frames.is_empty() || (columns == 0 && frames.len() != 1) {
-        return Err(invalid("invalid device or frame list"));
+        return Err(invalid("the frame list is empty, or lists several frames without a sheet layout | fix: pass at least one frame, and set `columns` to 1 or more for several"));
     }
     let dev = crate::parse_preview_device(device)?;
     let glare = ctx
@@ -790,7 +818,7 @@ pub(crate) fn render_preview_engine_frames_to_png(
         .or_else(|| ctx.overlay.doc.as_ref().and_then(|doc| doc.film.glare));
     let path = Path::new(out_png);
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(io_err)?;
+        std::fs::create_dir_all(parent).map_err(crate::io_at(parent))?;
     }
     let dir = if columns > 0 {
         Some(crate::worker::scratch()?)
@@ -856,7 +884,7 @@ pub(crate) fn render_frames_to_png_opts(
     out_png: &str,
 ) -> Result {
     if snapshots.is_empty() || (columns == 0 && snapshots.len() != 1) {
-        return Err(invalid("invalid device or frame list"));
+        return Err(invalid("the frame list is empty, or lists several frames without a sheet layout | fix: pass at least one frame, and set `columns` to 1 or more for several"));
     }
     let preview = match crate::active_preview_preset() {
         Some(preset) => Some((preset, crate::parse_preview_device(device)?)),
@@ -869,7 +897,7 @@ pub(crate) fn render_frames_to_png_opts(
     };
     let path = Path::new(out_png);
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(io_err)?;
+        std::fs::create_dir_all(parent).map_err(crate::io_at(parent))?;
     }
     let dir = if columns > 0 {
         Some(crate::worker::scratch()?)
@@ -1454,7 +1482,7 @@ fn store_imported_asset_meta(
 
 /// Appends the visible meshes of a `.blend` as they are, with their parents and armatures.
 fn append_blend_objects(ctx: &mut EngineCtx<'_>, path: &Path) -> Result<crate::HostImport> {
-    let bytes = std::fs::read(path).map_err(io_err)?;
+    let bytes = std::fs::read(path).map_err(crate::io_at(path))?;
     let source = ba_blend::Blend::parse(&bytes).map_err(engine_err)?;
     let objects: Vec<_> = source.objects().collect();
     let find = |old: u64| objects.iter().find(|object| object.old == old);
@@ -1502,7 +1530,7 @@ fn append_blend_objects(ctx: &mut EngineCtx<'_>, path: &Path) -> Result<crate::H
 /// Imports a file as objects of the scene. `kind` is that of `ba_scene_import`; without one,
 /// the extension tells.
 fn import_objects(ctx: &mut EngineCtx<'_>, path: &str, kind: Option<u32>) -> Result<u32> {
-    let resolved = std::fs::canonicalize(path).map_err(io_err)?;
+    let resolved = std::fs::canonicalize(path).map_err(crate::io_at(path))?;
     let blend = match kind {
         Some(kind) => kind % 2 == 0,
         None => (resolved.extension()).is_some_and(|ext| ext.eq_ignore_ascii_case("blend")),
@@ -1866,7 +1894,7 @@ pub(crate) fn link_asset(
     name: &str,
     make_override: bool,
 ) -> Result<Vec<u32>> {
-    let bytes = std::fs::read(blend_path).map_err(io_err)?;
+    let bytes = std::fs::read(blend_path).map_err(crate::io_at(blend_path))?;
     let source = ba_blend::Blend::parse(&bytes).map_err(engine_err)?;
     let entries = ba_blend::linker::inspect(&source, false);
     let mut local_objects = Vec::new();
@@ -1978,7 +2006,15 @@ pub(crate) fn link_asset(
     } else if !collections.is_empty() {
         collect_collection_tree(&collections).0
     } else {
-        return Err(invalid("asset name not found in library"));
+        {
+        let named = |code: &str| {
+            let of_kind = entries.iter().filter(|entry| entry.code == code);
+            of_kind.map(|entry| entry.name.clone()).collect::<Vec<_>>()
+        };
+        let mut names = named("OB");
+        names.extend(named("GR"));
+        return Err(not_in_library(blend_path, name, &names));
+    }
     };
     if !ctx.engine.file_path().is_empty() {
         let current = std::path::Path::new(&ctx.engine.file_path()).to_path_buf();
@@ -1988,7 +2024,7 @@ pub(crate) fn link_asset(
             std::fs::canonicalize(candidate),
         ) && a == b
         {
-            return Err(invalid("cannot link the current file as its own library"));
+            return Err(invalid(&format!("'{blend_path}' is the scene being edited | fix: link a different .blend file")));
         }
     }
     let mode = if make_override {

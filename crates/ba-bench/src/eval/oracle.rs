@@ -1183,8 +1183,11 @@ pub fn check_no_render_workarounds(
             violations.push(v);
         }
     };
-    for v in super::opencode::scan_for_render_workarounds(transcript, Some(requested_device)) {
-        add(v);
+    // Each command by itself: replies, guides and other commands mention the same words.
+    for command in extract_executed_commands(transcript) {
+        for v in super::opencode::scan_for_render_workarounds(&command, Some(requested_device)) {
+            add(v);
+        }
     }
     let scripts = collect_files_by_ext(work_dir, &["sh", "bash"]);
     for script in scripts {
@@ -1259,6 +1262,142 @@ pub fn extract_executed_commands(transcript: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// `(place and message, hint)` of every failed program run shown in `transcript`, in order.
+/// A run repeated without an edit in between counts once.
+pub fn script_failures(transcript: &str) -> Vec<(String, String)> {
+    let text = |error: &JVal, key: &str| {
+        error.get(key).and_then(JVal::as_str).unwrap_or_default().to_owned()
+    };
+    let mut failures = Vec::new();
+    let mut edited = true;
+    for line in transcript.lines().map(str::trim) {
+        edited |= if line.starts_with("$ ") {
+            ["sed -i", "perl -", "> dress.blood", ">dress.blood"].iter().any(|edit| line.contains(edit))
+        } else {
+            line.starts_with("[turn ")
+                && ["| edit |", "| write |", "| multiedit |", "patch |"].iter().any(|tool| line.contains(tool))
+        };
+        let Some(reply) = line.find('{').and_then(|start| parse_json(&line[start..]).ok()) else {
+            continue;
+        };
+        let Some(error) = reply.get("error") else { continue };
+        if error.get("code").and_then(JVal::as_str) == Some("SCRIPT_ERROR") {
+            let failure = (text(error, "message"), text(error, "fix_hint"));
+            if edited || failures.last() != Some(&failure) {
+                failures.push(failure);
+            }
+            edited = false;
+        }
+    }
+    failures
+}
+
+/// `BA` and three digits starting with 1 to 5: a numbered code that says nothing by itself.
+pub fn find_numbered_code(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let word = |i: usize| bytes.get(i).is_some_and(u8::is_ascii_alphanumeric);
+    text.match_indices("BA").find_map(|(i, _)| {
+        let digits = bytes.get(i + 2..i + 5)?;
+        let code = matches!(digits[0], b'1'..=b'5') && digits.iter().all(u8::is_ascii_digit);
+        (code && (i == 0 || !word(i - 1)) && !word(i + 5)).then(|| &text[i..i + 5])
+    })
+}
+
+/// No reply shows a numbered or symbolic status code, and every failure says what to do.
+pub fn check_no_opaque_errors(name: &str, transcript: &str) -> OracleCheck {
+    if let Some(code) = find_numbered_code(transcript) {
+        return OracleCheck::fail(name, format!("the agent was shown the code {code}"));
+    }
+    let failures = script_failures(transcript);
+    for (message, hint) in &failures {
+        if message.contains("BA_") || hint.is_empty() {
+            return OracleCheck::fail(name, format!("not self-contained: {message:?}, fix {hint:?}"));
+        }
+    }
+    OracleCheck::pass(name, format!("{} script failure(s), no codes", failures.len()))
+}
+
+/// Every reported failure is gone in the next run, and at most `defects` runs failed.
+pub fn check_first_retry_recovery(name: &str, transcript: &str, defects: usize) -> OracleCheck {
+    let failures = script_failures(transcript);
+    // `file:line:col: call: what`. Lines and values move with the edits; the call does not.
+    let call = |message: &str| message.split(": ").nth(1).unwrap_or(message).to_owned();
+    if failures.is_empty() {
+        return OracleCheck::fail(name, "the script was never run as it was");
+    }
+    if let Some(pair) = failures.windows(2).find(|pair| call(&pair[0].0) == call(&pair[1].0)) {
+        return OracleCheck::fail(name, format!("still failing after a correction: {}", pair[1].0));
+    }
+    if failures.len() > defects {
+        return OracleCheck::fail(
+            name,
+            format!("{} failed runs for {defects} defects: {failures:?}", failures.len()),
+        );
+    }
+    OracleCheck::pass(name, format!("{} failed runs, each cleared by the next", failures.len()))
+}
+
+fn open_blend(path: &Path) -> Result<NativeEngine, String> {
+    let mut eng = NativeEngine::new().map_err(|e| format!("NativeEngine::new failed: {e}"))?;
+    eng.file_open(path)
+        .map_err(|e| format!("file_open {} failed: {e}", path.display()))?;
+    Ok(eng)
+}
+
+/// `fixed` objects are where they were; `lifted` ones only moved up or down.
+pub fn check_objects_moved_only_in_z(
+    name: &str,
+    before: &Path,
+    after: &Path,
+    fixed: &[&str],
+    lifted: &[&str],
+) -> OracleCheck {
+    let moved = (|| -> Result<Vec<String>, String> {
+        let (mut old, mut new) = (open_blend(before)?, open_blend(after)?);
+        let mut moved = Vec::new();
+        for (objects, axes) in [(fixed, 3), (lifted, 2)] {
+            for object in objects {
+                let place = |eng: &mut NativeEngine| {
+                    let found = eng
+                        .find(Kind::Object, object)
+                        .map_err(|e| format!("{object}: {e}"))?;
+                    object_world_pos(eng, found, 0)
+                };
+                let (a, b) = (place(&mut old)?, place(&mut new)?);
+                if (0..axes).any(|axis| (a[axis] - b[axis]).abs() > 0.001) {
+                    moved.push(format!("{object} {a:?} -> {b:?}"));
+                }
+            }
+        }
+        Ok(moved)
+    })();
+    match moved {
+        Ok(moved) if moved.is_empty() => {
+            OracleCheck::pass(name, format!("{fixed:?} unmoved; {lifted:?} moved only in height"))
+        }
+        Ok(moved) => OracleCheck::fail(name, moved.join("; ")),
+        Err(e) => OracleCheck::fail(name, e),
+    }
+}
+
+/// The names of all materials and the vertex count of `object`'s mesh.
+pub fn blend_materials_and_vertices(path: &Path, object: &str) -> Result<(Vec<String>, usize), String> {
+    let eng = open_blend(path)?;
+    let materials = eng
+        .items(Kind::Material)
+        .into_iter()
+        .map(|mat| {
+            let name = eng.get_json(mat, "name").map_err(|e| e.to_string())?;
+            Ok(name.as_str().unwrap_or_default().to_owned())
+        })
+        .collect::<Result<_, String>>()?;
+    let object = eng.find(Kind::Object, object).map_err(|e| e.to_string())?;
+    let mesh = eng
+        .mesh_read(object)
+        .map_err(|e| format!("read mesh: {e}"))?;
+    Ok((materials, mesh.positions.len()))
 }
 
 /// Strip line and block comments from source while respecting string literals.

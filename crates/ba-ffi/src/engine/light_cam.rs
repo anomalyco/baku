@@ -129,22 +129,32 @@ pub(crate) fn light_data_and_object(ctx: &mut EngineCtx<'_>, id: u32) -> Result<
     ctx.resolve_light(id)
 }
 
-fn validate_light(spec: &BaLight) -> Result {
-    if !(1..=4).contains(&spec.kind)
-        || !spec.rgb.iter().all(|v| v.is_finite() && *v >= 0.0)
-        || ![spec.energy, spec.size, spec.kelvin]
-            .into_iter()
-            .all(|v| v.is_finite() && v >= 0.0)
-        || !spec.eye.iter().all(|v| v.is_finite())
-        || !spec.target.iter().all(|v| v.is_finite())
-        || !(0.0..=std::f32::consts::PI).contains(&spec.angle)
-        || !(0.0..=1.0).contains(&spec.blend)
-        || (spec.kind == 4 && spec.size == 0.0)
-        || (spec.kind == 2 && spec.size > std::f32::consts::PI)
-    {
-        return Err(crate::invalid("invalid light"));
+pub(crate) fn validate_light(spec: &BaLight) -> Result {
+    use std::f32::consts::PI;
+    if !(1..=4).contains(&spec.kind) {
+        return Err(crate::invalid(&format!(
+            "light kind {} does not exist | fix: use baku.point, baku.sun, baku.spot or baku.area",
+            spec.kind
+        )));
     }
-    Ok(())
+    let [r, g, b] = spec.rgb;
+    let (energy, size) = match spec.kind {
+        2 => ("sun strength", "sun angle in radians"),
+        _ => ("light power in watts", "light size in metres"),
+    };
+    crate::within(energy, spec.energy, 0.0, f32::MAX)?;
+    crate::within(size, spec.size, 0.0, if spec.kind == 2 { PI } else { f32::MAX })?;
+    if spec.kind == 4 {
+        crate::above_zero("area light size in metres", spec.size)?;
+    }
+    for (channel, value) in [("red", r), ("green", g), ("blue", b)] {
+        crate::within(&format!("light color {channel}"), value, 0.0, f32::MAX)?;
+    }
+    crate::within("light temperature in kelvin", spec.kelvin, 0.0, f32::MAX)?;
+    crate::within("spot angle in radians", spec.angle, 0.0, PI)?;
+    crate::within("spot blend", spec.blend, 0.0, 1.0)?;
+    check_finite3(spec.eye, "light position")?;
+    check_finite3(spec.target, "light look_at target")
 }
 
 fn apply_light(ctx: &mut EngineCtx<'_>, obj: Handle, data: Handle, spec: &BaLight) -> Result {
@@ -237,9 +247,16 @@ fn find_named_object(ctx: &EngineCtx<'_>, name: &str, kind: u32) -> Result<Optio
     Ok(by_data)
 }
 
+fn unknown_named(ctx: &EngineCtx<'_>, label: &str, name: &str, kind: u32) -> crate::Failure {
+    let mut objects = ctx.engine.items(Kind::Object);
+    objects.retain(|&obj| object_kind_code(ctx.engine, obj) == kind);
+    let names: Vec<_> = objects.into_iter().map(|obj| ctx.object_name_str(obj)).collect();
+    crate::unknown_name(label, name, &names)
+}
+
 pub(crate) fn light_find(ctx: &mut EngineCtx<'_>, name: &str) -> Result<u32> {
     let obj = find_named_object(ctx, name, BA_OBJ_LIGHT)?
-        .ok_or_else(|| crate::invalid("unknown light name"))?;
+        .ok_or_else(|| unknown_named(ctx, "light", name, BA_OBJ_LIGHT))?;
     Ok(ctx.intern_light(obj))
 }
 
@@ -349,9 +366,7 @@ pub(crate) fn light_look_at(ctx: &mut EngineCtx<'_>, id: u32, tx: f32, ty: f32, 
 }
 
 pub(crate) fn light_set_energy(ctx: &mut EngineCtx<'_>, id: u32, watts: f32) -> Result {
-    if !watts.is_finite() || watts < 0.0 {
-        return Err(crate::invalid("invalid light energy"));
-    }
+    crate::within("light energy", watts, 0.0, f32::MAX)?;
     let (_, data) = light_data_and_object(ctx, id)?;
     ctx.engine
         .set_f64(data, "energy", f64::from(watts))
@@ -368,7 +383,7 @@ pub(crate) fn light_get_energy(ctx: &mut EngineCtx<'_>, id: u32) -> Result<f32> 
 pub(crate) fn light_set_color(ctx: &mut EngineCtx<'_>, id: u32, r: f32, g: f32, b: f32) -> Result {
     check_finite3([r, g, b], "light color")?;
     if r < 0.0 || g < 0.0 || b < 0.0 {
-        return Err(crate::invalid("invalid light color"));
+        return Err(crate::invalid(&format!("light color is [{r}, {g}, {b}] | fix: pass three numbers of 0 or more")));
     }
     let (_, data) = light_data_and_object(ctx, id)?;
     ctx.engine
@@ -384,9 +399,7 @@ pub(crate) fn light_get_color(ctx: &mut EngineCtx<'_>, id: u32) -> Result<[f32; 
 }
 
 pub(crate) fn light_set_temperature(ctx: &mut EngineCtx<'_>, id: u32, kelvin: f32) -> Result {
-    if !kelvin.is_finite() || kelvin <= 0.0 {
-        return Err(crate::invalid("invalid light temperature"));
-    }
+    crate::above_zero("light temperature in kelvin", kelvin)?;
     let (_, data) = light_data_and_object(ctx, id)?;
     ctx.engine
         .set_f64(data, "temperature", f64::from(kelvin))
@@ -400,7 +413,7 @@ pub(crate) fn light_set_temperature(ctx: &mut EngineCtx<'_>, id: u32, kelvin: f3
 
 pub(crate) fn light_set_spread(ctx: &mut EngineCtx<'_>, id: u32, radians: f32) -> Result {
     if !radians.is_finite() || !(0.0..=std::f32::consts::PI).contains(&radians) {
-        return Err(crate::invalid("invalid light spread angle (0..=PI)"));
+        return Err(crate::invalid(&format!("light spread is {radians} radians | fix: pass 0 to 3.1415")));
     }
     let (_, data) = light_data_and_object(ctx, id)?;
     ctx.engine
@@ -421,7 +434,7 @@ pub(crate) fn light_set_shadow(ctx: &mut EngineCtx<'_>, id: u32, enabled: bool) 
 
 pub(crate) fn light_set_visibility(ctx: &mut EngineCtx<'_>, id: u32, mask: u32) -> Result {
     if mask > 63 {
-        return Err(crate::invalid("invalid light visibility mask (0..=63)"));
+        return Err(crate::invalid(&format!("ray mask is {mask} | fix: add up RAY_CAMERA, RAY_DIFFUSE, RAY_GLOSSY, RAY_TRANSMISSION, RAY_VOLUME and RAY_SHADOW, or use RAY_ALL")));
     }
     let (obj, _) = light_data_and_object(ctx, id)?;
     const RAYS: [&str; 6] = [
@@ -470,9 +483,7 @@ pub(crate) fn light_link(
 }
 
 pub(crate) fn light_key_energy(ctx: &mut EngineCtx<'_>, id: u32, frame: u32, watts: f32) -> Result {
-    if !watts.is_finite() || watts < 0.0 {
-        return Err(crate::invalid("invalid light energy"));
-    }
+    crate::within("light energy", watts, 0.0, f32::MAX)?;
     let (_, data) = light_data_and_object(ctx, id)?;
     ctx.engine
         .keyframes_insert(data, "energy", &[(f64::from(frame), vec![watts])])
@@ -491,7 +502,7 @@ pub(crate) fn light_key_color(
 ) -> Result {
     check_finite3([r, g, b], "light color")?;
     if r < 0.0 || g < 0.0 || b < 0.0 {
-        return Err(crate::invalid("invalid light color"));
+        return Err(crate::invalid(&format!("light color is [{r}, {g}, {b}] | fix: pass three numbers of 0 or more")));
     }
     let (_, data) = light_data_and_object(ctx, id)?;
     ctx.engine
@@ -507,9 +518,7 @@ pub(crate) fn light_key_temperature(
     frame: u32,
     kelvin: f32,
 ) -> Result {
-    if !kelvin.is_finite() || kelvin <= 0.0 {
-        return Err(crate::invalid("invalid light temperature"));
-    }
+    crate::above_zero("light temperature in kelvin", kelvin)?;
     let (_, data) = light_data_and_object(ctx, id)?;
     ctx.engine
         .set_bool(data, "use_temperature", true)
@@ -566,20 +575,22 @@ fn find_named_camera_view(ctx: &EngineCtx<'_>) -> Option<Handle> {
         .find(|&obj| is_camera_object(ctx.engine, obj))
 }
 
+fn check_dof(focus_m: f32, fstop: f32) -> Result {
+    crate::within("camera focus distance in metres", focus_m, 0.0, f32::MAX)?;
+    crate::within("camera f-stop", fstop, 0.0, f32::MAX)?;
+    if (focus_m == 0.0) != (fstop == 0.0) {
+        return Err(crate::invalid(&format!(
+            "depth of field got focus {focus_m} m and f-stop {fstop} | fix: pass both above 0, or both 0 for everything sharp"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_camera(spec: &BaCamera) -> Result {
-    if !spec.eye.iter().all(|v| v.is_finite()) || !spec.target.iter().all(|v| v.is_finite()) {
-        return Err(crate::invalid("invalid camera transform"));
-    }
-    if !spec.lens_mm.is_finite() || spec.lens_mm <= 0.0 {
-        return Err(crate::invalid("camera lens_mm must be positive"));
-    }
-    if ![spec.focus_m, spec.fstop]
-        .into_iter()
-        .all(|v| v.is_finite() && v >= 0.0)
-        || (spec.focus_m == 0.0) != (spec.fstop == 0.0)
-    {
-        return Err(crate::invalid("invalid camera DOF"));
-    }
+    check_finite3(spec.eye, "camera position")?;
+    check_finite3(spec.target, "camera look_at target")?;
+    crate::above_zero("camera lens in mm", spec.lens_mm)?;
+    check_dof(spec.focus_m, spec.fstop)?;
     if spec.continuous > 1 {
         return Err(crate::invalid("invalid camera continuity flag"));
     }
@@ -594,7 +605,7 @@ fn validate_camera(spec: &BaCamera) -> Result {
             && spec.shutter_open != -spec.shutter_close)
         || !(spec.shutter_close - spec.shutter_open).is_finite()
     {
-        return Err(crate::invalid("invalid camera shutter"));
+        return Err(crate::invalid(&format!("camera shutter is {} from {} to {} | fix: pass a duration of 0 or more, an opening of 0 or less and a closing of 0 or more", spec.shutter, spec.shutter_open, spec.shutter_close)));
     }
     Ok(())
 }
@@ -618,13 +629,7 @@ fn clamp_aperture_ratio(ctx: &mut EngineCtx<'_>, data: Handle) -> Result<f32> {
 }
 
 fn set_camera_dof_on(ctx: &mut EngineCtx<'_>, data: Handle, focus_m: f32, fstop: f32) -> Result {
-    if ![focus_m, fstop]
-        .into_iter()
-        .all(|v| v.is_finite() && v >= 0.0)
-        || (focus_m == 0.0) != (fstop == 0.0)
-    {
-        return Err(crate::invalid("invalid camera DOF"));
-    }
+    check_dof(focus_m, fstop)?;
     if focus_m == 0.0 {
         ctx.engine
             .set_f64(data, "dof.focus_distance", 0.0)
@@ -672,7 +677,7 @@ fn apply_camera_spec(
 
 pub(crate) fn camera_find(ctx: &mut EngineCtx<'_>, name: &str) -> Result<u32> {
     let obj = find_named_object(ctx, name, BA_OBJ_CAMERA)?
-        .ok_or_else(|| crate::invalid("unknown camera name"))?;
+        .ok_or_else(|| unknown_named(ctx, "camera", name, BA_OBJ_CAMERA))?;
     Ok(ctx.intern_camera(obj))
 }
 
@@ -772,9 +777,7 @@ pub(crate) fn camera_look_at(
 }
 
 pub(crate) fn camera_set_lens(ctx: &mut EngineCtx<'_>, id: u32, lens_mm: f32) -> Result {
-    if !lens_mm.is_finite() || lens_mm <= 0.0 {
-        return Err(crate::invalid("camera lens_mm must be positive"));
-    }
+    crate::above_zero("camera lens in mm", lens_mm)?;
     let (_, data) = ctx.resolve_camera(id)?;
     ctx.engine
         .set_f64(data, "lens", f64::from(lens_mm))
@@ -802,7 +805,7 @@ pub(crate) fn camera_set_shift(
     shift_y: f32,
 ) -> Result {
     if !shift_x.is_finite() || !shift_y.is_finite() {
-        return Err(crate::invalid("invalid camera shift"));
+        return Err(crate::invalid(&format!("camera shift is [{shift_x}, {shift_y}] | fix: pass finite numbers")));
     }
     let (_, data) = ctx.resolve_camera(id)?;
     ctx.engine
@@ -884,7 +887,7 @@ fn fit_camera(points: &[Vec3], back: Vec3, fill: f32, lens: f32, dims: Vec2) -> 
     }
     let eye = center + back * distance;
     if !eye.is_finite() || eye == center {
-        return Err(crate::invalid("unrepresentable camera"));
+        return Err(crate::invalid("the target has no size, so no distance frames it | fix: frame an object with a size above 0"));
     }
     Ok(BaCamera {
         eye: eye.into(),
@@ -920,7 +923,9 @@ pub(crate) fn camera_fit(
         || w == 0
         || h == 0
     {
-        return Err(crate::invalid("invalid camera fit parameters"));
+        return Err(crate::invalid(&format!(
+            "camera fit got a {w} x {h} frame, angles {az} and {el}, fill {fill} and lens {lens} mm | fix: pass a frame of 1 or more pixels, angles in radians, a fill above 0 up to 1 and a lens above 0"
+        )));
     }
     let mut objects = Vec::new();
     if ids.is_empty() {
@@ -934,13 +939,16 @@ pub(crate) fn camera_fit(
         for &id in ids {
             let obj = ctx.resolve_object(id)?;
             if !seen.insert(obj) || is_hidden(ctx, obj)? {
-                return Err(crate::invalid("unknown, hidden or duplicate target"));
+                return Err(crate::invalid(&format!(
+                    "target '{}' is hidden or listed twice | fix: pass visible objects once each",
+                    ctx.object_name_str(obj)
+                )));
             }
             objects.push(obj);
         }
     }
     if objects.is_empty() {
-        return Err(crate::invalid("empty or invalid target"));
+        return Err(crate::invalid("there is no visible object to frame | fix: add or show an object first"));
     }
     let mut points = Vec::new();
     for obj in objects {
@@ -948,7 +956,7 @@ pub(crate) fn camera_fit(
         points.extend(bounds_points(&bounds)?);
     }
     if points.is_empty() {
-        return Err(crate::invalid("empty or invalid target"));
+        return Err(crate::invalid("there is no visible object to frame | fix: add or show an object first"));
     }
     let back = camera_orbit(az, el);
     fit_camera(&points, back, fill, lens, Vec2::new(w as f32, h as f32))
@@ -960,9 +968,7 @@ pub(crate) fn camera_frame_object(
     obj_id: u32,
     margin: f32,
 ) -> Result {
-    if !margin.is_finite() || margin <= 0.0 {
-        return Err(crate::invalid("invalid camera frame margin"));
-    }
+    crate::above_zero("camera frame margin", margin)?;
     let (cam_obj, cam_data) = ctx.resolve_camera(cam_id)?;
     let target_obj = ctx.resolve_object(obj_id)?;
     let bounds = ctx.world_bounds(target_obj, true)?;
@@ -1081,9 +1087,7 @@ pub(crate) fn camera_key_target(
 }
 
 pub(crate) fn camera_key_lens(ctx: &mut EngineCtx<'_>, frame: u32, lens_mm: f32) -> Result {
-    if !lens_mm.is_finite() || lens_mm <= 0.0 {
-        return Err(crate::invalid("camera lens_mm must be positive"));
-    }
+    crate::above_zero("camera lens in mm", lens_mm)?;
     let (_, data) = camera_view(ctx)?;
     ctx.engine
         .keyframes_insert(data, "lens", &[(f64::from(frame), vec![lens_mm])])
@@ -1098,13 +1102,7 @@ pub(crate) fn camera_key_dof(
     focus_m: f32,
     fstop: f32,
 ) -> Result {
-    if ![focus_m, fstop]
-        .into_iter()
-        .all(|v| v.is_finite() && v >= 0.0)
-        || (focus_m == 0.0) != (fstop == 0.0)
-    {
-        return Err(crate::invalid("invalid camera DOF keyframe"));
-    }
+    check_dof(focus_m, fstop)?;
     let (_, data) = camera_view(ctx)?;
     set_camera_dof_on(ctx, data, focus_m, fstop)?;
     let frame = f64::from(frame);
@@ -1119,9 +1117,7 @@ pub(crate) fn camera_key_dof(
 }
 
 pub(crate) fn camera_set_shutter(ctx: &mut EngineCtx<'_>, shutter: f32) -> Result {
-    if !shutter.is_finite() || shutter < 0.0 {
-        return Err(crate::invalid("camera shutter must be non-negative"));
-    }
+    crate::within("camera shutter", shutter, 0.0, f32::MAX)?;
     let scene = ctx.engine.active_scene().map_err(shim_err)?;
     ctx.engine
         .set_bool(scene, "render.use_motion_blur", shutter > 0.0)
@@ -1161,7 +1157,7 @@ pub(crate) fn camera_set_ex(ctx: &mut EngineCtx<'_>, cfg: &BaCameraEx) -> Result
         || cfg.far < 0.0
         || cfg.aperture_ratio < 0.0
     {
-        return Err(crate::invalid("invalid extended camera optics"));
+        return Err(crate::invalid("a camera optics setting is out of range | fix: use projection 0 or 1, sensor_fit 0 to 2, and sizes, ortho_scale, near, far and aperture_ratio of 0 or more"));
     }
     let (_, data) = camera_view(ctx)?;
     ctx.engine

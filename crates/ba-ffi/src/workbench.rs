@@ -180,7 +180,7 @@ pub(crate) fn format_frame_pattern(pattern: &str, frame: u32) -> Result<String> 
 
 fn resolve_frame_range(start: u32, end: u32, step: u32) -> Result<Vec<u32>> {
     if end < start {
-        return Err(invalid("end_frame must be >= start_frame"));
+        return Err(invalid(&format!("the frames run from {start} to {end} | fix: set end_frame at or after start_frame")));
     }
     let step = if step == 0 { 1 } else { step };
     let count = ((u64::from(end) - u64::from(start)) / u64::from(step)) + 1;
@@ -445,7 +445,7 @@ fn render_sequence_inner(job: SequenceJob<'_>) -> Result<Vec<PathBuf>> {
             "frame pattern must include a frame number placeholder (e.g. frame_%04d.png) for multi-frame sequences",
         ));
     }
-    fs::create_dir_all(out_dir).map_err(io)?;
+    fs::create_dir_all(out_dir).map_err(crate::io_at(out_dir))?;
     let preview = match crate::active_preview_preset() {
         Some(preset) => Some((preset, crate::parse_preview_device(device)?)),
         None => None,
@@ -756,7 +756,7 @@ pub unsafe extern "C" fn ba_scene_render_beats(
         };
         let out_root = PathBuf::from(unsafe { path_text(out_dir)? });
         let beats_dir = out_root.join("beats");
-        fs::create_dir_all(&beats_dir).map_err(io)?;
+        fs::create_dir_all(&beats_dir).map_err(crate::io_at(&beats_dir))?;
 
         let marks: Vec<(u32, String)> = if beat_count > 0 {
             let raw = unsafe { slice(beats, beat_count)? };

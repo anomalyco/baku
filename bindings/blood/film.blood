@@ -98,11 +98,11 @@ pub fn Scene.render_engine(s: Scene, engine: str) needs { Baku } fails { BaError
 
 priv fn cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { BaError } {
     try { std.ffi.CStr.from_str(s)? } catch {
-        std.Malformed { .. } => fail BaError { status: BA_INVALID_ARGUMENT }
+        std.Malformed { .. } => fail BaError { status: BA_INVALID_ARGUMENT, said: "text contains a NUL byte: '${s}' | fix: remove the NUL byte" }
     }
 }
-priv fn same(a: Scene, b: Scene) fails { BaError } {
-    if a.handle != b.handle { fail BaError { status: BA_INVALID_HANDLE } }
+priv fn same(a: Scene, b: Scene) needs { Baku } fails { BaError } {
+    if a.handle != b.handle { fail rejected(BA_INVALID_HANDLE, "the two values belong to different scenes | fix: create or look up both with the same `s`") }
 }
 
 /// Run a buffer-protocol call with a growing byte buffer until it fits.
@@ -422,7 +422,7 @@ pub fn Obj.update_mesh(o: Obj, xyz: [f32], normals: [f32], indices: [u32]) -> Ob
     o
 }
 pub fn Obj.uv(o: Obj, data: [f32]) -> Obj needs { Baku } fails { BaError } {
-    if data.len % 2 != 0 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    packed("data", data.len, 2u64, "u, v")?
     expect_ok(Baku.uv(o.scene.handle, o.id, data, std.ffi.CSize.from_u64(data.len / 2)))?
     o
 }
@@ -974,7 +974,7 @@ priv fn prefilter_code(kept: u32, name: str) -> u32 fails { BaError } {
         "none" => 1u32,
         "fast" => 2u32,
         "accurate" => 3u32,
-        _ => fail BaError { status: BA_INVALID_ARGUMENT }
+        _ => fail BaError { status: BA_INVALID_ARGUMENT, said: "denoise_prefilter \"${name}\" is not one of \"none\", \"fast\", \"accurate\"" }
     }
 }
 /// Change the scene's settings for good: they apply to every render from then on,
@@ -1064,7 +1064,7 @@ pub fn Scene.render(s: Scene, f: Film, path: str, frame: u32) needs { Baku } fai
     capture(s, f, path, frames, 0)?
 }
 pub fn Scene.contact_sheet(s: Scene, f: Film, path: str, sheet: ContactSheet) needs { Baku } fails { BaError } {
-    if sheet.columns == 0 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    if sheet.columns == 0 { fail rejected(BA_INVALID_ARGUMENT, "contact sheet columns is 0 | fix: set `columns` to 1 or more") }
     capture(s, f, path, sheet.frames, sheet.columns)?
 }
 pub fn Scene.save_blend(s: Scene, path: str, frame: u32) needs { Baku } fails { BaError } {
@@ -1170,7 +1170,7 @@ pub fn preset_from_name(name: str) -> u32 fails { BaError } {
         "master" | "high" => BA_VIDEO_MASTER,
         "social" | "social-x" | "web" => BA_VIDEO_SOCIAL,
         "prores" | "prores422hq" | "mov" => BA_VIDEO_PRORES,
-        _ => fail BaError { status: BA_INVALID_ARGUMENT }
+        _ => fail BaError { status: BA_INVALID_ARGUMENT, said: "video preset \"${name}\" is not one of \"preview\", \"master\", \"social\", \"prores\"" }
     }
 }
 
@@ -1179,14 +1179,14 @@ pub fn layout_from_name(name: str) -> u32 fails { BaError } {
     match name {
         "grid" => BA_SHEET_GRID,
         "hero_top" | "hero-top" | "hero" => BA_SHEET_HERO_TOP,
-        _ => fail BaError { status: BA_INVALID_ARGUMENT }
+        _ => fail BaError { status: BA_INVALID_ARGUMENT, said: "contact sheet layout \"${name}\" is not one of \"grid\", \"hero_top\"" }
     }
 }
 
 /// Generate `count` evenly spaced beat marks across `start_frame..=end_frame`.
 pub fn auto_beats(start_frame: u32, end_frame: u32, count: u32) -> Vec<BeatMark> fails { BaError } {
     if count == 0u32 || end_frame < start_frame {
-        fail BaError { status: BA_INVALID_ARGUMENT }
+        fail BaError { status: BA_INVALID_ARGUMENT, said: "cannot place ${count} beats on frames ${start_frame}..${end_frame} | fix: pass a count of 1 or more and an end frame at or after the start frame" }
     }
     let out: Vec<BeatMark> = []
     if count == 1u32 {

@@ -115,9 +115,9 @@ USAGE:
     ba-bench eval --compare <baseline.toml> <candidate.toml> [--out-md PATH]
 
 OPTIONS:
-    --list                 list all 19 available eval tasks and exit
+    --list                 list all 21 available eval tasks and exit
     --task ID              run one task (repeatable)
-    --all                  run all 19 eval tasks
+    --all                  run all 21 eval tasks
     --mode MODE            `oracle-smoke`, `opencode`, or `agent`
                            (defaults to `opencode` when --model or --matrix is given)
     --matrix PATH          TOML model matrix (see crates/ba-bench/eval-matrix.toml)

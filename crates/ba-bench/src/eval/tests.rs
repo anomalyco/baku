@@ -204,7 +204,7 @@ fn shipped_eval_matrix_toml_parses_and_allows_custom_models() {
 
 #[test]
 fn all_tasks_have_clean_prompts_and_rubrics() {
-    assert_eq!(tasks::ALL_TASKS.len(), 19);
+    assert_eq!(tasks::ALL_TASKS.len(), 21);
     let mut ids = std::collections::HashSet::new();
     for spec in tasks::ALL_TASKS {
         assert!(ids.insert(spec.id), "duplicate task id {}", spec.id);
@@ -221,22 +221,98 @@ fn all_tasks_have_clean_prompts_and_rubrics() {
         assert!(!rubric.is_empty(), "{}: empty rubric", spec.id);
     }
 
-    // `discovery-and-self-fix` must be strictly goal-only (zero internal API names!).
-    let disc = tasks::prompt("discovery-and-self-fix", "CPU");
-    for forbidden in [
-        "camera.project",
-        "spatial.clearance",
-        "scene.inspect",
-        "ba lint",
-        "s.lint",
-        "bounds()",
-        "--preview",
-        "--views",
+    // These prompts must be strictly goal-only (zero internal API names!).
+    for task in ["discovery-and-self-fix", "lookdev-prefinal-check"] {
+        let goal = tasks::prompt(task, "CPU");
+        for forbidden in [
+            "image stats",
+            "ba guide lookdev",
+            "place_on",
+            "camera.project",
+            "spatial.clearance",
+            "scene.inspect",
+            "ba lint",
+            "s.lint",
+            "bounds()",
+            "--preview",
+            "--views",
+        ] {
+            assert!(
+                !goal.contains(forbidden),
+                "{task} prompt leaked internal API {forbidden:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn lookups_and_per_prop_checks_are_neither_renders_nor_frame_loops() {
+    for command in [
+        "for c in spatial.clearance render.frame; do ba describe $c; done",
+        "for p in Mug Bowl; do ba --session s spatial.clearance --a $p --b Table; done; ba --session s render.frame --path final.png",
     ] {
-        assert!(
-            !disc.contains(forbidden),
-            "discovery-and-self-fix prompt leaked internal API {forbidden:?}"
-        );
+        assert!(opencode::scan_for_render_workarounds(command, None).is_empty(), "{command}");
+    }
+    for command in [
+        "for f in 1 2; do ba --session s render.frame --frame $f --path f$f.png; done",
+        "seq 1 9 | xargs -I{} ba --session s render.frame --frame {} --path f{}.png",
+    ] {
+        assert!(!opencode::scan_for_render_workarounds(command, None).is_empty(), "{command}");
+    }
+
+    let measured = "$ ba describe render.frame --full | head\n[exit_code=0]\n$ ba --session s spatial.clearance --a Mug --b Table\n[exit_code=0]\n$ ba --session s render.frame --path final.png\n[exit_code=0]\n";
+    assert!(opencode::analyze_plain_transcript(measured).0.pre_render_qa);
+    let unmeasured = measured.replace("--session s spatial.clearance --a Mug --b Table", "describe spatial.clearance");
+    assert!(!opencode::analyze_plain_transcript(&unmeasured).0.pre_render_qa);
+}
+
+#[test]
+fn commands_after_a_heredoc_are_seen_and_its_body_is_not() {
+    let command = "cat > a.blood <<'EOF'\nfor i in 0..3 {\n}\nEOF\nba run a.blood --session s \\\n  --preset workbench --render a.png\nba --session s render.frame --path b.png";
+    let run: Vec<_> = opencode::shell_lines(command)
+        .into_iter()
+        .filter_map(|(runs, line)| runs.then_some(line))
+        .collect();
+    assert_eq!(
+        run,
+        [
+            "cat > a.blood <<'EOF'",
+            "ba run a.blood --session s   --preset workbench --render a.png",
+            "ba --session s render.frame --path b.png",
+        ]
+    );
+    assert!(opencode::scan_for_render_workarounds(command, None).is_empty());
+}
+
+#[test]
+fn error_oracles_tell_recovery_from_repetition_and_codes() {
+    let failed = |message: &str, hint: &str| {
+        format!(
+            "[turn 1 | shell | completed | 9ms]\n$ ba run dress.blood\n{{\"ok\":false,\"error\":{{\"code\":\"SCRIPT_ERROR\",\"message\":\"{message}\",\"fix_hint\":\"{hint}\"}}}}\n"
+        )
+    };
+    let bevel = failed("dress.blood:7:13: Obj.bevel: too wide", "pass at most 0.019");
+    let color = failed("dress.blood:12:13: s.light: blue is -0.7", "pass 0 or more");
+    let recovered = format!("{bevel}{color}");
+    assert!(oracle::check_no_opaque_errors("e", &recovered).passed);
+    assert!(oracle::check_first_retry_recovery("e", &recovered, 2).passed);
+    assert!(!oracle::check_first_retry_recovery("e", &recovered, 1).passed);
+    assert!(!oracle::check_first_retry_recovery("e", "$ ba run dress.blood\n", 2).passed);
+
+    // Running the unchanged script twice is no failed correction; the same call failing after an
+    // edit is, even with another value on another line.
+    let edit = "[turn 2 | shell | completed | 9ms]\n$ sed -i 's/0.03/0.02/' dress.blood\n";
+    let again = failed("dress.blood:9:13: Obj.bevel: still too wide", "pass at most 0.019");
+    assert!(oracle::check_first_retry_recovery("e", &format!("{bevel}{bevel}"), 1).passed);
+    assert!(!oracle::check_first_retry_recovery("e", &format!("{bevel}{edit}{bevel}"), 6).passed);
+    assert!(!oracle::check_first_retry_recovery("e", &format!("{bevel}{edit}{again}"), 6).passed);
+
+    assert!(!oracle::check_no_opaque_errors("e", &failed("bevel failed", "")).passed);
+    assert!(!oracle::check_no_opaque_errors("e", &failed("failed with BA_ENGINE (5)", "fix it")).passed);
+    let numbered = format!("error[{}]: flag", ["BA", "404"].concat());
+    assert!(!oracle::check_no_opaque_errors("e", &numbered).passed);
+    for harmless in ["BAPCLD02", "BASIM001"] {
+        assert_eq!(oracle::find_numbered_code(harmless), None, "{harmless}");
     }
 }
 
@@ -298,7 +374,7 @@ fn efficiency_detects_pre_render_qa_and_self_correction_loop() {
             turn: 1,
             tool: "shell".into(),
             status: "completed".into(),
-            command: "ba guide qa && ba --session s camera.project --objects '[\"Hero\"]'".into(),
+            command: "ba guide lookdev && ba --session s camera.project --objects '[\"Hero\"]'".into(),
             exit_code: Some(0),
             ..Default::default()
         },
@@ -365,6 +441,7 @@ fn prohibited_tool_scanner_is_strict_without_false_positives() {
         "echo \"never use ffmpeg or python3 or node\"",
         "echo \"never use PIL, numpy, imageio_ffmpeg, or drifts.py\"",
         "grep ShaderNodeValue scene.blood",
+        "ba search inspect node | head",
         "# ffmpeg comment only",
         "ba run scene.blood # not numpy or PIL",
         "cat <<'EOF' > scene.blood\nlet v = g.node(\"value\")?\npython3 in heredoc\nEOF\nba run scene.blood",

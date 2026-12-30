@@ -1257,13 +1257,11 @@ pub unsafe extern "C" fn ba_scene_material(
         let m = unsafe { pointer(mat.cast_mut())?.read() };
         let out = pointer(out)?;
         if name.is_empty() || name.contains('\0') {
-            return Err(invalid(&format!(
-                "invalid material name '{name}': name must be non-empty and contain no NUL bytes"
-            )));
+            return Err(invalid("the material name is empty | fix: pass a non-empty name"));
         }
         if d.scene.materials.iter().any(|s| s.name == name) {
             return Err(invalid(&format!(
-                "duplicate material name '{name}': a material named '{name}' already exists in this scene"
+                "duplicate material name '{name}': this scene already has it | fix: edit it with s.find_material(\"{name}\")?.update(...), or start from an empty scene with `ba run --reset`"
             )));
         }
         if !nonnegative(m.rgb)
@@ -1551,9 +1549,11 @@ impl BaCamera {
 
 pub(super) fn aim(eye: [f32; 3], target: [f32; 3]) -> Result<Transform> {
     let eye = Vec3::from(eye);
-    let dir = (Vec3::from(target) - eye)
-        .try_normalize()
-        .ok_or_else(|| invalid("invalid look_at direction"))?;
+    let dir = (Vec3::from(target) - eye).try_normalize().ok_or_else(|| {
+        invalid(&format!(
+            "the look_at target {target:?} is the position itself, so there is no direction to face | fix: move the position or the target"
+        ))
+    })?;
     let up = if dir.z.abs() > 0.99999 {
         Vec3::Y
     } else {
@@ -2071,7 +2071,11 @@ pub unsafe extern "C" fn ba_scene_render_ex(
             || count > isize::MAX as usize / 4
             || cfg.columns == 0 && count != 1
         {
-            return Err(invalid("invalid device or frame list"));
+            return Err(invalid(if count == 0 {
+                "the frame list is empty | fix: pass at least one frame"
+            } else {
+                "several frames need a sheet layout | fix: set `columns` to 1 or more"
+            }));
         }
         let frames =
             unsafe { std::slice::from_raw_parts(pointer(frames.cast_mut())?.as_ptr(), count) };
@@ -2106,7 +2110,7 @@ pub unsafe extern "C" fn ba_scene_render_ex(
             );
         }
         if let Some(parent) = Path::new(&path).parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(io)?;
+            fs::create_dir_all(parent).map_err(crate::io_at(parent))?;
         }
         let dir = worker::scratch()?;
         let mut tiles = Vec::new();
@@ -2193,17 +2197,7 @@ pub unsafe extern "C" fn ba_scene_render_ex(
 }
 
 pub(super) fn parse_light(mut l: BaLight) -> Result<(Transform, BaLight)> {
-    if !(1..=4).contains(&l.kind)
-        || !nonnegative(l.rgb)
-        || !nonnegative([l.energy, l.size, l.kelvin])
-        || !l.eye.into_iter().all(f32::is_finite)
-        || !(0.0..=std::f32::consts::PI).contains(&l.angle)
-        || !(0.0..=1.0).contains(&l.blend)
-        || l.kind == 4 && l.size == 0.
-        || l.kind == 2 && l.size > std::f32::consts::PI
-    {
-        return Err(invalid("invalid light"));
-    }
+    engine::light_cam::validate_light(&l)?;
     if l.kelvin > 0. {
         let tint = ba_fluid_gpu::materials::blackbody_color(l.kelvin);
         l.rgb = std::array::from_fn(|i| l.rgb[i] * tint[i]);

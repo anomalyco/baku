@@ -72,7 +72,7 @@ pub fn blood_compile_fix_hint(diagnostics: str) -> str {
 pub const DIRECT_WS_SUBDIR: str = "ws-direct"
 pub const DIRECT_LOCK_NAME: str = "compiler-direct.lock"
 pub const DIRECT_SDK_DOMAIN: str = "baku-blood-direct-sdk/v1"
-pub const DIRECT_ARTIFACT_DOMAIN: str = "baku-blood-direct-artifact/v1"
+pub const DIRECT_ARTIFACT_DOMAIN: str = "baku-blood-direct-artifact/v2"
 
 pub struct CompiledBlood {
     pub plugin_path: str,
@@ -1547,6 +1547,8 @@ fn compile_under_lock(
     argv.push("build")
     argv.push("ba_script")
     argv.push("--dev")
+    // Line tables let a failed run name the script line.
+    argv.push("--symbols")
     argv.push("--emit")
     argv.push("cdylib")
     argv.push("--emit-header")

@@ -32,7 +32,7 @@ pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 /// Return up to `limit` closest candidates normalized for case and underscores.
-pub(crate) fn nearest<'a>(input: &str, candidates: &[&'a str], limit: usize) -> Vec<&'a str> {
+pub fn nearest<'a>(input: &str, candidates: &[&'a str], limit: usize) -> Vec<&'a str> {
     let norm = |s: &str| {
         s.chars()
             .filter(|c| !matches!(c, '_' | '-' | ' '))
@@ -58,42 +58,29 @@ pub(crate) fn nearest<'a>(input: &str, candidates: &[&'a str], limit: usize) -> 
     scored.into_iter().take(limit).map(|(_, s)| s).collect()
 }
 
-pub(crate) fn err(code: &str, message: impl AsRef<str>, got: Option<&str>, help: impl AsRef<str>, fix: Option<&str>) -> Error {
-    let mut out = format!("error[{code}]: {}", message.as_ref().replace('\n', " "));
+/// `message, got X | fix: what to pass; such as an example`.
+pub(crate) fn err(message: impl AsRef<str>, got: Option<&str>, help: impl AsRef<str>, fix: Option<&str>) -> Error {
+    let mut out = message.as_ref().replace('\n', " ");
     if let Some(g) = got {
-        out.push_str(&format!(" | got: {g}"));
+        out.push_str(&format!(", got {g}"));
     }
-    if !help.as_ref().is_empty() {
-        out.push_str(&format!(" | help: {}", help.as_ref().replace('\n', " ")));
-    }
-    if let Some(f) = fix {
-        out.push_str(&format!(" | fix: {}", f.replace('\n', " ")));
+    let help = help.as_ref().replace('\n', " ");
+    let example = fix.map(|f| format!("such as {}", f.replace('\n', " ")));
+    let advice: Vec<String> = [Some(help).filter(|h| !h.is_empty()), example].into_iter().flatten().collect();
+    if !advice.is_empty() {
+        out.push_str(&format!(" | fix: {}", advice.join(", ")));
     }
     anyhow!(out)
 }
 
-pub(crate) fn unknown(code: &str, kind: &str, got: &str, valid: &[&str], fix_fmt: impl Fn(&str) -> String) -> Error {
-    let hits = nearest(got, valid, 3);
-    let help = if hits.is_empty() {
-        if valid.len() <= 14 {
-            format!("valid {kind}s: {}", valid.join(", "))
-        } else {
-            format!("{} valid {kind}s; see ba guide shape", valid.len())
-        }
-    } else if valid.len() <= 12 {
-        format!(
-            "did you mean {}? (valid: {})",
-            hits.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(", "),
-            valid.join(", ")
-        )
-    } else {
-        format!(
-            "did you mean {}?",
-            hits.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(", ")
-        )
-    };
-    let fix = hits.first().map(|h| fix_fmt(h));
-    err(code, format!("unknown {kind} '{got}'"), Some(&format!("\"{got}\"")), help, fix.as_deref())
+pub(crate) fn unknown(kind: &str, got: &str, valid: &[&str], fix_fmt: impl Fn(&str) -> String) -> Error {
+    let fix = nearest(got, valid, 1).first().map(|h| fix_fmt(h));
+    err(
+        format!("{kind} \"{got}\" does not exist"),
+        None,
+        format!("use one of {}", valid.join(", ")),
+        fix.as_deref(),
+    )
 }
 
 #[cfg(test)]

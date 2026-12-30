@@ -1454,7 +1454,7 @@ fn guide_cli_contract_compact_sections_search_and_traversal_rejection() {
     );
     assert!(ext_search_text.contains("zqv712pose"), "{ext_search_text}");
 
-    // Unknown topic reports BA401 and lists available sections.
+    // Unknown topic names what was asked for and lists available sections.
     let unknown = guide_run(
         &ba,
         root.path(),
@@ -1469,7 +1469,7 @@ fn guide_cli_contract_compact_sections_search_and_traversal_rejection() {
     assert_eq!(unknown_err["error"]["code"], "UNKNOWN_COMMAND");
     assert_eq!(
         unknown_err["error"]["message"],
-        "error[BA401]: Unknown topic or command 'no.such.topic'"
+        "no guide topic or command is named 'no.such.topic'"
     );
     let hint = unknown_err["error"]["fix_hint"].as_str().unwrap_or("");
     assert!(
@@ -1535,7 +1535,7 @@ fn guide_cli_contract_compact_sections_search_and_traversal_rejection() {
         );
         assert_eq!(
             err["error"]["message"],
-            format!("error[BA401]: Unknown topic '{topic}' for extension 'demo.ext'")
+            format!("extension 'demo.ext' has no guide topic '{topic}'")
         );
         assert!(
             err["error"]["fix_hint"]
