@@ -5,9 +5,11 @@
   </picture>
 </p>
 
-Agents write [Psychoscript](https://github.com/anomalyco/psychoscript). Blender does the rest.
+Agents write [Blood](https://github.com/anomalyco/blood). Blender does the rest.
 
 No add-on, no arbitrary Python: agents get a confined language, exact rollback and snapshots in a headless Blender that stays warm.
+
+[Bloodshot](https://github.com/anomalyco/bloodshot), a code-first film studio written in Blood, runs on Baku.
 
 Runs on Linux x86_64, macOS Apple silicon, and Windows x64.
 
@@ -103,8 +105,7 @@ unverified backend only as a session preference.
 Worker heartbeats cover slot waits and long frames, not just changes in
 progress. They signal a live connection, not a healthy Blender render.
 A stuck background render can keep its slot until you use `job.cancel`.
-`render.frame` has no runtime limit. `script.run` enforces its own work
-budget, excluding GPU admission waits.
+`render.frame` has no runtime limit.
 
 Live simulation caches cannot travel with an isolated render. GPU work
 is refused for unbaked cloth, soft bodies, particles, dynamic paint and
