@@ -1,0 +1,44 @@
+[package]
+name = "ba-tear-blackbox"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Implementation-agnostic black-box Tear MBT/PBT suite for Baku and Baku Farm (zero internal Baku crate dependencies)"
+
+# Standalone workspace: intentionally depends on ZERO internal Baku crates (no ba-*,
+# no ufbx-write, no path dependencies, no test-hooks). Runs unchanged against any
+# BA_TEAR_BIN_DIR containing `ba` and `ba-daemon` (Rust today, pure-Blood tomorrow).
+[workspace]
+
+[lib]
+name = "ba_tear_bb"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ba-tear-bb"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+blake3 = "1"
+exr = { version = "1.74.3", default-features = false }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+glam = "0.30"
+hound = "3.5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+libc = "0.2"
+regex-lite = "0.1"
+ruzstd = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tear-host = { git = "https://github.com/anomalyco/tear.git", rev = "2819cc4306fc6b4ab7eed94ee475fbc4493043df" }
+tear-pbt = { git = "https://github.com/anomalyco/tear.git", rev = "2819cc4306fc6b4ab7eed94ee475fbc4493043df" }
+tempfile = "3"
+ufbx = "0.11.7"
+
+[dev-dependencies]
+crc32fast = "1"
+toml = "0.9"
