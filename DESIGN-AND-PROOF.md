@@ -1,5 +1,7 @@
 # Baku Extensions Host (`feat/baku-extensions`) — Design & Proof
 
+> Historical record of the original extensions host (#189), written when Baku ran Psychoscript programs through `script.run`. Baku now runs Blood programs (`program.run`, `ba run scene.blood`) and the extension host is `ba-ext` (ABI version 3); the Psychoscript runtime, the `script` feature and the files listed for it below are gone.
+
 Pure-Rust, domain-agnostic, 1-turn searchable extensions host for Baku (`baku.extension/1`).
 Zero Blender C++ patch changes (`patches/` untouched), zero Python/Node/Bun dependencies, zero Blender shared-library linkage in `ba` CLI.
 
