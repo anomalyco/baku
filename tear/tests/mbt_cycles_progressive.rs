@@ -331,12 +331,15 @@ fn attribute_and_shader_transitions_match_fresh_process() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let mut server = Live::new(&device);
-    for (i, (corner_normals, world_strength, extra, use_extra)) in [
-        (true, 0., true, false),
-        (false, 0., true, false),
-        (false, 1., true, false),
-        (false, 1., true, true),
-        (false, 1., false, false),
+    for (i, (count, corner_normals, world_strength, extra, use_extra)) in [
+        (2, true, 0., true, false),
+        (2, false, 0., true, false),
+        (2, false, 1., true, false),
+        (2, false, 1., true, true),
+        (2, false, 1., false, false),
+        // Drop the last user of a distinct mesh and then bring it back.
+        (1, false, 1., false, false),
+        (2, false, 1., false, false),
     ]
     .into_iter()
     .enumerate()
@@ -345,6 +348,7 @@ fn attribute_and_shader_transitions_match_fresh_process() {
         fixture::transition(
             dir,
             revision,
+            count,
             corner_normals,
             world_strength,
             extra,
