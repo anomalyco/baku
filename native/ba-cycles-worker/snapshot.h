@@ -1478,6 +1478,16 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     }
     return true;
   });
+  // Unlink ordinary instances before freeing the geometry they reference.
+  // The instance-cloud pass above only retires its own objects.
+  std::erase_if(sync.objects, [&](const auto &item) {
+    if (active.count(item.first))
+      return false;
+    remove_object(scene, item.second.node);
+    changes.structural = true;
+    ++changes.objects;
+    return true;
+  });
   for (auto *node : retired)
     remove_geometry(scene, node);
   std::erase_if(sync.shapes, [&](const auto &item) {

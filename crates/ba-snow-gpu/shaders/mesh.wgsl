@@ -130,7 +130,7 @@ fn cell_range(b: vec3<u32>, c: vec3<i32>) -> vec2<u32> {
 }
 
 const SPLAT: f32 = 65536.0;
-var<workgroup> blend: array<array<atomic<i32>, 5>, 512>; // offset * mass, mass, coverage
+var<workgroup> blend: array<array<atomic<i32>, 6>, 512>; // offset * mass, mass, coverage, support
 
 @compute @workgroup_size(128)
 fn splat(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
@@ -146,7 +146,16 @@ fn splat(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) 
       // Samples sit at half-cell steps from (0.5, 0.5, 0.5) in the block.
       let p = (local_of(place[n].xyz, b) - 0.5) * 2.0;
       let size = mix(1.0, crumb_of(attr), smoothstep(0.3, 0.9, strain_a[n].w));
-      let fill = max(fill_of(attr), 0.05) * size * size * size;
+      // The smallest old landing represented a fifth of a point. Smaller
+      // returns must contribute in proportion or a few specks bury pore
+      // detail and wash out the moisture and exposure of the cut face.
+      let fraction = fill_of(attr);
+      let weight = select(min(5.0 * fraction, 1.0), 1.0, coupled(frame));
+      let fill = select(fraction, max(fraction, 0.05), coupled(frame)) * size * size * size;
+      // Union of local supports. Intact points reach the full kernel;
+      // a failed point occupies only its own grain and sampling footprint.
+      let fracture = smoothstep(0.65, 0.98, strain_a[n].w);
+      let reach = mix(SUPPORT, (0.125 + (RADIUS + 0.125) * pow(fraction, 0.333333)), fracture);
       let lo = max(vec3<i32>(ceil(p - 2.0 * SUPPORT)), vec3(0));
       let hi = min(vec3<i32>(floor(p + 2.0 * SUPPORT)), vec3(7));
       for (var z = lo.z; z <= hi.z; z++) {
@@ -164,7 +173,8 @@ fn splat(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) 
             atomicAdd(&blend[at][1], q.y);
             atomicAdd(&blend[at][2], q.z);
             atomicAdd(&blend[at][3], q.w);
-            atomicAdd(&blend[at][4], i32(round(w * SPLAT)));
+            atomicAdd(&blend[at][4], i32(round(w * weight * SPLAT)));
+            atomicMax(&blend[at][5], i32(round((SUPPORT + reach - sqrt(d2)) * SPLAT)));
           }
         }
       }
@@ -185,7 +195,11 @@ fn splat(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) 
       phi = length(c) - r;
     }
     let idx = slot * 512u + i;
-    rough[idx] = vec2(phi, cover);
+    // A pair of opposing faces can have a centroid in empty space.
+    // Keep such samples outside through the relaxation pass as well.
+    let gap = SUPPORT - f32(atomicLoad(&blend[i][5])) / SPLAT;
+    let separated = !coupled(frame) && gap > 0.0 && phi < SETTLE;
+    rough[idx] = select(vec2(phi, cover), vec2(max(phi, gap), 0.0), separated);
   }
 }
 
@@ -404,11 +418,12 @@ fn emit_vertices(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
             let d = local_of(place[n].xyz, b) - local;
             let s = 1.0 - dot(d, d) / (STATE_REACH * STATE_REACH);
             if (s <= 0.0) { continue; }
-            let w = s * s;
+            let fraction = select(min(5.0 * fill_of(attr), 1.0), 1.0, coupled(frame));
+            let w = s * s * fraction;
             state += w * vec3(bitcast<f32>(place[n].w), strain_a[n].w, materials[attr & 255u].limits.y);
             speed += w * motion[n].xyz;
             weight += w;
-            near += 1.0;
+            near += fraction;
           }
         }
       }

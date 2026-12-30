@@ -940,7 +940,8 @@ impl SnowSolver {
         }
         self.put(Grid(l ^ 1), "snow grid", n * 64 * 16, Usage::empty())?;
         self.put(Keys(l ^ 1), "snow keys", (n + 1) * 4, Usage::empty())?;
-        self.put(Sums, "snow sums", n * 64 * 16, Usage::empty())?;
+        // Four momentum/mass sums plus one dry contact damage sum per node.
+        self.put(Sums, "snow sums", n * 64 * 20, Usage::empty())?;
         self.put(Blocks, "snow blocks", n * 16, Usage::empty())?;
         self.put(NearIn, "snow near", n * 27 * 4, Usage::empty())?;
         self.put(NearOut, "snow near", n * 27 * 4, Usage::empty())?;
@@ -1088,11 +1089,6 @@ impl SnowSolver {
             self.resize_particles(needed.saturating_add(needed / 4))?;
         }
         Ok(())
-    }
-
-    /// Points were added, thinned or removed on the GPU since the last sort.
-    pub(crate) fn disturbed(&mut self) {
-        self.sorted = false;
     }
 
     pub fn config(&self) -> &SnowConfig {
@@ -1421,7 +1417,9 @@ impl SnowSolver {
                 },
                 c.rest_speed * 1.6,
                 c.collider_speed(frame) / (c.fps * c.cell),
-                f32::from_bits(u32::from(!c.active_tiles)),
+                f32::from_bits(
+                    u32::from(!c.active_tiles) | (u32::from(self.coupling.is_some()) << 2),
+                ),
             ],
         }
     }

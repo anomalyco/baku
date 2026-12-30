@@ -116,6 +116,7 @@ fn advance(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
     var e = Sym(sa.xyz, sb.xyz);
     var compaction = bitcast<f32>(raw.w);
     var damage = sa.w;
+    var support = 1.0;
     let m = materials[attr & 255u];
     let p_awake = awake && (attr & FROZEN) == 0u;
     if (p_awake) {
@@ -124,6 +125,7 @@ fn advance(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
         e = Sym(vec3(0.0), vec3(0.0));
       } else {
         let g = gather(p);
+        support = g.mass / (8.0 * m.bond.z);
         let scale = select(1.0, frame.carry.x, now.x == 0u);
         v = g.v * scale;
         c = g.c * scale;
@@ -161,7 +163,7 @@ fn advance(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
       let first = vec3<f32>(origin * 4u);
       p = clamp(p, vec3(7.0) - first, vec3<f32>(frame.pages.xyz * 4u) - 7.0 - first);
     }
-    let flow = snow_flow(m, noise_of(attr), e, compaction, damage);
+    let flow = snow_flow(m, noise_of(attr), e, compaction, damage, support);
     if (p_awake) {
       place[id] = vec4(corner + bitcast<vec3<u32>>(vec3<i32>(round(p * FX))), bitcast<u32>(flow.compaction));
       strain_a[id] = vec4(flow.strain.d, flow.damage);
@@ -172,6 +174,7 @@ fn advance(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
     let fill = fill_of(attr);
     let mass = m.bond.z * fill;
     let push = m.bond.w * fill;
+    let lost = mass * flow.damage * (1.0 - smoothstep(0.0, 0.25, m.limits.y));
     let base = floor(p - 0.5);
     let f = p - base;
     let w = weights(f);
@@ -197,6 +200,17 @@ fn advance(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
         let wjk = w[j].y * w[k].z;
         for (var i = 0u; i < 3u; i++) {
           let weight = w[i].x * wjk;
+          // Scatter failed dry contact area with the same kernel as mass.
+          // Only touched tiles need the extra sum. Its tail is disjoint from
+          // the four interleaved momentum/mass words per node.
+          if (touching != 0u && lost > 0.0) {
+            let node = tile_slot(at + i + 8u * j + 64u * k);
+            let page = near_out[slot * 27u + node.x];
+            if (page != NONE) {
+              let ix = frame.control.w * 256u + page * 64u + node.y;
+              atomicAdd(&sums[ix], i32(round(lost * weight * MASS_FX)));
+            }
+          }
           held[i + 3u * j + 9u * k] += vec4<i32>(round(vec4((vy + affine[0] * f32(i)) * MOMENTUM_FX, mass * MASS_FX) * weight));
         }
       }

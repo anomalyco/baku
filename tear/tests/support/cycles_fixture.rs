@@ -797,6 +797,7 @@ pub fn null_material(dir: &Path) {
 pub fn transition(
     dir: &Path,
     revision: u64,
+    count: usize,
     corner_normals: bool,
     world_strength: f32,
     extra_material: bool,
@@ -806,7 +807,7 @@ pub fn transition(
         dir,
         revision,
         Live {
-            count: 2,
+            count,
             distinct: true,
             corner_normals,
             smooth: true,

@@ -754,3 +754,19 @@ fn thin_untouched_sheets_and_broken_clods_mesh_closed() {
     assert_closed_non_degenerate(&clod, "clod");
     assert_eq!(pieces(&clod), 1);
 }
+
+/// The midpoint of two opposing kernels has zero centroid offset even
+/// when it lies outside both fragments. It must stay air after relaxation.
+#[test]
+fn failed_bonds_do_not_mesh_across_an_empty_sample() {
+    if !gpu() {
+        return;
+    }
+    let cell = 0.02;
+    for center in [0.0, 0.08] {
+        let points = [-0.6, 0.6].map(|s| particle([center + s * cell, 0.0, 0.0], 1.0));
+        let broken = mesh_of(cell, &points);
+        assert_closed_non_degenerate(&broken, "separated grains");
+        assert_eq!(pieces(&broken), 2, "bridge at x={center}");
+    }
+}

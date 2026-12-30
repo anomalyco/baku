@@ -1,7 +1,7 @@
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(5) var<storage, read> keys: array<u32>;
 @group(0) @binding(8) var<storage, read_write> grid: array<vec4<f32>>;
-@group(0) @binding(9) var<storage, read_write> sums: array<vec4<i32>>;
+@group(0) @binding(9) var<storage, read_write> sums: array<i32>;
 @group(0) @binding(10) var<storage, read> touch: array<u32>;
 @group(0) @binding(11) var<storage, read> shapes: array<Shape>;
 @group(0) @binding(12) var<storage, read> poses: array<Pose>;
@@ -25,13 +25,19 @@ fn settle(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
   let slot = wg.x + wg.y * ROW;
   if (slot >= min(atomicLoad(&counters[3]), frame.control.w)) { return; }
   let at = slot * 64u + li;
-  let s = sums[at];
+  let base = at * 4u;
+  let s = vec4(sums[base], sums[base+1u], sums[base+2u], sums[base+3u]);
+  let area = frame.control.w * 256u + at;
+  let failed = sums[area];
+  sums[area] = 0;
   if (s.w <= 0) {
-    if (any(s != vec4(0))) { sums[at] = vec4(0); }
+    if (any(s != vec4(0))) {
+      for (var i = 0u; i < 4u; i++) { sums[base+i] = 0; }
+    }
     grid[at] = vec4(0.0);
     return;
   }
-  sums[at] = vec4(0);
+  for (var i = 0u; i < 4u; i++) { sums[base+i] = 0; }
   let mass = f32(s.w) / MASS_FX;
   var v = vec3<f32>(s.xyz) / (MOMENTUM_FX * mass) + frame.gravity.xyz;
   let words = frame.control.z;
@@ -70,7 +76,11 @@ fn settle(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
       // The bond is a traction limit. Only shear beyond Coulomb friction loads
       // it; what exceeds the bond is real sliding and weakens it, so a slab
       // that lets go keeps going.
-      let bond = pose.angular.w * frame.unit.z / mass;
+      // Adhesion needs surviving bonds and contact area. A receding
+      // wall cannot tow a whole face by one unsupported fragment.
+      let intact = clamp(1.0 - f32(failed) / f32(s.w), 0.0, 1.0);
+      let contact = select(intact * min(1.0, mass), 1.0, coupled(frame) || (away <= 0.0 && dot(wall, wall) == 0.0));
+      let bond = pose.angular.w * frame.unit.z * contact / mass;
       let coulomb = pose.linear.w * max(-away, 0.0);
       let shear = max(speed - coulomb, 0.0);
       let loose = max(length(vec2(shear, max(away, 0.0))) - bond, 0.0);

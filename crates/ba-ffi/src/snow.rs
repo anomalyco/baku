@@ -3487,8 +3487,9 @@ impl Source {
             surface_attrs,
         )?;
 
-        let (powder, flakes): (Vec<AirborneSnow>, Vec<AirborneSnow>) =
-            air.iter().partition(|a| a.kind == AirKind::Powder as u32);
+        let (powder, flakes): (Vec<AirborneSnow>, Vec<AirborneSnow>) = air
+            .iter()
+            .partition(|a| a.kind == AirKind::Powder as u32 || a.kind == AirKind::Fragment as u32);
         let emit_air = |label: &str,
                         air: &[AirborneSnow],
                         material: u32,
@@ -3518,6 +3519,12 @@ impl Source {
         emit_air("Flakes", &flakes, look.flake_material, &mut add_mesh)?;
         if look.show_powder_mesh {
             if let Some(out) = overlay_powder {
+                // Fragments have an orientation and a silhouette. Render their
+                // rotating geometry once; only the fine spray uses point radii.
+                let (fragments, powder): (Vec<_>, Vec<_>) = powder
+                    .into_iter()
+                    .partition(|a| a.kind == AirKind::Fragment as u32);
+                emit_air("Fragments", &fragments, look.powder_material, &mut add_mesh)?;
                 if !powder.is_empty() {
                     out.push(OverlayPowder {
                         index,

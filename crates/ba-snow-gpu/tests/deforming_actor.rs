@@ -556,3 +556,50 @@ fn large_terrain_cover_and_clamped_sdf_plus_domain_culled_actor() {
     let run_ms = t_run.elapsed().as_secs_f64() * 1e3;
     eprintln!("BENCH snow_90m_terrain_plus_actor: init={init_ms:.1}ms, 3_steps={run_ms:.1}ms");
 }
+
+#[test]
+fn dry_boot_has_partial_coverage_and_sheds_on_a_kick() {
+    if !gpu() {
+        return;
+    }
+    let (_, tris) = articulated_leg_boot(10, 16, 0.0, 0.0, 0.0, 0.0);
+    let frames = [0.16, 0.1, 0.04, 0.04, 0.04, 0.04, 0.04, 0.2, 0.36, 0.36]
+        .into_iter()
+        .enumerate()
+        .map(|(i, z)| DeformingMeshFrame {
+            frame: i as i32,
+            vertices: articulated_leg_boot(10, 16, 0.0, z, 0.0, 0.0).0,
+        })
+        .collect();
+    let boot = SnowCollider::new(
+        "boot",
+        ColliderShape::DeformingMesh(DeformingMeshData::new(tris, frames)),
+    )
+    .grip(0.45, 120.0);
+    let cfg = SnowConfig {
+        cell: 0.02,
+        fps: 24.0,
+        min: [-0.4, -0.28, -0.04],
+        max: [0.4, 0.28, 0.96],
+        materials: vec![SnowMaterial::powder()],
+        colliders: vec![ground(), boot],
+        ..Default::default()
+    };
+    let bed = snow_block([-0.31, -0.2, 0.0], [0.31, 0.2, 0.14], cfg.spacing(), 0);
+    let mut solver = SnowSolver::new(cfg).unwrap();
+    solver.add(&bed, true).unwrap();
+    let mut before = 0.0;
+    for f in 1..=9 {
+        solver.step_frame().unwrap();
+        let feedback = solver.vertex_contact(1).unwrap();
+        let sum: f32 = feedback.iter().map(|v| v.snow_pack).sum();
+        if f == 6 {
+            assert!(feedback.iter().all(|v| v.snow_pack < 0.99));
+            assert!(feedback.iter().any(|v| v.snow_pack > 0.1));
+            before = sum;
+        }
+        if f == 9 {
+            assert!(sum > 0.0 && sum < before, "coating {before} -> {sum}");
+        }
+    }
+}
