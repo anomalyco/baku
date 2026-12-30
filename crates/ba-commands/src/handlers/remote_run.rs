@@ -273,7 +273,8 @@ fn pack_remote_scene_inner(
         }
     };
 
-    render::ensure_live_snow_frames(ctx, &frames)?;
+    render::refuse_unplayable_sims(ctx)?;
+    render::ensure_live_sim_frames(ctx, &frames)?;
     persist_live_sim_sources(ctx)?;
     let _ = ba_ffi::actor::record_scene_extensions(ctx.engine);
     farm::prepare_export(ctx)?;

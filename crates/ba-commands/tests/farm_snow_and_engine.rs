@@ -925,8 +925,8 @@ fn uncached_snow_overlay_auto_caches_saves_to_blendcache_and_fails_loudly() {
     // 2. On-demand frame solving writes and flushes .bsnow frames without snow_materialize.
     {
         let bs = state.blood_scene.as_mut().unwrap();
-        ba_ffi::engine_ensure_snow_frames(&mut engine, &mut bs.overlay, &[2, 0])
-            .expect("engine_ensure_snow_frames must solve and flush frames 0..=2");
+        ba_ffi::engine_ensure_sim_frames(&mut engine, &mut bs.overlay, &[2, 0])
+            .expect("engine_ensure_sim_frames must solve and flush frames 0..=2");
     }
     for f in 0..=2u32 {
         let p = auto_key_dir.join(cache::frame_name(f));
@@ -1070,7 +1070,7 @@ fn checkpoint_save_retains_auto_snow_cache_on_unsaved_session() {
     state.blood_scene = Some(BloodSceneState { overlay });
     {
         let bs = state.blood_scene.as_mut().unwrap();
-        ba_ffi::engine_ensure_snow_frames(&mut engine, &mut bs.overlay, &[0]).unwrap();
+        ba_ffi::engine_ensure_sim_frames(&mut engine, &mut bs.overlay, &[0]).unwrap();
     }
 
     let meta = ba_commands::checkpoint::save(&park_dir, &mut engine, &mut state)
@@ -1093,4 +1093,372 @@ fn checkpoint_save_retains_auto_snow_cache_on_unsaved_session() {
     let bound = local.bind(&mut restored, 0).expect("bind parked snow frame 0");
     assert!(restored.find(Kind::Object, "Snow.0.Surface").is_ok());
     bound.finish(&mut restored).unwrap();
+}
+
+/// A jet that only starts at frame 4 beside one that runs from the start, with
+/// no cache directory and nothing sampled: what `s.blood_jet(...)` leaves behind.
+fn attach_uncached_liquid(engine: &mut NativeEngine, overlay: &mut ba_ffi::EngineOverlay) {
+    use ba_ffi::{
+        BA_EMITTER_JET, BaEmitter, BaLiquidDomain, BaLiquidLook, BaObstacle, BaStatus,
+        ba_scene_liquid, with_engine_scene_overlay,
+    };
+
+    let jet = |x: f32, start_frame, end_frame| BaEmitter {
+        kind: BA_EMITTER_JET,
+        continuous: 1,
+        start_frame,
+        end_frame,
+        p0: [x, 0.0, 0.3],
+        p1: [0.0, 0.0, -2.5],
+        velocity: [0.0, 0.0, -2.5],
+        r0: 0.05,
+        spread: 0.1,
+        turbulence: 0.1,
+        jitter: -1.0,
+        ..Default::default()
+    };
+    let domain = BaLiquidDomain {
+        min: [-0.4, -0.4, -0.1],
+        max: [0.4, 0.4, 0.4],
+        grid: [32, 32, 20],
+        rate: 90.0,
+        weber: 1.8,
+        eject: 0.26,
+        custom_splash: 1,
+        ..Default::default()
+    };
+    let floor = BaObstacle {
+        scene: 0,
+        id: 0,
+        sticky: 1,
+        center: [0.0, 0.0, -0.06],
+        half_extents: [0.4, 0.4, 0.04],
+        adhesion: -1.0,
+        friction: -1.0,
+    };
+    let emitters = [jet(-0.15, 0, 3), jet(0.15, 4, 9)];
+    let ((), _) = with_engine_scene_overlay(engine, overlay, |scene| {
+        assert_eq!(
+            unsafe {
+                ba_scene_liquid(
+                    scene,
+                    c"blood".as_ptr(),
+                    u32::MAX,
+                    &domain,
+                    &BaLiquidLook::default(),
+                    emitters.as_ptr(),
+                    emitters.len(),
+                    &floor,
+                    1,
+                )
+            },
+            BaStatus::Ok,
+            "{}",
+            ba_ffi::last_error_string()
+        );
+    });
+}
+
+/// Run `render.sequence` against a cloud worker stand-in and return the sealed
+/// scene it was handed.
+fn sealed_by_render_sequence(
+    engine: &mut NativeEngine,
+    state: &mut SessionState,
+    cfg: &mut ba_protocol::BaConfig,
+    frames: &[i32],
+    out_dir: &Path,
+) -> Result<Vec<u8>, ba_protocol::CommandError> {
+    use ba_protocol::farm::{FarmClient, Outcome, RenderLane, RunSpec};
+    use std::{cell::RefCell, rc::Rc};
+
+    struct Cloud(Rc<RefCell<Vec<u8>>>);
+    impl FarmClient for Cloud {
+        fn skip_home(&self) -> bool {
+            true
+        }
+        fn available(&self, _: &str) -> bool {
+            true
+        }
+        fn local_only(&self, _: &str, _: &'static str) {}
+        fn run(
+            &self,
+            _: &RunSpec,
+            scene: &[u8],
+            _: &mut dyn RenderLane,
+        ) -> Result<Outcome, ba_protocol::CommandError> {
+            *self.0.borrow_mut() = scene.to_vec();
+            Ok(Outcome::Local("no_compatible_worker"))
+        }
+    }
+
+    let sealed = Rc::new(RefCell::new(Vec::new()));
+    ba_commands::render_plan::install(Some(Box::new(Cloud(sealed.clone()))));
+    cfg.farm = true;
+    let result = ba_commands::HandlerRegistry::new().dispatch(
+        "render.sequence",
+        &json!({"frames": frames, "out_dir": out_dir, "samples": 1}),
+        engine,
+        state,
+        cfg,
+        &ba_spec::SpecRegistry::load_all(),
+    );
+    ba_commands::render_plan::install(None);
+    let err = result.expect_err("the stand-in renders nothing");
+    let sealed = sealed.take();
+    if sealed.is_empty() {
+        Err(err)
+    } else {
+        Ok(sealed)
+    }
+}
+
+/// Seal the session the way a pod does at the end of `ba run --cloud-only`.
+fn sealed_by_remote_run(
+    engine: &mut NativeEngine,
+    state: &mut SessionState,
+    cfg: &mut ba_protocol::BaConfig,
+    frames: &[i32],
+    out: &Path,
+) -> Result<Vec<u8>, ba_protocol::CommandError> {
+    let mut ctx = CommandContext {
+        engine,
+        state,
+        config: cfg,
+        registry: &ba_spec::SpecRegistry::load_all(),
+        registered_commands: &[],
+    };
+    let spec = ba_protocol::farm::remote_run::RemoteRunSpec {
+        frames: frames.to_vec(),
+        samples: Some(1),
+        ..Default::default()
+    };
+    let meta = ba_commands::handlers::remote_run::pack_remote_scene(&mut ctx, &spec, out)?;
+    assert!(meta.has_sim_bundle && meta.sim_bytes > 0, "{meta:?}");
+    Ok(fs::read(out).unwrap())
+}
+
+fn positions(engine: &NativeEngine, object_name: &str) -> Vec<[f32; 3]> {
+    let Ok(object) = engine.find(Kind::Object, object_name) else {
+        return Vec::new();
+    };
+    let mesh = engine.ptr(object, "data").unwrap().unwrap();
+    engine.mesh_geometry(mesh).unwrap().positions
+}
+
+/// The liquid a worker shows for each frame of a sealed scene.
+fn replayed_liquid(sealed: &[u8], frames: &[i32]) -> Vec<Vec<[f32; 3]>> {
+    let (index, _) = SimIndex::parse_from_scene(sealed)
+        .unwrap()
+        .expect("sealed scene must carry BASIM001");
+    assert_eq!(index.liquid01_tracks.len(), 1);
+    let worker = tempfile::tempdir().unwrap();
+    let (mut engine, bundle) = open_worker_bundle(sealed, worker.path());
+    assert!(bundle.external());
+    frames
+        .iter()
+        .map(|&frame| {
+            let bound = bundle.bind(&mut engine, frame, worker.path()).unwrap();
+            let shown = positions(&engine, "Fluid.0.Liquid");
+            bound.finish(&mut engine).unwrap();
+            shown
+        })
+        .collect()
+}
+
+fn liquid_session(root: &Path, name: &str) -> (NativeEngine, SessionState, ba_protocol::BaConfig) {
+    let cfg = ba_protocol::BaConfig {
+        cache_dir: Some(root.join("cache")),
+        ..Default::default()
+    };
+    let mut state = SessionState::new(name);
+    let mut overlay = ba_ffi::EngineOverlay::default();
+    overlay.set_default_snow_cache_dir(Some(state.ensure_auto_snow_cache_dir(&cfg)));
+    let mut engine = factory_engine("CYCLES");
+    attach_uncached_liquid(&mut engine, &mut overlay);
+    state.blood_scene = Some(ba_commands::handlers::blood::BloodSceneState { overlay });
+    (engine, state, cfg)
+}
+
+#[test]
+fn uncached_liquid_plays_on_workers_from_both_farm_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let frames = [-2, 0, 1, 3, 10];
+
+    let (mut engine, mut state, mut cfg) = liquid_session(&root, "liquid-seq");
+    // The frame a finished script leaves on show, which every pod used to repeat.
+    let bs = state.blood_scene.as_mut().unwrap();
+    ba_ffi::engine_materialize_overlay(&mut engine, &mut bs.overlay, 1).unwrap();
+    let left_on_show = positions(&engine, "Fluid.0.Liquid");
+    let sealed = sealed_by_render_sequence(
+        &mut engine,
+        &mut state,
+        &mut cfg,
+        &frames,
+        &root.join("out"),
+    )
+    .expect("render.sequence must seal the live liquid");
+    let sequence = replayed_liquid(&sealed, &frames);
+
+    let (mut engine, mut state, mut cfg) = liquid_session(&root, "liquid-run");
+    let sealed = sealed_by_remote_run(
+        &mut engine,
+        &mut state,
+        &mut cfg,
+        &frames,
+        &root.join("run.scene"),
+    )
+    .expect("a remote run must seal the live liquid");
+    let remote_run = replayed_liquid(&sealed, &frames);
+
+    assert_eq!(sequence[2].len(), left_on_show.len());
+    for shown in [&sequence, &remote_run] {
+        assert_eq!(shown[0], shown[1], "before frame 0 the liquid is at rest");
+        for pair in shown[1..].windows(2) {
+            assert_ne!(pair[0], pair[1], "the liquid stands still on the worker");
+        }
+        // The second jet starts at frame 4, on the other side.
+        let reaches = |frame: &[[f32; 3]]| frame.iter().any(|p| p[0] > 0.1);
+        assert!(!reaches(&shown[3]) && reaches(&shown[4]));
+    }
+}
+
+#[test]
+fn coupled_snow_and_live_liquid_play_together_on_workers() {
+    use ba_commands::handlers::blood::BloodSceneState;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut cfg = ba_protocol::BaConfig {
+        cache_dir: Some(root.join("cache")),
+        ..Default::default()
+    };
+    let mut state = SessionState::new("coupled-liquid");
+    let auto_root = state.ensure_auto_snow_cache_dir(&cfg);
+    let mut engine = factory_engine("CYCLES");
+    let mut overlay = attach_uncached_snow_overlay(&mut engine, &auto_root);
+    attach_uncached_liquid(&mut engine, &mut overlay);
+    state.blood_scene = Some(BloodSceneState { overlay });
+
+    let frames = [0, 1, 2];
+    let sealed = sealed_by_render_sequence(
+        &mut engine,
+        &mut state,
+        &mut cfg,
+        &frames,
+        &root.join("out"),
+    )
+    .expect("render.sequence must seal coupled snow and liquid");
+    let (index, _) = SimIndex::parse_from_scene(&sealed).unwrap().unwrap();
+    assert_eq!(index.snow_tracks.len(), 1);
+    let shown = replayed_liquid(&sealed, &frames);
+    assert!(shown[1] != shown[0] && shown[2] != shown[1]);
+
+    // Both sides share the key of the coupled solve.
+    let bs = state.blood_scene.as_mut().unwrap();
+    ba_ffi::engine_persist_sim_sources(&mut engine, &mut bs.overlay).unwrap();
+    let persisted = ba_ffi::sim_persist::read_persisted_sim_sources(&engine)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        Path::new(&persisted.snow[0].cache_dir).file_name(),
+        Path::new(&persisted.liquids[0].cache_dir).file_name()
+    );
+}
+
+#[test]
+fn saved_and_parked_sessions_keep_their_live_liquid() {
+    use ba_commands::render_export::fluids::Local;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (mut engine, mut state, mut cfg) = liquid_session(&root, "liquid-save");
+    let bs = state.blood_scene.as_mut().unwrap();
+    ba_ffi::engine_ensure_sim_frames(&mut engine, &mut bs.overlay, &[1, 6]).unwrap();
+
+    let park = root.join("park");
+    fs::create_dir_all(&park).unwrap();
+    ba_commands::checkpoint::save(&park, &mut engine, &mut state).unwrap();
+    assert!(state.keep_auto_sim_cache, "a parked liquid needs its cache");
+    state.keep_auto_sim_cache = false;
+
+    let saved = root.join("shot.blend");
+    ba_commands::HandlerRegistry::new()
+        .dispatch(
+            "session.save",
+            &json!({"path": saved}),
+            &mut engine,
+            &mut state,
+            &mut cfg,
+            &ba_spec::SpecRegistry::load_all(),
+        )
+        .unwrap();
+    let session_cache = state.auto_sim_cache_dir.clone().unwrap();
+    drop(state);
+    assert!(!session_cache.exists());
+
+    let mut reopened = NativeEngine::init_default(false).unwrap();
+    reopened.file_open(&saved).unwrap();
+    let local = Local::discover_sim_only(&reopened).unwrap().unwrap();
+    let mut shown = Vec::new();
+    for frame in [1, 6] {
+        let bound = local.bind(&mut reopened, frame).unwrap();
+        shown.push(positions(&reopened, "Fluid.0.Liquid"));
+        bound.finish(&mut reopened).unwrap();
+    }
+    assert_ne!(shown[0], shown[1]);
+    assert!(
+        local.bind(&mut reopened, 30).is_err(),
+        "a frame nobody solved must not show another one"
+    );
+}
+
+#[test]
+fn rain_is_refused_rather_than_frozen() {
+    use ba_ffi::{BaRain, BaStatus, ba_scene_rain, with_engine_scene_overlay};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (mut engine, mut state, mut cfg) = liquid_session(&root, "liquid-rain");
+    let rain = BaRain {
+        drops: 64,
+        seed: 1,
+        fps: 24.0,
+        rate_mm_hr: 20.0,
+        min: [-1.0, -1.0, 0.0],
+        max: [1.0, 1.0, 2.0],
+        wind: [0.0; 2],
+        center: [0.0; 2],
+        radius: [0.0; 2],
+        road_z: 0.0,
+    };
+    let bs = state.blood_scene.as_mut().unwrap();
+    let ((), _) = with_engine_scene_overlay(&mut engine, &mut bs.overlay, |scene| {
+        assert_eq!(
+            unsafe { ba_scene_rain(scene, u32::MAX, &rain) },
+            BaStatus::Ok,
+            "{}",
+            ba_ffi::last_error_string()
+        );
+    });
+    let refusals = [
+        sealed_by_render_sequence(
+            &mut engine,
+            &mut state,
+            &mut cfg,
+            &[1, 2],
+            &root.join("out"),
+        ),
+        sealed_by_remote_run(
+            &mut engine,
+            &mut state,
+            &mut cfg,
+            &[1, 2],
+            &root.join("run.scene"),
+        ),
+    ];
+    for refusal in refusals {
+        let err = refusal.expect_err("rain has no frame cache to seal");
+        assert!(err.message.contains("rain"), "{err:?}");
+    }
 }

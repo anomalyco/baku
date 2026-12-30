@@ -329,10 +329,10 @@ fn ensure_overlay_material(
 /// snow & `BFLUID01` source metadata into the active scene's binary
 /// `baku_sim_sources` ID property.
 ///
-/// Snow sources created without an explicit `cache_dir` are assigned an
+/// Snow and liquid sources created without an explicit cache are assigned an
 /// automatic cache directory (from `overlay.default_snow_cache_dir()`, the
 /// open `.blend`'s sibling `blendcache_<stem>/snow`, or
-/// [`default_snow_cache_root`]) so solved snow is never silently omitted.
+/// [`default_snow_cache_root`]) so solved frames are never silently omitted.
 pub fn engine_persist_sim_sources(
     engine: &mut NativeEngine,
     overlay: &mut EngineOverlay,
@@ -341,7 +341,7 @@ pub fn engine_persist_sim_sources(
 }
 
 /// Like [`engine_persist_sim_sources`], but copies/relocates any
-/// automatically-assigned snow cache directory into `dest_blend`'s sibling
+/// automatically-assigned snow or liquid cache directory into `dest_blend`'s sibling
 /// `blendcache_<stem>/snow/<key>` folder so the saved `.blend` survives
 /// session shutdown and scratch cleanup. Explicit caller-supplied `cache_dir`
 /// paths are left untouched.
@@ -359,15 +359,16 @@ pub fn engine_persist_sim_sources_for_save(
         .map_err(|e| format!("{e:#}"))
 }
 
-/// Ensure every requested frame of every live overlay snow source is solved,
-/// flushed to its `.bsnow` cache directory on disk, and recorded in the active
-/// scene's `BASIMSRC` (`baku_sim_sources`) ID property with fake-user materials.
-pub fn engine_ensure_snow_frames(
+/// Ensure every requested frame of every live overlay snow and GPU liquid source
+/// is solved, flushed to its `.bsnow`/`BFLUID01` cache directory on disk, and
+/// recorded in the active scene's `BASIMSRC` (`baku_sim_sources`) ID property
+/// with fake-user materials.
+pub fn engine_ensure_sim_frames(
     engine: &mut NativeEngine,
     overlay: &mut EngineOverlay,
     frames: &[i32],
 ) -> std::result::Result<bool, String> {
-    ensure_snow_frames_inner(engine, overlay, frames).map_err(|e| format!("{e:#}"))
+    ensure_sim_frames_inner(engine, overlay, frames).map_err(|e| format!("{e:#}"))
 }
 
 /// Returns `true` if `path` resides inside Baku's protected config, state, or
@@ -479,7 +480,7 @@ fn link_or_copy_file(src: &Path, dst: &Path, overwrite: bool) -> Result<()> {
     Ok(())
 }
 
-fn copy_snow_cache_dir(src: &Path, dst: &Path) -> Result<()> {
+fn copy_sim_cache_dir(src: &Path, dst: &Path) -> Result<()> {
     if src == dst {
         return Ok(());
     }
@@ -503,7 +504,11 @@ fn copy_snow_cache_dir(src: &Path, dst: &Path) -> Result<()> {
         let path = entry.path();
         let name = entry.file_name();
         let entry_meta = std::fs::symlink_metadata(&path)?;
-        if entry_meta.is_file() && path.extension().is_some_and(|e| e == "bsnow") {
+        if entry_meta.is_file()
+            && path
+                .extension()
+                .is_some_and(|e| e == "bsnow" || e == "bfluid")
+        {
             link_or_copy_file(&path, &dst.join(&name), true)?;
         } else if entry_meta.is_dir() && name == ba_snow_gpu::cache::CHUNK_DIR {
             let dst_chunks = dst.join(&name);
@@ -525,7 +530,28 @@ fn copy_snow_cache_dir(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn ensure_snow_frames_inner(
+/// Give every live source without a cache of its own a directory under
+/// `auto_root`, so no solved frame is ever left out of a saved or sealed scene.
+fn assign_auto_cache_dirs(doc: &crate::Document, auto_root: &Path) -> Result<()> {
+    for sn_arc in &doc.film.snow {
+        let mut sn = sn_arc
+            .lock()
+            .map_err(|_| anyhow::anyhow!("snow source poisoned"))?;
+        if sn.cache_dir().is_none() {
+            sn.set_auto_cache_dir(auto_root.to_path_buf())?;
+        }
+    }
+    crate::coupling::sync_coupled_cache_keys(doc)?;
+    for liq_arc in &doc.film.liquids {
+        liq_arc
+            .lock()
+            .map_err(|_| anyhow::anyhow!("fluid source poisoned"))?
+            .set_cache_dir_if_unset(auto_root.join("liquid"), true)?;
+    }
+    Ok(())
+}
+
+fn ensure_sim_frames_inner(
     engine: &mut NativeEngine,
     overlay: &mut EngineOverlay,
     frames: &[i32],
@@ -536,43 +562,41 @@ fn ensure_snow_frames_inner(
     let Some(doc) = overlay.doc.clone() else {
         return Ok(false);
     };
-    if doc.film.snow.is_empty() {
+    if doc.film.snow.is_empty() && doc.film.liquids.is_empty() {
         return Ok(false);
     }
     let auto_root = resolve_auto_snow_cache_root(engine, overlay);
-    for sn_arc in &doc.film.snow {
-        let mut sn = sn_arc
-            .lock()
-            .map_err(|_| anyhow::anyhow!("snow source poisoned"))?;
-        if sn.cache_dir().is_none() {
-            sn.set_auto_cache_dir(auto_root.clone())?;
-        }
-    }
-    if !doc.film.liquids.is_empty() {
-        crate::coupling::sync_coupled_cache_keys(&doc)?;
-    }
+    assign_auto_cache_dirs(&doc, &auto_root)?;
     let mut ordered = Vec::with_capacity(frames.len());
     for &frame in frames {
-        let number = u32::try_from(frame)
-            .map_err(|_| anyhow::anyhow!("snow frame {frame} is negative"))?;
+        // Liquids hold their initial state before frame 0.
+        let number = if doc.film.snow.is_empty() {
+            frame.max(0) as u32
+        } else {
+            u32::try_from(frame).map_err(|_| anyhow::anyhow!("snow frame {frame} is negative"))?
+        };
         ordered.push(number);
     }
     ordered.sort_unstable();
     ordered.dedup();
     let last_ordered = ordered.last().copied();
     for frame in ordered {
-        if !doc.film.liquids.is_empty() {
-            crate::coupling::prepare_coupled_frame_with_scratch(
-                &doc,
-                frame,
-                Some(frame) == last_ordered,
-            )?;
-        }
+        crate::coupling::prepare_coupled_frame_with_scratch(
+            &doc,
+            frame,
+            Some(frame) == last_ordered,
+        )?;
         for sn_arc in &doc.film.snow {
             let mut sn = sn_arc
                 .lock()
                 .map_err(|_| anyhow::anyhow!("snow source poisoned"))?;
             sn.ensure_frame_cached(frame)?;
+        }
+        for liq_arc in &doc.film.liquids {
+            liq_arc
+                .lock()
+                .map_err(|_| anyhow::anyhow!("fluid source poisoned"))?
+                .ensure_frame_cached(frame)?;
         }
     }
     persist_sim_sources_inner(engine, overlay, None)
@@ -600,19 +624,9 @@ fn persist_sim_sources_inner(
         return write_persisted_sim_sources(engine, &PersistedSimSources::default());
     }
     let auto_root = resolve_auto_snow_cache_root(engine, overlay);
-    for sn_arc in &doc.film.snow {
-        let mut sn = sn_arc
-            .lock()
-            .map_err(|_| anyhow::anyhow!("snow source poisoned"))?;
-        if sn.cache_dir().is_none() {
-            sn.set_auto_cache_dir(auto_root.clone())?;
-        }
-    }
-    if !doc.film.snow.is_empty() && !doc.film.liquids.is_empty() {
-        crate::coupling::sync_coupled_cache_keys(&doc)?;
-    }
+    assign_auto_cache_dirs(&doc, &auto_root)?;
 
-    let save_snow_root = save_target.and_then(|(dest, is_copy)| {
+    let save_root = save_target.and_then(|(dest, is_copy)| {
         blend_snow_cache_dir(dest).map(|root| (root, is_copy))
     });
     let mut relocated_live_root: Option<std::path::PathBuf> = None;
@@ -630,10 +644,10 @@ fn persist_sim_sources_inner(
                 anyhow::anyhow!("snow source {i} has no .bsnow cache directory")
             })?;
             if sn.is_auto_cache()
-                && let Some((ref target_root, is_copy)) = save_snow_root
+                && let Some((ref target_root, is_copy)) = save_root
             {
                 let target_dir = sn.cache_key_dir_for(target_root);
-                copy_snow_cache_dir(&dir, &target_dir)?;
+                copy_sim_cache_dir(&dir, &target_dir)?;
                 if !is_copy {
                     sn.set_auto_cache_dir(target_root.clone())?;
                     relocated_live_root = Some(target_root.clone());
@@ -698,18 +712,30 @@ fn persist_sim_sources_inner(
             contact_targets,
         });
     }
-    if let Some(root) = relocated_live_root {
-        overlay.set_default_snow_cache_dir(Some(root));
-    }
 
     for (i, liq_arc) in doc.film.liquids.iter().enumerate() {
         let (dir, fps, layers) = {
-            let liq = liq_arc
+            let mut liq = liq_arc
                 .lock()
                 .map_err(|_| anyhow::anyhow!("fluid source poisoned"))?;
-            let Some((dir, fps)) = liq.bfluid01_cache_info() else {
+            // Rain and replayed takes have no frame cache; renders that need
+            // one refuse them (`EngineOverlay::has_uncacheable_sims`).
+            let Some((mut dir, fps)) = liq.bfluid01_cache_info() else {
                 continue;
             };
+            liq.flush_cached_frames()?;
+            if liq.is_auto_cache()
+                && let Some((target_root, is_copy)) = &save_root
+            {
+                let liquid_root = target_root.join("liquid");
+                let target_dir = liquid_root.join(dir.file_name().context("liquid cache key")?);
+                copy_sim_cache_dir(&dir, &target_dir)?;
+                if !is_copy {
+                    liq.move_auto_cache(liquid_root);
+                    relocated_live_root = Some(target_root.clone());
+                }
+                dir = target_dir;
+            }
             (dir, fps, liq.layers())
         };
         let (body_material, c1) =
@@ -727,6 +753,10 @@ fn persist_sim_sources_inner(
             spray_material,
             pool_material,
         });
+    }
+
+    if let Some(root) = relocated_live_root {
+        overlay.set_default_snow_cache_dir(Some(root));
     }
 
     changed |= write_persisted_sim_sources(engine, &out)?;
@@ -1502,6 +1532,10 @@ pub fn apply_bfluid01_to_engine(
     expected_frame: u32,
 ) -> Result<()> {
     let surface = liquid::decode_bfluid01(bytes, expected_frame)?;
+    ensure!(
+        !surface.liquid.vertex_overflow && !surface.liquid.triangle_overflow,
+        "truncated fluid mesh at frame {expected_frame}"
+    );
     let liq_name = format!("Fluid.{}.Liquid", spec.index);
     if surface.liquid.indices.is_empty() {
         clear_existing_mesh(engine, &liq_name)?;

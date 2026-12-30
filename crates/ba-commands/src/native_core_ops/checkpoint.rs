@@ -167,7 +167,9 @@ fn save_into(
         && persisted
             .snow
             .iter()
-            .any(|s| Path::new(&s.cache_dir).starts_with(auto_dir))
+            .map(|s| &s.cache_dir)
+            .chain(persisted.liquids.iter().map(|l| &l.cache_dir))
+            .any(|dir| Path::new(dir).starts_with(auto_dir))
     {
         state.keep_auto_sim_cache = true;
     }

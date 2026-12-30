@@ -125,6 +125,20 @@ impl EngineOverlay {
             .unwrap_or_default()
     }
 
+    /// Whether the scene holds a live simulation no frame cache can carry to a
+    /// sequence or a farm worker: rain, a replayed take or smoke.
+    pub fn has_uncacheable_sims(&self) -> bool {
+        self.doc.as_ref().is_some_and(|doc| {
+            !doc.film.smoke.is_empty()
+                || doc.film.liquids.iter().any(|source| {
+                    !source
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .is_gpu_liquid()
+                })
+        })
+    }
+
     pub fn has_materialized_objects(&self) -> bool {
         !self.materialized_objects.is_empty()
     }
