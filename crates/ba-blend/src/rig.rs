@@ -24,8 +24,84 @@ fn as_i8(v: Value<'_>, name: &str) -> i8 {
     i8::try_from(v.int(name)).unwrap_or(0)
 }
 
-fn as_u8(v: Value<'_>, name: &str) -> u8 {
-    u8::try_from(v.int(name)).unwrap_or(0)
+/// Where a scalar field sits inside one element of a key array, resolved once per curve
+/// instead of by name on every key (the by-name path hashes the type and field names).
+#[derive(Clone, Copy)]
+struct Slot {
+    off: usize,
+    len: usize,
+    unsigned: bool,
+}
+
+impl Slot {
+    fn of(v: Value<'_>, name: &str) -> Option<Self> {
+        let f = v.field(name)?;
+        let ty = f.ty();
+        Some(Self {
+            off: f.offset().checked_sub(v.offset())?,
+            len: f.bytes().len(),
+            unsigned: ty.starts_with('u') || matches!(ty, "bool" | "char"),
+        })
+    }
+    fn raw<'a>(self, v: Value<'a>) -> &'a [u8] {
+        v.bytes().get(self.off..self.off + self.len).unwrap_or_default()
+    }
+    fn floats<const N: usize>(slot: Option<Self>, v: Value<'_>) -> [f32; N] {
+        let mut out = [0.; N];
+        if let Some(slot) = slot {
+            for (x, chunk) in out.iter_mut().zip(slot.raw(v).as_chunks::<4>().0) {
+                *x = f32::from_le_bytes(*chunk);
+            }
+        }
+        out
+    }
+    /// The same value `Value::int` gives, cut to u8 as `as_u8` does.
+    fn u8(slot: Option<Self>, v: Value<'_>) -> u8 {
+        let Some(slot) = slot else { return 0 };
+        let d = slot.raw(v);
+        let x: i64 = match d.len() {
+            1 if slot.unsigned => d[0] as i64,
+            1 => d[0] as i8 as i64,
+            2 => {
+                let x = u16::from_le_bytes([d[0], d[1]]);
+                if slot.unsigned { x as i64 } else { x as i16 as i64 }
+            }
+            4 => {
+                let x = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+                if slot.unsigned { x as i64 } else { x as i32 as i64 }
+            }
+            8 => u64::from_le_bytes(d.try_into().unwrap()) as i64,
+            _ => 0,
+        };
+        u8::try_from(x).unwrap_or(0)
+    }
+}
+
+/// BezTriple field slots, from the first key of a curve.
+struct BezLayout {
+    vec: Option<Slot>,
+    ipo: Option<Slot>,
+    h1: Option<Slot>,
+    h2: Option<Slot>,
+    easing: Option<Slot>,
+    back: Option<Slot>,
+    amplitude: Option<Slot>,
+    period: Option<Slot>,
+}
+
+impl BezLayout {
+    fn of(v: Value<'_>) -> Self {
+        Self {
+            vec: Slot::of(v, "vec"),
+            ipo: Slot::of(v, "ipo"),
+            h1: Slot::of(v, "h1"),
+            h2: Slot::of(v, "h2"),
+            easing: Slot::of(v, "easing"),
+            back: Slot::of(v, "back"),
+            amplitude: Slot::of(v, "amplitude"),
+            period: Slot::of(v, "period"),
+        }
+    }
 }
 
 fn as_usize(v: Value<'_>, name: &str) -> usize {
@@ -590,11 +666,13 @@ fn parse_fcurve(v: Value<'_>, state: &mut ParseState) -> Option<FCurve> {
         if bezt_old != 0 {
             let valid = matches!(v.follow("bezt"), Some(b) if b.ty() == "BezTriple");
             if valid && state.seen_key_arrays.insert(bezt_old) {
+                let mut layout: Option<BezLayout> = None;
                 for point in v.array("bezt").take(want) {
                     if point.ty() != "BezTriple" {
                         break;
                     }
-                    let m = point.floats::<9>("vec");
+                    let l = layout.get_or_insert_with(|| BezLayout::of(point));
+                    let m = Slot::floats::<9>(l.vec, point);
                     let co = [m[3], m[4]];
                     keyframes.push(Keyframe {
                         frame: co[0],
@@ -602,13 +680,13 @@ fn parse_fcurve(v: Value<'_>, state: &mut ParseState) -> Option<FCurve> {
                         co,
                         handle_left: [m[0], m[1]],
                         handle_right: [m[6], m[7]],
-                        interpolation: as_u8(point, "ipo"),
-                        handle_left_type: as_u8(point, "h1"),
-                        handle_right_type: as_u8(point, "h2"),
-                        easing: as_u8(point, "easing"),
-                        back: point.float("back"),
-                        amplitude: point.float("amplitude"),
-                        period: point.float("period"),
+                        interpolation: Slot::u8(l.ipo, point),
+                        handle_left_type: Slot::u8(l.h1, point),
+                        handle_right_type: Slot::u8(l.h2, point),
+                        easing: Slot::u8(l.easing, point),
+                        back: Slot::floats::<1>(l.back, point)[0],
+                        amplitude: Slot::floats::<1>(l.amplitude, point)[0],
+                        period: Slot::floats::<1>(l.period, point)[0],
                         sampled: false,
                     });
                 }

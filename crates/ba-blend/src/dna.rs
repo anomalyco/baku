@@ -22,6 +22,9 @@ pub struct Dna {
     type_sizes: Vec<usize>,
     structures: Vec<Structure>,
     by_name: HashMap<String, usize>,
+    /// Per structure: member spelling (full and bare) to the index of the first field it matches, so
+    /// `field()` is one hash lookup instead of a scan with a `bare_name` per field.
+    field_index: Vec<HashMap<String, usize>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -173,12 +176,26 @@ impl Dna {
             by_name.entry(structure.name.clone()).or_insert(index);
         }
 
+        let field_index = structures
+            .iter()
+            .map(|structure| {
+                let mut index = HashMap::with_capacity(structure.fields.len() * 2);
+                for (i, field) in structure.fields.iter().enumerate() {
+                    let full = names.get(field.name).map_or("", String::as_str);
+                    index.entry(full.to_owned()).or_insert(i);
+                    index.entry(bare_name(full).to_owned()).or_insert(i);
+                }
+                index
+            })
+            .collect();
+
         Ok(Self {
             names,
             types,
             type_sizes,
             structures,
             by_name,
+            field_index,
         })
     }
 
@@ -258,10 +275,8 @@ impl Dna {
             return None;
         }
         let structure = self.structure(sdna)?;
-        structure.fields.iter().find(|field| {
-            let full = self.member_name(field.name);
-            full == name || bare_name(full) == name
-        })
+        let index = *self.field_index.get(sdna)?.get(name)?;
+        structure.fields.get(index)
     }
 
     /// Name of type index `ty`, or the empty string when out of range.
