@@ -387,8 +387,193 @@ impl Skin {
     }
 }
 
+/// Proxy object IDs for vertex group targets, apart from scope IDs (counting up from 1) and
+/// external bone proxies (counting down from u64::MAX).
+const VERTEX_TARGET_BASE: u64 = 1 << 62;
+
+struct PendingVertexTarget<'a> {
+    proxy: u64,
+    object: Value<'a>,
+    group: String,
+}
+
+/// A constraint target on a vertex group of a mesh this armature deforms (HumGen aims the jaw
+/// at a lip vertex of its own body). Blender's `contarget_get_mesh_mat` takes the weighted
+/// centre of the group on the evaluated mesh, in world space.
+struct VertexTarget {
+    proxy: u64,
+    skin: Skin,
+    vertices: Vec<(usize, f32)>,
+}
+
+impl VertexTarget {
+    fn read<'a>(
+        pending: PendingVertexTarget<'a>,
+        scope: &mut Scope,
+        armature: u64,
+        pose: &PosePlan,
+        resolve: &impl Fn(Value<'a>) -> Result<Value<'a>>,
+    ) -> Result<Self> {
+        let skin = Skin::read(pending.object, scope, armature, pose, resolve)
+            .context("unsupported vertex group target mesh")?;
+        ensure!(
+            skin.mask.is_none(),
+            "unsupported vertex group target deform"
+        );
+        let data = resolve(
+            pending
+                .object
+                .follow("data")
+                .context("missing target mesh")?,
+        )?;
+        let mesh = data.file().mesh(data.old())?;
+        let group = group_names(pending.object, &mesh)
+            .iter()
+            .position(|g| *g == pending.group)
+            .context("missing target vertex group")?;
+        let group = u32::try_from(group).context("target vertex group index")?;
+        let source = if mesh.weights.len() == mesh.positions.len() && !mesh.weights.is_empty() {
+            mesh.weights.clone()
+        } else {
+            legacy_weights(data, mesh.positions.len())?
+        };
+        let vertices: Vec<_> = source
+            .iter()
+            .enumerate()
+            .filter_map(|(v, entries)| {
+                entries
+                    .iter()
+                    .find(|&&(g, w)| g == group && w > 0.0)
+                    .map(|&(_, w)| (v, w))
+            })
+            .collect();
+        ensure!(!vertices.is_empty(), "empty target vertex group");
+        Ok(Self {
+            proxy: pending.proxy,
+            skin,
+            vertices,
+        })
+    }
+
+    /// The group's weighted centre in world space, deformed by `palette` (armature-space
+    /// deform matrices), or at rest without one.
+    fn place(
+        &self,
+        objects: &HashMap<u64, ObjectSpace>,
+        world: Mat4,
+        palette: Option<(&[Mat4], &[Mat4])>,
+        actions: &[Action],
+        stacks: &crate::fmodifier::Stacks,
+        frame: f32,
+    ) -> Result<ObjectSpace> {
+        let mesh = objects
+            .get(&self.skin.object)
+            .context("missing target mesh object")?
+            .world;
+        let to_armature = world.inverse() * mesh;
+        let coefficients = self.skin.coefficients(actions, stacks, frame)?;
+        let (mut sum, mut total) = (Vec3::ZERO, 0.0f32);
+        for &(v, w) in &self.vertices {
+            let mut p = *self
+                .skin
+                .basis
+                .get(v)
+                .context("target vertex out of range")?;
+            for (k, &c) in coefficients.iter().enumerate() {
+                if let Some(d) = self.skin.deltas.get(k).and_then(|d| d.get(v)) {
+                    p += *d * c;
+                }
+            }
+            let q = to_armature.transform_point3(p);
+            let deformed = match palette {
+                Some((palette, rest)) => {
+                    let weights = self.skin.weights.get(v).map_or(&[][..], Vec::as_slice);
+                    skin_point(q, weights, palette, rest, self.skin.dual_quaternion)?
+                }
+                None => q,
+            };
+            sum += world.transform_point3(deformed) * w;
+            total += w;
+        }
+        let at = Mat4::from_translation(sum / total);
+        ensure!(at.is_finite(), "invalid vertex group target");
+        Ok(ObjectSpace {
+            world: at,
+            local: at,
+        })
+    }
+}
+
+/// One armature-space point skinned like the GPU deform program (`deform.wgsl`): linear blend,
+/// or dual quaternions with Blender's split of scale in the posed bone's basis.
+fn skin_point(
+    p: Vec3,
+    weights: &[(u32, f32)],
+    palette: &[Mat4],
+    rest: &[Mat4],
+    dual_quaternion: bool,
+) -> Result<Vec3> {
+    let contrib: f32 = weights.iter().map(|&(_, w)| w).sum();
+    if weights.is_empty() || contrib <= 1e-4 {
+        return Ok(p);
+    }
+    let mut lbs = Vec3::ZERO;
+    let (mut real, mut dual) = (glam::Vec4::ZERO, glam::Vec4::ZERO);
+    for &(bone, w) in weights {
+        let m = palette
+            .get(bone as usize)
+            .context("target bone out of range")?;
+        let affine = m.transform_point3(p);
+        lbs += affine * w;
+        if dual_quaternion {
+            let base = rest.get(bone as usize).copied().unwrap_or(Mat4::IDENTITY);
+            let posed = *m * base;
+            let y = posed.y_axis.truncate().normalize_or_zero();
+            let z = posed.x_axis.truncate().cross(y).normalize_or_zero();
+            let x = y.cross(z);
+            let rigid = glam::Mat3::from_cols(x, y, z) * glam::Mat3::from_mat4(base.inverse());
+            let mut q = glam::Vec4::from(Quat::from_mat3(&orthonormal(rigid)).normalize());
+            if q.w < 0.0 {
+                q = -q;
+            }
+            let rotated = Quat::from_vec4(q) * p;
+            let t = affine - rotated;
+            let d = glam::Vec4::from(
+                Quat::from_xyzw(0.5 * t.x, 0.5 * t.y, 0.5 * t.z, 0.0) * Quat::from_vec4(q),
+            );
+            let w = if real.dot(q) < 0.0 { -w } else { w };
+            real += q * w;
+            dual += d * w;
+        }
+    }
+    if !dual_quaternion {
+        return Ok(lbs);
+    }
+    let len2 = real.dot(real);
+    if len2 <= 1e-12 {
+        return Ok(lbs);
+    }
+    let inv = len2.sqrt().recip();
+    let r = real * inv;
+    let d = (dual - real * (real.dot(dual) / len2)) * inv;
+    let t = Quat::from_vec4(d) * Quat::from_vec4(r).conjugate();
+    Ok(Quat::from_vec4(r) * p + 2.0 * glam::Vec3::new(t.x, t.y, t.z))
+}
+
+/// Gram-Schmidt in x, y, z order, as `quat_from_mat` in the GPU armature code.
+fn orthonormal(m: glam::Mat3) -> glam::Mat3 {
+    let x = m.x_axis.normalize_or_zero();
+    let y = (m.y_axis - x * x.dot(m.y_axis)).normalize_or_zero();
+    let mut z = (m.z_axis - x * x.dot(m.z_axis) - y * y.dot(m.z_axis)).normalize_or_zero();
+    if x.cross(y).dot(z) < 0.0 {
+        z = -z;
+    }
+    glam::Mat3::from_cols(x, y, z)
+}
+
 pub struct Rig {
     external: external::Sources,
+    vertex_targets: Vec<VertexTarget>,
     id: u64,
     pose: PosePlan,
     objects: Vec<Object>,
@@ -548,7 +733,7 @@ impl Rig {
                 .is_some_and(|v| std::ptr::eq(v.file(), owner.file()) && v.old() == owner.old())
         })
         .ok();
-        let bound = (|| -> Result<(PosePlan, external::Sources, Vec<Value<'a>>)> {
+        let bound = (|| -> Result<(PosePlan, external::Sources, Vec<Value<'a>>, Vec<PendingVertexTarget<'a>>)> {
             let mut source = source.clone();
             let decoded = crate::constraints::transform_constraint::decode_pose(owner, &source)?;
             let mut transforms = Vec::with_capacity(decoded.len());
@@ -605,6 +790,7 @@ impl Rig {
             }
             let mut required = vec![owner];
             let mut external = external::Sources::default();
+            let mut vertex_targets = Vec::new();
             for channel in &mut source.channels {
                 for c in &mut channel.constraints {
                     if c.flags & ((1 << 2) | (1 << 9)) != 0 {
@@ -614,6 +800,27 @@ impl Rig {
                         let obj =
                             resolve(owner.file().get(c.target).context("missing target ID")?)?;
                         let target = scope.id(obj);
+                        if target != id && obj.ty() == "Object" && obj.int("type") == 1 {
+                            // A vertex group of a mesh: Blender aims at the weighted centre of
+                            // the group on the target's evaluated (deformed) mesh.
+                            ensure!(
+                                matches!(
+                                    c.kind,
+                                    ba_blend::pose::DAMPED_TRACK | ba_blend::pose::TRACK_TO | ba_blend::pose::COPY_LOCATION
+                                ) && c.target_space == 0,
+                                "unsupported vertex group target"
+                            );
+                            let proxy = VERTEX_TARGET_BASE + vertex_targets.len() as u64;
+                            vertex_targets.push(PendingVertexTarget {
+                                proxy,
+                                object: obj,
+                                group: std::mem::take(&mut c.subtarget),
+                            });
+                            c.target = proxy;
+                            c.head_tail = 0.;
+                            required.push(obj);
+                            continue;
+                        }
                         if target != id {
                             c.target = target;
                             external.bind(obj, c, resolve)?;
@@ -639,9 +846,9 @@ impl Rig {
                 Some((extras, constraint_actions)),
                 saved.as_ref(),
             )?;
-            Ok((pose, external, required))
+            Ok((pose, external, required, vertex_targets))
         })();
-        let (pose, external, mut required) = match bound {
+        let (pose, external, mut required, pending_targets) = match bound {
             Ok(bound) => bound,
             Err(error) => {
                 let saved = saved.as_ref().ok_or_else(|| anyhow::anyhow!("{error:#}"))?;
@@ -650,6 +857,7 @@ impl Rig {
                         .with_context(|| format!("{error:#}"))?,
                     external::Sources::default(),
                     vec![owner],
+                    Vec::new(),
                 )
             }
         };
@@ -660,6 +868,13 @@ impl Rig {
             skins.push(
                 Skin::read(obj, &mut scope, id, &pose, resolve)
                     .with_context(|| format!("binding {mesh}"))?,
+            );
+        }
+        let mut vertex_targets = Vec::with_capacity(pending_targets.len());
+        for pending in pending_targets {
+            vertex_targets.push(
+                VertexTarget::read(pending, &mut scope, id, &pose, resolve)
+                    .context("binding vertex group target")?,
             );
         }
         let mut objects = Vec::new();
@@ -763,6 +978,7 @@ impl Rig {
             owner_drivers_failed || objects.iter().any(|object| object.drivers_failed);
         Ok(Self {
             external,
+            vertex_targets,
             id,
             pose,
             objects,
@@ -890,6 +1106,33 @@ impl Rig {
         }
         self.external.sample(frame, &mut objects)?;
         let world = objects.get(&self.id).context("missing rig")?.world;
+        if !self.vertex_targets.is_empty() {
+            // A first pass with each target at rest, then aim at the group as that pass
+            // deformed it. Exact whenever the group does not follow the constrained bone, as in
+            // Blender, whose depsgraph evaluates the mesh before the constraint reads it.
+            for target in &self.vertex_targets {
+                let space =
+                    target.place(&objects, world, None, &self.actions, &self.stacks, frame)?;
+                objects.insert(target.proxy, space);
+            }
+            let bones = self
+                .pose
+                .evaluate(&channels, world, &objects, &rig_values)?;
+            let palette = self
+                .segments
+                .matrices(self.pose.armature(), &bones, &rig_values)?;
+            for target in &self.vertex_targets {
+                let space = target.place(
+                    &objects,
+                    world,
+                    Some((&palette, self.segments.rest())),
+                    &self.actions,
+                    &self.stacks,
+                    frame,
+                )?;
+                objects.insert(target.proxy, space);
+            }
+        }
         // A saved pose matrix is the pose at the saved frame as long as no
         // channel moved away from the authored value since it was stored.
         let saved_ready = self.saved_frame == Some(frame)
@@ -960,5 +1203,28 @@ mod tests {
         assert_eq!(mapped_weight(&map, 2), Some(0));
         assert_eq!(mapped_weight(&map, 3), None);
         assert_eq!(mapped_weight(&map, u32::MAX), None);
+    }
+
+    #[test]
+    fn vertex_target_skinning_matches_a_rigid_bone() -> Result<()> {
+        let rest =
+            Mat4::from_rotation_translation(Quat::from_rotation_z(0.4), Vec3::new(0.1, 0.2, 1.5));
+        let posed = Mat4::from_rotation_translation(
+            Quat::from_rotation_x(0.7) * Quat::from_rotation_z(0.4),
+            Vec3::new(0.3, -0.2, 1.4),
+        );
+        let palette = [posed * rest.inverse()];
+        let p = Vec3::new(0.05, -0.1, 1.62);
+        let expected = palette[0].transform_point3(p);
+        for dual_quaternion in [false, true] {
+            let got = skin_point(p, &[(0, 1.0)], &palette, &[rest], dual_quaternion)?;
+            assert!(
+                got.abs_diff_eq(expected, 1e-5),
+                "{dual_quaternion}: {got} vs {expected}"
+            );
+            let unweighted = skin_point(p, &[], &palette, &[rest], dual_quaternion)?;
+            assert_eq!(unweighted, p);
+        }
+        Ok(())
     }
 }
