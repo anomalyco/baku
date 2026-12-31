@@ -8,7 +8,7 @@ pub const ALT: [u8; 5] = [66u8, 65u8, 75u8, 85u8, 1u8]
 pub const HEADER: u64 = 4u64 << 20u64
 pub const CHUNK: u64 = 64u64 << 20u64
 pub const TOTAL: u64 = 128u64 << 20u64
-pub const PNG: u64 = 4u64 << 20u64
+pub const PNG: u64 = TOTAL
 pub const MAX_FRAME: u64 = HEADER + TOTAL
 pub const MAX_FRAME_BYTES: u64 = MAX_FRAME
 pub const MAX_COUNT: u64 = 65536u64
@@ -518,10 +518,7 @@ pub fn Call.valid(c: Call) -> bool {
     match c {
         .Watch { interval_ms, .. } => interval_ms == 0u32 || (interval_ms >= 8u32 && interval_ms <= 60000u32),
         .Preview { width, height, camera, .. } => {
-            if !(width >= 4u32 && width <= 2048u32 && height >= 4u32 && height <= 2048u32) {
-                return false
-            }
-            if width.to_u64() * height.to_u64() > 1000000u64 {
+            if !(width >= 4u32 && width <= 65536u32 && height >= 4u32 && height <= 65536u32) {
                 return false
             }
             match camera {
@@ -601,7 +598,6 @@ pub fn Call.valid(c: Call) -> bool {
                 && !dest_path.trim().is_empty()
                 && !dest_path.contains("\0")
         },
-        .Lint { top, .. } => top <= 1000u32,
         _ => true,
     }
 }
@@ -720,7 +716,7 @@ pub fn b1_playback_range_valid(frame_start: Option<i32>, frame_end: Option<i32>,
     match (frame_start, frame_end) {
         (.Some(a), .Some(b)) => {
             let diff = b.to_i64() - a.to_i64() + 1i64
-            if diff < 1i64 || diff > 4096i64 {
+            if diff < 1i64 {
                 return false
             }
         },

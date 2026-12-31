@@ -13,9 +13,6 @@ impl Vec2 {
     fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite()
     }
-    fn max_element(self) -> f32 {
-        self.x.abs().max(self.y.abs())
-    }
     fn length(self) -> f32 {
         (self.x * self.x + self.y * self.y).sqrt()
     }
@@ -123,16 +120,15 @@ pub fn read(map: Value<'_>) -> Option<Curve> {
 fn bake(points: &[(Vec2, i64)], clip: [f32; 2], extend: bool) -> Option<Curve> {
     let n = points.len();
     if n < 2
-        || points
-            .iter()
-            .any(|(p, _)| !p.is_finite() || p.max_element() > 1e6)
+        || points.iter().any(|(p, _)| !p.is_finite())
         || points.windows(2).any(|w| w[0].0.x > w[1].0.x)
     {
         return None;
     }
     let lo = clip[0].min(points[0].0.x);
     let hi = clip[1].max(points[n - 1].0.x);
-    if !(1e-6..=1e7).contains(&(hi - lo)) {
+    let span = hi - lo;
+    if !span.is_finite() || span <= 0.0 {
         return None;
     }
     let mut handles = Vec::with_capacity(n);
@@ -234,4 +230,40 @@ fn bake(points: &[(Vec2, i64)], clip: [f32; 2], extend: bool) -> Option<Curve> {
         right,
         lut,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bake_accepts_coordinates_and_spans_above_previous_caps() {
+        let points = vec![
+            (Vec2::new(0.0, 0.0), 0),
+            (Vec2::new(1.0e7, 1.0), 0),
+            (Vec2::new(2.0e7, 0.0), 0),
+        ];
+        let curve = bake(&points, [0.0, 0.0], false).expect("large curve");
+        assert!(curve.lo.is_finite() && curve.hi.is_finite());
+        assert!((curve.hi - 2.0e7).abs() < 1.0, "hi {}", curve.hi);
+    }
+
+    #[test]
+    fn bake_rejects_nonfinite_and_zero_width_ranges() {
+        let nan = vec![
+            (Vec2::new(0.0, 0.0), 0),
+            (Vec2::new(f32::NAN, 1.0), 0),
+        ];
+        assert!(bake(&nan, [0.0, 1.0], false).is_none());
+        let same_x = vec![
+            (Vec2::new(1.0, 0.0), 0),
+            (Vec2::new(1.0, 1.0), 0),
+        ];
+        assert!(bake(&same_x, [1.0, 1.0], false).is_none());
+        let finite = vec![
+            (Vec2::new(0.0, 0.0), 0),
+            (Vec2::new(1.0, 1.0), 0),
+        ];
+        assert!(bake(&finite, [f32::INFINITY, f32::INFINITY], false).is_none());
+    }
 }

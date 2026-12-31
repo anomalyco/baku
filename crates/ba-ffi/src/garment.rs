@@ -107,7 +107,7 @@ pub struct BaGarmentConfig {
     pub self_collision: u32,
     pub settle_frames: u32,
     pub last_frame: u32,
-    /// GPU read-back timeout in ms: 0 uses the default (30 s), `u32::MAX` waits without a deadline.
+    /// GPU read-back timeout in ms: 0 uses the default (no deadline), `u32::MAX` waits without a deadline.
     pub timeout_ms: u32,
 }
 

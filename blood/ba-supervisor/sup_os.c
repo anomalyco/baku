@@ -2209,7 +2209,7 @@ int64_t ba_sos_unix_accept(int64_t lfd, uint64_t timeout_ms) {
 
 int32_t ba_sos_sock_read(int64_t fd, uint64_t max, uint64_t timeout_ms) {
     if (max == 0) max = 1;
-    if (max > (64u * 1024u * 1024u)) max = 64u * 1024u * 1024u;
+    if (max > (uint64_t)SIZE_MAX) return fail_errno(EMSGSIZE);
     uint8_t *buf = (uint8_t *)malloc((size_t)max);
     if (!buf) return fail_errno(ENOMEM);
     uint64_t deadline = 0;
@@ -2264,7 +2264,7 @@ int32_t ba_sos_sock_read(int64_t fd, uint64_t max, uint64_t timeout_ms) {
 }
 
 int32_t ba_sos_sock_read_exact(int64_t fd, uint64_t n, uint64_t timeout_ms) {
-    if (n > (64u * 1024u * 1024u)) return fail_errno(EMSGSIZE);
+    if (n > (uint64_t)SIZE_MAX) return fail_errno(EMSGSIZE);
     uint8_t *buf = n ? (uint8_t *)malloc((size_t)n) : NULL;
     if (n && !buf) return fail_errno(ENOMEM);
     uint64_t got = 0;
@@ -2294,6 +2294,7 @@ int32_t ba_sos_sock_read_exact(int64_t fd, uint64_t n, uint64_t timeout_ms) {
             free(buf); return fail_errno(ECONNRESET);
         }
         got += (uint64_t)r;
+        if (bounded) (void)sup_deadline_init(timeout_ms, &deadline);
     }
 #else
     if (fd < 0) { free(buf); return fail_errno(EINVAL); }
@@ -2320,6 +2321,7 @@ int32_t ba_sos_sock_read_exact(int64_t fd, uint64_t n, uint64_t timeout_ms) {
             free(buf); return fail_errno(ECONNRESET);
         }
         got += (uint64_t)r;
+        if (bounded) (void)sup_deadline_init(timeout_ms, &deadline);
     }
 #endif
     int32_t rc = tls_set(buf, (size_t)n);
@@ -2366,6 +2368,7 @@ int32_t ba_sos_sock_write_all(int64_t fd, const uint8_t *data, size_t len, uint6
         }
         if (w == 0) return fail_errno(EPIPE);
         off += (size_t)w;
+        if (bounded) (void)sup_deadline_init(timeout_ms, &deadline);
 #else
         short rev = 0;
         int pr = unix_poll_one((int)fd, POLLOUT, rem, &rev);
@@ -2381,6 +2384,7 @@ int32_t ba_sos_sock_write_all(int64_t fd, const uint8_t *data, size_t len, uint6
         }
         if (w == 0) return fail_errno(EPIPE);
         off += (size_t)w;
+        if (bounded) (void)sup_deadline_init(timeout_ms, &deadline);
 #endif
     }
     return 0;

@@ -8,7 +8,7 @@ pub const SCHEMA: str = "baku.scene-delta/1"
 pub const HEADER: u64 = 4194304
 pub const CHUNK: u64 = 67108864
 pub const TOTAL: u64 = 134217728
-pub const PNG: u64 = 4194304
+pub const PNG: u64 = TOTAL
 
 pub const WATCH_DEFAULT_INTERVAL_MS: u64 = 100
 pub const WATCH_DEFAULT_SAMPLES: u8 = 4

@@ -141,8 +141,8 @@ pub const DEFAULT_FILE_ROLLBACK_MAX_BYTES: u64 = 4 << 30;
 /// Hard ceiling for config file_rollback_max_bytes (1 TiB).
 pub const FILE_ROLLBACK_MAX_BYTES_CEILING: u64 = 1 << 40;
 
-/// Default config render_stall_secs: five minutes between the frames of a multi-frame render.
-pub const DEFAULT_RENDER_STALL_SECS: u64 = 300;
+/// Default config render_stall_secs: 0 disables the stall timeout (opt-in).
+pub const DEFAULT_RENDER_STALL_SECS: u64 = 0;
 /// Default bound for the shared shader cache (4 GiB).
 pub const DEFAULT_SHADER_CACHE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 /// Hard ceiling for config shader_cache_size (64 GiB).
@@ -595,6 +595,19 @@ fn restrict_permissions(path: &Path) {
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_stall_defaults_to_disabled() {
+        let config = BaConfig::default();
+        assert_eq!(config.render_stall_secs, 0);
+        assert_eq!(config.render_stall_secs, DEFAULT_RENDER_STALL_SECS);
+        assert!(config.validate_host_policy().is_ok());
     }
 }
 

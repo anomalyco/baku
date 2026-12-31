@@ -1302,7 +1302,11 @@ mod tests {
 
     #[test]
     fn requests_past_admission_stay_in_bounds() {
-        assert_eq!(occlusion::buffer_size(16.0 / 9.0, i64::MAX), [4096, 2304]);
+        assert_eq!(occlusion::buffer_size(16.0 / 9.0, 8192), [8192, 4608]);
+        assert_eq!(
+            occlusion::buffer_size(16.0 / 9.0, i64::MAX)[0],
+            i64::MAX as usize
+        );
         assert_eq!(occlusion::buffer_size(16.0 / 9.0, i64::MIN), [16, 9]);
         assert_eq!(occlusion::buffer_size(1e-12, 512), [1, 512]);
         assert_eq!(occlusion::buffer_size(1e12, 512), [512, 1]);

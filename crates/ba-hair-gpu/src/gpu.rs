@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use wgpu::{BufferUsages as Usage, util::DeviceExt};
 
 pub const GROOM_WGSL: &str = include_str!("../shaders/groom.wgsl");
@@ -880,13 +880,13 @@ impl GroomSolver {
         self.device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(sub),
-                timeout: Some(Duration::from_secs(60)),
+                timeout: None,
             })
             .map_err(|e| Error::Gpu(e.to_string()))?;
-        rx_d.recv_timeout(Duration::from_secs(10))
+        rx_d.recv()
             .map_err(|e| Error::Gpu(e.to_string()))?
             .map_err(|e| Error::Gpu(e.to_string()))?;
-        rx_s.recv_timeout(Duration::from_secs(10))
+        rx_s.recv()
             .map_err(|e| Error::Gpu(e.to_string()))?
             .map_err(|e| Error::Gpu(e.to_string()))?;
 
@@ -1066,10 +1066,10 @@ impl GroomSolver {
                         self.device
                             .poll(wgpu::PollType::Wait {
                                 submission_index: Some(sub),
-                                timeout: Some(Duration::from_secs(60)),
+                                timeout: None,
                             })
                             .map_err(|e| Error::Gpu(e.to_string()))?;
-                        rx.recv_timeout(Duration::from_secs(10))
+                        rx.recv()
                             .map_err(|e| Error::Gpu(e.to_string()))?
                             .map_err(|e| Error::Gpu(e.to_string()))?;
                         let dview = self
@@ -1131,13 +1131,13 @@ impl GroomSolver {
             self.device
                 .poll(wgpu::PollType::Wait {
                     submission_index: Some(sub),
-                    timeout: Some(Duration::from_secs(60)),
+                    timeout: None,
                 })
                 .map_err(|e| Error::Gpu(e.to_string()))?;
-            rx_d.recv_timeout(Duration::from_secs(10))
+            rx_d.recv()
                 .map_err(|e| Error::Gpu(e.to_string()))?
                 .map_err(|e| Error::Gpu(e.to_string()))?;
-            rx_s.recv_timeout(Duration::from_secs(10))
+            rx_s.recv()
                 .map_err(|e| Error::Gpu(e.to_string()))?
                 .map_err(|e| Error::Gpu(e.to_string()))?;
 

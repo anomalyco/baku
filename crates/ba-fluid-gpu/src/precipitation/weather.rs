@@ -132,9 +132,10 @@ impl SurfaceWeather {
         )?;
         require(
             self.condensation <= 100_000
+                && self.resolution[0].checked_mul(self.resolution[1]).is_some()
                 && self.albedo.iter().all(|v| (0.0..=1.).contains(v))
-                && self.resolution.iter().all(|v| (16..=1024).contains(v)),
-            "weather needs up to 100000 condensation sites, albedo 0..=1 and resolution 16..=1024 per axis",
+                && self.resolution.iter().all(|v| *v >= 16),
+            "weather needs up to 100000 condensation sites, albedo 0..=1 and a u32-addressable resolution >= 16 per axis",
         )?;
         require(
             (0.0..=0.01).contains(&self.pixel_size_m),

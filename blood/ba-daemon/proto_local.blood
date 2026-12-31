@@ -994,7 +994,7 @@ pub fn proto_legacy_admit(payload: [u8]) -> Result<(i32, Vec<u8>), str> needs { 
             }
             let (_b, _n, selftest_params) = pl_extract_job_options(coerced.clone())
             let steps = match ba_protocol.json_i64(selftest_params.clone(), "steps") {
-                .Some(n) => if n < 1i64 { 1i64 } else if n > 5000i64 { 5000i64 } else { n },
+                .Some(n) => if n < 1i64 { 1i64 } else if n > 2147483647i64 { 2147483647i64 } else { n },
                 .None => 20i64,
             }
             extra.push("total_frames")

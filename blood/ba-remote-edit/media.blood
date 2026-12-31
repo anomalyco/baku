@@ -5,8 +5,6 @@ namespace ba_remote_edit
 // in pure Blood.
 
 pub const MEDIA_MAX_BYTES: u64 = 67108864u64
-pub const MEDIA_MAX_SIDE: u32 = 8192u32
-pub const MEDIA_MAX_PIXELS: u32 = 16777216u32
 
 pub fn engine_media(sub: u8, payload: Vec<u8>) -> Vec<u8> needs { ba_bridge.Bridge }  fails { RemoteEditError } {
     let p = Vec.with_capacity<u8>(payload.len() + 1u64)

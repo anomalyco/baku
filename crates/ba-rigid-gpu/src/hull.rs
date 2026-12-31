@@ -4,18 +4,12 @@ use anyhow::{Result, ensure};
 use glam::{DVec3, Vec3};
 use std::collections::BTreeMap;
 
-pub(crate) const MAX_HULL_FACES: usize = 64;
-
 fn normal(p: &[DVec3], f: [u32; 3]) -> DVec3 {
     let [a, b, c] = f.map(|i| p[i as usize]);
     (b - a).cross(c - a).normalize_or_zero()
 }
 
 pub(crate) fn validate(vertices: &[Vec3], faces: &[[u32; 3]]) -> Result<()> {
-    ensure!(
-        faces.len() <= MAX_HULL_FACES,
-        "convex hull exceeds {MAX_HULL_FACES} triangles"
-    );
     let p: Vec<_> = vertices.iter().map(|v| v.as_dvec3()).collect();
     let tolerance = p.iter().map(|v| v.distance(p[0])).fold(0.0, f64::max) * 1e-6;
     for &f in faces {
@@ -30,11 +24,13 @@ pub(crate) fn validate(vertices: &[Vec3], faces: &[[u32; 3]]) -> Result<()> {
 
 impl Shape {
     /// Build a solid convex hull from points, independently of the source
-    /// mesh topology. Reject excessive SAT work before submitting shaders.
+    /// mesh topology.
     pub fn convex_hull(points: &[Vec3]) -> Result<Self> {
         ensure!(
-            (4..=4096).contains(&points.len()) && points.iter().all(|v| v.is_finite()),
-            "expected 4..4096 finite hull points"
+            points.len() >= 4
+                && points.len() <= u32::MAX as usize
+                && points.iter().all(|v| v.is_finite()),
+            "expected at least 4 finite hull points within u32 indexing"
         );
         let p: Vec<_> = points.iter().map(|v| v.as_dvec3()).collect();
         let farthest = |distance: &dyn Fn(DVec3) -> f64| {
@@ -77,15 +73,7 @@ impl Shape {
                 false
             });
             faces.extend(rim.into_keys().map(|(u, w)| orient([u, w, i as u32])));
-            ensure!(
-                faces.len() <= MAX_HULL_FACES * 4,
-                "hull construction exceeds feature budget"
-            );
         }
-        ensure!(
-            faces.len() <= MAX_HULL_FACES,
-            "convex hull exceeds {MAX_HULL_FACES} triangles"
-        );
         let mut vertices = Vec::new();
         let mut indices = BTreeMap::new();
         for i in faces.iter_mut().flatten() {

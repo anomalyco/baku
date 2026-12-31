@@ -5,8 +5,8 @@ namespace ba_daemon
 // Thread-safe across all connection threads and the main-thread actor via a
 // single mutex in `GSLOT_JOBS_HANDLE`. Compact queue metadata lives in
 // `meta_box`, full job records live in `records_kv` (keyed by `job_id`), and
-// per-job progress event backlogs (up to `JQ_MAX_EVENTS_PER_JOB = 2048`) live
-// in `events_kv` so status/list/submit stay fast even with large result blobs.
+// per-job progress event backlogs live in `events_kv` so status/list/submit
+// stay fast even with large result blobs.
 //
 // Zero JSON: all wire blobs are packed little-endian binary or opaque bytes
 // produced/consumed by `crates/ba-daemon/src/engine_ops.rs`.
@@ -17,7 +17,6 @@ pub const JOB_SUCCEEDED: u8 = 2
 pub const JOB_FAILED: u8 = 3
 pub const JOB_CANCELLED: u8 = 4
 
-const JQ_MAX_EVENTS_PER_JOB: u64 = 2048
 const JQ_MIN_RETAINED: u64 = 8
 const JQ_BJHB_VERSION_V1: u32 = 1
 const JQ_BJHB_VERSION: u32 = 2
@@ -627,15 +626,9 @@ priv fn jq_load_events(h: JqHandles, job_id: str) -> Vec<JqEvent> needs { Os } {
 }
 
 priv fn jq_save_events(h: JqHandles, job_id: str, events: Vec<JqEvent>) needs { Os } {
-    let start: u64 = if events.len() > JQ_MAX_EVENTS_PER_JOB {
-        events.len() - JQ_MAX_EVENTS_PER_JOB
-    } else {
-        0u64
-    }
-    let kept = events.len() - start
-    let w = BinWriter.with_capacity(64u64 + kept * 48u64)
-    w.write_u32(kept.to_u32())
-    let i: u64 = start
+    let w = BinWriter.with_capacity(64u64 + events.len() * 48u64)
+    w.write_u32(events.len().to_u32())
+    let i: u64 = 0u64
     while i < events.len() {
         let ev = events[i]
         w.write_u64(ev.seq)

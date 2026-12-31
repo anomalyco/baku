@@ -8,7 +8,6 @@ use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
-use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use ba_fluid_gpu::gpu_context::GpuContext;
@@ -25,7 +24,6 @@ const SHADER_SOURCE: &str = include_str!("preview.wgsl");
 const INSTANCE_CULL_SOURCE: &str = include_str!("instance_cull.wgsl");
 const POINTCLOUD_SOURCE: &str = include_str!("pointcloud.wgsl");
 const PIPELINE_CACHE_NAME: &str = "preview";
-const READBACK_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUIRED_STORAGE_BUFFERS: u32 = 7;
 const PARALLEL_PACK_THRESHOLD: usize = 65_536;
 const REQUIRED_STORAGE_TEXTURES: u32 = 2;
@@ -1130,13 +1128,10 @@ fn wait_map(
     rx: mpsc::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>,
     what: &str,
 ) -> Result<()> {
-    match rx.recv_timeout(READBACK_TIMEOUT) {
+    match rx.recv() {
         Ok(Ok(())) => Ok(()),
         Ok(Err(err)) => bail!("failed to map {what} staging buffer: {err}"),
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            bail!("timed out waiting to map {what} staging buffer")
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
+        Err(mpsc::RecvError) => {
             bail!("{what} staging buffer map callback was dropped")
         }
     }
@@ -2754,16 +2749,13 @@ impl GpuPreviewState {
 
         let poll_res = device.poll(wgpu::PollType::Wait {
             submission_index: Some(sub),
-            timeout: Some(READBACK_TIMEOUT),
+            timeout: None,
         });
         let scope_res = pop_scopes(val_scope, oom_scope);
 
         match poll_res {
             Ok(status) if status.wait_finished() => {}
             Ok(status) => bail!("GPU preview poll did not finish ({status:?})"),
-            Err(wgpu::PollError::Timeout) => {
-                bail!("GPU preview timed out after {READBACK_TIMEOUT:?}")
-            }
             Err(err) => bail!("GPU preview poll failed: {err}"),
         }
         scope_res.map_err(|e| e.into_anyhow("preview frame"))?;

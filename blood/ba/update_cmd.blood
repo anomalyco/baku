@@ -425,7 +425,7 @@ pub fn upd_release_notes(cli: str, previous: Option<str>, installed: str) -> Vec
     std.sys.arg(mut cmd, "--since")
     std.sys.arg(mut cmd, semver.Version.to_str(previous_var.clone()))
     std.sys.arg(mut cmd, "--json")
-    let out_res: Result<std.sys.BytesOutput, std.sys.IoError> = try std.sys.run_bytes(cmd, 67108864u64)
+    let out_res: Result<std.sys.BytesOutput, std.sys.IoError> = try std.sys.run_bytes(cmd, std.u64.MAX)
     match out_res {
         .Ok(out) => {
             if upd_proc_ok(out.status) {
@@ -525,9 +525,7 @@ priv fn upd_read_broker_ready(runtime: str) -> Option<(str, bool)>
         .Ok(d) => d
         .Err(_) => { return .None }
     }
-    let slice_len = if data.len() > 65536u64 { 65536u64 } else { data.len() }
-    let slice = data[0u64..slice_len].to_vec()
-    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(slice)
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(data.view_of())
     let v = match parsed {
         .Ok(val) => val
         .Err(_) => { return .None }

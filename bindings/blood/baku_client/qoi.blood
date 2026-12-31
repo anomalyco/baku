@@ -79,7 +79,7 @@ fn qoi_scan_and_emit_run(src: [u8], run_start: u64, end: u64, px: u32, mut buf: 
 pub fn qoi_encode_rgba8(w: u32, h: u32, rgba: [u8], colorspace: u8) -> Option<Vec<u8>> {
     if w == 0 || h == 0 || colorspace > 1 { return .None }
     let num_pixels = w.to_u64() * h.to_u64()
-    if num_pixels > SNAPSHOT_LIMIT / 4 { return .None }
+    if num_pixels > std.u64.MAX / 4u64 { return .None }
     let expected_bytes = num_pixels * 4
     if rgba.len != expected_bytes { return .None }
 
@@ -167,7 +167,7 @@ pub fn qoi_decode_rgba8(data: [u8]) -> Option<QoiImage> {
     let colorspace = data[13]
     if w == 0 || h == 0 || (channels != 3 && channels != 4) || colorspace > 1 { return .None }
     let num_pixels = w.to_u64() * h.to_u64()
-    if num_pixels > SNAPSHOT_LIMIT / 4 { return .None }
+    if num_pixels > std.u64.MAX / 4u64 { return .None }
     if (num_pixels + 61) / 62 > end_at - QOI_HEADER_SIZE { return .None }
     let total_bytes = num_pixels * 4
 

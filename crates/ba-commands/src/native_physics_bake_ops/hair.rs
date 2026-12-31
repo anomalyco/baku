@@ -56,15 +56,15 @@ pub fn handle_solve(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
     let request: Request = serde_json::from_value(params.clone()).map_err(|e| {
         invalid(
             format!("Invalid hair.solve request: {e}"),
-            "Pass a guide mesh object and frames: 1..10000.",
+            "Pass a guide mesh object and frames >= 1.",
         )
     })?;
     let start = request.frame_start.unwrap_or(ctx.engine.frame());
     let end = i64::from(start) + i64::from(request.frames) - 1;
-    if !(1..=10000).contains(&request.frames) || start < -1048574 || end > 1048574 {
+    if request.frames == 0 || start < -1048574 || end > 1048574 {
         return Err(invalid(
             "Invalid hair frame range",
-            "Use 1..10000 frames within the scene limits.",
+            "Use at least 1 frame within the scene limits.",
         ));
     }
     let name = &request.object;

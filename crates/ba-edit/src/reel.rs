@@ -60,10 +60,7 @@ impl Project {
             anyhow::bail!("take is not a sealed PNG reel")
         };
         ensure!(
-            take.available[0] <= start
-                && start < end
-                && end <= take.available[1]
-                && i64::from(end) - i64::from(start) <= 256,
+            take.available[0] <= start && start < end && end <= take.available[1],
             "invalid frame window"
         );
         let reel: Reel = self.get_page("reels", index)?;
@@ -123,7 +120,7 @@ impl Project {
             let hint = path(f);
             let file = self.media(&hint)?;
             ensure!(file.is_file(), "not a PNG file: {hint}");
-            let bytes = self.read_local(&file, 128 << 20)?;
+            let bytes = self.read_local(&file, usize::MAX)?;
             let hash = match hashes.get((i64::from(f) - i64::from(a)) as usize) {
                 Some(h) => {
                     ensure!(sha256(&bytes) == *h, "changed plate {hint}");
@@ -147,7 +144,7 @@ impl Project {
         pin: &str,
     ) -> Result<Reel> {
         let hint = format!("{directory}/frames.json");
-        let bytes = self.read_local(&self.media(&hint)?, 128 << 20)?;
+        let bytes = self.read_local(&self.media(&hint)?, usize::MAX)?;
         let digest = sha256(&bytes);
         let pin = if pin.is_empty() { digest.as_str() } else { pin };
         ensure!(
@@ -166,7 +163,7 @@ impl Project {
                 .remove(&f)
                 .with_context(|| format!("{directory} missing frame {f}"))?;
             let hint = format!("{directory}/frame_{f:04}.png");
-            let bytes = self.read_local(&self.media(&hint)?, 128 << 20)?;
+            let bytes = self.read_local(&self.media(&hint)?, usize::MAX)?;
             ensure!(
                 verify(&manifest.frozen, f, &bytes)? == receipt,
                 "receipt mismatch at {hint}"

@@ -891,7 +891,7 @@ pub(crate) fn solve_fullbody_ik_engine(
         points[1] = points[0] + mid_vector;
         points[2] = points[1] + lower * b;
     } else {
-        let iters = iterations.clamp(1, 10_000) as usize;
+        let iters = iterations.max(1) as usize;
         let mut solved = points.clone();
         for _ in 0..iters {
             solved[n] = target;

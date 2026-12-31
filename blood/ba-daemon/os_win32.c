@@ -1413,7 +1413,11 @@ int64_t ba_os_read_exact(int32_t fd, uint8_t *buf, size_t buf_cap, uint64_t n, i
         ba_os_set_errno(EINVAL);
         return -1;
     }
-    uint64_t deadline_ms = timeout_ms > 0 ? os_now_ms() + (uint64_t)timeout_ms : 0;
+    uint64_t deadline_ms = 0;
+    if (timeout_ms > 0) {
+        uint64_t now = os_now_ms();
+        deadline_ms = ((uint64_t)timeout_ms > UINT64_MAX - now) ? UINT64_MAX : now + (uint64_t)timeout_ms;
+    }
     uint64_t got = 0;
     while (got < n) {
         int wait_ms = os_remaining_ms(timeout_ms, deadline_ms);
@@ -1440,6 +1444,10 @@ int64_t ba_os_read_exact(int32_t fd, uint8_t *buf, size_t buf_cap, uint64_t n, i
         int64_t r = win_recv_once_nb(s, 1, buf + got, (size_t)(n - got));
         if (r > 0) {
             got += (uint64_t)r;
+            if (timeout_ms > 0) {
+                uint64_t now = os_now_ms();
+                deadline_ms = ((uint64_t)timeout_ms > UINT64_MAX - now) ? UINT64_MAX : now + (uint64_t)timeout_ms;
+            }
         } else if (r == 0) {
             return got == 0 ? 0 : -2;
         } else if (r == -2) {
@@ -1463,7 +1471,11 @@ int64_t ba_os_write_all(int32_t fd, const uint8_t *buf, size_t buf_len, int32_t 
         ba_os_set_errno(EINVAL);
         return -1;
     }
-    uint64_t deadline_ms = timeout_ms > 0 ? os_now_ms() + (uint64_t)timeout_ms : 0;
+    uint64_t deadline_ms = 0;
+    if (timeout_ms > 0) {
+        uint64_t now = os_now_ms();
+        deadline_ms = ((uint64_t)timeout_ms > UINT64_MAX - now) ? UINT64_MAX : now + (uint64_t)timeout_ms;
+    }
     size_t sent = 0;
     while (sent < buf_len) {
         int wait_ms = os_remaining_ms(timeout_ms, deadline_ms);
@@ -1487,9 +1499,17 @@ int64_t ba_os_write_all(int32_t fd, const uint8_t *buf, size_t buf_len, int32_t 
             ba_os_set_errno(EBADF);
             return -1;
         }
+        if ((rev & POLLERR) != 0) {
+            ba_os_set_errno(EPIPE);
+            return -1;
+        }
         int64_t w = win_send_once_nb(s, 1, buf + sent, buf_len - sent);
         if (w > 0) {
             sent += (size_t)w;
+            if (timeout_ms > 0) {
+                uint64_t now = os_now_ms();
+                deadline_ms = ((uint64_t)timeout_ms > UINT64_MAX - now) ? UINT64_MAX : now + (uint64_t)timeout_ms;
+            }
         } else if (w == -2) {
             if (timeout_ms == 0) {
                 ba_os_set_errno(EAGAIN);

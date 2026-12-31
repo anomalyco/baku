@@ -1538,7 +1538,7 @@ impl SparseLiquidSolver {
             return Ok(());
         }
         self.check_buffer_size(ctx, bytes, "solid staging")?;
-        let capacity = bytes.next_power_of_two().max(16);
+        let capacity = bytes.checked_next_power_of_two().unwrap_or(bytes).max(16);
         let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sparse solid staging"),
             size: capacity,

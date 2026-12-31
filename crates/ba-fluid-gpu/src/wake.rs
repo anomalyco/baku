@@ -36,9 +36,6 @@ pub mod bake;
 mod transport;
 
 const WORKGROUP: u32 = 8;
-const MAX_DIMENSION: u32 = 4096;
-const MAX_CELLS: u64 = 8_388_608;
-const MAX_PROPS: usize = 64;
 
 /// Exact period of every temporal term in nanoseconds. Frames at `t` and
 /// `t + PERIOD_NS` are identical.
@@ -256,21 +253,36 @@ impl WakeGpu {
         validate_config(config)?;
         let width = config.width;
         let height = config.height;
-        let cells = (width * height) as usize;
+        let cells = (u64::from(width) * u64::from(height)) as usize;
         let phase = phase_seconds(t_ns);
         let params = make_params(config, phase);
         let mut props = vec![[0.0_f32; 4]; config.props.len().max(1)];
         for (dst, prop) in props.iter_mut().zip(&config.props) {
             *dst = [prop.x_offset_m, prop.aft_m, prop.radius_m, prop.immersion];
         }
-        let cell_bytes = (cells * size_of::<[f32; 4]>()) as u64;
+        let cell_bytes = (cells as u64)
+            .checked_mul(size_of::<[f32; 4]>() as u64)
+            .ok_or_else(|| WakeError::Gpu("wake field byte size overflow".into()))?;
+        let prop_bytes = (props.len() as u64)
+            .checked_mul(size_of::<[f32; 4]>() as u64)
+            .ok_or_else(|| WakeError::Gpu("wake prop byte size overflow".into()))?;
         let device = &self.ctx.device;
-        if cell_bytes > device.limits().max_storage_buffer_binding_size
-            || cell_bytes > device.limits().max_buffer_size
-        {
+        let limits = device.limits();
+        let binding_limit = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        if cell_bytes > binding_limit || prop_bytes > binding_limit {
             return Err(WakeError::Gpu(
-                "wake resolution exceeds device buffer limits".into(),
+                "wake resolution or props exceed device buffer limits".into(),
             ));
+        }
+        let groups_x = width.div_ceil(WORKGROUP);
+        let groups_y = height.div_ceil(WORKGROUP);
+        let max_groups = limits.max_compute_workgroups_per_dimension;
+        if groups_x > max_groups || groups_y > max_groups {
+            return Err(WakeError::Gpu(format!(
+                "wake dispatch {groups_x}x{groups_y} exceeds {max_groups} workgroups per axis"
+            )));
         }
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wake params"),
@@ -280,7 +292,7 @@ impl WakeGpu {
         });
         let prop_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wake props"),
-            size: (props.len() * size_of::<[f32; 4]>()) as u64,
+            size: prop_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -313,8 +325,6 @@ impl WakeGpu {
                 buffer_entry(3, &normals),
             ],
         });
-        let groups_x = width.div_ceil(WORKGROUP);
-        let groups_y = height.div_ceil(WORKGROUP);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("wake"),
         });
@@ -472,16 +482,10 @@ pub fn validate_config(config: &WakeConfig) -> WakeResult<()> {
     if config.width == 0 || config.height == 0 {
         return invalid("width and height must be nonzero".into());
     }
-    if config.width > MAX_DIMENSION || config.height > MAX_DIMENSION {
-        return invalid(format!(
-            "resolution {}x{} exceeds maximum {MAX_DIMENSION} per axis",
-            config.width, config.height
-        ));
-    }
     let cells = u64::from(config.width) * u64::from(config.height);
-    if cells > MAX_CELLS {
+    if cells > u64::from(u32::MAX) {
         return invalid(format!(
-            "resolution {}x{} ({cells} cells) exceeds {MAX_CELLS} cells",
+            "resolution {}x{} ({cells} cells) exceeds u32 cell addressing",
             config.width, config.height
         ));
     }
@@ -516,9 +520,9 @@ pub fn validate_config(config: &WakeConfig) -> WakeResult<()> {
     {
         return invalid("transom_px must be finite and within ±65536 px".into());
     }
-    if config.props.len() > MAX_PROPS {
+    if u32::try_from(config.props.len()).is_err() {
         return invalid(format!(
-            "at most {MAX_PROPS} props are supported, got {}",
+            "prop count {} exceeds u32 addressing",
             config.props.len()
         ));
     }
@@ -865,8 +869,8 @@ mod tests {
         c.props[0].x_offset_m = f32::NAN;
         bad.push(c);
         let mut c = base.clone();
-        c.width = MAX_DIMENSION;
-        c.height = MAX_DIMENSION;
+        c.width = 65_536;
+        c.height = 65_536;
         bad.push(c);
         let gpu = WakeGpu::new().ok();
         for config in bad {
@@ -879,6 +883,24 @@ mod tests {
                 assert!(gpu.frame(&config, 0).is_err());
             }
         }
+    }
+
+    #[test]
+    fn dimensions_above_the_old_cap_evaluate() {
+        let config = base_config(4097, 8);
+        validate_config(&config).unwrap();
+        let frame = cpu_frame(&config, 0).unwrap();
+        assert_eq!(frame.coverage.len(), 4097 * 8);
+        let mut many = base_config(16, 16);
+        many.props = (0..65)
+            .map(|i| Prop {
+                x_offset_m: (i as f32 - 32.0) * 0.01,
+                ..Prop::default()
+            })
+            .collect();
+        validate_config(&many).unwrap();
+        let frame = cpu_frame(&many, 0).unwrap();
+        assert_eq!(frame.coverage.len(), 256);
     }
 
     #[test]

@@ -108,7 +108,6 @@ pub mod watch {
     use serde_json::Value;
 
     pub const SCHEMA: &str = "baku.playback-pack/1";
-    pub const MAX_FRAMES: usize = 4096;
 
     #[derive(Clone, Copy, Debug, Default)]
     pub struct Range {
@@ -143,7 +142,7 @@ pub mod watch {
     fn count(a: i32, b: i32) -> Option<usize> {
         usize::try_from(i64::from(b) - i64::from(a) + 1)
             .ok()
-            .filter(|n| (1..=MAX_FRAMES).contains(n))
+            .filter(|&n| n >= 1)
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,7 +166,7 @@ pub mod watch {
             bones: usize,
             vertices: usize,
         ) -> Option<Self> {
-            if !(1..=MAX_FRAMES).contains(&frames) || cameras > objects {
+            if frames == 0 || cameras > objects {
                 return None;
             }
             let rows = frames.checked_mul(objects)?;
@@ -242,5 +241,20 @@ pub mod watch {
     pub const HEADER: usize = 4 << 20;
     pub const CHUNK: usize = 64 << 20;
     pub const TOTAL: usize = 128 << 20;
-    pub const PNG: usize = 4 << 20;
+    pub const PNG: usize = TOTAL;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::watch::{TOTAL, playback::Layout};
+
+    #[test]
+    fn playback_layout_allows_more_than_4096_frames_within_total() {
+        let layout = Layout::new(5000, 1, 0, 0, 0).expect("5000 single-object frames fit");
+        assert_eq!(layout.visibility, 5000 * 64);
+        assert!(layout.bytes <= TOTAL);
+        assert!(Layout::new(0, 1, 0, 0, 0).is_none());
+        assert!(Layout::new(1, 1, 0, 0, 0).is_some());
+        assert!(Layout::new(1, 1, 0, 0, TOTAL).is_none());
+    }
 }

@@ -581,3 +581,29 @@ test "session start policy attaches jobs and shutdown and recovers info only" {
     assert !sess_can_recover(info_no_start)
     assert sess_attach_reason(sess_start_for_command("session.list", false)) is .Some(.Info)
 }
+
+test "texture period parser accepts large finite periods and rejects below two" {
+    let auto = match tex_parse_period("auto") {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert auto.0 == 1u8 && auto.1 == 0.0 && auto.2 == 0.0
+    let big = match tex_parse_period("8192") {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert big.0 == 2u8 && big.1 == 8192.0 && big.2 == 8192.0
+    let rect = match tex_parse_period("8192x16384") {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert rect.0 == 2u8 && rect.1 == 8192.0 && rect.2 == 16384.0
+    match tex_parse_period("1") {
+        .Ok(_) => assert false
+        .Err(e) => assert e == "--period values must be finite and >= 2"
+    }
+    match tex_parse_period("8192x1") {
+        .Ok(_) => assert false
+        .Err(e) => assert e == "--period values must be finite and >= 2"
+    }
+}

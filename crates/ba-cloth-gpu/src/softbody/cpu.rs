@@ -194,7 +194,7 @@ impl CpuSoft {
             .saturating_mul(64)
             .saturating_add((tets.len() as u64).saturating_mul(size_of::<Tet>() as u64))
             .saturating_add((embedding.len() as u64).saturating_mul(32));
-        let budget = u64::from(settings.budget_mb.min(2048)) << 20;
+        let budget = crate::budget_bytes(settings.budget_mb);
         if bytes > budget {
             return Err("XPBD memory budget exceeded".into());
         }

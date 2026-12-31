@@ -13,7 +13,6 @@ use manifold_rust::{
 };
 use serde_json::Value;
 
-const MAX_TRIANGLES: usize = 2_000_000;
 const MAX_CUTTERS: usize = 4096;
 type Bounds = ([f64; 3], [f64; 3]);
 
@@ -76,14 +75,14 @@ fn positive(p: &Value, key: &str) -> Result<f64> {
     }
 }
 
-fn count(p: &Value, key: &str, default: usize, min: usize, max: usize) -> Result<usize> {
+fn count(p: &Value, key: &str, default: usize, min: usize) -> Result<usize> {
     match p.get(key) {
         None => Ok(default),
         Some(value) => value
             .as_u64()
             .and_then(|n| usize::try_from(n).ok())
-            .filter(|n| (min..=max).contains(n))
-            .ok_or_else(|| anyhow!("mesh.boolean: {key} must be {min}..{max}")),
+            .filter(|n| *n >= min)
+            .ok_or_else(|| anyhow!("mesh.boolean: {key} must be at least {min}")),
     }
 }
 
@@ -123,8 +122,8 @@ impl Primitive {
                 deny_unknown(p, &["type", "radius", "center", "segments", "rings"])?;
                 let center = center(p)?;
                 let radius = positive(p, "radius")?;
-                let segments = count(p, "segments", 32, 3, 2048)?;
-                let rings = count(p, "rings", 16, 2, 1024)?;
+                let segments = count(p, "segments", 32, 3)?;
+                let rings = count(p, "rings", 16, 2)?;
                 Ok(Self::Sphere {
                     center,
                     radius,
@@ -148,7 +147,10 @@ impl Primitive {
                 let center = center(p)?;
                 let radius = positive(p, "radius")?;
                 let height = positive(p, "height")?;
-                let segments = count(p, "segments", 32, 3, 2048)?;
+                let segments = count(p, "segments", 32, 3)?;
+                if segments > i32::MAX as usize {
+                    bail!("mesh.boolean: cylinder segments exceed i32 range");
+                }
                 Ok(Self::Cylinder {
                     center,
                     radius,
@@ -160,13 +162,32 @@ impl Primitive {
         }
     }
 
-    fn triangles(self) -> usize {
+    fn triangles(self) -> Result<usize> {
         match self {
             Self::Sphere {
                 segments, rings, ..
-            } => 2 * segments * (rings - 1),
-            Self::Box { .. } => 12,
-            Self::Cylinder { segments, .. } => 4 * segments - 4,
+            } => {
+                let rings_minus_one = rings
+                    .checked_sub(1)
+                    .ok_or_else(|| anyhow!("mesh.boolean: sphere ring count underflow"))?;
+                let band_verts = segments
+                    .checked_mul(rings_minus_one)
+                    .ok_or_else(|| anyhow!("mesh.boolean: sphere resolution overflow"))?;
+                anyhow::ensure!(
+                    band_verts
+                        .checked_add(2)
+                        .is_some_and(|count| count <= u32::MAX as usize),
+                    "mesh.boolean: sphere vertex count exceeds u32 range"
+                );
+                band_verts
+                    .checked_mul(2)
+                    .ok_or_else(|| anyhow!("mesh.boolean: sphere triangle count overflow"))
+            }
+            Self::Box { .. } => Ok(12),
+            Self::Cylinder { segments, .. } => segments
+                .checked_mul(4)
+                .and_then(|count| count.checked_sub(4))
+                .ok_or_else(|| anyhow!("mesh.boolean: cylinder triangle count overflow")),
         }
     }
 
@@ -348,7 +369,7 @@ struct Operand<'a> {
 }
 
 impl<'a> Operand<'a> {
-    fn parse(doc: &'a Document, p: &Value, remaining: &mut usize) -> Result<Self> {
+    fn parse(doc: &'a Document, p: &Value) -> Result<Self> {
         let (shape, bounds, triangles) = if let Some(name) = p.as_str() {
             if name.is_empty() {
                 bail!("mesh.boolean: expected a mesh name, sphere, box or cylinder");
@@ -379,12 +400,9 @@ impl<'a> Operand<'a> {
             (
                 Shape::Primitive(primitive),
                 primitive.bounds(),
-                primitive.triangles(),
+                primitive.triangles()?,
             )
         };
-        *remaining = remaining
-            .checked_sub(triangles)
-            .ok_or_else(|| anyhow!("mesh.boolean: at most {MAX_TRIANGLES} input triangles"))?;
         Ok(Self {
             shape,
             bounds,
@@ -492,11 +510,7 @@ fn reduce(
         }
         let left = tree(parts, n / 2, op)?;
         let right = tree(parts, n - n / 2, op)?;
-        let result = checked(left.boolean(&right, op))?;
-        if result.num_tri() > MAX_TRIANGLES {
-            bail!("mesh.boolean: reduce copies or resolution to at most {MAX_TRIANGLES} triangles");
-        }
-        Ok(result)
+        checked(left.boolean(&right, op))
     }
     let n = parts.len();
     tree(&mut parts, n, op)
@@ -622,7 +636,7 @@ fn geometry_from_mesh(mut mesh: MeshGL) -> Result<Geometry> {
 
 pub fn primitive(p: &Value) -> Result<Geometry> {
     let shape = Primitive::parse(p)?;
-    anyhow::ensure!(shape.triangles() <= MAX_TRIANGLES, "primitive too large");
+    let _ = shape.triangles()?;
     // UV spheres already have indexed, outward-wound connectivity. Avoid
     // allocating an entire manifold just to download the same buffers.
     if let Primitive::Sphere {
@@ -679,8 +693,7 @@ pub(crate) fn boolean(doc: &Document, p: &Value) -> Result<Option<Geometry>> {
     let base_value = params
         .get("base")
         .ok_or_else(|| anyhow!("mesh.boolean: expected a mesh name, sphere, box or cylinder"))?;
-    let mut remaining = MAX_TRIANGLES;
-    let base = Operand::parse(doc, base_value, &mut remaining)?;
+    let base = Operand::parse(doc, base_value)?;
     let items: &[Value] = match params.get("cutters") {
         Some(Value::Array(items)) => items.as_slice(),
         Some(value) => std::slice::from_ref(value),
@@ -691,7 +704,7 @@ pub(crate) fn boolean(doc: &Document, p: &Value) -> Result<Option<Geometry>> {
     }
     let mut cutters = Vec::with_capacity(items.len());
     for item in items {
-        cutters.push(Operand::parse(doc, item, &mut remaining)?);
+        cutters.push(Operand::parse(doc, item)?);
     }
     let base = base.solid()?;
     let result = match op {
@@ -834,6 +847,36 @@ mod tests {
         let fallback = boolean(&doc, &json!({"a": "Moved", "b": "Moved", "op": "union"}))
             .expect_err("voxel form must fall back");
         assert!(fallback.downcast_ref::<crate::FallbackRequired>().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn primitives_accept_resolution_above_previous_caps() -> Result<()> {
+        let sphere = primitive(&json!({
+            "type": "sphere", "radius": 1.0, "segments": 2050, "rings": 2
+        }))?;
+        assert_eq!(sphere.positions.len(), 2050 + 2);
+        assert_eq!(sphere.indices.len(), 2 * 2050);
+
+        let tall = primitive(&json!({
+            "type": "sphere", "radius": 1.0, "segments": 4, "rings": 1100
+        }))?;
+        assert_eq!(tall.positions.len(), 4 * 1099 + 2);
+        assert_eq!(tall.indices.len(), 2 * 4 * 1099);
+
+        let cylinder = Primitive::parse(&json!({
+            "type": "cylinder", "radius": 1.0, "height": 2.0, "segments": 2050
+        }))?;
+        assert_eq!(cylinder.triangles()?, 4 * 2050 - 4);
+
+        assert!(primitive(&json!({
+            "type": "sphere", "radius": 1.0, "segments": u64::MAX
+        }))
+        .is_err());
+        assert!(Primitive::parse(&json!({
+            "type": "cylinder", "radius": 1.0, "height": 2.0, "segments": u64::MAX
+        }))
+        .is_err());
         Ok(())
     }
 }

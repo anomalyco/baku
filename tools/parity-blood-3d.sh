@@ -29,7 +29,7 @@
 #   MAX_SIM_RSS_KB          Upper bound for daemon VmHWM during snow/fluid sims (default: 4194304 = 4 GiB)
 #   GPU_PSNR_MIN_DB         Minimum PSNR (dB) when GPU PNGs are not byte-identical (default: 35)
 #   SIM_PSNR_MIN_DB         Minimum PSNR (dB) when GPU sim PNGs are not byte-identical (default: 30)
-#   CMD_TIMEOUT             Per-command timeout in seconds (default: 120)
+#   CMD_TIMEOUT             Per-command timeout in seconds (default: 0 = no timeout)
 #   REQUIRE_BFLUID01        Set to 1 to fail if no .bfluid files are written (default: 0)
 
 set -euo pipefail
@@ -73,7 +73,7 @@ BAKU_SIM_RAM_BUDGET_MB="${BAKU_SIM_RAM_BUDGET_MB:-256}"
 MAX_SIM_RSS_KB="${MAX_SIM_RSS_KB:-4194304}"
 GPU_PSNR_MIN_DB="${GPU_PSNR_MIN_DB:-35}"
 SIM_PSNR_MIN_DB="${SIM_PSNR_MIN_DB:-30}"
-CMD_TIMEOUT="${CMD_TIMEOUT:-120}"
+CMD_TIMEOUT="${CMD_TIMEOUT:-0}"
 REQUIRE_BFLUID01="${REQUIRE_BFLUID01:-0}"
 
 SKIP_GPU=0
@@ -483,6 +483,14 @@ start_daemon() {
   LAST_DAEMON_LOG="$log"
 }
 
+run_with_timeout() {
+  if [ "$CMD_TIMEOUT" -gt 0 ]; then
+    timeout "$CMD_TIMEOUT" "$@"
+  else
+    "$@"
+  fi
+}
+
 run_ba() {
   local side="$1" sock="$2" tok="$3" rt="$4"
   shift 4
@@ -501,7 +509,7 @@ run_ba() {
   if [ -n "$lib_prefix" ]; then
     ld_path="${lib_prefix}${ld_path:+:$ld_path}"
   fi
-  timeout "$CMD_TIMEOUT" env \
+  run_with_timeout env \
     "BLOOD=$BLOOD" \
     "BA_BLOOD_BIN=$BLOOD" \
     "BA_CYCLES_WORKER=$BA_CYCLES_WORKER" \
@@ -528,7 +536,7 @@ run_ba_local() {
   if [ -n "$lib_prefix" ]; then
     ld_path="${lib_prefix}${ld_path:+:$ld_path}"
   fi
-  timeout "$CMD_TIMEOUT" env "$LIB_PATH_VAR=$ld_path" "$bin" "$@"
+  run_with_timeout env "$LIB_PATH_VAR=$ld_path" "$bin" "$@"
 }
 
 # Compare two rendered images via sha256sum and `ba image diff`.

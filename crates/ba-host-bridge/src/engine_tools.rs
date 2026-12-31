@@ -1806,8 +1806,8 @@ mod image_ops {
     ) -> Result<Vec<Value>, String> {
         let workers = thread::available_parallelism()
             .map_or(1, usize::from)
-            .min(8)
-            .min(files.len());
+            .min(files.len())
+            .max(1);
         let mut rows = Vec::new();
         thread::scope(|scope| -> Result<(), String> {
             let mut lanes = Vec::new();
@@ -3670,7 +3670,7 @@ mod edit_media_ops {
         let dir = as_utf8(dir_b)?;
         let project = open_remote(dir)?;
         let head_bytes = project
-            .read_scoped("project.json", 16 << 20)
+            .read_scoped("project.json", usize::MAX)
             .map_err(|e| format!("{e:#}"))?;
         let head = blake3::hash(&head_bytes).to_hex().to_string();
         let t = project.inspect().map_err(|e| format!("{e:#}"))?;
@@ -3836,13 +3836,13 @@ mod edit_media_ops {
         let project = open_remote(dir)?;
         match kind {
             0 => project
-                .read_scoped(key, 64 << 20)
+                .read_scoped(key, usize::MAX)
                 .map_err(|e| format!("{e:#}")),
             1 => {
                 let blob = project.asset_blob(key).map_err(|e| format!("{e:#}"))?;
                 project.check_blob(&blob).map_err(|e| format!("{e:#}"))?;
                 project
-                    .read_scoped(&blob.path, 64 << 20)
+                    .read_scoped(&blob.path, usize::MAX)
                     .map_err(|e| format!("{e:#}"))
             }
             other => Err(format!("unknown read kind {other}")),
@@ -3852,14 +3852,16 @@ mod edit_media_ops {
     // ---- media transcode (ported from ba-remote-edit/src/media.rs) ----
 
     const MEDIA_MAX_BYTES: usize = 64 << 20;
-    const MEDIA_MAX_SIDE: u32 = 8192;
-    const MEDIA_MAX_PIXELS: u32 = 16_777_216;
 
     fn check_media_size(w: u32, h: u32) -> Result<()> {
         ensure!(
-            (1..=MEDIA_MAX_SIDE).contains(&w)
-                && (1..=MEDIA_MAX_SIDE).contains(&h)
-                && w * h <= MEDIA_MAX_PIXELS,
+            w >= 1
+                && h >= 1
+                && usize::try_from(w)
+                    .ok()
+                    .and_then(|w| usize::try_from(h).ok().and_then(|h| w.checked_mul(h)))
+                    .and_then(|p| p.checked_mul(4))
+                    .is_some(),
             "frame dimensions out of range: {w}x{h}"
         );
         Ok(())
@@ -3909,13 +3911,7 @@ mod edit_media_ops {
         ] {
             check_media_size(size.x().try_into()?, size.y().try_into()?)?;
         }
-        ensure!(
-            !header.deep
-                && header.channels.list.len() <= 16
-                && header.chunk_count <= 262_144
-                && header.max_block_byte_size() <= 16 << 20,
-            "unsupported EXR layout"
-        );
+        ensure!(!header.deep, "unsupported EXR layout");
         ensure!(
             !matches!(
                 header.compression,
@@ -3964,20 +3960,13 @@ mod edit_media_ops {
 
     fn decode_media(input: &[u8]) -> Result<image::DynamicImage> {
         use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
-        ensure!(
-            input.len() <= MEDIA_MAX_BYTES,
-            "encoded frame exceeds 64 MiB"
-        );
         let format = image::guess_format(input)?;
         match format {
             ImageFormat::OpenExr => return decode_exr(input),
             ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP => {}
             _ => bail!("expected a PNG, JPEG, WebP or EXR frame"),
         }
-        let mut limits = Limits::default();
-        limits.max_image_width = Some(MEDIA_MAX_SIDE);
-        limits.max_image_height = Some(MEDIA_MAX_SIDE);
-        limits.max_alloc = Some(u64::from(MEDIA_MAX_PIXELS) * 8);
+        let mut limits = Limits::no_limits();
         let mut reader = ImageReader::with_format(std::io::Cursor::new(input), format);
         reader.limits(limits.clone());
         let decoder = reader.into_decoder()?;
@@ -4111,8 +4100,10 @@ mod edit_media_ops {
             } else {
                 ColorType::Rgb
             };
+            let jpeg_w = u16::try_from(w).context("JPEG width exceeds 65535")?;
+            let jpeg_h = u16::try_from(h).context("JPEG height exceeds 65535")?;
             jpeg_encoder::Encoder::new(&mut encoded, quality)
-                .encode(pixels, w as u16, h as u16, color)?;
+                .encode(pixels, jpeg_w, jpeg_h, color)?;
         } else {
             use png::ColorType;
             let mut encoder = png::Encoder::new(&mut encoded, w, h);
@@ -4218,23 +4209,23 @@ mod edit_media_ops {
     // ---- audio preview (ported from ba-remote-edit/src/audio.rs) ----
 
     const AUDIO_MAX_BINS: usize = 512;
-    const AUDIO_MAX_DECODE_SAMPLES: usize = 64 << 20;
 
-    fn audio_levels(bytes: &[u8], samples_left: &mut usize) -> Option<(u32, Vec<u8>)> {
+    fn audio_levels(bytes: &[u8]) -> Option<(u32, Vec<u8>)> {
         use hound::{SampleFormat, WavReader};
         if bytes.starts_with(b"ID3") || bytes.first() == Some(&0xff) {
-            return mp3_levels(bytes, samples_left);
+            return mp3_levels(bytes);
         }
         let wav = WavReader::new(bytes).ok()?;
         let spec = wav.spec();
-        if !(1..=2).contains(&spec.channels)
-            || !(8_000..=192_000).contains(&spec.sample_rate)
+        let bytes_per_sample = usize::from(spec.bits_per_sample / 8);
+        if spec.channels == 0
+            || spec.sample_rate == 0
             || !matches!(spec.bits_per_sample, 8 | 16 | 24 | 32)
-            || wav.len() as usize > bytes.len() / usize::from(spec.bits_per_sample / 8)
+            || bytes_per_sample == 0
+            || wav.len() as usize > bytes.len() / bytes_per_sample
         {
             return None;
         }
-        *samples_left = samples_left.checked_sub(wav.len() as usize)?;
         let mut levels = vec![0; wav.duration() as usize];
         match spec.sample_format {
             SampleFormat::Int => {
@@ -4254,7 +4245,7 @@ mod edit_media_ops {
         Some((spec.sample_rate, levels))
     }
 
-    fn mp3_levels(mut bytes: &[u8], samples_left: &mut usize) -> Option<(u32, Vec<u8>)> {
+    fn mp3_levels(mut bytes: &[u8]) -> Option<(u32, Vec<u8>)> {
         use std::io::Cursor;
         use symphonia::{
             core::{
@@ -4291,7 +4282,6 @@ mod edit_media_ops {
         let mut last = None;
         let mut samples = [0_f32; 1152 * 2];
         while let Some(packet) = reader.next_packet().ok()? {
-            *samples_left = samples_left.checked_sub(samples.len())?;
             let buf = decoder.decode(&packet).ok()?;
             if buf.spec().rate() != rate || buf.spec().channels().count() != channels {
                 return None;
@@ -4324,9 +4314,12 @@ mod edit_media_ops {
         channels: u16,
         mut next: impl FnMut() -> Option<f32>,
     ) -> Option<()> {
+        if channels == 0 {
+            return None;
+        }
         for level in levels {
-            let mut peak = next()?.abs();
-            if channels == 2 {
+            let mut peak = 0_f32;
+            for _ in 0..channels {
                 peak = peak.max(next()?.abs());
             }
             *level = (peak * 255. + 0.5) as u8;
@@ -4368,9 +4361,8 @@ mod edit_media_ops {
         let dur_s = obj.get("dur_s").and_then(Value::as_f64).unwrap_or(0.0);
         match mode {
             "peaks" => {
-                let mut samples_left = AUDIO_MAX_DECODE_SAMPLES;
-                let (rate, levels) = audio_levels(src, &mut samples_left)
-                    .ok_or("invalid or unsupported audio source")?;
+                let (rate, levels) =
+                    audio_levels(src).ok_or("invalid or unsupported audio source")?;
                 let duration_ms = (levels.len() as u64 * 1000) / rate as u64;
                 let peaks: Vec<u8> = if dur_s > 0.0 {
                     let start_48 = (start_s.max(0.0) * 48000.0).round() as u64;
@@ -4604,12 +4596,16 @@ mod edit_media_ops {
             return Err("empty cut".into());
         }
         let [w, h] = timeline.canvas;
-        if u64::from(w) * u64::from(h) > 4096 * 2160
-            || timeline.end() > 60_000
-            || timeline.samples().map_err(|_| "invalid duration")? > 48_000 * 60 * 10
+        if w == 0
+            || h == 0
+            || u64::from(w)
+                .checked_mul(u64::from(h))
+                .and_then(|p| p.checked_mul(4))
+                .is_none()
         {
-            return Err("cut exceeds remote build limits".into());
+            return Err("invalid cut".into());
         }
+        timeline.samples().map_err(|_| "invalid duration")?;
         for clip in &timeline.clips {
             let take = timeline.selected(&clip.shot).map_err(|_| "invalid take")?;
             if !matches!(
@@ -4757,6 +4753,46 @@ mod edit_media_ops {
             job.cancel.store(true, Ordering::SeqCst);
         }
         Ok(Vec::new())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn media_size_accepts_large_frames_and_checks_overflow() {
+            assert!(check_media_size(7680, 4320).is_ok());
+            assert!(check_media_size(16384, 8192).is_ok());
+            assert!(check_media_size(0, 1080).is_err());
+            assert!(check_media_size(1080, 0).is_err());
+            assert!(check_media_size(u32::MAX, u32::MAX).is_err());
+            #[cfg(target_pointer_width = "64")]
+            assert!(check_media_size(65_536, 65_536).is_ok());
+        }
+
+        #[test]
+        fn wav_levels_mix_any_channel_count_and_rate() {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            {
+                let spec = hound::WavSpec {
+                    channels: 3,
+                    sample_rate: 3_000,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                };
+                let mut writer = hound::WavWriter::new(&mut bytes, spec).unwrap();
+                for _ in 0..4 {
+                    writer.write_sample(0_i16).unwrap();
+                    writer.write_sample(16_384_i16).unwrap();
+                    writer.write_sample(-32_768_i16).unwrap();
+                }
+                writer.finalize().unwrap();
+            }
+            let (rate, levels) = audio_levels(bytes.get_ref()).expect("3-channel wav");
+            assert_eq!(rate, 3_000);
+            assert_eq!(levels.len(), 4);
+            assert!(levels.iter().all(|&level| level == 255));
+        }
     }
 }
 
@@ -5254,7 +5290,7 @@ mod native_frame_ops {
         );
         let scale = |n: u32| u32::try_from((u64::from(n) * u64::from(pct) / 100).max(1));
         let (w, h) = (scale(raw_w)?, scale(raw_h)?);
-        if w > 16384 || h > 16384 || u64::from(w) * u64::from(h) > 16777216 {
+        if w > 65_536 || h > 65_536 {
             return Err(fallback(
                 "requested dimensions exceed the live worker limits",
             ));

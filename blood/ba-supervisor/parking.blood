@@ -9,9 +9,9 @@ pub const PARK_MANIFEST_FORMAT: u32 = 1
 pub const PARK_MANIFEST_FILE: str = "manifest.json"
 pub const PARK_GENERATION_FILE: str = ".generation"
 pub const PARK_STATE_PARKED: str = "parked"
-pub const PARK_MANIFEST_MAX_BYTES: u64 = 1048576
 pub const PARK_MAX_FILES: u64 = 4096
-pub const PARK_MAX_DEPTH: u64 = 8
+// Recursion guard for extreme directory nesting (stack overflow protection).
+pub const PARK_MAX_DEPTH: u64 = 256
 
 pub struct Usage {
     pub bytes: u64
@@ -409,9 +409,6 @@ priv fn park_read_bounded(path: str) -> Result<Option<Vec<u8>>, str> needs { Sup
     if !owned_ok || !private_ok {
         return .Err("INVALID_STATE: ${path} is not owner-private")
     }
-    if meta.len > PARK_MANIFEST_MAX_BYTES {
-        return .Err("INVALID_STATE: ${path} is larger than the metadata limit")
-    }
     let out = Vec.new<u8>()
     let chunk = std.bytes.Bytes.with_capacity(65536u64)
     let go = true
@@ -430,9 +427,6 @@ priv fn park_read_bounded(path: str) -> Result<Option<Vec<u8>>, str> needs { Sup
             while i < view.len() {
                 out.push(view[i])
                 i = i + 1
-            }
-            if out.len() > PARK_MANIFEST_MAX_BYTES {
-                return .Err("INVALID_STATE: ${path} grew past the metadata limit while reading")
             }
         }
     }
@@ -1039,9 +1033,6 @@ priv fn park_publish_inner(tx: ParkTx, meta: std.json.Value) -> Result<(), str> 
         metadata: meta.clone(),
     }
     let bytes = ba_protocol.json_encode_sorted(park_manifest_to_value(m))
-    if bytes.len() > PARK_MANIFEST_MAX_BYTES {
-        return .Err("SESSION_CAPACITY: parked manifest is too large")
-    }
     let budget = park_budget_lock(tx.root.clone())?
     defer { file_lock_release(move budget) }
     let limits = ParkLimits { max_bytes: tx.max_bytes, ttl_secs: tx.ttl_secs }

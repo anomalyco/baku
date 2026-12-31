@@ -1329,8 +1329,8 @@ pub fn transfer_weights(
         "target mesh must contain at least one vertex"
     );
     ensure!(
-        opts.max_influences >= 1 && opts.max_influences <= 32,
-        "max_influences must be in 1..=32"
+        opts.max_influences >= 1,
+        "max_influences must be at least 1"
     );
 
     let n_bones = source_bone_names.len();
@@ -1855,5 +1855,34 @@ mod tests {
         assert!(!poke_report.ok);
         assert!(poke_report.penetrating_triangles > 0);
         assert!(poke_report.max_penetration_mm > 2.0);
+    }
+
+    #[test]
+    fn transfer_accepts_more_than_32_influences() {
+        let bone_names: Vec<String> = (0..40).map(|i| format!("bone_{i}")).collect();
+        let row: Vec<(u32, f32)> = (0..40).map(|i| (i, 1.0 / 40.0)).collect();
+        let positions = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let triangles = vec![[0, 1, 2]];
+        let weights = vec![row; 3];
+        let opts = WeightTransferOptions {
+            max_influences: 40,
+            min_weight: 0.0,
+            smooth_iters: 0,
+            ..Default::default()
+        };
+        let out = transfer_weights(
+            &positions,
+            &triangles,
+            &bone_names,
+            None,
+            &weights,
+            &positions,
+            &triangles,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(out.vertex_weights[0].len(), 40);
+        let sum: f32 = out.vertex_weights[0].iter().map(|(_, w)| *w).sum();
+        assert!((sum - 1.0).abs() < 1e-5, "weight sum {sum}");
     }
 }

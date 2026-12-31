@@ -386,10 +386,6 @@ fn capture_after(
         entries.push((ob.old(), kind, name.clone()));
         scene_objects.insert(name, ob.old());
     }
-    if entries.len() > 32_768 {
-        return Err("too many objects".into());
-    }
-
     let previous = previous.filter(|old| {
         old.outliner.len() == entries.len()
             && old
@@ -645,9 +641,6 @@ impl Cursor {
         for (hash, data) in &next.meshes {
             if !self.seen.contains(hash) {
                 self.seen.insert(hash.clone());
-                if self.seen.len() > 65536 {
-                    return Err("subscription history full".into());
-                }
                 meshes.push(json!({"mesh_hash": hash, "bytes": data.len()}));
             }
         }

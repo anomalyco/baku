@@ -145,7 +145,7 @@ priv fn tex_parse_size(raw: str, allow_rect: bool) -> Result<(u32, u32, bool), s
     .Ok((n, n, false))
 }
 
-priv fn tex_parse_period(raw: str) -> Result<(u8, f64, f64), str> {
+pub fn tex_parse_period(raw: str) -> Result<(u8, f64, f64), str> {
     if std.text.eq_ignore_ascii_case(raw, "auto") {
         return .Ok((1u8, 0.0, 0.0))
     }
@@ -170,8 +170,8 @@ priv fn tex_parse_period(raw: str) -> Result<(u8, f64, f64), str> {
         px = nn
         py = nn
     }
-    if !(std.f64.is_finite(px) && std.f64.is_finite(py) && px >= 2.0 && px <= 4096.0 && py >= 2.0 && py <= 4096.0) {
-        return .Err("--period values must be in 2..=4096")
+    if !(std.f64.is_finite(px) && std.f64.is_finite(py) && px >= 2.0 && py >= 2.0) {
+        return .Err("--period values must be finite and >= 2")
     }
     .Ok((2u8, px, py))
 }

@@ -3,7 +3,6 @@ use anyhow::{Result, ensure};
 use std::{
     collections::HashMap,
     sync::{Mutex, OnceLock, mpsc},
-    time::Duration,
 };
 use wgpu::{Buffer, BufferUsages as Usage, ComputePipeline, Device, Queue, util::DeviceExt};
 
@@ -283,9 +282,9 @@ pub(super) fn overlap_bitset(bounds: &[[[f32; 3]; 2]]) -> Result<Vec<u32>> {
     let bits = (|| -> Result<Vec<u32>> {
         d.poll(wgpu::PollType::Wait {
             submission_index: Some(submitted),
-            timeout: Some(Duration::from_secs(30)),
+            timeout: None,
         })?;
-        rx.recv_timeout(Duration::from_secs(5))??;
+        rx.recv()??;
         let mapped = slice.get_mapped_range()?;
         let bytes: &[u8] = &mapped;
         Ok(bytemuck::cast_slice(bytes).to_vec())
@@ -535,9 +534,9 @@ impl Batch {
         let read = || -> Result<(Points, Points)> {
             self.device.poll(wgpu::PollType::Wait {
                 submission_index: Some(submitted),
-                timeout: Some(Duration::from_secs(120)),
+                timeout: None,
             })?;
-            rx.recv_timeout(Duration::from_secs(5))??;
+            rx.recv()??;
             let mapped = slice.get_mapped_range()?;
             let (a, b) = mapped.split_at(bytes as usize);
             let unpack = |bytes: &[u8]| -> Result<Points> {

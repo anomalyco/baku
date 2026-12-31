@@ -99,9 +99,11 @@ impl super::Solver {
         } else {
             cast_slice(initial)
         };
-        let extra = (bind_data.len() + palette_data.len() + 40) as u64;
+        let extra = (bind_data.len() as u64)
+            .saturating_add(palette_data.len() as u64)
+            .saturating_add(40);
         let records = self.uniform.size() / self.stride as u64;
-        if self.bytes + extra > u64::from(self.settings.budget_mb.min(2048)) << 20
+        if self.bytes.saturating_add(extra) > crate::budget_bytes(self.settings.budget_mb)
             || [
                 bind_data.len() as u64,
                 palette_data.len() as u64,

@@ -9,7 +9,6 @@ use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 
-pub(super) const MAX_CELLS: usize = 4_194_304;
 pub(super) const MAX_CHARTS: usize = u16::MAX as usize;
 const PITCH: f32 = 0.0065;
 
@@ -208,12 +207,14 @@ impl Chart {
 }
 
 pub(super) fn too_many() -> FluidError {
-    FluidError::InvalidConfig("wetting atlas exceeds 65535 patches or 4M texels; simplify sticky meshes or select fewer receivers".into())
+    FluidError::InvalidConfig(
+        "wetting atlas exceeds 65535 patches or u32 cell addressing; simplify sticky meshes or select fewer receivers".into(),
+    )
 }
 
 fn skin_resolution(vertices: usize) -> [u32; 2] {
-    let w = ((vertices as f64).sqrt().ceil() as u32).clamp(8, 4096);
-    [w, (vertices as u32).div_ceil(w).clamp(8, 4096)]
+    let w = ((vertices as f64).sqrt().ceil() as u32).max(8);
+    [w, (vertices as u32).div_ceil(w).max(8)]
 }
 
 // One chart per sticky mesh. `scale` coarsens the refined copy with the
@@ -346,8 +347,9 @@ pub(super) fn automatic(
     };
     let texels = |meshes: &[Chart]| meshes.iter().map(Chart::cells).sum::<usize>();
     let room = |meshes: &[Chart]| {
-        ((budget.saturating_sub(fixed.saturating_add(triangles(meshes))) / 52)
-            .min(MAX_CELLS as u64)) as usize
+        usize::try_from(budget.saturating_sub(fixed.saturating_add(triangles(meshes))) / 52)
+            .unwrap_or(usize::MAX)
+            .min(u32::MAX as usize)
     };
     // A skin may take most of the atlas, never all of it.
     for _ in 0..8 {
@@ -371,18 +373,15 @@ pub(super) fn automatic(
     let resolution = |size: Vec2, pitch: f32| {
         (size / pitch)
             .ceil()
-            .clamp(Vec2::splat(8.), Vec2::splat(4096.))
+            .max(Vec2::splat(8.))
             .as_uvec2()
             .to_array()
     };
     let count = |pitch| {
-        sizes
-            .iter()
-            .map(|&size| {
-                let [w, h] = resolution(size, pitch);
-                u64::from(w) * u64::from(h)
-            })
-            .sum::<u64>()
+        sizes.iter().fold(0u64, |sum, &size| {
+            let [w, h] = resolution(size, pitch);
+            sum.saturating_add(u64::from(w) * u64::from(h))
+        })
     };
     let mut pitch = PITCH * scale;
     if count(pitch) > available as u64 {

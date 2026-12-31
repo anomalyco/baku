@@ -91,11 +91,11 @@ pub fn params_schema() -> Value {
         ("path", json!({"type": "string", "minLength": 1})),
         ("image_name", json!({"type": "string", "minLength": 1})),
         ("type", json!({"type": "string", "enum": PASSES, "default": "COMBINED"})),
-        ("resolution", json!({"type": "integer", "minimum": 1, "maximum": 16384, "default": 1024})),
-        ("width", json!({"type": "integer", "minimum": 1, "maximum": 16384})),
-        ("height", json!({"type": "integer", "minimum": 1, "maximum": 16384})),
-        ("samples", json!({"type": "integer", "minimum": 1, "maximum": 65536, "default": 16})),
-        ("margin", json!({"type": "integer", "minimum": 0, "maximum": 16384, "default": 16})),
+        ("resolution", json!({"type": "integer", "minimum": 1, "default": 1024})),
+        ("width", json!({"type": "integer", "minimum": 1})),
+        ("height", json!({"type": "integer", "minimum": 1})),
+        ("samples", json!({"type": "integer", "minimum": 1, "default": 16})),
+        ("margin", json!({"type": "integer", "minimum": 0, "default": 16})),
         ("margin_type", json!({"type": "string", "enum": MARGIN_TYPES, "default": "ADJACENT_FACES"})),
         ("device", json!({"type": "string", "enum": DEVICES, "default": "AUTO"})),
         (
@@ -235,12 +235,19 @@ struct Request {
     frame: Option<u32>,
 }
 
-fn integer(params: &Value, key: &str, default: u32) -> u32 {
+fn integer(params: &Value, key: &str, default: u32) -> Result<u32, CommandError> {
     // The parameter check admits integral JSON floats.
-    params
-        .get(key)
-        .and_then(Value::as_f64)
-        .map_or(default, |value| value as u32)
+    let Some(value) = params.get(key) else {
+        return Ok(default);
+    };
+    let n = value.as_f64().unwrap_or(f64::NAN);
+    if !n.is_finite() || n < 0.0 || n > f64::from(u32::MAX) {
+        return Err(invalid(
+            format!("Invalid bake parameters: params.{key} is out of range"),
+            params_hint(),
+        ));
+    }
+    Ok(n as u32)
 }
 
 fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
@@ -585,9 +592,9 @@ fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
         .get("max_ray_distance")
         .and_then(Value::as_f64)
         .unwrap_or(0.0) as f32;
-    let resolution = integer(params, "resolution", 1024);
-    let width = integer(params, "width", resolution);
-    let height = integer(params, "height", resolution);
+    let resolution = integer(params, "resolution", 1024)?;
+    let width = integer(params, "width", resolution)?;
+    let height = integer(params, "height", resolution)?;
     let mut normal_r = text("normal_r", "POS_X");
     let mut normal_g = text("normal_g", "POS_Y");
     let mut normal_b = text("normal_b", "POS_Z");
@@ -634,8 +641,8 @@ fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
         resolution,
         width,
         height,
-        samples: integer(params, "samples", 16),
-        margin: integer(params, "margin", 16),
+        samples: integer(params, "samples", 16)?,
+        margin: integer(params, "margin", 16)?,
         margin_type: text("margin_type", "ADJACENT_FACES"),
         material_slots,
         normal_space: text("normal_space", "TANGENT"),
@@ -1567,16 +1574,22 @@ fn export_corners(
 fn write_scene(snapshot: &Snapshot, bsg: &Path, arena: &Path) -> Result<(), String> {
     let descriptor = snapshot.descriptor();
     let slabs = snapshot.slabs().len();
-    if slabs == 0 || slabs > wire::MAX_ENTRIES {
+    if slabs == 0 || u32::try_from(slabs).is_err() {
         return Err(format!("scene slab count {slabs} out of range"));
     }
-    let padded = |len: usize| if len == 0 { 64 } else { len.div_ceil(64) * 64 };
-    let total: u64 = snapshot
-        .slabs()
-        .map(|slab| padded(slab.bytes().len()) as u64)
-        .sum();
-    if total > wire::MAX_BYTES {
-        return Err("scene arena exceeds the format limit".into());
+    let padded = |len: usize| -> Option<usize> {
+        if len == 0 {
+            Some(64)
+        } else {
+            len.div_ceil(64).checked_mul(64)
+        }
+    };
+    let mut total = 0u64;
+    for slab in snapshot.slabs() {
+        let len = padded(slab.bytes().len()).ok_or("scene arena size overflow")?;
+        total = total
+            .checked_add(len as u64)
+            .ok_or("scene arena size overflow")?;
     }
     let write = || -> std::io::Result<()> {
         std::fs::write(bsg, &descriptor)?;
@@ -1585,7 +1598,8 @@ fn write_scene(snapshot: &Snapshot, bsg: &Path, arena: &Path) -> Result<(), Stri
         for slab in snapshot.slabs() {
             let bytes = slab.bytes();
             writer.write_all(bytes)?;
-            writer.write_all(&zeros[..padded(bytes.len()) - bytes.len()])?;
+            let pad = padded(bytes.len()).unwrap_or(bytes.len()) - bytes.len();
+            writer.write_all(&zeros[..pad])?;
         }
         writer.flush()
     };
@@ -2402,18 +2416,13 @@ mod tests {
             ("type", json!("BOGUS_PASS")),
             ("type", json!("ao")),
             ("resolution", json!(0)),
-            ("resolution", json!(16385)),
             ("resolution", json!(12.5)),
             ("width", json!(0)),
-            ("width", json!(16385)),
             ("height", json!(0)),
-            ("height", json!(16385)),
             ("pass_filter", json!(["DIRECT", "BOGUS"])),
             ("uv_map", json!("")),
             ("samples", json!(0)),
-            ("samples", json!(65537)),
             ("margin", json!(-1)),
-            ("margin", json!(16385)),
             ("device", json!("BOGUS_DEV")),
             ("unwrap", json!("maybe")),
             ("uv", json!([[0.5]])),
@@ -2448,6 +2457,18 @@ mod tests {
         );
         let error = parse(&host, &json!({"object": "Cube", "path": "../a.png"})).unwrap_err();
         assert_eq!(error.code, ErrorCode::ValidationError);
+
+        let large = request(
+            &base,
+            json!({
+                "object": "Cube", "path": "big.png", "resolution": 16385,
+                "width": 20000, "height": 17000, "samples": 70000, "margin": 16385
+            }),
+        );
+        assert_eq!(
+            (large.resolution, large.width, large.height, large.samples, large.margin),
+            (16385, 20000, 17000, 70000, 16385)
+        );
 
         assert_eq!(
             request(&base, json!({"object": "Cube", "path": "maps/Light.PNG"})),

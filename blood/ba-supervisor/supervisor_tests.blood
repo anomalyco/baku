@@ -272,7 +272,7 @@ test "a09 farm snapshot reader sanitizes shortens and reports stale" {
         }
         assert a09_json_str(read.clone(), "role") == .Some("home")
         assert ba_protocol.json_u64(read.clone(), "epoch") == .Some(7u64)
-        assert std.text.char_count(a09_json_str(read.clone(), "reason") ?? "") == 256u64
+        assert std.text.char_count(a09_json_str(read.clone(), "reason") ?? "") == 300u64
         assert ba_protocol.json_bool(read.clone(), "stale") == .Some(true)
         let age = ba_protocol.json_u64(read.clone(), "age_ms") ?? 0u64
         assert age >= 15000u64
@@ -292,7 +292,7 @@ test "a09 farm snapshot reader sanitizes shortens and reports stale" {
         assert wr0.get_view("token") is .None
         let nr = ba_protocol.json_obj_get(wr0.clone(), "nested") ?? .Null
         assert nr.get_view("ticket") is .None
-        assert std.text.char_count(a09_json_str(nr, "note") ?? "") == 256u64
+        assert std.text.char_count(a09_json_str(nr, "note") ?? "") == 300u64
         let jobs_r = match ba_protocol.json_obj_get(read.clone(), "jobs") {
             .Some(v) => v,
             .None => { assert false; return }
@@ -302,7 +302,7 @@ test "a09 farm snapshot reader sanitizes shortens and reports stale" {
             .None => { assert false; return }
         }
         let inel_r = ba_protocol.json_obj_get(jr0.clone(), "ineligibility") ?? .Null
-        assert std.text.char_count(a09_json_str(inel_r, "detail") ?? "") == 2048u64
+        assert std.text.char_count(a09_json_str(inel_r, "detail") ?? "") == 2500u64
         assert a09_json_str(wr0, "id") == .Some(id1.clone())
         let short = match farm_snapshot_read(root.clone(), false) {
             .Some(v) => v,
@@ -356,6 +356,59 @@ test "a09 farm snapshot reader sanitizes shortens and reports stale" {
         assert farm_snapshot_read(root.clone(), true) is .None
         std.sys.Fs.write(path, Vec.filled(66000u64, 120u8))?
         assert farm_snapshot_read(root, true) is .None
+    }
+}
+
+test "a09 farm snapshot reader keeps large worker and job lists" {
+    provide { std.sys.Host, SupOs } {
+        let td = std.test.TempDir.with_prefix("a09-snap-big")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.test.TempDir.path(td)
+        let dir = farm_private_dir(root.clone())
+        let path = std.path.join(dir, "status.json")
+        let workers = ba_protocol.json_empty_arr()
+        let wi: u64 = 0u64
+        while wi < 70u64 {
+            let w = std.json.object()
+            w.push("id", .Str { value: "worker-${wi}" })
+            w.push("note", .Str { value: a09_rep("n", 1000u64) })
+            ba_protocol.json_arr_push(mut workers, w.finish())
+            wi = wi + 1u64
+        }
+        let jobs = ba_protocol.json_empty_arr()
+        let ji: u64 = 0u64
+        while ji < 70u64 {
+            let j = std.json.object()
+            j.push("session", .Str { value: "job-${ji}" })
+            ba_protocol.json_arr_push(mut jobs, j.finish())
+            ji = ji + 1u64
+        }
+        let long_reason = a09_rep("r", 70000u64)
+        let snap = std.json.object()
+        snap.push("role", .Str { value: "home" })
+        snap.push("reason", .Str { value: long_reason.clone() })
+        snap.push("workers", workers)
+        snap.push("jobs", jobs)
+        let env = std.json.object()
+        env.push("v", std.json.Value.from_u64(1u64))
+        env.push("published_at_ms", std.json.Value.from_u64(sos_now_ms()))
+        env.push("snapshot", snap.finish())
+        std.sys.Fs.write(path, std.bytes.of_str(ba_protocol.json_encode_sorted(env.finish())))?
+        let read = match farm_snapshot_read(root.clone(), true) {
+            .Some(v) => v
+            .None => { assert false; return }
+        }
+        assert std.text.char_count(a09_json_str(read.clone(), "reason") ?? "") == 70000u64
+        let workers_r = match ba_protocol.json_obj_get(read.clone(), "workers") {
+            .Some(v) => v
+            .None => { assert false; return }
+        }
+        assert workers_r.len() == 70u64
+        let jobs_r = match ba_protocol.json_obj_get(read, "jobs") {
+            .Some(v) => v
+            .None => { assert false; return }
+        }
+        assert jobs_r.len() == 70u64
     }
 }
 
@@ -801,6 +854,21 @@ test "a10 boot_wait_ready fails fast on early daemon exit with exit code" {
                 assert !std.text.contains(e.message, "made no progress")
             }
             .Ok(_) => assert false
+        }
+    }
+}
+
+test "a10 residency stall budget is unbounded and capacity accepts high limits" {
+    provide { std.sys.Host, SupOs } {
+        assert stage_stall_budget_ms(Stage.Residency, 5000u64) == std.u64.MAX
+        assert stage_stall_budget_ms(Stage.Setup, 5000u64) == 5000u64
+        let td = std.test.TempDir.with_prefix("a10-rescap")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.test.TempDir.path(td)
+        let prefix = std.path.join(root.clone(), "slot")
+        match res_has_idle_capacity(100u32, prefix) {
+            .Ok(v) => assert v,
+            .Err(_) => assert false
         }
     }
 }

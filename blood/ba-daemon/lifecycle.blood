@@ -6,7 +6,6 @@ priv const LC_WATCH_TICK_MS: u64 = 100
 priv const LC_LISTEN_BACKLOG: i32 = 128
 priv const LC_DRAIN_TIMEOUT_MS: u64 = 3000
 priv const LC_UNCLAIMED_DEFAULT_SECS: u64 = 90
-priv const LC_UNCLAIMED_MAX_SECS: u64 = 86400
 priv const LC_NS_PER_SEC: u64 = 1000000000
 
 priv struct EngNewInfo {
@@ -67,8 +66,12 @@ priv fn lc_parse_unclaimed_lease(raw: str) -> (u64, bool) {
     match lc_parse_u64(low) {
         .Some(secs) => {
             if secs > 0u64 {
-                let clamped = if secs > LC_UNCLAIMED_MAX_SECS { LC_UNCLAIMED_MAX_SECS } else { secs }
-                (clamped * LC_NS_PER_SEC, false)
+                let ns = if secs > std.u64.MAX / LC_NS_PER_SEC {
+                    std.u64.MAX
+                } else {
+                    secs * LC_NS_PER_SEC
+                }
+                (ns, false)
             } else {
                 (0u64, true)
             }

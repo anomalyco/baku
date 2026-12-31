@@ -13,9 +13,6 @@ use std::{
 
 pub const PROJECT_SCHEMA: &str = "baku.project/1";
 
-const HEAD_LIMIT: usize = 16 << 20;
-const RECORD_LIMIT: usize = 64 << 20;
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", deny_unknown_fields)]
 pub enum Op {
@@ -323,10 +320,9 @@ impl Project {
         Ok(project)
     }
     /// Broker bindings keep build caches inside the registered directory.
-    /// Limit scoped reads even in downstream native audio and picture code.
     pub fn for_remote(mut self) -> Result<Self> {
         self.store = ba_frames::Store::new(self.local(self.state.join("source"))?);
-        self.read_limit = 64 << 20;
+        self.read_limit = u64::MAX;
         Ok(self)
     }
 
@@ -336,8 +332,8 @@ impl Project {
         self
     }
     pub(crate) fn metering(mut self) -> Self {
-        self.meter_budget = Some(Arc::new(std::sync::atomic::AtomicUsize::new(160_000_000)));
-        self.read_limit = self.read_limit.min(512 << 20);
+        self.meter_budget = Some(Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)));
+        self.read_limit = u64::MAX;
         self
     }
 
@@ -478,7 +474,7 @@ impl Project {
 
     pub(crate) fn stored_head(&self) -> Result<Summary> {
         // Local policy is independent of the revision hash and survives undo.
-        let data = self.read_local(&self.document(), HEAD_LIMIT)?;
+        let data = self.read_local(&self.document(), usize::MAX)?;
         if let Ok(head) = serde_json::from_slice(&data) {
             return Ok(head);
         }
@@ -490,7 +486,7 @@ impl Project {
     }
 
     fn record(&self, revision: u64) -> Result<Record> {
-        let record: Record = self.load_local(&self.revision_file(revision)?, RECORD_LIMIT)?;
+        let record: Record = self.load_local(&self.revision_file(revision)?, usize::MAX)?;
         ensure!(
             record.head.revision == revision
                 && record.head.schema == PROJECT_SCHEMA
@@ -514,8 +510,8 @@ impl Project {
                 return Err(e.into());
             }
             ensure!(
-                self.read_local(&file, RECORD_LIMIT)?
-                    == self.read_local(&self.pending(), RECORD_LIMIT)?,
+                self.read_local(&file, usize::MAX)?
+                    == self.read_local(&self.pending(), usize::MAX)?,
                 "committed revision collision"
             );
         }
@@ -544,7 +540,7 @@ impl Project {
         // Recheck journal paths with the lease held, before recovery.
         self.check_layout()?;
         if self.pending().try_exists()? {
-            let record: Record = self.load_local(&self.pending(), RECORD_LIMIT)?;
+            let record: Record = self.load_local(&self.pending(), usize::MAX)?;
             let head = if self.document().try_exists()? {
                 Some(self.stored_head()?)
             } else {
@@ -704,14 +700,13 @@ impl Project {
             struct Policy {
                 canonical_lock: Option<bool>,
             }
-            let policy: Policy = self.load_local(&self.document(), HEAD_LIMIT)?;
+            let policy: Policy = self.load_local(&self.document(), usize::MAX)?;
             if let Some(value) = policy.canonical_lock {
                 let mut doc = serde_json::to_value(head)?;
                 doc["canonical_lock"] = value.into();
                 data = serde_json::to_vec_pretty(&doc)?;
             }
         }
-        ensure!(data.len() <= HEAD_LIMIT, "project head exceeds byte limit");
         Ok(data)
     }
 
@@ -720,13 +715,8 @@ impl Project {
             !self.revision_file(record.head.revision)?.try_exists()?,
             "revision already committed"
         );
-        // Do not install metadata a subsequent bounded read would reject.
         let head = self.encode_head(&record.head)?;
         let prepared = serde_json::to_vec_pretty(&record)?;
-        ensure!(
-            prepared.len() <= RECORD_LIMIT,
-            "revision exceeds byte limit"
-        );
         ba_frames::atomic(&self.pending(), &prepared)?;
         ba_frames::atomic(&self.document(), &head)?;
         self.finish(&record)?;
@@ -986,7 +976,7 @@ impl Project {
     pub fn deltas(&self, after: u64, limit: usize) -> Result<Vec<Delta>> {
         let last = self.summary()?.revision;
         ensure!(
-            after <= last && (1..=256).contains(&limit),
+            after <= last && limit >= 1,
             "invalid delta cursor or limit"
         );
         (after..last)
@@ -1093,20 +1083,16 @@ mod tests {
     }
 
     #[test]
-    fn bounded_reads_cover_inspection_and_apply() -> Result<()> {
+    fn max_limits_do_not_cap_reads_or_delta_pages() -> Result<()> {
         let (_dir, p) = project()?;
+        let data = p.read_scoped("project.json", usize::MAX)?;
+        assert!(!data.is_empty());
+        assert!(p.deltas(0, usize::MAX)?.is_empty());
+        assert!(p.deltas(0, 0).is_err());
         let mut head = p.stored_head()?;
         head.root.clear();
         json(&p.document(), &head)?;
         assert!(p.inspect().is_err());
-        File::create(p.document())?.set_len(HEAD_LIMIT as u64 + 1)?;
-        let op = Op::Select { id: "main".into() };
-        for e in [
-            p.inspect().unwrap_err(),
-            p.apply(0, "oversize", vec![op]).unwrap_err(),
-        ] {
-            assert!(e.to_string().contains("byte limit"));
-        }
         Ok(())
     }
 

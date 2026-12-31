@@ -1,6 +1,6 @@
 use super::*;
 use anyhow::Context;
-use std::{sync::mpsc, time::Duration};
+use std::sync::mpsc;
 use wgpu::{Buffer, BufferUsages as Usage, util::DeviceExt};
 
 struct Pass {
@@ -80,23 +80,23 @@ fn upload<T: bytemuck::Pod>(d: &wgpu::Device, data: &[T], usage: Usage) -> Buffe
 
 impl Plan {
     fn budget(&self, cap: u64, layer_bytes: u64) -> Result<()> {
-        let mid = area([self.dst[0], self.src[1]]);
-        let src = area(self.src);
-        let dst = area(self.dst);
-        let levels: usize = self.levels.iter().copied().map(area).sum();
-        let tables = (self.x.0.len() + self.y.0.len()) * 8
+        let mid = area([self.dst[0], self.src[1]]) as u128;
+        let src = area(self.src) as u128;
+        let dst = area(self.dst) as u128;
+        let levels: u128 = self.levels.iter().copied().map(|s| area(s) as u128).sum();
+        let tables = (self.x.0.len() as u128 + self.y.0.len() as u128) * 8
             + if self.grade.look.is_some() {
                 65 * 65 * 65 * 16
             } else {
                 16
             };
         // Includes wgpu upload staging, both pyramid directions, uniforms and layers.
-        let bytes = (6 * src + mid + dst + 2 * levels) as u64 * 16
-            + dst as u64 * 12
-            + tables as u64 * 2
-            + layer_bytes * 2
+        let bytes = (6 * src + mid + dst + 2 * levels) * 16
+            + dst * 12
+            + tables * 2
+            + u128::from(layer_bytes) * 2
             + 16384;
-        ensure!(bytes <= cap, "compositor GPU memory budget exceeded");
+        ensure!(bytes <= u128::from(cap), "compositor GPU memory budget exceeded");
         Ok(())
     }
     pub fn check_budget(&self, cap: u64) -> Result<()> {
@@ -439,9 +439,9 @@ impl Pending<'_> {
         let offset = bytes.next_multiple_of(8);
         self.gpu.device.poll(wgpu::PollType::Wait {
             submission_index: Some(self.submission.clone()),
-            timeout: Some(Duration::from_secs(60)),
+            timeout: None,
         })?;
-        self.rx.recv_timeout(Duration::from_secs(5))??;
+        self.rx.recv()??;
         let mapped = self.readback.slice(..).get_mapped_range()?;
         let kernel_ms = self.gpu.clock.as_ref().and_then(|_| {
             let times: &[u64] = bytemuck::cast_slice(&mapped[offset..]);

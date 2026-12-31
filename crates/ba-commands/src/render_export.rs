@@ -1334,7 +1334,6 @@ pub fn metal_texture_warnings(engine: &NativeEngine) -> Vec<String> {
             ));
         }
     }
-    warnings.truncate(8);
     warnings
 }
 

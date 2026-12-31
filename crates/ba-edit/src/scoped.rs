@@ -311,6 +311,7 @@ mod tests {
         fs::create_dir(p.root.join("sub"))?;
         fs::write(p.root.join("sub/file"), b"abc")?;
         assert_eq!(p.read_scoped("sub/file", 3)?, b"abc");
+        assert_eq!(p.read_scoped("sub/file", usize::MAX)?, b"abc");
         assert!(p.read_scoped("sub/file", 2).is_err());
         for bad in [
             "",

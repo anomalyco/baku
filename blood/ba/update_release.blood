@@ -33,7 +33,7 @@ pub struct UpdHttpOut {
 }
 
 pub const updr_MAX_METADATA: u64 = 1048576u64
-pub const updr_MAX_ARCHIVE: u64 = 4294967296u64
+pub const updr_MAX_ARCHIVE: u64 = std.u64.MAX - 1u64
 pub const updr_TIMEOUT_MS: u64 = 900000u64
 pub const updr_HOST: str = "anoma.ly"
 pub const updr_STEP_MS: u64 = 10000u64
@@ -428,6 +428,10 @@ priv fn updr_now_ms() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1000000u64
 }
 
+priv fn updr_idle_deadline(now_ms: u64) -> u64 {
+    now_ms.saturating_add(updr_TIMEOUT_MS)
+}
+
 priv fn updr_poll_wait(fd: i32, want_write: bool, timeout_ms: u64) -> bool
     needs { std.sys.Poll, std.sys.Clock } {
     if timeout_ms == 0u64 {
@@ -569,7 +573,8 @@ priv fn updr_tls_flush(move s: tls.io.Stream, deadline_ms: u64) -> Result<tls.io
             .Pending => {
                 let b = tls.io.Stream.borrow_fd(cur)
                 let raw = b.raw_fd()
-                let step_deadline = if now + updr_STEP_MS < deadline_ms { now + updr_STEP_MS } else { deadline_ms }
+                let step_now = now.saturating_add(updr_STEP_MS)
+                let step_deadline = if step_now < deadline_ms { step_now } else { deadline_ms }
                 let wait_ms = updr_wait_remaining(step_deadline, now)
                 let _ = updr_poll_wait(raw, true, wait_ms)
                 continue(cur)
@@ -656,7 +661,7 @@ priv fn updr_tls_exchange(move fd: std.os.Fd, move config: tls.ClientConfig, see
         }
         match drive {
             .Open { stream } => {
-                return updr_read_response(move stream, request, deadline_ms, max_bytes, file_fd)
+                return updr_read_response(move stream, request, updr_idle_deadline(updr_now_ms()), max_bytes, file_fd)
             }
             .Waiting { hs: next } => {
                 let b = tls.io.Handshake.borrow_fd(next)
@@ -681,6 +686,7 @@ priv fn updr_read_response(move s: tls.io.Stream, request: [u8], deadline_ms: u6
     max_bytes: u64, file_fd: i64) -> Result<UpdHttpOut, str>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
     let sent = updr_tls_send(move s, request, deadline_ms)?
+    let initial_idle = updr_idle_deadline(updr_now_ms())
     let pending = std.bytes.Bytes.new()
     let phase: u32 = 0u32
     let chunked = false
@@ -690,7 +696,7 @@ priv fn updr_read_response(move s: tls.io.Stream, request: [u8], deadline_ms: u6
     let hasher = std.crypto.Sha256.new()
     let status: u16 = 0u16
     let out_file = file_fd >= 0i64
-    loop (cur: tls.io.Stream = sent) {
+    loop (cur: tls.io.Stream = sent, idle_deadline: u64 = initial_idle) {
         let need_read = false
         while !need_read && phase != 6u32 {
             if phase == 0u32 {
@@ -884,20 +890,21 @@ priv fn updr_read_response(move s: tls.io.Stream, request: [u8], deadline_ms: u6
         match flow {
             .Moved { n } => {
                 pending.push_bytes(rx.view_of())
-                continue(s2)
+                let next_idle = if n > 0u64 { updr_idle_deadline(updr_now_ms()) } else { idle_deadline }
+                continue(s2, next_idle)
             }
             .Blocked => {
                 let b = tls.io.Stream.borrow_fd(s2)
                 let raw = b.raw_fd()
                 let now = updr_now_ms()
-                if now >= deadline_ms {
+                if now >= idle_deadline {
                     tls.io.Stream.close(move s2)
                     return .Err("HTTPS response timed out")
                 }
-                let wait_ms = updr_wait_remaining(deadline_ms, now)
+                let wait_ms = updr_wait_remaining(idle_deadline, now)
                 let slice = if wait_ms > 1000u64 { 1000u64 } else { wait_ms }
                 let _ = updr_poll_wait(raw, false, slice)
-                continue(s2)
+                continue(s2, idle_deadline)
             }
             .Ended => {
                 tls.io.Stream.close(move s2)
@@ -1087,7 +1094,7 @@ priv fn updr_find_colon(s: str) -> Option<u64> {
 priv fn updr_http_exchange(http: UpdHttp, path: str, max_bytes: u64, file_fd: i64) -> Result<UpdHttpOut, str>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
         std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
-    let deadline = updr_now_ms() + updr_TIMEOUT_MS
+    let deadline = updr_idle_deadline(updr_now_ms())
     let sn = try { tls.ServerName.parse(updr_HOST)? } catch { _ => { return .Err("TLS server name failed") } }
     let roots = try { tls.TrustStore.system()? } catch { _ => { return .Err("TLS trust store failed") } }
     let cfg = tls.ClientConfig { server_name: sn, roots: roots }

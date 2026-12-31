@@ -200,7 +200,9 @@ pub(super) fn apply(file: &Blend<'_>, old: u64, mesh: &Mesh) -> Option<Mesh> {
             1.0
         };
         let mut delta = (tin - midlevel) * (strength_orig * weight);
-        delta = delta.clamp(-10000.0, 10000.0);
+        if !delta.is_finite() {
+            delta = 0.0;
+        }
         let dir = match direction {
             DIR_X => Vec3::X,
             DIR_Y => Vec3::Y,

@@ -111,6 +111,15 @@ fn count(op: &Value, name: &str, default: usize, max: usize) -> Result<usize> {
     ensure!((1..=max as i64).contains(&n), "invalid {name}");
     Ok(n as usize)
 }
+fn positive_count(op: &Value, name: &str, default: usize) -> Result<usize> {
+    let n = op
+        .get(name)
+        .map(integer)
+        .transpose()?
+        .unwrap_or(default as i64);
+    ensure!(n >= 1, "invalid {name}");
+    usize::try_from(n).with_context(|| format!("invalid {name}"))
+}
 fn flag(op: &Value, name: &str, default: bool) -> bool {
     op[name].as_bool().unwrap_or(default)
 }
@@ -126,16 +135,11 @@ struct Selection {
     ids: BTreeSet<usize>,
 }
 
-const LIMIT: usize = 8_000_000;
-
 impl Mesh {
     /// Transactional: a bad step (including a selection invalidated by an
     /// earlier edit) never writes a partial mesh back to the caller.
     pub fn apply(&self, ops: &[Value]) -> Result<Self> {
-        ensure!(
-            (1..=128).contains(&ops.len()),
-            "expected 1..128 mesh operations"
-        );
+        ensure!(!ops.is_empty(), "expected at least one mesh operation");
         let mut mesh = self.clone();
         mesh.validate()?;
         mesh.rebuild(&BTreeSet::new());
@@ -148,9 +152,15 @@ impl Mesh {
     }
     pub fn validate(&self) -> Result<()> {
         let n = self.positions.len();
+        let max = i32::MAX as usize;
+        let corners = self
+            .faces
+            .iter()
+            .try_fold(0usize, |sum, f| sum.checked_add(f.corners.len()))
+            .context("mesh corner count overflow")?;
         ensure!(
-            n <= LIMIT && self.faces.len() <= LIMIT && self.edges.len() <= LIMIT * 3,
-            "mesh budget exceeded"
+            n <= max && self.faces.len() <= max && self.edges.len() <= max && corners <= max,
+            "mesh exceeds 32-bit index range"
         );
         ensure!(
             self.positions.iter().all(|p| p.is_finite()),
@@ -274,10 +284,19 @@ impl Mesh {
     fn check_growth(&self, name: &str, op: &Value, sel: &Selection) -> Result<()> {
         let mut faces = self.faces.len();
         let mut verts = self.positions.len();
+        let max = i32::MAX as usize;
         match name {
             "subdivide" => {
-                let n = count(op, "cuts", 1, 64)? + 1;
-                verts += sel.ids.len() * (n - 1);
+                let cuts = positive_count(op, "cuts", 1)?;
+                let n = cuts.checked_add(1).context("subdivision cuts overflow")?;
+                let extra = sel
+                    .ids
+                    .len()
+                    .checked_mul(n - 1)
+                    .context("subdivision vertex count overflow")?;
+                verts = verts
+                    .checked_add(extra)
+                    .context("subdivision vertex count overflow")?;
                 let edges: BTreeSet<_> = sel
                     .ids
                     .iter()
@@ -288,31 +307,76 @@ impl Mesh {
                     .collect();
                 for f in &self.faces {
                     let len = f.corners.len();
-                    let cuts = f
+                    let cut_edges = f
                         .pairs()
                         .filter(|(a, b)| edges.contains(&key(a.vertex, b.vertex)))
                         .count();
-                    if cuts == 0 {
+                    if cut_edges == 0 {
                         continue;
                     }
-                    if cuts == len && len <= 4 && flag(op, "use_grid_fill", true) {
-                        faces += n * n - 1;
-                        verts += if len == 4 {
-                            (n - 1) * (n - 1)
+                    if cut_edges == len && len <= 4 && flag(op, "use_grid_fill", true) {
+                        let grid_faces = n
+                            .checked_mul(n)
+                            .and_then(|x| x.checked_sub(1))
+                            .context("subdivision face count overflow")?;
+                        faces = faces
+                            .checked_add(grid_faces)
+                            .context("subdivision face count overflow")?;
+                        let added = if len == 4 {
+                            n.checked_sub(1)
+                                .and_then(|a| a.checked_mul(a))
+                                .context("subdivision vertex count overflow")?
                         } else {
-                            (n - 1) * (n - 2) / 2
+                            n.checked_sub(1)
+                                .and_then(|a| {
+                                    a.checked_mul(n.checked_sub(2)?)
+                                })
+                                .map(|x| x / 2)
+                                .context("subdivision vertex count overflow")?
                         };
+                        verts = verts
+                            .checked_add(added)
+                            .context("subdivision vertex count overflow")?;
                     } else {
-                        faces += len + cuts * (n - 1) - 1;
-                        verts += 1;
+                        let added = len
+                            .checked_add(
+                                cut_edges
+                                    .checked_mul(n - 1)
+                                    .context("subdivision face count overflow")?,
+                            )
+                            .and_then(|x| x.checked_sub(1))
+                            .context("subdivision face count overflow")?;
+                        faces = faces
+                            .checked_add(added)
+                            .context("subdivision face count overflow")?;
+                        verts = verts
+                            .checked_add(1)
+                            .context("subdivision vertex count overflow")?;
                     }
                 }
             }
             "bevel" => {
                 let n = count(op, "segments", 2, 32)?;
+                let n1 = n.checked_add(1).context("bevel segment count overflow")?;
+                let n2 = n.checked_add(2).context("bevel segment count overflow")?;
                 if sel.domain == Domain::Edge {
-                    faces += sel.ids.len() * (n + 2);
-                    verts += sel.ids.len() * (n + 1) * 2;
+                    let added_faces = sel
+                        .ids
+                        .len()
+                        .checked_mul(n2)
+                        .context("bevel face count overflow")?;
+                    faces = faces
+                        .checked_add(added_faces)
+                        .context("bevel face count overflow")?;
+                    let added_verts = sel
+                        .ids
+                        .len()
+                        .checked_mul(n1)
+                        .and_then(|x| x.checked_mul(2))
+                        .context("bevel vertex count overflow")?;
+                    verts = verts
+                        .checked_add(added_verts)
+                        .context("bevel vertex count overflow")?;
                 } else {
                     let degree = self
                         .faces
@@ -320,34 +384,56 @@ impl Mesh {
                         .flat_map(|f| &f.corners)
                         .filter(|c| sel.ids.contains(&c.vertex))
                         .count();
-                    verts += degree * (n + 1);
-                    faces += sel.ids.len();
+                    let added = degree
+                        .checked_mul(n1)
+                        .context("bevel vertex count overflow")?;
+                    verts = verts
+                        .checked_add(added)
+                        .context("bevel vertex count overflow")?;
+                    faces = faces
+                        .checked_add(sel.ids.len())
+                        .context("bevel face count overflow")?;
                 }
             }
             "triangulate" => {
-                faces += sel
-                    .ids
-                    .iter()
-                    .map(|&i| self.faces[i].corners.len() - 3)
-                    .sum::<usize>()
+                let added = sel.ids.iter().try_fold(0usize, |sum, &i| {
+                    sum.checked_add(self.faces[i].corners.len() - 3)
+                        .context("triangulate face count overflow")
+                })?;
+                faces = faces
+                    .checked_add(added)
+                    .context("triangulate face count overflow")?;
             }
             _ if sel.domain == Domain::Face => {
-                let loops = sel
-                    .ids
-                    .iter()
-                    .map(|&i| self.faces[i].corners.len())
-                    .sum::<usize>();
-                faces += loops + sel.ids.len();
-                verts += loops;
+                let loops = sel.ids.iter().try_fold(0usize, |sum, &i| {
+                    sum.checked_add(self.faces[i].corners.len())
+                        .context("face loop count overflow")
+                })?;
+                faces = faces
+                    .checked_add(loops)
+                    .and_then(|x| x.checked_add(sel.ids.len()))
+                    .context("face count overflow")?;
+                verts = verts
+                    .checked_add(loops)
+                    .context("vertex count overflow")?;
             }
             _ => {
-                faces += sel.ids.len();
-                verts += 2 * sel.ids.len();
+                faces = faces
+                    .checked_add(sel.ids.len())
+                    .context("face count overflow")?;
+                let added = sel
+                    .ids
+                    .len()
+                    .checked_mul(2)
+                    .context("vertex count overflow")?;
+                verts = verts
+                    .checked_add(added)
+                    .context("vertex count overflow")?;
             }
         }
         ensure!(
-            faces <= LIMIT && verts <= LIMIT,
-            "{name} exceeds mesh budget"
+            faces <= max && verts <= max,
+            "{name} exceeds 32-bit index range"
         );
         Ok(())
     }
@@ -521,5 +607,38 @@ mod tests {
             .apply(&[json!({"op":"recalc_normals","selection":{"indices":[1]}})])
             .unwrap();
         assert_eq!(fixed.faces[1], Face::new([0, 2, 3]));
+    }
+
+    #[test]
+    fn pipelines_accept_more_than_128_operations() {
+        let ops = vec![json!({"op":"transform","translate":[0.0,0.0,0.0]}); 129];
+        let out = plane().apply(&ops).unwrap();
+        assert_eq!(out.positions.len(), 4);
+        assert_eq!(out.faces.len(), 1);
+    }
+
+    #[test]
+    fn subdivide_accepts_more_than_64_cuts_on_a_quad() {
+        let out = plane()
+            .apply(&[json!({"op":"subdivide","cuts":65})])
+            .unwrap();
+        assert_eq!(out.faces.len(), 66 * 66);
+        assert_eq!(out.positions.len(), 4 + 65 * 4 + 65 * 65);
+    }
+
+    #[test]
+    fn smooth_accepts_high_counts_and_bevel_keeps_contract_cap() {
+        assert!(
+            plane()
+                .apply(&[json!({
+                    "op":"bevel","offset":0.05,"segments":33,"selection":{"edges":[0]}
+                })])
+                .is_err()
+        );
+        let smoothed = plane()
+            .apply(&[json!({"op":"smooth","iterations":65})])
+            .unwrap();
+        assert_eq!(smoothed.positions.len(), 4);
+        assert!(smoothed.positions.iter().all(|p| p.is_finite()));
     }
 }

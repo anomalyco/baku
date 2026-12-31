@@ -2523,7 +2523,7 @@ impl Writer {
                 // the caller's global rayon pool during GPU step/mesh overlap.
                 let pool_threads = thread::available_parallelism()
                     .map_or(2, usize::from)
-                    .clamp(1, 8);
+                    .max(1);
                 let pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(pool_threads)
                     .thread_name(|i| format!("bsnow-enc-{i}"))

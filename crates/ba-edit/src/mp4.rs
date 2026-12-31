@@ -344,8 +344,7 @@ fn parse(d: &[u8]) -> Result<Timing> {
     };
     ensure!(video.edit.1 == 0 && video.edit.2, "video edit");
     ensure!(video.samples > 0, "no video frames");
-    ensure!(video.samples <= 4_000_000, "too many frames");
-    let frames = video.samples as u32;
+    let frames = u32::try_from(video.samples).context("too many frames")?;
     ensure!(video.constant, "variable video frames");
     let expected = to_movie(video.media, mts, video.ts)?;
     ensure!(video.edit.0.abs_diff(expected) <= 1, "video edit duration");

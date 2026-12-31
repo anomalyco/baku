@@ -711,7 +711,7 @@ pub fn decode_bov1(bytes: [u8]) -> Option<OverlayV1> {
     if magic != BOV1_MAGIC || ver != BOV1_VERSION { return .None }
     let .Ok(overlay_id) = try r.string() else { return .None }
     let .Ok(prim_count) = try r.u32() else { return .None }
-    if prim_count > 65536 { return .None }
+    if prim_count.to_u64() > (bytes.len - r.at) / 21 { return .None }
     let prims = Vec.with_capacity<OverlayV1Prim>(prim_count.to_u64())
     for _i in 0..prim_count.to_u64() {
         let .Ok(kind) = try r.u8() else { return .None }
@@ -721,7 +721,7 @@ pub fn decode_bov1(bytes: [u8]) -> Option<OverlayV1> {
         let .Ok(size) = try r.f32() else { return .None }
         let .Ok(label) = try r.string() else { return .None }
         let .Ok(pt_count) = try r.u32() else { return .None }
-        if pt_count > 65536 { return .None }
+        if pt_count.to_u64() > (bytes.len - r.at) / 12 { return .None }
         let n_floats = pt_count.to_u64() * 3
         let points = Vec.with_capacity<f32>(n_floats)
         for _k in 0..n_floats {

@@ -43,14 +43,6 @@ pub fn write(
     let pixel_count = width
         .checked_mul(height)
         .ok_or("size: the image is too large")?;
-    // The canvas is six bytes per pixel while it is rasterised (one RGBA8 tile plus the blends'
-    // working values), so bound it per tile instead of trusting the operator's size range.
-    if pixel_count as u64 > super::MAX_TILE_PIXELS {
-        return Err(format!(
-            "size: a {width}x{height} tile needs {pixel_count} pixels, above the {} pixel per-tile budget",
-            super::MAX_TILE_PIXELS
-        ));
-    }
     let pixels = pixel_count
         .checked_mul(4)
         .ok_or("size: the image is too large")?;
@@ -390,10 +382,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_tiles_above_the_pixel_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        let error = write(&dir.path().join("tile.png"), [0, 0], &[], 8193, 8193, 0.25)
-            .expect_err("8193x8193 is above the per-tile budget");
-        assert!(error.contains("budget"), "{error}");
+    fn parses_sizes_above_the_old_tile_budget() {
+        let kwargs = serde_json::json!({"filepath": "tile.png", "size": [4, 40_000]});
+        let params = super::super::Params::parse(kwargs.as_object().unwrap()).unwrap();
+        assert_eq!((params.width, params.height), (8, 40_000));
     }
 }

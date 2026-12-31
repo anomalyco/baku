@@ -393,10 +393,7 @@ pub fn bake(binary: &Path, blend: &Path, p: &Value) -> Result<Value> {
         "expected .png or .exr output"
     );
     let resolution = u32::try_from(p["resolution"].as_u64().unwrap_or(1024))?;
-    ensure!(
-        (1..=4096).contains(&resolution),
-        "bake resolution exceeds 16,777,216 pixels"
-    );
+    ensure!(resolution >= 1, "bake resolution must be at least 1");
     let axis = |key: &str| -> Result<u32> {
         match p.get(key) {
             None | Some(Value::Null) => Ok(resolution),
@@ -405,16 +402,17 @@ pub fn bake(binary: &Path, blend: &Path, p: &Value) -> Result<Value> {
                     .as_u64()
                     .with_context(|| format!("bake {key} must be an integer"))?;
                 let n = u32::try_from(n).with_context(|| format!("bake {key} is out of range"))?;
-                ensure!(
-                    (1..=16384).contains(&n),
-                    "bake {key} must be between 1 and 16384"
-                );
+                ensure!(n >= 1, "bake {key} must be at least 1");
                 Ok(n)
             }
         }
     };
     let width = axis("width")?;
     let height = axis("height")?;
+    ensure!(
+        width.checked_mul(height).is_some(),
+        "bake width * height overflows"
+    );
     let samples = u32::try_from(p["samples"].as_u64().unwrap_or(16))?;
     let device = p["device"].as_str().unwrap_or("CPU");
     let pass = p["type"].as_str().unwrap_or("COMBINED");

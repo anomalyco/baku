@@ -2,8 +2,8 @@ use super::GpuContext;
 use block2::RcBlock;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLDevice, MTLResource, MTLResourceOptions,
-    MTLSharedEvent,
+    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue, MTLDevice, MTLResource,
+    MTLResourceOptions, MTLSharedEvent,
 };
 use std::{
     ffi::CString,
@@ -187,9 +187,12 @@ impl Slab {
             .commandBuffer()?;
         cmd.encodeSignalEvent_value(ProtocolObject::from_ref(&*event), 1);
         cmd.commit();
-        consumer
-            .waitUntilSignaledValue_timeoutMS(1, 30_000)
-            .then_some(())
+        while !consumer.waitUntilSignaledValue_timeoutMS(1, 60_000) {
+            if cmd.status() == MTLCommandBufferStatus::Error {
+                return None;
+            }
+        }
+        Some(())
     }
     pub fn handle(&self) -> (u32, i64, u64) {
         (1, Retained::as_ptr(&self.buffer) as i64, self.length as u64)

@@ -312,8 +312,8 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
             }
         }
         "default_timeout_ms" => cfg.default_timeout_ms = as_number(key, value, 1, 86_400_000)?,
-        "idle_shutdown_secs" => cfg.idle_shutdown_secs = as_number(key, value, 0, 604_800)?,
-        "render_stall_secs" => cfg.render_stall_secs = as_number(key, value, 0, 86_400)?,
+        "idle_shutdown_secs" => cfg.idle_shutdown_secs = as_number(key, value, 0, u64::MAX)?,
+        "render_stall_secs" => cfg.render_stall_secs = as_number(key, value, 0, u64::MAX)?,
         "log_level" => {
             cfg.log_level = as_choice(key, value, &["trace", "debug", "info", "warn", "error"])?
         }
@@ -1081,10 +1081,14 @@ mod tests {
         apply_update(&mut cfg, "default_engine", &json!("blender_workbench")).unwrap();
         assert_eq!(cfg.default_engine, "BLENDER_WORKBENCH");
         assert!(apply_update(&mut cfg, "log_level", &json!("loud")).is_err());
-        // The documented range is 0..=604800 seconds (7 days).
-        apply_update(&mut cfg, "idle_shutdown_secs", &json!(604_800)).unwrap();
-        assert_eq!(cfg.idle_shutdown_secs, 604_800);
-        assert!(apply_update(&mut cfg, "idle_shutdown_secs", &json!(604_801)).is_err());
+        // Duration seconds have no upper cap; any u64 value is accepted.
+        apply_update(&mut cfg, "idle_shutdown_secs", &json!(604_801)).unwrap();
+        assert_eq!(cfg.idle_shutdown_secs, 604_801);
+        apply_update(&mut cfg, "idle_shutdown_secs", &json!(u64::MAX)).unwrap();
+        assert_eq!(cfg.idle_shutdown_secs, u64::MAX);
+        apply_update(&mut cfg, "render_stall_secs", &json!(u64::MAX)).unwrap();
+        assert_eq!(cfg.render_stall_secs, u64::MAX);
+        assert!(apply_update(&mut cfg, "render_stall_secs", &json!(-1)).is_err());
         apply_update(&mut cfg, "cache_dir", &json!(null)).unwrap();
         assert!(cfg.cache_dir.is_none());
         apply_update(&mut cfg, "cache_dir", &json!("/tmp/cache")).unwrap();

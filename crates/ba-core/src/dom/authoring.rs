@@ -138,7 +138,7 @@ impl NativeEngine {
         if self.value(curve)?.ty() != "FCurve" {
             return Err(ShimError::invalid("expected an FCurve"));
         }
-        if path.is_empty() || path.contains('\0') || path.len() > 4096 {
+        if path.is_empty() || path.contains('\0') {
             return Err(ShimError::value("invalid animation data path"));
         }
         let owner = curve.owner();

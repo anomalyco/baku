@@ -153,17 +153,19 @@ fn curl_at(c: vec3<u32>) -> vec3<f32> {
 }
 
 @compute @workgroup_size(256)
-fn init(@builtin(global_invocation_id) id: vec3<u32>) {
+fn init(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let i = (wg.x + wg.y * ROW) * 256u + li;
   let n = cell_count();
-  if (id.x >= n) { return; }
-  wind_out[id.x] = vec4(wind_grid.mean.xyz, 0.0);
+  if (i >= n) { return; }
+  wind_out[i] = vec4(wind_grid.mean.xyz, 0.0);
 }
 
 @compute @workgroup_size(256)
-fn voxelise(@builtin(global_invocation_id) id: vec3<u32>) {
+fn voxelise(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let cell = (wg.x + wg.y * ROW) * 256u + li;
   let n = cell_count();
-  if (id.x >= n) { return; }
-  let c = cell_of(id.x);
+  if (cell >= n) { return; }
+  let c = cell_of(cell);
   let x = cell_center(c);
   let sub = u32(max(step.z, 0.0));
   let count = frame.pages.w;
@@ -178,27 +180,28 @@ fn voxelise(@builtin(global_invocation_id) id: vec3<u32>) {
       hit = true;
     }
   }
-  wind_solid[id.x] = select(vec4<f32>(0.0), vec4<f32>(v, 1.0), hit);
+  wind_solid[cell] = select(vec4<f32>(0.0), vec4<f32>(v, 1.0), hit);
 }
 
 @compute @workgroup_size(256)
-fn advect_forward(@builtin(global_invocation_id) id: vec3<u32>) {
+fn advect_forward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let i = (wg.x + wg.y * ROW) * 256u + li;
   let n = cell_count();
-  if (id.x >= n) { return; }
-  let c = cell_of(id.x);
-  let s = wind_solid[id.x];
+  if (i >= n) { return; }
+  let c = cell_of(i);
+  let s = wind_solid[i];
   if (s.w > 0.5) {
-    wind_out[id.x] = s;
+    wind_out[i] = s;
     return;
   }
   let x = cell_center(c);
   if (is_inflow(c)) {
-    wind_out[id.x] = vec4(gust_wind(x, step.x, step.w), 0.0);
+    wind_out[i] = vec4(gust_wind(x, step.x, step.w), 0.0);
     return;
   }
-  let u = wind_field[id.x].xyz;
+  let u = wind_field[i].xyz;
   let src = x - step.y * u;
-  wind_out[id.x] = vec4(trilinear(src, 0u).xyz, 0.0);
+  wind_out[i] = vec4(trilinear(src, 0u).xyz, 0.0);
 }
 
 fn stencil_bound(pos: vec3<f32>, high: bool) -> vec3<f32> {
@@ -223,22 +226,23 @@ fn stencil_bound(pos: vec3<f32>, high: bool) -> vec3<f32> {
 }
 
 @compute @workgroup_size(256)
-fn advect_correct(@builtin(global_invocation_id) id: vec3<u32>) {
+fn advect_correct(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let i = (wg.x + wg.y * ROW) * 256u + li;
   let n = cell_count();
-  if (id.x >= n) { return; }
-  let c = cell_of(id.x);
-  let s = wind_solid[id.x];
+  if (i >= n) { return; }
+  let c = cell_of(i);
+  let s = wind_solid[i];
   if (s.w > 0.5) {
-    wind_out[id.x] = s;
+    wind_out[i] = s;
     return;
   }
   let x = cell_center(c);
   if (is_inflow(c)) {
-    wind_out[id.x] = vec4(gust_wind(x, step.x, step.w), 0.0);
+    wind_out[i] = vec4(gust_wind(x, step.x, step.w), 0.0);
     return;
   }
-  let u0 = wind_field[id.x].xyz;
-  let xt = wind_scratch[id.x].xyz;
+  let u0 = wind_field[i].xyz;
+  let xt = wind_scratch[i].xyz;
   let back = trilinear(x + step.y * xt, 1u).xyz;
   var v = xt + 0.5 * (u0 - back);
   let src = x - step.y * u0;
@@ -258,7 +262,7 @@ fn advect_correct(@builtin(global_invocation_id) id: vec3<u32>) {
   let nrm = grad / max(length(grad), 1e-12);
   // Keeps shed eddies alive at the coarse grid resolution.
   v += step.y * 0.5 * h * cross(nrm, omega);
-  wind_out[id.x] = vec4(v, 0.0);
+  wind_out[i] = vec4(v, 0.0);
 }
 
 fn base_x(n: vec3<i32>, self_x: f32) -> f32 {
@@ -304,12 +308,13 @@ fn divergence_at(c: vec3<u32>) -> f32 {
 }
 
 @compute @workgroup_size(256)
-fn diverge(@builtin(global_invocation_id) id: vec3<u32>) {
+fn diverge(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let i = (wg.x + wg.y * ROW) * 256u + li;
   let n = cell_count();
-  if (id.x >= n) { return; }
-  let solid = is_fixed(vec3<i32>(cell_of(id.x)), wind_field[id.x].w);
-  wind_mask[id.x] = select(0u, 1u, solid);
-  wind_div[id.x] = select(divergence_at(cell_of(id.x)), 0.0, solid);
+  if (i >= n) { return; }
+  let solid = is_fixed(vec3<i32>(cell_of(i)), wind_field[i].w);
+  wind_mask[i] = select(0u, 1u, solid);
+  wind_div[i] = select(divergence_at(cell_of(i)), 0.0, solid);
 }
 
 fn pressure_neighbor(c: vec3<i32>, self_p: f32) -> f32 {
@@ -343,15 +348,17 @@ fn relax(id: u32, color: u32) {
 }
 
 @compute @workgroup_size(256)
-fn pressure_red(@builtin(global_invocation_id) id: vec3<u32>) {
-  if (id.x >= cell_count()) { return; }
-  relax(id.x, 0u);
+fn pressure_red(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let i = (wg.x + wg.y * ROW) * 256u + li;
+  if (i >= cell_count()) { return; }
+  relax(i, 0u);
 }
 
 @compute @workgroup_size(256)
-fn pressure_black(@builtin(global_invocation_id) id: vec3<u32>) {
-  if (id.x >= cell_count()) { return; }
-  relax(id.x, 1u);
+fn pressure_black(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let i = (wg.x + wg.y * ROW) * 256u + li;
+  if (i >= cell_count()) { return; }
+  relax(i, 1u);
 }
 
 fn face_x(n: vec3<i32>, sign: f32, self_x: f32, p_self: f32, h: f32) -> f32 {
@@ -394,23 +401,24 @@ fn face_z(n: vec3<i32>, sign: f32, self_z: f32, p_self: f32, h: f32) -> f32 {
 }
 
 @compute @workgroup_size(256)
-fn project(@builtin(global_invocation_id) id: vec3<u32>) {
+fn project(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let i = (wg.x + wg.y * ROW) * 256u + li;
   let n = cell_count();
-  if (id.x >= n) { return; }
-  let s = wind_solid[id.x];
+  if (i >= n) { return; }
+  let s = wind_solid[i];
   if (s.w > 0.5) {
-    wind_out[id.x] = s;
+    wind_out[i] = s;
     return;
   }
-  let c = cell_of(id.x);
+  let c = cell_of(i);
   let x = cell_center(c);
   if (is_inflow(c)) {
-    wind_out[id.x] = vec4(gust_wind(x, step.x, step.w), 0.0);
+    wind_out[i] = vec4(gust_wind(x, step.x, step.w), 0.0);
     return;
   }
   let ci = vec3<i32>(c);
-  let p_self = wind_pressure[id.x];
-  let v = wind_field[id.x].xyz;
+  let p_self = wind_pressure[i];
+  let v = wind_field[i].xyz;
   let h = wind_grid.origin_cell.w;
   let xm = face_x(ci - vec3<i32>(1, 0, 0), -1.0, v.x, p_self, h);
   let xp = face_x(ci + vec3<i32>(1, 0, 0), 1.0, v.x, p_self, h);
@@ -420,5 +428,5 @@ fn project(@builtin(global_invocation_id) id: vec3<u32>) {
   let zp = face_z(ci + vec3<i32>(0, 0, 1), 1.0, v.z, p_self, h);
   var u = 0.5 * vec3(xm + xp, ym + yp, zm + zp);
   if (draws_in(c, u)) { u = gust_wind(x, step.x, step.w); }
-  wind_out[id.x] = vec4(u, 0.0);
+  wind_out[i] = vec4(u, 0.0);
 }

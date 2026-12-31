@@ -2,6 +2,7 @@
 #ifdef __linux__
 #  include "bsg_reader.h"
 #  include <vulkan/vulkan.h>
+#  include <cstdint>
 #  include <fcntl.h>
 #  include <unistd.h>
 #  include <cstring>
@@ -93,7 +94,7 @@ public:
         wait.semaphoreCount = 1;
         wait.pSemaphores = &semaphore;
         wait.pValues = &value;
-        ready = vkWaitSemaphores(device, &wait, 1000000000) == VK_SUCCESS;
+        ready = vkWaitSemaphores(device, &wait, UINT64_MAX) == VK_SUCCESS;
       } else {
         close(desc.fd);
       }

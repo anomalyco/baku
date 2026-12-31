@@ -88,7 +88,9 @@ const GRID_WORKGROUP_SIZE: u32 = 128;
 /// frames instead of being rebuilt after every substep.
 const SORT_INTERVAL_FRAMES: u32 = 4;
 
-/// Upper bound on analytic collider primitives packed into one upload.
+/// Initial lower slab capacity for analytic collider primitives. The slab grows
+/// with the uploaded collider set (checked against the adapter's buffer and
+/// storage-binding limits) while mesh BVH nodes live above it.
 const MAX_LIQUID_COLLIDERS: usize = 16_384;
 
 /// Storage buffers a single compute stage must be able to bind.
@@ -324,6 +326,9 @@ pub struct GpuLiquidSolver {
     whitewater_capacity: u32,
     counters: wgpu::Buffer,
     collider_prims: wgpu::Buffer,
+    /// Capacity of the lower rigid/animated primitive slab; mesh BVH nodes
+    /// start at this index in the primitive buffer.
+    collider_slab: u32,
     // Descriptor slot -> root in the tail of collider_prims.
     mesh_roots: Vec<(usize, u32)>,
     // Reusable per-frame refitted BVHs for deforming triangle-mesh colliders.
@@ -362,13 +367,13 @@ pub(crate) fn v6_bytes(domain: &DomainConfig) -> u64 {
     }
     let mut bytes = separation::bytes(domain);
     if domain.liquid.uses_foam() {
-        bytes += cellular::bytes(domain);
+        bytes = bytes.saturating_add(cellular::bytes(domain));
     }
     if domain.liquid.viscosity_iters > 0 {
-        bytes += viscous::bytes(domain);
+        bytes = bytes.saturating_add(viscous::bytes(domain));
     }
     if domain.liquid.pressure_iters > 0 {
-        bytes += mgpcg::bytes(domain.resolution);
+        bytes = bytes.saturating_add(mgpcg::bytes(domain.resolution));
     }
     bytes
 }
@@ -461,7 +466,13 @@ impl GpuLiquidSolver {
         let limits = ctx.device.limits();
         let max_workgroups = limits.max_compute_workgroups_per_dimension.max(1);
         let tile_dims = dims.map(|n| n.div_ceil(8));
-        let tile_bytes = (4 + 2 * tile_dims.iter().copied().product::<u32>() as u64) * 4;
+        let tiles_u64 = tile_dims
+            .iter()
+            .copied()
+            .fold(1_u64, |acc, n| acc.saturating_mul(u64::from(n)));
+        let tile_bytes = 4_u64
+            .saturating_add(tiles_u64.saturating_mul(2))
+            .saturating_mul(4);
         let face_groups = check_workgroups_2d(
             face_cells_u64,
             "liquid MAC face grid",
@@ -529,7 +540,7 @@ impl GpuLiquidSolver {
         let uniform_stride = uniform_slot_stride(&limits);
         let max_substeps = domain.max_substeps.max(1);
 
-        let particle_bytes = u64::from(max_particles) * PARTICLE_STRIDE;
+        let particle_bytes = u64::from(max_particles).saturating_mul(PARTICLE_STRIDE);
         // The sort ping-pong and the Morton key array only exist when sorting is
         // enabled; otherwise one element keeps the buffers bindable and the
         // resident-byte accounting honest.
@@ -539,25 +550,27 @@ impl GpuLiquidSolver {
             PARTICLE_STRIDE
         };
         let key_bytes = if sort_enabled {
-            u64::from(padded_capacity) * KEY_STRIDE
+            u64::from(padded_capacity).saturating_mul(KEY_STRIDE)
         } else {
             KEY_STRIDE
         };
-        let whitewater_bytes = u64::from(whitewater_elements) * WHITEWATER_STRIDE;
-        let cell_vec_bytes = cells_u64 * 16;
-        let cell_scalar_bytes = cells_u64 * 4;
-        let face_vec_bytes = face_cells_u64 * 16;
-        let face_fixed_bytes = face_cells_u64 * if palette.mixed() { 48 } else { 32 };
+        let whitewater_bytes =
+            u64::from(whitewater_elements).saturating_mul(WHITEWATER_STRIDE);
+        let cell_vec_bytes = cells_u64.saturating_mul(16);
+        let cell_scalar_bytes = cells_u64.saturating_mul(4);
+        let face_vec_bytes = face_cells_u64.saturating_mul(16);
+        let face_fixed_bytes =
+            face_cells_u64.saturating_mul(if palette.mixed() { 48 } else { 32 });
 
         let uniform_bytes = u64::from(max_substeps)
             .saturating_mul(3)
             .saturating_mul(uniform_stride)
             .saturating_add(2 * uniform_stride)
             .saturating_add(u64::from(sort_slots).saturating_mul(uniform_stride))
-            .saturating_add(u64::from(max_substeps) * uniform_stride);
+            .saturating_add(u64::from(max_substeps).saturating_mul(uniform_stride));
 
-        let collider_bytes = u64::try_from(MAX_LIQUID_COLLIDERS)
-            .unwrap_or(u64::MAX)
+        let collider_slab = u32::try_from(MAX_LIQUID_COLLIDERS).unwrap_or(u32::MAX);
+        let collider_bytes = u64::from(collider_slab)
             .saturating_mul(size_of::<GpuColliderPrim>() as u64);
 
         // One storage field must fit a single storage binding.
@@ -567,7 +580,8 @@ impl GpuLiquidSolver {
             .max(cell_scalar_bytes)
             .max(particle_bytes)
             .max(whitewater_bytes)
-            .max(key_bytes);
+            .max(key_bytes)
+            .max(collider_bytes);
         let binding_limit = limits
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
@@ -591,6 +605,11 @@ impl GpuLiquidSolver {
                 let max_fit = binding_limit / PARTICLE_STRIDE;
                 format!(
                     "particles ({PARTICLE_STRIDE} B/particle); lower max_particles to <= {max_fit}"
+                )
+            } else if collider_bytes == largest_binding {
+                format!(
+                    "analytic collider slab ({} B/primitive); reduce the collider count",
+                    size_of::<GpuColliderPrim>()
                 )
             } else {
                 crate::config::format_min_cell_hint(
@@ -621,17 +640,21 @@ impl GpuLiquidSolver {
             } else {
                 0
             })
-            .saturating_add(texels * 36 + chart_bytes)
+            .saturating_add(texels.saturating_mul(36))
+            .saturating_add(chart_bytes)
             .saturating_add(face_vec_bytes.saturating_mul(3))
             .saturating_add(cell_vec_bytes.saturating_mul(2))
-            .saturating_add(cell_scalar_bytes + tile_bytes + 32)
+            .saturating_add(cell_scalar_bytes)
+            .saturating_add(tile_bytes)
+            .saturating_add(32)
             .saturating_add(particle_bytes)
             .saturating_add(scratch_bytes)
             .saturating_add(key_bytes)
             .saturating_add(whitewater_bytes)
             .saturating_add(collider_bytes)
             .saturating_add(uniform_bytes)
-            .saturating_add(size_of::<GpuCounters>() as u64 + band::STATS_BYTES);
+            .saturating_add(size_of::<GpuCounters>() as u64)
+            .saturating_add(band::STATS_BYTES);
         let budget = domain.memory_budget.max_vram_bytes;
         if resident_bytes > budget {
             let hint = crate::config::format_min_cell_hint(
@@ -722,7 +745,9 @@ impl GpuLiquidSolver {
         };
         let counters = make(
             "ba-fluid liquid counters",
-            size_of::<GpuCounters>() as u64 + band::STATS_BYTES + separation::chord_bytes(&domain),
+            (size_of::<GpuCounters>() as u64)
+                .saturating_add(band::STATS_BYTES)
+                .saturating_add(separation::chord_bytes(&domain)),
             storage,
         )?;
         let collider_prims = make("ba-fluid liquid collider prims", collider_bytes, storage)?;
@@ -856,6 +881,7 @@ impl GpuLiquidSolver {
             whitewater_capacity,
             counters,
             collider_prims,
+            collider_slab,
             mesh_roots: Vec::new(),
             deforming_meshes: Vec::new(),
             collider_count: 0,
@@ -1136,6 +1162,89 @@ impl GpuLiquidSolver {
         }
     }
 
+    /// Grows the lower collider primitive slab when the uploaded collider set
+    /// needs more slots than the current allocation. Mesh BVH nodes stay above
+    /// the slab and are re-uploaded by the mesh uploader after this returns.
+    fn ensure_collider_slab(&mut self, needed: usize) -> FluidResult<()> {
+        let needed = needed.max(1);
+        if needed <= self.collider_slab as usize {
+            return Ok(());
+        }
+        let stride = size_of::<GpuColliderPrim>() as u64;
+        let needed_bytes = u64::try_from(needed)
+            .map_err(|_| FluidError::InvalidConfig("collider count overflows u64".into()))?
+            .saturating_mul(stride);
+        let device = &self.ctx.device;
+        let limits = device.limits();
+        let max_bytes = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
+        let max_count = max_bytes
+            .checked_div(stride)
+            .unwrap_or(0)
+            .min(u64::from(u32::MAX)) as usize;
+        if needed > max_count {
+            return Err(FluidError::MemoryBudgetExceeded {
+                requested_bytes: needed_bytes,
+                budget_bytes: max_bytes,
+                context: "liquid collider primitive slab exceeds GPU adapter limit".into(),
+            });
+        }
+        let initial = MAX_LIQUID_COLLIDERS.max(1);
+        let mut capacity = needed.max(initial);
+        if let Some(next) = capacity.checked_next_power_of_two() {
+            capacity = next;
+        }
+        let capacity = capacity.min(max_count).max(needed);
+        let bytes = (capacity as u64).saturating_mul(stride);
+        let old_size = self.collider_prims.size();
+        let requested_bytes = self
+            .resident_bytes
+            .saturating_add(bytes)
+            .saturating_sub(old_size);
+        let budget_bytes = self.domain.memory_budget.max_vram_bytes;
+        if requested_bytes > budget_bytes {
+            return Err(FluidError::MemoryBudgetExceeded {
+                requested_bytes,
+                budget_bytes,
+                context: "liquid collider primitive slab".into(),
+            });
+        }
+        let buffer = create_buffer(
+            device,
+            "ba-fluid liquid collider prims",
+            bytes,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            max_bytes,
+        )?;
+        let layout = self.pipelines.advect.get_bind_group_layout(0);
+        self.binds.collider = collider_bindings(
+            device,
+            &layout,
+            self.max_substeps,
+            &BindingContext {
+                particles: &self.particles,
+                sort_scratch: &self.sort_scratch,
+                sort_keys: &self.sort_keys,
+                whitewater: &self.whitewater,
+                use_secondaries: self.whitewater_capacity > 0,
+                counters: &self.counters,
+                collider_prims: &buffer,
+                grid: &self.grid,
+                uniforms: &self.uniforms,
+                stride: self.uniform_stride,
+            },
+        );
+        self.collider_prims = buffer;
+        self.collider_slab = u32::try_from(capacity).map_err(|_| {
+            FluidError::InvalidConfig("collider slab capacity exceeds u32::MAX".into())
+        })?;
+        self.resident_bytes = requested_bytes;
+        Ok(())
+    }
+
     /// Grow the primitive binding once for the bind-space BVHs. Compile
     /// the contact pass only for keyed meshes. The existing layout fits
     /// the eight storage bindings guaranteed on baseline devices.
@@ -1171,10 +1280,20 @@ impl GpuLiquidSolver {
             return Ok(());
         }
         let stride = size_of::<GpuColliderPrim>() as u64;
-        let bytes = (MAX_LIQUID_COLLIDERS as u64 + count) * stride;
+        let bytes = u64::from(self.collider_slab)
+            .saturating_add(count)
+            .saturating_mul(stride);
+        if bytes > u64::from(u32::MAX).saturating_mul(stride) {
+            return Err(FluidError::InvalidGeometry(
+                "moving mesh BVH exceeds 32-bit primitive indexing".into(),
+            ));
+        }
         let device = &self.ctx.device;
         if bytes > self.collider_prims.size() {
-            let requested_bytes = self.resident_bytes + bytes - self.collider_prims.size();
+            let requested_bytes = self
+                .resident_bytes
+                .saturating_add(bytes)
+                .saturating_sub(self.collider_prims.size());
             let budget_bytes = self.domain.memory_budget.max_vram_bytes;
             if requested_bytes > budget_bytes {
                 return Err(FluidError::MemoryBudgetExceeded {
@@ -1225,7 +1344,7 @@ impl GpuLiquidSolver {
             self.collider_prims = buffer;
             self.resident_bytes = requested_bytes;
         }
-        let mut base = MAX_LIQUID_COLLIDERS as u32;
+        let mut base = self.collider_slab;
         self.mesh_roots.clear();
         self.deforming_meshes.clear();
         let frame_dt = self.domain.frame_dt();
@@ -1247,7 +1366,12 @@ impl GpuLiquidSolver {
                 );
                 self.mesh_roots.push((slot, base));
                 prims[slot].kind_flags[2] = base;
-                base += nodes.len() as u32;
+                base = u32::try_from(
+                    u64::from(base).saturating_add(nodes.len() as u64),
+                )
+                .map_err(|_| {
+                    FluidError::InvalidGeometry("moving mesh BVH offset overflow".into())
+                })?;
             } else if let Some(mesh) = collider.deforming_mesh() {
                 let pos = built_deform
                     .iter()
@@ -1290,6 +1414,15 @@ impl GpuLiquidSolver {
     /// Upload rigid descriptors, keyed mesh BVHs and the frozen CPU band.
     pub fn upload_colliders(&mut self, colliders: &[Collider]) -> FluidResult<()> {
         let mut prims = pack_colliders(colliders)?;
+        let animated = colliders
+            .iter()
+            .any(|c| c.enabled && (c.keyframes.len() > 1 || c.is_deforming_animated()));
+        let slab_needed = if animated {
+            colliders.len().saturating_mul(self.max_substeps as usize)
+        } else {
+            prims.len()
+        };
+        self.ensure_collider_slab(slab_needed)?;
         self.upload_meshes(colliders, &mut prims)?;
         wetting::assign_ranges(&self.charts, &mut prims);
         if prims.is_empty() {
@@ -1769,7 +1902,7 @@ impl GpuLiquidSolver {
         }
 
         let max_batch = if self.animated && self.collider_count > 0 {
-            let cap = (MAX_LIQUID_COLLIDERS as u32 / self.collider_count).max(1);
+            let cap = (self.collider_slab / self.collider_count).max(1);
             self.max_substeps.min(cap).max(1)
         } else {
             self.max_substeps.max(1)
@@ -2431,10 +2564,12 @@ impl GpuLiquidSolver {
             }
         }
         let mut prims = Vec::new();
-        if self.animated && (self.collider_count * chunk_len) as usize > MAX_LIQUID_COLLIDERS {
-            return Err(FluidError::InvalidConfig(
-                "too many animated collider substeps".into(),
-            ));
+        let slab_capacity = self.collider_slab as usize;
+        let animated_prims = (self.collider_count as usize).saturating_mul(chunk_len as usize);
+        if self.animated && animated_prims > slab_capacity {
+            return Err(FluidError::InvalidConfig(format!(
+                "animated collider substeps need {animated_prims} primitives, slab holds {slab_capacity}"
+            )));
         }
         let inv_dt = if frame_dt.is_finite() && frame_dt > 0.0 {
             1.0 / frame_dt
@@ -2515,7 +2650,7 @@ impl GpuLiquidSolver {
             }
             if let Some(mg) = &self.mgpcg {
                 let budget = self.liquid.pressure_iters;
-                let iters = budget.div_ceil(4).clamp(4, 6).min(budget);
+                let iters = budget.div_ceil(4).max(4).min(budget);
                 mg.solve(
                     pass,
                     iters,
@@ -3189,9 +3324,14 @@ fn create_buffer(
             "{label} would be a zero-byte buffer"
         )));
     }
-    if size > max_buffer_size {
+    let limits = device.limits();
+    let mut cap = max_buffer_size.min(limits.max_buffer_size);
+    if usage.contains(wgpu::BufferUsages::STORAGE) {
+        cap = cap.min(limits.max_storage_buffer_binding_size);
+    }
+    if size > cap {
         return Err(FluidError::InvalidConfig(format!(
-            "{label} needs {size} bytes but the adapter allows {max_buffer_size}"
+            "{label} needs {size} bytes but the adapter allows {cap}"
         )));
     }
     Ok(device.create_buffer(&wgpu::BufferDescriptor {
@@ -3451,12 +3591,6 @@ fn pack_colliders(colliders: &[Collider]) -> FluidResult<Vec<GpuColliderPrim>> {
         if let Some(prim) = collider.primitive_at(0., 1.) {
             prims.push(prim);
         }
-    }
-    if prims.len() > MAX_LIQUID_COLLIDERS {
-        return Err(FluidError::InvalidConfig(format!(
-            "{} rigid colliders exceed the {MAX_LIQUID_COLLIDERS}-primitive capacity",
-            prims.len()
-        )));
     }
     Ok(prims)
 }

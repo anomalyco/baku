@@ -65,7 +65,7 @@ mod pages;
 use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable, bytes_of, pod_read_unaligned};
 
@@ -111,9 +111,6 @@ const SUMMARY_BYTES: u64 = COUNTERS_BYTES + 36; // volume, iso and support bound
 const DISPATCH_ARGS_BYTES: u64 = size_of::<GpuDispatchArgs>() as u64;
 /// Entries in the flattened Marching Cubes triangle table (256 cases x 16).
 const TRI_TABLE_ENTRIES: u64 = 256 * 16;
-
-/// Upper bound on how long a blocking read-back waits for the GPU.
-const READBACK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Fixed-point accumulation bytes per voxel (`array<atomic<i32>>`, 4 lanes).
 const SDF_FIXED_STRIDE: u64 = 16;
@@ -471,10 +468,10 @@ impl FluidMesh {
     /// positive Laplacian step (`lambda`, shrinkage) with a negative one (`mu`,
     /// expansion), which removes voxel stair-stepping while preserving volume.
     ///
-    /// `iters` is clamped to 64; non-finite factors fall back to the classical
-    /// `lambda = 0.5` / `mu = -0.53` and are clamped to `[-1.5, 1.5]`. `iters ==
-    /// 0` returns right after welding and the normal rebuild, so a caller that
-    /// disables smoothing pays no adjacency or stencil cost at all.
+    /// Non-finite factors fall back to the classical `lambda = 0.5` / `mu =
+    /// -0.53` and are clamped to `[-1.5, 1.5]`. `iters == 0` returns right after
+    /// welding and the normal rebuild, so a caller that disables smoothing pays
+    /// no adjacency or stencil cost at all.
     pub fn taubin_smooth(&mut self, iters: u32, lambda: f32, mu: f32) {
         self.weld();
         self.finish_taubin_smooth(iters, lambda, mu);
@@ -512,8 +509,7 @@ impl FluidMesh {
             return;
         }
 
-        let iterations = iters.min(64);
-        if iterations == 0 || self.indices.is_empty() {
+        if iters == 0 || self.indices.is_empty() {
             self.recompute_normals();
             return;
         }
@@ -522,7 +518,7 @@ impl FluidMesh {
         let mu = sanitize_factor(mu, -0.53);
         let adjacency = self.adjacency();
         let mut scratch: Vec<[f32; 3]> = Vec::with_capacity(self.positions.len());
-        for _ in 0..iterations {
+        for _ in 0..iters {
             laplacian_step(&self.positions, &adjacency, lambda, &mut scratch);
             laplacian_step(&scratch, &adjacency, mu, &mut self.positions);
         }
@@ -1200,24 +1196,17 @@ pub(crate) fn map_and_read<T>(
             let _ = sender.send(result);
         });
 
-    // Never wait forever: a wedged or lost GPU must surface as an error instead
-    // of hanging the caller. Every failure path unmaps the slice first so the
-    // staging buffer is left clean and reusable for the next read-back.
+    // Every failure path unmaps the slice first so the staging buffer is left
+    // clean and reusable for the next read-back.
     match device.poll(wgpu::PollType::Wait {
         submission_index: None,
-        timeout: Some(READBACK_TIMEOUT),
+        timeout: None,
     }) {
         Ok(status) if status.wait_finished() => {}
         Ok(status) => {
             buffer.unmap();
             return Err(FluidError::GpuExecution(format!(
                 "device poll did not complete the {size}-byte GPU read-back ({status:?})"
-            )));
-        }
-        Err(wgpu::PollError::Timeout) => {
-            buffer.unmap();
-            return Err(FluidError::GpuExecution(format!(
-                "timed out after {READBACK_TIMEOUT:?} waiting for the GPU to finish a {size}-byte read-back"
             )));
         }
         Err(err) => {
@@ -1228,7 +1217,7 @@ pub(crate) fn map_and_read<T>(
         }
     }
 
-    match receiver.recv_timeout(READBACK_TIMEOUT) {
+    match receiver.recv() {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             buffer.unmap();
@@ -1236,13 +1225,7 @@ pub(crate) fn map_and_read<T>(
                 "mapping {size} bytes of a GPU buffer failed: {error:?}"
             )));
         }
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            buffer.unmap();
-            return Err(FluidError::GpuExecution(format!(
-                "timed out after {READBACK_TIMEOUT:?} waiting for a {size}-byte GPU read-back"
-            )));
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
+        Err(mpsc::RecvError) => {
             buffer.unmap();
             return Err(FluidError::GpuExecution(
                 "GPU buffer mapping callback was dropped before completion".into(),
@@ -1468,25 +1451,43 @@ impl GpuMesher {
         } else {
             0
         };
-        let vertex_bytes = max_vertices.max(record_floor) * VERTEX_STRIDE;
-        let index_bytes = max_triangles * 3 * INDEX_STRIDE;
+        let overflow = |what: &str| {
+            FluidError::InvalidConfig(format!("mesher {what} byte size overflows u64"))
+        };
+        let vertex_bytes = max_vertices
+            .max(record_floor)
+            .checked_mul(VERTEX_STRIDE)
+            .ok_or_else(|| overflow("vertex buffer"))?;
+        let index_bytes = max_triangles
+            .checked_mul(3)
+            .and_then(|n| n.checked_mul(INDEX_STRIDE))
+            .ok_or_else(|| overflow("index buffer"))?;
         let tri_table_bytes = TRI_TABLE_ENTRIES * size_of::<i32>() as u64;
-        let readback_bytes = vertex_bytes + index_bytes;
-
-        let total_bytes = sdf_fixed_bytes
-            + VOLUME_BYTES
-            + 16
-            + sdf_scalar_bytes * 2
-            + surf_vel_bytes
-            + active_bytes
-            + vertex_bytes
-            + index_bytes
-            + tri_table_bytes
-            + COUNTERS_BYTES
-            + DISPATCH_ARGS_BYTES
-            + 2 * size_of::<GpuSurfaceParams>() as u64
-            + SUMMARY_BYTES
-            + readback_bytes;
+        let readback_bytes = vertex_bytes
+            .checked_add(index_bytes)
+            .ok_or_else(|| overflow("read-back staging buffer"))?;
+        let double_scalar_bytes = sdf_scalar_bytes
+            .checked_mul(2)
+            .ok_or_else(|| overflow("surface field buffers"))?;
+        let total_bytes = [
+            sdf_fixed_bytes,
+            VOLUME_BYTES,
+            16,
+            double_scalar_bytes,
+            surf_vel_bytes,
+            active_bytes,
+            vertex_bytes,
+            index_bytes,
+            tri_table_bytes,
+            COUNTERS_BYTES,
+            DISPATCH_ARGS_BYTES,
+            2 * size_of::<GpuSurfaceParams>() as u64,
+            SUMMARY_BYTES,
+            readback_bytes,
+        ]
+        .into_iter()
+        .try_fold(0u64, |acc, value| acc.checked_add(value))
+        .ok_or_else(|| overflow("allocation plan"))?;
 
         let budget_bytes = config.memory_budget.max_vram_bytes;
         if total_bytes > budget_bytes {
@@ -2792,6 +2793,61 @@ mod tests {
             assert!(position[0] >= -1e-4 && position[0] <= 1.0 + 1e-4);
             assert!(position[1] >= -1e-4 && position[1] <= 1.0 + 1e-4);
         }
+    }
+
+    #[test]
+    fn taubin_smoothing_runs_past_64_iterations() {
+        let n = 16usize;
+        let mut positions = Vec::with_capacity(n * n);
+        for y in 0..n {
+            for x in 0..n {
+                let u = x as f32 / (n - 1) as f32;
+                let v = y as f32 / (n - 1) as f32;
+                positions.push([
+                    u,
+                    v,
+                    0.25 * (std::f32::consts::PI * u).sin() * (std::f32::consts::PI * v).sin(),
+                ]);
+            }
+        }
+        let mut indices = Vec::new();
+        for y in 0..n - 1 {
+            for x in 0..n - 1 {
+                let i = (y * n + x) as u32;
+                indices.extend([
+                    i,
+                    i + 1,
+                    i + n as u32 + 1,
+                    i,
+                    i + n as u32 + 1,
+                    i + n as u32,
+                ]);
+            }
+        }
+        let make = || FluidMesh {
+            positions: positions.clone(),
+            indices: indices.clone(),
+            ..FluidMesh::default()
+        };
+        let mut at_64 = make();
+        at_64.taubin_smooth(64, 0.5, -0.53);
+        let mut at_65 = make();
+        at_65.taubin_smooth(65, 0.5, -0.53);
+        let diff = at_64
+            .positions
+            .iter()
+            .zip(&at_65.positions)
+            .map(|(a, b)| {
+                (a[0] - b[0])
+                    .abs()
+                    .max((a[1] - b[1]).abs())
+                    .max((a[2] - b[2]).abs())
+            })
+            .fold(0.0_f32, f32::max);
+        assert!(diff > 1e-7, "65th iteration was silently dropped: {diff}");
+        let mut many = make();
+        many.taubin_smooth(128, 0.5, -0.53);
+        assert!(many.positions.iter().flatten().all(|v| v.is_finite()));
     }
 
     #[test]

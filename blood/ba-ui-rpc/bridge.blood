@@ -325,7 +325,7 @@ priv fn bb_playback_layout_inner(h: std.json.Value) -> Option<PlaybackLayout> fa
     let fs = bb_i32_of(bv_idx(h.clone(), "frame_start")) ?? { return .None }
     let fe = bb_i32_of(bv_idx(h.clone(), "frame_end")) ?? { return .None }
     let diff = fe.to_i64() - fs.to_i64() + 1i64
-    if diff < 1i64 || diff > 4096i64 {
+    if diff < 1i64 {
         return .None
     }
     let frames = diff.to_u64()

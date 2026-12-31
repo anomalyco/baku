@@ -2156,6 +2156,19 @@ fn resolve_cycles_device(req_device: &str) -> &'static str {
     }
 }
 
+fn recv_live_frame(renderer: &LiveRenderer) -> anyhow::Result<ba_core::cycles_live::LiveFrame> {
+    loop {
+        if crate::handlers::jobs::is_cancelled() {
+            return Err(anyhow::anyhow!("The render was cancelled"));
+        }
+        match renderer.recv_timeout(Duration::from_millis(50)) {
+            Ok(frame) => return Ok(frame),
+            Err(error) if error.to_string() == "timed out waiting for live frame" => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn try_render_panels_cycles(
     worker_bin: &Path,
     panel_scenes: &[(&[RenderBucket], FramedCamera)],
@@ -2177,7 +2190,7 @@ fn try_render_panels_cycles(
     let renderer = LiveRenderer::start(&store, config)?;
 
     let mut out = Vec::with_capacity(panel_scenes.len());
-    let first_frame = renderer.recv_timeout(Duration::from_secs(120))?;
+    let first_frame = recv_live_frame(&renderer)?;
     let first_img = RgbaImage::from_raw(width, height, first_frame.rgba8)
         .ok_or_else(|| anyhow::anyhow!("invalid LiveFrame dimensions"))?;
     out.push(first_img);
@@ -2187,7 +2200,7 @@ fn try_render_panels_cycles(
         let base_rev = store.head().revision();
         let published = store.publish(base_rev, &format!("panel_{idx}"), next_bsg)?;
         loop {
-            let frame = renderer.recv_timeout(Duration::from_secs(120))?;
+            let frame = recv_live_frame(&renderer)?;
             if frame.revision == published.revision && frame.samples_done == spp {
                 let img = RgbaImage::from_raw(width, height, frame.rgba8)
                     .ok_or_else(|| anyhow::anyhow!("invalid LiveFrame dimensions"))?;

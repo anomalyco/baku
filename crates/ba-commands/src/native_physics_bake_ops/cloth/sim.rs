@@ -257,13 +257,12 @@ pub(crate) fn select(
             selection.skipped.push(name);
             continue;
         }
-        total += cage_vertices(engine, handle)?;
-        if total.saturating_mul(frames) > 40_000_000 {
-            return Err(failed(format!(
-                "{} playback exceeds 40M vertex samples",
-                family.label
-            )));
-        }
+        total = total
+            .checked_add(cage_vertices(engine, handle)?)
+            .ok_or_else(|| failed(format!("{} playback vertex samples overflow", family.label)))?;
+        total
+            .checked_mul(frames)
+            .ok_or_else(|| failed(format!("{} playback vertex samples overflow", family.label)))?;
         selection.subjects.push(Subject {
             name,
             stack: stack
@@ -1216,10 +1215,10 @@ mod tests {
         assert_eq!(selection.colliders, ["Body"]);
         assert!(selection.skipped.is_empty());
 
-        // 121 vertices over 400,000 frames is more than 40M samples.
-        let error = select(&engine, &[], CLOTH, false, 400_000).unwrap_err();
-        assert_eq!(error.code, ErrorCode::InvalidState);
-        assert_eq!(error.message, "Cloth playback exceeds 40M vertex samples");
+        // Large playback ranges are not capped; the selection still finds the cloth.
+        let large = select(&engine, &[], CLOTH, false, 400_000).unwrap();
+        assert_eq!(large.subjects.len(), 1);
+        assert_eq!(large.subjects[0].name, "Sheet");
         let error = select(&engine, &[], SOFT_BODY, false, 12).unwrap_err();
         assert_eq!(
             error.message,

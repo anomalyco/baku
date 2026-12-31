@@ -6,7 +6,7 @@ const ITERATIONS: usize = 5;
 
 pub(super) fn bytes(domain: &DomainConfig) -> u64 {
     // Two snapshots of (position, accumulated lambda) and one delta lambda.
-    u64::from(domain.liquid.whitewater.max_particles) * (2 * 16 + 4)
+    u64::from(domain.liquid.whitewater.max_particles).saturating_mul(2 * 16 + 4)
 }
 
 pub(super) struct Cellular {
@@ -36,7 +36,7 @@ impl Cellular {
             create_buffer(
                 device,
                 name,
-                u64::from(capacity) * width,
+                u64::from(capacity).saturating_mul(width),
                 wgpu::BufferUsages::STORAGE,
                 device.limits().max_buffer_size,
             )

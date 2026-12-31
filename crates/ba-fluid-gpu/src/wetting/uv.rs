@@ -55,8 +55,12 @@ impl UvBake {
     ) -> FluidResult<Self> {
         let fail =
             |why: &str| FluidError::InvalidConfig(format!("wetting.bake_uv '{collider}': {why}"));
-        if !(8..=4096).contains(&resolution) {
-            return Err(fail("resolution must be in 8..=4096"));
+        if resolution < 8
+            || u64::from(resolution) * u64::from(resolution) > u64::from(u32::MAX)
+        {
+            return Err(fail(
+                "resolution must be at least 8 and fit u32 texel addresses",
+            ));
         }
         let mut sources = session
             .obstacles()
@@ -96,8 +100,9 @@ impl UvBake {
             .ok_or_else(|| fail("no automatic skin in the domain"))?;
         let mesh = chart.mesh().unwrap();
         let size = resolution as usize;
-        let mut texels = vec![Texel::default(); size * size];
-        let mut owner = vec![u32::MAX; size * size];
+        let cells = size * size;
+        let mut texels = vec![Texel::default(); cells];
+        let mut owner = vec![u32::MAX; cells];
         for (&indices, &face) in mesh.triangles.iter().zip(&chart.source_faces) {
             // Project the clipped/refined vertices back into this particular
             // input face. Use double precision for long, narrow triangles.

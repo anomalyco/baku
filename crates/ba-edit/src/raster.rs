@@ -35,14 +35,11 @@ impl Project {
         let blobs: Vec<Blob> = self.get_page("rasters", index)?;
         let [a, b] = take.available;
         ensure!(
-            a < b
-                && b.abs_diff(a) <= 1_000_000
-                && (blobs.len() == 1 || blobs.len() == b.abs_diff(a) as usize),
+            a < b && (blobs.len() == 1 || blobs.len() == b.abs_diff(a) as usize),
             "incomplete raster page"
         );
         for blob in &blobs {
             Self::validate_locator(blob)?;
-            ensure!(blob.bytes <= 128 << 20, "raster byte limit");
         }
         Ok(blobs)
     }
@@ -54,12 +51,12 @@ impl Project {
             return Ok(());
         };
         let [a, b] = take.available;
-        ensure!(a < b && b.abs_diff(a) <= 1_000_000, "invalid raster range");
+        ensure!(a < b, "invalid raster range");
         let slots = b.abs_diff(a) as usize;
         let mut blobs = Vec::new();
         let mut pin = |hint: &str| -> Result<()> {
             let file = self.media(hint)?;
-            let data = self.read_local(&file, 128 << 20)?;
+            let data = self.read_local(&file, usize::MAX)?;
             crate::picture::raster_size(&data)?;
             blobs.push(self.ingest_bytes(&data)?);
             Ok(())

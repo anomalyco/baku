@@ -7,9 +7,6 @@ use ba_core::engine_abi::CommandError;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-/// The most frames one request may evaluate.
-pub const MAX_FRAMES: usize = 10_000;
-
 /// Blender's timeline runs from minus this frame to this frame.
 pub const FRAME_LIMIT: i64 = 1_048_574;
 
@@ -84,12 +81,6 @@ pub fn frames_param(
     }
     // Both ends are on the timeline, so neither the span nor a frame can overflow.
     let count = (end - start) / step + 1;
-    if count > MAX_FRAMES as i64 {
-        return Err(
-            validation(format!("{count} frames requested; at most {MAX_FRAMES}"))
-                .with_hint("Use a larger frame_step or a shorter range."),
-        );
-    }
     Ok(Some((0..count).map(|i| start + i * step).collect()))
 }
 
@@ -348,19 +339,8 @@ mod tests {
             Some(vec![-FRAME_LIMIT])
         );
 
-        let most = frames(&h.engine, json!({"frame_start": 1, "frame_end": 10_000})).unwrap();
-        assert_eq!((most.len(), most[0], most[9_999]), (MAX_FRAMES, 1, 10_000));
-        assert_eq!(
-            refused(&h.engine, json!({"frame_start": 1, "frame_end": 10_001})),
-            "10001 frames requested; at most 10000"
-        );
-        assert_eq!(
-            refused(
-                &h.engine,
-                json!({"frame_start": -FRAME_LIMIT, "frame_end": FRAME_LIMIT})
-            ),
-            "2097149 frames requested; at most 10000"
-        );
+        let most = frames(&h.engine, json!({"frame_start": 1, "frame_end": 10_001})).unwrap();
+        assert_eq!((most.len(), most[0], most[10_000]), (10_001, 1, 10_001));
         let whole = frames(
             &h.engine,
             json!({"frame_start": -FRAME_LIMIT, "frame_end": FRAME_LIMIT, "frame_step": 1000}),

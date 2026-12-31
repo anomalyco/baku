@@ -1737,7 +1737,7 @@ impl Replica {
                 // Keep previews inside the same revision fence, even on error.
                 let samples = task.params["samples"]
                     .as_u64()
-                    .and_then(|n| u8::try_from(n).ok())
+                    .and_then(|n| u32::try_from(n).ok())
                     .unwrap_or_default();
                 render::watch_preview_options(
                     &mut self.engine,

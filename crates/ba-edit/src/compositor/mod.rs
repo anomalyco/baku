@@ -171,20 +171,17 @@ pub struct Layer {
 
 const LAYER_MIN_SCALE: f32 = 1e-6;
 const LAYER_MAX_SCALE: f32 = 1e6;
-const MAX_LAYER_PIXELS: usize = 64 * 1024 * 1024;
-
 fn validate_layers(layers: &[Layer]) -> Result<usize> {
     let mut words = 1usize;
     for layer in layers {
         ensure!(
-            layer.size.iter().all(|n| (1..=16384).contains(n)),
+            layer.size.iter().all(|&n| n >= 1),
             "invalid layer dimensions"
         );
-        let area = layer.size[0] as usize * layer.size[1] as usize;
-        ensure!(
-            area <= MAX_LAYER_PIXELS && layer.pixels.len() == area,
-            "wrong layer raster"
-        );
+        let area = (layer.size[0] as usize)
+            .checked_mul(layer.size[1] as usize)
+            .context("too many layer pixels")?;
+        ensure!(layer.pixels.len() == area, "wrong layer raster");
         ensure!(
             layer.scale.is_finite() && (LAYER_MIN_SCALE..=LAYER_MAX_SCALE).contains(&layer.scale),
             "invalid layer scale"
@@ -198,10 +195,6 @@ fn validate_layers(layers: &[Layer]) -> Result<usize> {
             .and_then(|n| n.checked_add(area))
             .context("too many layer pixels")?;
     }
-    ensure!(
-        layers.len() <= 256 && words <= MAX_LAYER_PIXELS,
-        "too many overlay layers"
-    );
     Ok(words)
 }
 
@@ -221,9 +214,12 @@ impl Plan {
         grade.check()?;
         for size in [src, dst, [dst[0], src[1]]] {
             ensure!(
-                size.iter().all(|n| (1..=16384).contains(n)) && area(size) <= 64 * 1024 * 1024,
+                size.iter().all(|&n| n >= 1),
                 "invalid compositor dimensions"
             );
+            (size[0] as usize)
+                .checked_mul(size[1] as usize)
+                .context("invalid compositor dimensions")?;
         }
         let filter = grade.filter.unwrap_or_default();
         let mut levels = Vec::new();
@@ -401,7 +397,7 @@ impl Prepared {
                         b: &b,
                         blend,
                     },
-                    1536 << 20,
+                    u64::MAX,
                     Some(&a),
                     &layers,
                 )
@@ -442,5 +438,36 @@ impl Prepared {
             },
             &self.layers,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plans_and_layers_accept_large_dimensions_and_counts() -> Result<()> {
+        let plan = Plan::new([12000, 6000], [6000, 3000], Grade::default())?;
+        assert_eq!((plan.src, plan.dst), ([12000, 6000], [6000, 3000]));
+        let small = Layer {
+            pixels: vec![[0.; 4]; 1].into(),
+            size: [1, 1],
+            x: 0,
+            y: 0,
+            scale: 1.,
+            opacity: 1.,
+        };
+        let layers = vec![small; 300];
+        assert_eq!(validate_layers(&layers)?, 1 + 300 * 3);
+        let wide = Layer {
+            pixels: vec![[0.; 4]; 1].into(),
+            size: [20000, 1],
+            x: 0,
+            y: 0,
+            scale: 1.,
+            opacity: 1.,
+        };
+        assert!(validate_layers(&[wide]).is_err());
+        Ok(())
     }
 }

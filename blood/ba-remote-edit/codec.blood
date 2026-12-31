@@ -255,7 +255,7 @@ priv fn decode_body(op: u8, body: Vec<u8>) -> EditCall fails { RemoteEditError }
     }
     // Call::valid_edit
     if op == OP_EDIT_FRAME {
-        if !name_ok(c.shot.clone()) || !name_ok(c.take.clone()) || c.max_width > 8192u32 || c.max_height > 8192u32 || c.format > 3u8 || c.slot >= 2u8 {
+        if !name_ok(c.shot.clone()) || !name_ok(c.take.clone()) || c.format > 3u8 || c.slot >= 2u8 {
             fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame")
         }
     } else if op == OP_EDIT_APPLY {
@@ -441,21 +441,19 @@ pub fn BkuEnc.e_blob(mut e: BkuEnc, data: Vec<u8>, cap: u64) {
 }
 
 fn frame_size_ok(w: u32, h: u32, format: u8, n: u64) -> bool {
-    if w < 1u32 || w > 8192u32 || h < 1u32 || h > 8192u32 {
+    if w < 1u32 || h < 1u32 {
         return false
     }
     let pixels = w.to_u64() * h.to_u64()
-    if pixels > 16777216u64 {
-        return false
-    }
     if n < 1u64 || n > 67108864u64 {
         return false
     }
-    if format == 0u8 {
-        return pixels * 3u64 == n
-    }
-    if format == 1u8 {
-        return pixels * 4u64 == n
+    if format == 0u8 || format == 1u8 {
+        let bpp = 3u64 + format.to_u64()
+        if pixels > n / bpp {
+            return false
+        }
+        return pixels * bpp == n
     }
     format == 2u8 || format == 3u8
 }

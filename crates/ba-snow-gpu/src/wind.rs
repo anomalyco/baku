@@ -23,6 +23,11 @@ const SUBSTEPS: u32 = 2;
 const PRE_ROLL: u32 = 40;
 const PRESSURE_ITERATIONS: u32 = 32;
 const WORKGROUP: u32 = 256;
+const ROW: u32 = 65_535;
+
+fn dispatch_rows(groups: u32) -> (u32, u32) {
+    (groups.min(ROW), groups.div_ceil(ROW))
+}
 
 pub(crate) const SAMPLE: &str = r##"
 fn wn_hash(x: vec3<i32>, seed: u32) -> u32 {
@@ -485,7 +490,8 @@ impl Wind {
             |pass: &mut wgpu::ComputePass<'_>, kernel: &Kernel, group: &BindGroup, n: u32| {
                 pass.set_pipeline(&kernel.pipeline);
                 pass.set_bind_group(0, group, &[]);
-                pass.dispatch_workgroups(n, 1, 1);
+                let (gx, gy) = dispatch_rows(n);
+                pass.dispatch_workgroups(gx, gy, 1);
             };
         if !self.started {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -860,6 +866,23 @@ mod tests {
             eprintln!("frame {frame} along {along} fastest {fastest}");
             assert!((2.0..5.5).contains(&along), "frame {frame}: {along}");
             assert!(fastest < 14.0, "frame {frame}: {fastest}");
+        }
+    }
+
+    #[test]
+    fn dispatch_is_two_dimensional_past_the_device_limit() {
+        assert_eq!(dispatch_rows(0), (0, 0));
+        assert_eq!(dispatch_rows(1), (1, 1));
+        assert_eq!(dispatch_rows(ROW), (ROW, 1));
+        let groups = ROW + 1;
+        let (gx, gy) = dispatch_rows(groups);
+        assert_eq!((gx, gy), (ROW, 2));
+        assert_eq!(gx * gy, groups + ROW - 1);
+        for index in [0, ROW - 1, ROW, groups - 1] {
+            let x = index % ROW;
+            let y = index / ROW;
+            assert!(x < gx && y < gy);
+            assert_eq!(x + y * ROW, index);
         }
     }
 

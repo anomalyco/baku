@@ -5,7 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Quat, Vec3};
 use std::{
     sync::mpsc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use wgpu::{BufferUsages as Usage, util::DeviceExt};
 type V = [f32; 4];
@@ -762,10 +762,10 @@ impl Solver {
         self.device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(submitted),
-                timeout: Some(Duration::from_secs(30)),
+                timeout: None,
             })
             .map_err(|e| Error::Gpu(e.to_string()))?;
-        rx.recv_timeout(Duration::from_secs(5))
+        rx.recv()
             .map_err(|e| Error::Gpu(e.to_string()))?
             .map_err(|e| Error::Gpu(e.to_string()))?;
         let mapped = Instant::now();

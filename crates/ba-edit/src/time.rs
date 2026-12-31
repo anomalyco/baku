@@ -161,7 +161,6 @@ pub fn infer_tempo(samples: i64, beats: u32) -> Result<[u32; 2]> {
 pub fn beat_grid(start: i64, bpm: [u32; 2], beats_per_bar: u32, count: u32) -> Result<Vec<Beat>> {
     ensure!(beats_per_bar > 0, "beats_per_bar must be positive");
     ensure!(bpm[0] > 0 && bpm[1] > 0, "tempo must be positive");
-    ensure!(count <= 1_000_000, "too many beat anchors");
     let gcd = gcd(bpm[0] as i128, bpm[1] as i128) as u32;
     let bpm = [bpm[0] / gcd, bpm[1] / gcd];
     let (num, den) = (bpm[0] as i128, bpm[1] as i128);

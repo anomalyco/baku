@@ -6,10 +6,6 @@ namespace ba_daemon
 // Zero JSON, zero `std.Unsafe`. All wire-frame encoding and legacy request
 // admission go through stateless `ba_bridge.Bridge.eng_proto` calls.
 
-/// Maximum concurrent observer subscriptions and queued mailbox reads
-/// (matches `crates/ba-daemon/src/observe.rs`).
-pub const OBS_MAX_OBSERVERS: u64 = 8
-
 /// Reply channel tags sent by the Blood actor on `ObserveReq.reply_chan`.
 /// `OBS_REPLY_OK` carries the verbatim `sample_bin` from `Bridge.eng_observe`.
 /// Any non-zero tag (`OBS_REPLY_ERR`) carries a UTF-8 error message.
@@ -32,8 +28,9 @@ priv const OBS_BKU1_PREVIEW: u8 = 3
 priv const OBS_BKU1_WATCH: u8 = 4
 priv const OBS_BKU1_LIST: u8 = 5
 
-/// Socket write deadline matching `crates/ba-daemon/src/server.rs` (30s).
-priv const OBS_WRITE_TIMEOUT_MS: i32 = 30000
+// Unbounded blocking write: daemon shutdown force-shuts registered client streams,
+// waking poll via POLLERR/POLLHUP or EINTR.
+priv const OBS_WRITE_TIMEOUT_MS: i32 = -1
 priv const OBS_RECV_POLL_MS: i64 = 100
 priv const OBS_WAIT_SLICE_MS: u64 = 200
 priv const OBS_HEARTBEAT_NS: u64 = 1000000000
@@ -120,13 +117,10 @@ pub fn observe_pop() -> Option<ObserveReq> needs { Os } {
 
 /// Enqueue an observer read on the low-priority FIFO mailbox.
 /// Retains `reply_chan` and `cancel_h` for the actor and wakes the actor.
-/// Returns `false` if uninitialized, closed, or at `OBS_MAX_OBSERVERS`.
+/// Returns `false` if uninitialized or closed.
 pub fn observe_push(ctx: DaemonCtx, read_bin: [u8], reply_chan: u64, cancel_h: u64) -> bool needs { Os } {
     let ch = Os.global_get(GSLOT_OBSERVE_HANDLE)
     if ch == 0u64 {
-        return false
-    }
-    if Os.chan_len(ch) >= OBS_MAX_OBSERVERS {
         return false
     }
     if reply_chan != 0u64 {
@@ -185,8 +179,8 @@ fn obs_encode_pack_args_opt(
     BinWriter.into_vec(move w)
 }
 
-/// Enqueue a fire-and-forget `ReleaseCursor` (kind = 4) without being dropped
-/// by `OBS_MAX_OBSERVERS` so persistent watch cursors never leak.
+/// Enqueue a fire-and-forget `ReleaseCursor` (kind = 4) so persistent watch
+/// cursors never leak.
 priv fn obs_push_release_cursor(ctx: DaemonCtx, cursor_id: u64) needs { Os } {
     let ch = Os.global_get(GSLOT_OBSERVE_HANDLE)
     if ch == 0u64 {
@@ -465,7 +459,7 @@ priv fn obs_loop_inner(
             if ctx_is_stopping(ctx) || ctx_is_shutdown(ctx) {
                 return .None
             }
-            return .Some("too many observers")
+            return .Some("observer mailbox unavailable")
         }
         cursor_submitted = true
 
@@ -547,11 +541,7 @@ priv fn obs_run(
     read_bin: [u8],
     interval_ms: u64,
 ) -> Option<str> needs { Os, ba_bridge.Bridge, std.sys.Random, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
-    let prev = Os.atomic_add(ctx.subscriptions, 1u64)
-    if prev >= OBS_MAX_OBSERVERS {
-        let _ = Os.atomic_sub(ctx.subscriptions, 1u64)
-        return .Some("too many observers")
-    }
+    let _ = Os.atomic_add(ctx.subscriptions, 1u64)
 
     let is_ui_sub = interval_ms > 0u64
     if is_ui_sub {

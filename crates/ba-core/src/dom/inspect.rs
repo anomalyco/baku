@@ -11,7 +11,6 @@ use ba_scene_graph::Snapshot;
 use serde_json::{Map, Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-const MAX_LIST: usize = 4096;
 const COLLECTION_HIDE_RENDER: i64 = 1 << 3;
 
 fn jd(v: f64) -> Json {
@@ -68,12 +67,21 @@ fn idprop_type(v: Value<'_>) -> i64 {
 }
 
 fn idprop_array_json(prop: Value<'_>, subtype: i64) -> Option<Vec<Json>> {
-    let len = usize::try_from(prop.int("len")).ok()?.min(1_000_000);
+    let len = usize::try_from(prop.int("len")).ok()?;
     if len == 0 {
         return Some(Vec::new());
     }
     let data = prop.data("data.pointer")?;
     let endian = prop.header().endian;
+    let elem_bytes = match subtype {
+        1 | 2 => 4,
+        8 => 8,
+        10 => 1,
+        _ => return None,
+    };
+    if data.len() / elem_bytes < len {
+        return None;
+    }
     let mut out = Vec::with_capacity(len);
     match subtype {
         1 => {
@@ -317,7 +325,6 @@ fn id_property_group<'a>(id: Value<'a>) -> Option<Value<'a>> {
 fn idprop_members<'a>(group: Value<'a>) -> Vec<Value<'a>> {
     group
         .list("data.group")
-        .take(MAX_LIST)
         .filter(|p| p.ty() == "IDProperty")
         .collect()
 }
@@ -372,7 +379,7 @@ fn scene_members(file: &Blend<'_>, scene: Value<'_>) -> Option<HashSet<u64>> {
     let mut out = HashSet::new();
     if scene.field("master_collection").is_none() {
         scene.field("base")?;
-        for base in scene.list("base").take(MAX_LIST) {
+        for base in scene.list("base") {
             let old = base.ptr("object");
             if old != 0 {
                 out.insert(old);
@@ -391,13 +398,13 @@ fn scene_members(file: &Blend<'_>, scene: Value<'_>) -> Option<HashSet<u64>> {
         if collection.ty() != "Collection" {
             return None;
         }
-        for link in collection.list("gobject").take(MAX_LIST) {
+        for link in collection.list("gobject") {
             let old = link.ptr("ob");
             if old != 0 {
                 out.insert(old);
             }
         }
-        for child in collection.list("children").take(MAX_LIST) {
+        for child in collection.list("children") {
             if let Some(child) = child
                 .follow("collection")
                 .or_else(|| file.get(child.ptr("collection")))
@@ -651,7 +658,7 @@ fn driver_target_id_type(idtype: i64) -> &'static str {
 
 fn driver_variables_json(driver: Value<'_>) -> Vec<Json> {
     let mut out = Vec::new();
-    for var in driver.list("variables").take(MAX_LIST) {
+    for var in driver.list("variables") {
         if var.ty() != "DriverVar" {
             continue;
         }
@@ -732,7 +739,7 @@ fn drivers_json(_file: &Blend<'_>, id: Option<Value<'_>>, source: &str) -> Vec<J
     let code = full_name.get(..2).unwrap_or("");
     let collection = id_collection_name(code);
     let mut out = Vec::new();
-    for (index, curve) in adt.list("drivers").take(MAX_LIST).enumerate() {
+    for (index, curve) in adt.list("drivers").enumerate() {
         if curve.ty() != "FCurve" {
             continue;
         }
@@ -771,7 +778,6 @@ fn driver_count(raw: Option<Value<'_>>) -> Option<usize> {
     Some(
         adt.list("drivers")
             .filter(|c| c.ty() == "FCurve")
-            .take(MAX_LIST)
             .count(),
     )
 }
@@ -1135,7 +1141,7 @@ fn push_scene_collection(
         parent.map(Json::String).unwrap_or(Json::Null),
     );
     let mut objects = Vec::new();
-    for link in col.list("gobject").take(MAX_LIST) {
+    for link in col.list("gobject") {
         if !matches!(link.ty(), "CollectionObject" | "GroupObject") {
             continue;
         }
@@ -1162,7 +1168,7 @@ fn scene_full_collections(file: &Blend<'_>, scene: Value<'_>) -> Json {
         .filter(|c| c.ty() == "Collection");
     let master_old = master.map(|m| m.old());
     if let Some(master) = master {
-        for child in master.list("children").take(MAX_LIST) {
+        for child in master.list("children") {
             let old = child.ptr("collection");
             if old != 0 {
                 parent_of.insert(old, "Scene Collection".to_owned());
@@ -1171,7 +1177,7 @@ fn scene_full_collections(file: &Blend<'_>, scene: Value<'_>) -> Json {
     }
     for col in &colls {
         let cname = col.id_name().to_owned();
-        for child in col.list("children").take(MAX_LIST) {
+        for child in col.list("children") {
             let old = child.ptr("collection");
             if old != 0 {
                 parent_of.insert(old, cname.clone());
@@ -1257,7 +1263,7 @@ fn scene_full_value(engine: &NativeEngine, include_bounds: bool) -> Result<Json>
 }
 
 fn collection_has_object(collection: Value<'_>, object_old: u64) -> bool {
-    for link in collection.list("gobject").take(MAX_LIST) {
+    for link in collection.list("gobject") {
         if matches!(link.ty(), "CollectionObject" | "GroupObject") && link.ptr("ob") == object_old {
             return true;
         }
@@ -1711,7 +1717,7 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
         .follow("master_collection")
         .filter(|c| c.ty() == "Collection")
     {
-        for child in master.list("children").take(MAX_LIST) {
+        for child in master.list("children") {
             let old = child.ptr("collection");
             if old != 0 {
                 parent_of.insert(old, "Scene Collection".to_owned());
@@ -1720,7 +1726,7 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
     }
     for col in &colls {
         let cname = col.id_name().to_owned();
-        for child in col.list("children").take(MAX_LIST) {
+        for child in col.list("children") {
             let old = child.ptr("collection");
             if old != 0 {
                 parent_of.insert(old, cname.clone());
@@ -1749,7 +1755,7 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
         }
         let mut by_type: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut n = 0i64;
-        for link in col.list("gobject").take(MAX_LIST) {
+        for link in col.list("gobject") {
             if !matches!(link.ty(), "CollectionObject" | "GroupObject") {
                 continue;
             }
@@ -1774,7 +1780,7 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
             })
             .collect();
         cd.insert("names".into(), Json::Object(names));
-        for child in col.list("children").take(MAX_LIST) {
+        for child in col.list("children") {
             if let Some(child_col) = child
                 .follow("collection")
                 .filter(|c| c.ty() == "Collection")
@@ -1876,7 +1882,7 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
         let mut controls = Vec::new();
         let mut bone_count = 0i64;
         if let Some(pose) = pose {
-            for channel in pose.list("chanbase").take(MAX_LIST) {
+            for channel in pose.list("chanbase") {
                 if channel.ty() != "bPoseChannel" {
                     continue;
                 }

@@ -471,7 +471,6 @@ fn solve(
         let pins = pins(engine, subject, rest.len())?;
         settings.budget_mb = settings
             .budget_mb
-            .min(2048)
             .saturating_sub(bytes.div_ceil(1 << 20) as u32);
         let mut solver =
             SoftSolver::new(cage, &rest, &pins, material, settings, &positions, &faces)

@@ -2,7 +2,6 @@ use super::*;
 use anyhow::Context;
 use std::{
     sync::{Mutex, OnceLock, mpsc},
-    time::Duration,
 };
 use wgpu::{Buffer, BufferUsages as Usage, ComputePipeline, util::DeviceExt};
 
@@ -148,9 +147,9 @@ impl Gpu {
         });
         self.device.poll(wgpu::PollType::Wait {
             submission_index: Some(submitted),
-            timeout: Some(Duration::from_secs(120)),
+            timeout: None,
         })?;
-        rx.recv_timeout(Duration::from_secs(5))??;
+        rx.recv()??;
         let start = Instant::now();
         let mapped = slice.get_mapped_range()?;
         out.extend_from_slice(bytemuck::cast_slice(&mapped[..bytes as usize]));

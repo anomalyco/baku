@@ -183,9 +183,8 @@ pub fn Call.valid_edit(c: Call) -> bool {
         .None => {},
     }
     match c {
-        .EditFrame { shot, take, max_width, max_height, format, slot, .. } => {
+        .EditFrame { shot, take, format, slot, .. } => {
             be_name(shot) && be_name(take)
-                && max_width <= 8192u32 && max_height <= 8192u32
                 && format <= 3u8 && slot < 2u8
         },
         .EditApply { client_op_id, op, .. } => {
@@ -204,17 +203,18 @@ pub fn Call.valid_edit(c: Call) -> bool {
 
 pub fn be_frame_size(w: u32, h: u32, format: u8, n: u64) -> bool {
     let pixels = w.to_u64() * h.to_u64()
-    if !(w >= 1u32 && w <= 8192u32 && h >= 1u32 && h <= 8192u32) {
-        return false
-    }
-    if pixels > 16777216u64 {
+    if !(w >= 1u32 && h >= 1u32) {
         return false
     }
     if n < 1u64 || n > 67108864u64 {
         return false
     }
     if format == 0u8 || format == 1u8 {
-        return pixels * (3u64 + format.to_u64()) == n
+        let bpp = 3u64 + format.to_u64()
+        if pixels > n / bpp {
+            return false
+        }
+        return pixels * bpp == n
     }
     if format == 2u8 || format == 3u8 {
         return true

@@ -2005,8 +2005,7 @@ pub(crate) fn encode_snapshot(snapshot: &Snapshot) -> Result<(Vec<u8>, Vec<u8>)>
         total = total
             .checked_add(bytes.len())
             .and_then(|value| value.checked_add(padding))
-            .filter(|&value| value as u64 <= ba_scene_graph::wire::MAX_BYTES)
-            .context("BSG1 arena exceeds the format limit")?;
+            .context("BSG1 arena size overflow")?;
         parts.push(Part {
             bytes,
             start,

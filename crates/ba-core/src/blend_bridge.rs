@@ -4200,7 +4200,7 @@ pub fn evaluate_polygon_mesh_at(
     }
     let slots: Vec<Id> = vec![[0u8; 16]; owner.material_slots.len().max(1)];
     let nodes = eval::NodesContext::new(&objects, &skins, &worlds, &poses).with_base_dir(dir);
-    let mut remaining = 64_000_000usize;
+    let mut remaining = usize::MAX;
     let mut eval_cage = None;
     let mut warnings = Vec::new();
     let _ = eval::lower_in_with_cage_warnings(

@@ -10,8 +10,6 @@ namespace ba_supervisor
 // `sessions/logical/<id>/`.
 
 pub const PENDING_TTL_SECS: u64 = 600
-pub const PENDING_MAX: u64 = 128
-pub const MAX_RESET_PARAMS_BYTES: u64 = 65536
 
 priv fn log_exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
@@ -177,10 +175,6 @@ priv fn log_validate_reset(params: std.json.Value) -> Result<(), str> {
     if ba_protocol.json_obj_get(params.clone(), "session") is .Some(_) {
         return .Err("reset params must not carry a session name; the supervisor allocates it")
     }
-    let bytes = ba_protocol.json_encode_sorted(params)
-    if bytes.len() > MAX_RESET_PARAMS_BYTES {
-        return .Err("reset params are larger than ${MAX_RESET_PARAMS_BYTES} bytes")
-    }
     .Ok(())
 }
 
@@ -326,18 +320,6 @@ priv fn log_allocate(root: str) -> Result<str, str> needs { SupOs, std.sys.Fs } 
     }
 }
 
-priv fn log_count_pending(root: str) -> Result<u64, str> needs { std.sys.Fs } {
-    let dir = log_pending_dir(root)
-    let entries = log_list_dir(dir)?
-    let count: u64 = 0
-    for entry in entries {
-        if entry.name.ends_with(".json") {
-            count = count + 1
-        }
-    }
-    .Ok(count)
-}
-
 pub fn logical_pending(root: str, id: str) -> Result<Option<std.json.Value>, str> needs { SupOs, std.sys.Fs, std.sys.Clock } {
     match log_validate_id(id) {
         .Ok(_) => {}
@@ -459,9 +441,6 @@ pub fn logical_reserve(root: str, reset: Option<std.json.Value>) -> Result<str, 
     defer { file_lock_release(move guard) }
     let now = now_secs()
     log_gc_pending(root, now)?
-    if reset is .Some(_) && log_count_pending(root)? >= PENDING_MAX {
-        return .Err("too many pending resets (${PENDING_MAX}); materialize or clear one first")
-    }
     let id = log_allocate(root)?
     if reset is .Some(params) {
         let o = std.json.object()

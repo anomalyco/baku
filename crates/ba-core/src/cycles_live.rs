@@ -1520,21 +1520,14 @@ impl StagedInput {
     ) -> Result<Self> {
         let snapshot = render_view_with_cache(snapshot, strip_profile_v2, finite_uv_cache)?;
         let descriptor = snapshot.descriptor();
-        let max_descriptor = ba_scene_graph::wire::HEADER
-            .checked_add(
-                ba_scene_graph::wire::ENTRY
-                    .checked_mul(ba_scene_graph::wire::MAX_ENTRIES)
-                    .ok_or_else(|| anyhow!("snapshot descriptor limit overflow"))?,
-            )
-            .ok_or_else(|| anyhow!("snapshot descriptor limit overflow"))?;
-        if descriptor.len() < ba_scene_graph::wire::HEADER || descriptor.len() > max_descriptor {
+        if descriptor.len() < ba_scene_graph::wire::HEADER {
             bail!(
                 "snapshot descriptor length {} out of range",
                 descriptor.len()
             );
         }
         let slabs = snapshot.slabs().len();
-        if slabs == 0 || slabs > ba_scene_graph::wire::MAX_ENTRIES {
+        if slabs == 0 {
             bail!("snapshot slab count {slabs} out of range");
         }
         let mut arena_len = 0u64;
@@ -1550,8 +1543,7 @@ impl StagedInput {
             };
             arena_len = arena_len
                 .checked_add(rounded)
-                .filter(|&total| total <= ba_scene_graph::wire::MAX_BYTES)
-                .ok_or_else(|| anyhow!("snapshot arena exceeds worker limit"))?;
+                .ok_or_else(|| anyhow!("snapshot arena size overflow"))?;
         }
         let dir = tempfile::Builder::new()
             .prefix("ba-cycles-live-")
@@ -2833,13 +2825,16 @@ impl LiveRenderer {
         }
     }
 
+    /// Wait for the next live frame with no wall-clock deadline.
+    pub fn recv(&self) -> Result<LiveFrame> {
+        self.recv_until(None)
+    }
+
     pub fn recv_timeout(&self, timeout: Duration) -> Result<LiveFrame> {
-        let start = Instant::now();
-        let deadline = start.checked_add(timeout).unwrap_or_else(|| {
-            start
-                .checked_add(Duration::from_secs(31_536_000))
-                .unwrap_or(start)
-        });
+        self.recv_until(Instant::now().checked_add(timeout))
+    }
+
+    fn recv_until(&self, deadline: Option<Instant>) -> Result<LiveFrame> {
         loop {
             let head = self
                 .store
@@ -2880,27 +2875,25 @@ impl LiveRenderer {
             if let Some(reason) = &state.closed {
                 return Err(anyhow!("live Cycles renderer stopped: {reason}"));
             }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(anyhow!("timed out waiting for live frame"));
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            let (guard, _) = self
-                .shared
-                .ready
-                .wait_timeout(state, remaining)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let guard = wait_ready(&self.shared, state, deadline)?;
             drop(guard);
         }
     }
 
+    /// Wait for a specific request's frame with no wall-clock deadline.
+    pub fn recv_request(&self, request_id: u64) -> Result<LiveFrame> {
+        self.recv_request_until(request_id, None)
+    }
+
     pub fn recv_request_timeout(&self, request_id: u64, timeout: Duration) -> Result<LiveFrame> {
-        let start = Instant::now();
-        let deadline = start.checked_add(timeout).unwrap_or_else(|| {
-            start
-                .checked_add(Duration::from_secs(31_536_000))
-                .unwrap_or(start)
-        });
+        self.recv_request_until(request_id, Instant::now().checked_add(timeout))
+    }
+
+    fn recv_request_until(
+        &self,
+        request_id: u64,
+        deadline: Option<Instant>,
+    ) -> Result<LiveFrame> {
         loop {
             let mut state = self.shared.lock();
             if self.shared.stopped.load(Ordering::Acquire) {
@@ -2936,18 +2929,34 @@ impl LiveRenderer {
             if let Some(reason) = &state.closed {
                 return Err(anyhow!("live Cycles renderer stopped: {reason}"));
             }
+            let guard = wait_ready(&self.shared, state, deadline)?;
+            drop(guard);
+        }
+    }
+}
+
+fn wait_ready<'a>(
+    shared: &Shared,
+    state: std::sync::MutexGuard<'a, SharedState>,
+    deadline: Option<Instant>,
+) -> Result<std::sync::MutexGuard<'a, SharedState>> {
+    match deadline {
+        Some(deadline) => {
             let now = Instant::now();
             if now >= deadline {
                 return Err(anyhow!("timed out waiting for live frame"));
             }
             let remaining = deadline.saturating_duration_since(now);
-            let (guard, _) = self
-                .shared
+            Ok(shared
                 .ready
                 .wait_timeout(state, remaining)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            drop(guard);
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0)
         }
+        None => Ok(shared
+            .ready
+            .wait(state)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)),
     }
 }
 
@@ -3099,7 +3108,7 @@ impl StudioRenderer {
         }
         let (store, renderer) = self.current.as_mut().context("missing render session")?;
         let revision = store.head().revision();
-        let result = renderer.recv_timeout(Duration::from_secs(3600));
+        let result = renderer.recv();
         if result.is_err() {
             self.current = None;
             self.animated = None;
@@ -3509,6 +3518,32 @@ else:
         })?;
         let frame = renderer.recv_timeout(Duration::from_secs(5))?;
         assert_eq!((frame.revision, frame.samples_done), (1, 4));
+        Ok(())
+    }
+
+    #[test]
+    fn recv_and_recv_request_deliver_frames_and_wake_on_stop() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let body = format!(
+            "{EMIT}
+seq = 0
+for line in sys.stdin:
+    req = json.loads(line)
+    seq += 1
+    emit(req[\"revision\"], req[\"width\"], req[\"height\"], req[\"progressive_samples\"][0], seq, False)
+"
+        );
+        let worker = script(temp.path(), &body)?;
+        let store = store();
+        let renderer = LiveRenderer::start(&store, LiveConfig::new(worker, 4, 4, vec![1]))?;
+        let first = renderer.recv()?;
+        assert_eq!(first.revision, 0);
+        let request_id = renderer.submit_render(store.head(), 4, 4, vec![1], false)?;
+        let requested = renderer.recv_request(request_id)?;
+        assert_eq!(requested.revision, 0);
+        assert_eq!(requested.samples_done, 1);
+        renderer.stop();
+        assert!(renderer.recv().is_err());
         Ok(())
     }
 }

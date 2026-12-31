@@ -1228,17 +1228,26 @@ impl EngineBox {
     }
 
     fn selftest(&mut self, steps: i32, step_ms: u64) -> Result<Value, CommandError> {
+        const CANCEL_SLICE: Duration = Duration::from_millis(50);
         let total = steps.max(1);
-        let step_sleep = Duration::from_millis(step_ms.min(2000));
+        let step_sleep = Duration::from_millis(step_ms);
         let started = Instant::now();
         for step in 1..=total {
-            if cmd_jobs::is_cancelled() {
-                return Err(CommandError::new(
-                    ErrorCode::JobCancelled,
-                    "daemon.selftest cancelled",
-                ));
+            let mut remaining = step_sleep;
+            loop {
+                if cmd_jobs::is_cancelled() {
+                    return Err(CommandError::new(
+                        ErrorCode::JobCancelled,
+                        "daemon.selftest cancelled",
+                    ));
+                }
+                if remaining.is_zero() {
+                    break;
+                }
+                let slice = remaining.min(CANCEL_SLICE);
+                std::thread::sleep(slice);
+                remaining = remaining.saturating_sub(slice);
             }
-            std::thread::sleep(step_sleep);
             if let Some(scope) = cmd_jobs::current_scope() {
                 scope.record_frame_stage(step, step, total, step as f32 / total as f32, "step");
             }
@@ -1878,16 +1887,18 @@ pub unsafe fn eng_exec_job(
             cmd_jobs::with_external_cancel_ptr(cancel_ptr as usize, || {
                 cmd_jobs::with_job_scope(Arc::clone(&scope), || {
                     if cmd == "daemon.selftest" {
-                        let steps = params
-                            .get("steps")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(20)
-                            .clamp(1, 5000) as i32;
+                        let steps = i32::try_from(
+                            params
+                                .get("steps")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(20)
+                                .max(1),
+                        )
+                        .unwrap_or(i32::MAX);
                         let step_ms = params
                             .get("step_ms")
                             .and_then(Value::as_u64)
-                            .unwrap_or(25)
-                            .min(2000);
+                            .unwrap_or(25);
                         eng.selftest(steps, step_ms)
                     } else {
                         let mut req = Request::new(&cmd, params.clone());
@@ -3103,7 +3114,7 @@ pub unsafe fn eng_observe(
                     let png = if eng.engine.gpu_enabled() && !render_executor::enabled() {
                         let samples = params["samples"]
                             .as_u64()
-                            .and_then(|n| u8::try_from(n).ok())
+                            .and_then(|n| u32::try_from(n).ok())
                             .unwrap_or_default();
                         handlers::render::watch_preview_options(
                             &mut eng.engine,

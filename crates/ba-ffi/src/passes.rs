@@ -314,7 +314,7 @@ pub(super) fn apply_glare_rgba8(img: &mut image::RgbaImage, cfg: BaGlareConfig) 
             }
         }
     }
-    let radius = (cfg.size as usize).clamp(1, 64);
+    let radius = (cfg.size as usize).max(1);
     let sigma = (radius as f32 * 0.45).max(0.5);
     let mut kernel = Vec::with_capacity(radius * 2 + 1);
     let mut ksum = 0.0f32;
@@ -1298,6 +1298,35 @@ pub unsafe extern "C" fn ba_scene_bake_selected(
         baked.write(&[path]).map_err(engine)?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod glare_tests {
+    use super::*;
+
+    fn config(size: u32) -> BaGlareConfig {
+        BaGlareConfig {
+            enabled: 1,
+            threshold: 0.0,
+            mix: 1.0,
+            size,
+            intensity: 1.0,
+            tint: [1.0, 1.0, 1.0],
+        }
+    }
+
+    #[test]
+    fn glare_size_above_64_is_not_clamped() {
+        let mut source = image::RgbaImage::from_pixel(200, 1, image::Rgba([0, 0, 0, 255]));
+        source.put_pixel(100, 0, image::Rgba([255, 255, 255, 255]));
+        let mut wide = source.clone();
+        apply_glare_rgba8(&mut wide, config(80));
+        let mut capped = source.clone();
+        apply_glare_rgba8(&mut capped, config(64));
+        assert_ne!(wide, capped);
+        assert_ne!(wide, source);
+        assert!(wide.pixels().skip(1).any(|p| p[0] > 0));
+    }
 }
 
 #[cfg(test)]

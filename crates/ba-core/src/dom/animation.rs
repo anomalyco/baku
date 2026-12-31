@@ -1705,7 +1705,7 @@ impl NativeEngine {
         index: i32,
         frame: Option<f64>,
     ) -> Result<()> {
-        if path.is_empty() || path.contains('\0') || path.len() > 4096 {
+        if path.is_empty() || path.contains('\0') {
             return Err(ShimError::value("invalid animation data path"));
         }
         self.writable(h)?;
@@ -1733,7 +1733,7 @@ impl NativeEngine {
         path: &str,
         keys: &[(f64, Vec<f32>)],
     ) -> Result<()> {
-        if path.is_empty() || path.contains('\0') || path.len() > 4096 {
+        if path.is_empty() || path.contains('\0') {
             return Err(ShimError::value("invalid animation data path"));
         }
         self.writable(h)?;
@@ -1844,7 +1844,7 @@ impl NativeEngine {
             if keys.is_empty() {
                 continue;
             }
-            if path.is_empty() || path.contains('\0') || path.len() > 4096 {
+            if path.is_empty() || path.contains('\0') {
                 return Err(ShimError::value("invalid animation data path"));
             }
             if has_drivers {
@@ -1966,7 +1966,7 @@ impl NativeEngine {
         let first_owner = self.animation_owner(h, &channels[0].0)?;
         let mut prepared = Vec::with_capacity(channels.len());
         for (path, values) in channels {
-            if path.is_empty() || path.contains('\0') || path.len() > 4096 {
+            if path.is_empty() || path.contains('\0') {
                 return Err(ShimError::value("invalid animation data path"));
             }
             if values.is_empty() || values.iter().any(|v| !v.is_finite()) {
@@ -1993,7 +1993,7 @@ impl NativeEngine {
         index: i32,
         frame: Option<f64>,
     ) -> Result<bool> {
-        if path.is_empty() || path.contains('\0') || path.len() > 4096 {
+        if path.is_empty() || path.contains('\0') {
             return Err(ShimError::value("invalid animation data path"));
         }
         if index < -1 {
@@ -2092,7 +2092,7 @@ impl NativeEngine {
         self.writable(object)?;
         let mut prepared: Vec<(String, Vec<Vec<(f32, f32)>>)> = Vec::new();
         for (path, keys) in channels {
-            if path.is_empty() || path.contains('\0') || path.len() > 4096 {
+            if path.is_empty() || path.contains('\0') {
                 return Err(ShimError::value("invalid animation data path"));
             }
             if keys.is_empty() {
@@ -2314,7 +2314,7 @@ impl NativeEngine {
         if self.value(action)?.ty() != "bAction" {
             return Err(ShimError::invalid("expected an Action"));
         }
-        if path.is_empty() || path.contains('\0') || path.len() > 4096 {
+        if path.is_empty() || path.contains('\0') {
             return Err(ShimError::value("invalid animation data path"));
         }
         let array_index = index.max(0);

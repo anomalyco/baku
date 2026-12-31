@@ -2,7 +2,6 @@ namespace ba_supervisor
 
 pub const LINE_PREFIX: str = "[ba-daemon] boot: "
 pub const LOG_TAIL_BYTES: u64 = 4000u64
-pub const RESIDENCY_PARK_WAIT_MS: u64 = 120000u64
 
 pub fn socket_bind_denied_hint() -> str needs { SupOs } {
     if sos_is_windows() {
@@ -67,7 +66,7 @@ pub fn stage_parse(name: str) -> Option<Stage> {
 
 pub fn stage_stall_budget_ms(stage: Stage, stall_ms: u64) -> u64 {
     match stage {
-        .Residency => RESIDENCY_PARK_WAIT_MS + stall_ms
+        .Residency => std.u64.MAX
         _ => stall_ms
     }
 }
@@ -250,7 +249,7 @@ pub fn boot_wait_ready(pid: u32, log_path: str, log_start: u64, stall_ms: u64, r
             progressed = sos_mono_ms()
         } else {
             let budget = stage_stall_budget_ms(blog.stage, stall_ms)
-            if sos_mono_ms() - progressed >= budget {
+            if budget != std.u64.MAX && sos_mono_ms() - progressed >= budget {
                 let _ = sos_proc_signal(pid, 0u64, false)
                 let until = sos_mono_ms() + 250u64
                 let reaped = false

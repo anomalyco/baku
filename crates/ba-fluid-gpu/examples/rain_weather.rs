@@ -13,7 +13,7 @@ use ba_fluid_gpu::{
 use serde_json::json;
 use std::{
     error::Error,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use wgpu::{BufferUsages, PollType};
 
@@ -69,7 +69,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let drain = || {
         ctx.device.poll(PollType::Wait {
             submission_index: None,
-            timeout: Some(Duration::from_secs(30)),
+            timeout: None,
         })
     };
     let mut gpu = Vec::with_capacity(STEPS);

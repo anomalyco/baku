@@ -1,5 +1,5 @@
 use super::{Bvh, Lighting, Mesh, delight, mesh::Face, pyramid::Blend};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use glam::{Vec2, Vec3, Vec4};
 use image::{GrayImage, RgbaImage};
 use rayon::prelude::*;
@@ -39,14 +39,9 @@ impl View {
         mesh: &Mesh,
         lighting: Option<Lighting>,
         read: &super::Reader<'_>,
-        remaining: &mut u64,
     ) -> Result<Self> {
         let path = dir.join(&c.image);
         let bytes = read(&path)?;
-        let (w, h) = super::dimensions(&bytes).with_context(|| path.display().to_string())?;
-        *remaining = remaining
-            .checked_sub(w as u64 * h as u64 * 8)
-            .context("aggregate photo and depth buffers exceed 512 MiB")?;
         let mut img = super::decode(&bytes)?;
         drop(bytes);
 
@@ -408,8 +403,8 @@ pub fn project_with(
     read: &super::Reader<'_>,
 ) -> Result<Projection> {
     ensure!(
-        (512..=4096).contains(&size) && gutter <= 16,
-        "size must be 512..4096, gutter 0..16"
+        size >= 1 && u64::from(size).pow(2) <= (isize::MAX as u64) / 16,
+        "invalid atlas dimensions"
     );
     let mask = mask
         .map(|p| decode_mask(&read(p)?, (size, size)))
@@ -421,10 +416,9 @@ pub fn project_with(
     let cameras: Vec<Camera> = serde_json::from_slice(&read(manifest)?)?;
     ensure!(!cameras.is_empty(), "empty view list");
     let dir = manifest.parent().unwrap_or(Path::new("."));
-    let mut remaining = 512 * 1024 * 1024;
     let views = cameras
         .into_iter()
-        .map(|c| View::open(c, dir, mesh, lighting, read, &mut remaining))
+        .map(|c| View::open(c, dir, mesh, lighting, read))
         .collect::<Result<Vec<_>>>()?;
     bake_views(mesh, size, mask, gutter, views)
 }

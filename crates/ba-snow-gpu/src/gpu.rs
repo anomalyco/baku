@@ -153,7 +153,7 @@ pub(crate) struct Staging(Option<Buffer>);
 pub(crate) fn poll_wait(ctx: &GpuContext) {
     let _ = ctx.device.poll(wgpu::PollType::Wait {
         submission_index: None,
-        timeout: Some(std::time::Duration::from_secs(60)),
+        timeout: None,
     });
 }
 
@@ -243,7 +243,7 @@ impl Staging {
         ctx.device
             .poll(wgpu::PollType::Wait {
                 submission_index: None,
-                timeout: Some(std::time::Duration::from_secs(60)),
+                timeout: None,
             })
             .map_err(|e| gpu_error(&format!("snow read-back: {e}")))?;
         receive

@@ -4,9 +4,6 @@ namespace ba_remote_edit
 // retains only its latest job, never a request queue.
 
 pub const BUILD_REVOKED: str = "build access revoked"
-pub const BUILD_MAX_CANVAS_PIXELS: u64 = 8847360u64
-pub const BUILD_MAX_FRAMES: u32 = 60000u32
-pub const BUILD_MAX_SAMPLES: u64 = 28800000u64
 
 pub struct Builds {
     pub job: Option<EditJob>,
@@ -41,21 +38,10 @@ pub fn preflight_timeline(t: Timeline, revision: u64, allowed: bool) -> ()  fail
     if t.revision != revision {
         fail edit_error("REV_CONFLICT: stale build revision")
     }
-    if timeline_end(t.clone()) == 0u32 {
+    if t.canvas_w == 0u32 || t.canvas_h == 0u32 || timeline_end(t.clone()) == 0u32 {
         fail edit_error("empty cut")
     }
-    let w = t.canvas_w.to_u64()
-    let h = t.canvas_h.to_u64()
-    let area = w * h
-    if area > BUILD_MAX_CANVAS_PIXELS
-        || timeline_end(t.clone()) > BUILD_MAX_FRAMES
-    {
-        fail edit_error("cut exceeds remote build limits")
-    }
-    let samples = timeline_samples(t.clone())?.to_u64()
-    if samples > BUILD_MAX_SAMPLES {
-        fail edit_error("cut exceeds remote build limits")
-    }
+    let _ = timeline_samples(t.clone())?
     for clip in t.clips {
         let shot_opt = t.shots.get_cloned(clip.shot.clone())
         let shot = match shot_opt {

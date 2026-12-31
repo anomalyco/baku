@@ -373,7 +373,7 @@ pub struct Wardrobe {
     /// Frames to come to rest before frame 0.
     pub settle: u32 = 0u32
     pub last_frame: u32 = 24u32
-    /// GPU read-back timeout in ms (0 = default 30 s, 4294967295 = no deadline).
+    /// GPU read-back timeout in ms (0 = no deadline (default), 4294967295 = no deadline).
     pub timeout_ms: u32 = 0u32
     /// Folder that keeps solved frames.
     pub cache: str = ""

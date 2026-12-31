@@ -16,7 +16,6 @@ use ba_scene_graph::{
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 /// `MAX_CLOSURE` in Cycles' `kernel/types.h`.
 const MAX_CLOSURE: u32 = 64;
@@ -27,7 +26,6 @@ const SVM_STACK_SIZE: u64 = 255;
 const NODE_TEMPORARIES: u64 = 48;
 /// Suspects named when the culprit cannot be told apart.
 const SUSPECTS: usize = 3;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
 const CLOSURE_FIX: &str = "Fix: mix base color, roughness, and normal inputs before a single Principled BSDF instead of chaining Mix Shader / Add Shader across multiple Principled BSDF nodes.";
 const STACK_FIX: &str = "Fix: simplify or share intermediate texture/math nodes so fewer values stay live at once (keep per-material live values under 255).";
@@ -702,23 +700,11 @@ fn compile(worker: &Path, snapshot: &Snapshot, shaders: &[&Shader]) -> Result<No
         .stderr(std::fs::File::create(&log)?)
         .spawn()
         .with_context(|| format!("starting {}", worker.display()))?;
-    let deadline = Instant::now() + PROBE_TIMEOUT;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break Some(status);
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
+    let status = child.wait()?;
     let text = String::from_utf8_lossy(&std::fs::read(&log)?).into_owned();
     let mut notices = Notices::default();
     notices.read(&text);
-    if notices.is_empty() && !status.is_some_and(|s| s.success()) {
-        let status = status.map_or_else(|| "timed out".to_owned(), |s| s.to_string());
+    if notices.is_empty() && !status.success() {
         bail!("Cycles worker {status}: {}", text.trim());
     }
     Ok(notices)

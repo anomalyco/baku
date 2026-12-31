@@ -307,7 +307,6 @@ pub fn parse_usd_stage(data: &[u8]) -> std::result::Result<UsdStage, String> {
     } else if data.starts_with(b"#usda")
         || data
             .iter()
-            .take(64)
             .position(|&b| !b.is_ascii_whitespace())
             .is_some_and(|i| data[i..].starts_with(b"#usda"))
     {
@@ -3076,6 +3075,14 @@ def Xform "root"
             f2.generic_attributes[0].values,
             AttributeValues::Float(vec![0.9, 0.9, 0.9, 0.9])
         );
+    }
+
+    #[test]
+    fn usda_header_detection_skips_arbitrarily_long_leading_whitespace() {
+        let padded = format!("{}{}", " ".repeat(256), TOPOLOGY_CHANGING_USDA);
+        let frame = read_usd_mesh(padded.as_bytes(), "/root/Sim", 1.0, true, 1.0)
+            .expect("padded USDA");
+        assert_eq!(frame.mesh.positions.len(), 3);
     }
 
 

@@ -109,7 +109,7 @@ impl Chart {
     }
 
     pub(crate) fn cells(&self) -> usize {
-        self.resolution[0] as usize * self.resolution[1] as usize
+        (self.resolution[0] as usize).saturating_mul(self.resolution[1] as usize)
     }
 }
 
@@ -186,15 +186,23 @@ pub(crate) fn automatic(
 }
 
 pub(crate) fn validate(charts: &[Chart]) -> FluidResult<usize> {
-    let mut total = 0;
+    let mut total = 0usize;
     for chart in charts {
-        if !chart.resolution.iter().all(|r| (8..=4096).contains(r)) {
+        if !chart.resolution.iter().all(|&r| r >= 8) {
             return Err(FluidError::InvalidConfig(
-                "receiver resolution must be in 8..=4096 on each axis".into(),
+                "receiver resolution must be at least 8 on each axis".into(),
             ));
         }
-        total += chart.cells();
-        if charts.len() > atlas::MAX_CHARTS || total > atlas::MAX_CELLS {
+        let cells = u64::from(chart.resolution[0])
+            .checked_mul(u64::from(chart.resolution[1]))
+            .filter(|&n| n <= u64::from(u32::MAX))
+            .ok_or_else(atlas::too_many)?;
+        let cells = usize::try_from(cells).map_err(|_| atlas::too_many())?;
+        total = total
+            .checked_add(cells)
+            .filter(|&n| n <= u32::MAX as usize)
+            .ok_or_else(atlas::too_many)?;
+        if charts.len() > atlas::MAX_CHARTS {
             return Err(atlas::too_many());
         }
         if chart
@@ -528,6 +536,31 @@ mod tests {
             offset: -3.,
         };
         assert!(automatic(&d, &[plane], None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn explicit_receiver_resolution_above_the_old_cap_is_accepted() {
+        let charts = bind(
+            &[Receiver {
+                collider: "door".into(),
+                face: Face::PositiveY,
+                resolution: [5000, 8],
+            }],
+            &[slab("door")],
+        )
+        .unwrap();
+        assert_eq!(charts.len(), 1);
+        assert_eq!(charts[0].resolution, [5000, 8]);
+        assert!(validate(&charts).is_ok());
+        let overflow = bind(
+            &[Receiver {
+                collider: "door".into(),
+                face: Face::PositiveY,
+                resolution: [u32::MAX, u32::MAX],
+            }],
+            &[slab("door")],
+        );
+        assert!(overflow.is_err());
     }
 
     #[test]

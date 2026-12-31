@@ -582,13 +582,6 @@ pub(crate) fn run(
     // The request's range is within the scene's frame limits, so this cannot overflow.
     let samples = (request.frame_end - request.frame_start) / request.frame_step + 1;
     let simulation_frames = (samples - 1) * request.frame_step + 1;
-    if simulation_frames > 16384 {
-        return Err(unsupported(
-            "Rigid GPU frame range exceeds 16384",
-            "Use a shorter range.",
-            json!({"frames": simulation_frames}),
-        ));
-    }
     let simulation_frames = simulation_frames as usize;
     let frames = request.frames();
     let frame_count = frames.len();
@@ -952,10 +945,6 @@ mod tests {
             (
                 json!({"frame_start": 9, "frame_end": 3}),
                 ErrorCode::ValidationError,
-            ),
-            (
-                json!({"frame_start": 1, "frame_end": 20000}),
-                ErrorCode::InvalidState,
             ),
         ] {
             let error = session.run("rigid.solve", params.clone()).unwrap_err();

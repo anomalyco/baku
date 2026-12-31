@@ -46,7 +46,11 @@ pub(super) struct Band {
 }
 
 pub(super) fn bytes(n: u64, cap: u64) -> u64 {
-    n * 16 + cap * 8 + n.max(cap).div_ceil(128) * 16 + STATS_BYTES + size_of::<Params>() as u64
+    n.saturating_mul(16)
+        .saturating_add(cap.saturating_mul(8))
+        .saturating_add(n.max(cap).div_ceil(128).saturating_mul(16))
+        .saturating_add(STATS_BYTES)
+        .saturating_add(size_of::<Params>() as u64)
 }
 
 impl Band {
@@ -65,11 +69,19 @@ impl Band {
         let make = |label, size, usage| {
             create_buffer(device, label, size, usage, device.limits().max_buffer_size)
         };
-        let cells = make("band cell volumes", u64::from(count) * 16, storage)?;
-        let slots = make("band slot ranks", u64::from(cap) * 8, storage)?;
+        let cells = make(
+            "band cell volumes",
+            u64::from(count).saturating_mul(16),
+            storage,
+        )?;
+        let slots = make(
+            "band slot ranks",
+            u64::from(cap).saturating_mul(8),
+            storage,
+        )?;
         let prefix = make(
             "band block counts",
-            u64::from(count.max(cap).div_ceil(128)) * 16,
+            u64::from(count.max(cap).div_ceil(128)).saturating_mul(16),
             storage,
         )?;
         let stats = make("band stats", STATS_BYTES, storage)?;

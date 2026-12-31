@@ -615,10 +615,7 @@ pub struct AudioSource {
 impl AudioSource {
     pub fn read(&self, start: u64, len: usize) -> Result<Vec<f32>> {
         let end = start.checked_add(len as u64).context("sample overflow")?;
-        ensure!(
-            end <= self.samples && len <= 480_000,
-            "audio range outside cut or over ten seconds"
-        );
+        ensure!(end <= self.samples, "audio range outside cut");
         let mut dst = Vec::with_capacity(len * 2);
         let mut pos = start as usize;
         let gain = 10f64.powf(-self.proof.reduction_db / 20.0) as f32;

@@ -122,7 +122,7 @@ fn receiver_validation_rejects_ambiguous_geometry_and_unbounded_requests() {
         json!({"puddle":{"depth_m":1}}),
         json!({"puddle":{"road_z":-1}}),
         json!({"puddle":{"loop_frames":7}}),
-        json!({"surface_drops":{"count":65536, "subdivisions":64}}),
+        json!({"surface_drops":{"count":0}}),
         json!({"surface_drops":{"receding_deg":75, "angle_deg":60}}),
         json!({"surface_drops":{"chart":collapsed}}),
         json!({"surface_drops":{"chart":folded_patch(), "curvature":1}}),

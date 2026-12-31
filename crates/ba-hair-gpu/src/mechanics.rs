@@ -283,9 +283,10 @@ impl Default for Settings {
 impl Settings {
     pub fn validate(&self) -> Result<(), Error> {
         self.fibre.validate()?;
-        if !(12.0..=240.).contains(&self.fps)
-            || !(1..=64).contains(&self.substeps)
-            || !(1..=40).contains(&self.iterations)
+        if !self.fps.is_finite()
+            || self.fps <= 0.0
+            || self.substeps < 1
+            || self.iterations < 1
             || !crate::bounded(self.gravity, 200.)
             || !crate::bounded(self.tip_force, 0.1)
             || !self.end_torque.is_finite()
@@ -448,4 +449,28 @@ pub fn aperture(offset: [f64; 2], half: [f64; 2], radius: f64) -> bool {
         return false;
     }
     (offset[0] / (half[0] - radius)).hypot(offset[1] / (half[1] - radius)) <= 1.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_settings_accept_high_rates_and_reject_invalid_values() {
+        let base = || Settings {
+            fps: 480.0,
+            substeps: 128,
+            iterations: 80,
+            ..Settings::default()
+        };
+        assert!(base().validate().is_ok());
+        for bad in [
+            Settings { fps: 0.0, ..base() },
+            Settings { fps: f32::NAN, ..base() },
+            Settings { substeps: 0, ..base() },
+            Settings { iterations: 0, ..base() },
+        ] {
+            assert!(bad.validate().is_err());
+        }
+    }
 }

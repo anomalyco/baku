@@ -138,9 +138,9 @@ impl fmt::Display for KeyLockError {
 impl std::error::Error for KeyLockError {}
 
 fn validate_clip_len(length: i32) -> Result<(), KeyLockError> {
-    if !(1..=100_000).contains(&length) {
+    if length < 1 {
         return Err(KeyLockError::InvalidInput(format!(
-            "clip length {length} must be between 1 and 100000"
+            "clip length {length} must be at least 1"
         )));
     }
     Ok(())
@@ -647,10 +647,12 @@ mod tests {
             meta.set_clip_length(Some("Manny"), Some("Run"), 0),
             Err(KeyLockError::InvalidInput(_))
         ));
-        assert!(matches!(
-            meta.set_clip_length(Some("Manny"), Some("Run"), 100_001),
-            Err(KeyLockError::InvalidInput(_))
-        ));
+        assert_eq!(
+            meta.set_clip_length(Some("Manny"), Some("Run"), 250_000)
+                .unwrap(),
+            250_000
+        );
+        assert_eq!(meta.tracks[0].length, 250_000);
         assert!(matches!(
             meta.add_track("Manny", Some("Run"), 0, 30.0, true),
             Err(KeyLockError::InvalidInput(_))
@@ -659,6 +661,10 @@ mod tests {
             meta.add_track("Manny", Some("Run"), 60, f32::NAN, true),
             Err(KeyLockError::InvalidInput(_))
         ));
+        let track = meta
+            .add_track("Manny", Some("HighFps"), 60, 32767.0, true)
+            .unwrap();
+        assert_eq!(track.fps, 32767.0);
     }
 
     #[test]

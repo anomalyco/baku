@@ -2,8 +2,6 @@
 use crate::{Error, H, NULL, require};
 use std::sync::LazyLock;
 
-pub const MAX_ENTRIES: usize = 16_777_216;
-pub const MAX_BYTES: u64 = 64 << 30;
 pub const HEADER: usize = 128;
 pub const ENTRY: usize = 64;
 pub const RAW_STRIDES: [u32; 10] = [1, 2, 4, 4, 4, 8, 12, 16, 12, 48];
@@ -199,7 +197,11 @@ pub fn parse(bytes: &[u8]) -> Result<(u64, H, Vec<Entry>), Error> {
     )?;
     let rev = u64::read(&mut c)?;
     let n = u32::read(&mut c)? as usize;
-    if n == 0 || n > MAX_ENTRIES || bytes.len() != HEADER + ENTRY * n {
+    let expected = ENTRY
+        .checked_mul(n)
+        .and_then(|len| len.checked_add(HEADER))
+        .ok_or(Error::Size)?;
+    if n == 0 || bytes.len() != expected {
         return Err(Error::Size);
     }
     require(u32::read(&mut c)? == 64, "entry size")?;
@@ -225,13 +227,11 @@ pub fn parse(bytes: &[u8]) -> Result<(u64, H, Vec<Entry>), Error> {
             "table order/reserved",
         )?;
         e.check()?;
-        total = total
-            .checked_add(e.byte_len)
-            .filter(|&t| t <= MAX_BYTES)
-            .ok_or(Error::Size)?;
+        total = total.checked_add(e.byte_len).ok_or(Error::Size)?;
         prev = e.hash;
         entries.push(e);
     }
+    let _ = total;
     Ok((rev, root, entries))
 }
 

@@ -12,18 +12,6 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 pub type Pages = BTreeMap<String, String>;
 
-// A head can refer to the same large page many times. Bound total decoded
-// input as well as individual files when resolving cuts and their shots.
-const CATALOG_LIMIT: usize = 128 << 20;
-
-fn page_limit(kind: &str) -> usize {
-    match kind {
-        "reels" | "rasters" => 256 << 20,
-        "media" => 1 << 20,
-        _ => 32 << 20,
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
     pub active: String,
@@ -91,21 +79,11 @@ impl Project {
     }
 
     pub(crate) fn put_page(&self, kind: &str, value: &impl Serialize) -> Result<String> {
-        self.write_page(kind, value, &mut page_limit(kind))
+        self.write_page(kind, value)
     }
 
-    fn write_page(
-        &self,
-        kind: &str,
-        value: &impl Serialize,
-        remaining: &mut usize,
-    ) -> Result<String> {
+    fn write_page(&self, kind: &str, value: &impl Serialize) -> Result<String> {
         let data = serde_json::to_vec(value)?;
-        ensure!(
-            data.len() <= page_limit(kind).min(*remaining),
-            "{kind} page exceeds byte limit"
-        );
-        *remaining -= data.len();
         let id = blake3::hash(&data).to_hex().to_string();
         let path = self.page_path(kind, &id)?;
         if !path.try_exists()? {
@@ -124,18 +102,11 @@ impl Project {
     }
 
     pub(crate) fn get_page<T: DeserializeOwned>(&self, kind: &str, id: &str) -> Result<T> {
-        self.read_page(kind, id, &mut page_limit(kind))
+        self.read_page(kind, id)
     }
 
-    fn read_page<T: DeserializeOwned>(
-        &self,
-        kind: &str,
-        id: &str,
-        remaining: &mut usize,
-    ) -> Result<T> {
-        let bytes =
-            self.read_local(&self.page_path(kind, id)?, page_limit(kind).min(*remaining))?;
-        *remaining -= bytes.len();
+    fn read_page<T: DeserializeOwned>(&self, kind: &str, id: &str) -> Result<T> {
+        let bytes = self.read_local(&self.page_path(kind, id)?, usize::MAX)?;
         ensure!(
             blake3::hash(&bytes).to_hex().as_str() == id,
             "damaged {kind} page {id}"
@@ -171,30 +142,25 @@ impl Project {
             .collect()
     }
     pub(crate) fn resolve(&self, index: &Catalog, name: &str, revision: u64) -> Result<Timeline> {
-        let mut remaining = CATALOG_LIMIT;
         let mut t: Timeline = self.read_page(
             "timelines",
             index.timelines.get(name).context("unknown timeline")?,
-            &mut remaining,
         )?;
         t.name = name.to_owned();
-        materialize(t, self.load_shots(index, &mut remaining)?, revision)
+        materialize(t, self.load_shots(index)?, revision)
     }
 
-    fn load_shots(&self, index: &Catalog, remaining: &mut usize) -> Result<BTreeMap<String, Shot>> {
+    fn load_shots(&self, index: &Catalog) -> Result<BTreeMap<String, Shot>> {
         index
             .shots
             .iter()
-            .map(|(id, hash)| Ok((id.clone(), self.read_page("shots", hash, remaining)?)))
+            .map(|(id, hash)| Ok((id.clone(), self.read_page("shots", hash)?)))
             .collect()
     }
 
     fn pin_take(&self, index: &Catalog, take: &mut Take, size: [u32; 2]) -> Result<()> {
         let [a, b] = take.available;
-        ensure!(
-            a < b && i64::from(b) - i64::from(a) <= 1_000_000,
-            "take frame limit"
-        );
+        ensure!(a < b, "invalid take frame range");
         if let Some(name) = &take.scene {
             let id = index
                 .scenes
@@ -353,17 +319,11 @@ impl Project {
             old.timelines.contains_key(&old.active),
             "unknown active timeline"
         );
-        let mut remaining = CATALOG_LIMIT;
-        let mut shots = self.load_shots(old, &mut remaining)?;
+        let mut shots = self.load_shots(old)?;
         let mut cuts: BTreeMap<String, Timeline> = old
             .timelines
             .iter()
-            .map(|(id, key)| {
-                Ok((
-                    id.clone(),
-                    self.read_page("timelines", key, &mut remaining)?,
-                ))
-            })
+            .map(|(id, key)| Ok((id.clone(), self.read_page("timelines", key)?)))
             .collect::<Result<_>>()?;
         let mut new_notes = Vec::new();
         for mut op in std::mem::take(ops) {
@@ -570,11 +530,10 @@ impl Project {
         mut cuts: BTreeMap<String, Timeline>,
         revision: u64,
     ) -> Result<Catalog> {
-        let mut remaining = CATALOG_LIMIT;
         for (id, s) in &shots {
             index
                 .shots
-                .insert(id.clone(), self.write_page("shots", s, &mut remaining)?);
+                .insert(id.clone(), self.write_page("shots", s)?);
         }
         index.timelines.clear();
         for (name, t) in &mut cuts {
@@ -584,10 +543,9 @@ impl Project {
             for layer in &t.overlays {
                 layer.check_paths(self)?;
             }
-            index.timelines.insert(
-                name.clone(),
-                self.write_page("timelines", t, &mut remaining)?,
-            );
+            index
+                .timelines
+                .insert(name.clone(), self.write_page("timelines", t)?);
         }
         Ok(index)
     }

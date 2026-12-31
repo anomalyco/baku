@@ -602,3 +602,14 @@ test "b09 command links create staged links and reject unrelated targets" {
         assert res3 is .Err(e3) && std.text.contains(e3.clone(), "Unrelated command link")
     }
 }
+
+test "b09 archive target accepts multi-gigabyte sizes without overflow" {
+    let sha = b09_repeated_hex("a", 64u64)
+    let name = "baku-1.0.0-linux-x64.tar.zst"
+    let big = UpdTarget { url: "/release/baku/files/${sha}/${name}", sha256: sha.clone(), size: 5368709120u64 }
+    assert updr_validate_target(big, name.clone(), updr_MAX_ARCHIVE) is .Ok(_)
+    let largest = UpdTarget { url: "/release/baku/files/${sha}/${name}", sha256: sha.clone(), size: updr_MAX_ARCHIVE }
+    assert updr_validate_target(largest, name.clone(), updr_MAX_ARCHIVE) is .Ok(_)
+    let overflow = UpdTarget { url: "/release/baku/files/${sha}/${name}", sha256: sha.clone(), size: std.u64.MAX }
+    assert updr_validate_target(overflow, name.clone(), updr_MAX_ARCHIVE) is .Err(e) && e == "Invalid target metadata for ${name}"
+}

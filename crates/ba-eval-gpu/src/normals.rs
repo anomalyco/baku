@@ -148,10 +148,6 @@ fn pack(
         }
     }
 
-    // Weighted ranks rescan a fan; keep pathological valences off the device.
-    if kind == KIND_WEIGHTED && counts.iter().any(|&count| count > 256) {
-        bail!("weighted-normal fan exceeds 256 incident corners");
-    }
     let mut offsets = vec![0u32; nverts + 1];
     let mut running = 0u32;
     for v in 0..nverts {

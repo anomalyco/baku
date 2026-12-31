@@ -49,8 +49,8 @@ fn claim(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) 
 }
 
 @compute @workgroup_size(64)
-fn number(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = id.x;
+fn number(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let i = (wg.x + wg.y * ROW) * 64u + li;
   if (i >= min(atomicLoad(&counters[2]), grid_capacity())) { return; }
   atomicStore(&pages[keys[i]], i + 1u);
   atomicStore(&tally[i * 3u], 0u);
@@ -102,9 +102,12 @@ fn scan_bins(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
 }
 @compute @workgroup_size(256)
 fn scan_chunk(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-  let i = wg.x * 256u + li;
-  let live = i < min(atomicLoad(&counters[2]), grid_capacity());
-  let own = select(0u, atomicLoad(&tally[i * 3u]), live);
+  let row = wg.x + wg.y * ROW;
+  let i = row * 256u + li;
+  let n = min(atomicLoad(&counters[2]), grid_capacity());
+  let live = i < n;
+  var own = 0u;
+  if (live) { own = atomicLoad(&tally[i * 3u]); }
   lane[li] = own;
   workgroupBarrier();
   for (var s = 1u; s < 256u; s = s << 1u) {
@@ -112,7 +115,7 @@ fn scan_chunk(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
     workgroupBarrier();
   }
   if (live) { blocks[i].start = lane[li] - own; }
-  if (li == 255u) { chunks[wg.x] = lane[255]; }
+  if (li == 255u && row < ceil_div(n, 256u)) { chunks[row] = lane[255]; }
 }
 @compute @workgroup_size(1)
 fn scan_top() {
@@ -126,8 +129,8 @@ fn scan_top() {
   atomicStore(&counters[3], n);
 }
 @compute @workgroup_size(64)
-fn scan_block(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = id.x;
+fn scan_block(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let i = (wg.x + wg.y * ROW) * 64u + li;
   if (i >= min(atomicLoad(&counters[2]), grid_capacity())) { return; }
   blocks[i] = Block(blocks[i].start + chunks[i / 256u], atomicLoad(&tally[i * 3u]), keys[i], atomicLoad(&tally[i * 3u + 2u]));
 }
@@ -150,11 +153,12 @@ fn neighbour(key: u32, k: u32) -> u32 {
 }
 
 @compute @workgroup_size(64)
-fn halo(@builtin(global_invocation_id) id: vec3<u32>) {
-  if (id.x >= min(atomicLoad(&counters[2]), grid_capacity())) { return; }
-  var mask = atomicLoad(&tally[id.x * 3u + 1u]);
+fn halo(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let i = (wg.x + wg.y * ROW) * 64u + li;
+  if (i >= min(atomicLoad(&counters[2]), grid_capacity())) { return; }
+  var mask = atomicLoad(&tally[i * 3u + 1u]);
   while (mask != 0u) {
-    let key = neighbour(keys[id.x], firstTrailingBit(mask));
+    let key = neighbour(keys[i], firstTrailingBit(mask));
     mask &= mask - 1u;
     if (atomicLoad(&pages[key]) == 0u && atomicOr(&pages[key], CLAIM) == 0u) {
       let n = atomicAdd(&counters[3], 1u);
@@ -164,16 +168,16 @@ fn halo(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn number_halo(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = id.x;
+fn number_halo(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let i = (wg.x + wg.y * ROW) * 64u + li;
   if (i == 0u) { keys[grid_capacity()] = min(atomicLoad(&counters[3]), grid_capacity()); }
   if (i < atomicLoad(&counters[2]) || i >= min(atomicLoad(&counters[3]), grid_capacity())) { return; }
   atomicStore(&pages[keys[i]], i + 1u);
 }
 
 @compute @workgroup_size(64)
-fn link(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = id.x;
+fn link(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let i = (wg.x + wg.y * ROW) * 64u + li;
   if (i >= min(atomicLoad(&counters[2]), grid_capacity())) { return; }
   for (var k = 0u; k < 27u; k++) {
     let key = neighbour(keys[i], k);
@@ -185,8 +189,8 @@ fn link(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // Which solids can touch a block before the next sort.
 @compute @workgroup_size(64)
-fn reach(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = id.x;
+fn reach(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let i = (wg.x + wg.y * ROW) * 64u + li;
   if (i >= min(atomicLoad(&counters[3]), grid_capacity())) { return; }
   let dx = frame.origin_dx.w;
   let x = frame.origin_dx.xyz + (vec3<f32>(unpage(keys[i], frame.pages.xyz)) * 4.0 + 2.0) * dx;
@@ -202,8 +206,9 @@ fn reach(@builtin(global_invocation_id) id: vec3<u32>) {
   }
 }
 
-fn groups(n: u32, size: u32) -> vec4<u32> { return vec4((n + size - 1u) / size, 1u, 1u, 0u); }
-fn rows(n: u32) -> vec4<u32> { return vec4(min(n, ROW), (n + ROW - 1u) / ROW, 1u, 0u); }
+fn ceil_div(n: u32, size: u32) -> u32 { return n / size + select(0u, 1u, n % size != 0u); }
+fn rows(n: u32) -> vec4<u32> { return vec4(min(n, ROW), ceil_div(n, ROW), 1u, 0u); }
+fn groups(n: u32, size: u32) -> vec4<u32> { return rows(ceil_div(n, size)); }
 @compute @workgroup_size(1)
 fn plan() {
   let n = min(atomicLoad(&counters[2]), grid_capacity());

@@ -205,10 +205,10 @@ fn policy(params: &Value, gltf: bool) -> Result<Policy, CommandError> {
         Some(value) => Some(
             value
                 .as_u64()
-                .filter(|v| (1..=16384).contains(v))
+                .filter(|v| *v > 0)
                 .ok_or_else(|| {
                     invalid(
-                        "max_texture_edge must be an integer from 1 to 16384",
+                        "max_texture_edge must be an integer of at least 1",
                         "Pass the longest texture side in pixels, e.g. 1024.",
                     )
                 })?,
@@ -432,21 +432,31 @@ fn read_raw_image(
     if source == 4 && gen_x > 0 && gen_y > 0 {
         let width = u32::try_from(gen_x)
             .ok()
-            .filter(|w| *w > 0 && *w <= 32768)
+            .filter(|w| *w > 0)
             .ok_or_else(|| failed(format!("glTF export image '{name}': invalid width")))?;
         let height = u32::try_from(gen_y)
             .ok()
-            .filter(|h| *h > 0 && *h <= 32768)
+            .filter(|h| *h > 0)
             .ok_or_else(|| failed(format!("glTF export image '{name}': invalid height")))?;
-        if u64::from(width) * u64::from(height) > 268_435_456 {
-            return Err(failed(format!(
-                "glTF export image '{name}': generated image is too large"
-            )));
-        }
+        let count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| {
+                failed(format!(
+                    "glTF export image '{name}': generated image size overflows"
+                ))
+            })?;
+        let capacity = count.checked_mul(4).ok_or_else(|| {
+            failed(format!(
+                "glTF export image '{name}': generated image size overflows"
+            ))
+        })?;
         let color = value.floats::<4>("gen_color");
         let pixel = color.map(channel_u8);
-        let mut data = Vec::with_capacity(width as usize * height as usize * 4);
-        for _ in 0..width as usize * height as usize {
+        let mut data = Vec::new();
+        data.try_reserve_exact(capacity).map_err(|_| {
+            failed(format!("glTF export image '{name}': generated image is too large"))
+        })?;
+        for _ in 0..count {
             data.extend_from_slice(&pixel);
         }
         return Ok(RawImage::Pixels(Arc::new(Rgba8 {
