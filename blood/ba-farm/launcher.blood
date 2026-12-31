@@ -1037,6 +1037,11 @@ priv fn launch_exchange(child: FosChild, body: Vec<u8>, stop: view std.sync.Shar
     let last_check = fos_now_ms()
     loop {
         if stop_is_set(stop) {
+            let _ = launch_read_available(child.out_fd, mut rx, max_reply + 4u64)
+            let done_opt: Option<Vec<u8>> = try { launch_take_frame(mut rx, max_reply)? } catch { FarmError { .. } => Option.None }
+            if done_opt is .Some(done_frame) {
+                return done_frame
+            }
             launch_kill_and_reap(child)
             fail launch_local_priority("render request cancelled or preempted")
         }

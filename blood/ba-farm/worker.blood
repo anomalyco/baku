@@ -187,6 +187,7 @@ pub struct WorkerOutKey {
     pub offer: Id16,
     pub attempt: Id16,
     pub recipe: Recipe,
+    pub unit_ordinal: u32 = 0u32,
 }
 
 const worker_HEADROOM: u64 = 4294967296u64
@@ -1578,6 +1579,7 @@ pub fn worker_outbox_save_key(spool: str, ordinal: u32, key: WorkerOutKey) -> ()
     w.put_u32_le(key.recipe.height)
     w.put_u32_le(key.recipe.percentage)
     w.put_u32_le(key.recipe.samples)
+    w.put_u32_le(key.unit_ordinal)
     let bytes = BinWriter.into_vec(move w)
     worker_fs_write(worker_outbox_key_path(spool, ordinal), bytes.view_of())?
 }
@@ -1592,11 +1594,12 @@ pub fn worker_outbox_read_key(spool: str, ordinal: u32) -> Option<WorkerOutKey> 
         let attempt = x.id16(bytes.view_of())?
         let product = match Product.from_u8(x.u8(bytes.view_of())?) { .Some(p) => p, .None => Product.Sequence }
         let device = match Device.from_u8(x.u8(bytes.view_of())?) { .Some(d) => d, .None => Device.Cpu }
-        let width = x.u32v(bytes.view_of())?
-        let height = x.u32v(bytes.view_of())?
-        let percentage = x.u32v(bytes.view_of())?
-        let samples = x.u32v(bytes.view_of())?
-        .Some(WorkerOutKey { run: run, offer: offer, attempt: attempt, recipe: Recipe { product: product, device: device, width: width, height: height, percentage: percentage, samples: samples } })
+        let width = x.u32le(bytes.view_of())?
+        let height = x.u32le(bytes.view_of())?
+        let percentage = x.u32le(bytes.view_of())?
+        let samples = x.u32le(bytes.view_of())?
+        let unit_ordinal = if x.c.pos + 4u64 <= bytes.len() { x.u32le(bytes.view_of())? } else { ordinal }
+        .Some(WorkerOutKey { run: run, offer: offer, attempt: attempt, recipe: Recipe { product: product, device: device, width: width, height: height, percentage: percentage, samples: samples }, unit_ordinal: unit_ordinal })
     } catch {
         _ => .None
     }
@@ -2943,7 +2946,8 @@ pub fn worker_enqueue_outbox(mut w: WorkerState, key: WorkerOutKey, unit: Unit, 
     let img = png.clone()
     let of = OutFrame { ordinal: ord, frame: unit.frame, profile: profile, sha256: manifest.sha256, chunk_root: table_root, timing_ms: timing_ms, len: manifest.len, image: img }
     let _next = out_append(mut w.outbox, of)?
-    worker_outbox_save_key(w.spool, ord, key)?
+    let saved_key = WorkerOutKey { run: key.run, offer: key.offer, attempt: key.attempt, recipe: key.recipe, unit_ordinal: unit.ordinal }
+    worker_outbox_save_key(w.spool, ord, saved_key)?
     w.outbox_frames = out_len(w.outbox)
 }
 
@@ -3722,6 +3726,12 @@ pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.s
             }
             let tr = worker_upload_result(mut link, mut w, cache, mut ss, manifest.clone(), table.clone(), png.clone(), m.attempt, unit.ordinal, dims, profile, work.offer, work.run, stop)?
             if tr == 2 {
+                if worker_conn_closed(link.conn) {
+                    let key = WorkerOutKey { run: work.run, offer: work.offer, attempt: m.attempt, recipe: work.recipe, unit_ordinal: unit.ordinal }
+                    worker_enqueue_outbox(mut w, key, unit, profile, png.clone(), manifest.clone(), table_root, timing)?
+                    w.leased = 0u32
+                    fail farm_err(.Closed, "connection lost during upload; frame queued in outbox")
+                }
                 fail farm_err(.Cancelled, "cancelled")
             }
             if tr == 1 {
@@ -3757,7 +3767,7 @@ pub fn worker_flush_outbox(mut link: WorkerLink, mut w: WorkerState, cache: view
         let table_root = Hash32 { raw: sha256_bytes(table.view_of()) }
         let dims = key.recipe.dimensions() ?? (1u32, 1u32)
         let rem = if w.outbox_frames > 0u32 { w.outbox_frames - 1u32 } else { 0u32 }
-        let fm = WorkerMsg { tag: 35u8, run: key.run, offer: key.offer, attempt: key.attempt, num: fr.ordinal, frame_i32: fr.frame, h1: fr.profile, num2: dims.0, num3: dims.1, kind: 1u8, n1: fr.image.len(), h2: manifest.sha256, h3: table_root, n2: fr.timing_ms, num4: rem, ..WorkerMsg.empty() }
+        let fm = WorkerMsg { tag: 35u8, run: key.run, offer: key.offer, attempt: key.attempt, num: key.unit_ordinal, frame_i32: fr.frame, h1: fr.profile, num2: dims.0, num3: dims.1, kind: 1u8, n1: fr.image.len(), h2: manifest.sha256, h3: table_root, n2: fr.timing_ms, num4: rem, ..WorkerMsg.empty() }
         worker_link_send_msg(mut link, fm)?
         let deadline = worker_now_ms() + PROGRESS_DEADLINE_MS
         let done: bool = false
@@ -3788,7 +3798,7 @@ pub fn worker_flush_outbox(mut link: WorkerLink, mut w: WorkerState, cache: view
                 continue
             }
             if m.tag == 21u8 {
-                if m.attempt != key.attempt || m.num != fr.ordinal {
+                if m.attempt != key.attempt || m.num != key.unit_ordinal {
                     fail farm_err(.Protocol, "wrong flush chunk credit")
                 }
                 if m.list.len() < 1u64 || m.list.len() > worker_INPUT_WINDOW {
@@ -3799,7 +3809,7 @@ pub fn worker_flush_outbox(mut link: WorkerLink, mut w: WorkerState, cache: view
                     if m.list.len() != 1u64 || m.list[0] != 0u32 {
                         fail farm_err(.Protocol, "invalid flush table request")
                     }
-                    worker_bulk_send_single(mut link, key.run, key.offer, .Some(key.attempt), .Some(fr.ordinal), 2u8, req, 0u32, table.view_of(), true)?
+                    worker_bulk_send_single(mut link, key.run, key.offer, .Some(key.attempt), .Some(key.unit_ordinal), 2u8, req, 0u32, table.view_of(), true)?
                 } else if m.kind == 3u8 {
                     for ki in 0..m.list.len() {
                         let idx = m.list[ki]
@@ -3811,7 +3821,7 @@ pub fn worker_flush_outbox(mut link: WorkerLink, mut w: WorkerState, cache: view
                         if off + n > fr.image.len() {
                             fail farm_err(.Invalid, "flush output chunk range exceeds frame bytes")
                         }
-                        worker_bulk_send_single(mut link, key.run, key.offer, .Some(key.attempt), .Some(fr.ordinal), 3u8, req, idx, fr.image[off..off + n], true)?
+                        worker_bulk_send_single(mut link, key.run, key.offer, .Some(key.attempt), .Some(key.unit_ordinal), 3u8, req, idx, fr.image[off..off + n], true)?
                     }
                 } else {
                     fail farm_err(.Protocol, "unsupported flush request kind")
@@ -3819,7 +3829,7 @@ pub fn worker_flush_outbox(mut link: WorkerLink, mut w: WorkerState, cache: view
                 continue
             }
             if m.tag == 22u8 {
-                if m.attempt == key.attempt && m.num == fr.ordinal && m.h1 == manifest.sha256 {
+                if m.attempt == key.attempt && m.num == key.unit_ordinal && m.h1 == manifest.sha256 {
                     worker_outbox_prune_remove(mut w, fr.ordinal)?
                     done = true
                     continue
@@ -3827,7 +3837,7 @@ pub fn worker_flush_outbox(mut link: WorkerLink, mut w: WorkerState, cache: view
                 fail farm_err(.Protocol, "missing flush receipt")
             }
             if m.tag == 36u8 {
-                if m.attempt == key.attempt && m.num == fr.ordinal {
+                if m.attempt == key.attempt && m.num == key.unit_ordinal {
                     if m.reason == Reason.code(.StaleLease) {
                         w.stale_rejections = w.stale_rejections.saturating_add(1u64)
                     }

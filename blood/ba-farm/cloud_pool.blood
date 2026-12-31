@@ -1215,6 +1215,15 @@ priv fn pool_reuse_acquire(ctx: CloudCtx, p: PoolProviderCfg, key: str, admin_en
                     led_claim_unlock(fd)
                     continue
                 }
+                if state != "pending" && row.id is .Some(rid) {
+                    let verdict = pool_provider_health(ctx, p, key, rid.clone(), row.tag.clone(), stop)
+                    if verdict == .Unhealthy || verdict == .Terminated {
+                        let _ = try { admin_health(admin_env, inv_id, pool_health_str(verdict))?; true } catch { FarmError { .. } => false }
+                        gone.push(row.tag.clone())
+                        led_claim_unlock(fd)
+                        continue
+                    }
+                }
                 let rank = rank_opt ?? 1u8
                 cands.push(PoolReuseCand {
                     preset_rank: prank_opt ?? 0u64,
