@@ -1,5 +1,5 @@
 //! Single-command transactional `ba run <program.blood|->` and `ba program.run` workflow.
-//! Compiles Blood 0.0.26 programs into `<runtime>/blood-cache/` and executes them in-place
+//! Compiles Blood 0.0.28 programs into `<runtime>/blood-cache/` and executes them in-place
 //! on `ba-daemon`'s warm `NativeEngine` via `BaHostApi`.
 
 use crate::{blood_compile, client, error::CliError, native, output, session};
@@ -521,8 +521,12 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
         std::io::stdin()
             .read_to_string(&mut buf)
             .map_err(|e| CliError::validation(format!("cannot read stdin: {e}")))?;
+        if buf.is_empty() {
+            return Err(CliError::validation("cannot read stdin: empty input")
+                .with_hint("Pass a Blood script on stdin, such as `ba run - < scene.blood`."));
+        }
         req_params.insert("code".into(), json!(buf));
-        (buf, "<stdin>".to_owned(), None)
+        (buf, "<inline>".to_owned(), None)
     } else {
         let raw_path = abs_path(&cwd, Path::new(&opts.script));
         let is_dir = raw_path.is_dir();

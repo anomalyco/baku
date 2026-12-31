@@ -314,7 +314,7 @@ test "in-place mesh update, bmesh ops, modifier stack, typed matgraph, keyframed
     }
 }
 
-/// Type-checked exercise of the Blood 0.0.26 direct-engine scene/object/material/camera API surface.
+/// Type-checked exercise of the Blood 0.0.28 direct-engine scene/object/material/camera API surface.
 pub fn exercise_blood_020_direct_api(s: Scene) -> Option<Obj> needs { Baku } fails { BaError } {
     let info = s.scene_info()?
     let _ = info.object_count + info.mesh_count + info.material_count + info.light_count + info.camera_count + info.collection_count
@@ -364,7 +364,7 @@ pub fn exercise_blood_020_direct_api(s: Scene) -> Option<Obj> needs { Baku } fai
     found
 }
 
-test "Blood 0.0.26 ObjectKind and AlignMode map native discriminants" {
+test "Blood 0.0.28 ObjectKind and AlignMode map native discriminants" {
     assert object_kind_from_u32(BA_OBJ_UNKNOWN) == ObjectKind.Unknown
     assert object_kind_from_u32(BA_OBJ_MESH) == ObjectKind.Mesh
     assert object_kind_from_u32(BA_OBJ_CURVE) == ObjectKind.Curve
@@ -387,7 +387,7 @@ test "Blood 0.0.26 ObjectKind and AlignMode map native discriminants" {
     assert align_mode_to_u32(AlignMode.MaxToMin) == BA_ALIGN_MAX_TO_MIN
 }
 
-test "Blood 0.0.26 Bounds and SceneInfo expose size, center and engine metadata" {
+test "Blood 0.0.28 Bounds and SceneInfo expose size, center and engine metadata" {
     let b = Bounds { min: [-1.0f32, 2.0f32, 0.5f32], max: [3.0f32, 4.0f32, 2.5f32] }
     let sz = b.size()
     let ctr = b.center()
@@ -429,7 +429,7 @@ test "Blood 0.0.26 Bounds and SceneInfo expose size, center and engine metadata"
     assert bounds_ok
 }
 
-test "Blood 0.0.26 buffer helpers decode UTF-8 and NUL-separated lists" {
+test "Blood 0.0.28 buffer helpers decode UTF-8 and NUL-separated lists" {
     let hello: Vec<u8> = []
     hello.push(104u8)
     hello.push(105u8)

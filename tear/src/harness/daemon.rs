@@ -1160,18 +1160,22 @@ mod tests {
     }
     fn have_bins() -> bool {
         if std::env::var_os("BA_TEAR_BIN_DIR").is_none() {
-            let release = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/release");
-            if !release
-                .join(format!("ba-daemon{}", std::env::consts::EXE_SUFFIX))
-                .exists()
-            {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+            let daemon_exe = format!("ba-daemon{}", std::env::consts::EXE_SUFFIX);
+            let mut candidates = Vec::new();
+            if let Some(td) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+                candidates.push(PathBuf::from(td).join("blood-host/bin"));
+            }
+            candidates.push(root.join("target/blood-host/bin"));
+            candidates.push(root.join("dist/blood-host/bin"));
+            let Some(found) = candidates.into_iter().find(|d| d.join(&daemon_exe).exists()) else {
                 eprintln!(
-                    "skipping: no ba-daemon (build it with cargo build --release -p ba-daemon)"
+                    "skipping: no ba-daemon (build it with tools/build-blood-host.sh)"
                 );
                 return false;
-            }
+            };
             // SAFETY: set before any daemon starts; the value is the same for every test.
-            unsafe { std::env::set_var("BA_TEAR_BIN_DIR", release) };
+            unsafe { std::env::set_var("BA_TEAR_BIN_DIR", found) };
         }
         true
     }

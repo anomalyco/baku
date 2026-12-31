@@ -5,17 +5,20 @@ Package {
     deps: [
         Dep { name: "ba_bridge", allow_ffi: true }
         Dep { name: "baku_client", allow_ffi: true, caps: [.Net, .Fs, .Clock, .Env] }
+        Dep { name: "ba_farm", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["ba_eng_*", "ba_farm_run", "ba_cli_dispatch", "baku_poll_fds", "baku_scm_*"]
+        symbols: ["ba_eng_*", "ba_iroh_*", "ba_fos_*", "ba_cli_dispatch", "baku_poll_fds", "baku_scm_*"]
         macos: Link {
-            libs: ["ba_ffi"]
+            libs: ["ba_iroh", "ba_ffi", "objc", "pthread"]
+            frameworks: ["Security", "CoreFoundation", "SystemConfiguration", "Foundation"]
             ld_flags: [
                 "-Wl,-rpath,@executable_path/../lib"
                 "-Wl,-rpath,@loader_path/../lib"
             ]
         }
-        linux: Link { libs: ["ba_ffi", "pthread", "dl"] }
-        windows: Link { libs: ["ba_ffi.dll", "ws2_32", "advapi32", "bcrypt"] }
+        linux: Link { libs: ["ba_iroh", "ba_ffi", "pthread", "dl", "m"] }
+        windows: Link { libs: ["ba_iroh", "ba_ffi.dll", "advapi32", "bcrypt", "crypt32", "iphlpapi", "kernel32", "ntdll", "ole32", "oleaut32", "propsys", "rpcrt4", "user32", "ws2_32", "userenv", "ncrypt", "mswsock", "shell32"] }
     } }
 }

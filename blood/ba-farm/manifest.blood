@@ -1,0 +1,3711 @@
+namespace ba_farm
+
+// Canonical bounded manifest descriptors, BSG1 validation/chunking and
+// BASIM001/BAFLUID1 base/delta slice projection.
+
+pub const man_VERSION: u8 = 1u8
+pub const man_FILE_LEAVES: u8 = 2u8
+pub const man_SLICED: u8 = 3u8
+pub const man_BSG1: u8 = 4u8
+
+priv const man_SMALL: u32 = 32768u32
+priv const man_TARGET_LEAVES: u64 = 512u64
+pub const man_MAX_FIXED_CHUNKS: u64 = 16384u64
+pub const man_MAX_TAILS: u64 = 12288u64
+pub const man_MAX_CHUNKS: u64 = 28672u64
+pub const man_MAX_DATA: u64 = 68719476736u64
+pub const man_MAX_DESCRIPTOR: u64 = 2097152u64
+priv const man_RECIPE_DOMAIN: str = "baku/recipe/1"
+priv const man_MAX_UNITS: u64 = 64u64
+priv const man_MAX_INDEX_LEGACY: u64 = 33554432u64
+
+priv const man_LINKED_MAGIC: [u8;8] = [66u8, 65u8, 76u8, 73u8, 78u8, 75u8, 48u8, 49u8]
+priv const man_FLUID_MAGIC: [u8;8] = [66u8, 65u8, 70u8, 76u8, 85u8, 73u8, 68u8, 49u8]
+priv const man_SIM_MAGIC: [u8;8] = [66u8, 65u8, 83u8, 73u8, 77u8, 48u8, 48u8, 49u8]
+priv const man_BUNDLE_MAGIC: [u8;8] = [66u8, 82u8, 82u8, 66u8, 48u8, 48u8, 48u8, 49u8]
+priv const man_BSG_MAGIC: [u8;4] = [66u8, 83u8, 71u8, 70u8]
+priv const man_BSG_DESC_MAGIC: [u8;4] = [66u8, 83u8, 71u8, 49u8]
+priv const man_BSG_SCHEMA: [u8;32] = [
+    0x6eu8, 0x98u8, 0x87u8, 0xd3u8, 0xe7u8, 0xbfu8, 0x01u8, 0x51u8,
+    0x49u8, 0x40u8, 0xc5u8, 0x5du8, 0x1eu8, 0xd7u8, 0xb7u8, 0x53u8,
+    0xf9u8, 0xbbu8, 0x57u8, 0x12u8, 0xc0u8, 0xaeu8, 0x7du8, 0x9bu8,
+    0x94u8, 0xb9u8, 0xd3u8, 0x81u8, 0x0fu8, 0x93u8, 0x14u8, 0x1du8,
+]
+priv const man_BSG_FRAME_HEADER: u64 = 24u64
+priv const man_BSG_DESC_HEADER: u64 = 128u64
+priv const man_BSG_DESC_ENTRY: u64 = 64u64
+priv const man_BSG_ALIGN: u64 = 64u64
+priv const man_BSG_RAW_STRIDES: [u32;10] = [1u32, 2u32, 4u32, 4u32, 4u32, 8u32, 12u32, 16u32, 12u32, 48u32]
+
+@derive(Copy, Eq)
+pub struct ManChunk {
+    pub hash: Hash32,
+    pub len: u32,
+    pub sha256: Hash32,
+    pub blake3: Hash32,
+}
+
+pub struct ManManifest {
+    pub chunks: Vec<ManChunk>,
+    pub len: u64,
+    pub sha256: Hash32,
+    pub recipe: Recipe,
+    pub ocio: Option<Hash32>,
+    pub version: u8 = 0u8,
+}
+
+pub struct ManDesc {
+    pub bytes: Vec<u8>,
+    pub root: Hash32,
+    pub len: u64,
+}
+
+pub struct ManSlices {
+    pub base: Hash32,
+    pub slices: Vec<(Hash32, Hash32)>,
+    pub len: u64,
+}
+
+pub struct ManStageResult {
+    pub ok: bool,
+    pub bad_index: u32,
+    pub bad_hash: Hash32,
+    pub bad_present: bool,
+    pub bytes: u64,
+    pub detail: str,
+}
+
+pub struct ManSliceBundle {
+    pub manifest: ManManifest,
+    pub descriptor: Vec<u8>,
+    pub root: Hash32,
+    pub data: Vec<u8>,
+    pub prefix: u32,
+    pub assets: u32,
+    pub end: u32,
+    pub sample_bytes: u64,
+    pub version: u8,
+}
+
+// ---------------- small numeric and byte helpers ----------------
+
+priv fn man_min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn man_arr32_from_slice(data: [u8], at: u64) -> [u8;32] {
+    let out: [u8;32] = [0u8;32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = data[at + i]
+        i += 1u64
+    }
+    out
+}
+
+priv fn man_read_u16_le(data: [u8], at: u64) -> u16 {
+    std.bytes.load_u16_le(data, at)
+}
+
+priv fn man_read_u32_le(data: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(data, at)
+}
+
+priv fn man_read_u64_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_le(data, at)
+}
+
+priv fn man_read_f32_le(data: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(data, at))
+}
+
+priv fn man_read_var_u32(data: [u8], mut pos: u64) -> u32 fails { FarmError } {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    let index: u64 = 0u64
+    while index < 5u64 {
+        if pos >= data.len() {
+            fail farm_err_at(.Corrupt, "truncated canonical u32 varint in manifest descriptor", "manifest descriptor", "regenerate the descriptor from the original payload")
+        }
+        let b = data[pos]
+        pos += 1u64
+        if index > 0u64 && b == 0u8 {
+            fail farm_err_at(.Corrupt, "non-canonical overlong u32 varint in manifest descriptor", "manifest descriptor", "re-encode the descriptor with the canonical writer")
+        }
+        if index == 4u64 && b > 0x0fu8 {
+            fail farm_err_at(.Corrupt, "u32 varint overflows the 32-bit range in manifest descriptor", "manifest descriptor", "regenerate the descriptor from the original payload")
+        }
+        result = result | (b & 0x7fu8).to_u64() << shift
+        if b < 0x80u8 {
+            return result.to_u32()
+        }
+        shift += 7u64
+        index += 1u64
+    }
+    fail farm_err_at(.Corrupt, "u32 varint uses more than five bytes in manifest descriptor", "manifest descriptor", "regenerate the descriptor from the original payload")
+}
+
+priv fn man_read_var_u64(data: [u8], mut pos: u64) -> u64 fails { FarmError } {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    let index: u64 = 0u64
+    while index < 10u64 {
+        if pos >= data.len() {
+            fail farm_err_at(.Corrupt, "truncated canonical u64 varint in payload", "manifest descriptor", "regenerate the descriptor from the original payload")
+        }
+        let b = data[pos]
+        pos += 1u64
+        if index > 0u64 && b == 0u8 {
+            fail farm_err_at(.Corrupt, "non-canonical overlong u64 varint in payload", "manifest descriptor", "re-encode with the canonical writer")
+        }
+        if index == 9u64 && b > 1u8 {
+            fail farm_err_at(.Corrupt, "u64 varint overflows the 64-bit range in payload", "manifest descriptor", "regenerate the descriptor from the original payload")
+        }
+        result = result | (b & 0x7fu8).to_u64() << shift
+        if b < 0x80u8 {
+            return result
+        }
+        shift += 7u64
+        index += 1u64
+    }
+    fail farm_err_at(.Corrupt, "u64 varint uses more than ten bytes in payload", "manifest descriptor", "regenerate the descriptor from the original payload")
+}
+
+priv fn man_take_arr32(data: [u8], mut pos: u64) -> [u8;32] fails { FarmError } {
+    if pos > data.len() || data.len() - pos < 32u64 {
+        fail farm_err_at(.Corrupt, "truncated 32-byte digest in payload", "manifest descriptor", "regenerate the descriptor from the original payload")
+    }
+    let out = man_arr32_from_slice(data, pos)
+    pos += 32u64
+    out
+}
+
+priv fn man_take_bytes(data: [u8], mut pos: u64, n: u64) -> () fails { FarmError } {
+    if n > data.len() || pos > data.len() - n {
+        fail farm_err_at(.Corrupt, "truncated payload", "manifest descriptor", "regenerate the descriptor from the original payload")
+    }
+    pos += n
+}
+
+priv fn man_bytes_end_eq(data: [u8], magic: [u8;8]) -> bool {
+    if data.len() < 8u64 { return false }
+    let start = data.len() - 8u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if data[start + i] != magic[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn man_bytes_start_eq(data: [u8], magic: [u8;8]) -> bool {
+    if data.len() < 8u64 { return false }
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if data[i] != magic[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn man_stride(len: u64) -> u32 {
+    let size: u32 = man_SMALL
+    while size < CHUNK_SIZE.to_u32() && len > size.to_u64() * man_TARGET_LEAVES {
+        size = size * 2u32
+    }
+    size
+}
+
+priv fn man_sha_hash(data: [u8]) -> Hash32 {
+    Hash32 { raw: sha256_bytes(data) }
+}
+
+pub fn man_chunk_from_bytes(data: [u8]) -> ManChunk {
+    let n = data.len()
+    let len = if n > 4294967295u64 { 4294967295u32 } else { n.to_u32() }
+    let sha = sha256_bytes(data)
+    let b3 = blake3_bytes(data)
+    ManChunk {
+        hash: Hash32 { raw: b3 },
+        len: len,
+        sha256: Hash32 { raw: sha },
+        blake3: Hash32 { raw: b3 },
+    }
+}
+
+pub fn man_chunk_check(c: ManChunk, bytes: [u8]) -> bool {
+    if c.len == 0u32 || c.len > CHUNK_SIZE.to_u32() { return false }
+    if bytes.len() != c.len.to_u64() { return false }
+    if !ct_eq_32(sha256_bytes(bytes), c.sha256.raw) { return false }
+    if !ct_eq_32(blake3_bytes(bytes), c.blake3.raw) { return false }
+    true
+}
+
+priv fn man_recipe_postcard(r: Recipe) -> Vec<u8> {
+    let w = BinWriter.with_cap(32u64)
+    w.put_var_u64(r.product.to_u8().to_u64())
+    w.put_var_u64(r.device.to_u8().to_u64())
+    w.put_var_u32(r.width)
+    w.put_var_u32(r.height)
+    w.put_var_u32(r.percentage)
+    w.put_var_u32(r.samples)
+    w.into_vec()
+}
+
+priv fn man_write_recipe(mut w: BinWriter, r: Recipe) {
+    w.put_var_u64(r.product.to_u8().to_u64())
+    w.put_var_u64(r.device.to_u8().to_u64())
+    w.put_var_u32(r.width)
+    w.put_var_u32(r.height)
+    w.put_var_u32(r.percentage)
+    w.put_var_u32(r.samples)
+}
+
+priv fn man_read_recipe(data: [u8], mut pos: u64) -> Recipe fails { FarmError } {
+    let pt = man_read_var_u32(data, mut pos)?
+    let dt = man_read_var_u32(data, mut pos)?
+    if pt > 2u32 {
+        fail farm_err_at(.Corrupt, "unknown recipe product tag ${pt} in manifest descriptor", "manifest descriptor", "regenerate the descriptor from the original payload")
+    }
+    if dt > 5u32 {
+        fail farm_err_at(.Corrupt, "unknown recipe device tag ${dt} in manifest descriptor", "manifest descriptor", "regenerate the descriptor from the original payload")
+    }
+    let product = match Product.from_u8(pt.to_u8()) {
+        .Some(p) => p,
+        .None => fail farm_err_at(.Corrupt, "invalid recipe product tag ${pt}", "manifest descriptor", "regenerate the descriptor from the original payload"),
+    }
+    let device = match Device.from_u8(dt.to_u8()) {
+        .Some(d) => d,
+        .None => fail farm_err_at(.Corrupt, "invalid recipe device tag ${dt}", "manifest descriptor", "regenerate the descriptor from the original payload"),
+    }
+    let width = man_read_var_u32(data, mut pos)?
+    let height = man_read_var_u32(data, mut pos)?
+    let percentage = man_read_var_u32(data, mut pos)?
+    let samples = man_read_var_u32(data, mut pos)?
+    Recipe {
+        product: product,
+        device: device,
+        width: width,
+        height: height,
+        percentage: percentage,
+        samples: samples,
+    }
+}
+
+priv fn man_manifest_fits_v1(m: ManManifest) -> bool {
+    let stride = man_stride(m.len).to_u64()
+    let i: u64 = 0u64
+    while i < m.chunks.len() {
+        let l = m.chunks[i].len.to_u64()
+        if l > stride {
+            return false
+        }
+        if i + 1u64 < m.chunks.len() && l != stride {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn man_manifest_version(m: ManManifest) -> u8 {
+    if m.version >= 1u8 && m.version <= 4u8 {
+        return m.version
+    }
+    if m.ocio is .Some(_) {
+        return man_BSG1
+    }
+    if !man_manifest_fits_v1(m) {
+        return man_SLICED
+    }
+    man_VERSION
+}
+
+priv fn man_manifest_resolve_version(m: ManManifest, version: u8) -> u8 {
+    if version != man_VERSION {
+        return version
+    }
+    if m.version > man_VERSION && m.version <= man_BSG1 {
+        return m.version
+    }
+    if m.version == 0u8 {
+        return man_manifest_version(m)
+    }
+    version
+}
+
+priv fn man_manifest_check_structure(m: ManManifest, version: u8) -> () fails { FarmError } {
+    if version != man_VERSION && version != man_FILE_LEAVES && version != man_SLICED && version != man_BSG1 {
+        fail farm_err_at(.Invalid, "unsupported manifest version ${version}", "manifest descriptor", "use version 1 to 4")
+    }
+    let offsets = version != man_VERSION
+    let file_leaves = version == man_FILE_LEAVES
+    let chunks = m.chunks
+    if file_leaves && chunks.len() < 3u64 {
+        fail farm_err_at(.Invalid, "missing linked scene, asset or index in file-leaf manifest", "manifest descriptor", "chunk the linked scene, each linked file and the index footer separately")
+    }
+    if chunks.len() == 0u64 {
+        fail farm_err_at(.Invalid, "manifest has no chunks", "manifest descriptor", "describe a non-empty payload")
+    }
+    if m.len > man_MAX_DATA {
+        fail farm_err_at(.Invalid, "manifest payload length ${m.len} exceeds the ${man_MAX_DATA} byte limit", "manifest descriptor", "split or reduce the payload")
+    }
+    if chunks.len() > man_MAX_CHUNKS {
+        fail farm_err_at(.Invalid, "manifest has ${chunks.len()} chunks (max ${man_MAX_CHUNKS})", "manifest descriptor", "reduce the payload or coalesce chunks")
+    }
+    if !offsets && chunks.len() > man_MAX_FIXED_CHUNKS {
+        fail farm_err_at(.Invalid, "manifest has ${chunks.len()} fixed chunks (max ${man_MAX_FIXED_CHUNKS})", "manifest descriptor", "use sliced framing instead of uniform v1 framing")
+    }
+    if m.recipe.dimensions() is .None {
+        fail farm_err_at(.Invalid, "manifest recipe is not renderable", "manifest descriptor", "set positive width, height, percentage and samples within the protocol limits")
+    }
+    if version == man_BSG1 {
+        if !(m.recipe.product is .Sequence) {
+            fail farm_err_at(.Invalid, "BSG1 manifest recipe must use the sequence product", "manifest descriptor", "use a sequence recipe for BSG1 frames")
+        }
+        if m.ocio is .Some(ocio) {
+            if hash32_is_zero(ocio) {
+                fail farm_err_at(.Invalid, "BSG1 manifest has a zero OCIO digest", "manifest descriptor", "supply the 32-byte nonzero OCIO digest")
+            }
+        } else {
+            fail farm_err_at(.Invalid, "BSG1 manifest is missing its OCIO identity", "manifest descriptor", "supply the 32-byte nonzero OCIO digest")
+        }
+    }
+    let stride = if offsets { CHUNK_SIZE.to_u32() } else { man_stride(m.len) }
+    let total: u64 = 0u64
+    let tails: u64 = 0u64
+    let i: u64 = 0u64
+    while i < chunks.len() {
+        let c = chunks[i]
+        if c.len == 0u32 || c.len > stride {
+            fail farm_err_at(.Invalid, "chunk ${i} length ${c.len} is outside 1..=${stride}", "manifest descriptor", "rechunk the payload within the chunk size limit")
+        }
+        if !offsets && i + 1u64 < chunks.len() && c.len != stride {
+            fail farm_err_at(.Invalid, "chunk ${i} is short before the final chunk", "manifest descriptor", "use uniform chunk sizes for v1 manifests")
+        }
+        if version != man_BSG1 && offsets && c.len < CHUNK_SIZE.to_u32() {
+            tails += 1u64
+            if tails > man_MAX_TAILS {
+                fail farm_err_at(.Invalid, "too many short file leaves in manifest", "manifest descriptor", "coalesce small sample leaves or reduce file count")
+            }
+        }
+        if total > std.u64.MAX - c.len.to_u64() {
+            fail farm_err_at(.Invalid, "manifest length overflow", "manifest descriptor", "reduce the payload")
+        }
+        total += c.len.to_u64()
+        i += 1u64
+    }
+    if total != m.len {
+        fail farm_err_at(.Invalid, "manifest length ${m.len} disagrees with chunk total ${total}", "manifest descriptor", "recompute the chunk list and payload length together")
+    }
+}
+
+pub fn man_manifest_encode(m: ManManifest, version: u8) -> Vec<u8> fails { FarmError } {
+    let chosen = man_manifest_resolve_version(m, version)
+    man_manifest_encode_checked(m, chosen)?
+}
+
+priv fn man_manifest_encode_checked(m: ManManifest, version: u8) -> Vec<u8> fails { FarmError } {
+    man_manifest_check_structure(m, version)?
+    let w = BinWriter.with_cap(256u64)
+    if version == man_BSG1 {
+        if m.ocio is .Some(ocio) {
+            w.put_u8(man_BSG1)
+            w.put_raw(ocio.raw)
+        } else {
+            fail farm_err_at(.Invalid, "BSG1 manifest is missing its OCIO identity", "manifest descriptor", "supply the 32-byte nonzero OCIO digest")
+        }
+    } else {
+        w.put_u8(version)
+    }
+    w.put_var_u64(m.chunks.len())
+    let i: u64 = 0u64
+    while i < m.chunks.len() {
+        let c = m.chunks[i]
+        w.put_var_u32(c.len)
+        w.put_raw(c.sha256.raw)
+        w.put_raw(c.blake3.raw)
+        i += 1u64
+    }
+    w.put_var_u64(m.len)
+    w.put_raw(m.sha256.raw)
+    man_write_recipe(mut w, m.recipe)
+    let out = w.into_vec()
+    if out.len() > man_MAX_DESCRIPTOR {
+        fail farm_err_at(.Invalid, "manifest descriptor is ${out.len()} bytes (max ${man_MAX_DESCRIPTOR})", "manifest descriptor", "reduce the chunk table or use a smaller payload")
+    }
+    out
+}
+
+pub fn man_manifest_decode(bytes: [u8]) -> ManManifest fails { FarmError } {
+    if bytes.len() > man_MAX_DESCRIPTOR {
+        fail farm_err_at(.Corrupt, "manifest descriptor is ${bytes.len()} bytes (max ${man_MAX_DESCRIPTOR})", "manifest descriptor", "regenerate the descriptor within the size bound")
+    }
+    if bytes.len() == 0u64 {
+        fail farm_err_at(.Corrupt, "empty manifest descriptor", "manifest descriptor", "pass the encoded descriptor bytes")
+    }
+    let version = bytes[0]
+    if version != man_VERSION && version != man_FILE_LEAVES && version != man_SLICED && version != man_BSG1 {
+        fail farm_err_at(.Corrupt, "unsupported manifest version ${version}", "manifest descriptor", "use a descriptor version 1 to 4")
+    }
+    let has_ocio = version == man_BSG1
+    let ocio: Option<Hash32> = if has_ocio {
+        if bytes.len() < 33u64 {
+            fail farm_err_at(.Corrupt, "manifest descriptor is missing its OCIO digest", "manifest descriptor", "supply the 32-byte OCIO digest after version 4")
+        }
+        let h = Hash32 { raw: man_arr32_from_slice(bytes, 1u64) }
+        if hash32_is_zero(h) {
+            fail farm_err_at(.Corrupt, "manifest descriptor has a zero OCIO identity", "manifest descriptor", "supply a nonzero OCIO digest")
+        }
+        Option.Some(h)
+    } else {
+        Option.None
+    }
+    let body_start: u64 = if has_ocio { 33u64 } else { 1u64 }
+    let body = bytes[body_start..bytes.len()]
+    if body.len() == 0u64 {
+        fail farm_err_at(.Corrupt, "manifest descriptor has no body", "manifest descriptor", "regenerate the descriptor from the original payload")
+    }
+    let ppos: u64 = 0u64
+    let count_peek = man_read_var_u32(body, mut ppos)?
+    if count_peek == 0u32 || count_peek.to_u64() > man_MAX_CHUNKS {
+        fail farm_err_at(.Corrupt, "invalid descriptor chunk count ${count_peek}", "manifest descriptor", "regenerate the descriptor from the original payload")
+    }
+    let pos: u64 = 0u64
+    let count = man_read_var_u32(body, mut pos)?
+    if count == 0u32 || count.to_u64() > man_MAX_CHUNKS {
+        fail farm_err_at(.Corrupt, "invalid descriptor chunk count ${count}", "manifest descriptor", "regenerate the descriptor from the original payload")
+    }
+    let chunks = Vec.with_capacity<ManChunk>(count.to_u64())
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        let len = man_read_var_u32(body, mut pos)?
+        let sha = man_take_arr32(body, mut pos)?
+        let b3 = man_take_arr32(body, mut pos)?
+        chunks.push(ManChunk {
+            hash: Hash32 { raw: b3 },
+            len: len,
+            sha256: Hash32 { raw: sha },
+            blake3: Hash32 { raw: b3 },
+        })
+        i += 1u64
+    }
+    let total = man_read_var_u64(body, mut pos)?
+    let root = Hash32 { raw: man_take_arr32(body, mut pos)? }
+    let recipe = man_read_recipe(body, mut pos)?
+    if pos != body.len() {
+        fail farm_err_at(.Corrupt, "trailing bytes after manifest descriptor body", "manifest descriptor", "pass exactly the encoded descriptor bytes")
+    }
+    let m = ManManifest {
+        chunks: chunks,
+        len: total,
+        sha256: root,
+        recipe: recipe,
+        ocio: ocio,
+        version: version,
+    }
+    man_manifest_check_structure(m, version)?
+    let re = man_manifest_encode_checked(m, version)?
+    if !bytes_eq(re, bytes) {
+        fail farm_err_at(.Corrupt, "manifest descriptor is not canonical", "manifest descriptor", "re-encode the descriptor with the canonical writer")
+    }
+    m
+}
+
+pub fn man_manifest_descriptor(m: ManManifest, version: u8) -> ManDesc fails { FarmError } {
+    let bytes = man_manifest_encode(m, version)?
+    let root = man_sha_hash(bytes)
+    ManDesc { bytes: bytes, root: root, len: m.len }
+}
+
+pub fn man_manifest_from_descriptor(d: ManDesc) -> ManManifest fails { FarmError } {
+    if d.bytes.len() > man_MAX_DESCRIPTOR {
+        fail farm_err_at(.Corrupt, "manifest descriptor is ${d.bytes.len()} bytes (max ${man_MAX_DESCRIPTOR})", "manifest descriptor", "regenerate the descriptor within the size bound")
+    }
+    if !ct_eq_32(sha256_bytes(d.bytes), d.root.raw) {
+        fail farm_err_at(.Corrupt, "manifest descriptor digest mismatch", "manifest descriptor", "fetch the exact descriptor bytes from the broker")
+    }
+    let m = man_manifest_decode(d.bytes)?
+    if m.len != d.len {
+        fail farm_err_at(.Corrupt, "manifest descriptor length ${d.len} disagrees with decoded payload length ${m.len}", "manifest descriptor", "recompute the descriptor length from the manifest")
+    }
+    m
+}
+
+pub fn man_manifest_root(m: ManManifest) -> Hash32 {
+    m.sha256
+}
+
+pub fn man_manifest_recipe_hash(m: ManManifest) -> Hash32 {
+    let body = man_recipe_postcard(m.recipe)
+    let buf = Vec.with_capacity<u8>(man_RECIPE_DOMAIN.len() + body.len())
+    buf.push_str(man_RECIPE_DOMAIN)
+    buf.push_bytes(body)
+    man_sha_hash(buf)
+}
+
+pub fn man_descriptor_chunks(m: ManManifest, version: u8) -> Vec<ManChunk> {
+    let out = Vec.new<ManChunk>()
+    if version < 1u8 || version > 4u8 {
+        return out
+    }
+    let bytes = try { man_manifest_encode(m, version)? } catch {
+        FarmError { .. } => return out,
+    }
+    let start: u64 = 0u64
+    while start < bytes.len() {
+        let end = man_min_u64(start + CHUNK_SIZE, bytes.len())
+        out.push(man_chunk_from_bytes(bytes[start..end]))
+        start = end
+    }
+    out
+}
+
+// ---------------- manifest construction ----------------
+
+pub fn man_manifest_from_bytes(data: [u8], recipe: Recipe) -> ManManifest {
+    try { man_manifest_try_from_bytes(data, recipe)? } catch {
+        FarmError { .. } => ManManifest {
+            chunks: Vec.new<ManChunk>(),
+            len: 0u64,
+            sha256: ZERO_HASH32,
+            recipe: recipe,
+            ocio: Option.None,
+            version: man_VERSION,
+        },
+    }
+}
+
+pub fn man_manifest_try_from_bytes(data: [u8], recipe: Recipe) -> ManManifest fails { FarmError } {
+    if data.len() == 0u64 {
+        fail farm_err_at(.Invalid, "cannot describe an empty payload", "manifest construction", "pass a non-empty scene or frame payload")
+    }
+    if data.len() > man_MAX_DATA {
+        fail farm_err_at(.Invalid, "payload is ${data.len()} bytes (max ${man_MAX_DATA})", "manifest construction", "reduce the payload size")
+    }
+    if recipe.dimensions() is .None {
+        fail farm_err_at(.Invalid, "manifest recipe is not renderable", "manifest construction", "set positive width, height, percentage and samples within the protocol limits")
+    }
+    let linked = linked_index_parse(data)?
+    let chunks = Vec.new<ManChunk>()
+    let version: u8 = 0u8
+    if linked is .Some(idx) {
+        let extents = Vec.new<u64>()
+        extents.push(idx.scene_len)
+        for f in idx.files {
+            extents.push(f.len)
+        }
+        let pos: u64 = 0u64
+        for len in extents {
+            if len == 0u64 || pos > data.len() || len > data.len() - pos {
+                fail farm_err_at(.Corrupt, "linked asset extent is outside the payload", "manifest construction", "re-stage the linked bundle with a valid BALINK01 index")
+            }
+            let end = pos + len
+            let p = pos
+            while p < end {
+                let take = man_min_u64(CHUNK_SIZE, end - p)
+                chunks.push(man_chunk_from_bytes(data[p..p + take]))
+                p += take
+            }
+            pos = end
+        }
+        chunks.push(man_chunk_from_bytes(data[pos..data.len()]))
+        version = man_FILE_LEAVES
+    } else {
+        let stride = man_stride(data.len()).to_u64()
+        let p: u64 = 0u64
+        while p < data.len() {
+            let end = man_min_u64(p + stride, data.len())
+            chunks.push(man_chunk_from_bytes(data[p..end]))
+            p = end
+        }
+        version = man_VERSION
+    }
+    let m = ManManifest {
+        chunks: chunks,
+        len: data.len(),
+        sha256: man_sha_hash(data),
+        recipe: recipe,
+        ocio: Option.None,
+        version: version,
+    }
+    man_manifest_check_structure(m, version)?
+    m
+}
+
+pub fn man_manifest_from_output_bytes(data: [u8], recipe: Recipe) -> ManManifest fails { FarmError } {
+    if data.len() == 0u64 {
+        fail farm_err_at(.Invalid, "cannot describe an empty payload", "manifest construction", "pass a non-empty output frame")
+    }
+    if data.len() > man_MAX_DATA {
+        fail farm_err_at(.Invalid, "payload is ${data.len()} bytes (max ${man_MAX_DATA})", "manifest construction", "reduce the payload size")
+    }
+    if recipe.dimensions() is .None {
+        fail farm_err_at(.Invalid, "manifest recipe is not renderable", "manifest construction", "set positive width, height, percentage and samples within the protocol limits")
+    }
+    let chunks = Vec.new<ManChunk>()
+    let p: u64 = 0u64
+    while p < data.len() {
+        let end = man_min_u64(p + CHUNK_SIZE, data.len())
+        chunks.push(man_chunk_from_bytes(data[p..end]))
+        p = end
+    }
+    let digest = if chunks.len() == 1u64 { chunks[0].sha256 } else { man_sha_hash(data) }
+    let m = ManManifest {
+        chunks: chunks,
+        len: data.len(),
+        sha256: digest,
+        recipe: recipe,
+        ocio: Option.None,
+        version: man_SLICED,
+    }
+    man_manifest_check_structure(m, man_SLICED)?
+    m
+}
+
+priv fn man_push_range(mut chunks: Vec<ManChunk>, data: [u8], start: u64, end: u64) {
+    let p = start
+    while p < end {
+        let stop = man_min_u64(p + CHUNK_SIZE, end)
+        chunks.push(man_chunk_from_bytes(data[p..stop]))
+        p = stop
+    }
+}
+
+priv fn man_bundle_u32(data: [u8], mut pos: u64) -> u32 fails { FarmError } {
+    if pos > data.len() || data.len() - pos < 4u64 {
+        fail farm_err_at(.Corrupt, "truncated BRRB0001 input bundle", "input bundle parser", "supply a complete BRRB0001 bundle")
+    }
+    let v = man_read_u32_le(data, pos)
+    pos += 4u64
+    v
+}
+
+priv fn man_bundle_u64(data: [u8], mut pos: u64) -> u64 fails { FarmError } {
+    if pos > data.len() || data.len() - pos < 8u64 {
+        fail farm_err_at(.Corrupt, "truncated BRRB0001 input bundle", "input bundle parser", "supply a complete BRRB0001 bundle")
+    }
+    let v = man_read_u64_le(data, pos)
+    pos += 8u64
+    v
+}
+
+priv fn man_bundle_skip(data: [u8], mut pos: u64, n: u64) -> () fails { FarmError } {
+    if n > data.len() || pos > data.len() - n {
+        fail farm_err_at(.Corrupt, "truncated BRRB0001 input bundle", "input bundle parser", "supply a complete BRRB0001 bundle")
+    }
+    pos += n
+}
+
+pub fn man_manifest_from_input_bundle_bytes(data: [u8], recipe: Recipe) -> ManManifest fails { FarmError } {
+    if data.len() == 0u64 {
+        fail farm_err_at(.Invalid, "cannot describe an empty payload", "manifest construction", "pass a non-empty input bundle")
+    }
+    if data.len() > man_MAX_DATA {
+        fail farm_err_at(.Invalid, "payload is ${data.len()} bytes (max ${man_MAX_DATA})", "manifest construction", "reduce the payload size")
+    }
+    if recipe.dimensions() is .None {
+        fail farm_err_at(.Invalid, "manifest recipe is not renderable", "manifest construction", "set positive width, height, percentage and samples within the protocol limits")
+    }
+    if !man_bytes_start_eq(data, man_BUNDLE_MAGIC) {
+        return man_manifest_from_output_bytes(data, recipe)?
+    }
+    let pos: u64 = 0u64
+    man_bundle_skip(data, mut pos, 8u64)?
+    let version = man_bundle_u32(data, mut pos)?
+    if version != 1u32 {
+        fail farm_err_at(.Invalid, "unsupported BRRB0001 bundle version ${version}", "input bundle parser", "use bundle version 1")
+    }
+    let spec_len = man_bundle_u32(data, mut pos)?.to_u64()
+    man_bundle_skip(data, mut pos, spec_len)?
+    let file_count = man_bundle_u32(data, mut pos)?.to_u64()
+    let header_end = pos
+    let entries = Vec.new<(u64, u64, u64)>()
+    let i: u64 = 0u64
+    while i < file_count {
+        let entry_start = pos
+        let rel_len = man_bundle_u32(data, mut pos)?.to_u64()
+        man_bundle_skip(data, mut pos, rel_len)?
+        let file_len = man_bundle_u64(data, mut pos)?
+        man_bundle_skip(data, mut pos, 32u64)?
+        let payload_start = pos
+        man_bundle_skip(data, mut pos, file_len)?
+        entries.push((entry_start, payload_start, pos))
+        i += 1u64
+    }
+    if pos != data.len() {
+        fail farm_err_at(.Corrupt, "trailing or truncated bytes in BRRB0001 input bundle", "input bundle parser", "supply a complete BRRB0001 bundle")
+    }
+    let chunks = Vec.new<ManChunk>()
+    man_push_range(mut chunks, data, 0u64, header_end)
+    let aligned: u64 = 0u64
+    for e in entries {
+        if e.2 - e.1 >= CHUNK_SIZE {
+            aligned += 1u64
+        }
+    }
+    let coalesce_small = 1u64 + file_count + aligned > man_MAX_TAILS
+    if !coalesce_small {
+        for e in entries {
+            if e.2 - e.1 >= CHUNK_SIZE {
+                man_push_range(mut chunks, data, e.0, e.1)
+                man_push_range(mut chunks, data, e.1, e.2)
+            } else {
+                man_push_range(mut chunks, data, e.0, e.2)
+            }
+        }
+    } else {
+        let small_entry: u64 = 65536u64
+        let pend: bool = false
+        let pstart: u64 = 0u64
+        let pend_end: u64 = 0u64
+        for e in entries {
+            let len = e.2 - e.0
+            if e.2 - e.1 >= CHUNK_SIZE {
+                let hdr_start = if pend { pstart } else { e.0 }
+                pend = false
+                man_push_range(mut chunks, data, hdr_start, e.1)
+                man_push_range(mut chunks, data, e.1, e.2)
+            } else if len >= small_entry {
+                if pend {
+                    man_push_range(mut chunks, data, pstart, pend_end)
+                    pend = false
+                }
+                man_push_range(mut chunks, data, e.0, e.2)
+            } else {
+                if pend && pend_end - pstart + len > CHUNK_SIZE {
+                    man_push_range(mut chunks, data, pstart, pend_end)
+                    pstart = e.0
+                    pend_end = e.2
+                } else if pend {
+                    pend_end = e.2
+                } else {
+                    pstart = e.0
+                    pend_end = e.2
+                    pend = true
+                }
+            }
+        }
+        if pend {
+            man_push_range(mut chunks, data, pstart, pend_end)
+        }
+    }
+    let digest = if chunks.len() == 1u64 { chunks[0].sha256 } else { man_sha_hash(data) }
+    let m = ManManifest {
+        chunks: chunks,
+        len: data.len(),
+        sha256: digest,
+        recipe: recipe,
+        ocio: Option.None,
+        version: man_SLICED,
+    }
+    man_manifest_check_structure(m, man_SLICED)?
+    m
+}
+
+pub fn man_manifest_from_bsg1(data: [u8], recipe: Recipe, ocio: Hash32) -> ManManifest fails { FarmError } {
+    if hash32_is_zero(ocio) {
+        fail farm_err_at(.Invalid, "missing OCIO identity", "BSG1 manifest construction", "supply a nonzero 32-byte OCIO digest")
+    }
+    let chunks = man_bsg_chunks(data)?
+    let m = ManManifest {
+        chunks: chunks,
+        len: data.len(),
+        sha256: man_sha_hash(data),
+        recipe: recipe,
+        ocio: Option.Some(ocio),
+        version: man_BSG1,
+    }
+    man_manifest_check_structure(m, man_BSG1)?
+    m
+}
+
+// ---------------- manifest verification and bounds ----------------
+
+pub fn man_manifest_bounds(m: ManManifest, version: u8, index: u32) -> (u64, u64) fails { FarmError } {
+    let version = man_manifest_resolve_version(m, version)
+    if version != man_VERSION && version != man_FILE_LEAVES && version != man_SLICED && version != man_BSG1 {
+        fail farm_err_at(.Invalid, "unsupported manifest version ${version}", "manifest bounds", "use a descriptor version 1 to 4")
+    }
+    if index.to_u64() >= m.chunks.len() {
+        fail farm_err_at(.Invalid, "chunk index ${index} out of range for ${m.chunks.len()} chunks", "manifest bounds", "request a chunk index present in the manifest")
+    }
+    let start: u64 = 0u64
+    if version == man_VERSION {
+        let stride = man_stride(m.len).to_u64()
+        if index.to_u64() > std.u64.MAX / stride {
+            fail farm_err_at(.Invalid, "chunk offset overflow", "manifest bounds", "rechunk the payload")
+        }
+        start = index.to_u64() * stride
+    } else {
+        let off: u64 = 0u64
+        let i: u64 = 0u64
+        while i < index.to_u64() {
+            let l = m.chunks[i].len.to_u64()
+            if off > std.u64.MAX - l {
+                fail farm_err_at(.Invalid, "chunk offset overflow", "manifest bounds", "rechunk the payload")
+            }
+            off += l
+            i += 1u64
+        }
+        start = off
+    }
+    let len = m.chunks[index.to_u64()].len.to_u64()
+    if start > std.u64.MAX - len {
+        fail farm_err_at(.Invalid, "chunk end overflow", "manifest bounds", "rechunk the payload")
+    }
+    (start, start + len)
+}
+
+pub fn man_manifest_verify(m: ManManifest, version: u8, data: [u8]) -> () fails { FarmError } {
+    let version = man_manifest_resolve_version(m, version)
+    man_manifest_check_structure(m, version)?
+    let has_ocio = version == man_BSG1
+    let file_leaves = version == man_FILE_LEAVES
+    if !has_ocio {
+        let linked_tail = man_bytes_end_eq(data, man_LINKED_MAGIC)
+        if file_leaves != linked_tail {
+            fail farm_err_at(.Invalid, "linked scene framing disagrees with manifest", "manifest verification", "describe a BALINK01 bundle with file-leaf framing and a plain scene with uniform framing")
+        }
+    }
+    if data.len() != m.len {
+        fail farm_err_at(.Invalid, "data is ${data.len()} bytes but the manifest declares ${m.len}", "manifest verification", "compare the exact payload the manifest describes")
+    }
+    if !ct_eq_32(sha256_bytes(data), m.sha256.raw) {
+        fail farm_err_at(.Corrupt, "payload sha256 does not match the manifest", "manifest verification", "re-fetch the payload from the broker")
+    }
+    if has_ocio {
+        let recomputed = man_bsg_chunks(data)?
+        if recomputed.len() != m.chunks.len() {
+            fail farm_err_at(.Corrupt, "invalid BSG1 boundaries", "manifest verification", "recompute the BSG1 manifest from the validated frame")
+        }
+        let i: u64 = 0u64
+        while i < m.chunks.len() {
+            let a = recomputed[i]
+            let b = m.chunks[i]
+            if a.len != b.len || !ct_eq_32(a.sha256.raw, b.sha256.raw) || !ct_eq_32(a.blake3.raw, b.blake3.raw) {
+                fail farm_err_at(.Corrupt, "invalid BSG1 boundaries at chunk ${i}", "manifest verification", "recompute the BSG1 manifest from the validated frame")
+            }
+            i += 1u64
+        }
+        return
+    }
+    let i: u64 = 0u64
+    while i < m.chunks.len() {
+        let b = man_manifest_bounds(m, version, i.to_u32())?
+        let c = m.chunks[i]
+        if !man_chunk_check(c, data[b.0..b.1]) {
+            fail farm_err_at(.Corrupt, "chunk ${i} failed its length or dual-digest check", "manifest verification", "re-fetch the offending chunk from the broker")
+        }
+        i += 1u64
+    }
+}
+
+// ---------------- BSG1 frame validation and slab-aligned chunking ----------------
+
+priv struct ManBsgEntry {
+    hash: Hash32,
+    kind: u16,
+    format: u16,
+    stride: u32,
+    count: u64,
+    byte_len: u64,
+}
+
+priv struct ManBsgFrame {
+    descriptor_start: u64,
+    descriptor_end: u64,
+    arena_start: u64,
+    arena_end: u64,
+    slab_ranges: Vec<(u64, u64)>,
+}
+
+priv fn man_bsg_slab_hash(e: ManBsgEntry, bytes: [u8]) -> Hash32 {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("BSG1/slab"))
+    h.update(man_BSG_SCHEMA)
+    let k: [u8;2] = [0u8;2]
+    k[0] = (e.kind & 0xffu16).to_u8()
+    k[1] = (e.kind >> 8u16).to_u8()
+    h.update(k)
+    let f: [u8;2] = [0u8;2]
+    f[0] = (e.format & 0xffu16).to_u8()
+    f[1] = (e.format >> 8u16).to_u8()
+    h.update(f)
+    let s: [u8;4] = [0u8;4]
+    s[0] = (e.stride & 0xffu32).to_u8()
+    s[1] = ((e.stride >> 8u32) & 0xffu32).to_u8()
+    s[2] = ((e.stride >> 16u32) & 0xffu32).to_u8()
+    s[3] = ((e.stride >> 24u32) & 0xffu32).to_u8()
+    h.update(s)
+    let c: [u8;8] = [0u8;8]
+    let ci: u64 = 0u64
+    while ci < 8u64 {
+        c[ci] = ((e.count >> (ci * 8u64)) & 0xffu64).to_u8()
+        ci += 1u64
+    }
+    h.update(c)
+    let l: [u8;8] = [0u8;8]
+    let li: u64 = 0u64
+    while li < 8u64 {
+        l[li] = ((e.byte_len >> (li * 8u64)) & 0xffu64).to_u8()
+        li += 1u64
+    }
+    h.update(l)
+    let bl: [u8;8] = [0u8;8]
+    let blen = bytes.len()
+    let bi: u64 = 0u64
+    while bi < 8u64 {
+        bl[bi] = ((blen >> (bi * 8u64)) & 0xffu64).to_u8()
+        bi += 1u64
+    }
+    h.update(bl)
+    h.update(bytes)
+    Hash32 { raw: h.finish() }
+}
+
+priv fn man_bsg_check_entry(e: ManBsgEntry) -> () fails { FarmError } {
+    let format: u16 = 0u16
+    let stride: u32 = 0u32
+    if e.kind == 2u16 {
+        format = 1u16
+        stride = 48u32
+    } else if e.kind == 5u16 {
+        format = 1u16
+        stride = 80u32
+    } else if e.kind == 13u16 {
+        if e.format == 0u16 || e.format > 10u16 {
+            fail farm_err_at(.Corrupt, "invalid BSG1 raw format ${e.format}", "BSG1 descriptor", "use a raw format tag 1..=10")
+        }
+        format = e.format
+        stride = man_BSG_RAW_STRIDES[(e.format.to_u64() - 1u64)]
+    } else if e.kind >= 1u16 && e.kind <= 17u16 {
+        format = 1u16
+        stride = 1u32
+    } else {
+        fail farm_err_at(.Corrupt, "unknown BSG1 slab kind ${e.kind}", "BSG1 descriptor", "use a slab kind defined by the BSG1 schema")
+    }
+    if e.format != format || e.stride != stride {
+        fail farm_err_at(.Corrupt, "BSG1 slab format/stride mismatch for kind ${e.kind}", "BSG1 descriptor", "use the format and stride required by the slab kind")
+    }
+    if hash32_is_zero(e.hash) {
+        fail farm_err_at(.Corrupt, "null BSG1 slab hash", "BSG1 descriptor", "recompute the slab digest")
+    }
+    if e.count > 2147483647u64 {
+        fail farm_err_at(.Corrupt, "BSG1 slab count exceeds limit", "BSG1 descriptor", "reduce the slab element count")
+    }
+    if e.stride == 0u32 || e.count > std.u64.MAX / e.stride.to_u64() {
+        fail farm_err_at(.Corrupt, "BSG1 slab byte length overflow", "BSG1 descriptor", "reduce the slab element count")
+    }
+    if e.count * e.stride.to_u64() != e.byte_len {
+        fail farm_err_at(.Corrupt, "BSG1 slab count/stride disagrees with byte length", "BSG1 descriptor", "recompute the slab byte length from count and stride")
+    }
+}
+
+priv fn man_bsg_parse_descriptor(descriptor: [u8]) -> Vec<ManBsgEntry> fails { FarmError } {
+    if descriptor.len() < man_BSG_DESC_HEADER {
+        fail farm_err_at(.Corrupt, "BSG1 descriptor is shorter than its header", "BSG1 descriptor", "supply a complete BSG1 descriptor")
+    }
+    let i0: u64 = 0u64
+    while i0 < 4u64 {
+        if descriptor[i0] != man_BSG_DESC_MAGIC[i0] {
+            fail farm_err_at(.Corrupt, "bad BSG1 descriptor magic", "BSG1 descriptor", "supply a BSG1 descriptor")
+        }
+        i0 += 1u64
+    }
+    if man_read_u16_le(descriptor, 4u64) != 1u16 || man_read_u16_le(descriptor, 6u64) != 0u16 {
+        fail farm_err_at(.Corrupt, "unsupported BSG1 descriptor version or flags", "BSG1 descriptor", "use descriptor version 1 with zero flags")
+    }
+    if man_read_u64_le(descriptor, 8u64) != 0u64 {
+        fail farm_err_at(.Corrupt, "BSG1 descriptor requires unsupported capabilities", "BSG1 descriptor", "clear the unsupported capability bits")
+    }
+    let count = man_read_u32_le(descriptor, 24u64).to_u64()
+    if count == 0u64 {
+        fail farm_err_at(.Corrupt, "BSG1 descriptor slab count 0 out of range", "BSG1 descriptor", "include at least one slab")
+    }
+    if man_read_u32_le(descriptor, 28u64) != 64u32 {
+        fail farm_err_at(.Corrupt, "BSG1 descriptor entry stride mismatch", "BSG1 descriptor", "use 64-byte descriptor entries")
+    }
+    if count > (std.u64.MAX / man_BSG_DESC_ENTRY) - man_BSG_DESC_HEADER {
+        fail farm_err_at(.Invalid, "BSG1 descriptor length overflow", "BSG1 descriptor", "reduce the slab count")
+    }
+    let expected_len = man_BSG_DESC_HEADER + count * man_BSG_DESC_ENTRY
+    if descriptor.len() != expected_len {
+        fail farm_err_at(.Corrupt, "BSG1 descriptor length does not match slab count", "BSG1 descriptor", "truncate or extend the descriptor table to match the slab count")
+    }
+    let sc: u64 = 0u64
+    while sc < 32u64 {
+        if descriptor[64u64 + sc] != man_BSG_SCHEMA[sc] {
+            fail farm_err_at(.Corrupt, "BSG1 schema mismatch", "BSG1 descriptor", "use the schema digest required by the worker")
+        }
+        sc += 1u64
+    }
+    let th = std.hash.Blake3.new()
+    th.update(std.bytes.of_str("BSG1/table"))
+    th.update(descriptor[0u64..96u64])
+    th.update(descriptor[128u64..descriptor.len()])
+    let table_hash = th.finish()
+    let ti: u64 = 0u64
+    while ti < 32u64 {
+        if descriptor[96u64 + ti] != table_hash[ti] {
+            fail farm_err_at(.Corrupt, "BSG1 descriptor table digest mismatch", "BSG1 descriptor", "recompute the descriptor table digest")
+        }
+        ti += 1u64
+    }
+    let entries = Vec.with_capacity<ManBsgEntry>(count)
+    let prev: Hash32 = ZERO_HASH32
+    let have: bool = false
+    let total: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < count {
+        let base = man_BSG_DESC_HEADER + idx * man_BSG_DESC_ENTRY
+        let hash = Hash32 { raw: man_arr32_from_slice(descriptor, base) }
+        let e = ManBsgEntry {
+            hash: hash,
+            kind: man_read_u16_le(descriptor, base + 32u64),
+            format: man_read_u16_le(descriptor, base + 34u64),
+            stride: man_read_u32_le(descriptor, base + 36u64),
+            count: man_read_u64_le(descriptor, base + 40u64),
+            byte_len: man_read_u64_le(descriptor, base + 48u64),
+        }
+        if have && hash32_cmp(e.hash, prev) <= 0i32 {
+            fail farm_err_at(.Corrupt, "BSG1 slab order/reserved bits invalid", "BSG1 descriptor", "sort slabs by strictly ascending hash with zero reserved bits")
+        }
+        if man_read_u64_le(descriptor, base + 56u64) != 0u64 {
+            fail farm_err_at(.Corrupt, "BSG1 slab order/reserved bits invalid", "BSG1 descriptor", "zero the reserved entry bits")
+        }
+        man_bsg_check_entry(e)?
+        if total > std.u64.MAX - e.byte_len {
+            fail farm_err_at(.Invalid, "BSG1 descriptor slab length overflow", "BSG1 descriptor", "reduce the slab sizes")
+        }
+        total += e.byte_len
+        prev = hash
+        have = true
+        entries.push(e)
+        idx += 1u64
+    }
+    entries
+}
+
+priv fn man_bsg_parse_arena(arena: [u8], entries: Vec<ManBsgEntry>) -> Vec<(u64, u64)> fails { FarmError } {
+    let ranges = Vec.with_capacity<(u64, u64)>(entries.len())
+    let offset: u64 = 0u64
+    let index: u64 = 0u64
+    while index < entries.len() {
+        let e = entries[index]
+        let len = e.byte_len
+        if len > arena.len() || offset > arena.len() - len {
+            fail farm_err_at(.Corrupt, "BSG1 arena is truncated at slab ${index}", "BSG1 arena", "supply the complete slab arena")
+        }
+        let end = offset + len
+        if !ct_eq_32(man_bsg_slab_hash(e, arena[offset..end]).raw, e.hash.raw) {
+            fail farm_err_at(.Corrupt, "BSG1 slab ${index} digest mismatch", "BSG1 arena", "recompute the slab payload or descriptor")
+        }
+        let padding = if len == 0u64 { man_BSG_ALIGN } else { (man_BSG_ALIGN - len % man_BSG_ALIGN) % man_BSG_ALIGN }
+        if end > std.u64.MAX - padding {
+            fail farm_err_at(.Invalid, "BSG1 arena padding overflow", "BSG1 arena", "reduce the slab sizes")
+        }
+        let padded_end = end + padding
+        let allocation_end: u64 = 0u64
+        if index + 1u64 < entries.len() {
+            if padded_end > arena.len() {
+                fail farm_err_at(.Corrupt, "BSG1 arena is truncated in padding after slab ${index}", "BSG1 arena", "supply zeroed alignment padding after every slab")
+            }
+            let pi = end
+            while pi < padded_end {
+                if arena[pi] != 0u8 {
+                    fail farm_err_at(.Corrupt, "BSG1 arena has nonzero padding after slab ${index}", "BSG1 arena", "zero every alignment padding byte")
+                }
+                pi += 1u64
+            }
+            allocation_end = padded_end
+        } else if end == arena.len() {
+            allocation_end = end
+        } else {
+            if padded_end != arena.len() {
+                fail farm_err_at(.Corrupt, "BSG1 arena final allocation has wrong padding length", "BSG1 arena", "trim or zero-pad the final allocation exactly")
+            }
+            let pi = end
+            while pi < padded_end {
+                if arena[pi] != 0u8 {
+                    fail farm_err_at(.Corrupt, "BSG1 arena has nonzero final padding", "BSG1 arena", "zero every alignment padding byte")
+                }
+                pi += 1u64
+            }
+            allocation_end = padded_end
+        }
+        ranges.push((offset, allocation_end))
+        offset = allocation_end
+        index += 1u64
+    }
+    if offset != arena.len() {
+        fail farm_err_at(.Corrupt, "BSG1 arena length mismatch", "BSG1 arena", "remove trailing arena bytes")
+    }
+    ranges
+}
+
+priv fn man_bsg_parse_frame(bytes: [u8]) -> ManBsgFrame fails { FarmError } {
+    if bytes.len() < man_BSG_FRAME_HEADER {
+        fail farm_err_at(.Corrupt, "BSG1 frame is shorter than its header", "BSG1 frame", "supply a complete BSGF frame")
+    }
+    let mi: u64 = 0u64
+    while mi < 4u64 {
+        if bytes[mi] != man_BSG_MAGIC[mi] {
+            fail farm_err_at(.Corrupt, "bad BSG1 frame magic", "BSG1 frame", "supply a BSGF frame")
+        }
+        mi += 1u64
+    }
+    if man_read_u16_le(bytes, 4u64) != 1u16 {
+        fail farm_err_at(.Corrupt, "unsupported BSG1 frame version", "BSG1 frame", "use frame version 1")
+    }
+    if man_read_u16_le(bytes, 6u64) != 0u16 {
+        fail farm_err_at(.Corrupt, "unsupported BSG1 frame flags", "BSG1 frame", "clear all frame flags")
+    }
+    let descriptor_len = man_read_u64_le(bytes, 8u64)
+    let arena_len = man_read_u64_le(bytes, 16u64)
+    if descriptor_len > std.u64.MAX - man_BSG_FRAME_HEADER {
+        fail farm_err_at(.Invalid, "BSG1 frame descriptor offset overflow", "BSG1 frame", "reduce the descriptor size")
+    }
+    let prefix_len = man_BSG_FRAME_HEADER + descriptor_len
+    if arena_len > std.u64.MAX - prefix_len {
+        fail farm_err_at(.Invalid, "BSG1 frame length overflow", "BSG1 frame", "reduce the frame size")
+    }
+    let total = prefix_len + arena_len
+    if total != bytes.len() {
+        fail farm_err_at(.Corrupt, "BSG1 frame length disagrees with its header", "BSG1 frame", "recompute the descriptor and arena lengths from the frame")
+    }
+    if total > man_MAX_DATA {
+        fail farm_err_at(.Invalid, "BSG1 frame exceeds payload limit", "BSG1 frame", "reduce the frame size")
+    }
+    let descriptor = bytes[man_BSG_FRAME_HEADER..prefix_len]
+    let arena = bytes[prefix_len..bytes.len()]
+    let entries = man_bsg_parse_descriptor(descriptor)?
+    let slab_ranges = man_bsg_parse_arena(arena, entries)?
+    ManBsgFrame {
+        descriptor_start: man_BSG_FRAME_HEADER,
+        descriptor_end: prefix_len,
+        arena_start: prefix_len,
+        arena_end: total,
+        slab_ranges: slab_ranges,
+    }
+}
+
+pub fn man_bsg_validate(bytes: [u8]) -> () fails { FarmError } {
+    let _ = man_bsg_parse_frame(bytes)?
+}
+
+pub fn man_bsg_unpack(bytes: [u8]) -> (Vec<u8>, Vec<u8>) fails { FarmError } {
+    let f = man_bsg_parse_frame(bytes)?
+    (bytes_slice_vec(bytes, f.descriptor_start, f.descriptor_end), bytes_slice_vec(bytes, f.arena_start, f.arena_end))
+}
+
+pub fn man_bsg_pack(descriptor: [u8], arena: [u8]) -> Vec<u8> fails { FarmError } {
+    if descriptor.len() > std.u64.MAX - man_BSG_FRAME_HEADER {
+        fail farm_err_at(.Invalid, "BSG1 frame size overflow", "BSG1 pack", "reduce the descriptor size")
+    }
+    let total = man_BSG_FRAME_HEADER + descriptor.len() + arena.len()
+    if total > man_MAX_DATA {
+        fail farm_err_at(.Invalid, "BSG1 frame exceeds payload limit", "BSG1 pack", "reduce the frame size")
+    }
+    let entries = man_bsg_parse_descriptor(descriptor)?
+    let _ = man_bsg_parse_arena(arena, entries)?
+    let out = Vec.with_capacity<u8>(total)
+    out.push_bytes(man_BSG_MAGIC)
+    out.push_u16_le(1u16)
+    out.push_u16_le(0u16)
+    out.push_u64_le(descriptor.len())
+    out.push_u64_le(arena.len())
+    out.push_bytes(descriptor)
+    out.push_bytes(arena)
+    out
+}
+
+priv fn man_bsg_push_leaves(mut out: Vec<ManChunk>, bytes: [u8], start: u64, end: u64) {
+    let p = start
+    while p < end {
+        let stop = man_min_u64(p + CHUNK_SIZE, end)
+        out.push(man_chunk_from_bytes(bytes[p..stop]))
+        p = stop
+    }
+}
+
+pub fn man_bsg_chunks(bytes: [u8]) -> Vec<ManChunk> fails { FarmError } {
+    let f = man_bsg_parse_frame(bytes)?
+    let desc_end = f.descriptor_end
+    let arena_start = f.arena_start
+    let out = Vec.new<ManChunk>()
+    man_bsg_push_leaves(mut out, bytes, 0u64, desc_end)
+    for r in f.slab_ranges {
+        man_bsg_push_leaves(mut out, bytes, arena_start + r.0, arena_start + r.1)
+    }
+    out
+}
+
+// ---------------- CAS streaming ----------------
+
+pub fn man_manifest_into_cas(h: view std.sync.Shared<std.sync.Mutex<CasState>>, m: ManManifest, version: u8, data: [u8]) -> u32 needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let version = man_manifest_resolve_version(m, version)
+    if data.len() != m.len {
+        fail farm_err_at(.Invalid, "data is ${data.len()} bytes but the manifest declares ${m.len}", "manifest CAS upload", "upload the exact payload the manifest describes")
+    }
+    let i: u64 = 0u64
+    while i < m.chunks.len() {
+        let b = man_manifest_bounds(m, version, i.to_u32())?
+        let c = m.chunks[i]
+        let slice = data[b.0..b.1]
+        if !man_chunk_check(c, slice) {
+            fail farm_err_at(.Corrupt, "chunk ${i} failed verification before CAS upload", "manifest CAS upload", "re-read the source payload")
+        }
+        let cc = CasChunk { hash: c.blake3, len: c.len, sha256: c.sha256 }
+        cas_put(h, cc, slice)?
+        i += 1u64
+    }
+    m.chunks.len().to_u32()
+}
+
+priv fn man_farm_io_fail(what: str) -> FarmError needs { FarmOs } {
+    let e = FarmOs.last_errno().to_u64()
+    farm_err_at(.Io, "${what} failed (errno ${e})", "file system staging", "check the path, ownership, permissions and free disk space")
+}
+
+priv fn man_path_parent(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if std.text.byte(path, i) == '/' {
+            if i == 0u64 { return "/".clone() }
+            let s: view str = path[0u64..i]
+            return s.to_owned()
+        }
+    }
+    ".".clone()
+}
+
+priv fn man_path_base(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if std.text.byte(path, i) == '/' {
+            let s: view str = path[i + 1u64..path.len()]
+            return s.to_owned()
+        }
+    }
+    path.clone()
+}
+
+priv fn man_write_fd_all(fd: i32, bytes: [u8], what: str) -> () needs { FarmOs } fails { FarmError } {
+    let off: u64 = 0u64
+    while off < bytes.len() {
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_write(fd, bytes[off..], -1i32, mut n)
+        if rc != 0i32 {
+            fail man_farm_io_fail(what)
+        }
+        if n == 0u64 {
+            fail farm_err_at(.Io, "${what}: short zero-byte write", "file system staging", "retry with free disk space")
+        }
+        off += n
+    }
+}
+
+pub fn man_manifest_stage_from_cas(h: view std.sync.Shared<std.sync.Mutex<CasState>>, m: ManManifest, version: u8, dest_path: str) -> ManStageResult needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let version = man_manifest_resolve_version(m, version)
+    man_manifest_check_structure(m, version)?
+    let parent = man_path_parent(dest_path)
+    let fname = man_path_base(dest_path)
+    if fname.len() == 0u64 || fname == "." || fname == ".." {
+        fail farm_err_at(.Invalid, "staged destination path has no file name: ${dest_path}", "manifest staging", "pass a destination file path such as <dir>/scene.blend")
+    }
+    let pb = std.bytes.of_str(parent)
+    let dirfd = FarmOs.open_dir_anchored(pb, 1i32, 448u32)
+    if dirfd < 0i32 {
+        fail man_farm_io_fail("open staging directory")
+    }
+    let pid = FarmOs.getpid().to_u64()
+    let attempt: u64 = 0u64
+    let tfd: i32 = -1i32
+    let tname = "".clone()
+    while attempt < 16u64 {
+        let mix = std.perf.now_ns() ^ (pid << 32u64) ^ (attempt.wrapping_mul(0x9e3779b97f4a7c15u64))
+        let hex = std.text.fmt_hex_u64(mix, 16u64)
+        let tn = ".tmp-${hex}"
+        let tb = std.bytes.of_str(tn)
+        let r = FarmOs.openat_nofollow(dirfd, tb, 13u32, 384u32)
+        if r >= 0i32 {
+            tfd = r
+            tname = tn
+            break
+        }
+        let e = FarmOs.last_errno()
+        if e != 17i32 && e != 183i32 {
+            let _ = FarmOs.fd_close(dirfd)
+            fail man_farm_io_fail("create staging temporary file")
+        }
+        attempt += 1u64
+    }
+    if tfd < 0i32 {
+        let _ = FarmOs.fd_close(dirfd)
+        fail farm_err_at(.Io, "could not allocate a unique staging temporary file after 16 attempts", "manifest staging", "remove stale .tmp-* files in the destination directory")
+    }
+    let digest = std.crypto.Sha256.new()
+    let written: u64 = 0u64
+    let i: u64 = 0u64
+    while i < m.chunks.len() {
+        let b = man_manifest_bounds(m, version, i.to_u32())?
+        let c = m.chunks[i]
+        if !cas_has(h, c.blake3)? {
+            let tb = std.bytes.of_str(tname)
+            let _ = FarmOs.fd_close(tfd)
+            let _ = FarmOs.unlinkat(dirfd, tb, 0i32)
+            let _ = FarmOs.fd_close(dirfd)
+            return ManStageResult {
+                ok: false,
+                bad_index: i.to_u32(),
+                bad_hash: c.blake3,
+                bad_present: false,
+                bytes: written,
+                detail: "chunk ${i} is absent from the local CAS",
+            }
+        }
+        let bytes = try { cas_get(h, c.blake3)? } catch {
+            FarmError { .. } => {
+                let tb = std.bytes.of_str(tname)
+                let _ = FarmOs.fd_close(tfd)
+                let _ = FarmOs.unlinkat(dirfd, tb, 0i32)
+                let _ = FarmOs.fd_close(dirfd)
+                return ManStageResult {
+                    ok: false,
+                    bad_index: i.to_u32(),
+                    bad_hash: c.blake3,
+                    bad_present: true,
+                    bytes: written,
+                    detail: "chunk ${i} could not be read from the local CAS",
+                }
+            },
+        }
+        if !man_chunk_check(c, bytes) || bytes.len() != c.len.to_u64() {
+            let tb = std.bytes.of_str(tname)
+            let _ = FarmOs.fd_close(tfd)
+            let _ = FarmOs.unlinkat(dirfd, tb, 0i32)
+            let _ = FarmOs.fd_close(dirfd)
+            return ManStageResult {
+                ok: false,
+                bad_index: i.to_u32(),
+                bad_hash: c.blake3,
+                bad_present: true,
+                bytes: written,
+                detail: "chunk ${i} failed its dual-digest check in the local CAS",
+            }
+        }
+        digest.update(bytes)
+        try { man_write_fd_all(tfd, bytes, "write staged manifest payload")? } catch {
+            FarmError { .. } => {
+                let tb = std.bytes.of_str(tname)
+                let _ = FarmOs.fd_close(tfd)
+                let _ = FarmOs.unlinkat(dirfd, tb, 0i32)
+                let _ = FarmOs.fd_close(dirfd)
+                fail man_farm_io_fail("write staged manifest payload")
+            },
+        }
+        i += 1u64
+    }
+    let final_hash = digest.finish()
+    if !ct_eq_32(final_hash, m.sha256.raw) {
+        let tb = std.bytes.of_str(tname)
+        let _ = FarmOs.fd_close(tfd)
+        let _ = FarmOs.unlinkat(dirfd, tb, 0i32)
+        let _ = FarmOs.fd_close(dirfd)
+        return ManStageResult {
+            ok: false,
+            bad_index: 0u32,
+            bad_hash: m.sha256,
+            bad_present: true,
+            bytes: written,
+            detail: "reassembled payload did not match the manifest sha256",
+        }
+    }
+    let src = FarmOs.fsync(tfd, 0i32)
+    if src != 0i32 {
+        let tb = std.bytes.of_str(tname)
+        let _ = FarmOs.fd_close(tfd)
+        let _ = FarmOs.unlinkat(dirfd, tb, 0i32)
+        let _ = FarmOs.fd_close(dirfd)
+        fail man_farm_io_fail("flush staged manifest payload")
+    }
+    let crc = FarmOs.fd_close(tfd)
+    if crc != 0i32 {
+        let tb = std.bytes.of_str(tname)
+        let _ = FarmOs.unlinkat(dirfd, tb, 0i32)
+        let _ = FarmOs.fd_close(dirfd)
+        fail man_farm_io_fail("close staged manifest payload")
+    }
+    let tb = std.bytes.of_str(tname)
+    let nb = std.bytes.of_str(fname)
+    let rrc = FarmOs.renameat(dirfd, tb, nb)
+    if rrc != 0i32 {
+        let _ = FarmOs.unlinkat(dirfd, tb, 0i32)
+        let _ = FarmOs.fd_close(dirfd)
+        fail man_farm_io_fail("rename staged manifest payload into place")
+    }
+    let _ = FarmOs.fsync(dirfd, 1i32)
+    let _ = FarmOs.fd_close(dirfd)
+    ManStageResult {
+        ok: true,
+        bad_index: 0u32,
+        bad_hash: ZERO_HASH32,
+        bad_present: false,
+        bytes: written,
+        detail: "",
+    }
+}
+
+// ---------------- BASIM001 / BAFLUID1 slice model ----------------
+
+@derive(Copy)
+pub struct ManSimFluidSample {
+    pub number: u32,
+    pub data: Option<(u64, u64)>,
+    pub scalars: Option<(u64, u64)>,
+}
+
+pub struct ManSimFluidTrack {
+    pub name: str,
+    pub layer: u8,
+    pub index: Option<(u64, u64)>,
+    pub frames: Vec<(i32, ManSimFluidSample)>,
+}
+
+@derive(Copy)
+pub struct ManSimSnowChunk {
+    pub hash: [u8;32],
+    pub span: (u64, u64),
+}
+
+pub struct ManSimSnowSample {
+    pub number: u32,
+    pub data: Option<(u64, u64)>,
+    pub chunk_refs: Vec<u32>,
+}
+
+pub struct ManSimSnowTrack {
+    pub index: u32,
+    pub target_object: str,
+    pub fps: f32,
+    pub show_powder_mesh: bool,
+    pub mist_density: f32,
+    pub mist_cell: f32,
+    pub snow_material: str,
+    pub flake_material: str,
+    pub powder_material: str,
+    pub frames: Vec<(i32, ManSimSnowSample)>,
+}
+
+@derive(Copy)
+pub struct ManSimLiquid01Sample {
+    pub number: u32,
+    pub data: Option<(u64, u64)>,
+}
+
+pub struct ManSimLiquid01Track {
+    pub index: u32,
+    pub fps: f32,
+    pub body_material: str,
+    pub spray_material: str,
+    pub pool_material: str,
+    pub frames: Vec<(i32, ManSimLiquid01Sample)>,
+}
+
+pub struct ManSimActorTrack {
+    pub entity: str,
+    pub frames: Vec<(i32, Option<(u64, u64)>)>,
+}
+
+pub struct ManSimIndex {
+    pub blend: u64,
+    pub fluid_tracks: Vec<ManSimFluidTrack>,
+    pub snow_chunks: Vec<ManSimSnowChunk>,
+    pub snow_tracks: Vec<ManSimSnowTrack>,
+    pub liquid01_tracks: Vec<ManSimLiquid01Track>,
+    pub actor_tracks: Vec<ManSimActorTrack>,
+}
+
+pub struct ManLegacyTrack {
+    pub name: str,
+    pub layer: str,
+    pub index: Option<(u64, u64)>,
+    pub frames: Vec<(i32, ManSimFluidSample)>,
+}
+
+pub struct ManSliceIndex {
+    pub kind: u8,
+    pub blend: u64,
+    pub tracks: Vec<ManLegacyTrack>,
+    pub sim: Option<ManSimIndex>,
+    pub shared_chunks: Vec<u32>,
+    pub cold_bytes: u64,
+    pub sample_peak: u64,
+    pub payload_end: u64,
+}
+
+priv fn man_arr32_cmp_le(a: [u8;32], b: [u8;32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] < b[i] { return true }
+        if a[i] > b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn man_u32_sorted_contains(v: Vec<u32>, x: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi = v.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let m = v[mid]
+        if m == x { return true }
+        if m < x { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+priv fn man_sort_u32(mut v: Vec<u32>) -> () {
+    let i: u64 = 1u64
+    while i < v.len() {
+        let x = v[i]
+        let j = i
+        while j > 0u64 && v[j - 1u64] > x {
+            v[j] = v[j - 1u64]
+            j -= 1u64
+        }
+        v[j] = x
+        i += 1u64
+    }
+}
+
+priv fn man_sort_dedup_u32(mut v: Vec<u32>) -> () {
+    man_sort_u32(mut v)
+    let out = Vec.new<u32>()
+    let i: u64 = 0u64
+    while i < v.len() {
+        if out.len() == 0u64 || out[out.len() - 1u64] != v[i] {
+            out.push(v[i])
+        }
+        i += 1u64
+    }
+    v.clear()
+    for x in out { v.push(x) }
+}
+
+priv fn man_slice_take(data: [u8], mut pos: u64, n: u64, what: str) -> () fails { FarmError } {
+    if n > data.len() || pos > data.len() - n {
+        fail farm_err_at(.Corrupt, "truncated ${what}", "sim bundle parser", "supply a complete BASIM001 index")
+    }
+    pos += n
+}
+
+priv fn man_slice_u8(data: [u8], mut pos: u64, what: str) -> u8 fails { FarmError } {
+    man_slice_take(data, mut pos, 1u64, what)?
+    let v = data[pos - 1u64]
+    v
+}
+
+priv fn man_slice_u32(data: [u8], mut pos: u64, what: str) -> u32 fails { FarmError } {
+    man_slice_take(data, mut pos, 4u64, what)?
+    man_read_u32_le(data, pos - 4u64)
+}
+
+priv fn man_slice_i32(data: [u8], mut pos: u64, what: str) -> i32 fails { FarmError } {
+    man_slice_take(data, mut pos, 4u64, what)?
+    std.bytes.load_i32_le(data, pos - 4u64)
+}
+
+priv fn man_slice_u64(data: [u8], mut pos: u64, what: str) -> u64 fails { FarmError } {
+    man_slice_take(data, mut pos, 8u64, what)?
+    man_read_u64_le(data, pos - 8u64)
+}
+
+priv fn man_slice_f32(data: [u8], mut pos: u64, what: str) -> f32 fails { FarmError } {
+    man_slice_take(data, mut pos, 4u64, what)?
+    man_read_f32_le(data, pos - 4u64)
+}
+
+priv fn man_slice_count(data: [u8], mut pos: u64, min_elem: u64, what: str) -> u64 fails { FarmError } {
+    let n = man_slice_u32(data, mut pos, what)?
+    let remaining = if pos >= data.len() { 0u64 } else { data.len() - pos }
+    if min_elem > 0u64 && n.to_u64() > remaining / min_elem {
+        fail farm_err_at(.Corrupt, "truncated BASIM001 ${what} table", "sim bundle parser", "supply a complete BASIM001 index")
+    }
+    n.to_u64()
+}
+
+priv fn man_slice_str(data: [u8], mut pos: u64, what: str) -> str fails { FarmError } {
+    let n = man_slice_count(data, mut pos, 1u64, what)?
+    let start = pos
+    man_slice_take(data, mut pos, n, what)?
+    let s = try { std.text.from_utf8_slice(data[start..pos])? } catch {
+        std.Malformed { .. } => fail farm_err_at(.Corrupt, "invalid UTF-8 in BASIM001 ${what}", "sim bundle parser", "store valid UTF-8 strings"),
+    }
+    s
+}
+
+priv fn man_slice_span(data: [u8], mut pos: u64, what: str) -> (u64, u64) fails { FarmError } {
+    let start = man_slice_u64(data, mut pos, what)?
+    let end = man_slice_u64(data, mut pos, what)?
+    if start >= end {
+        fail farm_err_at(.Corrupt, "BASIM001 ${what} is an empty or inverted span", "sim bundle parser", "ensure every extent has start < end")
+    }
+    (start, end)
+}
+
+priv fn man_slice_opt_span(data: [u8], mut pos: u64, what: str) -> Option<(u64, u64)> fails { FarmError } {
+    let tag = man_slice_u8(data, mut pos, what)?
+    if tag == 0u8 { return Option.None }
+    if tag == 1u8 { return Option.Some(man_slice_span(data, mut pos, what)?) }
+    fail farm_err_at(.Corrupt, "invalid BASIM001 optional span tag ${tag}", "sim bundle parser", "use optional span tag 0 or 1")
+}
+
+priv fn man_slice_arr32(data: [u8], mut pos: u64, what: str) -> [u8;32] fails { FarmError } {
+    man_slice_take(data, mut pos, 32u64, what)?
+    man_arr32_from_slice(data, pos - 32u64)
+}
+
+priv fn man_sim_is_empty(sim: ManSimIndex) -> bool {
+    sim.fluid_tracks.len() == 0u64 && sim.snow_tracks.len() == 0u64 && sim.liquid01_tracks.len() == 0u64 && sim.actor_tracks.len() == 0u64
+}
+
+pub fn man_sim_decode(bytes: [u8]) -> ManSimIndex fails { FarmError } {
+    let pos: u64 = 0u64
+    let version = man_slice_u32(bytes, mut pos, "index version")?
+    if version != 1u32 && version != 2u32 {
+        fail farm_err_at(.Corrupt, "unsupported BASIM001 version ${version}", "sim bundle parser", "use BASIM001 index version 1 or 2")
+    }
+    let blend = man_slice_u64(bytes, mut pos, "blend length")?
+    let fluid_count = man_slice_count(bytes, mut pos, 10u64, "fluid track")?
+    let fluid_tracks = Vec.with_capacity<ManSimFluidTrack>(fluid_count)
+    let ti: u64 = 0u64
+    while ti < fluid_count {
+        let name = man_slice_str(bytes, mut pos, "fluid track name")?
+        let layer = man_slice_u8(bytes, mut pos, "fluid layer")?
+        if layer > 5u8 {
+            fail farm_err_at(.Corrupt, "unknown BASIM001 fluid layer tag ${layer}", "sim bundle parser", "use a fluid layer tag 0..=5")
+        }
+        let index = man_slice_opt_span(bytes, mut pos, "fluid index span")?
+        let frame_count = man_slice_count(bytes, mut pos, 10u64, "fluid frame")?
+        let frames = Vec.with_capacity<(i32, ManSimFluidSample)>(frame_count)
+        let prev_frame: i32 = 0i32
+        let have_prev = false
+        let fi: u64 = 0u64
+        while fi < frame_count {
+            let frame = man_slice_i32(bytes, mut pos, "fluid frame")?
+            if have_prev && prev_frame >= frame {
+                fail farm_err_at(.Corrupt, "BASIM001 fluid frames are not strictly ascending", "sim bundle parser", "sort fluid frames by ascending frame number")
+            }
+            prev_frame = frame
+            have_prev = true
+            let number = man_slice_u32(bytes, mut pos, "fluid sample number")?
+            let data = man_slice_opt_span(bytes, mut pos, "fluid data span")?
+            let scalars = man_slice_opt_span(bytes, mut pos, "fluid scalars span")?
+            frames.push((frame, ManSimFluidSample { number: number, data: data, scalars: scalars }))
+            fi += 1u64
+        }
+        fluid_tracks.push(ManSimFluidTrack { name: name, layer: layer, index: index, frames: frames })
+        ti += 1u64
+    }
+    let chunk_count = man_slice_count(bytes, mut pos, 48u64, "snow chunk")?
+    let snow_chunks = Vec.with_capacity<ManSimSnowChunk>(chunk_count)
+    let prev_hash: [u8;32] = [0u8;32]
+    let have_hash = false
+    let ci: u64 = 0u64
+    while ci < chunk_count {
+        let hash = man_slice_arr32(bytes, mut pos, "snow chunk hash")?
+        if have_hash && man_arr32_cmp_le(hash, prev_hash) {
+            fail farm_err_at(.Corrupt, "BASIM001 snow chunks are not strictly sorted by hash", "sim bundle parser", "sort snow chunks by strictly ascending hash")
+        }
+        prev_hash = hash
+        have_hash = true
+        let span = man_slice_span(bytes, mut pos, "snow chunk span")?
+        snow_chunks.push(ManSimSnowChunk { hash: hash, span: span })
+        ci += 1u64
+    }
+    let snow_count = man_slice_count(bytes, mut pos, 40u64, "snow track")?
+    let snow_tracks = Vec.with_capacity<ManSimSnowTrack>(snow_count)
+    let si: u64 = 0u64
+    while si < snow_count {
+        let index = man_slice_u32(bytes, mut pos, "snow track index")?
+        let target_object = man_slice_str(bytes, mut pos, "snow target object")?
+        let fps = man_slice_f32(bytes, mut pos, "snow fps")?
+        if !std.f32.is_finite(fps) || fps < 0.0f32 {
+            fail farm_err_at(.Corrupt, "invalid BASIM001 snow fps", "sim bundle parser", "set a finite non-negative snow fps")
+        }
+        let flags = man_slice_u32(bytes, mut pos, "snow flags")?
+        if (flags & 0xffff_fffEu32) != 0u32 {
+            fail farm_err_at(.Corrupt, "unknown BASIM001 snow flags ${flags}", "sim bundle parser", "clear unknown snow flag bits")
+        }
+        let mist_density = man_slice_f32(bytes, mut pos, "snow mist density")?
+        let mist_cell = man_slice_f32(bytes, mut pos, "snow mist cell")?
+        if !std.f32.is_finite(mist_density) || mist_density < 0.0f32 || !std.f32.is_finite(mist_cell) || mist_cell < 0.0f32 {
+            fail farm_err_at(.Corrupt, "invalid BASIM001 snow mist parameters", "sim bundle parser", "set finite non-negative mist density and cell values")
+        }
+        let snow_material = man_slice_str(bytes, mut pos, "snow material")?
+        let flake_material = man_slice_str(bytes, mut pos, "snow flake material")?
+        let powder_material = man_slice_str(bytes, mut pos, "snow powder material")?
+        let frame_count = man_slice_count(bytes, mut pos, 13u64, "snow frame")?
+        let frames = Vec.with_capacity<(i32, ManSimSnowSample)>(frame_count)
+        let prev_frame: i32 = 0i32
+        let have_prev = false
+        let fi: u64 = 0u64
+        while fi < frame_count {
+            let frame = man_slice_i32(bytes, mut pos, "snow frame")?
+            if have_prev && prev_frame >= frame {
+                fail farm_err_at(.Corrupt, "BASIM001 snow frames are not strictly ascending", "sim bundle parser", "sort snow frames by ascending frame number")
+            }
+            prev_frame = frame
+            have_prev = true
+            let number = man_slice_u32(bytes, mut pos, "snow sample number")?
+            let data = man_slice_opt_span(bytes, mut pos, "snow data span")?
+            let ref_count = man_slice_count(bytes, mut pos, 4u64, "snow chunk ref")?
+            let chunk_refs = Vec.with_capacity<u32>(ref_count)
+            let prev_ref: u32 = 0u32
+            let have_ref = false
+            let ri: u64 = 0u64
+            while ri < ref_count {
+                let idx = man_slice_u32(bytes, mut pos, "snow chunk ref")?
+                if have_ref && prev_ref >= idx {
+                    fail farm_err_at(.Corrupt, "BASIM001 snow chunk refs are not strictly sorted", "sim bundle parser", "sort chunk references by ascending index")
+                }
+                if idx.to_u64() >= snow_chunks.len() {
+                    fail farm_err_at(.Corrupt, "BASIM001 snow chunk ref ${idx} is out of bounds", "sim bundle parser", "reference an existing snow chunk index")
+                }
+                prev_ref = idx
+                have_ref = true
+                chunk_refs.push(idx)
+                ri += 1u64
+            }
+            frames.push((frame, ManSimSnowSample { number: number, data: data, chunk_refs: chunk_refs }))
+            fi += 1u64
+        }
+        snow_tracks.push(ManSimSnowTrack {
+            index: index,
+            target_object: target_object,
+            fps: fps,
+            show_powder_mesh: (flags & 1u32) != 0u32,
+            mist_density: mist_density,
+            mist_cell: mist_cell,
+            snow_material: snow_material,
+            flake_material: flake_material,
+            powder_material: powder_material,
+            frames: frames,
+        })
+        si += 1u64
+    }
+    let liq_count = man_slice_count(bytes, mut pos, 24u64, "liquid01 track")?
+    let liquid01_tracks = Vec.with_capacity<ManSimLiquid01Track>(liq_count)
+    let li: u64 = 0u64
+    while li < liq_count {
+        let index = man_slice_u32(bytes, mut pos, "liquid01 track index")?
+        let fps = man_slice_f32(bytes, mut pos, "liquid01 fps")?
+        if !std.f32.is_finite(fps) || fps < 0.0f32 {
+            fail farm_err_at(.Corrupt, "invalid BASIM001 liquid01 fps", "sim bundle parser", "set a finite non-negative liquid01 fps")
+        }
+        let body_material = man_slice_str(bytes, mut pos, "liquid01 body material")?
+        let spray_material = man_slice_str(bytes, mut pos, "liquid01 spray material")?
+        let pool_material = man_slice_str(bytes, mut pos, "liquid01 pool material")?
+        let frame_count = man_slice_count(bytes, mut pos, 9u64, "liquid01 frame")?
+        let frames = Vec.with_capacity<(i32, ManSimLiquid01Sample)>(frame_count)
+        let prev_frame: i32 = 0i32
+        let have_prev = false
+        let fi: u64 = 0u64
+        while fi < frame_count {
+            let frame = man_slice_i32(bytes, mut pos, "liquid01 frame")?
+            if have_prev && prev_frame >= frame {
+                fail farm_err_at(.Corrupt, "BASIM001 liquid01 frames are not strictly ascending", "sim bundle parser", "sort liquid01 frames by ascending frame number")
+            }
+            prev_frame = frame
+            have_prev = true
+            let number = man_slice_u32(bytes, mut pos, "liquid01 sample number")?
+            let data = man_slice_opt_span(bytes, mut pos, "liquid01 data span")?
+            frames.push((frame, ManSimLiquid01Sample { number: number, data: data }))
+            fi += 1u64
+        }
+        liquid01_tracks.push(ManSimLiquid01Track {
+            index: index,
+            fps: fps,
+            body_material: body_material,
+            spray_material: spray_material,
+            pool_material: pool_material,
+            frames: frames,
+        })
+        li += 1u64
+    }
+    let actor_tracks = Vec.with_capacity<ManSimActorTrack>(0u64)
+    if version == 2u32 {
+        let actor_count = man_slice_count(bytes, mut pos, 8u64, "actor track")?
+        let ai: u64 = 0u64
+        while ai < actor_count {
+            let entity = man_slice_str(bytes, mut pos, "actor entity")?
+            let frame_count = man_slice_count(bytes, mut pos, 5u64, "actor frame")?
+            let frames = Vec.with_capacity<(i32, Option<(u64, u64)>)>(frame_count)
+            let prev_frame: i32 = 0i32
+            let have_prev = false
+            let fi: u64 = 0u64
+            while fi < frame_count {
+                let frame = man_slice_i32(bytes, mut pos, "actor frame")?
+                if have_prev && prev_frame >= frame {
+                    fail farm_err_at(.Corrupt, "BASIM001 actor frames are not strictly ascending", "sim bundle parser", "sort actor frames by ascending frame number")
+                }
+                prev_frame = frame
+                have_prev = true
+                let span = man_slice_opt_span(bytes, mut pos, "actor span")?
+                frames.push((frame, span))
+                fi += 1u64
+            }
+            actor_tracks.push(ManSimActorTrack { entity: entity, frames: frames })
+            ai += 1u64
+        }
+    }
+    if pos != bytes.len() {
+        fail farm_err_at(.Corrupt, "trailing bytes in BASIM001 index", "sim bundle parser", "pass exactly the encoded index body")
+    }
+    ManSimIndex {
+        blend: blend,
+        fluid_tracks: fluid_tracks,
+        snow_chunks: snow_chunks,
+        snow_tracks: snow_tracks,
+        liquid01_tracks: liquid01_tracks,
+        actor_tracks: actor_tracks,
+    }
+}
+
+priv fn man_extent_check(span: (u64, u64), blend: u64, payload_end: u64, exact: bool, mut spans: Vec<(u64, u64)>, label: str) -> () fails { FarmError } {
+    if !(span.0 >= blend && span.0 < span.1 && span.1 <= payload_end) {
+        fail farm_err_at(.Corrupt, "invalid ${label} extent", "sim bundle parser", "keep every extent inside blend..payload_end with start < end")
+    }
+    if !exact { return }
+    let i: u64 = 0u64
+    while i < spans.len() {
+        if spans[i].0 == span.0 {
+            if spans[i].1 != span.1 {
+                fail farm_err_at(.Corrupt, "aliased ${label} extent", "sim bundle parser", "each start offset may describe only one extent")
+            }
+            return
+        }
+        i += 1u64
+    }
+    spans.push(span)
+}
+
+priv fn man_extents_partition(mut spans: Vec<(u64, u64)>, blend: u64, payload_end: u64, label: str) -> () fails { FarmError } {
+    let i: u64 = 1u64
+    while i < spans.len() {
+        let x = spans[i]
+        let j = i
+        while j > 0u64 && spans[j - 1u64].0 > x.0 {
+            spans[j] = spans[j - 1u64]
+            j -= 1u64
+        }
+        spans[j] = x
+        i += 1u64
+    }
+    let next: u64 = blend
+    for s in spans {
+        if s.0 != next {
+            fail farm_err_at(.Corrupt, "overlap or gap in ${label} extents", "sim bundle parser", "tile the payload extents exactly from blend to payload_end")
+        }
+        next = s.1
+    }
+    if next != payload_end {
+        fail farm_err_at(.Corrupt, "unindexed ${label} payload", "sim bundle parser", "include every payload byte in an indexed extent")
+    }
+}
+
+priv fn man_sim_validate_extents(sim: ManSimIndex, payload_end: u64, exact: bool) -> () fails { FarmError } {
+    let spans = Vec.new<(u64, u64)>()
+    for track in sim.fluid_tracks {
+        if track.index is .Some(s) {
+            man_extent_check(s, sim.blend, payload_end, exact, mut spans, "BASIM001")?
+        }
+        for f in track.frames {
+            if f.1.data is .Some(s) {
+                man_extent_check(s, sim.blend, payload_end, exact, mut spans, "BASIM001")?
+            }
+            if f.1.scalars is .Some(s) {
+                man_extent_check(s, sim.blend, payload_end, exact, mut spans, "BASIM001")?
+            }
+        }
+    }
+    for c in sim.snow_chunks {
+        man_extent_check(c.span, sim.blend, payload_end, exact, mut spans, "BASIM001")?
+    }
+    for track in sim.snow_tracks {
+        for f in track.frames {
+            if f.1.data is .Some(s) {
+                man_extent_check(s, sim.blend, payload_end, exact, mut spans, "BASIM001")?
+            }
+        }
+    }
+    for track in sim.liquid01_tracks {
+        for f in track.frames {
+            if f.1.data is .Some(s) {
+                man_extent_check(s, sim.blend, payload_end, exact, mut spans, "BASIM001")?
+            }
+        }
+    }
+    for track in sim.actor_tracks {
+        for f in track.frames {
+            if f.1 is .Some(s) {
+                man_extent_check(s, sim.blend, payload_end, exact, mut spans, "BASIM001")?
+            }
+        }
+    }
+    if exact {
+        man_extents_partition(mut spans, sim.blend, payload_end, "BASIM001")?
+    }
+}
+
+priv fn man_sim_shared_chunks(sim: ManSimIndex) -> Vec<u32> {
+    let all = Vec.new<u32>()
+    for track in sim.snow_tracks {
+        if track.frames.len() >= 2u64 {
+            let first_refs = track.frames[0u64].1.chunk_refs
+            let common = Vec.new<u32>()
+            for r in first_refs {
+                common.push(r)
+            }
+            let fi: u64 = 1u64
+            while fi < track.frames.len() && common.len() > 0u64 {
+                let refs = track.frames[fi].1.chunk_refs
+                let next = Vec.new<u32>()
+                for r in common {
+                    if man_u32_sorted_contains(refs, r) {
+                        next.push(r)
+                    }
+                }
+                common = next
+                fi += 1u64
+            }
+            for r in common {
+                all.push(r)
+            }
+        }
+    }
+    man_sort_dedup_u32(mut all)
+    all
+}
+
+priv fn man_peak_add(mut peaks: Vec<(i32, u64)>, frame: i32, add: u64) {
+    let i: u64 = 0u64
+    while i < peaks.len() {
+        if peaks[i].0 == frame {
+            peaks[i].1 = peaks[i].1.saturating_add(add)
+            return
+        }
+        i += 1u64
+    }
+    peaks.push((frame, add))
+}
+
+priv fn man_peak_max(peaks: Vec<(i32, u64)>) -> u64 {
+    let best: u64 = 0u64
+    for p in peaks {
+        if p.1 > best { best = p.1 }
+    }
+    best
+}
+
+priv fn man_seen_chunk_add(mut seen: Vec<(i32, Vec<u32>)>, frame: i32, idx: u32) -> bool {
+    let i: u64 = 0u64
+    while i < seen.len() {
+        if seen[i].0 == frame {
+            if man_u32_sorted_contains(seen[i].1, idx) {
+                return false
+            }
+            seen[i].1.push(idx)
+            return true
+        }
+        i += 1u64
+    }
+    let refs = Vec.new<u32>()
+    refs.push(idx)
+    seen.push((frame, refs))
+    true
+}
+
+priv fn man_span_len(s: (u64, u64)) -> u64 {
+    if s.1 > s.0 { s.1 - s.0 } else { 0u64 }
+}
+
+priv fn man_slice_parse_sim(scene: [u8]) -> Option<(ManSimIndex, u64)> fails { FarmError } {
+    if !man_bytes_end_eq(scene, man_SIM_MAGIC) {
+        return Option.None
+    }
+    let body = scene[0u64..scene.len() - 8u64]
+    if body.len() < 4u64 {
+        fail farm_err_at(.Corrupt, "short BASIM001 footer", "sim bundle parser", "supply a complete BASIM001 trailer")
+    }
+    let end = body.len() - 4u64
+    let len = man_read_u32_le(body, end).to_u64()
+    if len > end {
+        fail farm_err_at(.Corrupt, "invalid BASIM001 index length", "sim bundle parser", "recompute the encoded index length")
+    }
+    let payload_end = end - len
+    let sim = man_sim_decode(body[payload_end..end])?
+    if sim.blend > payload_end || man_sim_is_empty(sim) {
+        fail farm_err_at(.Corrupt, "invalid BASIM001 blend prefix", "sim bundle parser", "include at least one sim track and keep blend within the payload")
+    }
+    man_sim_validate_extents(sim, payload_end, false)?
+    Option.Some((sim, payload_end))
+}
+
+priv fn man_json_kind_is(doc: JsonDoc, node: u32, k: JsonKind) -> bool {
+    doc.kind(node) == k
+}
+
+priv fn man_json_req_u64(doc: JsonDoc, node: u32, key: str) -> u64 fails { FarmError } {
+    if !man_json_kind_is(doc, node, JsonKind.Obj) {
+        fail farm_err_at(.Corrupt, "legacy BAFLUID1 JSON entry is not an object", "BAFLUID1 parser", "re-encode the legacy fluid footer with the parser's schema")
+    }
+    let n = match doc.obj_get(node, key) {
+        .Some(v) => v,
+        .None => fail farm_err_at(.Corrupt, "legacy BAFLUID1 JSON entry is missing field ${key}", "BAFLUID1 parser", "include every required field"),
+    }
+    match doc.as_u64(n) {
+        .Some(v) => v,
+        .None => fail farm_err_at(.Corrupt, "legacy BAFLUID1 JSON field ${key} is not an unsigned integer", "BAFLUID1 parser", "use a non-negative integer value"),
+    }
+}
+
+priv fn man_json_req_i64(doc: JsonDoc, node: u32, key: str) -> i64 fails { FarmError } {
+    if !man_json_kind_is(doc, node, JsonKind.Obj) {
+        fail farm_err_at(.Corrupt, "legacy BAFLUID1 JSON entry is not an object", "BAFLUID1 parser", "re-encode the legacy fluid footer with the parser's schema")
+    }
+    let n = match doc.obj_get(node, key) {
+        .Some(v) => v,
+        .None => fail farm_err_at(.Corrupt, "legacy BAFLUID1 JSON entry is missing field ${key}", "BAFLUID1 parser", "include every required field"),
+    }
+    match doc.as_i64(n) {
+        .Some(v) => v,
+        .None => fail farm_err_at(.Corrupt, "legacy BAFLUID1 JSON field ${key} is not an integer", "BAFLUID1 parser", "use an integer value"),
+    }
+}
+
+priv fn man_json_req_str(doc: JsonDoc, node: u32, key: str) -> str fails { FarmError } {
+    if !man_json_kind_is(doc, node, JsonKind.Obj) {
+        fail farm_err_at(.Corrupt, "legacy BAFLUID1 JSON entry is not an object", "BAFLUID1 parser", "re-encode the legacy fluid footer with the parser's schema")
+    }
+    let n = match doc.obj_get(node, key) {
+        .Some(v) => v,
+        .None => fail farm_err_at(.Corrupt, "legacy BAFLUID1 JSON entry is missing field ${key}", "BAFLUID1 parser", "include every required field"),
+    }
+    match doc.as_str(n) {
+        .Some(v) => v,
+        .None => fail farm_err_at(.Corrupt, "legacy BAFLUID1 JSON field ${key} is not a string", "BAFLUID1 parser", "use a JSON string value"),
+    }
+}
+
+priv fn man_json_span_value(doc: JsonDoc, node: u32) -> (u64, u64) fails { FarmError } {
+    if !man_json_kind_is(doc, node, JsonKind.Obj) {
+        fail farm_err_at(.Corrupt, "legacy BAFLUID1 JSON span is not an object", "BAFLUID1 parser", "encode spans as {start,end}")
+    }
+    let start = man_json_req_u64(doc, node, "start")?
+    let end = man_json_req_u64(doc, node, "end")?
+    (start, end)
+}
+
+priv fn man_json_opt_span(doc: JsonDoc, node: u32) -> Option<(u64, u64)> fails { FarmError } {
+    match doc.kind(node) {
+        .Null => Option.None,
+        .Obj => Option.Some(man_json_span_value(doc, node)?),
+        _ => fail farm_err_at(.Corrupt, "legacy BAFLUID1 JSON optional span is neither null nor an object", "BAFLUID1 parser", "encode absent spans as null and present spans as {start,end}"),
+    }
+}
+
+priv fn man_legacy_track_frame_put(mut frames: Vec<(i32, ManSimFluidSample)>, frame: i32, sample: ManSimFluidSample) {
+    let i: u64 = 0u64
+    while i < frames.len() {
+        if frames[i].0 == frame {
+            frames[i].1 = sample
+            return
+        }
+        i += 1u64
+    }
+    frames.push((frame, sample))
+}
+
+priv fn man_sort_fluid_frames(mut frames: Vec<(i32, ManSimFluidSample)>) {
+    let i: u64 = 1u64
+    while i < frames.len() {
+        let x = frames[i]
+        let j = i
+        while j > 0u64 && frames[j - 1u64].0 > x.0 {
+            frames[j] = frames[j - 1u64]
+            j -= 1u64
+        }
+        frames[j] = x
+        i += 1u64
+    }
+}
+
+priv fn man_legacy_parse(scene: [u8], bytes_len: u64, linked_tails: u64) -> Option<ManSliceIndex> fails { FarmError } {
+    if !man_bytes_end_eq(scene, man_FLUID_MAGIC) {
+        return Option.None
+    }
+    let body = scene[0u64..scene.len() - 8u64]
+    if body.len() < 4u64 {
+        fail farm_err_at(.Corrupt, "short legacy BAFLUID1 footer", "BAFLUID1 parser", "supply a complete legacy fluid trailer")
+    }
+    let end = body.len() - 4u64
+    let len = man_read_u32_le(body, end).to_u64()
+    if len > man_MAX_INDEX_LEGACY || len > end {
+        fail farm_err_at(.Corrupt, "invalid legacy BAFLUID1 index length", "BAFLUID1 parser", "keep the JSON index within 32 MiB and inside the scene")
+    }
+    let payload_end = end - len
+    let json = body[payload_end..end]
+    let doc = try { json_parse_strict(json, 64u64, true)? } catch {
+        CodecError { .. } => fail farm_err_at(.Corrupt, "legacy BAFLUID1 JSON footer is malformed", "BAFLUID1 parser", "re-encode the legacy fluid footer with valid JSON"),
+    }
+    let root = doc.root()
+    if !man_json_kind_is(doc, root, JsonKind.Obj) {
+        fail farm_err_at(.Corrupt, "legacy BAFLUID1 JSON root is not an object", "BAFLUID1 parser", "encode {blend,tracks}")
+    }
+    let blend = man_json_req_u64(doc, root, "blend")?
+    if blend == 0u64 || blend > payload_end {
+        fail farm_err_at(.Corrupt, "invalid BAFLUID1 blend prefix", "BAFLUID1 parser", "keep blend in 1..=payload_end")
+    }
+    let tracks_node = match doc.obj_get(root, "tracks") {
+        .Some(v) => v,
+        .None => fail farm_err_at(.Corrupt, "legacy BAFLUID1 JSON is missing tracks", "BAFLUID1 parser", "include a non-empty tracks array"),
+    }
+    if !man_json_kind_is(doc, tracks_node, JsonKind.Arr) {
+        fail farm_err_at(.Corrupt, "legacy BAFLUID1 tracks is not an array", "BAFLUID1 parser", "encode tracks as an array")
+    }
+    let track_count = doc.arr_len(tracks_node)
+    if track_count == 0u64 {
+        fail farm_err_at(.Corrupt, "legacy BAFLUID1 tracks array is empty", "BAFLUID1 parser", "include at least one fluid track")
+    }
+    let tracks = Vec.with_capacity<ManLegacyTrack>(track_count)
+    let mut_tails: u64 = 2u64 + linked_tails
+    let spans = Vec.new<(u64, u64)>()
+    let peaks = Vec.new<(i32, u64)>()
+    let index_len_sum: u64 = 0u64
+    let ti: u64 = 0u64
+    while ti < track_count {
+        let tnode = match doc.arr_at(tracks_node, ti) {
+            .Some(v) => v,
+            .None => fail farm_err_at(.Corrupt, "legacy BAFLUID1 track array is truncated", "BAFLUID1 parser", "include every track entry"),
+        }
+        let name = man_json_req_str(doc, tnode, "name")?
+        let layer = man_json_req_str(doc, tnode, "layer")?
+        let index: Option<(u64, u64)> = match doc.obj_get(tnode, "index") {
+            .Some(v) => man_json_opt_span(doc, v)?,
+            .None => Option.None,
+        }
+        if index is .Some(is) {
+            mut_tails += 1u64
+            index_len_sum = index_len_sum.saturating_add(man_span_len(is))
+            man_extent_check(is, blend, payload_end, true, mut spans, "BAFLUID1")?
+        }
+        let frames_node = match doc.obj_get(tnode, "frames") {
+            .Some(v) => v,
+            .None => fail farm_err_at(.Corrupt, "legacy BAFLUID1 track is missing frames", "BAFLUID1 parser", "include a frames object"),
+        }
+        if !man_json_kind_is(doc, frames_node, JsonKind.Obj) {
+            fail farm_err_at(.Corrupt, "legacy BAFLUID1 frames is not an object", "BAFLUID1 parser", "encode frames as an object keyed by frame number")
+        }
+        let frame_count = doc.obj_len(frames_node)
+        let frames = Vec.with_capacity<(i32, ManSimFluidSample)>(frame_count)
+        let mut_data_count: u64 = 0u64
+        let mut_scalar_count: u64 = 0u64
+        let fi: u64 = 0u64
+        while fi < frame_count {
+            let key = match doc.obj_key_at(frames_node, fi) {
+                .Some(v) => v,
+                .None => fail farm_err_at(.Corrupt, "legacy BAFLUID1 frames key missing", "BAFLUID1 parser", "include every frame key"),
+            }
+            let frame_i64 = match parse_i64_strict(key) {
+                .Some(v) => v,
+                .None => fail farm_err_at(.Corrupt, "legacy BAFLUID1 frame key '${key}' is not an integer", "BAFLUID1 parser", "key frames by decimal integers"),
+            }
+            if frame_i64 < -2147483648i64 || frame_i64 > 2147483647i64 {
+                fail farm_err_at(.Corrupt, "legacy BAFLUID1 frame key '${key}' exceeds the 32-bit frame range", "BAFLUID1 parser", "use a 32-bit frame number")
+            }
+            let frame = frame_i64.to_i32()
+            let snode = match doc.obj_val_at(frames_node, fi) {
+                .Some(v) => v,
+                .None => fail farm_err_at(.Corrupt, "legacy BAFLUID1 sample is missing", "BAFLUID1 parser", "include a sample object for every frame"),
+            }
+            let number_u64 = man_json_req_u64(doc, snode, "number")?
+            if number_u64 > 4294967295u64 {
+                fail farm_err_at(.Corrupt, "legacy BAFLUID1 sample number exceeds u32", "BAFLUID1 parser", "use a 32-bit sample number")
+            }
+            let data: Option<(u64, u64)> = match doc.obj_get(snode, "data") {
+                .Some(v) => man_json_opt_span(doc, v)?,
+                .None => Option.None,
+            }
+            let scalars: Option<(u64, u64)> = match doc.obj_get(snode, "scalars") {
+                .Some(v) => man_json_opt_span(doc, v)?,
+                .None => Option.None,
+            }
+            let mut_size: u64 = 0u64
+            if data is .Some(ds) {
+                man_extent_check(ds, blend, payload_end, true, mut spans, "BAFLUID1")?
+                mut_size = mut_size.saturating_add(man_span_len(ds))
+                if mut_data_count < man_MAX_UNITS {
+                    mut_data_count += 1u64
+                }
+            }
+            if scalars is .Some(ss) {
+                man_extent_check(ss, blend, payload_end, true, mut spans, "BAFLUID1")?
+                mut_size = mut_size.saturating_add(man_span_len(ss))
+                if mut_scalar_count < man_MAX_UNITS {
+                    mut_scalar_count += 1u64
+                }
+            }
+            if mut_size > 0u64 {
+                man_peak_add(mut peaks, frame, mut_size)
+            }
+            man_legacy_track_frame_put(mut frames, frame, ManSimFluidSample { number: number_u64.to_u32(), data: data, scalars: scalars })
+            fi += 1u64
+        }
+        man_sort_fluid_frames(mut frames)
+        mut_tails += mut_data_count + mut_scalar_count
+        if mut_tails > man_MAX_TAILS {
+            fail farm_err_at(.Invalid, "fluid projection exceeds descriptor capacity", "BAFLUID1 parser", "reduce the number of independent sample leaves")
+        }
+        tracks.push(ManLegacyTrack { name: name, layer: layer, index: index, frames: frames })
+        ti += 1u64
+    }
+    man_extents_partition(mut spans, blend, payload_end, "BAFLUID1")?
+    let sample_peak = man_peak_max(peaks)
+    let fixed = bytes_len.saturating_sub(payload_end).saturating_add(blend).saturating_add(index_len_sum)
+    let cold_bytes = man_min_u64(fixed.saturating_add(sample_peak), bytes_len)
+    Option.Some(ManSliceIndex {
+        kind: 1u8,
+        blend: blend,
+        tracks: tracks,
+        sim: Option.None,
+        shared_chunks: Vec.new<u32>(),
+        cold_bytes: cold_bytes,
+        sample_peak: sample_peak,
+        payload_end: payload_end,
+    })
+}
+
+priv fn man_slice_index_parse(bytes: [u8], scene: [u8], linked: Option<LinkedIndex>) -> Option<ManSliceIndex> fails { FarmError } {
+    let linked_tails: u64 = if linked is .Some(idx) { idx.files.len() + 1u64 } else { 0u64 }
+    if man_bytes_end_eq(scene, man_SIM_MAGIC) {
+        let parsed = man_slice_parse_sim(scene)?
+        match parsed {
+            .None => fail farm_err_at(.Corrupt, "missing BASIM001 trailer", "sim bundle parser", "supply a complete BASIM001 trailer"),
+            .Some(p) => {
+                let sim = p.0
+                let payload_end = p.1
+                if sim.blend == 0u64 {
+                    fail farm_err_at(.Corrupt, "invalid blend prefix", "sim bundle parser", "keep blend greater than zero")
+                }
+                man_sim_validate_extents(sim, payload_end, true)?
+                let shared = man_sim_shared_chunks(sim)
+                let tails: u64 = 2u64 + linked_tails
+                if shared.len() > 0u64 { tails = tails + 1u64 }
+                if sim.snow_chunks.len() > shared.len() { tails = tails + 1u64 }
+                for track in sim.fluid_tracks {
+                    if track.index is .Some(_) { tails += 1u64 }
+                    let dc: u64 = 0u64
+                    let sc: u64 = 0u64
+                    for f in track.frames {
+                        if f.1.data is .Some(_) && dc < man_MAX_UNITS { dc += 1u64 }
+                        if f.1.scalars is .Some(_) && sc < man_MAX_UNITS { sc += 1u64 }
+                    }
+                    tails += dc + sc
+                }
+                for track in sim.snow_tracks {
+                    let c: u64 = 0u64
+                    for f in track.frames {
+                        if f.1.data is .Some(_) && c < man_MAX_UNITS { c += 1u64 }
+                    }
+                    tails += c
+                }
+                for track in sim.liquid01_tracks {
+                    let c: u64 = 0u64
+                    for f in track.frames {
+                        if f.1.data is .Some(_) && c < man_MAX_UNITS { c += 1u64 }
+                    }
+                    tails += c
+                }
+                for track in sim.actor_tracks {
+                    let c: u64 = 0u64
+                    for f in track.frames {
+                        if f.1 is .Some(_) && c < man_MAX_UNITS { c += 1u64 }
+                    }
+                    tails += c
+                }
+                if tails > man_MAX_TAILS {
+                    fail farm_err_at(.Invalid, "sim projection exceeds descriptor capacity", "sim bundle parser", "reduce independent sample leaves or frames")
+                }
+                let fixed: u64 = bytes.len().saturating_sub(payload_end - sim.blend)
+                let mut_fixed = fixed
+                for track in sim.fluid_tracks {
+                    if track.index is .Some(s) {
+                        mut_fixed = mut_fixed.saturating_add(man_span_len(s))
+                    }
+                }
+                for idx in shared {
+                    if idx.to_u64() < sim.snow_chunks.len() {
+                        mut_fixed = mut_fixed.saturating_add(man_span_len(sim.snow_chunks[idx.to_u64()].span))
+                    }
+                }
+                let peaks = Vec.new<(i32, u64)>()
+                let seen = Vec.new<(i32, Vec<u32>)>()
+                for track in sim.fluid_tracks {
+                    for f in track.frames {
+                        let mut_sz: u64 = 0u64
+                        if f.1.data is .Some(s) { mut_sz = mut_sz.saturating_add(man_span_len(s)) }
+                        if f.1.scalars is .Some(s) { mut_sz = mut_sz.saturating_add(man_span_len(s)) }
+                        if mut_sz > 0u64 { man_peak_add(mut peaks, f.0, mut_sz) }
+                    }
+                }
+                for track in sim.snow_tracks {
+                    for f in track.frames {
+                        let mut_sz: u64 = 0u64
+                        if f.1.data is .Some(s) { mut_sz = mut_sz.saturating_add(man_span_len(s)) }
+                        if mut_sz > 0u64 { man_peak_add(mut peaks, f.0, mut_sz) }
+                        for r in f.1.chunk_refs {
+                            if !man_u32_sorted_contains(shared, r) {
+                                if man_seen_chunk_add(mut seen, f.0, r) && r.to_u64() < sim.snow_chunks.len() {
+                                    man_peak_add(mut peaks, f.0, man_span_len(sim.snow_chunks[r.to_u64()].span))
+                                }
+                            }
+                        }
+                    }
+                }
+                for track in sim.liquid01_tracks {
+                    for f in track.frames {
+                        if f.1.data is .Some(s) {
+                            man_peak_add(mut peaks, f.0, man_span_len(s))
+                        }
+                    }
+                }
+                for track in sim.actor_tracks {
+                    for f in track.frames {
+                        if f.1 is .Some(s) {
+                            man_peak_add(mut peaks, f.0, man_span_len(s))
+                        }
+                    }
+                }
+                let sample_peak = man_peak_max(peaks)
+                let cold_bytes = man_min_u64(mut_fixed.saturating_add(sample_peak), bytes.len())
+                return Option.Some(ManSliceIndex {
+                    kind: 2u8,
+                    blend: sim.blend,
+                    tracks: Vec.new<ManLegacyTrack>(),
+                    sim: Option.Some(sim),
+                    shared_chunks: shared,
+                    cold_bytes: cold_bytes,
+                    sample_peak: sample_peak,
+                    payload_end: payload_end,
+                })
+            },
+        }
+    }
+    man_legacy_parse(scene, bytes.len(), linked_tails)?
+}
+
+// ---------------- projection view ----------------
+
+pub enum ManViewPart {
+    Source { start: u64, end: u64 },
+    Footer(Vec<u8>),
+}
+
+pub struct ManView {
+    pub parts: Vec<ManViewPart>,
+    pub len: u64,
+    pub shared_prefix: u32,
+    pub shared_assets: u32,
+    pub shared_end: u32,
+    pub sample_bytes: u64,
+}
+
+priv fn man_view_new() -> ManView {
+    ManView {
+        parts: Vec.new<ManViewPart>(),
+        len: 0u64,
+        shared_prefix: 0u32,
+        shared_assets: 0u32,
+        shared_end: 0u32,
+        sample_bytes: 0u64,
+    }
+}
+
+priv fn man_view_add(mut v: ManView, bytes: [u8], start: u64, end: u64) -> () fails { FarmError } {
+    if start > end || end > bytes.len() {
+        fail farm_err_at(.Corrupt, "projected source span ${start}..${end} is outside the ${bytes.len()} byte scene", "slice projection", "check the BASIM001 extents against the scene payload")
+    }
+    let pos = start
+    while pos < end {
+        let take = man_min_u64(CHUNK_SIZE, end - pos)
+        v.parts.push(ManViewPart.Source { start: pos, end: pos + take })
+        v.len += take
+        pos += take
+    }
+}
+
+priv fn man_view_footer(mut v: ManView, data: Vec<u8>) {
+    v.len += data.len()
+    let pos: u64 = 0u64
+    while pos < data.len() {
+        let take = man_min_u64(CHUNK_SIZE, data.len() - pos)
+        let leaf = bytes_slice_vec(data, pos, pos + take)
+        v.parts.push(ManViewPart.Footer(leaf))
+        pos += take
+    }
+}
+
+priv fn man_view_add_packed(mut v: ManView, bytes: [u8], spans: Vec<(u64, u64)>) -> Vec<(u64, u64)> fails { FarmError } {
+    let out = Vec.new<(u64, u64)>()
+    if spans.len() == 0u64 {
+        return out
+    }
+    let contiguous: bool = true
+    let wi: u64 = 1u64
+    while wi < spans.len() {
+        if spans[wi - 1u64].1 != spans[wi].0 {
+            contiguous = false
+        }
+        wi += 1u64
+    }
+    if contiguous {
+        let cursor: u64 = v.len
+        for s in spans {
+            let n = man_span_len(s)
+            out.push((cursor, cursor + n))
+            cursor += n
+        }
+        let first = spans[0u64]
+        let last = spans[spans.len() - 1u64]
+        man_view_add(mut v, bytes, first.0, last.1)?
+        return out
+    }
+    let cap = CHUNK_SIZE
+    let buf = Vec.new<u8>()
+    for s in spans {
+        let start = v.len
+        let rest_pos = s.0
+        let rest_end = s.1
+        while rest_pos < rest_end {
+            let room = cap - buf.len()
+            let take = man_min_u64(rest_end - rest_pos, room)
+            buf.push_bytes(bytes[rest_pos..rest_pos + take])
+            rest_pos += take
+            if buf.len() == cap {
+                let full = std.mem.replace(mut buf, Vec.new<u8>())
+                v.parts.push(ManViewPart.Footer(full))
+            }
+        }
+        v.len += man_span_len(s)
+        out.push((start, v.len))
+    }
+    if buf.len() > 0u64 {
+        let rest = std.mem.replace(mut buf, Vec.new<u8>())
+        v.parts.push(ManViewPart.Footer(rest))
+    }
+    out
+}
+
+priv fn man_view_leaf(v: ManView, bytes: [u8], index: u64) -> Vec<u8> fails { FarmError } {
+    if index >= v.parts.len() {
+        fail farm_err_at(.Invalid, "invalid projected leaf index ${index}", "slice projection", "request a leaf within the projected view")
+    }
+    match v.parts[index] {
+        .Source { start, end } => bytes_slice_vec(bytes, start, end),
+        .Footer(data) => data.clone(),
+    }
+}
+
+priv fn man_remap_span(bytes: [u8], mut mapped: Map<u64, (u64, u64)>, mut view: ManView, span: (u64, u64)) -> (u64, u64) fails { FarmError } {
+    let hit = mapped.lookup(span.0)
+    if hit is .Some(v) {
+        return v
+    }
+    let start = view.len
+    man_view_add(mut view, bytes, span.0, span.1)?
+    let dst = (start, view.len)
+    mapped.insert(span.0, dst)
+    dst
+}
+
+priv fn man_remap_opt(bytes: [u8], mut mapped: Map<u64, (u64, u64)>, mut view: ManView, span: Option<(u64, u64)>) -> Option<(u64, u64)> fails { FarmError } {
+    match span {
+        .Some(s) => Option.Some(man_remap_span(bytes, mut mapped, mut view, s)?),
+        .None => Option.None,
+    }
+}
+
+priv fn man_sort_units(mut units: Vec<Unit>) {
+    let i: u64 = 1u64
+    while i < units.len() {
+        let j = i
+        while j > 0u64 && units[j - 1u64].frame > units[j].frame {
+            let tmp = units[j - 1u64]
+            units[j - 1u64] = units[j]
+            units[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn man_find_fluid_idx(frames: Vec<(i32, ManSimFluidSample)>, frame: i32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi = frames.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if frames[mid].0 == frame { return Option.Some(mid) }
+        if frames[mid].0 < frame { lo = mid + 1u64 } else { hi = mid }
+    }
+    Option.None
+}
+
+priv fn man_find_snow_idx(frames: Vec<(i32, ManSimSnowSample)>, frame: i32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi = frames.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if frames[mid].0 == frame { return Option.Some(mid) }
+        if frames[mid].0 < frame { lo = mid + 1u64 } else { hi = mid }
+    }
+    Option.None
+}
+
+priv fn man_find_liquid_idx(frames: Vec<(i32, ManSimLiquid01Sample)>, frame: i32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi = frames.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if frames[mid].0 == frame { return Option.Some(mid) }
+        if frames[mid].0 < frame { lo = mid + 1u64 } else { hi = mid }
+    }
+    Option.None
+}
+
+priv fn man_find_actor_idx(frames: Vec<(i32, Option<(u64, u64)>)>, frame: i32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi = frames.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if frames[mid].0 == frame { return Option.Some(mid) }
+        if frames[mid].0 < frame { lo = mid + 1u64 } else { hi = mid }
+    }
+    Option.None
+}
+
+priv fn man_put_fluid_frame(mut frames: Vec<(i32, ManSimFluidSample)>, frame: i32, sample: ManSimFluidSample) {
+    if frames.len() > 0u64 && frames[frames.len() - 1u64].0 == frame {
+        frames[frames.len() - 1u64].1 = sample
+        return
+    }
+    frames.push((frame, sample))
+}
+
+priv fn man_put_snow_frame(mut frames: Vec<(i32, ManSimSnowSample)>, frame: i32, sample: ManSimSnowSample) {
+    if frames.len() > 0u64 && frames[frames.len() - 1u64].0 == frame {
+        frames[frames.len() - 1u64].1 = sample.clone()
+        return
+    }
+    frames.push((frame, sample.clone()))
+}
+
+priv fn man_put_liquid_frame(mut frames: Vec<(i32, ManSimLiquid01Sample)>, frame: i32, sample: ManSimLiquid01Sample) {
+    if frames.len() > 0u64 && frames[frames.len() - 1u64].0 == frame {
+        frames[frames.len() - 1u64].1 = sample
+        return
+    }
+    frames.push((frame, sample))
+}
+
+priv fn man_put_actor_frame(mut frames: Vec<(i32, Option<(u64, u64)>)>, frame: i32, span: Option<(u64, u64)>) {
+    if frames.len() > 0u64 && frames[frames.len() - 1u64].0 == frame {
+        frames[frames.len() - 1u64].1 = span
+        return
+    }
+    frames.push((frame, span))
+}
+
+priv fn man_copy_snow_meta(t: ManSimSnowTrack) -> ManSimSnowTrack {
+    ManSimSnowTrack {
+        index: t.index,
+        target_object: t.target_object.clone(),
+        fps: t.fps,
+        show_powder_mesh: t.show_powder_mesh,
+        mist_density: t.mist_density,
+        mist_cell: t.mist_cell,
+        snow_material: t.snow_material.clone(),
+        flake_material: t.flake_material.clone(),
+        powder_material: t.powder_material.clone(),
+        frames: Vec.new<(i32, ManSimSnowSample)>(),
+    }
+}
+
+priv fn man_copy_liquid_meta(t: ManSimLiquid01Track) -> ManSimLiquid01Track {
+    ManSimLiquid01Track {
+        index: t.index,
+        fps: t.fps,
+        body_material: t.body_material.clone(),
+        spray_material: t.spray_material.clone(),
+        pool_material: t.pool_material.clone(),
+        frames: Vec.new<(i32, ManSimLiquid01Sample)>(),
+    }
+}
+
+priv fn man_copy_actor_meta(t: ManSimActorTrack) -> ManSimActorTrack {
+    ManSimActorTrack {
+        entity: t.entity.clone(),
+        frames: Vec.new<(i32, Option<(u64, u64)>)>(),
+    }
+}
+
+// ---------------- BASIM001 encoder ----------------
+
+priv fn man_sim_put_span(mut w: BinWriter, s: (u64, u64)) -> () fails { FarmError } {
+    if s.0 >= s.1 {
+        fail farm_err_at(.Invalid, "BASIM001 span is empty or inverted", "sim bundle encoder", "only encode non-empty ascending spans")
+    }
+    w.put_u64_le(s.0)
+    w.put_u64_le(s.1)
+}
+
+priv fn man_sim_put_opt_span(mut w: BinWriter, s: Option<(u64, u64)>) -> () fails { FarmError } {
+    match s {
+        .Some(v) => {
+            w.put_u8(1u8)
+            man_sim_put_span(mut w, v)?
+        },
+        .None => w.put_u8(0u8),
+    }
+}
+
+priv fn man_sim_encode_trailer(blend: u64, fluid_tracks: Vec<ManSimFluidTrack>, snow_chunks: Vec<ManSimSnowChunk>, snow_tracks: Vec<ManSimSnowTrack>, liquid01_tracks: Vec<ManSimLiquid01Track>, actor_tracks: Vec<ManSimActorTrack>) -> Vec<u8> fails { FarmError } {
+    let w = BinWriter.with_cap(256u64)
+    let version = if actor_tracks.len() > 0u64 { 2u32 } else { 1u32 }
+    w.put_u32_le(version)
+    w.put_u64_le(blend)
+    w.put_u32_le(fluid_tracks.len().to_u32())
+    for track in fluid_tracks {
+        w.put_le_str(track.name)
+        w.put_u8(track.layer)
+        man_sim_put_opt_span(mut w, track.index)?
+        w.put_u32_le(track.frames.len().to_u32())
+        for f in track.frames {
+            w.put_i32_le(f.0)
+            w.put_u32_le(f.1.number)
+            man_sim_put_opt_span(mut w, f.1.data)?
+            man_sim_put_opt_span(mut w, f.1.scalars)?
+        }
+    }
+    w.put_u32_le(snow_chunks.len().to_u32())
+    let prev_hash: [u8;32] = [0u8;32]
+    let have_hash = false
+    let ci: u64 = 0u64
+    while ci < snow_chunks.len() {
+        let c = snow_chunks[ci]
+        if have_hash && man_arr32_cmp_le(c.hash, prev_hash) {
+            fail farm_err_at(.Invalid, "BASIM001 snow chunks must be strictly sorted by hash", "sim bundle encoder", "sort snow chunks by strictly ascending hash")
+        }
+        prev_hash = c.hash
+        have_hash = true
+        w.put_raw(c.hash)
+        man_sim_put_span(mut w, c.span)?
+        ci += 1u64
+    }
+    w.put_u32_le(snow_tracks.len().to_u32())
+    for track in snow_tracks {
+        if !std.f32.is_finite(track.fps) || track.fps < 0.0f32 {
+            fail farm_err_at(.Invalid, "invalid BASIM001 snow fps", "sim bundle encoder", "set a finite non-negative snow fps")
+        }
+        if !std.f32.is_finite(track.mist_density) || track.mist_density < 0.0f32 || !std.f32.is_finite(track.mist_cell) || track.mist_cell < 0.0f32 {
+            fail farm_err_at(.Invalid, "invalid BASIM001 snow mist parameters", "sim bundle encoder", "set finite non-negative mist density and cell values")
+        }
+        w.put_u32_le(track.index)
+        w.put_le_str(track.target_object)
+        w.put_f32_le(track.fps)
+        let flags = if track.show_powder_mesh { 1u32 } else { 0u32 }
+        w.put_u32_le(flags)
+        w.put_f32_le(track.mist_density)
+        w.put_f32_le(track.mist_cell)
+        w.put_le_str(track.snow_material)
+        w.put_le_str(track.flake_material)
+        w.put_le_str(track.powder_material)
+        w.put_u32_le(track.frames.len().to_u32())
+        for f in track.frames {
+            w.put_i32_le(f.0)
+            w.put_u32_le(f.1.number)
+            man_sim_put_opt_span(mut w, f.1.data)?
+            w.put_u32_le(f.1.chunk_refs.len().to_u32())
+            let prev_ref: u32 = 0u32
+            let have_ref = false
+            for r in f.1.chunk_refs {
+                if have_ref && prev_ref >= r {
+                    fail farm_err_at(.Invalid, "BASIM001 snow chunk refs must be strictly sorted", "sim bundle encoder", "sort chunk references by ascending index")
+                }
+                if r.to_u64() >= snow_chunks.len() {
+                    fail farm_err_at(.Invalid, "BASIM001 snow chunk ref out of bounds", "sim bundle encoder", "reference an existing snow chunk index")
+                }
+                prev_ref = r
+                have_ref = true
+                w.put_u32_le(r)
+            }
+        }
+    }
+    w.put_u32_le(liquid01_tracks.len().to_u32())
+    for track in liquid01_tracks {
+        if !std.f32.is_finite(track.fps) || track.fps < 0.0f32 {
+            fail farm_err_at(.Invalid, "invalid BASIM001 liquid01 fps", "sim bundle encoder", "set a finite non-negative liquid01 fps")
+        }
+        w.put_u32_le(track.index)
+        w.put_f32_le(track.fps)
+        w.put_le_str(track.body_material)
+        w.put_le_str(track.spray_material)
+        w.put_le_str(track.pool_material)
+        w.put_u32_le(track.frames.len().to_u32())
+        for f in track.frames {
+            w.put_i32_le(f.0)
+            w.put_u32_le(f.1.number)
+            man_sim_put_opt_span(mut w, f.1.data)?
+        }
+    }
+    if actor_tracks.len() > 0u64 {
+        w.put_u32_le(actor_tracks.len().to_u32())
+        for track in actor_tracks {
+            w.put_le_str(track.entity)
+            w.put_u32_le(track.frames.len().to_u32())
+            for f in track.frames {
+                w.put_i32_le(f.0)
+                man_sim_put_opt_span(mut w, f.1)?
+            }
+        }
+    }
+    let body = w.into_vec()
+    if body.len() > 4294967295u64 {
+        fail farm_err_at(.Invalid, "BASIM001 index exceeds u32 length", "sim bundle encoder", "reduce the sim track table")
+    }
+    let out = Vec.with_capacity<u8>(body.len() + 12u64)
+    out.push_bytes(body)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(man_SIM_MAGIC)
+    out
+}
+
+// ---------------- legacy BAFLUID1 JSON encoder ----------------
+
+priv fn man_json_put_opt_span(mut w: JsonWriter, span: Option<(u64, u64)>) {
+    match span {
+        .Some(s) => {
+            w.begin_obj()
+            w.field_u64("start", s.0)
+            w.field_u64("end", s.1)
+            w.end_obj()
+        },
+        .None => w.null(),
+    }
+}
+
+priv fn man_legacy_encode_trailer(blend: u64, tracks: Vec<ManLegacyTrack>) -> Vec<u8> fails { FarmError } {
+    let w = JsonWriter.new()
+    w.begin_obj()
+    w.key("blend")
+    w.u64(blend)
+    w.key("tracks")
+    w.begin_arr()
+    for track in tracks {
+        w.begin_obj()
+        w.field_str("name", track.name)
+        w.field_str("layer", track.layer)
+        w.key("index")
+        man_json_put_opt_span(mut w, track.index)
+        w.key("frames")
+        w.begin_obj()
+        for f in track.frames {
+            let key = ""
+            std.text.push_i64(mut key, f.0.to_i64())
+            w.key(key)
+            w.begin_obj()
+            w.field_u64("number", f.1.number.to_u64())
+            w.key("data")
+            man_json_put_opt_span(mut w, f.1.data)
+            w.key("scalars")
+            man_json_put_opt_span(mut w, f.1.scalars)
+            w.end_obj()
+        }
+        w.end_obj()
+        w.end_obj()
+    }
+    w.end_arr()
+    w.end_obj()
+    let text = w.finish()
+    let body = std.bytes.of_str(text)
+    if body.len() > man_MAX_INDEX_LEGACY {
+        fail farm_err_at(.Invalid, "fluid index too large", "BAFLUID1 encoder", "reduce track/frame metadata size")
+    }
+    let out = Vec.with_capacity<u8>(body.len() + 12u64)
+    out.push_bytes(body)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(man_FLUID_MAGIC)
+    out
+}
+
+// ---------------- finalize projections ----------------
+
+priv fn man_finalize_projection(recipe: Recipe, bytes: [u8], linked: Option<LinkedIndex>, mut view: ManView, prefix: u64) -> ManSliceBundle fails { FarmError } {
+    let assets = view.parts.len()
+    let is_linked: bool = false
+    if linked is .Some(src) {
+        is_linked = true
+        let idx = src.clone()
+        let old_scene_len = idx.scene_len
+        idx.scene_len = view.len
+        let pos = old_scene_len
+        for f in idx.files {
+            let len = f.len
+            if pos > bytes.len() || len > bytes.len() - pos {
+                fail farm_err_at(.Corrupt, "linked file extent is outside the projected scene", "slice projection", "re-stage the linked bundle with a valid BALINK01 index")
+            }
+            man_view_add(mut view, bytes, pos, pos + len)?
+            pos += len
+        }
+        let footer = linked_index_encode(idx, true)
+        man_view_footer(mut view, footer)
+    } else {
+        is_linked = false
+    }
+    let end_assets = if is_linked { view.parts.len() - 1u64 } else { assets }
+    view.shared_prefix = prefix.to_u32()
+    view.shared_assets = assets.to_u32()
+    view.shared_end = end_assets.to_u32()
+    let digest = std.crypto.Sha256.new()
+    let chunks = Vec.with_capacity<ManChunk>(view.parts.len())
+    let cap = man_min_u64(view.len, 16777216u64)
+    let data = Vec.with_capacity<u8>(cap)
+    let i: u64 = 0u64
+    while i < view.parts.len() {
+        let leaf = man_view_leaf(view, bytes, i)?
+        digest.update(leaf)
+        data.push_bytes(leaf)
+        chunks.push(man_chunk_from_bytes(leaf))
+        i += 1u64
+    }
+    let digest_arr = digest.finish()
+    let version = if is_linked { man_FILE_LEAVES } else { man_SLICED }
+    let m = ManManifest {
+        chunks: chunks,
+        len: view.len,
+        sha256: Hash32 { raw: digest_arr },
+        recipe: recipe,
+        ocio: Option.None,
+        version: version,
+    }
+    man_manifest_check_structure(m, version)?
+    let descriptor = man_manifest_encode(m, version)?
+    let root = man_sha_hash(descriptor)
+    ManSliceBundle {
+        manifest: m,
+        descriptor: descriptor,
+        root: root,
+        data: data,
+        prefix: prefix.to_u32(),
+        assets: assets.to_u32(),
+        end: end_assets.to_u32(),
+        sample_bytes: view.sample_bytes,
+        version: version,
+    }
+}
+
+// ---------------- project base ----------------
+
+priv fn man_project_legacy_base(recipe: Recipe, bytes: [u8], linked: Option<LinkedIndex>, slice: ManSliceIndex) -> ManSliceBundle fails { FarmError } {
+    let view = man_view_new()
+    let mapped = Map.new<u64, (u64, u64)>()
+    man_view_add(mut view, bytes, 0u64, slice.blend)?
+    let tracks = Vec.with_capacity<ManLegacyTrack>(slice.tracks.len())
+    for t in slice.tracks {
+        let idx = man_remap_opt(bytes, mut mapped, mut view, t.index)?
+        tracks.push(ManLegacyTrack { name: t.name.clone(), layer: t.layer.clone(), index: idx, frames: Vec.new<(i32, ManSimFluidSample)>() })
+    }
+    let prefix = view.parts.len()
+    let footer = man_legacy_encode_trailer(slice.blend, tracks)?
+    man_view_footer(mut view, footer)
+    man_finalize_projection(recipe, bytes, linked, mut view, prefix)?
+}
+
+priv fn man_project_sim_base(recipe: Recipe, bytes: [u8], linked: Option<LinkedIndex>, sim: ManSimIndex, shared: Vec<u32>) -> ManSliceBundle fails { FarmError } {
+    let view = man_view_new()
+    let mapped = Map.new<u64, (u64, u64)>()
+    man_view_add(mut view, bytes, 0u64, sim.blend)?
+    let linked_tails: u64 = if linked is .Some(idx) { idx.files.len() + 1u64 } else { 0u64 }
+    let base_tails: u64 = 2u64 + linked_tails
+    let fluid_tracks = Vec.with_capacity<ManSimFluidTrack>(sim.fluid_tracks.len())
+    for t in sim.fluid_tracks {
+        if t.index is .Some(_) { base_tails += 1u64 }
+        let idx = man_remap_opt(bytes, mut mapped, mut view, t.index)?
+        fluid_tracks.push(ManSimFluidTrack { name: t.name.clone(), layer: t.layer, index: idx, frames: Vec.new<(i32, ManSimFluidSample)>() })
+    }
+    let coalesce_shared = base_tails + shared.len() > man_MAX_TAILS
+    let chunk_map = Map.new<u32, (u64, u64)>()
+    if !coalesce_shared {
+        for idx in shared {
+            if idx.to_u64() >= sim.snow_chunks.len() {
+                fail farm_err_at(.Corrupt, "snow chunk index ${idx} is out of bounds", "slice projection", "recompute the shared snow chunk table")
+            }
+            let dst = man_remap_span(bytes, mut mapped, mut view, sim.snow_chunks[idx.to_u64()].span)?
+            chunk_map.insert(idx, dst)
+        }
+    } else {
+        let pool = Vec.new<(u64, u64)>()
+        let pool_ids = Vec.new<(u32, u64)>()
+        for idx in shared {
+            if idx.to_u64() >= sim.snow_chunks.len() {
+                fail farm_err_at(.Corrupt, "snow chunk index ${idx} is out of bounds", "slice projection", "recompute the shared snow chunk table")
+            }
+            let src = sim.snow_chunks[idx.to_u64()].span
+            let hit = mapped.lookup(src.0)
+            if hit is .Some(existing) {
+                chunk_map.insert(idx, existing)
+            } else {
+                pool_ids.push((idx, src.0))
+                pool.push(src)
+            }
+        }
+        let dsts = man_view_add_packed(mut view, bytes, pool)?
+        let j: u64 = 0u64
+        while j < pool_ids.len() {
+            let idx = pool_ids[j].0
+            let src_start = pool_ids[j].1
+            let dst = dsts[j]
+            mapped.insert(src_start, dst)
+            chunk_map.insert(idx, dst)
+            j += 1u64
+        }
+    }
+    let snow_chunks = Vec.with_capacity<ManSimSnowChunk>(shared.len())
+    for idx in shared {
+        match chunk_map.lookup(idx) {
+            .Some(span) => snow_chunks.push(ManSimSnowChunk { hash: sim.snow_chunks[idx.to_u64()].hash, span: span }),
+            .None => fail farm_err_at(.Corrupt, "shared snow chunk ${idx} was not projected", "slice projection", "recompute the shared snow chunk table"),
+        }
+    }
+    let snow_tracks = Vec.with_capacity<ManSimSnowTrack>(sim.snow_tracks.len())
+    for t in sim.snow_tracks { snow_tracks.push(man_copy_snow_meta(t)) }
+    let liquid_tracks = Vec.with_capacity<ManSimLiquid01Track>(sim.liquid01_tracks.len())
+    for t in sim.liquid01_tracks { liquid_tracks.push(man_copy_liquid_meta(t)) }
+    let actor_tracks = Vec.with_capacity<ManSimActorTrack>(sim.actor_tracks.len())
+    for t in sim.actor_tracks { actor_tracks.push(man_copy_actor_meta(t)) }
+    let prefix = view.parts.len()
+    let footer = man_sim_encode_trailer(sim.blend, fluid_tracks, snow_chunks, snow_tracks, liquid_tracks, actor_tracks)?
+    man_view_footer(mut view, footer)
+    man_finalize_projection(recipe, bytes, linked, mut view, prefix)?
+}
+
+// ---------------- project delta ----------------
+
+priv fn man_project_legacy_delta(recipe: Recipe, bytes: [u8], slice: ManSliceIndex, units: Vec<Unit>) -> ManSliceBundle fails { FarmError } {
+    let view = man_view_new()
+    let mapped = Map.new<u64, (u64, u64)>()
+    let tracks = Vec.with_capacity<ManLegacyTrack>(slice.tracks.len())
+    for t in slice.tracks {
+        let idx = man_remap_opt(bytes, mut mapped, mut view, t.index)?
+        tracks.push(ManLegacyTrack { name: t.name.clone(), layer: t.layer.clone(), index: idx, frames: Vec.new<(i32, ManSimFluidSample)>() })
+    }
+    let ti: u64 = 0u64
+    while ti < slice.tracks.len() {
+        let frames = Vec.new<(i32, ManSimFluidSample)>()
+        for u in units {
+            let fi = match man_find_fluid_idx(slice.tracks[ti].frames, u.frame) {
+                .Some(i) => i,
+                .None => fail farm_err_at(.Invalid, "missing fluid frame ${u.frame}", "slice projection", "select frames present in every fluid track"),
+            }
+            let s = slice.tracks[ti].frames[fi].1
+            let data = man_remap_opt(bytes, mut mapped, mut view, s.data)?
+            let scalars = man_remap_opt(bytes, mut mapped, mut view, s.scalars)?
+            man_put_fluid_frame(mut frames, u.frame, ManSimFluidSample { number: s.number, data: data, scalars: scalars })
+        }
+        tracks[ti].frames = frames
+        ti += 1u64
+    }
+    view.sample_bytes = view.len
+    let footer = man_legacy_encode_trailer(0u64, tracks)?
+    man_view_footer(mut view, footer)
+    man_finalize_projection(recipe, bytes, Option<LinkedIndex>.None, mut view, 0u64)?
+}
+
+priv fn man_emit_chunk_map(bytes: [u8], snow_chunks: Vec<ManSimSnowChunk>, ids: Vec<u32>, coalesce: bool, mut mapped: Map<u64, (u64, u64)>, mut view: ManView, mut out: Map<u32, (u64, u64)>) -> () fails { FarmError } {
+    if !coalesce {
+        for idx in ids {
+            if idx.to_u64() >= snow_chunks.len() {
+                fail farm_err_at(.Corrupt, "snow chunk index ${idx} is out of bounds", "slice projection", "recompute the snow chunk table")
+            }
+            let dst = man_remap_span(bytes, mut mapped, mut view, snow_chunks[idx.to_u64()].span)?
+            out.insert(idx, dst)
+        }
+        return
+    }
+    let pool = Vec.new<(u64, u64)>()
+    let pool_ids = Vec.new<(u32, u64)>()
+    for idx in ids {
+        if idx.to_u64() >= snow_chunks.len() {
+            fail farm_err_at(.Corrupt, "snow chunk index ${idx} is out of bounds", "slice projection", "recompute the snow chunk table")
+        }
+        let src = snow_chunks[idx.to_u64()].span
+        let hit = mapped.lookup(src.0)
+        if hit is .Some(existing) {
+            out.insert(idx, existing)
+        } else {
+            pool_ids.push((idx, src.0))
+            pool.push(src)
+        }
+    }
+    let dsts = man_view_add_packed(mut view, bytes, pool)?
+    let j: u64 = 0u64
+    while j < pool_ids.len() {
+        let idx = pool_ids[j].0
+        let src_start = pool_ids[j].1
+        let dst = dsts[j]
+        mapped.insert(src_start, dst)
+        out.insert(idx, dst)
+        j += 1u64
+    }
+}
+
+priv fn man_project_sim_delta(recipe: Recipe, bytes: [u8], slice: ManSliceIndex, units: Vec<Unit>) -> ManSliceBundle fails { FarmError } {
+    let sim = match slice.sim {
+        .Some(v) => v,
+        .None => fail farm_err_at(.Invalid, "scene has no BASIM001 index", "slice projection", "project a scene with a BASIM001 trailer"),
+    }
+    let view = man_view_new()
+    let mapped = Map.new<u64, (u64, u64)>()
+    let base_tails: u64 = 1u64
+    let needed = Vec.new<u32>()
+    for t in sim.fluid_tracks {
+        if t.index is .Some(_) { base_tails += 1u64 }
+        for u in units {
+            let fi = match man_find_fluid_idx(t.frames, u.frame) {
+                .Some(i) => i,
+                .None => fail farm_err_at(.Invalid, "missing fluid frame ${u.frame}", "slice projection", "select frames present in every fluid track"),
+            }
+            let s = t.frames[fi].1
+            if s.data is .Some(_) { base_tails += 1u64 }
+            if s.scalars is .Some(_) { base_tails += 1u64 }
+        }
+    }
+    for t in sim.snow_tracks {
+        for u in units {
+            let fi = match man_find_snow_idx(t.frames, u.frame) {
+                .Some(i) => i,
+                .None => fail farm_err_at(.Invalid, "missing snow frame ${u.frame}", "slice projection", "select frames present in every snow track"),
+            }
+            if t.frames[fi].1.data is .Some(_) { base_tails += 1u64 }
+            for r in t.frames[fi].1.chunk_refs {
+                if !man_u32_sorted_contains(slice.shared_chunks, r) {
+                    needed.push(r)
+                }
+            }
+        }
+    }
+    for t in sim.liquid01_tracks {
+        for u in units {
+            let fi = match man_find_liquid_idx(t.frames, u.frame) {
+                .Some(i) => i,
+                .None => fail farm_err_at(.Invalid, "missing liquid01 frame ${u.frame}", "slice projection", "select frames present in every liquid01 track"),
+            }
+            if t.frames[fi].1.data is .Some(_) { base_tails += 1u64 }
+        }
+    }
+    for t in sim.actor_tracks {
+        for u in units {
+            let fi = match man_find_actor_idx(t.frames, u.frame) {
+                .Some(i) => i,
+                .None => fail farm_err_at(.Invalid, "missing actor frame ${u.frame}", "slice projection", "select frames present in every actor track"),
+            }
+            if t.frames[fi].1 is .Some(_) { base_tails += 1u64 }
+        }
+    }
+    man_sort_dedup_u32(mut needed)
+    let coalesce = base_tails + needed.len() > man_MAX_TAILS
+    let fluid_tracks = Vec.with_capacity<ManSimFluidTrack>(sim.fluid_tracks.len())
+    for t in sim.fluid_tracks {
+        let idx = man_remap_opt(bytes, mut mapped, mut view, t.index)?
+        fluid_tracks.push(ManSimFluidTrack { name: t.name.clone(), layer: t.layer, index: idx, frames: Vec.new<(i32, ManSimFluidSample)>() })
+    }
+    let chunk_map = Map.new<u32, (u64, u64)>()
+    man_emit_chunk_map(bytes, sim.snow_chunks, needed, coalesce, mut mapped, mut view, mut chunk_map)?
+    let snow_chunks = Vec.with_capacity<ManSimSnowChunk>(needed.len())
+    let old_to_new = Map.new<u32, u32>()
+    for idx in needed {
+        match chunk_map.lookup(idx) {
+            .Some(span) => {
+                old_to_new.insert(idx, snow_chunks.len().to_u32())
+                snow_chunks.push(ManSimSnowChunk { hash: sim.snow_chunks[idx.to_u64()].hash, span: span })
+            },
+            .None => fail farm_err_at(.Corrupt, "snow chunk ${idx} was not projected", "slice projection", "recompute the snow chunk table"),
+        }
+    }
+    let ti: u64 = 0u64
+    while ti < sim.fluid_tracks.len() {
+        let frames = Vec.new<(i32, ManSimFluidSample)>()
+        for u in units {
+            let fi = match man_find_fluid_idx(sim.fluid_tracks[ti].frames, u.frame) {
+                .Some(i) => i,
+                .None => fail farm_err_at(.Invalid, "missing fluid frame ${u.frame}", "slice projection", "select frames present in every fluid track"),
+            }
+            let s = sim.fluid_tracks[ti].frames[fi].1
+            let data = man_remap_opt(bytes, mut mapped, mut view, s.data)?
+            let scalars = man_remap_opt(bytes, mut mapped, mut view, s.scalars)?
+            man_put_fluid_frame(mut frames, u.frame, ManSimFluidSample { number: s.number, data: data, scalars: scalars })
+        }
+        fluid_tracks[ti].frames = frames
+        ti += 1u64
+    }
+    let snow_tracks = Vec.with_capacity<ManSimSnowTrack>(sim.snow_tracks.len())
+    for t in sim.snow_tracks {
+        let mut_track = man_copy_snow_meta(t)
+        let frames = Vec.new<(i32, ManSimSnowSample)>()
+        for u in units {
+            let fi = match man_find_snow_idx(t.frames, u.frame) {
+                .Some(i) => i,
+                .None => fail farm_err_at(.Invalid, "missing snow frame ${u.frame}", "slice projection", "select frames present in every snow track"),
+            }
+            let s = t.frames[fi].1
+            let data = man_remap_opt(bytes, mut mapped, mut view, s.data)?
+            let refs = Vec.new<u32>()
+            for old in s.chunk_refs {
+                match old_to_new.lookup(old) {
+                    .Some(new_idx) => refs.push(new_idx),
+                    .None => {},
+                }
+            }
+            man_put_snow_frame(mut frames, u.frame, ManSimSnowSample { number: s.number, data: data, chunk_refs: refs })
+        }
+        mut_track.frames = frames
+        snow_tracks.push(mut_track)
+    }
+    let liquid_tracks = Vec.with_capacity<ManSimLiquid01Track>(sim.liquid01_tracks.len())
+    for t in sim.liquid01_tracks {
+        let mut_track = man_copy_liquid_meta(t)
+        let frames = Vec.new<(i32, ManSimLiquid01Sample)>()
+        for u in units {
+            let fi = match man_find_liquid_idx(t.frames, u.frame) {
+                .Some(i) => i,
+                .None => fail farm_err_at(.Invalid, "missing liquid01 frame ${u.frame}", "slice projection", "select frames present in every liquid01 track"),
+            }
+            let s = t.frames[fi].1
+            let data = man_remap_opt(bytes, mut mapped, mut view, s.data)?
+            man_put_liquid_frame(mut frames, u.frame, ManSimLiquid01Sample { number: s.number, data: data })
+        }
+        mut_track.frames = frames
+        liquid_tracks.push(mut_track)
+    }
+    let actor_tracks = Vec.with_capacity<ManSimActorTrack>(sim.actor_tracks.len())
+    for t in sim.actor_tracks {
+        let mut_track = man_copy_actor_meta(t)
+        let frames = Vec.new<(i32, Option<(u64, u64)>)>()
+        for u in units {
+            let fi = match man_find_actor_idx(t.frames, u.frame) {
+                .Some(i) => i,
+                .None => fail farm_err_at(.Invalid, "missing actor frame ${u.frame}", "slice projection", "select frames present in every actor track"),
+            }
+            let span = man_remap_opt(bytes, mut mapped, mut view, t.frames[fi].1)?
+            man_put_actor_frame(mut frames, u.frame, span)
+        }
+        mut_track.frames = frames
+        actor_tracks.push(mut_track)
+    }
+    view.sample_bytes = view.len
+    let footer = man_sim_encode_trailer(0u64, fluid_tracks, snow_chunks, snow_tracks, liquid_tracks, actor_tracks)?
+    man_view_footer(mut view, footer)
+    man_finalize_projection(recipe, bytes, Option<LinkedIndex>.None, mut view, 0u64)?
+}
+
+// ---------------- project full ----------------
+
+priv fn man_project_legacy_full(recipe: Recipe, bytes: [u8], linked: Option<LinkedIndex>, slice: ManSliceIndex, units: Vec<Unit>) -> ManSliceBundle fails { FarmError } {
+    let view = man_view_new()
+    let mapped = Map.new<u64, (u64, u64)>()
+    man_view_add(mut view, bytes, 0u64, slice.blend)?
+    let tracks = Vec.with_capacity<ManLegacyTrack>(slice.tracks.len())
+    for t in slice.tracks {
+        let idx = man_remap_opt(bytes, mut mapped, mut view, t.index)?
+        tracks.push(ManLegacyTrack { name: t.name.clone(), layer: t.layer.clone(), index: idx, frames: Vec.new<(i32, ManSimFluidSample)>() })
+    }
+    let prefix = view.parts.len()
+    let shared_bytes = view.len
+    let ti: u64 = 0u64
+    while ti < slice.tracks.len() {
+        let frames = Vec.new<(i32, ManSimFluidSample)>()
+        for u in units {
+            let fi = match man_find_fluid_idx(slice.tracks[ti].frames, u.frame) {
+                .Some(i) => i,
+                .None => fail farm_err_at(.Invalid, "missing fluid frame ${u.frame}", "slice projection", "select frames present in every fluid track"),
+            }
+            let s = slice.tracks[ti].frames[fi].1
+            let data = man_remap_opt(bytes, mut mapped, mut view, s.data)?
+            let scalars = man_remap_opt(bytes, mut mapped, mut view, s.scalars)?
+            man_put_fluid_frame(mut frames, u.frame, ManSimFluidSample { number: s.number, data: data, scalars: scalars })
+        }
+        tracks[ti].frames = frames
+        ti += 1u64
+    }
+    view.sample_bytes = view.len - shared_bytes
+    let footer = man_legacy_encode_trailer(slice.blend, tracks)?
+    man_view_footer(mut view, footer)
+    man_finalize_projection(recipe, bytes, linked, mut view, prefix)?
+}
+
+priv fn man_project_sim_full(recipe: Recipe, bytes: [u8], linked: Option<LinkedIndex>, slice: ManSliceIndex, units: Vec<Unit>) -> ManSliceBundle fails { FarmError } {
+    let sim = match slice.sim {
+        .Some(v) => v,
+        .None => fail farm_err_at(.Invalid, "scene has no BASIM001 index", "slice projection", "project a scene with a BASIM001 trailer"),
+    }
+    let linked_tails: u64 = if linked is .Some(idx) { idx.files.len() + 1u64 } else { 0u64 }
+    let base_tails: u64 = 2u64 + linked_tails
+    let lease = Vec.new<u32>()
+    for t in sim.fluid_tracks {
+        if t.index is .Some(_) { base_tails += 1u64 }
+        for u in units {
+            let fi = match man_find_fluid_idx(t.frames, u.frame) {
+                .Some(i) => i,
+                .None => fail farm_err_at(.Invalid, "missing fluid frame ${u.frame}", "slice projection", "select frames present in every fluid track"),
+            }
+            let s = t.frames[fi].1
+            if s.data is .Some(_) { base_tails += 1u64 }
+            if s.scalars is .Some(_) { base_tails += 1u64 }
+        }
+    }
+    for t in sim.snow_tracks {
+        for u in units {
+            let fi = match man_find_snow_idx(t.frames, u.frame) {
+                .Some(i) => i,
+                .None => fail farm_err_at(.Invalid, "missing snow frame ${u.frame}", "slice projection", "select frames present in every snow track"),
+            }
+            if t.frames[fi].1.data is .Some(_) { base_tails += 1u64 }
+            for r in t.frames[fi].1.chunk_refs {
+                if !man_u32_sorted_contains(slice.shared_chunks, r) {
+                    lease.push(r)
+                }
+            }
+        }
+    }
+    for t in sim.liquid01_tracks {
+        for u in units {
+            let fi = match man_find_liquid_idx(t.frames, u.frame) {
+                .Some(i) => i,
+                .None => fail farm_err_at(.Invalid, "missing liquid01 frame ${u.frame}", "slice projection", "select frames present in every liquid01 track"),
+            }
+            if t.frames[fi].1.data is .Some(_) { base_tails += 1u64 }
+        }
+    }
+    for t in sim.actor_tracks {
+        for u in units {
+            let fi = match man_find_actor_idx(t.frames, u.frame) {
+                .Some(i) => i,
+                .None => fail farm_err_at(.Invalid, "missing actor frame ${u.frame}", "slice projection", "select frames present in every actor track"),
+            }
+            if t.frames[fi].1 is .Some(_) { base_tails += 1u64 }
+        }
+    }
+    man_sort_dedup_u32(mut lease)
+    let shared_ids = slice.shared_chunks
+    let coalesce_shared = base_tails + shared_ids.len() + lease.len() > man_MAX_TAILS
+    let shared_tails = if coalesce_shared { if shared_ids.len() > 0u64 { 1u64 } else { 0u64 } } else { shared_ids.len() }
+    let coalesce_lease = base_tails + shared_tails + lease.len() > man_MAX_TAILS
+    let view = man_view_new()
+    let mapped = Map.new<u64, (u64, u64)>()
+    man_view_add(mut view, bytes, 0u64, sim.blend)?
+    let fluid_tracks = Vec.with_capacity<ManSimFluidTrack>(sim.fluid_tracks.len())
+    for t in sim.fluid_tracks {
+        let idx = man_remap_opt(bytes, mut mapped, mut view, t.index)?
+        fluid_tracks.push(ManSimFluidTrack { name: t.name.clone(), layer: t.layer, index: idx, frames: Vec.new<(i32, ManSimFluidSample)>() })
+    }
+    let chunk_map = Map.new<u32, (u64, u64)>()
+    man_emit_chunk_map(bytes, sim.snow_chunks, shared_ids, coalesce_shared, mut mapped, mut view, mut chunk_map)?
+    let prefix = view.parts.len()
+    let shared_bytes = view.len
+    man_emit_chunk_map(bytes, sim.snow_chunks, lease, coalesce_lease, mut mapped, mut view, mut chunk_map)?
+    let all_ids = Vec.new<u32>()
+    for idx in shared_ids { all_ids.push(idx) }
+    for idx in lease { all_ids.push(idx) }
+    man_sort_dedup_u32(mut all_ids)
+    let snow_chunks = Vec.with_capacity<ManSimSnowChunk>(all_ids.len())
+    let old_to_new = Map.new<u32, u32>()
+    for idx in all_ids {
+        match chunk_map.lookup(idx) {
+            .Some(span) => {
+                old_to_new.insert(idx, snow_chunks.len().to_u32())
+                snow_chunks.push(ManSimSnowChunk { hash: sim.snow_chunks[idx.to_u64()].hash, span: span })
+            },
+            .None => fail farm_err_at(.Corrupt, "snow chunk ${idx} was not projected", "slice projection", "recompute the snow chunk table"),
+        }
+    }
+    let ti: u64 = 0u64
+    while ti < sim.fluid_tracks.len() {
+        let frames = Vec.new<(i32, ManSimFluidSample)>()
+        for u in units {
+            let fi = match man_find_fluid_idx(sim.fluid_tracks[ti].frames, u.frame) {
+                .Some(i) => i,
+                .None => fail farm_err_at(.Invalid, "missing fluid frame ${u.frame}", "slice projection", "select frames present in every fluid track"),
+            }
+            let s = sim.fluid_tracks[ti].frames[fi].1
+            let data = man_remap_opt(bytes, mut mapped, mut view, s.data)?
+            let scalars = man_remap_opt(bytes, mut mapped, mut view, s.scalars)?
+            man_put_fluid_frame(mut frames, u.frame, ManSimFluidSample { number: s.number, data: data, scalars: scalars })
+        }
+        fluid_tracks[ti].frames = frames
+        ti += 1u64
+    }
+    let snow_tracks = Vec.with_capacity<ManSimSnowTrack>(sim.snow_tracks.len())
+    for t in sim.snow_tracks {
+        let mut_track = man_copy_snow_meta(t)
+        let frames = Vec.new<(i32, ManSimSnowSample)>()
+        for u in units {
+            let fi = match man_find_snow_idx(t.frames, u.frame) {
+                .Some(i) => i,
+                .None => fail farm_err_at(.Invalid, "missing snow frame ${u.frame}", "slice projection", "select frames present in every snow track"),
+            }
+            let s = t.frames[fi].1
+            let data = man_remap_opt(bytes, mut mapped, mut view, s.data)?
+            let refs = Vec.new<u32>()
+            for old in s.chunk_refs {
+                match old_to_new.lookup(old) {
+                    .Some(new_idx) => refs.push(new_idx),
+                    .None => fail farm_err_at(.Corrupt, "missing projected snow chunk", "slice projection", "recompute the snow chunk table"),
+                }
+            }
+            man_put_snow_frame(mut frames, u.frame, ManSimSnowSample { number: s.number, data: data, chunk_refs: refs })
+        }
+        mut_track.frames = frames
+        snow_tracks.push(mut_track)
+    }
+    let liquid_tracks = Vec.with_capacity<ManSimLiquid01Track>(sim.liquid01_tracks.len())
+    for t in sim.liquid01_tracks {
+        let mut_track = man_copy_liquid_meta(t)
+        let frames = Vec.new<(i32, ManSimLiquid01Sample)>()
+        for u in units {
+            let fi = match man_find_liquid_idx(t.frames, u.frame) {
+                .Some(i) => i,
+                .None => fail farm_err_at(.Invalid, "missing liquid01 frame ${u.frame}", "slice projection", "select frames present in every liquid01 track"),
+            }
+            let s = t.frames[fi].1
+            let data = man_remap_opt(bytes, mut mapped, mut view, s.data)?
+            man_put_liquid_frame(mut frames, u.frame, ManSimLiquid01Sample { number: s.number, data: data })
+        }
+        mut_track.frames = frames
+        liquid_tracks.push(mut_track)
+    }
+    let actor_tracks = Vec.with_capacity<ManSimActorTrack>(sim.actor_tracks.len())
+    for t in sim.actor_tracks {
+        let mut_track = man_copy_actor_meta(t)
+        let frames = Vec.new<(i32, Option<(u64, u64)>)>()
+        for u in units {
+            let fi = match man_find_actor_idx(t.frames, u.frame) {
+                .Some(i) => i,
+                .None => fail farm_err_at(.Invalid, "missing actor frame ${u.frame}", "slice projection", "select frames present in every actor track"),
+            }
+            let span = man_remap_opt(bytes, mut mapped, mut view, t.frames[fi].1)?
+            man_put_actor_frame(mut frames, u.frame, span)
+        }
+        mut_track.frames = frames
+        actor_tracks.push(mut_track)
+    }
+    view.sample_bytes = view.len - shared_bytes
+    let footer = man_sim_encode_trailer(sim.blend, fluid_tracks, snow_chunks, snow_tracks, liquid_tracks, actor_tracks)?
+    man_view_footer(mut view, footer)
+    man_finalize_projection(recipe, bytes, linked, mut view, prefix)?
+}
+
+// ---------------- public slice API ----------------
+
+pub fn man_slice_project_base(scene: [u8], recipe: Recipe) -> ManSliceBundle fails { FarmError } {
+    let linked = linked_index_parse(scene)?
+    let scene_end: u64 = if linked is .Some(idx) { idx.scene_len } else { scene.len() }
+    if scene_end > scene.len() {
+        fail farm_err_at(.Corrupt, "linked scene extent is outside the payload", "slice projection", "supply a valid BALINK01 scene")
+    }
+    let unlinked = scene[0u64..scene_end]
+    let parsed = man_slice_index_parse(scene, unlinked, linked)?
+    let slice = match parsed {
+        .Some(v) => v,
+        .None => fail farm_err_at(.NotFound, "scene bundle has no BASIM001 or BAFLUID1 trailer", "slice projection", "pass a sealed scene with a sim trailer"),
+    }
+    if slice.kind == 2u8 {
+        let sim = match slice.sim {
+            .Some(v) => v,
+            .None => fail farm_err_at(.Invalid, "scene has no BASIM001 index", "slice projection", "project a scene with a BASIM001 trailer"),
+        }
+        man_project_sim_base(recipe, scene, linked, sim, slice.shared_chunks)?
+    } else {
+        man_project_legacy_base(recipe, scene, linked, slice)?
+    }
+}
+
+pub fn man_slice_project_delta(scene: [u8], recipe: Recipe, units: Vec<Unit>) -> ManSliceBundle fails { FarmError } {
+    let sorted_units = units.clone()
+    man_sort_units(mut sorted_units)
+    let linked = linked_index_parse(scene)?
+    let scene_end: u64 = if linked is .Some(idx) { idx.scene_len } else { scene.len() }
+    if scene_end > scene.len() {
+        fail farm_err_at(.Corrupt, "linked scene extent is outside the payload", "slice projection", "supply a valid BALINK01 scene")
+    }
+    let unlinked = scene[0u64..scene_end]
+    let parsed = man_slice_index_parse(scene, unlinked, linked)?
+    let slice = match parsed {
+        .Some(v) => v,
+        .None => fail farm_err_at(.NotFound, "scene bundle has no BASIM001 or BAFLUID1 trailer", "slice projection", "pass a sealed scene with a sim trailer"),
+    }
+    if slice.kind == 2u8 {
+        man_project_sim_delta(recipe, scene, slice, sorted_units)?
+    } else {
+        man_project_legacy_delta(recipe, scene, slice, sorted_units)?
+    }
+}
+
+pub fn man_slice_project(scene: [u8], recipe: Recipe, units: Vec<Unit>) -> ManSliceBundle fails { FarmError } {
+    let sorted_units = units.clone()
+    man_sort_units(mut sorted_units)
+    let linked = linked_index_parse(scene)?
+    let scene_end: u64 = if linked is .Some(idx) { idx.scene_len } else { scene.len() }
+    if scene_end > scene.len() {
+        fail farm_err_at(.Corrupt, "linked scene extent is outside the payload", "slice projection", "supply a valid BALINK01 scene")
+    }
+    let unlinked = scene[0u64..scene_end]
+    let parsed = man_slice_index_parse(scene, unlinked, linked)?
+    let slice = match parsed {
+        .Some(v) => v,
+        .None => fail farm_err_at(.NotFound, "scene bundle has no BASIM001 or BAFLUID1 trailer", "slice projection", "pass a sealed scene with a sim trailer"),
+    }
+    if slice.kind == 2u8 {
+        man_project_sim_full(recipe, scene, linked, slice, sorted_units)?
+    } else {
+        man_project_legacy_full(recipe, scene, linked, slice, sorted_units)?
+    }
+}
+
+priv fn man_keys_intersect(common: Vec<i32>, mut have: bool, move cur: Vec<i32>) -> Vec<i32> {
+    if !have {
+        have = true
+        return cur
+    }
+    let out = Vec.new<i32>()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < common.len() && j < cur.len() {
+        if common[i] == cur[j] {
+            out.push(common[i])
+            i += 1u64
+            j += 1u64
+        } else if common[i] < cur[j] {
+            i += 1u64
+        } else {
+            j += 1u64
+        }
+    }
+    out
+}
+
+priv fn man_keys_fluid(frames: Vec<(i32, ManSimFluidSample)>) -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(frames.len())
+    for f in frames { out.push(f.0) }
+    out
+}
+
+priv fn man_keys_snow(frames: Vec<(i32, ManSimSnowSample)>) -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(frames.len())
+    for f in frames { out.push(f.0) }
+    out
+}
+
+priv fn man_keys_liquid(frames: Vec<(i32, ManSimLiquid01Sample)>) -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(frames.len())
+    for f in frames { out.push(f.0) }
+    out
+}
+
+priv fn man_keys_actor(frames: Vec<(i32, Option<(u64, u64)>)>) -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(frames.len())
+    for f in frames { out.push(f.0) }
+    out
+}
+
+pub fn man_slice_available_frames(scene: [u8]) -> Vec<i32> fails { FarmError } {
+    let linked = linked_index_parse(scene)?
+    let scene_end: u64 = if linked is .Some(idx) { idx.scene_len } else { scene.len() }
+    if scene_end > scene.len() {
+        fail farm_err_at(.Corrupt, "linked scene extent is outside the payload", "slice projection", "supply a valid BALINK01 scene")
+    }
+    let unlinked = scene[0u64..scene_end]
+    let parsed = man_slice_index_parse(scene, unlinked, linked)?
+    let slice = match parsed {
+        .Some(v) => v,
+        .None => return Vec.new<i32>(),
+    }
+    let common = Vec.new<i32>()
+    let have = false
+    if slice.kind == 2u8 {
+        let sim = match slice.sim {
+            .Some(v) => v,
+            .None => return common,
+        }
+        for t in sim.fluid_tracks { common = man_keys_intersect(common, mut have, move man_keys_fluid(t.frames)) }
+        for t in sim.snow_tracks { common = man_keys_intersect(common, mut have, move man_keys_snow(t.frames)) }
+        for t in sim.liquid01_tracks { common = man_keys_intersect(common, mut have, move man_keys_liquid(t.frames)) }
+        for t in sim.actor_tracks { common = man_keys_intersect(common, mut have, move man_keys_actor(t.frames)) }
+    } else {
+        for t in slice.tracks { common = man_keys_intersect(common, mut have, move man_keys_fluid(t.frames)) }
+    }
+    common
+}
+
+pub fn man_slice_estimate(scene: [u8], warm: bool, units: u64, total: u64) -> u64 fails { FarmError } {
+    let linked = linked_index_parse(scene)?
+    let scene_end: u64 = if linked is .Some(idx) { idx.scene_len } else { scene.len() }
+    if scene_end > scene.len() {
+        fail farm_err_at(.Corrupt, "linked scene extent is outside the payload", "slice projection", "supply a valid BALINK01 scene")
+    }
+    let unlinked = scene[0u64..scene_end]
+    let parsed = man_slice_index_parse(scene, unlinked, linked)?
+    let slice = match parsed {
+        .Some(v) => v,
+        .None => return 0u64,
+    }
+    let shared = if warm { 0u64 } else { slice.cold_bytes.saturating_sub(slice.sample_peak) }
+    man_min_u64(shared.saturating_add(slice.sample_peak.saturating_mul(units)), total)
+}
+
+// ---------------- atomic restage ----------------
+
+pub fn man_slice_restage(path: str, data: [u8]) -> () needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let parent = man_path_parent(path)
+    let fname = man_path_base(path)
+    if fname.len() == 0u64 || fname == "." || fname == ".." {
+        fail farm_err_at(.Invalid, "slice destination has no file name: ${path}", "sim slice staging", "pass a destination path such as <job>/sim_slice.basim")
+    }
+    let pb = std.bytes.of_str(parent)
+    let dirfd = FarmOs.open_dir_anchored(pb, 1i32, 448u32)
+    if dirfd < 0i32 {
+        fail man_farm_io_fail("open sim slice directory")
+    }
+    let pid = FarmOs.getpid().to_u64()
+    let attempt: u64 = 0u64
+    let tfd: i32 = -1i32
+    let tname = "".clone()
+    while attempt < 16u64 {
+        let mix = std.perf.now_ns() ^ (pid << 32u64) ^ (attempt.wrapping_mul(0x9e3779b97f4a7c15u64))
+        let hex = std.text.fmt_hex_u64(mix, 16u64)
+        let tn = ".tmp-${hex}"
+        let tb = std.bytes.of_str(tn)
+        let r = FarmOs.openat_nofollow(dirfd, tb, 13u32, 384u32)
+        if r >= 0i32 {
+            tfd = r
+            tname = tn
+            break
+        }
+        let e = FarmOs.last_errno()
+        if e != 17i32 && e != 183i32 {
+            let _ = FarmOs.fd_close(dirfd)
+            fail man_farm_io_fail("create sim slice temporary file")
+        }
+        attempt += 1u64
+    }
+    if tfd < 0i32 {
+        let _ = FarmOs.fd_close(dirfd)
+        fail farm_err_at(.Io, "could not allocate a unique sim slice temporary file", "sim slice staging", "remove stale .tmp-* files")
+    }
+    try { man_write_fd_all(tfd, data, "write sim slice temporary file")? } catch {
+        FarmError { .. } => {
+            let tb = std.bytes.of_str(tname)
+            let _ = FarmOs.fd_close(tfd)
+            let _ = FarmOs.unlinkat(dirfd, tb, 0i32)
+            let _ = FarmOs.fd_close(dirfd)
+            fail man_farm_io_fail("write sim slice temporary file")
+        },
+    }
+    if FarmOs.fsync(tfd, 0i32) != 0i32 {
+        let tb = std.bytes.of_str(tname)
+        let _ = FarmOs.fd_close(tfd)
+        let _ = FarmOs.unlinkat(dirfd, tb, 0i32)
+        let _ = FarmOs.fd_close(dirfd)
+        fail man_farm_io_fail("flush sim slice temporary file")
+    }
+    if FarmOs.fd_close(tfd) != 0i32 {
+        let tb = std.bytes.of_str(tname)
+        let _ = FarmOs.unlinkat(dirfd, tb, 0i32)
+        let _ = FarmOs.fd_close(dirfd)
+        fail man_farm_io_fail("close sim slice temporary file")
+    }
+    let tb = std.bytes.of_str(tname)
+    let nb = std.bytes.of_str(fname)
+    if FarmOs.renameat(dirfd, tb, nb) != 0i32 {
+        let _ = FarmOs.unlinkat(dirfd, tb, 0i32)
+        let _ = FarmOs.fd_close(dirfd)
+        fail man_farm_io_fail("rename sim slice into place")
+    }
+    let _ = FarmOs.fsync(dirfd, 1i32)
+    let _ = FarmOs.fd_close(dirfd)
+}
+
+// ---------------- ManSlices packed codec ----------------
+
+priv const man_SLICES_MAGIC: [u8;4] = [66u8, 77u8, 83u8, 76u8]
+
+pub fn man_slices_encode(s: ManSlices) -> Vec<u8> fails { FarmError } {
+    if s.slices.len() > 4294967295u64 {
+        fail farm_err_at(.Invalid, "slice table has too many entries", "slice codec", "reduce the slice count")
+    }
+    let total = 49u64 + s.slices.len() * 64u64
+    if total > std.u64.MAX {
+        fail farm_err_at(.Invalid, "slice table size overflow", "slice codec", "reduce the slice count")
+    }
+    let out = Vec.with_capacity<u8>(total)
+    out.push_bytes(man_SLICES_MAGIC)
+    out.push_byte(1u8)
+    out.push_bytes(s.base.raw)
+    out.push_u64_le(s.len)
+    out.push_u32_le(s.slices.len().to_u32())
+    for p in s.slices {
+        out.push_bytes(p.0.raw)
+        out.push_bytes(p.1.raw)
+    }
+    out
+}
+
+pub fn man_slices_decode(bytes: [u8]) -> ManSlices fails { FarmError } {
+    if bytes.len() < 49u64 {
+        fail farm_err_at(.Corrupt, "truncated slice table", "slice codec", "pass the complete encoded slice table")
+    }
+    let I: u64 = 0u64
+    while I < 4u64 {
+        if bytes[I] != man_SLICES_MAGIC[I] {
+            fail farm_err_at(.Corrupt, "bad slice table magic", "slice codec", "pass an encoded ManSlices table")
+        }
+        I += 1u64
+    }
+    if bytes[4u64] != 1u8 {
+        fail farm_err_at(.Corrupt, "unsupported slice table version ${bytes[4u64]}", "slice codec", "use slice table version 1")
+    }
+    let base = Hash32 { raw: man_arr32_from_slice(bytes, 5u64) }
+    let len = man_read_u64_le(bytes, 37u64)
+    let count = man_read_u32_le(bytes, 45u64).to_u64()
+    if count > (bytes.len() - 49u64) / 64u64 {
+        fail farm_err_at(.Corrupt, "truncated slice table entries", "slice codec", "pass the complete encoded slice table")
+    }
+    if bytes.len() != 49u64 + count * 64u64 {
+        fail farm_err_at(.Corrupt, "trailing bytes in slice table", "slice codec", "pass exactly the encoded slice table")
+    }
+    let slices = Vec.with_capacity<(Hash32, Hash32)>(count)
+    let pos: u64 = 49u64
+    let i: u64 = 0u64
+    while i < count {
+        let a = Hash32 { raw: man_arr32_from_slice(bytes, pos) }
+        let b = Hash32 { raw: man_arr32_from_slice(bytes, pos + 32u64) }
+        slices.push((a, b))
+        pos += 64u64
+        i += 1u64
+    }
+    ManSlices { base: base, slices: slices, len: len }
+}

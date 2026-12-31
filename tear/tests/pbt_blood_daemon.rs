@@ -64,7 +64,7 @@ fn find_blood_bin() -> Option<PathBuf> {
         }
     }
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let cand = PathBuf::from(home).join(".local/share/blood-0.0.26/blood");
+        let cand = PathBuf::from(home).join(".local/share/blood-0.0.28/blood");
         if cand.is_file() {
             return Some(cand);
         }
@@ -92,13 +92,28 @@ struct Bins {
 impl Bins {
     fn locate() -> Self {
         let root = repo_root();
+        let bin_dir = std::env::var_os("BA_TEAR_BIN_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                let mut dirs = Vec::new();
+                if let Some(td) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+                    dirs.push(PathBuf::from(td).join("blood-host/bin"));
+                }
+                dirs.push(root.join("target/blood-host/bin"));
+                dirs.push(root.join("dist/blood-host/bin"));
+                dirs.into_iter()
+                    .find(|d| d.join(format!("ba{}", std::env::consts::EXE_SUFFIX)).is_file())
+            })
+            .unwrap_or_else(|| root.join("dist/blood-host/bin"));
+        let lib_dir = bin_dir
+            .parent()
+            .map(|p| p.join("lib"))
+            .unwrap_or_else(|| root.join("dist/blood-host/lib"));
         Self {
-            blood_ba: env_path("BLOOD_BA", root.join("dist/blood-host/bin/ba")),
-            blood_daemon: env_path("BLOOD_DAEMON", root.join("dist/blood-host/bin/ba-daemon")),
-            blood_lib: env_path(
-                "BLOOD_LIB",
-                root.join(format!("dist/blood-host/lib/libba_ffi.{LIB_EXT}")),
-            ),
+            blood_ba: env_path("BLOOD_BA", bin_dir.join("ba")),
+            blood_daemon: env_path("BLOOD_DAEMON", bin_dir.join("ba-daemon")),
+            blood_lib: env_path("BLOOD_LIB", lib_dir.join(format!("libba_ffi.{LIB_EXT}"))),
             rust_ba: env_path("RUST_BA", root.join("target/release/ba")),
             rust_daemon: env_path("RUST_DAEMON", root.join("target/release/ba-daemon")),
             blood_bin: find_blood_bin(),
@@ -127,7 +142,7 @@ impl Bins {
             }
         }
         if need_compiler && bins.blood_bin.is_none() {
-            missing.push("BLOOD_BIN (blood 0.0.26 compiler)".to_string());
+            missing.push("BLOOD_BIN (blood 0.0.28 compiler)".to_string());
         }
         if !missing.is_empty() {
             if required {
@@ -2648,7 +2663,6 @@ const EXPECTED_BRIDGE_EXPORTS: &[&str] = &[
     "ba_eng_proto",
     "ba_eng_runtime",
     "ba_eng_render_worker",
-    "ba_farm_run",
     "ba_cli_dispatch",
 ];
 
@@ -2717,13 +2731,6 @@ fn exported_symbols_with_prefix(lib: &Path, prefix: &str) -> Vec<String> {
 #[test]
 fn p_bd_15_zero_split_architecture_and_ffi_surface() {
     let root = repo_root();
-
-    let old_host_bridge = root.join("crates/ba-daemon/src/host_bridge.rs");
-    assert!(
-        !old_host_bridge.exists(),
-        "P-BD-15: {} must not exist in the zero-split design",
-        old_host_bridge.display()
-    );
 
     let bridge_src = root.join("crates/ba-host-bridge/src");
     assert!(

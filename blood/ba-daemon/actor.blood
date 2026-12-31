@@ -405,7 +405,7 @@ priv fn actor_drain_jobs(
     ctx: DaemonCtx,
     eng: u64,
     mut st: ActorState,
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     while !actor_is_stopping(ctx, st) {
         let .Some(job) = jobs_take_next() else {
             break
@@ -510,7 +510,7 @@ priv fn actor_handle_dispatch(
     reply_chan: u64,
     cancel_h: u64,
     data: [u8],
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     let r = BinReader.new(data)
     let .Some(scene_replace_u8) = r.read_u8() else {
         actor_send_err_str(reply_chan, "malformed MSG_DISPATCH")
@@ -594,7 +594,7 @@ priv fn actor_handle_run_blood(
     reply_chan: u64,
     cancel_h: u64,
     data: [u8],
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     let r = BinReader.new(data)
     let .Some(plugin_path) = r.read_lp_str() else {
         actor_send_err_str(reply_chan, "malformed MSG_RUN_BLOOD")
@@ -695,7 +695,7 @@ priv fn actor_handle_bin_rpc(
     reply_chan: u64,
     cancel_h: u64,
     data: [u8],
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     let r = BinReader.new(data)
     let .Some(op) = r.read_u8() else {
         actor_send_err_str(reply_chan, "malformed MSG_BIN_RPC")
@@ -942,7 +942,7 @@ priv fn actor_handle_msg(
     id: u64,
     aux: u64,
     data: [u8],
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     if tag == MSG_WAKE {
         return
     }
@@ -1115,7 +1115,7 @@ pub fn actor_run(
     opts: DaemonOptions,
     init_dirty: bool,
     config_path: str,
-) -> ActorResult needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+) -> ActorResult needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     actor_set_engine_ready(true)
 
     let st = ActorState {

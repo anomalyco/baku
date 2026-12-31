@@ -1,0 +1,3614 @@
+namespace ba_farm
+
+// Render-child and remote-run-child launcher for a farm worker.
+//
+// Parent side: supervises warm or one-shot same-executable render children over
+// packed BCTK stdin / BCDN stdout frames, and a warm remote-run-child lane pool
+// keyed by a hashed session id over packed BRRC0001 frames.
+// Child side: serves `--render-child` and `--remote-run-child` by forwarding
+// operations to the stateless bridge runtime ops (40 and 41).
+
+priv const launch_BCTK_MAGIC: [u8; 4] = [66u8, 67u8, 84u8, 75u8]
+priv const launch_BCDN_MAGIC: [u8; 4] = [66u8, 67u8, 68u8, 78u8]
+priv const launch_BRRC_MAGIC: [u8; 8] = [66u8, 82u8, 82u8, 67u8, 48u8, 48u8, 48u8, 49u8]
+priv const launch_BRRB_MAGIC: [u8; 8] = [66u8, 82u8, 82u8, 66u8, 48u8, 48u8, 48u8, 49u8]
+
+priv const launch_MAX_FRAME: i32 = 1048574i32
+priv const launch_MAX_ORDINAL: u32 = 2097148u32
+priv const launch_MAX_RECIPE_INDEX: u32 = 0u32
+priv const launch_MAX_TASK_FRAME: u64 = 33554432u64
+priv const launch_MAX_REPLY_FRAME: u64 = 2048u64
+priv const launch_MAX_BRRC_FRAME: u64 = 16777216u64
+priv const launch_MAX_SPEC_BYTES: u64 = 16777216u64
+priv const launch_MAX_OUTPUT_BYTES: u64 = 9223372036854775807u64
+priv const launch_STDERR_TAIL_BYTES: u64 = 8192u64
+
+priv const launch_RC_INIT: u8 = 1u8
+priv const launch_RC_OPEN_PROBE: u8 = 2u8
+priv const launch_RC_OPEN_SCENE: u8 = 3u8
+priv const launch_RC_RENDER_UNIT: u8 = 4u8
+priv const launch_RC_FREE: u8 = 5u8
+
+priv const launch_RR_INIT: u8 = 1u8
+priv const launch_RR_EXEC: u8 = 2u8
+priv const launch_RR_FREE: u8 = 3u8
+
+priv const launch_ENV_SESSION: str = "BA_REMOTE_RUN_SESSION"
+priv const launch_ENV_WORKSPACE: str = "BA_REMOTE_RUN_WORKSPACE"
+priv const launch_ENV_DEVICE: str = "BA_REMOTE_RUN_DEVICE"
+priv const launch_ENV_RUNTIME: str = "BA_REMOTE_RUN_RUNTIME"
+
+pub struct LaunchCfg {
+    pub gpu_slots: u32,
+    pub mixed: bool,
+    pub runtime_root: str,
+    pub state_dir: str,
+    pub config_path: str,
+}
+
+@derive(Copy, Eq)
+pub struct LaunchTask {
+    pub recipe: Recipe,
+    pub unit: Unit,
+    pub probe: bool,
+    pub reload: bool,
+    pub slice_gen: u64,
+    pub retain: bool,
+    pub has_tile_cap: bool,
+    pub tile_cap: i32,
+}
+
+@derive(Copy, Eq)
+pub struct LaunchDone {
+    pub unit: Unit,
+    pub started_us: u64,
+    pub ended_us: u64,
+}
+
+pub struct LaunchRemoteOut {
+    pub sealed_scene_path: str,
+    pub meta: RemoteSceneMeta,
+    pub stdout: str,
+    pub artifact_hash: str,
+    pub cache_hit: bool,
+    pub compile_ms: u64,
+    pub exec_ms: u64,
+    pub pack_ms: u64,
+    pub qa_summary: str,
+}
+
+pub enum LaunchRemoteResult {
+    Done { out: LaunchRemoteOut },
+    Failed { err: RemoteRunErr },
+}
+
+pub struct LaunchRemoteLane {
+    pub key: str,
+    pub session: str,
+    pub child: FosChild,
+    pub ext_key: str,
+    pub workspace: str,
+}
+
+pub struct LaunchRemotePool {
+    pub exe: str,
+    pub state: str,
+    pub device: Device,
+    pub lanes: Vec<LaunchRemoteLane>,
+    pub seq: u64,
+}
+
+pub struct LaunchPool {
+    pub exe: str,
+    pub state: str,
+    pub cfg: LaunchCfg,
+    pub device: Device,
+    pub child: Option<FosChild>,
+    pub slice: Option<str>,
+    pub slice_gen: u64,
+    pub ready: bool,
+    pub diagnostic: str,
+    // Warm lane identity, staged paths, admission flags and remote-run pool.
+    pub work_dir: str,
+    pub warm_scene: Option<str>,
+    pub lane_scene: Option<str>,
+    pub warm_recipe: Option<Recipe>,
+    pub warm_ext_key: str,
+    pub warm_slice_gen: u64,
+    pub tile_cap: i32,
+    pub has_tile_cap: bool,
+    pub running: bool,
+    pub frames: u64,
+    pub seq: u64,
+    pub ext_dirs: Vec<str>,
+    pub host_env: Vec<EnvKv>,
+    pub remote: LaunchRemotePool,
+}
+
+enum LaunchStep {
+    Good { body: Vec<u8> },
+    Bad { err: FarmError },
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic and error helpers
+// ---------------------------------------------------------------------------
+
+priv fn launch_fos_fail(e: FosError) -> FarmError {
+    let windows = std.os.windows()
+    if e.errno == 28i32 {
+        return farm_err_at(.DiskFull, "disk full: ${e.msg}", "render child process I/O", "Free disk space in the worker state directory and retry.")
+    }
+    if windows && (e.errno == 39i32 || e.errno == 112i32) {
+        return farm_err_at(.DiskFull, "disk full: ${e.msg}", "render child process I/O", "Free disk space in the worker state directory and retry.")
+    }
+    farm_err(.Io, "${e.msg}")
+}
+
+priv fn launch_io_to_farm(what: str, e: std.sys.IoError) -> FarmError {
+    let windows = std.os.windows()
+    let disk_full = match e.kind {
+        .Other { code } => if windows { code == 39i32 || code == 112i32 } else { code == 28i32 },
+        _ => false,
+    }
+    if disk_full {
+        return farm_err_at(.DiskFull, "${what}: disk full (${std.text.show(e)})", "local file system", "Free disk space in the worker state directory and retry.")
+    }
+    farm_err(.Io, "${what}: ${std.text.show(e)}")
+}
+
+priv fn launch_err_kind(r: Reason) -> FarmErrKind {
+    match r {
+        .Cancelled => .Cancelled,
+        .LocalPriority => .Cancelled,
+        .Warming => .Unavailable,
+        .NoSandbox => .Unavailable,
+        .CacheFull => .DiskFull,
+        .Invalid => .Invalid,
+        .Timeout => .Timeout,
+        .RenderTimeout => .Timeout,
+        .Revoked => .Revoked,
+        .LocalOnly => .Invalid,
+        .AssetOutsideRoot => .Invalid,
+        .AbiMismatch => .Protocol,
+        .StaleLease => .Unavailable,
+        .RelayBudget => .Unavailable,
+        _ => .RenderFailed,
+    }
+}
+
+priv fn launch_reason_fix(r: Reason) -> str {
+    match r {
+        .LocalPriority => "Retry when local foreground work or other GPU slots are free.",
+        .NoSandbox => "Check that the render device and executable are available on this host.",
+        .Warming => "Run the device warmup probe before rendering.",
+        .CacheFull => "Free disk space in the worker state directory and retry.",
+        .Invalid => "Check the task recipe and scene inputs.",
+        _ => "Inspect the render child diagnostic and retry.",
+    }
+}
+
+priv fn launch_fail_reason(r: Reason, detail: str) -> FarmError {
+    farm_err_at(launch_err_kind(r), "${Reason.label(r)}: ${detail}", "render child", launch_reason_fix(r))
+}
+
+priv fn launch_backend_unavailable(detail: str) -> FarmError {
+    farm_err_at(.Unavailable, "backend_unavailable: ${detail}", "render child factory probe", "No accessible GPU backend could initialize; pick another device or use CPU.")
+}
+
+priv fn launch_metal_watchdog(detail: str) -> FarmError {
+    farm_err_at(.RenderFailed, "metal_watchdog: ${detail}", "render child Metal pool", "Retry with the reduced tile cap; if macOS keeps resetting, lower scene complexity.")
+}
+
+priv fn launch_local_priority(detail: str) -> FarmError {
+    farm_err_at(.Cancelled, "local_priority: ${detail}", "render child admission", "Retry when the GPU slot or foreground user releases priority.")
+}
+
+priv fn launch_err_is_local_priority(e: FarmError) -> bool {
+    std.text.starts_with(e.message, "local_priority:")
+}
+
+priv fn launch_err_is_backend_unavailable(e: FarmError) -> bool {
+    std.text.starts_with(e.message, "backend_unavailable:")
+}
+
+priv fn launch_err_is_metal_watchdog(e: FarmError) -> bool {
+    std.text.starts_with(e.message, "metal_watchdog:")
+}
+
+priv fn launch_diag_from_exit(code: i32, sig: i32, tail: str) -> str {
+    let head = if sig != 0i32 {
+        "render child killed by signal ${sig}"
+    } else if code >= 0i32 {
+        let label = if code <= 255i32 {
+            match Reason.from_code(code.to_u8()) {
+                .Some(r) => r.label(),
+                .None => "failed",
+            }
+        } else {
+            "failed"
+        }
+        "render child exited with status ${code} (${label})"
+    } else {
+        "render child status unavailable"
+    }
+    if tail.len() == 0u64 {
+        return head
+    }
+    if std.text.contains(tail, "\n") {
+        return "${head}; stderr tail:\n${tail}"
+    }
+    "${head}; stderr tail: ${tail}"
+}
+
+priv fn launch_reason_from_exit(code: i32, sig: i32, probe: bool, device: Device, detail: str) -> FarmError {
+    if sig != 0i32 {
+        return launch_fail_reason(.RenderCrash, detail)
+    }
+    if probe && code == 78i32 {
+        return launch_backend_unavailable(detail)
+    }
+    if !probe && device == .Metal && code == 77i32 {
+        return launch_metal_watchdog(detail)
+    }
+    if code < 0i32 {
+        return launch_fail_reason(.RenderCrash, detail)
+    }
+    if !std.os.windows() && !std.os.macos() && code >= 129i32 && code <= 192i32 {
+        return launch_fail_reason(.RenderCrash, detail)
+    }
+    if code == 3i32 || code == 4i32 || code == 5i32 || (code >= 80i32 && code <= 94i32) {
+        let u = code.to_u8()
+        let .Some(r) = Reason.from_code(u) else {
+            return launch_fail_reason(.Failed, detail)
+        }
+        return launch_fail_reason(r, detail)
+    }
+    launch_fail_reason(.Failed, detail)
+}
+
+// ---------------------------------------------------------------------------
+// Primitive packed decoders
+// ---------------------------------------------------------------------------
+
+priv fn launch_need(bytes: [u8], pos: u64, n: u64, what: str) -> () fails { FarmError } {
+    if pos > bytes.len() || bytes.len() - pos < n {
+        fail farm_err(.Protocol, "invalid packed frame: truncated while reading ${what} at byte ${pos} (${n} byte(s) needed, ${bytes.len()} total)")
+    }
+}
+
+priv fn launch_take_u8(bytes: [u8], mut pos: u64, what: str) -> u8 fails { FarmError } {
+    launch_need(bytes, pos, 1u64, what)?
+    let v = bytes[pos]
+    pos = pos + 1u64
+    v
+}
+
+priv fn launch_take_bool(bytes: [u8], mut pos: u64, what: str) -> bool fails { FarmError } {
+    let v = launch_take_u8(bytes, mut pos, what)?
+    if v == 0u8 {
+        return false
+    }
+    if v == 1u8 {
+        return true
+    }
+    fail farm_err(.Protocol, "invalid packed frame: ${what} has non-boolean byte ${v}")
+}
+
+priv fn launch_take_u32(bytes: [u8], mut pos: u64, what: str) -> u32 fails { FarmError } {
+    launch_need(bytes, pos, 4u64, what)?
+    let v = std.bytes.load_u32_le(bytes, pos)
+    pos = pos + 4u64
+    v
+}
+
+priv fn launch_take_i32(bytes: [u8], mut pos: u64, what: str) -> i32 fails { FarmError } {
+    launch_need(bytes, pos, 4u64, what)?
+    let v = std.bytes.load_i32_le(bytes, pos)
+    pos = pos + 4u64
+    v
+}
+
+priv fn launch_take_u64(bytes: [u8], mut pos: u64, what: str) -> u64 fails { FarmError } {
+    launch_need(bytes, pos, 8u64, what)?
+    let v = std.bytes.load_u64_le(bytes, pos)
+    pos = pos + 8u64
+    v
+}
+
+priv fn launch_take_lp_str(bytes: [u8], mut pos: u64, what: str) -> str fails { FarmError } {
+    let n = launch_take_u32(bytes, mut pos, what)?.to_u64()
+    launch_need(bytes, pos, n, what)?
+    let s = try { std.text.from_utf8_slice(bytes[pos..pos + n])? } catch {
+        std.Malformed { .. } => fail farm_err(.Protocol, "invalid packed frame: ${what} is not valid UTF-8")
+    }
+    pos = pos + n
+    s
+}
+
+priv fn launch_take_lp_bytes(bytes: [u8], mut pos: u64, what: str) -> Vec<u8> fails { FarmError } {
+    let n = launch_take_u32(bytes, mut pos, what)?.to_u64()
+    launch_need(bytes, pos, n, what)?
+    let out = Vec.with_capacity<u8>(n)
+    out.push_bytes(bytes[pos..pos + n])
+    pos = pos + n
+    out
+}
+
+priv fn launch_take_arr32(bytes: [u8], mut pos: u64, what: str) -> [u8; 32] fails { FarmError } {
+    launch_need(bytes, pos, 32u64, what)?
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = bytes[pos + i]
+        i = i + 1u64
+    }
+    pos = pos + 32u64
+    out
+}
+
+// ---------------------------------------------------------------------------
+// BCTK / BCDN task and reply codecs
+// ---------------------------------------------------------------------------
+
+pub fn launch_task_probe(device: Device) -> LaunchTask needs {} {
+    LaunchTask {
+        recipe: Recipe {
+            product: .Sequence,
+            device: device,
+            width: 64u32,
+            height: 64u32,
+            percentage: 100u32,
+            samples: 1u32,
+        },
+        unit: Unit { ordinal: 0u32, frame: 1i32, recipe_index: 0u32 },
+        probe: true,
+        reload: false,
+        slice_gen: 0u64,
+        retain: std.os.macos() && device == .Metal,
+        has_tile_cap: false,
+        tile_cap: 0i32,
+    }
+}
+
+pub fn launch_task_encode(t: LaunchTask) -> Vec<u8> needs {} {
+    let w = BinWriter.with_cap(64u64)
+    w.put_raw(launch_BCTK_MAGIC)
+    w.put_u8(1u8)
+    w.put_u8(Product.to_u8(t.recipe.product))
+    w.put_u8(Device.to_u8(t.recipe.device))
+    w.put_u32_le(t.recipe.width)
+    w.put_u32_le(t.recipe.height)
+    w.put_u32_le(t.recipe.percentage)
+    w.put_u32_le(t.recipe.samples)
+    w.put_u32_le(t.unit.ordinal)
+    w.put_i32_le(t.unit.frame)
+    w.put_u32_le(t.unit.recipe_index)
+    w.put_bool(t.probe)
+    w.put_bool(t.reload)
+    w.put_u64_le(t.slice_gen)
+    w.put_bool(t.retain)
+    w.put_bool(t.has_tile_cap)
+    if t.has_tile_cap {
+        w.put_i32_le(t.tile_cap)
+    }
+    w.into_vec()
+}
+
+pub fn launch_task_decode(bytes: [u8]) -> LaunchTask fails { FarmError } {
+    if bytes.len() < 26u64 {
+        fail farm_err(.Protocol, "invalid BCTK task frame: expected at least 26 bytes, got ${bytes.len()}")
+    }
+    if !bytes_eq(bytes[0u64..4u64], launch_BCTK_MAGIC) {
+        fail farm_err(.Protocol, "invalid BCTK task frame: magic mismatch")
+    }
+    if bytes[4u64] != 1u8 {
+        fail farm_err(.Protocol, "invalid BCTK task frame: unsupported version ${bytes[4u64]}")
+    }
+    let pos: u64 = 5u64
+    let product_code = launch_take_u8(bytes, mut pos, "recipe product")?
+    let .Some(product) = Product.from_u8(product_code) else {
+        fail farm_err(.Protocol, "invalid BCTK task frame: unknown product code ${product_code}")
+    }
+    let device_code = launch_take_u8(bytes, mut pos, "recipe device")?
+    let .Some(device) = Device.from_u8(device_code) else {
+        fail farm_err(.Protocol, "invalid BCTK task frame: unknown device code ${device_code}")
+    }
+    let width = launch_take_u32(bytes, mut pos, "recipe width")?
+    let height = launch_take_u32(bytes, mut pos, "recipe height")?
+    let percentage = launch_take_u32(bytes, mut pos, "recipe percentage")?
+    let samples = launch_take_u32(bytes, mut pos, "recipe samples")?
+    let ordinal = launch_take_u32(bytes, mut pos, "unit ordinal")?
+    let frame = launch_take_i32(bytes, mut pos, "unit frame")?
+    let recipe_index = launch_take_u32(bytes, mut pos, "unit recipe index")?
+    let probe = launch_take_bool(bytes, mut pos, "probe flag")?
+    let reload = launch_take_bool(bytes, mut pos, "reload flag")?
+    let slice_gen = launch_take_u64(bytes, mut pos, "slice generation")?
+    let retain = launch_take_bool(bytes, mut pos, "retain flag")?
+    let has_tile_cap = launch_take_bool(bytes, mut pos, "tile cap flag")?
+    let tile_cap = if has_tile_cap { launch_take_i32(bytes, mut pos, "tile cap")? } else { 0i32 }
+    if pos != bytes.len() {
+        fail farm_err(.Protocol, "invalid BCTK task frame: ${bytes.len() - pos} trailing byte(s)")
+    }
+    LaunchTask {
+        recipe: Recipe {
+            product: product,
+            device: device,
+            width: width,
+            height: height,
+            percentage: percentage,
+            samples: samples,
+        },
+        unit: Unit { ordinal: ordinal, frame: frame, recipe_index: recipe_index },
+        probe: probe,
+        reload: reload,
+        slice_gen: slice_gen,
+        retain: retain,
+        has_tile_cap: has_tile_cap,
+        tile_cap: tile_cap,
+    }
+}
+
+pub fn launch_done_encode(d: LaunchDone) -> Vec<u8> needs {} {
+    let w = BinWriter.with_cap(40u64)
+    w.put_raw(launch_BCDN_MAGIC)
+    w.put_u8(1u8)
+    w.put_u32_le(d.unit.ordinal)
+    w.put_i32_le(d.unit.frame)
+    w.put_u32_le(d.unit.recipe_index)
+    w.put_u64_le(d.started_us)
+    w.put_u64_le(d.ended_us)
+    w.into_vec()
+}
+
+pub fn launch_done_decode(bytes: [u8]) -> LaunchDone fails { FarmError } {
+    if bytes.len() < 29u64 {
+        fail farm_err(.Protocol, "invalid BCDN reply frame: expected at least 29 bytes, got ${bytes.len()}")
+    }
+    if !bytes_eq(bytes[0u64..4u64], launch_BCDN_MAGIC) {
+        fail farm_err(.Protocol, "invalid BCDN reply frame: magic mismatch")
+    }
+    if bytes[4u64] != 1u8 {
+        fail farm_err(.Protocol, "invalid BCDN reply frame: unsupported version ${bytes[4u64]}")
+    }
+    let pos: u64 = 5u64
+    let ordinal = launch_take_u32(bytes, mut pos, "unit ordinal")?
+    let frame = launch_take_i32(bytes, mut pos, "unit frame")?
+    let recipe_index = launch_take_u32(bytes, mut pos, "unit recipe index")?
+    let started_us = launch_take_u64(bytes, mut pos, "started timestamp")?
+    let ended_us = launch_take_u64(bytes, mut pos, "ended timestamp")?
+    if pos != bytes.len() {
+        fail farm_err(.Protocol, "invalid BCDN reply frame: ${bytes.len() - pos} trailing byte(s)")
+    }
+    LaunchDone {
+        unit: Unit { ordinal: ordinal, frame: frame, recipe_index: recipe_index },
+        started_us: started_us,
+        ended_us: ended_us,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Environment and path helpers
+// ---------------------------------------------------------------------------
+
+priv fn launch_env_pairs() -> Vec<EnvKv> needs { FarmOs } fails { FarmError } {
+    let raw = try { fos_env_snapshot()? } catch {
+        FosError { .. } => fail farm_err(.Io, "cannot snapshot the process environment for a render child")
+    }
+    let out = Vec.new<EnvKv>()
+    for item in raw {
+        let eq = std.u64.MAX
+        let i: u64 = 0u64
+        while i < item.len() {
+            if item[i] == 61u8 {
+                eq = i
+                break
+            }
+            i = i + 1u64
+        }
+        if eq != std.u64.MAX {
+            let k = std.text.from_utf8_lossy(item[0u64..eq])
+            let v = std.text.from_utf8_lossy(item[eq + 1u64..item.len()])
+            out.push(EnvKv { key: k, value: v })
+        }
+    }
+    out
+}
+
+priv fn launch_env_get(vars: Vec<EnvKv>, key: str) -> Option<str> {
+    for kv in vars {
+        if kv.key == key {
+            return .Some(kv.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn launch_env_get_nonempty(vars: Vec<EnvKv>, key: str) -> Option<str> {
+    for kv in vars {
+        if kv.key == key && kv.value.len() > 0u64 {
+            return .Some(kv.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn launch_env_set(mut vars: Vec<EnvKv>, key: str, value: str) {
+    let i: u64 = 0u64
+    while i < vars.len() {
+        if vars[i].key == key {
+            vars[i].value = value.clone()
+            return
+        }
+        i = i + 1u64
+    }
+    vars.push(EnvKv { key: key.clone(), value: value.clone() })
+}
+
+priv fn launch_env_list_set(mut list: Vec<str>, key: str, value: str) {
+    let prefix = "${key}="
+    let entry = "${key}=${value}"
+    let i: u64 = 0u64
+    while i < list.len() {
+        if std.text.starts_with(list[i], prefix) {
+            list[i] = entry.clone()
+            return
+        }
+        i = i + 1u64
+    }
+    list.push(entry.clone())
+}
+
+priv fn launch_parent_dir(path: str) -> str {
+    let p = try { std.path.parent(path.clone())? } catch {
+        _ => return ""
+    }
+    p
+}
+
+priv fn launch_sim_slice_path(input: str) -> str {
+    let dir = launch_parent_dir(input.clone())
+    if dir.len() == 0u64 {
+        return "sim_slice.basim"
+    }
+    std.path.join(dir, "sim_slice.basim")
+}
+
+priv fn launch_os_is_linux() -> bool {
+    !std.os.windows() && !std.os.macos()
+}
+
+pub fn launch_child_is_stopped(pid: u64) -> bool needs { std.sys.Fs } {
+    if !launch_os_is_linux() || pid == 0u64 {
+        return false
+    }
+    let path = "/proc/${pid}/stat"
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if raw.len() == 0u64 {
+        return false
+    }
+    let last_close = std.u64.MAX
+    let i: u64 = raw.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if raw[i] == 41u8 {
+            last_close = i
+            break
+        }
+    }
+    if last_close == std.u64.MAX || last_close + 2u64 >= raw.len() {
+        return false
+    }
+    let st = raw[last_close + 2u64]
+    st == 84u8 || st == 116u8
+}
+
+priv fn launch_hex_tag(seq: u64) -> str needs { FarmOs, std.sys.Clock } {
+    let pid = FarmOs.getpid().to_u64()
+    let now = std.sys.Clock.now()
+    let mix = now ^ (pid << 32u64) ^ seq.wrapping_mul(0x9e3779b97f4a7c15u64)
+    let hex = std.text.fmt_hex_u64(mix, 16u64)
+    hex[0u64..6u64].clone()
+}
+
+priv fn launch_ext_key(dirs: Vec<str>) -> str {
+    let out = ""
+    for d in dirs {
+        std.text.push(mut out, d)
+        std.text.push_scalar(mut out, 31u32)
+    }
+    out
+}
+
+priv fn launch_path_norm(path: str) -> str {
+    std.text.replace(path.clone(), "\\", "/")
+}
+
+priv fn launch_path_is_under(base: str, path: str) -> bool {
+    if base.len() == 0u64 {
+        return false
+    }
+    let b = launch_path_norm(base.clone())
+    let p = launch_path_norm(path.clone())
+    if p == b {
+        return true
+    }
+    if !std.text.starts_with(p, b) {
+        return false
+    }
+    let next = b.len()
+    if next >= p.len() {
+        return true
+    }
+    let c = std.text.byte(p, next)
+    c == 47u8
+}
+
+priv fn launch_path_has_component(path: str, comp: str) -> bool {
+    let norm = launch_path_norm(path.clone())
+    let parts = std.text.split(norm.clone(), "/")
+    for part in parts {
+        if part == comp {
+            return true
+        }
+    }
+    false
+}
+
+priv fn launch_resolve_quiet(path: str) -> str needs { std.sys.Fs } {
+    try { std.path.resolve(path.clone())? } catch {
+        _ => path.clone()
+    }
+}
+
+priv fn launch_make_dir_all(what: str, path: str) -> () needs { std.sys.Fs } fails { FarmError } {
+    try { std.sys.Fs.make_dir_all(path.clone())? } catch {
+        e => fail launch_io_to_farm(what, e)
+    }
+}
+
+priv fn launch_remove_tree_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(path.clone())?; true } catch {
+        _ => false
+    }
+}
+
+priv fn launch_remove_file_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path.clone())?; true } catch {
+        _ => false
+    }
+}
+
+priv fn launch_make_job_dir(state: str, seq: u64, prefix: str) -> str needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let tag = launch_hex_tag(seq)
+    let dir = std.path.join(state.clone(), "${prefix}-${tag}")
+    try { fos_ensure_private_dir(dir.clone())? } catch {
+        FosError { .. } => fail farm_err(.Io, "cannot create render scratch directory '${dir}'")
+    }
+    let marker = std.path.join(dir.clone(), ".baku-farm-attempt")
+    try { std.sys.Fs.write(marker.clone(), std.bytes.of_str("1"))? } catch {
+        e => fail launch_io_to_farm("mark render scratch directory", e)
+    }
+    dir
+}
+
+priv fn launch_job_input(job: str) -> str {
+    std.path.join(job.clone(), "scene.blend")
+}
+
+priv fn launch_job_output(job: str) -> str {
+    std.path.join(job.clone(), "out")
+}
+
+priv fn launch_job_scratch(job: str) -> str {
+    std.path.join(job.clone(), "jobs/render")
+}
+
+priv fn launch_stage_scene(src: str, input: str) -> () needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let _ = launch_remove_file_quiet(input.clone())
+    let linked = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(src.clone()), std.path.OsPath.from_str(input.clone()))?
+        true
+    } catch {
+        _ => false
+    }
+    if linked {
+        return
+    }
+    try {
+        let _ = std.sys.Fs.copy_file(src.clone(), input.clone())?
+    } catch {
+        e => fail launch_io_to_farm("copy sealed render scene", e)
+    }
+}
+
+priv fn launch_stage_slice(input: str, slice: Option<str>) -> () needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let dir = launch_parent_dir(input.clone())
+    let dst = if dir.len() == 0u64 { "sim_slice.basim" } else { std.path.join(dir.clone(), "sim_slice.basim") }
+    let tmp = if dir.len() == 0u64 { "sim_slice.next" } else { std.path.join(dir.clone(), "sim_slice.next") }
+    match slice {
+        .Some(src) => {
+            let _ = launch_remove_file_quiet(tmp.clone())
+            let linked = try {
+                std.sys.Fs.link_os(std.path.OsPath.from_str(src.clone()), std.path.OsPath.from_str(tmp.clone()))?
+                true
+            } catch {
+                _ => false
+            }
+            if !linked {
+                try {
+                    let _ = std.sys.Fs.copy_file(src.clone(), tmp.clone())?
+                } catch {
+                    e => fail launch_io_to_farm("stage simulation slice beside the sealed scene", e)
+                }
+            }
+            try {
+                std.sys.Fs.rename(tmp.clone(), dst.clone())?
+            } catch {
+                e => fail launch_io_to_farm("replace staged simulation slice", e)
+            }
+        }
+        .None => {
+            let _ = launch_remove_file_quiet(dst.clone())
+        }
+    }
+}
+
+priv fn launch_prepare_job(input: str, job: str) -> SandPrepared needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let out = launch_job_output(job.clone())
+    let jobs = std.path.join(job.clone(), "jobs")
+    launch_make_dir_all("create render output directory", out.clone())?
+    launch_make_dir_all("create render job directory", jobs.clone())?
+    launch_make_dir_all("create render home directory", std.path.join(jobs.clone(), "home"))?
+    launch_make_dir_all("create render tmp directory", std.path.join(jobs.clone(), "tmp"))?
+    launch_make_dir_all("create render config directory", std.path.join(jobs.clone(), "config"))?
+    launch_make_dir_all("create render cache directory", std.path.join(jobs.clone(), "cache"))?
+    launch_make_dir_all("create render data directory", std.path.join(jobs.clone(), "data"))?
+    launch_make_dir_all("create render run directory", std.path.join(jobs.clone(), "run"))?
+    launch_make_dir_all("create render scratch directory", launch_job_scratch(job.clone()))?
+    let prepared = sand_prepare_outputs(input.clone(), out.clone(), .Some(launch_job_scratch(job.clone())))?
+    let frame = std.path.join(out.clone(), "frame.png")
+    let fd = FarmOs.open_nofollow(std.bytes.of_str(frame.clone()), FOS_OPEN_WRONLY | FOS_OPEN_CREAT | FOS_OPEN_EXCL, FOS_MODE_PRIVATE_FILE)
+    if fd >= 0i32 {
+        let _ = FarmOs.fd_close(fd)
+    }
+    prepared
+}
+
+priv fn launch_pool_child(p: LaunchPool) -> Option<FosChild> {
+    match p.child {
+        .Some(c) => .Some(FosChild { pid: c.pid, in_fd: c.in_fd, out_fd: c.out_fd, err_fd: c.err_fd }),
+        .None => .None,
+    }
+}
+
+priv fn launch_close_child_fds_only(c: FosChild) needs { FarmOs } {
+    if c.in_fd >= 0i32 {
+        let _ = FarmOs.fd_close(c.in_fd)
+    }
+    if c.out_fd >= 0i32 {
+        let _ = FarmOs.fd_close(c.out_fd)
+    }
+    if c.err_fd >= 0i32 {
+        let _ = FarmOs.fd_close(c.err_fd)
+    }
+}
+
+priv fn launch_kill_and_reap(c: FosChild) needs { FarmOs } {
+    if c.in_fd >= 0i32 {
+        let _ = FarmOs.fd_close(c.in_fd)
+    }
+    try { fos_kill_pg(c.pid, 9i32)? } catch {
+        FosError { .. } => ()
+    }
+    try { let _ = fos_wait_pid(c.pid, 5000i32)? } catch {
+        FosError { .. } => ()
+    }
+    try { fos_kill_pg(c.pid, 9i32)? } catch {
+        FosError { .. } => ()
+    }
+    if c.out_fd >= 0i32 {
+        let _ = FarmOs.fd_close(c.out_fd)
+    }
+    if c.err_fd >= 0i32 {
+        let _ = FarmOs.fd_close(c.err_fd)
+    }
+}
+
+priv fn launch_reap_failure(c: FosChild, wait_ms: i32) -> (i32, i32) needs { FarmOs } {
+    let ex: Option<FosExit> = try { fos_wait_pid(c.pid, wait_ms)? } catch {
+        FosError { .. } => Option<FosExit>.None
+    }
+    match ex {
+        .Some(e) => {
+            try { fos_kill_pg(c.pid, 9i32)? } catch {
+                FosError { .. } => ()
+            }
+            launch_close_child_fds_only(c)
+            (e.code, e.sig)
+        }
+        .None => {
+            try { fos_kill_pg(c.pid, 9i32)? } catch {
+                FosError { .. } => ()
+            }
+            let ex2: Option<FosExit> = try { fos_wait_pid(c.pid, 5000i32)? } catch {
+                FosError { .. } => Option<FosExit>.None
+            }
+            try { fos_kill_pg(c.pid, 9i32)? } catch {
+                FosError { .. } => ()
+            }
+            launch_close_child_fds_only(c)
+            match ex2 {
+                .Some(e) => (e.code, e.sig),
+                .None => (-1i32, 0i32),
+            }
+        }
+    }
+}
+
+priv fn launch_lane_alive(mut p: LaunchPool) -> bool needs { FarmOs } {
+    let .Some(c) = launch_pool_child(p) else {
+        return false
+    }
+    let exited = try { fos_wait_pid(c.pid, 0i32)? } catch {
+        FosError { .. } => {
+            try { fos_kill_pg(c.pid, 9i32)? } catch { FosError { .. } => () }
+            launch_close_child_fds_only(c)
+            p.child = .None
+            return false
+        }
+    }
+    match exited {
+        .Some(_e) => {
+            try { fos_kill_pg(c.pid, 9i32)? } catch { FosError { .. } => () }
+            launch_close_child_fds_only(c)
+            p.child = .None
+            false
+        }
+        .None => true,
+    }
+}
+
+priv fn launch_drop_render_lane(mut p: LaunchPool) needs { FarmOs, std.sys.Fs } {
+    match launch_pool_child(p) {
+        .Some(c) => launch_kill_and_reap(c),
+        .None => (),
+    }
+    let dir = p.work_dir.clone()
+    p.child = .None
+    p.work_dir = ""
+    p.warm_scene = .None
+    p.lane_scene = .None
+    p.warm_recipe = .None
+    p.warm_ext_key = ""
+    p.warm_slice_gen = 0u64
+    p.frames = 0u64
+    if dir.len() > 0u64 {
+        let _ = launch_remove_tree_quiet(dir)
+    }
+}
+
+priv fn launch_cleanup_exchange_fail(mut p: LaunchPool) needs { std.sys.Fs } {
+    let dir = p.work_dir.clone()
+    p.child = .None
+    p.work_dir = ""
+    p.lane_scene = .None
+    p.warm_slice_gen = 0u64
+    p.frames = 0u64
+    if dir.len() > 0u64 {
+        let _ = launch_remove_tree_quiet(dir)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Child process spawn and frame exchange
+// ---------------------------------------------------------------------------
+
+pub fn launch_apply_shader_cache(mut env: Vec<str>, device: Device, cache_root: str) -> () needs { FarmOs, std.sys.Fs } {
+    if device == .Cpu {
+        return
+    }
+    let map = ShaderEnvMap { pairs: Vec.new<(str, str)>() }
+    let li: u64 = 0u64
+    while li < env.len() {
+        let line = env[li].clone()
+        let eq = std.u64.MAX
+        let i: u64 = 0u64
+        while i < line.len() {
+            if std.text.byte(line, i) == 61u8 {
+                eq = i
+                break
+            }
+            i = i + 1u64
+        }
+        if eq != std.u64.MAX && eq > 0u64 {
+            let key = line[0u64..eq].clone()
+            let value = line[eq + 1u64..line.len()].clone()
+            map.pairs.push((key, value))
+        }
+        li = li + 1u64
+    }
+    let _ = try {
+        shader_apply_kernel_cache(mut map, device, cache_root, 536870912u64)?
+        true
+    } catch {
+        FarmError { .. } => false,
+    }
+    let pi: u64 = 0u64
+    while pi < map.pairs.len() {
+        let pair = map.pairs[pi].clone()
+        launch_env_list_set(mut env, pair.0.clone(), pair.1.clone())
+        pi = pi + 1u64
+    }
+}
+
+priv fn launch_spawn_render_child_for(p: LaunchPool, prepared: SandPrepared) -> FosChild needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge } fails { FarmError } {
+    let env = p.host_env.clone()
+    let rt = try {
+        let info = gpu_probe_info()?
+        (info.cycles_worker_path.clone(), info.ocio_config_path.clone())
+    } catch {
+        FarmError { .. } => ("", "")
+    }
+    if rt.0.len() > 0u64 {
+        launch_env_set(mut env, "BA_CYCLES_WORKER", rt.0)
+    }
+    if rt.1.len() > 0u64 {
+        launch_env_set(mut env, "OCIO", rt.1)
+    }
+    if p.device != .Cpu {
+        let lines = Vec.new<str>()
+        for ei in 0..env.len() {
+            lines.push("${env[ei].key}=${env[ei].value}")
+        }
+        launch_apply_shader_cache(mut lines, p.device, std.path.join(p.state.clone(), "shader-cache"))
+        for li in 0..lines.len() {
+            let line = lines[li].clone()
+            let eq_opt: Option<u64> = try { Option.Some(line.find("=")?) } catch { _ => Option.None }
+            if eq_opt is .Some(eq) {
+                launch_env_set(mut env, line[0u64..eq].clone(), line[eq + 1u64..line.len()].clone())
+            }
+        }
+    }
+    sand_spawn_render_child(p.exe.clone(), prepared, p.device, p.ext_dirs.clone(), env)?
+}
+
+priv fn launch_read_available(fd: i32, mut out: Vec<u8>, max: u64) -> i32 needs { FarmOs } {
+    let chunk = Vec.filled(8192u64, 0u8)
+    let n: u64 = 0u64
+    let rc = FarmOs.fd_read(fd, mut chunk, 0i32, mut n)
+    if rc == 0i32 && n == 0u64 {
+        return -1i32
+    }
+    if rc == -2i32 {
+        return 0i32
+    }
+    if rc != 0i32 {
+        return -2i32
+    }
+    let take = if n > max { max } else { n }
+    let start = n - take
+    if out.len() + take > max {
+        let dropn = out.len() + take - max
+        out.drop_front(dropn)
+    }
+    out.push_bytes(chunk[start..n])
+    1i32
+}
+
+priv fn launch_take_frame(mut rx: Vec<u8>, max: u64) -> Option<Vec<u8>> fails { FarmError } {
+    if rx.len() < 4u64 {
+        return .None
+    }
+    let len = std.bytes.load_u32_be(rx.view_of(), 0u64).to_u64()
+    if len > max {
+        fail farm_err(.Protocol, "packed frame length ${len} exceeds the allowed maximum ${max}")
+    }
+    if rx.len() < 4u64 + len {
+        return .None
+    }
+    let body = Vec.with_capacity<u8>(len)
+    body.push_bytes(rx[4u64..4u64 + len])
+    rx.drop_front(4u64 + len)
+    .Some(body)
+}
+
+priv fn launch_try_write_frame(fd: i32, body: Vec<u8>) -> bool needs { FarmOs } {
+    try {
+        let _ = fos_write_frame_u32be(fd, body, 5000i32)?
+        true
+    } catch {
+        FosError { .. } => false
+    }
+}
+
+priv fn launch_exchange(child: FosChild, body: Vec<u8>, stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8, cfg_handle: u64, gpu: bool, runtime_root: str, max_reply: u64, mut diag: str, probe: bool, device: Device) -> Vec<u8> needs { FarmOs, std.sys.Clock, ba_bridge.Bridge, std.sys.Fs } fails { FarmError } {
+    if !launch_try_write_frame(child.in_fd, body) {
+        let (code, sig) = launch_reap_failure(child, 100i32)
+        let detail = launch_diag_from_exit(code, sig, "")
+        diag = detail.clone()
+        fail launch_reason_from_exit(code, sig, probe, device, detail)
+    }
+    let rx = Vec.new<u8>()
+    let err_tail = Vec.new<u8>()
+    let err_open = child.err_fd >= 0i32
+    let last_check = fos_now_ms()
+    loop {
+        if stop_is_set(stop) {
+            let _ = launch_read_available(child.out_fd, mut rx, max_reply + 4u64)
+            let done_opt: Option<Vec<u8>> = try { launch_take_frame(mut rx, max_reply)? } catch { FarmError { .. } => Option.None }
+            if done_opt is .Some(done_frame) {
+                return done_frame
+            }
+            launch_kill_and_reap(child)
+            fail launch_local_priority("render request cancelled or preempted")
+        }
+        let now = fos_now_ms()
+        if now >= last_check + 250u64 {
+            last_check = now
+            let local_busy = gpu_local_priority(runtime_root.clone())
+            let pressure = gpu_pressure(cfg_handle, gpu) || local_busy
+            if pressure {
+                launch_kill_and_reap(child)
+                fail launch_local_priority("render child yielded to GPU slot or foreground priority")
+            }
+        }
+        let moved = false
+        if err_open {
+            let st_err = launch_read_available(child.err_fd, mut err_tail, launch_STDERR_TAIL_BYTES)
+            if st_err == 1i32 {
+                moved = true
+            }
+            if st_err == -1i32 || st_err == -2i32 {
+                err_open = false
+            }
+        }
+        let st_out = launch_read_available(child.out_fd, mut rx, max_reply + 4u64)
+        if st_out == 1i32 {
+            moved = true
+        }
+        if st_out == -2i32 {
+            let (code, sig) = launch_reap_failure(child, 100i32)
+            let tail = std.text.from_utf8_lossy(err_tail.view_of())
+            let detail = launch_diag_from_exit(code, sig, tail)
+            diag = detail.clone()
+            fail launch_reason_from_exit(code, sig, probe, device, detail)
+        }
+        let frame_opt = try { launch_take_frame(mut rx, max_reply)? } catch {
+            FarmError { kind, message, where_at, fix } => {
+                launch_kill_and_reap(child)
+                fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+            }
+        }
+        let child_stopped = launch_child_is_stopped(child.pid)
+        let pump_action = pump(child_stopped)
+        match move frame_opt {
+            .Some(frame) => {
+                if pump_action == 1u8 {
+                    launch_kill_and_reap(child)
+                    fail farm_err(.Cancelled, "worker_cancelled_by_home")
+                }
+                return frame
+            }
+            .None => ()
+        }
+        if pump_action != 0u8 {
+            if pump_action == 2u8 {
+                let drain_until = fos_now_ms() + 3000u64
+                while fos_now_ms() < drain_until {
+                    let more = launch_read_available(child.out_fd, mut rx, max_reply + 4u64)
+                    if more == 1i32 {
+                        let late_opt: Option<Vec<u8>> = try { launch_take_frame(mut rx, max_reply)? } catch {
+                            FarmError { .. } => Option.None
+                        }
+                        if late_opt is .Some(late) {
+                            return late
+                        }
+                    } else if more < 0i32 {
+                        break
+                    } else {
+                        fos_sleep_ms(20u64)
+                    }
+                }
+            }
+            launch_kill_and_reap(child)
+            if pump_action == 1u8 {
+                fail farm_err(.Cancelled, "worker_cancelled_by_home")
+            }
+            fail farm_err(.Closed, "home connection lost during render")
+        }
+        if st_out == -1i32 {
+            let (code, sig) = launch_reap_failure(child, 5000i32)
+            let tail = std.text.from_utf8_lossy(err_tail.view_of())
+            let detail = launch_diag_from_exit(code, sig, tail)
+            diag = detail.clone()
+            fail launch_reason_from_exit(code, sig, probe, device, detail)
+        }
+        if !moved {
+            fos_sleep_ms(5u64)
+        }
+    }
+    Vec.new<u8>()
+}
+
+// ---------------------------------------------------------------------------
+// Anchored output read and frame header validation
+// ---------------------------------------------------------------------------
+
+priv fn launch_check_output(bytes: [u8], w: u32, h: u32) -> bool {
+    if bytes.len() >= 4u64 && bytes_eq(bytes[0u64..4u64], [0x76u8, 0x2fu8, 0x31u8, 0x01u8]) {
+        let verdict = img_exr_header_validate(bytes, w, h, false)
+        return verdict.ok
+    }
+    if bytes.len() < 33u64 {
+        return false
+    }
+    let sig: [u8; 8] = [0x89u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    if !bytes_eq(bytes[0u64..8u64], sig) {
+        return false
+    }
+    if std.bytes.load_u32_be(bytes, 8u64) != 13u32 {
+        return false
+    }
+    if !bytes_eq(bytes[12u64..16u64], [73u8, 72u8, 68u8, 82u8]) {
+        return false
+    }
+    let bw = std.bytes.load_u32_be(bytes, 16u64)
+    let bh = std.bytes.load_u32_be(bytes, 20u64)
+    if bw != w || bh != h {
+        return false
+    }
+    let depth = bytes[24u64]
+    let color = bytes[25u64]
+    let compression = bytes[26u64]
+    let filter = bytes[27u64]
+    let interlace = bytes[28u64]
+    if !(depth == 8u8 || depth == 16u8) {
+        return false
+    }
+    if !(color == 0u8 || color == 2u8 || color == 4u8 || color == 6u8) {
+        return false
+    }
+    compression == 0u8 && filter == 0u8 && interlace <= 1u8
+}
+
+priv fn launch_read_output(output: str, w: u32, h: u32) -> Vec<u8> needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let dir_fd = FarmOs.open_nofollow(std.bytes.of_str(output.clone()), FOS_OPEN_RDONLY | FOS_OPEN_DIRECTORY, 0u32)
+    if dir_fd < 0i32 {
+        let err = FosError.from_rc("open render output directory", dir_fd)
+        fail farm_err_at(.RenderFailed, "cannot open render output directory '${output}': ${err.msg}", "render output", "Check that the worker state directory is writable.")
+    }
+    let frame_fd = FarmOs.openat_nofollow(dir_fd, std.bytes.of_str("frame.png"), FOS_OPEN_RDONLY | FOS_OPEN_NONBLOCK, 0u32)
+    if frame_fd < 0i32 {
+        let _ = FarmOs.fd_close(dir_fd)
+        let err = FosError.from_rc("open rendered frame.png", frame_fd)
+        fail farm_err_at(.RenderFailed, "cannot open rendered frame in '${output}': ${err.msg}", "render output", "The render child did not produce a regular frame file.")
+    }
+    let st = try { fos_fstat(frame_fd)? } catch {
+        FosError { .. } => {
+            let _ = FarmOs.fd_close(frame_fd)
+            let _ = FarmOs.fd_close(dir_fd)
+            fail farm_err(.Io, "cannot inspect rendered frame in '${output}'")
+        }
+    }
+    if !st.is_reg() || st.nlink != 1u32 {
+        let _ = FarmOs.fd_close(frame_fd)
+        let _ = FarmOs.fd_close(dir_fd)
+        fail farm_err_at(.RenderFailed, "frame.png in '${output}' is not a single-link regular file", "render output", "Discard the scratch directory and retry.")
+    }
+    let size = st.size
+    if size == 0u64 || size > launch_MAX_OUTPUT_BYTES {
+        let _ = FarmOs.fd_close(frame_fd)
+        let _ = FarmOs.fd_close(dir_fd)
+        fail farm_err_at(.RenderFailed, "frame has an invalid size: ${size} bytes", "render output", "Discard the scratch directory and retry.")
+    }
+    let bytes = Vec.with_capacity<u8>(size)
+    let too_long = false
+    loop {
+        let chunk = Vec.filled(65536u64, 0u8)
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_read(frame_fd, mut chunk, -1i32, mut n)
+        if rc != 0i32 {
+            let _ = FarmOs.fd_close(frame_fd)
+            let _ = FarmOs.fd_close(dir_fd)
+            let err = FosError.from_rc("read rendered frame", rc)
+            fail farm_err(.Io, "cannot read rendered frame in '${output}': ${err.msg}")
+        }
+        if n == 0u64 {
+            break
+        }
+        if bytes.len() + n > size + 1u64 {
+            too_long = true
+            break
+        }
+        bytes.push_bytes(chunk[0u64..n])
+    }
+    let _ = FarmOs.fd_close(frame_fd)
+    let _ = FarmOs.fd_close(dir_fd)
+    if too_long || bytes.len() != size {
+        fail farm_err_at(.RenderFailed, "frame length changed while reading ('${size}' bytes expected)", "render output", "Discard the scratch directory and retry.")
+    }
+    if !launch_check_output(bytes.view_of(), w, h) {
+        fail farm_err_at(.RenderFailed, "output is not a valid PNG or OpenEXR frame", "render output", "The render child produced malformed image bytes.")
+    }
+    bytes
+}
+
+// ---------------------------------------------------------------------------
+// Tile cap ladder and Metal watchdog helpers
+// ---------------------------------------------------------------------------
+
+priv fn launch_retry_tile_cap(has_cap: bool, cap: i32, retry: u64) -> (bool, i32) {
+    let floor: i32 = 256i32
+    if !has_cap {
+        if retry == 0u64 {
+            return (true, 512i32)
+        }
+        if retry == 1u64 {
+            return (true, 256i32)
+        }
+        return (false, 0i32)
+    }
+    if cap > floor {
+        if retry == 0u64 {
+            return (true, 256i32)
+        }
+        return (false, 0i32)
+    }
+    if retry == 0u64 {
+        return (true, floor)
+    }
+    (false, 0i32)
+}
+
+// ---------------------------------------------------------------------------
+// Warm lane start and render paths
+// ---------------------------------------------------------------------------
+
+priv fn launch_start_lane(mut p: LaunchPool, scene: Option<str>, slice: Option<str>, slice_gen: u64) needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge } fails { FarmError } {
+    let job = launch_make_job_dir(p.state.clone(), p.seq, "render")?
+    p.seq = p.seq + 1u64
+    let input = launch_job_input(job.clone())
+    let lane_sc = scene.clone()
+    match scene {
+        .Some(s) => {
+            try { launch_stage_scene(s.clone(), input.clone())? } catch {
+                FarmError { kind, message, where_at, fix } => {
+                    let _ = launch_remove_tree_quiet(job.clone())
+                    fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                }
+            }
+            let linked = try { linked_stage(input.clone(), job.clone())? } catch {
+                FarmError { kind, message, where_at, fix } => {
+                    let _ = launch_remove_tree_quiet(job.clone())
+                    fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                }
+            }
+            let _ = linked
+            if slice_gen != 0u64 {
+                try { launch_stage_slice(input.clone(), slice)? } catch {
+                    FarmError { kind, message, where_at, fix } => {
+                        let _ = launch_remove_tree_quiet(job.clone())
+                        fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                    }
+                }
+            }
+        }
+        .None => {
+            try { std.sys.Fs.write(input.clone(), std.bytes.of_str("baku/reference/1"))? } catch {
+                e => {
+                    let _ = launch_remove_tree_quiet(job.clone())
+                    fail launch_io_to_farm("write reference scene for warm render child", e)
+                }
+            }
+        }
+    }
+    let prepared = try { launch_prepare_job(input.clone(), job.clone())? } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let _ = launch_remove_tree_quiet(job.clone())
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        }
+    }
+    let child = try { launch_spawn_render_child_for(p, prepared)? } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let _ = launch_remove_tree_quiet(job.clone())
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        }
+    }
+    p.child = .Some(child)
+    p.work_dir = job
+    p.lane_scene = lane_sc
+    p.warm_slice_gen = slice_gen
+    p.frames = 0u64
+}
+
+priv fn launch_render_linux_warm(mut p: LaunchPool, scene: str, task0: LaunchTask, slice: Option<str>, slice_gen: u64, dims: (u32, u32), stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8, cfg: u64) -> Vec<u8> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge } fails { FarmError } {
+    let ext_key = launch_ext_key(p.ext_dirs.clone())
+    let alive = launch_lane_alive(mut p)
+    let same_scene = match p.warm_scene {
+        .Some(prev) => prev == scene,
+        .None => false,
+    }
+    let same_recipe = match p.warm_recipe {
+        .Some(r) => r == task0.recipe,
+        .None => false,
+    }
+    let reuse = alive && p.warm_ext_key == ext_key && same_scene && same_recipe && p.work_dir.len() > 0u64
+    if reuse {
+        if slice_gen != p.warm_slice_gen {
+            let input = launch_job_input(p.work_dir.clone())
+            try { launch_stage_slice(input, slice)? } catch {
+                FarmError { kind, message, where_at, fix } => {
+                    launch_drop_render_lane(mut p)
+                    if kind == .DiskFull {
+                        fail launch_fail_reason(.CacheFull, message)
+                    }
+                    fail launch_fail_reason(.Failed, message)
+                }
+            }
+            p.warm_slice_gen = slice_gen
+        }
+    } else {
+        launch_drop_render_lane(mut p)
+        try { launch_start_lane(mut p, .Some(scene.clone()), slice, slice_gen)? } catch {
+            FarmError { kind, message, where_at, fix } => {
+                launch_drop_render_lane(mut p)
+                if kind == .DiskFull {
+                    fail launch_fail_reason(.CacheFull, message)
+                }
+                fail launch_fail_reason(.Failed, message)
+            }
+        }
+        p.warm_ext_key = ext_key
+        p.warm_scene = .Some(scene.clone())
+        p.lane_scene = .Some(scene.clone())
+        p.warm_recipe = .Some(task0.recipe)
+        p.warm_slice_gen = slice_gen
+    }
+    let task = task0
+    task.probe = false
+    task.reload = false
+    task.retain = true
+    task.slice_gen = slice_gen
+    task.has_tile_cap = false
+    task.tile_cap = 0i32
+    let job = p.work_dir.clone()
+    if job.len() == 0u64 {
+        launch_drop_render_lane(mut p)
+        fail launch_fail_reason(.Warming, "warm render lane is missing its scratch directory")
+    }
+    if p.frames > 0u64 {
+        let prepared = SandPrepared {
+            input: launch_job_input(job.clone()),
+            output: launch_job_output(job.clone()),
+            scratch: launch_job_scratch(job.clone()),
+        }
+        try { sand_reset_output(prepared)? } catch {
+            FarmError { kind, message, where_at, fix } => {
+                launch_drop_render_lane(mut p)
+                fail launch_fail_reason(.Failed, message)
+            }
+        }
+    }
+    let .Some(child) = launch_pool_child(p) else {
+        launch_drop_render_lane(mut p)
+        fail launch_fail_reason(.Warming, "warm render child is not running")
+    };
+    let gpu = p.device != .Cpu
+    let slot_opt = try { gpu_try_acquire(cfg, gpu, child.pid.to_u32())? } catch {
+        FarmError { kind, message, where_at, fix } => {
+            launch_drop_render_lane(mut p)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        }
+    }
+    let .Some(slot) = slot_opt else {
+        launch_drop_render_lane(mut p)
+        fail launch_local_priority("GPU slot unavailable for warm render child")
+    }
+    let diag = ""
+    let step = try {
+        LaunchStep.Good { body: launch_exchange(child, launch_task_encode(task), stop, pump, cfg, gpu, p.cfg.runtime_root.clone(), launch_MAX_REPLY_FRAME, mut diag, false, p.device)? }
+    } catch {
+        FarmError { kind, message, where_at, fix } => LaunchStep.Bad { err: FarmError { kind: kind, message: message, where_at: where_at, fix: fix } }
+    }
+    match move step {
+        .Bad { err } => {
+            gpu_slot_release(slot)
+            if diag.len() > 0u64 {
+                p.diagnostic = diag.clone()
+            }
+            p.child = .None
+            launch_cleanup_exchange_fail(mut p)
+            fail err
+        }
+        .Good { body } => {
+            gpu_slot_release(slot)
+            let done = try { launch_done_decode(body)? } catch {
+                FarmError { kind, message, where_at, fix } => {
+                    launch_drop_render_lane(mut p)
+                    fail launch_fail_reason(.Failed, message)
+                }
+            }
+            if done.unit != task.unit || done.ended_us < done.started_us {
+                launch_drop_render_lane(mut p)
+                fail launch_fail_reason(.Failed, "invalid Linux warm receipt")
+            }
+            let out = launch_job_output(p.work_dir.clone())
+            let bytes = try { launch_read_output(out, dims.0, dims.1)? } catch {
+                FarmError { kind, message, where_at, fix } => {
+                    launch_drop_render_lane(mut p)
+                    if kind == .DiskFull {
+                        fail launch_fail_reason(.CacheFull, message)
+                    }
+                    fail launch_fail_reason(.Failed, message)
+                }
+            }
+            p.frames = p.frames + 1u64
+            bytes
+        }
+    }
+}
+
+priv fn launch_metal_prepare_scene(work: str, scene: str) -> () needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let linked = std.path.join(work.clone(), "linked")
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(linked.clone())?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { Option<std.sys.Stat>.None } else { fail launch_fail_reason(.Failed, "cannot inspect previous linked input tree") }
+    }
+    match st_opt {
+        .None => (),
+        .Some(st) => {
+            if st.kind is .Symlink || !(st.kind is .Dir) {
+                fail launch_fail_reason(.Failed, "invalid linked input tree")
+            }
+            try { std.sys.Fs.remove_tree(linked.clone())? } catch {
+                e => fail launch_io_to_farm("remove previous linked input tree", e)
+            }
+        }
+    }
+    let next = std.path.join(work.clone(), "scene.next")
+    let _ = launch_remove_file_quiet(next.clone())
+    try { std.sys.Fs.copy_file(scene.clone(), next.clone())? } catch {
+        e => fail launch_io_to_farm("copy sealed scene into warm Metal child directory", e)
+    }
+    let meta = try { std.sys.Fs.stat(next.clone())? } catch {
+        e => fail launch_io_to_farm("inspect sealed scene copy", e)
+    }
+    if !(meta.kind is .File) || meta.len == 0u64 || meta.len > MAX_SCENE_BYTES {
+        fail launch_fail_reason(.Failed, "invalid sealed scene copy")
+    }
+    let input = launch_job_input(work.clone())
+    try { std.sys.Fs.rename(next.clone(), input.clone())? } catch {
+        e => fail launch_io_to_farm("replace warm Metal scene", e)
+    }
+    let linked_ok = try { linked_stage(input.clone(), work.clone())? } catch {
+        FarmError { kind, message, where_at, fix } => fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+    }
+    let _ = linked_ok
+}
+
+priv fn launch_render_metal(mut p: LaunchPool, scene: Option<str>, task0: LaunchTask, slice: Option<str>, slice_gen: u64, dims: (u32, u32), stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8, cfg: u64) -> Vec<u8> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge } fails { FarmError } {
+    let ext_key = launch_ext_key(p.ext_dirs.clone())
+    let task = task0
+    if !task.probe && scene is .None {
+        fail launch_fail_reason(.Failed, "missing sealed scene for Metal render")
+    }
+    if task.probe {
+        launch_drop_render_lane(mut p)
+        p.has_tile_cap = false
+        p.tile_cap = 0i32
+        p.warm_scene = .None
+        p.warm_recipe = .None
+        p.warm_ext_key = ext_key.clone()
+        p.warm_slice_gen = 0u64
+        try { launch_start_lane(mut p, .None, .None, 0u64)? } catch {
+            FarmError { kind, message, where_at, fix } => {
+                launch_drop_render_lane(mut p)
+                p.ready = false
+                fail launch_fail_reason(.NoSandbox, message)
+            }
+        }
+        p.warm_ext_key = ext_key.clone()
+        p.lane_scene = .None
+        p.warm_slice_gen = 0u64
+        task.reload = false
+        task.slice_gen = 0u64
+    } else {
+        if p.child is .None {
+            p.ready = false
+            fail launch_fail_reason(.Warming, "warm Metal render child is not running")
+        }
+        if p.warm_ext_key != ext_key {
+            launch_drop_render_lane(mut p)
+            p.ready = false
+            fail launch_fail_reason(.Warming, "extension directories changed; Metal warmup is required")
+        }
+        let same_offer = match scene {
+            .Some(s) => match p.warm_scene {
+                .Some(prev) => prev == s,
+                .None => false,
+            },
+            .None => false,
+        }
+        if !same_offer {
+            p.warm_scene = scene.clone()
+            p.has_tile_cap = false
+            p.tile_cap = 0i32
+        }
+        task.has_tile_cap = p.has_tile_cap
+        task.tile_cap = p.tile_cap
+    }
+    let initial_has = task.has_tile_cap
+    let initial_cap = task.tile_cap
+    let retry_index: u64 = 0u64
+    loop {
+        if stop_is_set(stop) {
+            launch_drop_render_lane(mut p)
+            p.ready = false
+            fail launch_local_priority("Metal render request cancelled or preempted")
+        }
+        let .Some(child) = launch_pool_child(p) else {
+            p.ready = false
+            fail launch_fail_reason(.Warming, "warm Metal render child is not running")
+        };
+        match scene {
+            .Some(s) => {
+                let same_lane_scene = match p.lane_scene {
+                    .Some(prev) => prev == s,
+                    .None => false,
+                }
+                if !same_lane_scene {
+                    let replaced = p.lane_scene is .Some
+                    let work = p.work_dir.clone()
+                    if work.len() == 0u64 {
+                        launch_drop_render_lane(mut p)
+                        p.ready = false
+                        fail launch_fail_reason(.Warming, "warm Metal lane is missing its scratch directory")
+                    }
+                    try { launch_metal_prepare_scene(work.clone(), s.clone())? } catch {
+                        FarmError { kind, message, where_at, fix } => {
+                            launch_drop_render_lane(mut p)
+                            p.ready = false
+                            if kind == .DiskFull {
+                                fail launch_fail_reason(.CacheFull, message)
+                            }
+                            fail launch_fail_reason(.Failed, message)
+                        }
+                    }
+                    p.lane_scene = .Some(s.clone())
+                    p.warm_recipe = .Some(task0.recipe)
+                    p.warm_slice_gen = 0u64
+                    task.reload = replaced
+                } else {
+                    task.reload = false
+                }
+                if slice_gen != p.warm_slice_gen {
+                    let input = launch_job_input(p.work_dir.clone())
+                    try { launch_stage_slice(input, slice)? } catch {
+                        FarmError { kind, message, where_at, fix } => {
+                            launch_drop_render_lane(mut p)
+                            p.ready = false
+                            if kind == .DiskFull {
+                                fail launch_fail_reason(.CacheFull, message)
+                            }
+                            fail launch_fail_reason(.Failed, message)
+                        }
+                    }
+                    p.warm_slice_gen = slice_gen
+                }
+                task.slice_gen = slice_gen
+            }
+            .None => {
+                task.reload = false
+                task.slice_gen = 0u64
+            }
+        }
+        let is_probe = task.probe
+        let child_slot = launch_pool_child(p)
+        let .Some(child_now) = child_slot else {
+            p.ready = false
+            fail launch_fail_reason(.Warming, "warm Metal render child is not running")
+        }
+        let slot_opt = try { gpu_try_acquire(cfg, true, child_now.pid.to_u32())? } catch {
+            FarmError { kind, message, where_at, fix } => {
+                launch_drop_render_lane(mut p)
+                p.ready = false
+                fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+            }
+        }
+        let .Some(slot) = slot_opt else {
+            launch_drop_render_lane(mut p)
+            p.ready = false
+            fail launch_local_priority("GPU slot unavailable for warm Metal render child")
+        }
+        let diag = ""
+        let step = try {
+            LaunchStep.Good { body: launch_exchange(child_now, launch_task_encode(task), stop, pump, cfg, true, p.cfg.runtime_root.clone(), launch_MAX_REPLY_FRAME, mut diag, is_probe, p.device)? }
+        } catch {
+            FarmError { kind, message, where_at, fix } => LaunchStep.Bad { err: FarmError { kind: kind, message: message, where_at: where_at, fix: fix } }
+        }
+        match move step {
+            .Good { body } => {
+                gpu_slot_release(slot)
+                if diag.len() > 0u64 {
+                    p.diagnostic = diag.clone()
+                }
+                let done = try { launch_done_decode(body)? } catch {
+                    FarmError { kind, message, where_at, fix } => {
+                        launch_drop_render_lane(mut p)
+                        p.ready = false
+                        fail launch_fail_reason(.Failed, message)
+                    }
+                }
+                if done.unit != task.unit || done.ended_us < done.started_us {
+                    launch_drop_render_lane(mut p)
+                    p.ready = false
+                    fail launch_fail_reason(.Failed, "invalid Metal receipt")
+                }
+                let out = launch_job_output(p.work_dir.clone())
+                let bytes = try { launch_read_output(out.clone(), dims.0, dims.1)? } catch {
+                    FarmError { kind, message, where_at, fix } => {
+                        launch_drop_render_lane(mut p)
+                        p.ready = false
+                        if kind == .DiskFull {
+                            fail launch_fail_reason(.CacheFull, message)
+                        }
+                        fail launch_fail_reason(.Failed, message)
+                    }
+                }
+                let frame_file = std.path.join(out.clone(), "frame.png")
+                let removed = try { std.sys.Fs.remove(frame_file.clone())?; true } catch {
+                    _ => false
+                }
+                if !removed {
+                    launch_drop_render_lane(mut p)
+                    p.ready = false
+                    fail launch_fail_reason(.Failed, "cannot remove Metal frame output after reading")
+                }
+                p.frames = p.frames + 1u64
+                if !is_probe {
+                    p.has_tile_cap = task.has_tile_cap
+                    p.tile_cap = task.tile_cap
+                }
+                return bytes
+            }
+            .Bad { err } => {
+                gpu_slot_release(slot)
+                if diag.len() > 0u64 {
+                    p.diagnostic = diag.clone()
+                }
+                p.child = .None
+                launch_cleanup_exchange_fail(mut p)
+                p.ready = false
+                if !is_probe && !stop_is_set(stop) && launch_err_is_metal_watchdog(err) {
+                    let (next_has, next_cap) = launch_retry_tile_cap(initial_has, initial_cap, retry_index)
+                    if !next_has {
+                        fail launch_fail_reason(.CyclesRender, "Metal watchdog retries exhausted")
+                    }
+                    retry_index = retry_index + 1u64
+                    task.has_tile_cap = true
+                    task.tile_cap = next_cap
+                    try { launch_start_lane(mut p, .None, .None, 0u64)? } catch {
+                        FarmError { kind, message, where_at, fix } => fail launch_fail_reason(.NoSandbox, message)
+                    }
+                    p.warm_ext_key = ext_key.clone()
+                    p.lane_scene = .None
+                    p.warm_slice_gen = 0u64
+                    let probe_task = launch_task_probe(.Metal)
+                    let .Some(fresh_child) = launch_pool_child(p) else {
+                        launch_drop_render_lane(mut p)
+                        fail launch_fail_reason(.LocalPriority, "fresh Metal probe child is unavailable")
+                    }
+                    let probe_slot_opt = try { gpu_try_acquire(cfg, true, fresh_child.pid.to_u32())? } catch {
+                        FarmError { kind, message, where_at, fix } => {
+                            launch_drop_render_lane(mut p)
+                            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                        }
+                    }
+                    let .Some(probe_slot) = probe_slot_opt else {
+                        launch_drop_render_lane(mut p)
+                        fail launch_fail_reason(.LocalPriority, "GPU slot unavailable for Metal probe after watchdog reset")
+                    }
+                    let probe_diag = ""
+                    let probe_step = try {
+                        LaunchStep.Good { body: launch_exchange(fresh_child, launch_task_encode(probe_task), stop, pump, cfg, true, p.cfg.runtime_root.clone(), launch_MAX_REPLY_FRAME, mut probe_diag, true, .Metal)? }
+                    } catch {
+                        FarmError { kind, message, where_at, fix } => LaunchStep.Bad { err: FarmError { kind: kind, message: message, where_at: where_at, fix: fix } }
+                    }
+                    match move probe_step {
+                        .Good { body } => {
+                            gpu_slot_release(probe_slot)
+                            let probe_done = try { launch_done_decode(body)? } catch {
+                                FarmError { kind, message, where_at, fix } => {
+                                    launch_drop_render_lane(mut p)
+                                    fail launch_fail_reason(.Failed, message)
+                                }
+                            }
+                            if probe_done.unit != probe_task.unit || probe_done.ended_us < probe_done.started_us {
+                                launch_drop_render_lane(mut p)
+                                fail launch_fail_reason(.Failed, "invalid Metal probe receipt after watchdog reset")
+                            }
+                            let probe_out = launch_job_output(p.work_dir.clone())
+                            let probe_bytes = try { launch_read_output(probe_out.clone(), 64u32, 64u32)? } catch {
+                                FarmError { kind, message, where_at, fix } => {
+                                    launch_drop_render_lane(mut p)
+                                    fail launch_fail_reason(.NoSandbox, message)
+                                }
+                            }
+                            let verdict = img_png_validate(probe_bytes.view_of(), 64u32, 64u32)
+                            if !verdict.ok {
+                                launch_drop_render_lane(mut p)
+                                fail launch_fail_reason(.NoSandbox, verdict.detail.clone())
+                            }
+                            let _ = launch_remove_file_quiet(std.path.join(probe_out.clone(), "frame.png"))
+                            p.ready = true
+                            p.lane_scene = .None
+                            p.warm_slice_gen = 0u64
+                            continue
+                        }
+                        .Bad { err: probe_err } => {
+                            gpu_slot_release(probe_slot)
+                            if probe_diag.len() > 0u64 {
+                                p.diagnostic = probe_diag.clone()
+                            }
+                            p.child = .None
+                            launch_cleanup_exchange_fail(mut p)
+                            p.ready = false
+                            if launch_err_is_backend_unavailable(probe_err) {
+                                fail launch_fail_reason(.Failed, "fresh Metal probe could not initialize the backend after watchdog reset")
+                            }
+                            fail launch_fail_reason(.NoSandbox, "fresh Metal probe failed after watchdog reset")
+                        }
+                    }
+                }
+                if is_probe {
+                    if launch_err_is_backend_unavailable(err) {
+                        fail launch_backend_unavailable("factory probe could not initialize the requested GPU")
+                    }
+                    fail launch_fail_reason(.NoSandbox, err.message)
+                }
+                if launch_err_is_metal_watchdog(err) {
+                    fail launch_fail_reason(.CyclesRender, "Metal watchdog error on a non-retryable exchange")
+                }
+                fail err
+            }
+        }
+    }
+    Vec.new<u8>()
+}
+
+priv fn launch_one_shot_after_spawn(mut p: LaunchPool, child: FosChild, job: str, task: LaunchTask, dims: (u32, u32), stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8, cfg: u64) -> Vec<u8> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge } fails { FarmError } {
+    let out = launch_job_output(job.clone())
+    let gpu = p.device != .Cpu
+    let slot_opt = try { gpu_try_acquire(cfg, gpu, child.pid.to_u32())? } catch {
+        FarmError { kind, message, where_at, fix } => {
+            launch_kill_and_reap(child)
+            let _ = launch_remove_tree_quiet(job.clone())
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        }
+    }
+    let .Some(slot) = slot_opt else {
+        launch_kill_and_reap(child)
+        let _ = launch_remove_tree_quiet(job.clone())
+        fail launch_local_priority("GPU slot unavailable for one-shot render child")
+    }
+    let diag = ""
+    let step = try {
+        LaunchStep.Good { body: launch_exchange(child, launch_task_encode(task), stop, pump, cfg, gpu, p.cfg.runtime_root.clone(), launch_MAX_REPLY_FRAME, mut diag, task.probe, p.device)? }
+    } catch {
+        FarmError { kind, message, where_at, fix } => LaunchStep.Bad { err: FarmError { kind: kind, message: message, where_at: where_at, fix: fix } }
+    }
+    let body = match move step {
+        .Bad { err } => {
+            gpu_slot_release(slot)
+            if diag.len() > 0u64 {
+                p.diagnostic = diag.clone()
+            }
+            let _ = launch_remove_tree_quiet(job.clone())
+            fail err
+        }
+        .Good { body } => {
+            let exit_opt: Option<FosExit> = try { fos_wait_pid(child.pid, 5000i32)? } catch {
+                FosError { .. } => {
+                    launch_kill_and_reap(child)
+                    gpu_slot_release(slot)
+                    let _ = launch_remove_tree_quiet(job.clone())
+                    fail farm_err(.Io, "cannot wait for one-shot render child exit")
+                }
+            }
+            match exit_opt {
+                .None => {
+                    try { fos_kill_pg(child.pid, 9i32)? } catch {
+                        FosError { .. } => ()
+                    }
+                    try { let _ = fos_wait_pid(child.pid, 5000i32)? } catch {
+                        FosError { .. } => ()
+                    }
+                    try { fos_kill_pg(child.pid, 9i32)? } catch {
+                        FosError { .. } => ()
+                    }
+                    launch_close_child_fds_only(child)
+                    gpu_slot_release(slot)
+                    let _ = launch_remove_tree_quiet(job.clone())
+                    fail launch_fail_reason(.Failed, "render child did not exit after sending its reply")
+                }
+                .Some(ex) => {
+                    try { fos_kill_pg(child.pid, 9i32)? } catch {
+                        FosError { .. } => ()
+                    }
+                    launch_close_child_fds_only(child)
+                    gpu_slot_release(slot)
+                    if ex.sig != 0i32 || ex.code != 0i32 {
+                        let detail = launch_diag_from_exit(ex.code, ex.sig, "")
+                        p.diagnostic = detail.clone()
+                        let _ = launch_remove_tree_quiet(job.clone())
+                        fail launch_reason_from_exit(ex.code, ex.sig, task.probe, p.device, detail)
+                    }
+                    body
+                }
+            }
+        }
+    }
+    let done = try { launch_done_decode(body)? } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let _ = launch_remove_tree_quiet(job.clone())
+            fail launch_fail_reason(.Failed, message)
+        }
+    }
+    if done.unit != task.unit || done.ended_us < done.started_us {
+        let _ = launch_remove_tree_quiet(job.clone())
+        fail launch_fail_reason(.Failed, "invalid render receipt")
+    }
+    let bytes = try { launch_read_output(out.clone(), dims.0, dims.1)? } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let _ = launch_remove_tree_quiet(job.clone())
+            if kind == .DiskFull {
+                fail launch_fail_reason(.CacheFull, message)
+            }
+            fail launch_fail_reason(.Failed, message)
+        }
+    }
+    let _ = launch_remove_tree_quiet(job.clone())
+    bytes
+}
+
+priv fn launch_render_one_shot(mut p: LaunchPool, scene: Option<str>, task: LaunchTask, slice: Option<str>, slice_gen: u64, dims: (u32, u32), stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8, cfg: u64) -> Vec<u8> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge } fails { FarmError } {
+    let job = launch_make_job_dir(p.state.clone(), p.seq, "render")?
+    p.seq = p.seq + 1u64
+    let result = try {
+        let input = launch_job_input(job.clone())
+        if task.probe {
+            try { std.sys.Fs.write(input.clone(), std.bytes.of_str("baku/reference/1"))? } catch {
+                e => fail launch_io_to_farm("write reference scene for probe render child", e)
+            }
+        } else {
+            let src = match scene {
+                .Some(s) => s,
+                .None => fail launch_fail_reason(.Failed, "missing sealed render scene"),
+            }
+            try { launch_stage_scene(src.clone(), input.clone())? } catch {
+                FarmError { kind, message, where_at, fix } => fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+            }
+            if slice_gen != 0u64 {
+                try { launch_stage_slice(input.clone(), slice)? } catch {
+                    FarmError { kind, message, where_at, fix } => fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                }
+            }
+            let linked_ok = try { linked_stage(input.clone(), job.clone())? } catch {
+                FarmError { kind, message, where_at, fix } => fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+            }
+            let _ = linked_ok
+        }
+        let prepared = launch_prepare_job(input.clone(), job.clone())?
+        let child = launch_spawn_render_child_for(p, prepared)?
+        launch_one_shot_after_spawn(mut p, child, job.clone(), task, dims, stop, pump, cfg)?
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let _ = launch_remove_tree_quiet(job.clone())
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Public render pool API
+// ---------------------------------------------------------------------------
+
+pub fn launch_known_release() -> bool needs { ba_bridge.Bridge } {
+    let known = try { gpu_cohort(.Cpu, false)?.known_release } catch {
+        FarmError { .. } => false
+    }
+    known
+}
+
+pub fn launch_cohort(device: Device, mixed: bool) -> GpuCohort needs { ba_bridge.Bridge } fails { FarmError } {
+    gpu_cohort(device, mixed)?
+}
+
+pub fn launch_remote_pool_new(exe: str, state_dir: str, device: Device) -> LaunchRemotePool needs {} {
+    LaunchRemotePool {
+        exe: exe.clone(),
+        state: state_dir.clone(),
+        device: device,
+        lanes: Vec.new<LaunchRemoteLane>(),
+        seq: 0u64,
+    }
+}
+
+pub fn launch_pool_new(exe: str, state_dir: str, cfg: LaunchCfg, device: Device) -> LaunchPool needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    launch_make_dir_all("create render state directory", state_dir.clone())?
+    let resolved = launch_resolve_quiet(state_dir.clone())
+    let env = launch_env_pairs()?
+    LaunchPool {
+        exe: exe.clone(),
+        state: resolved.clone(),
+        cfg: cfg.clone(),
+        device: device,
+        child: .None,
+        slice: .None,
+        slice_gen: 0u64,
+        ready: false,
+        diagnostic: "",
+        work_dir: "",
+        warm_scene: .None,
+        lane_scene: .None,
+        warm_recipe: .None,
+        warm_ext_key: "",
+        warm_slice_gen: 0u64,
+        tile_cap: 0i32,
+        has_tile_cap: false,
+        running: false,
+        frames: 0u64,
+        seq: 0u64,
+        ext_dirs: Vec.new<str>(),
+        host_env: env,
+        remote: launch_remote_pool_new(exe.clone(), resolved, device),
+    }
+}
+
+pub fn launch_pool_set_extensions(mut p: LaunchPool, dirs: Vec<str>) -> () needs {} {
+    p.ext_dirs = dirs.clone()
+}
+
+pub fn launch_pool_set_slice(mut p: LaunchPool, slice: Option<str>) -> () needs {} {
+    match slice {
+        .Some(s) => {
+            let next = p.slice_gen.wrapping_add(1u64)
+            p.slice_gen = if next == 0u64 { 1u64 } else { next }
+            p.slice = .Some(s.clone())
+        }
+        .None => {
+            p.slice_gen = 0u64
+            p.slice = .None
+        }
+    }
+}
+
+pub fn launch_pool_take_diagnostic(mut p: LaunchPool) -> str needs {} {
+    let d = p.diagnostic.clone()
+    p.diagnostic = ""
+    d
+}
+
+pub fn launch_pool_busy(p: LaunchPool) -> bool needs { FarmOs, std.sys.Fs, ba_bridge.Bridge } fails { FarmError } {
+    let available = sand_available(p.device)?
+    if !available {
+        return true
+    }
+    if gpu_local_priority(p.cfg.runtime_root.clone()) {
+        return true
+    }
+    let cfg = gpu_cfg_open(p.cfg.config_path.clone())?
+    defer gpu_cfg_close(cfg)
+    let gpu = p.device != .Cpu
+    if p.running {
+        return gpu_pressure(cfg, gpu)
+    }
+    if gpu_busy(cfg, gpu) {
+        return true
+    }
+    gpu_pressure(cfg, gpu)
+}
+
+pub fn launch_pool_retire(mut p: LaunchPool) -> () needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    launch_drop_render_lane(mut p)
+    launch_remote_pool_retire(mut p.remote)?
+    if std.os.macos() && p.device == .Metal {
+        p.ready = false
+    }
+    p.has_tile_cap = false
+    p.tile_cap = 0i32
+    p.running = false
+}
+
+pub fn launch_pool_warmup(mut p: LaunchPool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge } fails { FarmError } {
+    p.diagnostic = ""
+    if p.ready {
+        if p.device != .Cpu && p.device != .Metal {
+            let cfg = gpu_cfg_open(p.cfg.config_path.clone())?
+            defer gpu_cfg_close(cfg)
+            if gpu_busy(cfg, true) {
+                fail launch_local_priority("GPU residency capacity is currently in use")
+            }
+        }
+        return
+    }
+    let task = launch_task_probe(p.device)
+    p.running = true
+    let result = try {
+        launch_pool_render_inner(mut p, .None, task, .None, 0u64, stop, { _ => 0u8 })?
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            p.running = false
+            if kind == .Cancelled && std.text.starts_with(message, "local_priority:") {
+                fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+            }
+            if kind == .DiskFull {
+                fail launch_fail_reason(.CacheFull, message)
+            }
+            if kind == .Unavailable && std.text.starts_with(message, "backend_unavailable:") {
+                fail launch_fail_reason(.Failed, "factory probe could not initialize the requested GPU")
+            }
+            fail launch_fail_reason(.NoSandbox, message)
+        }
+    }
+    p.running = false
+    let verdict = img_png_validate(result.view_of(), 64u32, 64u32)
+    if !verdict.ok {
+        if p.child is .Some(_c) {
+            launch_drop_render_lane(mut p)
+        }
+        p.ready = false
+        fail launch_fail_reason(.NoSandbox, verdict.detail.clone())
+    }
+    p.ready = true
+}
+
+pub fn launch_pool_render(mut p: LaunchPool, scene: str, recipe: Recipe, unit: Unit, slice: Option<str>, slice_gen: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8) -> Vec<u8> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge } fails { FarmError } {
+    p.diagnostic = ""
+    p.running = true
+    let result = try {
+        launch_pool_render_inner(mut p, .Some(scene.clone()), LaunchTask {
+            recipe: recipe,
+            unit: unit,
+            probe: false,
+            reload: false,
+            slice_gen: slice_gen,
+            retain: launch_os_is_linux() || (std.os.macos() && recipe.device == .Metal),
+            has_tile_cap: false,
+            tile_cap: 0i32,
+        }, slice, slice_gen, stop, pump)?
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            p.running = false
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        }
+    }
+    p.running = false
+    result
+}
+
+priv fn launch_pool_render_inner(mut p: LaunchPool, scene: Option<str>, task: LaunchTask, slice: Option<str>, slice_gen: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8) -> Vec<u8> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge } fails { FarmError } {
+    p.slice = slice.clone()
+    p.slice_gen = slice_gen
+    if !task.probe && p.device != task.recipe.device {
+        fail launch_fail_reason(.NoSandbox, "recipe device does not match the launcher device")
+    }
+    let available = sand_available(p.device)?
+    if !available {
+        fail launch_fail_reason(.NoSandbox, "render device is not available on this host")
+    }
+    if !task.probe && !p.ready {
+        fail launch_fail_reason(.Warming, "render child has not completed its probe warmup")
+    }
+    let dims_opt = task.recipe.dimensions()
+    let .Some(dims) = dims_opt else {
+        fail launch_fail_reason(.Failed, "recipe is outside the farm budget: ${task.recipe.width}x${task.recipe.height} at ${task.recipe.percentage}% and ${task.recipe.samples} samples")
+    }
+    if task.unit.frame < -launch_MAX_FRAME || task.unit.frame > launch_MAX_FRAME {
+        fail launch_fail_reason(.Failed, "unit frame ${task.unit.frame} is outside Blender's range")
+    }
+    if task.unit.ordinal > launch_MAX_ORDINAL {
+        fail launch_fail_reason(.Failed, "unit ordinal ${task.unit.ordinal} is outside the run bound")
+    }
+    if task.unit.recipe_index > launch_MAX_RECIPE_INDEX {
+        fail launch_fail_reason(.Failed, "recipe index ${task.unit.recipe_index} is outside the bound")
+    }
+    let cfg = gpu_cfg_open(p.cfg.config_path.clone())?
+    defer gpu_cfg_close(cfg)
+    if task.probe {
+        if launch_os_is_linux() {
+            return launch_render_one_shot(mut p, .None, task, .None, 0u64, dims, stop, pump, cfg)?
+        }
+        if std.os.macos() && p.device == .Metal {
+            return launch_render_metal(mut p, .None, task, .None, 0u64, dims, stop, pump, cfg)?
+        }
+        return launch_render_one_shot(mut p, .None, task, .None, 0u64, dims, stop, pump, cfg)?
+    }
+    let scene_s = match scene {
+        .Some(s) => s.clone(),
+        .None => fail launch_fail_reason(.Failed, "missing sealed render scene"),
+    }
+    if launch_os_is_linux() && task.retain {
+        return launch_render_linux_warm(mut p, scene_s, task, slice, slice_gen, dims, stop, pump, cfg)?
+    }
+    if std.os.macos() && p.device == .Metal {
+        return launch_render_metal(mut p, .Some(scene_s), task, slice, slice_gen, dims, stop, pump, cfg)?
+    }
+    launch_render_one_shot(mut p, .Some(scene_s), task, slice, slice_gen, dims, stop, pump, cfg)?
+}
+
+// ---------------------------------------------------------------------------
+// Remote-run lane pool (parent side)
+// ---------------------------------------------------------------------------
+
+priv fn launch_remote_out_empty() -> LaunchRemoteOut {
+    LaunchRemoteOut {
+        sealed_scene_path: "",
+        meta: RemoteSceneMeta {
+            width: 0u32,
+            height: 0u32,
+            percentage: 0u32,
+            samples: 0u32,
+            device: .Cpu,
+            frame_start: 0i32,
+            frame_end: 0i32,
+            fps: 0.0,
+            engine: "",
+            file_format: "",
+            color_mode: "",
+            color_depth: "",
+            film_transparent: false,
+            packed_frames: Vec.new<i32>(),
+            has_sim_bundle: false,
+            sim_bytes: 0u64,
+            blend_bytes: 0u64,
+            raw_scene_len: 0u64,
+            raw_scene_sha256: ZERO_HASH32,
+            has_ext_envelope: false,
+            required_extensions: Vec.new<ExtRequirement>(),
+            warnings: Vec.new<str>(),
+        },
+        stdout: "",
+        artifact_hash: "",
+        cache_hit: false,
+        compile_ms: 0u64,
+        exec_ms: 0u64,
+        pack_ms: 0u64,
+        qa_summary: "",
+    }
+}
+
+priv fn launch_remote_err_empty() -> RemoteRunErr {
+    RemoteRunErr { error_code: "", message: "", hint: "", stdout: "" }
+}
+
+priv fn launch_internal_err(message: str) -> RemoteRunErr {
+    RemoteRunErr { error_code: "INTERNAL_ERROR", message: message.clone(), hint: "", stdout: "" }
+}
+
+priv fn launch_remote_key(session: str) -> str {
+    let digest = blake3_bytes(std.bytes.of_str(session.clone()))
+    let hex = hex_encode(digest)
+    let short = hex[0u64..24u64].clone()
+    "s-${short}"
+}
+
+priv fn launch_temp_dir(vars: Vec<EnvKv>) -> str {
+    if std.os.windows() {
+        match launch_env_get_nonempty(vars, "TMP") {
+            .Some(v) => return v,
+            .None => (),
+        }
+        match launch_env_get_nonempty(vars, "TEMP") {
+            .Some(v) => return v,
+            .None => (),
+        }
+        match launch_env_get_nonempty(vars, "USERPROFILE") {
+            .Some(v) => return v,
+            .None => (),
+        }
+        return "."
+    }
+    match launch_env_get_nonempty(vars, "TMPDIR") {
+        .Some(v) => v,
+        .None => "/tmp",
+    }
+}
+
+priv fn launch_protected_dirs(vars: Vec<EnvKv>) -> (str, str, str) {
+    let home = match launch_env_get_nonempty(vars, "HOME") {
+        .Some(v) => v,
+        .None => match launch_env_get_nonempty(vars, "USERPROFILE") {
+            .Some(v) => v,
+            .None => "",
+        },
+    }
+    let state_env = match launch_env_get_nonempty(vars, "BAKU_STATE_DIR") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let xdg_state = match launch_env_get_nonempty(vars, "XDG_STATE_HOME") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let state_dir = if state_env.len() > 0u64 {
+        state_env.clone()
+    } else if xdg_state.len() > 0u64 {
+        std.path.join(xdg_state.clone(), "baku")
+    } else if home.len() > 0u64 {
+        std.path.join(home.clone(), ".local/state/baku")
+    } else {
+        ""
+    }
+    let xdg_config = match launch_env_get_nonempty(vars, "XDG_CONFIG_HOME") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let config_dir = if xdg_config.len() > 0u64 {
+        std.path.join(xdg_config.clone(), "baku")
+    } else if home.len() > 0u64 {
+        std.path.join(home.clone(), ".config/baku")
+    } else {
+        ""
+    }
+    let runtime_env = match launch_env_get_nonempty(vars, "BAKU_RUNTIME_DIR") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let runtime_dir = if runtime_env.len() > 0u64 {
+        runtime_env.clone()
+    } else if state_env.len() > 0u64 {
+        std.path.join(state_env.clone(), "runtime")
+    } else if home.len() > 0u64 {
+        std.path.join(home.clone(), ".baku")
+    } else {
+        ""
+    }
+    (config_dir, state_dir, runtime_dir)
+}
+
+pub fn launch_remote_workspace_base(vars: Vec<EnvKv>) -> str needs { FarmOs, std.sys.Fs } {
+    let override_dir = match launch_env_get_nonempty(vars, "BAKU_REMOTE_RUN_DIR") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let candidate = if override_dir.len() > 0u64 {
+        override_dir.clone()
+    } else {
+        launch_temp_dir(vars.clone())
+    }
+    let pid = FarmOs.getpid().to_u64()
+    let base = std.path.join(candidate.clone(), "ba-remote-run-${pid}")
+    let dirs = launch_protected_dirs(vars.clone())
+    let config_dir = launch_resolve_quiet(dirs.0)
+    let state_dir = launch_resolve_quiet(dirs.1)
+    let runtime_dir = launch_resolve_quiet(dirs.2)
+    let in_protected = launch_path_is_under(dirs.0.clone(), base.clone())
+        || launch_path_is_under(dirs.1.clone(), base.clone())
+        || launch_path_is_under(dirs.2.clone(), base.clone())
+        || launch_path_is_under(config_dir, base.clone())
+        || launch_path_is_under(state_dir, base.clone())
+        || launch_path_is_under(runtime_dir, base.clone())
+    let dot_baku = launch_path_has_component(base.clone(), ".baku")
+    if !in_protected && !dot_baku {
+        return base
+    }
+    if std.os.windows() {
+        return base
+    }
+    "/tmp/ba-remote-run-${pid}"
+}
+
+pub fn launch_remote_scratch_base() -> str needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let vars = launch_env_pairs()?
+    launch_remote_workspace_base(vars)
+}
+
+pub fn launch_remote_run_cleanup(state: str) -> () needs { FarmOs, std.sys.Fs } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try {
+        Option.Some(std.sys.Fs.list(state.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    match listed {
+        .Some(entries) => {
+            for e in entries {
+                let name = e.name.clone()
+                if std.text.starts_with(name.clone(), "remote-run-") {
+                    let full = std.path.join(state.clone(), name.clone())
+                    let _ = launch_remove_tree_quiet(full.clone())
+                    let _ = launch_remove_file_quiet(full)
+                }
+            }
+        },
+        .None => (),
+    }
+    let vars_opt: Option<Vec<EnvKv>> = try {
+        Option.Some(launch_env_pairs()?)
+    } catch {
+        _ => Option.None,
+    }
+    match vars_opt {
+        .Some(vars) => {
+            let base = launch_remote_workspace_base(vars)
+            let _ = launch_remove_tree_quiet(base)
+        },
+        .None => (),
+    }
+}
+
+priv fn launch_host_env_list(vars: Vec<EnvKv>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for kv in vars {
+        let up = std.text.ascii_upper_str(kv.key.clone())
+        let secret_key = up == "BAKU_JOIN_TOKEN" || up == "BAKU_TOKEN" || up == "BAKU_REQUIRE_CHECKPOINT"
+        let api_key = std.text.starts_with(up, "BAKU_") && std.text.ends_with(up, "_API_KEY")
+        if !secret_key && !api_key {
+            out.push("${kv.key}=${kv.value}")
+        }
+    }
+    out
+}
+
+priv fn launch_split_paths(raw: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if raw.len() == 0u64 {
+        return out
+    }
+    let sep = if std.os.windows() { ";" } else { ":" }
+    let parts = std.text.split(raw.clone(), sep)
+    for p in parts {
+        if p.len() > 0u64 {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn launch_join_paths(parts: Vec<str>) -> str {
+    let sep = if std.os.windows() { ";" } else { ":" }
+    let out = ""
+    let first = true
+    for p in parts {
+        if !first {
+            std.text.push(mut out, sep)
+        }
+        first = false
+        std.text.push(mut out, p)
+    }
+    out
+}
+
+priv fn launch_bundle_head(bundle_path: str) -> (str, bool) needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let fd = FarmOs.open_nofollow(std.bytes.of_str(bundle_path.clone()), FOS_OPEN_RDONLY, 0u32)
+    if fd < 0i32 {
+        fail farm_err(.Io, "reading BRRB0001 header on worker: cannot open '${bundle_path}'")
+    }
+    let hdr = Vec.filled(16u64, 0u8)
+    let n0: u64 = 0u64
+    let rc0 = FarmOs.pread(fd, mut hdr, 0u64, mut n0)
+    if rc0 != 0i32 || n0 < 16u64 {
+        let _ = FarmOs.fd_close(fd)
+        fail farm_err(.Io, "reading BRRB0001 header on worker: truncated bundle header")
+    }
+    if !bytes_eq(hdr[0u64..8u64], launch_BRRB_MAGIC) {
+        let _ = FarmOs.fd_close(fd)
+        fail farm_err(.Invalid, "reading BRRB0001 header on worker: invalid BRRB0001 magic")
+    }
+    let ver = std.bytes.load_u32_le(hdr.view_of(), 8u64)
+    if ver != 1u32 {
+        let _ = FarmOs.fd_close(fd)
+        fail farm_err(.Invalid, "reading BRRB0001 header on worker: unsupported BRRB0001 version ${ver}")
+    }
+    let spec_len = std.bytes.load_u32_le(hdr.view_of(), 12u64).to_u64()
+    if spec_len > launch_MAX_SPEC_BYTES {
+        let _ = FarmOs.fd_close(fd)
+        fail farm_err(.Invalid, "reading BRRB0001 header on worker: spec length ${spec_len} exceeds the allowed maximum")
+    }
+    let spec_buf = Vec.filled(spec_len, 0u8)
+    let n1: u64 = 0u64
+    let rc1 = FarmOs.pread(fd, mut spec_buf, 16u64, mut n1)
+    let _ = FarmOs.fd_close(fd)
+    if rc1 != 0i32 || n1 != spec_len {
+        fail farm_err(.Io, "reading BRRB0001 header on worker: truncated remote-run spec")
+    }
+    let pos: u64 = 0u64
+    let sver = launch_take_u32(spec_buf, mut pos, "remote-run spec version")?
+    if sver != 1u32 {
+        fail farm_err(.Invalid, "reading BRRB0001 header on worker: unsupported RemoteRunSpec version ${sver}")
+    }
+    let session = launch_take_lp_str(spec_buf, mut pos, "session id")?
+    let keep = launch_take_bool(spec_buf, mut pos, "keep_session flag")?
+    let _reset = launch_take_bool(spec_buf, mut pos, "reset flag")?
+    let entry_mode = launch_take_u8(spec_buf, mut pos, "entry mode")?
+    if entry_mode > 1u8 {
+        fail farm_err(.Invalid, "reading BRRB0001 header on worker: unknown remote-run entry mode ${entry_mode}")
+    }
+    let entry = launch_take_lp_str(spec_buf, mut pos, "entry")?
+    let rel_cwd = launch_take_lp_str(spec_buf, mut pos, "working directory")?
+    if rel_cwd.len() > 0u64 && !linked_name_portable(rel_cwd.clone()) {
+        fail farm_err(.Invalid, "reading BRRB0001 header on worker: non-portable remote-run rel_cwd: ${rel_cwd}")
+    }
+    if entry_mode == 0u8 && entry.len() > 0u64 && !linked_name_portable(entry.clone()) {
+        fail farm_err(.Invalid, "reading BRRB0001 header on worker: non-portable remote-run entry path: ${entry}")
+    }
+    let icount = launch_take_u32(spec_buf, mut pos, "input count")?.to_u64()
+    let i: u64 = 0u64
+    while i < icount {
+        let p = launch_take_lp_str(spec_buf, mut pos, "input path")?
+        if !linked_name_portable(p.clone()) {
+            fail farm_err(.Invalid, "reading BRRB0001 header on worker: non-portable remote-run input path: ${p}")
+        }
+        i = i + 1u64
+    }
+    let acount = launch_take_u32(spec_buf, mut pos, "argument count")?.to_u64()
+    let a: u64 = 0u64
+    while a < acount {
+        let _k = launch_take_lp_str(spec_buf, mut pos, "argument key")?
+        let _v = launch_take_lp_str(spec_buf, mut pos, "argument value")?
+        a = a + 1u64
+    }
+    let _denoise = launch_take_bool(spec_buf, mut pos, "denoise flag")?
+    let _include_qa = launch_take_bool(spec_buf, mut pos, "qa flag")?
+    let _bake_actors = launch_take_bool(spec_buf, mut pos, "bake actors flag")?
+    let fcount = launch_take_u32(spec_buf, mut pos, "frame count")?.to_u64()
+    let f: u64 = 0u64
+    while f < fcount {
+        let _frame = launch_take_i32(spec_buf, mut pos, "frame")?
+        f = f + 1u64
+    }
+    let _w = launch_take_bool(spec_buf, mut pos, "width presence")?
+    if _w {
+        let _wv = launch_take_u32(spec_buf, mut pos, "width")?
+    }
+    let _h = launch_take_bool(spec_buf, mut pos, "height presence")?
+    if _h {
+        let _hv = launch_take_u32(spec_buf, mut pos, "height")?
+    }
+    let _s = launch_take_bool(spec_buf, mut pos, "samples presence")?
+    if _s {
+        let _sv = launch_take_u32(spec_buf, mut pos, "samples")?
+    }
+    let _has_fmt = launch_take_bool(spec_buf, mut pos, "file format presence")?
+    if _has_fmt {
+        let _fmt = launch_take_lp_str(spec_buf, mut pos, "file format")?
+    }
+    let _has_ft = launch_take_bool(spec_buf, mut pos, "film transparent presence")?
+    if _has_ft {
+        let _ft = launch_take_bool(spec_buf, mut pos, "film transparent")?
+    }
+    let _has_eng = launch_take_bool(spec_buf, mut pos, "engine presence")?
+    if _has_eng {
+        let _eng = launch_take_lp_str(spec_buf, mut pos, "engine")?
+    }
+    let _has_seed = launch_take_bool(spec_buf, mut pos, "preferred seeder presence")?
+    if _has_seed {
+        let _seed = launch_take_arr32(spec_buf, mut pos, "preferred seeder")?
+    }
+    let _require_seed = launch_take_bool(spec_buf, mut pos, "require preferred seeder flag")?
+    let _provider = launch_take_lp_str(spec_buf, mut pos, "provider")?
+    let _preset = launch_take_lp_str(spec_buf, mut pos, "preset")?
+    let _volume = launch_take_lp_str(spec_buf, mut pos, "volume id")?
+    let req_count = launch_take_u32(spec_buf, mut pos, "extension requirement count")?.to_u64()
+    let r: u64 = 0u64
+    while r < req_count {
+        let _id = launch_take_lp_str(spec_buf, mut pos, "extension id")?
+        let ec = launch_take_u32(spec_buf, mut pos, "extension evaluator count")?.to_u64()
+        let ei: u64 = 0u64
+        while ei < ec {
+            let _ev = launch_take_lp_str(spec_buf, mut pos, "extension evaluator id")?
+            ei = ei + 1u64
+        }
+        let has_prov = launch_take_bool(spec_buf, mut pos, "extension provenance flag")?
+        if has_prov {
+            let prov = launch_take_lp_bytes(spec_buf, mut pos, "extension provenance")?
+            let _p = try { extb_provenance_decode(prov)? } catch {
+                FarmError { kind, message, where_at, fix } => fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+            }
+        }
+        r = r + 1u64
+    }
+    let src_count = launch_take_u32(spec_buf, mut pos, "extension source count")?.to_u64()
+    let s: u64 = 0u64
+    while s < src_count {
+        let _sid = launch_take_lp_str(spec_buf, mut pos, "extension source id")?
+        let _ssrc = launch_take_lp_str(spec_buf, mut pos, "extension source")?
+        let has_t = launch_take_bool(spec_buf, mut pos, "extension source target flag")?
+        if has_t {
+            let _st = launch_take_lp_str(spec_buf, mut pos, "extension source target")?
+        }
+        s = s + 1u64
+    }
+    let _bake = launch_take_bool(spec_buf, mut pos, "extension bake actors flag")?
+    if pos != spec_buf.len() {
+        fail farm_err(.Invalid, "reading BRRB0001 header on worker: ${spec_buf.len() - pos} trailing byte(s) in remote-run spec")
+    }
+    (session, keep)
+}
+
+priv fn launch_remote_meta_decode(body: [u8], mut pos: u64) -> RemoteSceneMeta fails { FarmError } {
+    let width = launch_take_u32(body, mut pos, "scene meta width")?
+    let height = launch_take_u32(body, mut pos, "scene meta height")?
+    let percentage = launch_take_u32(body, mut pos, "scene meta percentage")?
+    let samples = launch_take_u32(body, mut pos, "scene meta samples")?
+    let dcode = launch_take_u8(body, mut pos, "scene meta device")?
+    let .Some(device) = Device.from_u8(dcode) else {
+        fail farm_err(.Protocol, "invalid remote-run scene meta: unknown device code ${dcode}")
+    }
+    let frame_start = launch_take_i32(body, mut pos, "scene meta frame start")?
+    let frame_end = launch_take_i32(body, mut pos, "scene meta frame end")?
+    launch_need(body, pos, 4u64, "scene meta fps")?
+    let fps_raw = std.bytes.load_u32_le(body, pos)
+    pos = pos + 4u64
+    let fps = std.f32.from_bits(fps_raw)
+    if !std.f32.is_finite(fps) || fps <= 0.0 {
+        fail farm_err(.Protocol, "invalid remote-run scene meta: fps must be finite and positive")
+    }
+    let engine = launch_take_lp_str(body, mut pos, "scene meta engine")?
+    let file_format = launch_take_lp_str(body, mut pos, "scene meta file format")?
+    let color_mode = launch_take_lp_str(body, mut pos, "scene meta color mode")?
+    let color_depth = launch_take_lp_str(body, mut pos, "scene meta color depth")?
+    let film_transparent = launch_take_bool(body, mut pos, "scene meta film transparent")?
+    let pf_count = launch_take_u32(body, mut pos, "scene meta packed frames count")?.to_u64()
+    let packed_frames = Vec.with_capacity<i32>(pf_count)
+    let i: u64 = 0u64
+    while i < pf_count {
+        packed_frames.push(launch_take_i32(body, mut pos, "scene meta packed frame")?)
+        i = i + 1u64
+    }
+    let has_sim_bundle = launch_take_bool(body, mut pos, "scene meta has sim bundle")?
+    let sim_bytes = launch_take_u64(body, mut pos, "scene meta sim bytes")?
+    let blend_bytes = launch_take_u64(body, mut pos, "scene meta blend bytes")?
+    let raw_scene_len = launch_take_u64(body, mut pos, "scene meta raw scene length")?
+    let raw_sha = launch_take_arr32(body, mut pos, "scene meta raw scene sha256")?
+    let has_ext_envelope = launch_take_bool(body, mut pos, "scene meta has extension envelope")?
+    let req_count = launch_take_u32(body, mut pos, "scene meta extension requirements count")?.to_u64()
+    let required_extensions = Vec.with_capacity<ExtRequirement>(req_count)
+    let r: u64 = 0u64
+    while r < req_count {
+        let id = launch_take_lp_str(body, mut pos, "extension requirement id")?
+        let ec = launch_take_u32(body, mut pos, "extension requirement evaluator count")?.to_u64()
+        let eval_ids = Vec.with_capacity<str>(ec)
+        let ei: u64 = 0u64
+        while ei < ec {
+            eval_ids.push(launch_take_lp_str(body, mut pos, "extension requirement evaluator id")?)
+            ei = ei + 1u64
+        }
+        let has_prov = launch_take_bool(body, mut pos, "extension requirement provenance flag")?
+        let provenance: Option<ExtProvenance> = if has_prov {
+            let prov_raw = launch_take_lp_bytes(body, mut pos, "extension requirement provenance")?
+            let prov = try { extb_provenance_decode(prov_raw)? } catch {
+                FarmError { kind, message, where_at, fix } => fail farm_err(.Protocol, "invalid remote-run scene meta provenance: ${message}")
+            }
+            Option.Some(prov)
+        } else {
+            Option<ExtProvenance>.None
+        }
+        required_extensions.push(ExtRequirement { id: id, eval_ids: eval_ids, provenance: provenance })
+        r = r + 1u64
+    }
+    let wcount = launch_take_u32(body, mut pos, "scene meta warnings count")?.to_u64()
+    let warnings = Vec.with_capacity<str>(wcount)
+    let w: u64 = 0u64
+    while w < wcount {
+        warnings.push(launch_take_lp_str(body, mut pos, "scene meta warning")?)
+        w = w + 1u64
+    }
+    RemoteSceneMeta {
+        width: width,
+        height: height,
+        percentage: percentage,
+        samples: samples,
+        device: device,
+        frame_start: frame_start,
+        frame_end: frame_end,
+        fps: fps,
+        engine: engine,
+        file_format: file_format,
+        color_mode: color_mode,
+        color_depth: color_depth,
+        film_transparent: film_transparent,
+        packed_frames: packed_frames,
+        has_sim_bundle: has_sim_bundle,
+        sim_bytes: sim_bytes,
+        blend_bytes: blend_bytes,
+        raw_scene_len: raw_scene_len,
+        raw_scene_sha256: Hash32 { raw: raw_sha },
+        has_ext_envelope: has_ext_envelope,
+        required_extensions: required_extensions,
+        warnings: warnings,
+    }
+}
+
+priv fn launch_remote_done_decode(body: [u8], sealed_scene_path: str) -> LaunchRemoteOut fails { FarmError } {
+    if body.len() < 1u64 {
+        fail farm_err(.Protocol, "invalid remote-run response: empty body")
+    }
+    if body[0] != 2u8 {
+        fail farm_err(.Protocol, "invalid remote-run response: expected Done tag 2, got ${body[0]}")
+    }
+    let pos: u64 = 1u64
+    let meta = launch_remote_meta_decode(body, mut pos)?
+    let stdout = launch_take_lp_str(body, mut pos, "remote-run stdout")?
+    let artifact_hash = launch_take_lp_str(body, mut pos, "remote-run artifact hash")?
+    let cache_hit = launch_take_bool(body, mut pos, "remote-run cache hit")?
+    let compile_ms = launch_take_u64(body, mut pos, "remote-run compile ms")?
+    let exec_ms = launch_take_u64(body, mut pos, "remote-run exec ms")?
+    let pack_ms = launch_take_u64(body, mut pos, "remote-run pack ms")?
+    let qa_summary = launch_take_lp_str(body, mut pos, "remote-run qa summary")?
+    if pos != body.len() {
+        fail farm_err(.Protocol, "invalid remote-run Done response: ${body.len() - pos} trailing byte(s)")
+    }
+    LaunchRemoteOut {
+        sealed_scene_path: sealed_scene_path.clone(),
+        meta: meta,
+        stdout: stdout,
+        artifact_hash: artifact_hash,
+        cache_hit: cache_hit,
+        compile_ms: compile_ms,
+        exec_ms: exec_ms,
+        pack_ms: pack_ms,
+        qa_summary: qa_summary,
+    }
+}
+
+priv fn launch_remote_err_decode(body: [u8]) -> RemoteRunErr fails { FarmError } {
+    if body.len() < 1u64 {
+        fail farm_err(.Protocol, "invalid remote-run response: empty body")
+    }
+    if body[0] != 3u8 {
+        fail farm_err(.Protocol, "invalid remote-run response: expected Error tag 3, got ${body[0]}")
+    }
+    let pos: u64 = 1u64
+    let error_code = launch_take_lp_str(body, mut pos, "remote-run error code")?
+    let message = launch_take_lp_str(body, mut pos, "remote-run error message")?
+    let hint = launch_take_lp_str(body, mut pos, "remote-run error hint")?
+    let stdout = launch_take_lp_str(body, mut pos, "remote-run error stdout")?
+    if pos != body.len() {
+        fail farm_err(.Protocol, "invalid remote-run Error response: ${body.len() - pos} trailing byte(s)")
+    }
+    RemoteRunErr { error_code: error_code, message: message, hint: hint, stdout: stdout }
+}
+
+priv fn launch_remote_write_frame(fd: i32, body: [u8]) -> () needs { FarmOs } fails { FarmError } {
+    if body.len() > 4294967295u64 {
+        fail farm_err(.Protocol, "BRRC0001 response frame exceeds the 32-bit length field")
+    }
+    let w = BinWriter.with_cap(16u64 + body.len())
+    w.put_raw(launch_BRRC_MAGIC)
+    w.put_u32_le(1u32)
+    w.put_u32_le(body.len().to_u32())
+    w.put_raw(body)
+    let frame = w.into_vec()
+    try { let _ = fos_write_all(fd, frame, -1i32)? } catch {
+        FosError { .. } => fail farm_err(.Io, "cannot write BRRC0001 response frame")
+    }
+}
+
+priv fn launch_remote_progress_body(stage: u8, elapsed_ms: u64) -> Vec<u8> {
+    let w = BinWriter.with_cap(16u64)
+    w.put_u8(1u8)
+    w.put_u8(stage)
+    w.put_u64_le(elapsed_ms)
+    w.into_vec()
+}
+
+priv fn launch_remote_spawn_lane(exe: str, state_dir: str, device: Device, session: str, key: str, ext_dirs: Vec<str>, workspace: str, project_root: str, runtime_root: str) -> LaunchRemoteLane needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge } fails { FarmError } {
+    let vars = launch_env_pairs()?
+    let env = launch_host_env_list(vars.clone())
+    launch_env_list_set(mut env, launch_ENV_SESSION, session.clone())
+    launch_env_list_set(mut env, launch_ENV_WORKSPACE, workspace.clone())
+    launch_env_list_set(mut env, launch_ENV_DEVICE, Device.to_str(device))
+    launch_env_list_set(mut env, launch_ENV_RUNTIME, runtime_root.clone())
+    launch_env_list_set(mut env, "BAKU_FARM_ASSET_ROOT", project_root.clone())
+    launch_env_list_set(mut env, "BA_CYCLES_PRIVATE_SLOTS", "1")
+    let rt = try {
+        let info = gpu_probe_info()?
+        (info.cycles_worker_path.clone(), info.ocio_config_path.clone())
+    } catch {
+        FarmError { .. } => ("", "")
+    }
+    if rt.0.len() > 0u64 {
+        launch_env_list_set(mut env, "BA_CYCLES_WORKER", rt.0)
+    }
+    if rt.1.len() > 0u64 {
+        launch_env_list_set(mut env, "OCIO", rt.1)
+    }
+    if device == .Cpu {
+        launch_env_list_set(mut env, "CUDA_VISIBLE_DEVICES", "")
+        launch_env_list_set(mut env, "HIP_VISIBLE_DEVICES", "")
+        launch_env_list_set(mut env, "ROCR_VISIBLE_DEVICES", "")
+    }
+    if ext_dirs.len() > 0u64 {
+        let existing_raw = match launch_env_get(vars.clone(), "BA_EXTENSIONS_DIR") {
+            .Some(v) => v,
+            .None => "",
+        }
+        let existing = launch_split_paths(existing_raw)
+        let merged = sand_prepend_ext_dirs(existing, ext_dirs.clone())
+        if merged.len() > 0u64 {
+            launch_env_list_set(mut env, "BA_EXTENSIONS_DIR", launch_join_paths(merged))
+        }
+    }
+    let opts = FosSpawnOpts {
+        exact_env: true,
+        isolate_group: true,
+        detached: false,
+        pipe_stdin: true,
+        pipe_stdout: true,
+        pipe_stderr: true,
+        null_stdin: false,
+        null_stdout: false,
+        null_stderr: false,
+        inherit_stderr: false,
+        close_extra_fds: true,
+    }
+    let argv = Vec.with_capacity<str>(2u64)
+    argv.push(exe.clone())
+    argv.push("--remote-run-child".clone())
+    launch_apply_shader_cache(mut env, device, std.path.join(state_dir.clone(), "shader-cache"))
+    let child = try { fos_spawn(argv, env, project_root.clone(), opts)? } catch {
+        FosError { errno, msg } => fail FarmError { kind: .Io, message: "spawning ${exe} --remote-run-child: ${msg}", where_at: "remote-run lane spawn", fix: "Check that the daemon executable exists and is runnable." }
+    }
+    LaunchRemoteLane {
+        key: key.clone(),
+        session: session.clone(),
+        child: child,
+        ext_key: launch_ext_key(ext_dirs),
+        workspace: workspace.clone(),
+    }
+}
+
+priv fn launch_remote_shutdown_lane(mut lane: LaunchRemoteLane, remove_workspace: bool) needs { FarmOs, std.sys.Fs } {
+    let w = BinWriter.with_cap(20u64)
+    w.put_raw(launch_BRRC_MAGIC)
+    w.put_u32_le(1u32)
+    w.put_u32_le(1u32)
+    w.put_u8(2u8)
+    let frame = w.into_vec()
+    let _ = try { fos_write_all(lane.child.in_fd, frame, 1000i32)? } catch {
+        FosError { .. } => 0u64
+    }
+    if lane.child.in_fd >= 0i32 {
+        let _ = FarmOs.fd_close(lane.child.in_fd)
+        lane.child.in_fd = -1i32
+    }
+    let ex: Option<FosExit> = try { fos_wait_pid(lane.child.pid, 5000i32)? } catch {
+        FosError { .. } => Option<FosExit>.None
+    }
+    if ex is .None {
+        try { fos_kill_pg(lane.child.pid, 9i32)? } catch {
+            FosError { .. } => ()
+        }
+        try { let _ = fos_wait_pid(lane.child.pid, 5000i32)? } catch {
+            FosError { .. } => ()
+        }
+    }
+    if lane.child.out_fd >= 0i32 {
+        let _ = FarmOs.fd_close(lane.child.out_fd)
+        lane.child.out_fd = -1i32
+    }
+    if lane.child.err_fd >= 0i32 {
+        let _ = FarmOs.fd_close(lane.child.err_fd)
+        lane.child.err_fd = -1i32
+    }
+    if remove_workspace {
+        let _ = launch_remove_tree_quiet(lane.workspace.clone())
+    }
+}
+
+priv fn launch_remote_kill_lane(lane: LaunchRemoteLane, remove_workspace: bool) needs { FarmOs, std.sys.Fs } {
+    try { fos_kill_pg(lane.child.pid, 9i32)? } catch {
+        FosError { .. } => ()
+    }
+    try { let _ = fos_wait_pid(lane.child.pid, 5000i32)? } catch {
+        FosError { .. } => ()
+    }
+    launch_close_child_fds_only(lane.child)
+    if remove_workspace {
+        let _ = launch_remove_tree_quiet(lane.workspace.clone())
+    }
+}
+
+pub fn launch_remote_pool_retire(mut pool: LaunchRemotePool) -> () needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    loop {
+        let lane_opt = pool.lanes.try_remove(0u64)
+        let .Some(lane) = lane_opt else {
+            break
+        }
+        launch_remote_shutdown_lane(mut lane, true)
+    }
+    launch_remote_run_cleanup(pool.state.clone())
+}
+
+pub fn launch_pool_remote_run(mut p: LaunchPool, bundle_path: str, ext_dirs: Vec<str>, progress: (u8, u64) -> (), stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> LaunchRemoteResult needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge } fails { FarmError } {
+    launch_remote_pool_run(mut p.remote, bundle_path, ext_dirs, progress, stop)?
+}
+
+priv fn launch_remote_update_lane_ext(mut pool: LaunchRemotePool, key: str, ext_key: str) {
+    let i: u64 = 0u64
+    while i < pool.lanes.len() {
+        if pool.lanes[i].key == key {
+            pool.lanes[i].ext_key = ext_key.clone()
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn launch_remote_pool_run(mut pool: LaunchRemotePool, bundle_path: str, ext_dirs: Vec<str>, progress: (u8, u64) -> (), stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> LaunchRemoteResult needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge } fails { FarmError } {
+    let head = try { launch_bundle_head(bundle_path.clone())? } catch {
+        FarmError { message, .. } => return LaunchRemoteResult.Failed { err: launch_internal_err("reading BRRB0001 header on worker: ${message}") }
+    }
+    let session = head.0
+    let keep_session = head.1
+    let key = launch_remote_key(session.clone())
+    let ext_key = launch_ext_key(ext_dirs.clone())
+    let vars = launch_env_pairs()?
+    let base = launch_remote_workspace_base(vars)
+    let workspace = std.path.join(base.clone(), key.clone())
+    let project_root = std.path.join(workspace.clone(), "project")
+    let scratch_root = std.path.join(workspace.clone(), "scratch")
+    let runtime_root = std.path.join(pool.state.clone(), "remote-run-runtime")
+
+    // Find and remove an existing lane for this session key.
+    let lane: Option<LaunchRemoteLane> = .None
+    let idx: u64 = 0u64
+    let found_idx = std.u64.MAX
+    while idx < pool.lanes.len() {
+        if pool.lanes[idx].key == key {
+            found_idx = idx
+            break
+        }
+        idx = idx + 1u64
+    }
+    if found_idx != std.u64.MAX {
+        let taken = pool.lanes.try_remove(found_idx)
+        if taken is .Some(l) {
+            lane = .Some(l)
+        }
+    }
+    let checked_lane: Option<LaunchRemoteLane> = match move lane {
+        .Some(existing) => {
+            let alive: Option<FosExit> = try { fos_wait_pid(existing.child.pid, 0i32)? } catch {
+                FosError { .. } => Option.Some(FosExit { code: -1i32, sig: 0i32 })
+            }
+            match alive {
+                .Some(_ex) => {
+                    launch_close_child_fds_only(existing.child)
+                    Option<LaunchRemoteLane>.None
+                }
+                .None => {
+                    if existing.ext_key == ext_key {
+                        Option.Some(existing)
+                    } else {
+                        launch_remote_shutdown_lane(mut existing, false)
+                        Option<LaunchRemoteLane>.None
+                    }
+                }
+            }
+        }
+        .None => Option<LaunchRemoteLane>.None,
+    };
+    let lane_ref = match checked_lane {
+        .Some(l) => l,
+        .None => {
+            try { launch_make_dir_all("create remote-run project workspace", project_root.clone())? } catch {
+                FarmError { message, .. } => return LaunchRemoteResult.Failed { err: launch_internal_err("spawning ${pool.exe} --remote-run-child: ${message}") }
+            }
+            try { launch_make_dir_all("create remote-run scratch workspace", scratch_root.clone())? } catch {
+                FarmError { message, .. } => return LaunchRemoteResult.Failed { err: launch_internal_err("spawning ${pool.exe} --remote-run-child: ${message}") }
+            }
+            try { launch_make_dir_all("create remote-run runtime directory", runtime_root.clone())? } catch {
+                FarmError { message, .. } => return LaunchRemoteResult.Failed { err: launch_internal_err("spawning ${pool.exe} --remote-run-child: ${message}") }
+            }
+            let spawned = try {
+                launch_remote_spawn_lane(pool.exe.clone(), pool.state.clone(), pool.device, session.clone(), key.clone(), ext_dirs.clone(), workspace.clone(), project_root.clone(), runtime_root.clone())?
+            } catch {
+                FarmError { message, .. } => return LaunchRemoteResult.Failed { err: launch_internal_err("spawning ${pool.exe} --remote-run-child: ${message}") }
+            }
+            spawned
+        }
+    };
+
+    let out_dir = std.path.join(pool.state.clone(), "remote-run-out")
+    try { launch_make_dir_all("create remote-run output directory", out_dir.clone())? } catch {
+        FarmError { message, .. } => {
+            launch_remote_kill_lane(lane_ref, !keep_session)
+            return LaunchRemoteResult.Failed { err: launch_internal_err("creating remote-run output dir: ${message}") }
+        }
+    }
+    pool.seq = pool.seq + 1u64
+    let ns = std.sys.Clock.wall().ns
+    let ns_u = if ns > 0i64 { ns.to_u64() } else { 0u64 }
+    let out_scene_path = std.path.join(out_dir.clone(), "${key}-${ns_u}.scene")
+
+    // Send Run request frame.
+    let req_w = BinWriter.with_cap(64u64 + bundle_path.len() + out_scene_path.len())
+    req_w.put_raw(launch_BRRC_MAGIC)
+    req_w.put_u32_le(1u32)
+    let body_w = BinWriter.with_cap(16u64 + bundle_path.len() + out_scene_path.len())
+    body_w.put_u8(1u8)
+    body_w.put_le_str(bundle_path.clone())
+    body_w.put_le_str(out_scene_path.clone())
+    let req_body = body_w.into_vec()
+    req_w.put_u32_le(req_body.len().to_u32())
+    req_w.put_raw(req_body)
+    let req_frame = req_w.into_vec()
+    let wrote = try { let _ = fos_write_all(lane_ref.child.in_fd, req_frame, -1i32)?; true } catch {
+        FosError { .. } => false
+    }
+    if !wrote {
+        launch_remote_kill_lane(lane_ref, !keep_session)
+        let _ = launch_remove_file_quiet(out_scene_path.clone())
+        return LaunchRemoteResult.Failed { err: launch_internal_err("writing request to remote-run child: pipe closed") }
+    }
+
+    let rx = Vec.new<u8>()
+    let err_tail = Vec.new<u8>()
+    let err_open = lane_ref.child.err_fd >= 0i32
+    let outcome_done = false
+    let was_done = false
+    let out_result = launch_remote_out_empty()
+    let err_result = launch_remote_err_empty()
+    let internal_fail = ""
+    loop {
+        if stop_is_set(stop) {
+            launch_remote_kill_lane(lane_ref, !keep_session)
+            let _ = launch_remove_file_quiet(out_scene_path.clone())
+            return LaunchRemoteResult.Failed { err: RemoteRunErr {
+                error_code: "JOB_CANCELLED",
+                message: "Remote Blood run was cancelled.",
+                hint: "",
+                stdout: "",
+            } }
+        }
+        let moved = false
+        if err_open {
+            let st_err = launch_read_available(lane_ref.child.err_fd, mut err_tail, launch_STDERR_TAIL_BYTES)
+            if st_err == 1i32 {
+                moved = true
+            }
+            if st_err == -1i32 || st_err == -2i32 {
+                err_open = false
+            }
+        }
+        let st_out = launch_read_available(lane_ref.child.out_fd, mut rx, launch_MAX_BRRC_FRAME)
+        if st_out == 1i32 {
+            moved = true
+        }
+        if st_out == -2i32 {
+            internal_fail = "remote-run child failed: pipe read error".clone()
+            break
+        }
+        let frame_done = false
+        loop {
+            let frame_opt = try { launch_take_frame(mut rx, launch_MAX_BRRC_FRAME)? } catch {
+                FarmError { .. } => {
+                    internal_fail = "remote-run child sent a frame exceeding the allowed size".clone()
+                    Option.Some(Vec.new<u8>())
+                }
+            }
+            if internal_fail.len() > 0u64 {
+                break
+            }
+            let .Some(body) = frame_opt else {
+                break
+            }
+            if body.len() < 1u64 {
+                internal_fail = "remote-run child failed: empty response frame".clone()
+                break
+            }
+            moved = true
+            let tag = body[0]
+            if tag == 1u8 {
+                if body.len() != 10u64 {
+                    internal_fail = "remote-run child failed: malformed progress frame".clone()
+                    break
+                }
+                let stage = body[1]
+                let elapsed = std.bytes.load_u64_le(body, 2u64)
+                progress(stage, elapsed)
+            } else if tag == 2u8 {
+                let decoded = try { launch_remote_done_decode(body, out_scene_path.clone())? } catch {
+                    FarmError { message, .. } => {
+                        internal_fail = "remote-run child failed: ${message}"
+                        break
+                    }
+                }
+                out_result = decoded
+                was_done = true
+                outcome_done = true
+                frame_done = true
+                break
+            } else if tag == 3u8 {
+                let decoded = try { launch_remote_err_decode(body)? } catch {
+                    FarmError { message, .. } => {
+                        internal_fail = "remote-run child failed: ${message}"
+                        break
+                    }
+                }
+                err_result = decoded
+                was_done = false
+                outcome_done = true
+                frame_done = true
+                break
+            } else {
+                internal_fail = "remote-run child failed: unknown response tag ${tag}".clone()
+                break
+            }
+        }
+        let _ = frame_done
+        if internal_fail.len() > 0u64 {
+            break
+        }
+        if outcome_done {
+            break
+        }
+        if st_out == -1i32 {
+            let ex_opt: Option<FosExit> = try { fos_wait_pid(lane_ref.child.pid, 5000i32)? } catch {
+                FosError { .. } => Option<FosExit>.None
+            }
+            let status_text = match ex_opt {
+                .Some(ex) => "exited with status ${ex.code}",
+                .None => "closed its reply pipe",
+            }
+            internal_fail = "remote-run child failed: ${status_text}"
+            break
+        }
+        if !moved {
+            fos_sleep_ms(5u64)
+        }
+    }
+    if internal_fail.len() > 0u64 {
+        launch_remote_kill_lane(lane_ref, !keep_session)
+        let _ = launch_remove_file_quiet(out_scene_path.clone())
+        return LaunchRemoteResult.Failed { err: launch_internal_err(internal_fail.clone()) }
+    }
+    if !was_done {
+        let _ = launch_remove_file_quiet(out_scene_path.clone())
+    }
+    if keep_session {
+        launch_remote_update_lane_ext(mut pool, key.clone(), ext_key)
+        pool.lanes.push(move lane_ref)
+    } else {
+        launch_remote_shutdown_lane(mut lane_ref, true)
+    }
+    if was_done {
+        return LaunchRemoteResult.Done { out: out_result }
+    }
+    LaunchRemoteResult.Failed { err: err_result }
+}
+
+// ---------------------------------------------------------------------------
+// Child side: --render-child server
+// ---------------------------------------------------------------------------
+
+priv fn launch_read_task_frame() -> Option<Vec<u8>> needs { FarmOs } fails { FarmError } {
+    let hdr = Vec.filled(4u64, 0u8)
+    let one = Vec.filled(1u64, 0u8)
+    let first = try { fos_read_exact(0i32, mut one, -1i32)? } catch {
+        FosError { code, .. } => {
+            if code == FOS_EOF {
+                return .None
+            }
+            fail farm_err(.Io, "render child could not read its task frame: ${fos_reason(code)}")
+        }
+    }
+    let _ = first
+    hdr[0u64] = one[0u64]
+    try { let _ = fos_read_exact(0i32, mut hdr[1u64..4u64], -1i32)? } catch {
+        FosError { code, .. } => fail farm_err(.Io, "render child task frame header ended early: ${fos_reason(code)}")
+    }
+    let len = std.bytes.load_u32_be(hdr.view_of(), 0u64).to_u64()
+    if len > launch_MAX_TASK_FRAME {
+        fail farm_err(.Protocol, "render child task frame length ${len} exceeds the allowed maximum ${launch_MAX_TASK_FRAME}")
+    }
+    if len == 0u64 {
+        fail farm_err(.Protocol, "render child received an empty task frame")
+    }
+    let body = Vec.filled(len, 0u8)
+    try { let _ = fos_read_exact(0i32, mut body, -1i32)? } catch {
+        FosError { code, .. } => fail farm_err(.Io, "render child task frame body ended early: ${fos_reason(code)}")
+    }
+    .Some(body)
+}
+
+priv fn launch_validate_task(t: LaunchTask) -> () fails { FarmError } {
+    let macos = std.os.macos()
+    if t.reload && !(macos && t.recipe.device == .Metal && !t.probe) {
+        fail farm_err(.Invalid, "scene reload is only supported for retained Metal children")
+    }
+    let dims = t.recipe.dimensions()
+    if dims is .None {
+        fail farm_err(.Invalid, "recipe is outside the farm budget: ${t.recipe.width}x${t.recipe.height} at ${t.recipe.percentage}% and ${t.recipe.samples} samples")
+    }
+    if t.unit.frame < -launch_MAX_FRAME || t.unit.frame > launch_MAX_FRAME {
+        fail farm_err(.Invalid, "unit frame ${t.unit.frame} is outside Blender's range")
+    }
+    if t.unit.ordinal > launch_MAX_ORDINAL {
+        fail farm_err(.Invalid, "unit ordinal ${t.unit.ordinal} is outside the run bound")
+    }
+    if t.unit.recipe_index > launch_MAX_RECIPE_INDEX {
+        fail farm_err(.Invalid, "recipe index ${t.unit.recipe_index} is outside the bound")
+    }
+}
+
+priv fn launch_bridge_put_recipe(mut w: BinWriter, r: Recipe) {
+    w.put_u8(Product.to_u8(r.product))
+    w.put_u8(Device.to_u8(r.device))
+    w.put_u32_le(r.width)
+    w.put_u32_le(r.height)
+    w.put_u32_le(r.percentage)
+    w.put_u32_le(r.samples)
+}
+
+priv fn launch_bridge_put_unit(mut w: BinWriter, u: Unit) {
+    w.put_u32_le(u.ordinal)
+    w.put_i32_le(u.frame)
+    w.put_u32_le(u.recipe_index)
+}
+
+priv fn launch_rc_free(handle: u64) needs { ba_bridge.Bridge } {
+    let w = BinWriter.with_cap(9u64)
+    w.put_u8(launch_RC_FREE)
+    w.put_u64_le(handle)
+    let payload = w.into_vec()
+    let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_RENDER_CHILD_OP, payload)
+}
+
+priv fn launch_bridge_msg(fallback: str) -> str needs { ba_bridge.Bridge } {
+    let msg = ba_bridge.take_err_str()
+    if msg.len() > 0u64 {
+        return msg
+    }
+    fallback.clone()
+}
+
+priv fn launch_child_fail_exit(rc: i32, msg: str) -> i32 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("ba-daemon: ${msg}")
+    if rc > 0i32 {
+        rc
+    } else {
+        1i32
+    }
+}
+
+priv fn launch_rc_call(sub: u8, handle: u64, reload: bool, input: str, scratch: str, slice_path: str, slice_gen: u64) -> i32 needs { ba_bridge.Bridge } {
+    let w = BinWriter.with_cap(64u64 + input.len() + scratch.len() + slice_path.len())
+    if sub == launch_RC_OPEN_SCENE {
+        w.put_u8(sub)
+        w.put_u64_le(handle)
+        w.put_bool(reload)
+        w.put_le_str(input)
+        w.put_le_str(scratch)
+        w.put_le_str(slice_path)
+        w.put_u64_le(slice_gen)
+    } else {
+        w.put_u8(sub)
+        w.put_u64_le(handle)
+    }
+    let payload = w.into_vec()
+    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_RENDER_CHILD_OP, payload)
+}
+
+priv fn launch_rc_render_call(handle: u64, task: LaunchTask) -> i32 needs { ba_bridge.Bridge } {
+    let w = BinWriter.with_cap(64u64)
+    w.put_u8(launch_RC_RENDER_UNIT)
+    w.put_u64_le(handle)
+    w.put_u64_le(task.slice_gen)
+    w.put_bool(task.has_tile_cap)
+    if task.has_tile_cap {
+        w.put_i32_le(task.tile_cap)
+    }
+    launch_bridge_put_recipe(mut w, task.recipe)
+    launch_bridge_put_unit(mut w, task.unit)
+    let payload = w.into_vec()
+    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_RENDER_CHILD_OP, payload)
+}
+
+priv fn launch_rc_render_out() -> (u64, u64) needs { ba_bridge.Bridge } fails { FarmError } {
+    let out = ba_bridge.take_out_bytes()
+    if out.len() != 33u64 {
+        fail farm_err(.Protocol, "render child unit operation returned ${out.len()} bytes, expected 33")
+    }
+    let started = std.bytes.load_u64_le(out.view_of(), 0u64)
+    let ended = std.bytes.load_u64_le(out.view_of(), 8u64)
+    if ended < started {
+        fail farm_err(.Protocol, "render child unit timestamps are out of order")
+    }
+    (started, ended)
+}
+
+priv fn launch_reset_scratch(scratch: str) -> () needs { std.sys.Fs } fails { FarmError } {
+    let _ = launch_remove_tree_quiet(scratch.clone())
+    try { std.sys.Fs.make_dir_all(scratch.clone())? } catch {
+        e => fail launch_io_to_farm("recreate render child scratch directory", e)
+    }
+}
+
+priv fn launch_reply_done(reply_fd: i32, unit: Unit, started_us: u64, ended_us: u64) -> () needs { FarmOs } fails { FarmError } {
+    let body = launch_done_encode(LaunchDone { unit: unit, started_us: started_us, ended_us: ended_us })
+    try { let _ = fos_write_frame_u32be(reply_fd, body, 30000i32)? } catch {
+        FosError { .. } => fail farm_err(.Io, "render child cannot write its BCDN reply frame")
+    }
+}
+
+priv fn launch_render_child_env_var(vars: Vec<EnvKv>, key: str) -> Option<str> {
+    for kv in vars {
+        if kv.key == key && kv.value.len() > 0u64 {
+            return .Some(kv.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn launch_render_child_serve() -> i32 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ba_bridge.Bridge } fails { FarmError } {
+    let reply_fd = FarmOs.detach_stdout()
+    if reply_fd < 0i32 {
+        fail farm_err(.Io, "render child could not detach stdout for binary replies: ${fos_reason(reply_fd)}")
+    }
+    let first_body = match launch_read_task_frame()? {
+        .Some(b) => b,
+        .None => fail farm_err(.Invalid, "render child received no task frame on stdin"),
+    }
+    let first = launch_task_decode(first_body)?
+    launch_validate_task(first)?
+    if first.probe {
+        let reference = launch_task_probe(first.recipe.device)
+        if first.recipe != reference.recipe || first.unit != reference.unit {
+            fail farm_err(.Invalid, "invalid reference probe")
+        }
+    }
+    let vars = launch_env_pairs()?
+    let input = match launch_render_child_env_var(vars.clone(), "BA_RENDER_INPUT") {
+        .Some(v) => v,
+        .None => fail farm_err(.Invalid, "missing BA_RENDER_INPUT for render child"),
+    }
+    let output = match launch_render_child_env_var(vars.clone(), "BA_RENDER_OUTPUT") {
+        .Some(v) => v,
+        .None => fail farm_err(.Invalid, "missing BA_RENDER_OUTPUT for render child"),
+    }
+    let scratch_opt = match launch_render_child_env_var(vars.clone(), "BA_RENDER_SCRATCH") {
+        .Some(v) => Option.Some(v),
+        .None => Option<str>.None,
+    }
+    let prepared = sand_prepare_outputs(input.clone(), output.clone(), scratch_opt)?
+
+    let macos = std.os.macos()
+    let device = first.recipe.device
+    let flags = (if first.probe { 1u8 } else { 0u8 })
+        | (if first.retain { 2u8 } else { 0u8 })
+        | (if macos && device == .Metal { 4u8 } else { 0u8 })
+    let init_w = BinWriter.with_cap(32u64 + output.len())
+    init_w.put_u8(launch_RC_INIT)
+    init_w.put_u8(Device.to_u8(device))
+    init_w.put_u8(flags)
+    init_w.put_le_str(output.clone())
+    let init_payload = init_w.into_vec()
+    let init_rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_RENDER_CHILD_OP, init_payload)
+    if init_rc != 0i32 {
+        let msg = launch_bridge_msg("render child engine initialization failed")
+        return launch_child_fail_exit(init_rc, msg)
+    }
+    let init_out = ba_bridge.take_out_bytes()
+    if init_out.len() < 8u64 {
+        let _ = launch_child_fail_exit(1i32, "render child engine initialization returned no handle".clone())
+        return 1i32
+    }
+    let handle = std.bytes.load_u64_le(init_out.view_of(), 0u64)
+    if handle == 0u64 {
+        return launch_child_fail_exit(1i32, "render child engine initialization returned an invalid handle".clone())
+    }
+    defer launch_rc_free(handle)
+
+    if first.probe {
+        let rc = launch_rc_call(launch_RC_OPEN_PROBE, handle, false, "", "", "", 0u64)
+        if rc != 0i32 {
+            let msg = launch_bridge_msg("render child probe scene activation failed")
+            return launch_child_fail_exit(rc, msg)
+        }
+    } else {
+        let slice_path = if first.slice_gen != 0u64 { launch_sim_slice_path(prepared.input.clone()) } else { "".clone() }
+        let rc = launch_rc_call(launch_RC_OPEN_SCENE, handle, first.reload, prepared.input.clone(), prepared.scratch.clone(), slice_path, first.slice_gen)
+        if rc != 0i32 {
+            let msg = launch_bridge_msg("render child scene open failed")
+            return launch_child_fail_exit(rc, msg)
+        }
+    }
+    let render_rc = launch_rc_render_call(handle, first)
+    if render_rc != 0i32 {
+        let msg = launch_bridge_msg("render child unit render failed")
+        return launch_child_fail_exit(render_rc, msg)
+    }
+    let first_times = launch_rc_render_out()?
+    launch_reply_done(reply_fd, first.unit, first_times.0, first_times.1)?
+
+    if !first.retain {
+        return 0i32
+    }
+    if macos {
+        if device != .Metal {
+            fail farm_err(.Invalid, "retained render children on macOS require the Metal device")
+        }
+        if !first.probe {
+            fail farm_err(.Invalid, "expected trusted warmup for a retained Metal render child")
+        }
+        let active_slice_gen = 0u64
+        let have_scene = false
+        loop {
+            let body = match launch_read_task_frame()? {
+                .Some(b) => b,
+                .None => return 125i32,
+            }
+            let task = launch_task_decode(body)?
+            launch_validate_task(task)?
+            if task.probe || !task.retain || task.recipe.device != .Metal {
+                fail farm_err(.Invalid, "invalid retained task")
+            }
+            if task.reload || !have_scene {
+                let slice_path = if task.slice_gen != 0u64 { launch_sim_slice_path(prepared.input.clone()) } else { "".clone() }
+                let rc = launch_rc_call(launch_RC_OPEN_SCENE, handle, task.reload, prepared.input.clone(), prepared.scratch.clone(), slice_path, task.slice_gen)
+                if rc != 0i32 {
+                    let msg = launch_bridge_msg("render child scene reopen failed")
+                    return launch_child_fail_exit(rc, msg)
+                }
+                active_slice_gen = task.slice_gen
+                have_scene = true
+            }
+            if task.slice_gen != active_slice_gen {
+                let slice_path = if task.slice_gen != 0u64 { launch_sim_slice_path(prepared.input.clone()) } else { "".clone() }
+                let rc = launch_rc_call(launch_RC_OPEN_SCENE, handle, false, prepared.input.clone(), prepared.scratch.clone(), slice_path, task.slice_gen)
+                if rc != 0i32 {
+                    let msg = launch_bridge_msg("render child simulation slice reload failed")
+                    return launch_child_fail_exit(rc, msg)
+                }
+                active_slice_gen = task.slice_gen
+            }
+            launch_reset_scratch(prepared.scratch.clone())?
+            let rc = launch_rc_render_call(handle, task)
+            if rc != 0i32 {
+                let msg = launch_bridge_msg("render child unit render failed")
+                return launch_child_fail_exit(rc, msg)
+            }
+            let times = launch_rc_render_out()?
+            launch_reply_done(reply_fd, task.unit, times.0, times.1)?
+        }
+    }
+    if launch_os_is_linux() {
+        if first.probe {
+            fail farm_err(.Invalid, "probes cannot be retained on linux")
+        }
+        let active_slice_gen = first.slice_gen
+        loop {
+            let body = match launch_read_task_frame()? {
+                .Some(b) => b,
+                .None => return 125i32,
+            }
+            let task = launch_task_decode(body)?
+            launch_validate_task(task)?
+            if task.probe || !task.retain || task.reload || task.recipe != first.recipe {
+                fail farm_err(.Invalid, "invalid retained task")
+            }
+            if task.slice_gen != active_slice_gen {
+                let slice_path = if task.slice_gen != 0u64 { launch_sim_slice_path(prepared.input.clone()) } else { "".clone() }
+                let rc = launch_rc_call(launch_RC_OPEN_SCENE, handle, false, prepared.input.clone(), prepared.scratch.clone(), slice_path, task.slice_gen)
+                if rc != 0i32 {
+                    let msg = launch_bridge_msg("render child simulation slice reload failed")
+                    return launch_child_fail_exit(rc, msg)
+                }
+                active_slice_gen = task.slice_gen
+            }
+            launch_reset_scratch(prepared.scratch.clone())?
+            let rc = launch_rc_render_call(handle, task)
+            if rc != 0i32 {
+                let msg = launch_bridge_msg("render child unit render failed")
+                return launch_child_fail_exit(rc, msg)
+            }
+            let times = launch_rc_render_out()?
+            launch_reply_done(reply_fd, task.unit, times.0, times.1)?
+        }
+    }
+    fail farm_err(.Invalid, "retained render children are not supported on this platform")
+}
+
+pub fn launch_serve_render_child() -> i32 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ba_bridge.Bridge } {
+    let code = try {
+        launch_render_child_serve()?
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let e = FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+            std.sys.Stdio.eprintln("ba-daemon: ${FarmError.format(e)}")
+            1i32
+        }
+    }
+    code
+}
+
+// ---------------------------------------------------------------------------
+// Child side: --remote-run-child server
+// ---------------------------------------------------------------------------
+
+priv fn launch_read_brrc_frame() -> Option<Vec<u8>> needs { FarmOs } fails { FarmError } {
+    let hdr = Vec.filled(16u64, 0u8)
+    let one = Vec.filled(1u64, 0u8)
+    try { let _ = fos_read_exact(0i32, mut one, -1i32)? } catch {
+        FosError { code, .. } => {
+            if code == FOS_EOF {
+                return .None
+            }
+            fail farm_err(.Io, "remote-run child could not read its request header: ${fos_reason(code)}")
+        }
+    }
+    hdr[0u64] = one[0u64]
+    try { let _ = fos_read_exact(0i32, mut hdr[1u64..16u64], -1i32)? } catch {
+        FosError { code, .. } => fail farm_err(.Io, "remote-run child request header ended early: ${fos_reason(code)}")
+    }
+    if !bytes_eq(hdr[0u64..8u64], launch_BRRC_MAGIC) {
+        fail farm_err(.Protocol, "invalid BRRC0001 request frame: magic mismatch")
+    }
+    let ver = std.bytes.load_u32_le(hdr.view_of(), 8u64)
+    if ver != 1u32 {
+        fail farm_err(.Protocol, "invalid BRRC0001 request frame: unsupported version ${ver}")
+    }
+    let len = std.bytes.load_u32_le(hdr.view_of(), 12u64).to_u64()
+    if len > launch_MAX_BRRC_FRAME {
+        fail farm_err(.Protocol, "BRRC0001 request length ${len} exceeds the allowed maximum ${launch_MAX_BRRC_FRAME}")
+    }
+    if len == 0u64 {
+        fail farm_err(.Protocol, "BRRC0001 request frame has an empty body")
+    }
+    let body = Vec.filled(len, 0u8)
+    try { let _ = fos_read_exact(0i32, mut body, -1i32)? } catch {
+        FosError { code, .. } => fail farm_err(.Io, "remote-run child request body ended early: ${fos_reason(code)}")
+    }
+    .Some(body)
+}
+
+priv fn launch_rr_init(session: str, workspace: str, device: Device, runtime_root: str) -> u64 needs { ba_bridge.Bridge } fails { FarmError } {
+    let w = BinWriter.with_cap(64u64 + session.len() + workspace.len() + runtime_root.len())
+    w.put_u8(launch_RR_INIT)
+    w.put_u8(Device.to_u8(device))
+    w.put_le_str(session.clone())
+    w.put_le_str(workspace.clone())
+    w.put_le_str(runtime_root.clone())
+    let payload = w.into_vec()
+    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_REMOTE_RUN_OP, payload)
+    if rc != 0i32 {
+        let msg = launch_bridge_msg("remote-run engine initialization failed")
+        fail farm_err(.Unavailable, msg)
+    }
+    let out = ba_bridge.take_out_bytes()
+    if out.len() < 8u64 {
+        fail farm_err(.Protocol, "remote-run engine initialization returned no handle")
+    }
+    let handle = std.bytes.load_u64_le(out.view_of(), 0u64)
+    if handle == 0u64 {
+        fail farm_err(.Protocol, "remote-run engine initialization returned an invalid handle")
+    }
+    handle
+}
+
+priv fn launch_rr_exec(handle: u64, bundle_path: str, out_scene_path: str) -> i32 needs { ba_bridge.Bridge } {
+    let w = BinWriter.with_cap(32u64 + bundle_path.len() + out_scene_path.len())
+    w.put_u8(launch_RR_EXEC)
+    w.put_u64_le(handle)
+    w.put_le_str(bundle_path.clone())
+    w.put_le_str(out_scene_path.clone())
+    w.put_u64_le(0u64)
+    w.put_u64_le(0u64)
+    let payload = w.into_vec()
+    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_REMOTE_RUN_OP, payload)
+}
+
+priv fn launch_rr_free(handle: u64) needs { ba_bridge.Bridge } {
+    let w = BinWriter.with_cap(9u64)
+    w.put_u8(launch_RR_FREE)
+    w.put_u64_le(handle)
+    let payload = w.into_vec()
+    let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_REMOTE_RUN_OP, payload)
+}
+
+priv fn launch_remote_child_serve(env: FarmEnv) -> i32 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ba_bridge.Bridge } fails { FarmError } {
+    let reply_fd = FarmOs.detach_stdout()
+    if reply_fd < 0i32 {
+        fail farm_err(.Io, "remote-run child could not detach stdout for binary replies: ${fos_reason(reply_fd)}")
+    }
+    let session = match FarmEnv.get(env, launch_ENV_SESSION) {
+        .Some(v) => if v.len() > 0u64 { v } else { "".clone() },
+        .None => "".clone(),
+    }
+    if session.len() == 0u64 {
+        fail farm_err(.Invalid, "missing BA_REMOTE_RUN_SESSION")
+    }
+    let workspace = match FarmEnv.get(env, launch_ENV_WORKSPACE) {
+        .Some(v) => if v.len() > 0u64 { v } else { "".clone() },
+        .None => "".clone(),
+    }
+    if workspace.len() == 0u64 {
+        fail farm_err(.Invalid, "missing BA_REMOTE_RUN_WORKSPACE")
+    }
+    let device = match FarmEnv.get(env, launch_ENV_DEVICE) {
+        .Some(v) => match Device.from_str(std.text.ascii_upper_str(v.trim())) {
+            .Some(d) => d,
+            .None => Device.Cpu,
+        },
+        .None => Device.Cpu,
+    }
+    let runtime_root = match FarmEnv.get(env, launch_ENV_RUNTIME) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let project_root = std.path.join(workspace.clone(), "project")
+    let scratch_root = std.path.join(workspace.clone(), "scratch")
+    launch_make_dir_all("create remote-run project directory", project_root.clone())?
+    launch_make_dir_all("create remote-run scratch directory", scratch_root.clone())?
+    let handle = launch_rr_init(session, workspace, device, runtime_root)?
+    defer launch_rr_free(handle)
+    loop {
+        let body_opt = launch_read_brrc_frame()?
+        let .Some(body) = body_opt else {
+            return 0i32
+        }
+        if body.len() < 1u64 {
+            fail farm_err(.Protocol, "BRRC0001 request frame has an empty body")
+        }
+        let tag = body[0]
+        if tag == 2u8 {
+            if body.len() != 1u64 {
+                fail farm_err(.Protocol, "BRRC0001 shutdown request has trailing bytes")
+            }
+            return 0i32
+        }
+        if tag != 1u8 {
+            fail farm_err(.Protocol, "unknown BRRC0001 request tag ${tag}")
+        }
+        let pos: u64 = 1u64
+        let bundle_path = launch_take_lp_str(body, mut pos, "bundle path")?
+        let out_scene_path = launch_take_lp_str(body, mut pos, "output scene path")?
+        if pos != body.len() {
+            fail farm_err(.Protocol, "BRRC0001 run request has ${body.len() - pos} trailing byte(s)")
+        }
+        let start_ns = std.sys.Clock.now()
+        launch_remote_write_frame(reply_fd, launch_remote_progress_body(1u8, 0u64))?
+        let elapsed_compile = (std.sys.Clock.now() - start_ns) / 1000000u64
+        launch_remote_write_frame(reply_fd, launch_remote_progress_body(2u8, elapsed_compile))?
+        let elapsed_exec = (std.sys.Clock.now() - start_ns) / 1000000u64
+        launch_remote_write_frame(reply_fd, launch_remote_progress_body(3u8, elapsed_exec))?
+        let rc = launch_rr_exec(handle, bundle_path, out_scene_path)
+        if rc != 0i32 {
+            let msg = launch_bridge_msg("remote-run child execution failed")
+            return launch_child_fail_exit(rc, msg)
+        }
+        let out = ba_bridge.take_out_bytes()
+        if out.len() < 1u64 {
+            fail farm_err(.Protocol, "remote-run child execution returned an empty response")
+        }
+        let out_tag = out[0]
+        if out_tag != 2u8 && out_tag != 3u8 {
+            fail farm_err(.Protocol, "remote-run child execution returned unknown response tag ${out_tag}")
+        }
+        let elapsed_pack = (std.sys.Clock.now() - start_ns) / 1000000u64
+        launch_remote_write_frame(reply_fd, launch_remote_progress_body(4u8, elapsed_pack))?
+        launch_remote_write_frame(reply_fd, out.view_of())?
+    }
+    0i32
+}
+
+pub fn launch_serve_remote_child(env: FarmEnv) -> i32 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ba_bridge.Bridge } {
+    let code = try {
+        launch_remote_child_serve(env)?
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let e = FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+            std.sys.Stdio.eprintln("ba-daemon: ${FarmError.format(e)}")
+            1i32
+        }
+    }
+    code
+}

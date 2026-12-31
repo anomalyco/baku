@@ -8,13 +8,13 @@
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
-const EXPORT_FORMATS: &[&str] = &["GLB", "GLTF", "USD", "ALEMBIC", "OBJ", "STL", "FBX"];
+const EXPORT_FORMATS: &[&str] = &["GLB", "GLTF", "USD", "OBJ", "STL", "PLY", "FBX"];
 
 fn format_description() -> Value {
     json!({
         "type": "string",
         "enum": EXPORT_FORMATS,
-        "description": "Exchange format; omit it and the path's extension sets it: GLB .glb (binary glTF), GLTF .gltf (separate .gltf + .bin), USD .usd/.usda/.usdc/.usdz, ALEMBIC .abc, OBJ .obj, STL .stl, FBX .fbx. A format the extension does not match is rejected."
+        "description": "Exchange format; omit it and the path's extension sets it: GLB .glb (binary glTF), GLTF .gltf (separate .gltf + .bin), USD .usd/.usda (ASCII USD), OBJ .obj, STL .stl, PLY .ply, FBX .fbx. A format the extension does not match is rejected."
     })
 }
 
@@ -347,8 +347,8 @@ Like asset.export this may be submitted as a background job: background: true re
         CommandSpec {
             name: "asset.export".into(),
             category: "asset".into(),
-            summary: "Exports objects to glTF/GLB, USD, Alembic, OBJ, STL or FBX for another tool. → session.save: a .blend.".into(),
-            description: "The path's extension sets the format; an explicit format must match it.\nExporter animation default when export_animations is omitted: on for GLB, GLTF, FBX, ALEMBIC; off for USD, OBJ. OBJ writes one file per frame.\nExporter warnings (unsupported nodes, missing images) are surfaced, not dropped.\nasset.import reads glTF and GLB. asset.load also reads .blend data-blocks.\nLike asset.import this may be submitted as a background job: background: true returns {job_id} at once and job.wait blocks for the result.".into(),
+            summary: "Exports objects to glTF/GLB, USD, OBJ, STL, PLY or FBX for another tool. → session.save: a .blend.".into(),
+            description: "The path's extension sets the format; an explicit format must match it.\nExporter animation default when export_animations is omitted: on for GLB, GLTF, FBX; off for USD, OBJ. OBJ writes one file per frame.\nExporter warnings (unsupported nodes, missing images) are surfaced, not dropped.\nasset.import reads glTF and GLB. asset.load also reads .blend data-blocks.\nLike asset.import this may be submitted as a background job: background: true returns {job_id} at once and job.wait blocks for the result.".into(),
             side_effects: "Writes or overwrites the destination file plus sidecars (.bin, textures directory, .mtl). glTF is written in a hidden .ba-export-<stem>-<hex> directory beside it and moved into place; a crash while a multi-file .gltf moves in can leave that directory, whose .ba-previous holds the replaced files under their names to move back.".into(),
             cost_hint: "Grows with geometry, animation length and format.".into(),
             params_schema: json!({
@@ -357,7 +357,7 @@ Like asset.export this may be submitted as a background job: background: true re
                     "path": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Destination file path; missing parent directories are created. Its extension sets the format: .glb, .gltf, .usd, .usda, .usdc, .usdz, .abc, .obj, .stl or .fbx."
+                        "description": "Destination file path; missing parent directories are created. Its extension sets the format: .glb, .gltf, .usd, .usda, .obj, .stl, .ply or .fbx."
                     },
                     "format": format_description(),
                     "gltf_compression": {
@@ -379,7 +379,7 @@ Like asset.export this may be submitted as a background job: background: true re
                     "apply_modifiers": {
                         "type": "boolean",
                         "default": true,
-                        "description": "Write modifier results instead of the base meshes, for GLTF, FBX, OBJ and STL. Set false to keep glTF and FBX shape keys; USD and Alembic always write them and reject false."
+                        "description": "Write modifier results instead of the base meshes, for GLTF, FBX, OBJ and STL. Set false to keep glTF and FBX shape keys; USD always writes them and rejects false."
                     },
                     "export_animations": {
                         "type": "boolean",
@@ -460,12 +460,12 @@ Like asset.export this may be submitted as a background job: background: true re
                     note: "Export one animated character as binary glTF".into()
                 },
                 CommandExample {
-                    params: json!({"path": "/tmp/export/walk.abc", "selected_only": true, "frame_start": 1, "frame_end": 24}),
-                    note: "Export the selection's first 24 frames as Alembic".into()
+                    params: json!({"path": "/tmp/export/prop.ply", "format": "PLY", "selected_only": true}),
+                    note: "Export the selection as PLY".into()
                 },
                 CommandExample {
-                    params: json!({"path": "/tmp/export/set.usdc", "objects": ["Floor", "Wall"]}),
-                    note: "Export two objects as USD".into()
+                    params: json!({"path": "/tmp/export/set.usda", "objects": ["Floor", "Wall"]}),
+                    note: "Export two objects as ASCII USD".into()
                 }
             ],
             mutating: false,

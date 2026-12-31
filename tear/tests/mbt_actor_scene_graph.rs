@@ -31,7 +31,7 @@ library = "baku_tear_probe"
 const PROBE_PKG: &str = r#"Package {
     name: "baku_tear_probe"
     version: "1.0.0"
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     ffi: Ffi { symbols: ["@indirect", "ba_ext_*", "bprobe_*"] }
 }
 "#;
@@ -663,7 +663,7 @@ fn find_blood_0026() -> Option<PathBuf> {
         let version = blood_version(&path);
         assert!(
             version >= (0, 0, 26),
-            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.26",
+            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.28",
             path.display(),
             version.0,
             version.1,
@@ -688,7 +688,7 @@ fn probe_extension() -> &'static Path {
     static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
     DIR.get_or_init(|| {
         let blood = find_blood_0026().expect(
-            "pure-Blood extension probe requires blood >= 0.0.26 (set BLOOD_BIN or put blood on PATH)",
+            "pure-Blood extension probe requires blood >= 0.0.28 (set BLOOD_BIN or put blood on PATH)",
         );
         let dir = tempfile::tempdir().unwrap();
         let package = dir.path().join("baku_tear_probe");

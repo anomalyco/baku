@@ -36,16 +36,16 @@ detect_blood_bin() {
         printf '%s\n' "$BLOOD_BIN"
         return 0
     fi
-    if [ "$OS" = "Linux" ] && [ -x "/home/kmdr/.local/share/blood-0.0.26/blood" ]; then
-        printf '%s\n' "/home/kmdr/.local/share/blood-0.0.26/blood"
+    if [ "$OS" = "Linux" ] && [ -x "/home/kmdr/.local/share/blood-0.0.28/blood" ]; then
+        printf '%s\n' "/home/kmdr/.local/share/blood-0.0.28/blood"
         return 0
     fi
-    if [ "$OS" = "Darwin" ] && [ -x "/Users/kmdr/.local/share/blood-0.0.26/blood" ]; then
-        printf '%s\n' "/Users/kmdr/.local/share/blood-0.0.26/blood"
+    if [ "$OS" = "Darwin" ] && [ -x "/Users/kmdr/.local/share/blood-0.0.28/blood" ]; then
+        printf '%s\n' "/Users/kmdr/.local/share/blood-0.0.28/blood"
         return 0
     fi
-    if [ -n "${HOME:-}" ] && [ -x "$HOME/.local/share/blood-0.0.26/blood" ]; then
-        printf '%s\n' "$HOME/.local/share/blood-0.0.26/blood"
+    if [ -n "${HOME:-}" ] && [ -x "$HOME/.local/share/blood-0.0.28/blood" ]; then
+        printf '%s\n' "$HOME/.local/share/blood-0.0.28/blood"
         return 0
     fi
     command -v blood 2>/dev/null || true
@@ -435,7 +435,6 @@ for sym in \
     ba_eng_proto \
     ba_eng_runtime \
     ba_eng_render_worker \
-    ba_farm_run \
     ba_cli_dispatch
 do
     if has_exported_sym "$BLOOD_LIB" "$sym"; then

@@ -651,8 +651,10 @@ fn snapshot(
             device,
         );
     }
-    let snap = with(&SCENES, scene, |d| {
-        d.export_snapshot_configured(
+    let preview = crate::active_preview_preset();
+    let use_warm = preview.is_none() && !worker::has_live_hook();
+    let (snap, warm) = with(&SCENES, scene, |d| {
+        let snap = d.export_snapshot_configured(
             frame,
             [cfg.width, cfg.height, cfg.samples],
             interval,
@@ -660,16 +662,37 @@ fn snapshot(
                 collect_triangles(&*g, triangles, sign);
                 Ok(())
             },
-        )
+        )?;
+        Ok((snap, if use_warm { d.warm.0.take() } else { None }))
     })?;
-    if let Some(preset) = crate::active_preview_preset() {
+    if let Some(preset) = preview {
         let dev = crate::parse_preview_device(device)?;
         let out = crate::render_preview_snapshot(
             &snap, preset, cfg.width, cfg.height, dev, false, false,
         )?;
         return crate::preview_output_to_rgba(out);
     }
-    worker::render_snapshot(snap, cfg.width, cfg.height, cfg.samples, device)
+    if !use_warm {
+        return worker::render_snapshot(snap, cfg.width, cfg.height, cfg.samples, device);
+    }
+    // Match ba_scene_render_ex: standalone scenes use their persistent warm
+    // Cycles worker so visual_diff_scenes measures the same frames s.render wrote.
+    let mut warm = warm.unwrap_or_else(worker::WarmCycles::new);
+    let rendered = warm.render(
+        std::sync::Arc::new(snap),
+        cfg.width,
+        cfg.height,
+        cfg.samples,
+        device,
+        false,
+    );
+    let _ = with(&SCENES, scene, |d| {
+        d.warm.0 = Some(warm);
+        Ok(())
+    });
+    let frame = rendered?;
+    image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba8)
+        .ok_or_else(|| engine("malformed RGBA8 framebuffer from warm Cycles worker"))
 }
 
 /// # Safety

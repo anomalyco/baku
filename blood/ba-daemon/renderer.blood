@@ -163,7 +163,7 @@ priv fn rend_pid_running(pid: i64) -> bool needs { Os } {
 
 /// Poll `waitpid_nb` until `pid` exits (or errors) or `grace_ns` elapses.
 /// Returns true if reaped (no longer running).
-priv fn rend_wait_reap(pid: i64, grace_ns: u64) -> bool needs { Os } {
+priv fn rend_wait_reap(pid: i64, grace_ns: u64) -> bool needs { Os, std.sys.Clock } {
     if pid <= 0i64 {
         return true
     }
@@ -178,7 +178,7 @@ priv fn rend_wait_reap(pid: i64, grace_ns: u64) -> bool needs { Os } {
         if now >= start && (now - start) >= grace_ns {
             return false
         }
-        Os.sleep_ms(REND_REAP_POLL_MS)
+        os_sleep_ms(REND_REAP_POLL_MS)
     }
 }
 
@@ -224,7 +224,7 @@ priv fn rend_record_unreaped(h: RendHandles, pid: i64) needs { Os } {
 }
 
 /// Immediately `SIGKILL`, reap, and close `fd`. Returns true if reaped.
-priv fn rend_kill_and_reap(pid: i64, fd: i32) -> bool needs { Os } {
+priv fn rend_kill_and_reap(pid: i64, fd: i32) -> bool needs { Os, std.sys.Clock } {
     if fd >= 0i32 {
         let _ = Os.shutdown_fd(fd, OS_SHUT_RDWR)
     }
@@ -244,7 +244,7 @@ priv fn rend_kill_and_reap(pid: i64, fd: i32) -> bool needs { Os } {
 /// Graceful shutdown matching `Lane::drop`: shutdown socket, wait up to
 /// `REAP_GRACE` (4s) polling every 5ms, then `SIGTERM`, then `SIGKILL`, reap, close.
 /// Returns true if reaped.
-priv fn rend_graceful_stop(pid: i64, fd: i32) -> bool needs { Os } {
+priv fn rend_graceful_stop(pid: i64, fd: i32) -> bool needs { Os, std.sys.Clock } {
     if fd >= 0i32 {
         let _ = Os.shutdown_fd(fd, OS_SHUT_RDWR)
     }
@@ -264,13 +264,13 @@ priv fn rend_graceful_stop(pid: i64, fd: i32) -> bool needs { Os } {
     reaped
 }
 
-priv fn rend_kill_and_reap_tracked(h: RendHandles, pid: i64, fd: i32) needs { Os } {
+priv fn rend_kill_and_reap_tracked(h: RendHandles, pid: i64, fd: i32) needs { Os, std.sys.Clock } {
     if !rend_kill_and_reap(pid, fd) {
         rend_record_unreaped(h, pid)
     }
 }
 
-priv fn rend_graceful_stop_tracked(h: RendHandles, pid: i64, fd: i32) needs { Os } {
+priv fn rend_graceful_stop_tracked(h: RendHandles, pid: i64, fd: i32) needs { Os, std.sys.Clock } {
     if !rend_graceful_stop(pid, fd) {
         rend_record_unreaped(h, pid)
     }
@@ -389,7 +389,7 @@ priv fn rend_write_frame(fd: i32, frame: [u8], timeout_ms: i32) -> bool needs { 
     n == frame.len().to_i64()
 }
 
-priv fn rend_handle_call(h: RendHandles, input: [u8]) -> i32 needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+priv fn rend_handle_call(h: RendHandles, input: [u8]) -> i32 needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     let r = BinReader.new(input)
     let .Some(mode) = r.read_u8() else {
         rend_set_err("empty render_cb call payload")
@@ -611,7 +611,7 @@ priv fn rend_handle_call(h: RendHandles, input: [u8]) -> i32 needs { Os, ba_brid
     -1
 }
 
-priv fn rend_tick_inner(h: RendHandles, idle_frame: [u8]) -> i32 needs { Os } {
+priv fn rend_tick_inner(h: RendHandles, idle_frame: [u8]) -> i32 needs { Os, std.sys.Clock } {
     Os.mutex_lock(h.mtx)
     let st = rend_load_state(h)
     rend_poll_unreaped(mut st)
@@ -651,7 +651,7 @@ priv fn rend_tick_inner(h: RendHandles, idle_frame: [u8]) -> i32 needs { Os } {
 
 // --- Public API (frozen in `/tmp/ba-daemon-modules-api.md` section 3) ---
 
-pub fn renderer_init(opts: DaemonOptions) needs { Os } {
+pub fn renderer_init(opts: DaemonOptions) needs { Os, std.sys.Clock } {
     if Os.global_get(GSLOT_RENDERER_HANDLE) != 0u64 {
         renderer_free()
     }
@@ -690,7 +690,7 @@ pub fn renderer_init(opts: DaemonOptions) needs { Os } {
     Os.global_set(GSLOT_RENDERER_HANDLE, root)
 }
 
-pub fn renderer_on_cb(ctx_id: u64, op: u32) -> i32 needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+pub fn renderer_on_cb(ctx_id: u64, op: u32) -> i32 needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     let _ = ctx_id
     if op == REND_CB_NOOP {
         return 0
@@ -727,7 +727,7 @@ pub fn renderer_on_cb(ctx_id: u64, op: u32) -> i32 needs { Os, ba_bridge.Bridge,
     -1
 }
 
-pub fn renderer_tick() needs { Os, std.sys.Stdio } {
+pub fn renderer_tick() needs { Os, std.sys.Stdio, std.sys.Clock } {
     let .Some(h) = rend_load_handles() else {
         return
     }
@@ -735,7 +735,7 @@ pub fn renderer_tick() needs { Os, std.sys.Stdio } {
     let _ = rend_tick_inner(h, empty)
 }
 
-pub fn renderer_shutdown() needs { Os, std.sys.Stdio } {
+pub fn renderer_shutdown() needs { Os, std.sys.Stdio, std.sys.Clock } {
     let .Some(h) = rend_load_handles() else {
         return
     }
@@ -750,7 +750,7 @@ pub fn renderer_shutdown() needs { Os, std.sys.Stdio } {
     }
 }
 
-pub fn renderer_free() needs { Os } {
+pub fn renderer_free() needs { Os, std.sys.Clock } {
     let root = Os.global_get(GSLOT_RENDERER_HANDLE)
     if root == 0u64 {
         return

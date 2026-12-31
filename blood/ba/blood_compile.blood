@@ -1,6 +1,6 @@
 namespace ba_cli
 
-// Direct (zero-BaHostApi, zero-hotload_shim.c) Blood 0.0.26 script compiler and
+// Direct (zero-BaHostApi, zero-hotload_shim.c) Blood 0.0.28 script compiler and
 // BLAKE3 artifact cache.
 //
 // Compiles `.blood` scripts (`pub fn run(s: baku.Scene) ...`) into C-ABI shared
@@ -9,13 +9,13 @@ namespace ba_cli
 // Warm cache hits verify the `.verified-blood` stamp and return with zero
 // subprocess spawns.
 
-pub const EXPECTED_BLOOD_VERSION: str = "0.0.26"
+pub const EXPECTED_BLOOD_VERSION: str = "0.0.28"
 pub const BLOOD_CACHE_SUBDIR: str = "blood-cache"
 pub const BLOOD_COMPILE_CACHE_SUBDIR: str = "blood-compile-cache"
 
 pub const MISSING_EXT_FIX_HINT: str = "Install the missing extension into ~/.local/share/baku/extensions/ or <project>/.baku/extensions/, or set BA_EXTENSIONS_DIR to its directory. Run `ba guide --list` to inspect installed extensions (or `ba farm ext add <id> --source <path|url>` for farm workers)."
 
-/// Produce a concise, actionable `fix_hint` for a Blood 0.0.26 compile diagnostic.
+/// Produce a concise, actionable `fix_hint` for a Blood 0.0.28 compile diagnostic.
 pub fn blood_compile_fix_hint(diagnostics: str) -> str {
     let lower = std.text.ascii_lower_str(diagnostics)
     if lower.contains("is not installed") && lower.contains("extension") {
@@ -67,7 +67,7 @@ pub fn blood_compile_fix_hint(diagnostics: str) -> str {
     {
         return "Type mismatch: Blood requires explicit numeric suffixes (`0u32`, `1.0`) and conversions (`.to_f32()`, `.to_u32()`) with no implicit int/float coercion. See `ba guide blood` or the `blood` skill."
     }
-    "Fix the Blood compile error at the reported line and column; run `ba guide blood` or consult the `blood` skill for Blood 0.0.26 syntax and SDK signatures."
+    "Fix the Blood compile error at the reported line and column; run `ba guide blood` or consult the `blood` skill for Blood 0.0.28 syntax and SDK signatures."
 }
 pub const DIRECT_WS_SUBDIR: str = "ws-direct"
 pub const DIRECT_LOCK_NAME: str = "compiler-direct.lock"
@@ -128,7 +128,7 @@ pub fn direct_baku_package_manifest() -> str {
     s.push("            \"ba_light_*\", \"ba_anim_*\", \"ba_material_*\", \"ba_collection_*\",\n")
     s.push("            \"ba_image_*\", \"ba_texture_*\", \"ba_camera_*\", \"ba_spatial_*\", \"ba_visual_diff*\",\n")
     s.push("            \"ba_ext_*\", \"ba_actor_*\", \"ba_curves_*\", \"ba_armature_*\", \"ba_cloth_*\", \"ba_hair_*\",\n")
-    s.push("            \"ba_last_error\", \"ba_set_last_error\", \"ba_bytes_free\", \"ba_farm_*\",\n")
+    s.push("            \"ba_last_error\", \"ba_set_last_error\", \"ba_bytes_free\",\n")
     s.push("            \"ba_geonodes_eval\", \"ba_anim_eval_frame\", \"ba_fluid_create\", \"ba_snow_*\", \"ba_garment_*\", \"ba_links_*\",\n")
     s.push("            \"ba_fluid_step_ns\", \"ba_fluid_read_mask\", \"ba_fluid_free\",\n")
     s.push("            \"ba_render_bsg1\", \"ba_render_bsg1_with_options\"\n")
@@ -1562,6 +1562,10 @@ fn compile_under_lock(
         .None => lib_dir.clone(),
     }
     let env_kv = Vec.new<str>()
+    // A caller's BLOOD_DB is bound to a single workspace path; clear it so
+    // ws-direct keeps its own store under BLOOD_CACHE_DIR and never collides
+    // with daemon-staged workspaces or the caller's project store.
+    ba_bridge.push_kv(mut env_kv, "BLOOD_DB", "")
     ba_bridge.push_kv(mut env_kv, "LIBRARY_PATH", lib_path_val)
     if env_nonempty("BLOOD_CACHE_DIR") is .None {
         let compile_cache_dir = std.path.join(runtime_root, BLOOD_COMPILE_CACHE_SUBDIR)

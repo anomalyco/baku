@@ -10,18 +10,24 @@ fn ba_exe() -> std::path::PathBuf {
     if let Some(p) = std::env::var_os("BA_NATIVE_CLI") {
         return p.into();
     }
-    if let Some(p) = option_env!("CARGO_BIN_EXE_ba") {
-        return p.into();
-    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let exe = format!("ba{}", std::env::consts::EXE_SUFFIX);
-    for sub in ["target/debug", "target/release"] {
-        let cand = root.join(sub).join(&exe);
+    let mut dirs = Vec::new();
+    if let Some(dir) = std::env::var_os("BA_TEAR_BIN_DIR").filter(|v| !v.is_empty()) {
+        dirs.push(std::path::PathBuf::from(dir));
+    }
+    if let Some(td) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+        dirs.push(std::path::PathBuf::from(td).join("blood-host/bin"));
+    }
+    dirs.push(root.join("target/blood-host/bin"));
+    dirs.push(root.join("dist/blood-host/bin"));
+    for dir in dirs {
+        let cand = dir.join(&exe);
         if cand.is_file() {
             return cand;
         }
     }
-    exe.into()
+    panic!("could not locate pure-Blood ba (set BA_TEAR_BIN_DIR or run tools/build-blood-host.sh)");
 }
 
 fn cli(dir: &Path) -> Command {

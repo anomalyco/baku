@@ -1,0 +1,1594 @@
+namespace ba_farm
+
+// `ba-daemon --farm-admin` command surface and broker administration client.
+// All broker traffic is packed BFC1 framing over the owner-only admin socket;
+// the legacy JSON outputs (invite, policy, config) stay exact on disk/stdout.
+
+pub struct AdminEnv {
+    pub runtime_root: str,
+    pub state_dir: str,
+    pub trust_base: str,
+    pub config_file: str,
+    pub exe: str,
+    pub home_keys: Vec<EnvKv>,
+}
+
+pub struct AdminContext {
+    pub env: AdminEnv,
+    pub role: Role,
+    pub output: str,
+}
+
+// Admin request/response tag table shared with daemon_entry.blood.
+priv const admin_TAG_WHO: u8 = 1u8
+priv const admin_TAG_TICKET: u8 = 2u8
+priv const admin_TAG_INVITATION: u8 = 3u8
+priv const admin_TAG_STATE: u8 = 4u8
+priv const admin_TAG_PERMIT: u8 = 5u8
+priv const admin_TAG_CLOUD_PROVIDERS: u8 = 6u8
+priv const admin_TAG_OK: u8 = 7u8
+
+priv const admin_MAX_FRAME: u64 = 1048576u64
+priv const admin_BCB_HEADER_LEN: u64 = 10u64
+priv const admin_BCB_VERSION: u8 = 1u8
+priv const admin_BCB_TAG_SELECTION: u8 = 2u8
+priv const admin_BCB_TAG_CATALOG: u8 = 101u8
+priv const admin_BCB_MAGIC: [u8; 4] = b"BCB1"
+
+priv fn admin_err(kind: FarmErrKind, msg: str, where_at: str, fix: str) -> FarmError {
+    farm_err_at(kind, msg, where_at, fix)
+}
+
+priv fn admin_fos(e: FosError, what: str) -> FarmError {
+    admin_err(.Io, e.msg, what, "check the path, ownership and permissions")
+}
+
+priv fn admin_io(what: str, msg: str) -> FarmError {
+    admin_err(.Io, "${what}: ${msg}", what, "check the file path and permissions")
+}
+
+priv fn admin_fd_write_all(fd: i32, data: [u8]) -> () needs { FarmOs } fails { FarmError } {
+    let pos: u64 = 0u64
+    while pos < data.len() {
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_write(fd, data[pos..data.len()], -1i32, mut n)
+        if rc != 0i32 || n == 0u64 {
+            let e = FosError.from_rc("write descriptor", rc)
+            fail admin_fos(e, "write descriptor")
+        }
+        pos = pos + n
+    }
+}
+
+priv fn admin_fd_read_once(fd: i32, mut buf: [u8], timeout_ms: i32) -> u64
+    needs { FarmOs } fails { FarmError } {
+    let n: u64 = 0u64
+    let rc = FarmOs.fd_read(fd, mut buf, timeout_ms, mut n)
+    if rc == 0i32 {
+        return n
+    }
+    let e = FosError.from_rc("read descriptor", rc)
+    fail admin_fos(e, "read descriptor")
+}
+
+priv fn admin_stdout_raw(data: [u8]) -> () needs { std.sys.Stdio } fails { FarmError } {
+    try {
+        std.sys.Stdio.write_out(data)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail admin_err(.Io, "cannot deliver administration output", "stdout", "keep the output pipe or terminal open")
+        }
+    }
+}
+
+priv fn admin_stdout_line(s: str) -> () needs { std.sys.Stdio } fails { FarmError } {
+    let b = std.bytes.of_str("${s}\n")
+    admin_stdout_raw(b.view_of())?
+}
+
+priv fn admin_eprintln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn admin_fd_eprintln(s: str) needs { FarmOs } {
+    let b = std.bytes.of_str("${s}\n")
+    let _ = try { admin_fd_write_all(2i32, b.view_of())? } catch { FarmError { .. } => {} }
+}
+
+priv fn admin_is_lower_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn admin_cloud_id(id: str) -> bool {
+    if id.len() != 32u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if !admin_is_lower_hex(std.text.byte(id, i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn admin_worker_hex_ok(id: str) -> bool {
+    if id.len() != 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if !admin_is_lower_hex(std.text.byte(id, i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn admin_session_ok(session: str) -> bool {
+    if session.len() == 0u64 || session.len() > 64u64 {
+        return false
+    }
+    let first = std.text.byte(session, 0u64)
+    let first_ok = (first >= 48u8 && first <= 57u8)
+        || (first >= 65u8 && first <= 90u8)
+        || (first >= 97u8 && first <= 122u8)
+    if !first_ok {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < session.len() {
+        let b = std.text.byte(session, i)
+        let alpha = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+        let punct = b == 46u8 || b == 95u8 || b == 45u8
+        if !alpha && !punct {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn admin_parse_id16(id: str) -> Id16 fails { FarmError } {
+    if !admin_cloud_id(id) {
+        fail admin_err(.Invalid, "invalid invitation ID", "invitation ID", "pass 32 lowercase hexadecimal characters")
+    }
+    let raw = try { hex_decode_16(id)? } catch { CodecError { message } => { fail admin_err(.Invalid, message, "invitation ID", "pass 32 lowercase hexadecimal characters") } }
+    Id16 { raw }
+}
+
+priv fn admin_parse_hash32(id: str, label: str) -> Hash32 fails { FarmError } {
+    if !admin_worker_hex_ok(id) {
+        fail admin_err(.Invalid, "invalid ${label}", label, "pass 64 lowercase hexadecimal characters")
+    }
+    let raw = try { hex_decode_32(id)? } catch { CodecError { message } => { fail admin_err(.Invalid, message, label, "pass 64 lowercase hexadecimal characters") } }
+    Hash32 { raw }
+}
+
+priv fn admin_hash32_zero_tail(h: Hash32) -> bool {
+    let i: u64 = 16u64
+    while i < 32u64 {
+        if h.raw[i] != 0u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn admin_hash32_display(h: Hash32) -> str {
+    if admin_hash32_zero_tail(h) {
+        let first: [u8; 16] = [0u8; 16]
+        let i: u64 = 0u64
+        while i < 16u64 {
+            first[i] = h.raw[i]
+            i = i + 1u64
+        }
+        return hex_encode_16(first)
+    }
+    hex_encode_32(h.raw)
+}
+
+priv fn admin_role_has(base: str, role: Role) -> bool needs { FarmOs } fails { FarmError } {
+    let dir = trust_role_dir(base, role)?
+    let found = try { trust_peek_role(dir)? } catch { FarmError { .. } => .None }
+    found is .Some(r) && r == role
+}
+
+priv fn admin_trust_paths(env: AdminEnv, dir: str) -> TrustPaths {
+    let farm_state = "${env.state_dir}/farm"
+    let names = trust_names_new(farm_state, env.runtime_root, env.trust_base, env.config_file)
+    TrustPaths {
+        runtime_root: env.runtime_root.clone(),
+        state_parent: env.state_dir.clone(),
+        farm_state_dir: farm_state.clone(),
+        trust_base: env.trust_base.clone(),
+        config_file: env.config_file.clone(),
+        trust_dir: dir.clone(),
+        names_dir: trust_names_dir(names),
+        names_scope: trust_names_scope(names),
+    }
+}
+
+priv fn admin_role_socket(env: AdminEnv, role: Role) -> str needs { FarmOs } fails { FarmError } {
+    let fp = FarmPaths.new(env.runtime_root, env.state_dir, env.trust_base)
+    let dir = trust_role_dir(env.trust_base, role)?
+    if dir == env.trust_base {
+        return fp.admin_path()
+    }
+    fp.role_admin_path(role.as_str())
+}
+
+priv fn admin_role_lock(env: AdminEnv, role: Role) -> str needs { FarmOs } fails { FarmError } {
+    let fp = FarmPaths.new(env.runtime_root, env.state_dir, env.trust_base)
+    let dir = trust_role_dir(env.trust_base, role)?
+    if dir == env.trust_base {
+        return "${fp.farm_runtime}/broker.lock"
+    }
+    "${fp.farm_runtime}/${role.as_str()}-broker.lock"
+}
+
+priv fn admin_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn admin_unlock(fd: i32) needs { FarmOs } {
+    let _ = fos_unlock_close(fd)
+}
+
+priv fn admin_call_stream(env: AdminEnv, stream: IpcStream, req: IpcAdminReq) -> IpcAdminResp
+    needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let _ = env
+    let resp = ipc_admin_call_stream(stream, req)?
+    let _ = ipc_admin_decode_reply(resp.tag, resp.body.view_of())?
+    if resp.tag == 8u8 {
+        let msg = admin_reply_string(resp.body.view_of(), "broker rejected the request")?
+        fail admin_err(.Other, msg, "admin socket", "check the request arguments and broker state")
+    }
+    resp
+}
+
+priv fn admin_call_close(env: AdminEnv, stream: IpcStream, req: IpcAdminReq) -> IpcAdminResp
+    needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let resp = try {
+        admin_call_stream(env, stream, req)?
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            ipc_close(stream)
+            fail FarmError { kind, message, where_at, fix }
+        }
+    }
+    ipc_close(stream)
+    resp
+}
+
+priv fn admin_reply_string(body: [u8], what: str) -> str fails { FarmError } {
+    try {
+        let c = BinCur.new()
+        let s = c.get_le_str(body, admin_MAX_FRAME)?
+        c.finish(body)?
+        s
+    } catch {
+        CodecError { message } => { fail admin_err(.Protocol, "${what}: ${message}", "admin reply", "retry the administration command") }
+    }
+}
+
+priv fn admin_req(op: IpcAdminOp, body: Vec<u8>) -> IpcAdminReq {
+    IpcAdminReq { op: op.clone(), id: 1u32, body: body.clone() }
+}
+
+priv fn admin_connect_role(env: AdminEnv, role: Role) -> IpcStream
+    needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    ipc_admin_connect(env.runtime_root.clone(), role)?
+}
+
+pub fn admin_call(env: AdminEnv, role: Role, req: IpcAdminReq) -> IpcAdminResp
+    needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let stream = admin_connect_role(env, role)?
+    let resp = admin_call_close(env, stream, req)?
+    resp
+}
+
+pub fn admin_role_parse(raw: str) -> Role fails { FarmError } {
+    match Role.from_str(raw) {
+        .Some(r) => r,
+        .None => fail admin_err(.Invalid, "invalid farm role '${raw}'", "farm role", "use 'home' or 'worker'"),
+    }
+}
+
+priv fn admin_policy_path(env: AdminEnv) -> str {
+    "${env.trust_base}/farm-policy.json"
+}
+
+priv fn admin_policy_flags(env: AdminEnv) -> (bool, bool) needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let path = admin_policy_path(env)
+    if !admin_path_exists(path) {
+        return (false, false)
+    }
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => { fail admin_io("read farm policy", "cannot inspect farm-policy.json") } }
+    // lstat kind is checked through the stat object; a symlink is refused.
+    if st.kind is .Symlink {
+        fail admin_err(.Invalid, "invalid farm policy: farm-policy.json is a symlink", "farm-policy.json", "replace it with a regular file")
+    }
+    if st.len > 8192u64 {
+        fail admin_err(.Invalid, "invalid farm policy: farm-policy.json exceeds 8192 bytes", "farm-policy.json", "shrink the policy file")
+    }
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { fail admin_io("read farm policy", "cannot read farm-policy.json") } }
+    let doc = try { json_parse_strict(raw.view_of(), 64u64, true)? } catch { CodecError { message } => { fail admin_err(.Invalid, "invalid farm-policy.json: ${message}", "farm-policy.json", "write a valid JSON policy object") } }
+    let root = doc.root()
+    let loopback = if doc.obj_get(root, "loopback") is .Some(n) { doc.as_bool(n) ?? false } else { false }
+    let relay = if doc.obj_get(root, "relay") is .Some(n) { doc.as_bool(n) ?? false } else { false }
+    (loopback, relay)
+}
+
+priv fn admin_read_ticket() -> str needs { FarmOs } fails { FarmError } {
+    let buf = Vec.with_capacity<u8>(256u64)
+    let count: u64 = 0u64
+    while count < 8194u64 {
+        let one: [u8; 1] = [0u8; 1]
+        let n = admin_fd_read_once(0i32, mut one, -1i32)?
+        if n == 0u64 {
+            break
+        }
+        let b = one[0]
+        buf.push(b)
+        count = count + 1u64
+        if b == 10u8 {
+            break
+        }
+    }
+    let sl = buf.view_of()
+    let end: u64 = sl.len()
+    while end > 0u64 && (sl[end - 1u64] == 10u8 || sl[end - 1u64] == 13u8) {
+        end = end - 1u64
+    }
+    let text = std.text.from_utf8_lossy(sl[0u64..end])
+    if text.len() < 1u64 || text.len() > 8192u64 {
+        fail admin_err(.Invalid, "invalid ticket length", "stdin ticket", "pass one invitation ticket line of at most 8192 bytes")
+    }
+    text
+}
+
+priv fn admin_read_stdin_all() -> Vec<u8> needs { FarmOs } fails { FarmError } {
+    let out = Vec.new<u8>()
+    loop {
+        let chunk = Vec.filled(65536u64, 0u8)
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_read(0i32, mut chunk, -1i32, mut n)
+        if rc != 0i32 {
+            let e = FosError.from_rc("read stdin", rc)
+            fail admin_fos(e, "read stdin")
+        }
+        if n == 0u64 {
+            break
+        }
+        out.push_bytes(chunk.view_of()[0u64..n])
+    }
+    out
+}
+
+priv fn admin_stdout_pipe() -> bool needs { FarmOs } {
+    FarmOs.is_pipe_fd(1i32) == 1i32
+}
+
+priv fn admin_default_service_env() -> bool needs { FarmOs } {
+    let entries = try { fos_env_snapshot()? } catch { FosError { .. } => Vec.new<Vec<u8>>() }
+    for raw in entries {
+        let line = std.text.from_utf8_lossy(raw.view_of())
+        let key = admin_env_key(line)
+        if key == "BAKU_RUNTIME_DIR" || key == "BAKU_STATE_DIR" || key == "BAKU_CONFIG" || key == "XDG_CONFIG_HOME" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn admin_env_key(line: str) -> str {
+    let i: u64 = 0u64
+    while i < line.len() {
+        if std.text.byte(line, i) == 61u8 {
+            return line[0u64..i].clone()
+        }
+        i = i + 1u64
+    }
+    line.clone()
+}
+
+priv fn admin_env_is_isolated(env: AdminEnv) -> bool needs { FarmOs } {
+    let _ = env
+    !admin_default_service_env()
+}
+
+priv fn admin_env_key_name(key: str) -> bool {
+    if !std.text.starts_with(key, "BAKU_") || !std.text.ends_with(key, "_API_KEY") {
+        return false
+    }
+    if key.len() < 14u64 || key.len() > 96u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < key.len() {
+        let b = std.text.byte(key, i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn admin_scrub_env(env: AdminEnv, role: Role) -> Vec<str> needs { FarmOs } fails { FarmError } {
+    let entries = try { fos_env_snapshot()? } catch { FosError { code, errno, msg } => { fail admin_fos(FosError { code, errno, msg }, "snapshot environment") } }
+    let out = Vec.new<str>()
+    let has_bt = false
+    for raw in entries {
+        let line = std.text.from_utf8_lossy(raw.view_of())
+        let key = admin_env_key(line)
+        let drop = key == "BAKU_JOIN_TOKEN" || key == "BAKU_TOKEN" || key == "BAKU_REQUIRE_CHECKPOINT" || admin_env_key_name(key)
+        if !drop {
+            if key == "RUST_BACKTRACE" {
+                has_bt = true
+            }
+            out.push(line)
+        }
+    }
+    if !has_bt {
+        out.push("RUST_BACKTRACE=1")
+    }
+    if role == .Home {
+        for kv in env.home_keys {
+            // Remove a stale copy first so the captured credential wins.
+            let prefix = "${kv.key}="
+            let kept = Vec.new<str>()
+            for item in move out {
+                if !std.text.starts_with(item, prefix) {
+                    kept.push(item)
+                }
+            }
+            out = kept
+            out.push("${kv.key}=${kv.value}")
+        }
+    }
+    out
+}
+
+priv fn admin_child_handshake(mut child: std.sys.IoChild, caps: [u8]) -> bool
+    needs { std.sys.Process } {
+    try {
+        child.write_all(caps)?
+        child.close_stdin()
+        let buf = std.bytes.Bytes.with_capacity(1u64)
+        let n = child.read_stdout_within(mut buf, 30000000000u64)?
+        n == 1u64 && buf.view_of()[0] == 1u8
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn admin_child_consume(move child: std.sys.IoChild, detach: bool) needs { std.sys.Process } {
+    if detach {
+        let res = std.sys.IoChild.detach(move child)
+        match move res {
+            .Ok(_pid) => {},
+            .Err(e) => {
+                let std.sys.IoDetachError { child, error } = move e
+                std.sys.IoChild.abort(move child)
+            },
+        }
+    } else {
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+priv fn admin_spawn_broker(env: AdminEnv, role: Role, admin_path: str, private: str) -> IpcStream
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, FarmOs }
+    fails { FarmError } {
+    let exe = if env.exe.len() > 0u64 {
+        env.exe
+    } else {
+        try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => { fail admin_err(.Io, "cannot resolve current executable", "broker launch", "run from an installed ba-daemon") } }
+    }
+    let mode = if role == .Home { "--farm-home" } else { "--farm-worker" }
+    let env_vars = admin_scrub_env(env, role)?
+    let tag = try { rand_hex(8u64)? } catch { CodecError { .. } => { fail admin_err(.Other, "cannot generate broker diagnostic name", "broker launch", "retry the command") } }
+    let diag = "${private}/.broker-start-${tag}"
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, mode)
+    std.sys.arg(mut cmd, "--resume")
+    std.sys.arg(mut cmd, "--activate")
+    cmd.env = .Some(env_vars)
+    cmd.cwd = ""
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .File { path: diag.clone(), append: false },
+        own_group: true,
+        reset_sigpipe: false,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { .. } => { fail admin_err(.Io, "cannot start broker", "broker launch", "check the executable path and permissions") }
+    }
+    let c1 = try { rand_hash32()? } catch { CodecError { .. } => { admin_child_consume(move child, false); fail admin_err(.Other, "cannot generate broker capability", "broker launch", "retry the command") } }
+    let c2 = try { rand_hash32()? } catch { CodecError { .. } => { admin_child_consume(move child, false); fail admin_err(.Other, "cannot generate broker capability", "broker launch", "retry the command") } }
+    let caps = Vec.with_capacity<u8>(64u64)
+    caps.push_bytes(c1)
+    caps.push_bytes(c2)
+    let ready = admin_child_handshake(mut child, caps.view_of())
+    if !ready {
+        admin_child_consume(move child, false)
+        let raw = try { std.sys.Fs.read(diag.clone())? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
+        let _ = try { std.sys.Fs.remove(diag.clone())? } catch { std.sys.IoError { .. } => {} }
+        let text = std.text.from_utf8_lossy(raw.view_of()).trim().clone()
+        let detail = if text.len() > 0u64 { text } else { "broker exited before acknowledging activation" }
+        fail admin_err(.Io, "cannot start broker: ${detail}", "broker launch", "check the broker diagnostic on stderr")
+    }
+    admin_child_consume(move child, true)
+    let _ = try { std.sys.Fs.remove(diag.clone())? } catch { std.sys.IoError { .. } => {} }
+    ipc_connect(admin_path)?
+}
+
+pub fn admin_launch(env: AdminEnv, role: Role) -> IpcStream
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random }
+    fails { FarmError } {
+    let fp = FarmPaths.new(env.runtime_root, env.state_dir, env.trust_base)
+    let private = fp.farm_runtime
+    try { fos_ensure_private_dir(private)? } catch { FosError { code, errno, msg } => { fail admin_fos(FosError { code, errno, msg }, "prepare broker runtime directory") } }
+    let start_lock = "${private}/start.lock"
+    let lock_fd = try { fos_lock_file(start_lock)? } catch { FosError { code, errno, msg } => { fail admin_fos(FosError { code, errno, msg }, "lock broker startup") } }
+    defer admin_unlock(lock_fd)
+    let admin_path = admin_role_socket(env, role)?
+    let lock_path = admin_role_lock(env, role)?
+    let deadline = fos_now_ms() + 15000u64
+    let spawn_it = false
+    let existing: Option<IpcStream> = .None
+    while fos_now_ms() < deadline {
+        let connected = try { Option.Some(ipc_connect(admin_path)?) } catch { FarmError { .. } => .None }
+        if connected is .Some(s) {
+            existing = .Some(s)
+            break
+        }
+        if !admin_path_exists(lock_path) {
+            spawn_it = true
+            break
+        }
+        let locked = try { fos_try_lock_file(lock_path)? } catch { FosError { code, errno, msg } => { fail admin_fos(FosError { code, errno, msg }, "inspect broker lock") } }
+        if locked is .Some(fd) {
+            let _ = fos_unlock_close(fd)
+            spawn_it = true
+            break
+        }
+        fos_sleep_ms(50u64)
+    }
+    if existing is .Some(s) {
+        return s
+    }
+    if !spawn_it {
+        fail admin_err(.Timeout, "broker still draining", "broker launch", "wait for the previous broker to finish stopping and retry")
+    }
+    admin_spawn_broker(env, role, admin_path, private)?
+}
+
+priv fn admin_existing_roles(env: AdminEnv) -> Vec<Role> needs { FarmOs } fails { FarmError } {
+    let roles = Vec.new<Role>()
+    if admin_role_has(env.trust_base, .Home)? {
+        roles.push(.Home)
+    }
+    if admin_role_has(env.trust_base, .Worker)? {
+        roles.push(.Worker)
+    }
+    roles
+}
+
+priv fn admin_worker_identity(env: AdminEnv) -> (Hash32, bool)
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { FarmError } {
+    let fp = FarmPaths.new(env.runtime_root, env.state_dir, env.trust_base)
+    let dir = trust_role_dir(env.trust_base, .Worker)?
+    let admin_path = if dir == env.trust_base { fp.admin_path() } else { fp.role_admin_path("worker") }
+    let deadline = fos_now_ms() + 15000u64
+    while fos_now_ms() <= deadline {
+        let connected = try { Option.Some(ipc_connect(admin_path.clone())?) } catch { FarmError { .. } => .None }
+        if connected is .Some(stream) {
+            let req = admin_req(.Who, Vec.new<u8>())
+            let r = admin_call_close(env.clone(), stream, req)?
+            if r.tag != admin_TAG_WHO {
+                fail admin_err(.Protocol, "unexpected reply from worker broker", "worker broker", "restart the worker broker")
+            }
+            let (id_hex, paired) = admin_decode_who(r.body.view_of())?
+            let raw = try { hex_decode_32(id_hex)? } catch { CodecError { message } => { fail admin_err(.Protocol, message, "worker identity", "restart the worker broker") } }
+            return (Hash32 { raw }, paired)
+        }
+        let tpaths = admin_trust_paths(env.clone(), dir.clone())
+        let opened: Option<TrustStore> = try {
+            Option.Some(trust_open(dir.clone(), .Worker, tpaths)?)
+        } catch {
+            FarmError { kind, .. } => {
+                if kind is .Conflict && fos_now_ms() < deadline {
+                    fos_sleep_ms(50u64)
+                    Option.None
+                } else {
+                    fail admin_err(.Invalid, "cannot open farm trust store", "worker trust", "check the trust directory permissions and files")
+                }
+            }
+        }
+        if opened is .Some(trust) {
+            let id = trust_id(trust)
+            let paired = trust_is_paired(trust)
+            trust_close(trust)
+            return (id, paired)
+        }
+    }
+    fail admin_err(.Invalid, "cannot open farm trust store", "worker trust", "check the trust directory permissions and files")
+}
+
+priv fn admin_decode_who(body: [u8]) -> (str, bool) fails { FarmError } {
+    try {
+        let c = BinCur.new()
+        let id = c.get_le_str(body, 256u64)?
+        let paired = c.get_bool(body)?
+        c.finish(body)?
+        (id, paired)
+    } catch {
+        CodecError { message } => { fail admin_err(.Protocol, "invalid worker identity reply: ${message}", "admin reply", "restart the worker broker") }
+    }
+}
+
+pub fn admin_id(env: AdminEnv) -> str
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { FarmError } {
+    let (id, paired) = admin_worker_identity(env)?
+    let text = hex_encode_32(id.raw)
+    if paired {
+        return "${text} paired"
+    }
+    text
+}
+
+priv fn admin_http_pipe_fail(what: str) -> FarmError {
+    admin_err(.Invalid, what, "stdout", "redirect stdout to a private pipe or FIFO")
+}
+
+pub fn admin_invite(env: AdminEnv, session: str, lifetime_s: u64) -> (str, str)
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random }
+    fails { FarmError } {
+    if !admin_session_ok(session) {
+        fail admin_err(.Invalid, "invalid session ID", "session argument", "use an alphanumeric session name")
+    }
+    let (loopback, relay) = admin_policy_flags(env)?
+    if loopback == relay {
+        fail admin_err(.Invalid, "enable relay or loopback in farm-policy.json", "farm-policy.json", "set exactly one of loopback or relay to true")
+    }
+    let stream = admin_launch(env, .Home)?
+    let w = BinWriter.new()
+    w.put_le_str(session)
+    w.put_u64_le(lifetime_s)
+    w.put_bool(loopback)
+    let req = admin_req(.Invite, w.into_vec())
+    let r = admin_call_close(env, stream, req)?
+    if r.tag != admin_TAG_INVITATION {
+        fail admin_err(.Protocol, "invalid invitation reply", "admin reply", "restart the home broker")
+    }
+    admin_decode_invitation(r.body.view_of())?
+}
+
+priv fn admin_decode_invitation(body: [u8]) -> (str, str) fails { FarmError } {
+    try {
+        let c = BinCur.new()
+        let id = c.get_le_str(body, 256u64)?
+        let token = c.get_le_str(body, 4096u64)?
+        c.finish(body)?
+        (id, token)
+    } catch {
+        CodecError { message } => { fail admin_err(.Protocol, "invalid invitation reply: ${message}", "admin reply", "restart the home broker") }
+    }
+}
+
+priv fn admin_home_connect_optional(env: AdminEnv) -> Option<IpcStream>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let path = admin_role_socket(env, .Home)?
+    if !admin_path_exists(path) {
+        return .None
+    }
+    let rc = FarmOs.unix_connect(std.bytes.of_str(path), 1000i32)
+    if rc < 0i32 {
+        let errno = FarmOs.last_errno()
+        if rc == -2i32 || errno == 111i32 || errno == 61i32 || errno == 2i32 {
+            return .None
+        }
+        fail admin_err(.Io, "cannot connect to home admin socket (errno ${errno})", path, "check the runtime directory permissions")
+    }
+    let _ = FarmOs.fd_close(rc)
+    let stream = try { ipc_connect(path)? } catch { FarmError { .. } => { fail admin_err(.Io, "cannot open home admin channel", path, "check the broker is owned by this user") } }
+    .Some(stream)
+}
+
+pub fn admin_inspect(env: AdminEnv, invite_id: Id16) -> str
+    needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let connected = admin_home_connect_optional(env)?
+    if connected is .None {
+        return "gone"
+    }
+    let .Some(stream) = connected else {
+        return "gone"
+    }
+    let w = BinWriter.new()
+    w.put_le_str(hex_encode_16(invite_id.raw))
+    let req = admin_req(.Inspect, w.into_vec())
+    let r = admin_call_close(env, stream, req)?
+    if r.tag != admin_TAG_STATE {
+        fail admin_err(.Protocol, "invalid inspection reply", "admin reply", "restart the home broker")
+    }
+    let state = admin_reply_string(r.body.view_of(), "invalid inspection reply")?
+    if state == "pending" || state == "idle" || state == "busy" || state == "reconnecting" || state == "gone" {
+        return state
+    }
+    fail admin_err(.Protocol, "invalid inspection reply", "admin reply", "restart the home broker")
+}
+
+pub fn admin_health(env: AdminEnv, invite_id: Id16, status: str) -> ()
+    needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    match HealthStatus.parse(status) {
+        .Some(_h) => {},
+        .None => fail admin_err(.Invalid, "invalid health status", "health status", "use healthy, unhealthy, terminated or unknown"),
+    }
+    let connected = try { admin_home_connect_optional(env)? } catch { FarmError { .. } => .None }
+    if connected is .Some(stream) {
+        let w = BinWriter.new()
+        w.put_le_str(hex_encode_16(invite_id.raw))
+        w.put_le_str(status)
+        let req = admin_req(.Health, w.into_vec())
+        let r = admin_call_close(env, stream, req)?
+        let _ = r
+    }
+}
+
+priv fn admin_permit_ids(raw: str) -> Vec<Id16> fails { FarmError } {
+    let ids = Vec.new<Id16>()
+    let parts = std.text.split(raw, ",")
+    for part in parts {
+        if ids.len() >= MAX_PEERS || !admin_cloud_id(part) {
+            fail admin_err(.Invalid, "expected distinct full invitation IDs", "permit IDs", "pass comma-separated 32 lowercase hexadecimal invitation IDs")
+        }
+        let id = admin_parse_id16(part)?
+        let dup = false
+        for old in ids {
+            if id16_eq(old, id) {
+                dup = true
+            }
+        }
+        if dup {
+            fail admin_err(.Invalid, "expected distinct full invitation IDs", "permit IDs", "remove duplicate invitation IDs")
+        }
+        ids.push(id)
+    }
+    ids
+}
+
+pub fn admin_permit(env: AdminEnv, session: str, ids: Vec<Id16>, skip_home: bool) -> str
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { FarmError } {
+    if !admin_session_ok(session) {
+        fail admin_err(.Invalid, "invalid session ID", "session argument", "use an alphanumeric session name")
+    }
+    let stream = try { admin_connect_role(env, .Home)? } catch { FarmError { .. } => { fail admin_err(.Io, "home broker is not running", "home admin socket", "start the home broker first") } }
+    let w = BinWriter.new()
+    w.put_le_str(session)
+    w.put_u32_le(ids.len().to_u32())
+    for id in ids {
+        w.put_raw(id.raw)
+    }
+    w.put_bool(skip_home)
+    let req = admin_req(.Permit, w.into_vec())
+    let r = admin_call_close(env, stream, req)?
+    if r.tag != admin_TAG_PERMIT {
+        fail admin_err(.Protocol, "invalid permit reply", "admin reply", "restart the home broker")
+    }
+    admin_reply_string(r.body.view_of(), "invalid permit reply")?
+}
+
+pub fn admin_host(env: AdminEnv, session: str, worker: Hash32) -> Option<str>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random }
+    fails { FarmError } {
+    if !admin_session_ok(session) {
+        fail admin_err(.Invalid, "invalid session ID", "session argument", "use an alphanumeric session name")
+    }
+    let stream = admin_launch(env, .Home)?
+    let w = BinWriter.new()
+    w.put_le_str(session)
+    w.put_le_str(hex_encode_32(worker.raw))
+    let req = admin_req(.Host, w.into_vec())
+    let r = admin_call_close(env, stream, req)?
+    if r.tag == admin_TAG_OK {
+        return .None
+    }
+    if r.tag != admin_TAG_TICKET {
+        fail admin_err(.Protocol, "invalid admin reply", "admin reply", "restart the home broker")
+    }
+    let text = admin_decode_ticket(r.body.view_of())?
+    .Some(text)
+}
+
+priv fn admin_decode_ticket(body: [u8]) -> str fails { FarmError } {
+    try {
+        let c = BinCur.new()
+        let _home = c.get_le_str(body, 256u64)?
+        let _id = c.get_le_str(body, 64u64)?
+        let _expires = c.get_u64_le(body)?
+        let text = c.get_le_str(body, 16384u64)?
+        c.finish(body)?
+        text
+    } catch {
+        CodecError { message } => { fail admin_err(.Protocol, "invalid admin reply: ${message}", "admin reply", "restart the home broker") }
+    }
+}
+
+pub fn admin_unhost(env: AdminEnv, session: str, worker: Hash32) -> ()
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random }
+    fails { FarmError } {
+    if !admin_session_ok(session) {
+        fail admin_err(.Invalid, "invalid session ID", "session argument", "use an alphanumeric session name")
+    }
+    if !admin_role_has(env.trust_base, .Home)? {
+        fail admin_err(.Invalid, "this installation is not a farm home", "unhost", "run unhost on the installation that hosts the worker")
+    }
+    let stream = admin_launch(env, .Home)?
+    let w = BinWriter.new()
+    w.put_le_str(session)
+    w.put_le_str(hex_encode_32(worker.raw))
+    let req = admin_req(.Unhost, w.into_vec())
+    let r = admin_call_close(env, stream, req)?
+    if r.tag != admin_TAG_OK {
+        fail admin_err(.Protocol, "unhost failed", "unhost", "check the session and worker arguments")
+    }
+}
+
+priv fn admin_trust_revoke(mut t: TrustStore, tpaths: TrustPaths, id: Hash32) -> bool
+    needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let _ = tpaths
+    let text = admin_hash32_display(id)
+    trust_revoke_text(mut t, text)?
+}
+
+priv fn admin_purge_cache(env: AdminEnv) -> () needs { std.sys.Fs } fails { FarmError } {
+    let cache = "${env.state_dir}/farm/cache"
+    if !admin_path_exists(cache) {
+        return
+    }
+    let st = try { std.sys.Fs.lstat(cache)? } catch { std.sys.IoError { .. } => { fail admin_io("purge worker cache", "cannot inspect cache directory") } }
+    if st.kind is .Symlink {
+        fail admin_err(.Invalid, "invalid cache directory", cache, "remove the symlink and retry")
+    }
+    try { std.sys.Fs.remove_tree(cache)? } catch { std.sys.IoError { .. } => { fail admin_io("purge worker cache", "cannot remove cache directory") } }
+}
+
+priv fn admin_other_role_active(env: AdminEnv, other: Role) -> bool
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { FarmError } {
+    let lock_path = admin_role_lock(env, other)?
+    if admin_path_exists(lock_path) {
+        let locked = try { fos_try_lock_file(lock_path)? } catch { FosError { .. } => .None }
+        if locked is .Some(fd) {
+            let _ = fos_unlock_close(fd)
+        } else if locked is .None {
+            // A held lock means the other broker is live.
+            return true
+        }
+    }
+    let dir = trust_role_dir(env.trust_base, other)?
+    let role_seen = try { trust_peek_role(dir)? } catch { FarmError { .. } => .None }
+    if role_seen is .Some(r) && r == other {
+        let tpaths = admin_trust_paths(env, dir)
+        let opened = try { Option.Some(trust_open(dir, other, tpaths)?) } catch { FarmError { .. } => .None }
+        if opened is .Some(t) {
+            let live = trust_is_active(t)
+            trust_close(t)
+            return live
+        }
+    }
+    false
+}
+
+priv fn admin_json_clone(mut w: JsonWriter, doc: JsonDoc, node: u32) {
+    match doc.kind(node) {
+        .Null => w.null(),
+        .Bool => {
+            let v = doc.as_bool(node) ?? false
+            w.bool(v)
+        }
+        .Int => {
+            let v = doc.as_i64(node) ?? 0i64
+            w.i64(v)
+        }
+        .Uint => {
+            let v = doc.as_u64(node) ?? 0u64
+            w.u64(v)
+        }
+        .Float => {
+            let v = doc.as_f64(node) ?? 0.0f64
+            w.f64(v)
+        }
+        .Str => {
+            let v = doc.as_str(node) ?? ""
+            w.str(v)
+        }
+        .Arr => {
+            w.begin_arr()
+            let n = doc.arr_len(node)
+            let i: u64 = 0u64
+            while i < n {
+                if doc.arr_at(node, i) is .Some(c) {
+                    admin_json_clone(mut w, doc, c)
+                }
+                i = i + 1u64
+            }
+            w.end_arr()
+        }
+        .Obj => {
+            w.begin_obj()
+            let n = doc.obj_len(node)
+            let i: u64 = 0u64
+            while i < n {
+                if doc.obj_key_at(node, i) is .Some(k) && doc.obj_val_at(node, i) is .Some(v) {
+                    w.key(k)
+                    admin_json_clone(mut w, doc, v)
+                }
+                i = i + 1u64
+            }
+            w.end_obj()
+        }
+    }
+}
+
+priv fn admin_config_set_farm(env: AdminEnv, on: bool) -> ()
+    needs { std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let path = env.config_file
+    let doc_opt: Option<JsonDoc> = if admin_path_exists(path) {
+        let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { fail admin_io("write Baku configuration", "cannot read config.json") } }
+        let doc = try { json_parse_strict(raw.view_of(), 64u64, true)? } catch { CodecError { message } => { fail admin_err(.Permanent, "invalid Baku configuration: ${message}", path, "repair config.json") } }
+        .Some(doc)
+    } else {
+        .None
+    }
+    let w = JsonWriter.new()
+    w.begin_obj()
+    if doc_opt is .Some(doc) {
+        let root = doc.root()
+        let n = doc.obj_len(root)
+        let i: u64 = 0u64
+        while i < n {
+            if doc.obj_key_at(root, i) is .Some(k) && doc.obj_val_at(root, i) is .Some(v) {
+                if k != "farm" {
+                    w.key(k)
+                    admin_json_clone(mut w, doc, v)
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    w.field_bool("farm", on)
+    w.end_obj()
+    let text = w.finish()
+    let bytes = std.bytes.of_str(text)
+    try { std.sys.Fs.write_atomic(path, bytes.view_of())? } catch { std.sys.IoError { .. } => { fail admin_io("write Baku configuration", "cannot update config.json") } }
+}
+
+priv fn admin_disable_if_idle(env: AdminEnv, self_role: Role) -> ()
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { FarmError } {
+    let other = if self_role == .Home { Role.Worker } else { Role.Home }
+    if !admin_other_role_active(env, other)? {
+        admin_config_set_farm(env, false)?
+    }
+}
+
+pub fn admin_service_install(exe: str, role: Role) -> ()
+    needs { ba_bridge.Bridge } fails { FarmError } {
+    let w = BinWriter.new()
+    w.put_u8(1u8)
+    w.put_le_str(exe)
+    w.put_le_str(role.as_str())
+    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SERVICE_OP, w.into_vec().view_of())
+    if rc != 0i32 {
+        let msg = ba_bridge.take_err_str()
+        let detail = if msg.len() > 0u64 { msg } else { "login service install failed" }
+        fail admin_err(.Io, detail, "login service", "check the login service manager permissions")
+    }
+}
+
+pub fn admin_service_uninstall(role: Role) -> ()
+    needs { ba_bridge.Bridge } fails { FarmError } {
+    let w = BinWriter.new()
+    w.put_u8(2u8)
+    w.put_le_str(role.as_str())
+    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SERVICE_OP, w.into_vec().view_of())
+    if rc != 0i32 {
+        let msg = ba_bridge.take_err_str()
+        let detail = if msg.len() > 0u64 { msg } else { "login service uninstall failed" }
+        fail admin_err(.Io, detail, "login service", "check the login service manager permissions")
+    }
+}
+
+pub fn admin_service_status(role: Role) -> bool
+    needs { ba_bridge.Bridge } fails { FarmError } {
+    let w = BinWriter.new()
+    w.put_u8(3u8)
+    w.put_le_str(role.as_str())
+    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SERVICE_OP, w.into_vec().view_of())
+    if rc != 0i32 {
+        return false
+    }
+    let out = ba_bridge.take_out_bytes()
+    out.len() >= 1u64 && out[0] == 1u8
+}
+
+pub fn admin_service_provision_allowed(env: AdminEnv, role: Role) -> bool
+    needs { FarmOs, std.sys.Fs, ba_bridge.Bridge } fails { FarmError } {
+    let _ = role
+    if admin_env_is_isolated(env) {
+        return false
+    }
+    env.exe.len() > 0u64
+}
+
+pub fn admin_service_maybe_provision(env: AdminEnv, role: Role) -> ()
+    needs { FarmOs, std.sys.Fs, ba_bridge.Bridge } fails { FarmError } {
+    let allowed = try { admin_service_provision_allowed(env, role)? } catch { FarmError { .. } => false }
+    if !allowed {
+        return
+    }
+    try {
+        admin_service_install(env.exe, role)?
+    } catch {
+        FarmError { message, .. } => {
+            admin_fd_eprintln("worker is running; automatic login resume unavailable: ${message}")
+        }
+    }
+}
+
+pub fn admin_cloud_providers(env: AdminEnv) -> CBProviderCatalog
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random }
+    fails { FarmError } {
+    if !admin_role_has(env.trust_base, .Worker)? {
+        fail admin_err(.Invalid, "this machine is not a paired LAN worker; run `ba worker join` first", "cloud-providers", "pair this machine with a Home broker")
+    }
+    let stream = admin_launch(env, .Worker)?
+    let req = admin_req(.CloudProviders, Vec.new<u8>())
+    let r = admin_call_close(env, stream, req)?
+    if r.tag != admin_TAG_CLOUD_PROVIDERS {
+        fail admin_err(.Protocol, "invalid cloud-providers reply", "admin reply", "restart the worker broker")
+    }
+    admin_catalog_decode(r.body.view_of())?
+}
+
+pub fn admin_cloud_forward_prepare(env: AdminEnv, sel: CloudSelection) -> str
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random }
+    fails { FarmError } {
+    if !admin_role_has(env.trust_base, .Worker)? {
+        fail admin_err(.Invalid, "this machine is not a paired LAN worker; run `ba worker join` first", "cloud-forward-prepare", "pair this machine with a Home broker")
+    }
+    let raw = admin_sel_encode(sel)
+    let stream = admin_launch(env, .Worker)?
+    let req = admin_req(.CloudForwardPrepare, raw)
+    let r = admin_call_close(env, stream, req)?
+    if r.tag != admin_TAG_PERMIT {
+        fail admin_err(.Protocol, "invalid cloud-forward-prepare reply", "admin reply", "restart the worker broker")
+    }
+    admin_reply_string(r.body.view_of(), "invalid cloud-forward-prepare reply")?
+}
+
+priv fn admin_revoke_after_stdout(env: AdminEnv, id: str) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock } {
+    let connected = try { admin_home_connect_optional(env)? } catch { FarmError { .. } => .None }
+    if connected is .Some(stream) {
+        let w = BinWriter.new()
+        w.put_le_str(id)
+        let req = admin_req(.Revoke, w.into_vec())
+        let _ = try { admin_call_stream(env, stream, req)? } catch { FarmError { .. } => IpcAdminResp { id: 0u32, tag: 0u8, body: Vec.new<u8>() } }
+        ipc_close(stream)
+    }
+}
+
+pub fn admin_revoke(env: AdminEnv, id: Hash32) -> ()
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, ba_bridge.Bridge }
+    fails { FarmError } {
+    let roles = admin_existing_roles(env)?
+    if roles.len() == 0u64 {
+        fail admin_err(.NotFound, "no farm trust store found on this installation", "revoke", "pair or host a worker first")
+    }
+    let id_text = admin_hash32_display(id)
+    let revoked_any = false
+    let last_err = ""
+    let has_last = false
+    for role in roles {
+        let sock = admin_role_socket(env, role)?
+        let connected = try { Option.Some(ipc_connect(sock)?) } catch { FarmError { .. } => .None }
+        let role_inactive = false
+        if connected is .Some(stream) {
+            let w = BinWriter.new()
+            w.put_le_str(id_text)
+            let req = admin_req(.Revoke, w.into_vec())
+            let r = try { admin_call_close(env, stream, req)? } catch { FarmError { message, .. } => { last_err = message; has_last = true; IpcAdminResp { id: 0u32, tag: 0u8, body: Vec.new<u8>() } } }
+            if r.tag == admin_TAG_OK {
+                revoked_any = true
+                role_inactive = !admin_path_exists(sock)
+            } else if r.tag != 0u8 {
+                last_err = "revocation failed"
+                has_last = true
+            }
+        } else {
+            let dir = trust_role_dir(env.trust_base, role)?
+            let tpaths = admin_trust_paths(env, dir)
+            let opened = try { Option.Some(trust_open(dir, role, tpaths)?) } catch { FarmError { message, .. } => { last_err = message; has_last = true; .None } }
+            if opened is .Some(t0) {
+                let t = if role == .Home {
+                    try { trust_with_names(mut t0, tpaths)? } catch { FarmError { message, .. } => { last_err = message; has_last = true; t0 } }
+                } else {
+                    t0
+                }
+                let removed = try { admin_trust_revoke(mut t, tpaths, id)? } catch { FarmError { message, .. } => { last_err = message; has_last = true; false } }
+                if removed {
+                    revoked_any = true
+                    if !trust_is_active(t) {
+                        role_inactive = true
+                        admin_disable_if_idle(env, role)?
+                        if role == .Worker {
+                            admin_purge_cache(env)?
+                        }
+                    }
+                }
+                trust_close(t)
+            }
+        }
+        if role_inactive {
+            let allowed = try { admin_service_provision_allowed(env, role)? } catch { FarmError { .. } => false }
+            if allowed {
+                let _ = try { admin_service_uninstall(role)? } catch { FarmError { .. } => {} }
+            }
+        }
+    }
+    if !revoked_any {
+        let msg = if has_last { last_err } else { "unknown worker, home or invitation '${id_text}'" }
+        fail admin_err(.NotFound, msg, "revoke", "pass a known worker or invitation ID")
+    }
+}
+
+pub fn admin_sel_decode(bytes: [u8]) -> CloudSelection fails { FarmError } {
+    if bytes.len() < admin_BCB_HEADER_LEN {
+        fail admin_err(.Protocol, "truncated BCB1 selection header", "cloud selection", "pass a BCB1 CloudSelection frame")
+    }
+    if !bytes_starts_with(bytes, admin_BCB_MAGIC) {
+        fail admin_err(.Protocol, "invalid BCB1 frame magic", "cloud selection", "pass a BCB1 CloudSelection frame")
+    }
+    if bytes[4u64] != admin_BCB_VERSION {
+        fail admin_err(.Protocol, "unsupported BCB1 version ${bytes[4u64]}", "cloud selection", "use BCB1 version 1")
+    }
+    if bytes[5u64] != admin_BCB_TAG_SELECTION {
+        fail admin_err(.Protocol, "unexpected BCB1 selection tag ${bytes[5u64]}", "cloud selection", "pass a BCB1 selection frame")
+    }
+    let len = std.bytes.load_u32_le(bytes, 6u64).to_u64()
+    if bytes.len() - admin_BCB_HEADER_LEN != len {
+        fail admin_err(.Protocol, "BCB1 selection length mismatch", "cloud selection", "pass an exact BCB1 selection frame")
+    }
+    let body = bytes[admin_BCB_HEADER_LEN..bytes.len()]
+    try {
+        let c = BinCur.new()
+        let provider = c.get_le_str(body, 1024u64)?
+        let preset = c.get_le_str(body, 1024u64)?
+        let count = c.get_u32_le(body)?
+        let image = admin_cur_opt_str(mut c, body)?
+        let keep_warm_s = admin_cur_opt_u64(mut c, body)?
+        let max_usd_micro = admin_cur_opt_u64(mut c, body)?
+        let cloud_only = c.get_bool(body)?
+        let sel_region = admin_cur_opt_str(mut c, body)?
+        let volume_id = admin_cur_opt_str(mut c, body)?
+        let volume_mount = admin_cur_opt_str(mut c, body)?
+        c.finish(body)?
+        CloudSelection {
+            provider,
+            preset,
+            count,
+            image,
+            keep_warm_s,
+            max_usd_micro,
+            cloud_only,
+            r#region: sel_region,
+            volume_id,
+            volume_mount,
+        }
+    } catch {
+        CodecError { message } => { fail admin_err(.Protocol, "invalid cloud selection: ${message}", "cloud selection", "pass a valid BCB1 CloudSelection frame") }
+    }
+}
+
+priv fn admin_cur_opt_str(mut c: BinCur, body: [u8]) -> Option<str> fails { CodecError } {
+    let flag = c.get_u8(body)?
+    if flag == 0u8 {
+        return .None
+    }
+    if flag != 1u8 {
+        fail CodecError { message: "invalid BCB1 option flag ${flag}" }
+    }
+    .Some(c.get_le_str(body, 1024u64)?)
+}
+
+priv fn admin_cur_opt_u64(mut c: BinCur, body: [u8]) -> Option<u64> fails { CodecError } {
+    let flag = c.get_u8(body)?
+    if flag == 0u8 {
+        return .None
+    }
+    if flag != 1u8 {
+        fail CodecError { message: "invalid BCB1 option flag ${flag}" }
+    }
+    .Some(c.get_u64_le(body)?)
+}
+
+priv fn admin_opt_str_write(mut w: BinWriter, v: Option<str>) {
+    if v is .Some(s) {
+        w.put_u8(1u8)
+        w.put_le_str(s)
+    } else {
+        w.put_u8(0u8)
+    }
+}
+
+priv fn admin_opt_u64_write(mut w: BinWriter, v: Option<u64>) {
+    if v is .Some(n) {
+        w.put_u8(1u8)
+        w.put_u64_le(n)
+    } else {
+        w.put_u8(0u8)
+    }
+}
+
+pub fn admin_sel_encode(sel: CloudSelection) -> Vec<u8> {
+    let body = BinWriter.new()
+    body.put_le_str(sel.provider)
+    body.put_le_str(sel.preset)
+    body.put_u32_le(sel.count)
+    admin_opt_str_write(mut body, sel.image)
+    admin_opt_u64_write(mut body, sel.keep_warm_s)
+    admin_opt_u64_write(mut body, sel.max_usd_micro)
+    body.put_bool(sel.cloud_only)
+    admin_opt_str_write(mut body, sel.r#region)
+    admin_opt_str_write(mut body, sel.volume_id)
+    admin_opt_str_write(mut body, sel.volume_mount)
+    let b = body.into_vec()
+    let out = BinWriter.new()
+    out.put_raw(admin_BCB_MAGIC)
+    out.put_u8(admin_BCB_VERSION)
+    out.put_u8(admin_BCB_TAG_SELECTION)
+    out.put_u32_le(b.len().to_u32())
+    out.put_raw(b.view_of())
+    out.into_vec()
+}
+
+pub fn admin_catalog_decode(bytes: [u8]) -> CBProviderCatalog fails { FarmError } {
+    if bytes.len() < admin_BCB_HEADER_LEN {
+        fail admin_err(.Protocol, "truncated BCB1 catalog header", "cloud catalog", "restart the worker broker")
+    }
+    if !bytes_starts_with(bytes, admin_BCB_MAGIC) || bytes[4u64] != admin_BCB_VERSION || bytes[5u64] != admin_BCB_TAG_CATALOG {
+        fail admin_err(.Protocol, "invalid BCB1 catalog frame", "cloud catalog", "restart the worker broker")
+    }
+    let len = std.bytes.load_u32_le(bytes, 6u64).to_u64()
+    if bytes.len() - admin_BCB_HEADER_LEN != len {
+        fail admin_err(.Protocol, "BCB1 catalog length mismatch", "cloud catalog", "restart the worker broker")
+    }
+    let body = bytes[admin_BCB_HEADER_LEN..bytes.len()]
+    try {
+        let c = BinCur.new()
+        let home_raw = c.get_arr32(body)?
+        let home_id = Hash32 { raw: home_raw }
+        let count = c.get_u32_le(body)?.to_u64()
+        let providers = Vec.with_capacity<CBProviderSummary>(count)
+        let i: u64 = 0u64
+        while i < count {
+            let name = c.get_le_str(body, 1024u64)?
+            let image = c.get_le_str(body, 4096u64)?
+            let ready = c.get_bool(body)?
+            let pc = c.get_u32_le(body)?.to_u64()
+            let presets = Vec.with_capacity<RegPreset>(pc)
+            let j: u64 = 0u64
+            while j < pc {
+                let pname = c.get_le_str(body, 1024u64)?
+                let _gpu = c.get_le_str(body, 256u64)?
+                let vram = c.get_u32_le(body)?
+                let _disk = c.get_u32_le(body)?
+                let _region = c.get_le_str(body, 256u64)?
+                let _cloud = c.get_le_str(body, 256u64)?
+                let hourly = c.get_u64_le(body)?
+                let _has_volume = c.get_bool(body)?
+                presets.push(RegPreset { name: pname, vram_gb: vram, hourly_micro: hourly })
+                j = j + 1u64
+            }
+            let max_instances = c.get_u32_le(body)?
+            let max_hourly = c.get_u64_le(body)?
+            let max_total = c.get_u64_le(body)?
+            let idle_shutdown = c.get_u64_le(body)?
+            let max_lifetime = c.get_u64_le(body)?
+            let _active_pods = c.get_u32_le(body)?
+            let _retiring_pods = c.get_u32_le(body)?
+            let _active_hourly = c.get_u64_le(body)?
+            let _spent = c.get_u64_le(body)?
+            let _reserved = c.get_u64_le(body)?
+            let _remaining_total = c.get_u64_le(body)?
+            let _remaining_hourly = c.get_u64_le(body)?
+            providers.push(CBProviderSummary {
+                name,
+                ready,
+                image,
+                presets,
+                limits: RegLimits {
+                    max_instances,
+                    max_usd_per_hour_micro: max_hourly,
+                    max_total_usd_micro: max_total,
+                    idle_shutdown_s: idle_shutdown,
+                    max_lifetime_s: max_lifetime,
+                },
+            })
+            i = i + 1u64
+        }
+        c.finish(body)?
+        CBProviderCatalog { home_id, providers }
+    } catch {
+        CodecError { message } => { fail admin_err(.Protocol, "invalid cloud catalog: ${message}", "cloud catalog", "restart the worker broker") }
+    }
+}
+
+pub fn admin_catalog_encode(cat: CBProviderCatalog) -> Vec<u8> {
+    let body = BinWriter.new()
+    body.put_raw(cat.home_id.raw)
+    body.put_u32_le(cat.providers.len().to_u32())
+    for p in cat.providers {
+        body.put_le_str(p.name)
+        body.put_le_str(p.image)
+        body.put_bool(p.ready)
+        body.put_u32_le(p.presets.len().to_u32())
+        for pr in p.presets {
+            body.put_le_str(pr.name)
+            body.put_le_str("")
+            body.put_u32_le(pr.vram_gb)
+            body.put_u32_le(0u32)
+            body.put_le_str("")
+            body.put_le_str("")
+            body.put_u64_le(pr.hourly_micro)
+            body.put_bool(false)
+        }
+        body.put_u32_le(p.limits.max_instances)
+        body.put_u64_le(p.limits.max_usd_per_hour_micro)
+        body.put_u64_le(p.limits.max_total_usd_micro)
+        body.put_u64_le(p.limits.idle_shutdown_s)
+        body.put_u64_le(p.limits.max_lifetime_s)
+        body.put_u32_le(0u32)
+        body.put_u32_le(0u32)
+        body.put_u64_le(0u64)
+        body.put_u64_le(0u64)
+        body.put_u64_le(0u64)
+        body.put_u64_le(0u64)
+        body.put_u64_le(0u64)
+    }
+    let b = body.into_vec()
+    let out = BinWriter.new()
+    out.put_raw(admin_BCB_MAGIC)
+    out.put_u8(admin_BCB_VERSION)
+    out.put_u8(admin_BCB_TAG_CATALOG)
+    out.put_u32_le(b.len().to_u32())
+    out.put_raw(b.view_of())
+    out.into_vec()
+}
+
+priv fn admin_decode_worker_ticket_error(e: FarmError, ticket: str) -> FarmError {
+    let needle = ticket.trim()
+    let msg = if needle.len() > 0u64 {
+        std.text.replace(e.message, needle, "<redacted>")
+    } else {
+        e.message
+    }
+    farm_err_at(e.kind, msg, e.where_at, e.fix)
+}
+
+priv fn admin_revoke_string(env: AdminEnv, raw: str) -> Hash32 fails { FarmError } {
+    if admin_worker_hex_ok(raw) {
+        let r = try { hex_decode_32(raw)? } catch { CodecError { message } => { fail admin_err(.Invalid, message, "revoke ID", "pass 64 or 32 lowercase hexadecimal characters") } }
+        return Hash32 { raw: r }
+    }
+    if admin_cloud_id(raw) {
+        let r16 = try { hex_decode_16(raw)? } catch { CodecError { message } => { fail admin_err(.Invalid, message, "revoke ID", "pass 64 or 32 lowercase hexadecimal characters") } }
+        let out: [u8; 32] = [0u8; 32]
+        let i: u64 = 0u64
+        while i < 16u64 {
+            out[i] = r16[i]
+            i = i + 1u64
+        }
+        return Hash32 { raw: out }
+    }
+    fail admin_err(.Invalid, "invalid worker or invitation ID", "revoke ID", "pass 64 or 32 lowercase hexadecimal characters")
+}
+
+priv fn admin_do_invite(env: AdminEnv, session: str, lifetime_s: u64) -> () needs { FarmOs, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } fails { FarmError } {
+    if !admin_stdout_pipe() {
+        fail admin_http_pipe_fail("a cloud invitation needs a private stdout pipe")
+    }
+    let (id, token) = admin_invite(env, session, lifetime_s)?
+    let w = JsonWriter.new()
+    w.begin_obj()
+    w.field_str("id", id)
+    w.field_str("token", token)
+    w.end_obj()
+    let line = "${w.finish()}\n"
+    let b = std.bytes.of_str(line)
+    let ok = try {
+        admin_stdout_raw(b.view_of())?
+        true
+    } catch {
+        FarmError { .. } => false
+    }
+    if !ok {
+        admin_revoke_after_stdout(env, id)
+        fail admin_err(.Io, "cannot deliver cloud invitation", "stdout", "keep the private invitation pipe open")
+    }
+}
+
+priv fn admin_has_worker_role(env: AdminEnv) -> bool needs { FarmOs } {
+    let has = try { admin_role_has(env.trust_base, .Worker)? } catch { FarmError { .. } => false }
+    has
+}
+
+priv fn admin_do_join(env: AdminEnv) -> () needs { FarmOs, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, ba_bridge.Bridge } fails { FarmError } {
+    let ticket = admin_read_ticket()?
+    let (worker_id, _paired) = admin_worker_identity(env)?
+    let pairing = try { invite_parse(ticket, worker_id)? } catch { FarmError { kind, message, where_at, fix } => { fail admin_decode_worker_ticket_error(FarmError { kind, message, where_at, fix }, ticket) } }
+    let home_hex = hex_encode_32(pairing.addr.id.raw)
+    admin_eprintln("home ${home_hex} (compare on your trusted channel)")
+    let stream = admin_launch(env, .Worker)?
+    let w = BinWriter.new()
+    w.put_le_str(ticket)
+    let req = admin_req(.Join, w.into_vec())
+    let r = admin_call_close(env, stream, req)?
+    if r.tag != admin_TAG_OK {
+        fail admin_err(.Protocol, "pairing failed", "join", "check the invitation ticket and the worker broker")
+    }
+    admin_service_maybe_provision(env, .Worker)?
+}
+
+priv fn admin_do_resume(env: AdminEnv) -> () needs { FarmOs, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { FarmError } {
+    let stream = admin_launch(env, .Worker)?
+    let req = admin_req(.Resume, Vec.new<u8>())
+    let r = admin_call_close(env, stream, req)?
+    if r.tag != admin_TAG_OK {
+        fail admin_err(.Protocol, "resume failed", "resume", "pair the worker before resuming")
+    }
+}
+
+priv fn admin_dispatch(args: Vec<str>, env: AdminEnv) -> () needs { FarmOs, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, ba_bridge.Bridge } fails { FarmError } {
+    if args.len() == 1u64 && args[0] == "id" {
+        let id = admin_id(env)?
+        admin_stdout_line(id)?
+        return
+    }
+    if args.len() == 3u64 && args[0] == "invite" {
+        let session = args[1]
+        let secs = admin_parse_u64_arg(args[2], "invalid invitation lifetime")?
+        admin_do_invite(env, session, secs)?
+        return
+    }
+    if args.len() == 2u64 && args[0] == "inspect" {
+        let id = admin_parse_id16(args[1])?
+        let state = admin_inspect(env, id)?
+        admin_stdout_line(state)?
+        return
+    }
+    if args.len() == 3u64 && args[0] == "health" {
+        let id = admin_parse_id16(args[1])?
+        if HealthStatus.parse(args[2]) is .None {
+            fail admin_err(.Invalid, "invalid health status", "health status", "use healthy, unhealthy, terminated or unknown")
+        }
+        admin_health(env, id, args[2])?
+        return
+    }
+    if args.len() >= 3u64 && args[0] == "permit" {
+        let tail_ok = args.len() == 3u64 || (args.len() == 4u64 && args[3] == "--cloud-only")
+        if tail_ok {
+            if !admin_stdout_pipe() {
+                fail admin_http_pipe_fail("a render permit needs a private stdout pipe")
+            }
+            if !admin_session_ok(args[1]) {
+                fail admin_err(.Invalid, "invalid session ID", "session argument", "use an alphanumeric session name")
+            }
+            let ids = admin_permit_ids(args[2])?
+            let skip = args.len() == 4u64
+            let op = admin_permit(env, args[1], ids, skip)?
+            if !admin_cloud_id(op) {
+                fail admin_err(.Protocol, "invalid render permit", "admin reply", "restart the home broker")
+            }
+            admin_stdout_line(op)?
+            return
+        }
+    }
+    if args.len() == 3u64 && args[0] == "host" {
+        if !admin_session_ok(args[1]) {
+            fail admin_err(.Invalid, "invalid session ID", "session argument", "use an alphanumeric session name")
+        }
+        let worker = admin_parse_hash32(args[2], "invalid worker ID")?
+        let ticket = admin_host(env, args[1], worker)?
+        if ticket is .Some(text) {
+            let parsed = try { invite_decode_lan(text)? } catch { FarmError { .. } => { fail admin_err(.Protocol, "invalid host ticket reply", "admin reply", "restart the home broker") } }
+            let home_hex = hex_encode_32(parsed.home.id.raw)
+            let invite_hex = hex_encode_16(parsed.id.raw)
+            admin_eprintln("home ${home_hex}")
+            admin_eprintln("invite ${invite_hex} expires at ${parsed.expires_at} (Unix seconds)")
+            admin_stdout_line(text)?
+        } else {
+            admin_eprintln("session authorized for ${hex_encode_32(worker.raw)}")
+        }
+        admin_service_maybe_provision(env, .Home)?
+        return
+    }
+    if args.len() == 3u64 && args[0] == "unhost" {
+        if !admin_session_ok(args[1]) {
+            fail admin_err(.Invalid, "invalid session ID", "session argument", "use an alphanumeric session name")
+        }
+        let worker = admin_parse_hash32(args[2], "invalid worker ID")?
+        if !admin_role_has(env.trust_base, .Home)? {
+            fail admin_err(.Invalid, "this installation is not a farm home", "unhost", "run unhost on the installation that hosts the worker")
+        }
+        admin_unhost(env, args[1], worker)?
+        return
+    }
+    if args.len() == 1u64 && args[0] == "join" {
+        admin_do_join(env)?
+        return
+    }
+    if args.len() == 1u64 && args[0] == "cloud-providers" {
+        if !admin_stdout_pipe() {
+            fail admin_http_pipe_fail("cloud-providers needs a private stdout pipe")
+        }
+        if !admin_has_worker_role(env) {
+            fail admin_err(.Invalid, "this machine is not a paired LAN worker; run `ba worker join` first", "cloud-providers", "pair this machine with a Home broker")
+        }
+        let cat = admin_cloud_providers(env)?
+        let raw = admin_catalog_encode(cat)
+        admin_stdout_raw(raw)?
+        return
+    }
+    if args.len() == 1u64 && args[0] == "cloud-forward-prepare" {
+        if !admin_stdout_pipe() {
+            fail admin_http_pipe_fail("cloud-forward-prepare needs a private stdout pipe")
+        }
+        if !admin_has_worker_role(env) {
+            fail admin_err(.Invalid, "this machine is not a paired LAN worker; run `ba worker join` first", "cloud-forward-prepare", "pair this machine with a Home broker")
+        }
+        let raw = admin_read_stdin_all()?
+        let sel = admin_sel_decode(raw.view_of())?
+        let op = admin_cloud_forward_prepare(env, sel)?
+        if !admin_cloud_id(op) {
+            fail admin_err(.Protocol, "invalid cloud-forward permit", "admin reply", "restart the worker broker")
+        }
+        admin_stdout_line(op)?
+        return
+    }
+    if args.len() == 1u64 && args[0] == "resume" {
+        admin_do_resume(env)?
+        return
+    }
+    if args.len() == 2u64 && args[0] == "revoke" {
+        let id = admin_revoke_string(env, args[1])?
+        admin_revoke(env, id)?
+        return
+    }
+    fail admin_err(.Invalid, "invalid worker administration request", "farm-admin", "pass id, invite, inspect, health, permit, host, unhost, join, cloud-providers, cloud-forward-prepare, resume or revoke")
+}
+
+priv fn admin_parse_u64_arg(raw: str, msg: str) -> u64 fails { FarmError } {
+    match parse_u64_strict(raw) {
+        .Some(v) => v,
+        .None => fail admin_err(.Invalid, msg, "seconds argument", "pass a non-negative integer number of seconds"),
+    }
+}
+
+pub fn admin_run(args: Vec<str>, env: AdminEnv) -> i32
+    needs { FarmOs, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, ba_bridge.Bridge }
+    fails { FarmError } {
+    admin_dispatch(args, env)?
+    0i32
+}

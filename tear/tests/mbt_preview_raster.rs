@@ -163,7 +163,7 @@ fn find_blood_bin() -> Option<PathBuf> {
         return Some(pb);
     }
     if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let cand = PathBuf::from(home).join(".local/share/blood-0.0.26/blood");
+        let cand = PathBuf::from(home).join(".local/share/blood-0.0.28/blood");
         if cand.is_file() {
             return Some(cand);
         }
@@ -188,12 +188,27 @@ struct BloodHost {
 impl BloodHost {
     fn locate(test_id: &str) -> Option<Self> {
         let root = repo_root();
-        let ba = env_path("BLOOD_BA", root.join("dist/blood-host/bin/ba"));
-        let daemon = env_path("BLOOD_DAEMON", root.join("dist/blood-host/bin/ba-daemon"));
-        let lib = env_path(
-            "BLOOD_LIB",
-            root.join(format!("dist/blood-host/lib/libba_ffi.{LIB_EXT}")),
-        );
+        let bin_dir = std::env::var_os("BA_TEAR_BIN_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                let mut dirs = Vec::new();
+                if let Some(td) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+                    dirs.push(PathBuf::from(td).join("blood-host/bin"));
+                }
+                dirs.push(root.join("target/blood-host/bin"));
+                dirs.push(root.join("dist/blood-host/bin"));
+                dirs.into_iter()
+                    .find(|d| d.join(format!("ba{}", env::consts::EXE_SUFFIX)).is_file())
+            })
+            .unwrap_or_else(|| root.join("dist/blood-host/bin"));
+        let lib_dir = bin_dir
+            .parent()
+            .map(|p| p.join("lib"))
+            .unwrap_or_else(|| root.join("dist/blood-host/lib"));
+        let ba = env_path("BLOOD_BA", bin_dir.join("ba"));
+        let daemon = env_path("BLOOD_DAEMON", bin_dir.join("ba-daemon"));
+        let lib = env_path("BLOOD_LIB", lib_dir.join(format!("libba_ffi.{LIB_EXT}")));
         let mut missing = Vec::new();
         if !ba.is_file() {
             missing.push(format!("BLOOD_BA={}", ba.display()));

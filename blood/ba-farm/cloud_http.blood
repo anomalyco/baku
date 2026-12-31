@@ -1,0 +1,1570 @@
+namespace ba_farm
+
+// Strict single-hop provider HTTP/1.1 over IPv4/IPv6 sockets and TLS.
+// Enforces public-HTTPS-only origins, DNS answer pinning, response/header bounds,
+// strict framing, zero redirects and credential-free diagnostics.
+
+pub struct HttpHeader {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct HttpRequest {
+    pub method: str,
+    pub url: str,
+    pub headers: Vec<HttpHeader>,
+    pub body: Vec<u8>,
+    pub timeout_ms: u64,
+}
+
+pub struct HttpResp {
+    pub status: u16,
+    pub headers: Vec<HttpHeader>,
+    pub body: Vec<u8>,
+}
+
+pub struct HttpUrl {
+    pub scheme: str,
+    pub host: str,
+    pub port: u16,
+    pub path: str,
+}
+
+pub const http_MAX_REQUEST: u64 = 262144u64
+pub const http_MAX_RESPONSE: u64 = 4194304u64
+pub const http_MAX_HEADER_BYTES: u64 = 32768u64
+pub const http_MAX_RESPONSE_RAW: u64 = 8781824u64
+pub const http_MAX_PATH: u64 = 8192u64
+pub const http_CONNECT_TIMEOUT_MS: u64 = 10000u64
+pub const http_STEP_TIMEOUT_MS: u64 = 10000u64
+pub const http_TOTAL_TIMEOUT_MS: u64 = 30000u64
+pub const http_RESOLVE_TIMEOUT_MS: u64 = 5000u64
+pub const http_MOCK_DUMMY_KEY: str = "baku-mock-key"
+
+priv fn http_fail(kind: FarmErrKind, msg: str) -> FarmError {
+    farm_err(kind, msg)
+}
+
+priv fn http_reserved_tld(tld: str) -> bool {
+    let lower = std.text.ascii_lower_str(tld.clone())
+    lower == "alt" || lower == "arpa" || lower == "corp" || lower == "example"
+        || lower == "home" || lower == "internal" || lower == "intranet"
+        || lower == "invalid" || lower == "lan" || lower == "local"
+        || lower == "localdomain" || lower == "localhost" || lower == "onion"
+        || lower == "private" || lower == "test"
+}
+
+priv fn http_valid_hostname_label(s: str) -> bool {
+    let n = s.len()
+    if n < 1u64 || n > 63u64 {
+        return false
+    }
+    if s.byte(0) == '-' || s.byte(n - 1u64) == '-' {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        let alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !alpha && b != '-' {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+// Exact validate_origin grammar: https://HOST or https://HOST:443, no IP literals,
+// no userinfo, no reserved TLDs, no trailing dot, ASCII labels only.
+priv fn http_origin_grammar_valid(origin: str) -> bool {
+    if !origin.starts_with("https://") {
+        return false
+    }
+    let authority = origin[8u64..origin.len()].clone()
+    if authority.len() == 0u64 {
+        return false
+    }
+    let host = if authority.ends_with(":443") && authority.len() >= 4u64 {
+        authority[0u64..authority.len() - 4u64].clone()
+    } else {
+        authority.clone()
+    }
+    if host.len() == 0u64 || host.len() > 253u64 {
+        return false
+    }
+    let labels = std.text.split(host.clone(), ".")
+    if labels.len() < 2u64 {
+        return false
+    }
+    for label in labels {
+        if !http_valid_hostname_label(label) {
+            return false
+        }
+    }
+    let last_dot: i64 = -1i64
+    let i: u64 = 0u64
+    let scan = host.clone()
+    while i < scan.len() {
+        if scan.byte(i) == '.' {
+            last_dot = i.to_i64()
+        }
+        i = i + 1u64
+    }
+    if last_dot < 0i64 {
+        return false
+    }
+    let dot = last_dot.to_u64()
+    if dot == 0u64 || dot + 1u64 >= host.len() {
+        return false
+    }
+    let tld = host[dot + 1u64..host.len()].clone()
+    let tld_lower = std.text.ascii_lower_str(tld.clone())
+    if tld_lower.len() < 2u64 {
+        return false
+    }
+    let tld_alpha = true
+    let ti: u64 = 0u64
+    while ti < tld_lower.len() {
+        let b = tld_lower.byte(ti)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) {
+            tld_alpha = false
+            break
+        }
+        ti = ti + 1u64
+    }
+    let tld_ok = tld_lower.starts_with("xn--") || tld_alpha
+    if !tld_ok || http_reserved_tld(tld_lower) {
+        return false
+    }
+    true
+}
+
+pub fn http_origin_valid(origin: str) -> bool {
+    if !http_origin_grammar_valid(origin.clone()) {
+        return false
+    }
+    let authority = origin[8u64..origin.len()].clone()
+    let host = if authority.ends_with(":443") && authority.len() >= 4u64 {
+        authority[0u64..authority.len() - 4u64].clone()
+    } else {
+        authority.clone()
+    }
+    !http_host_is_example(host)
+}
+
+priv fn http_host_is_example(host: str) -> bool {
+    let lower = std.text.ascii_lower_str(host.clone())
+    let labels = std.text.split(lower, ".")
+    if labels.len() < 2u64 {
+        return false
+    }
+    let tld = labels[labels.len() - 1u64]
+    let second = labels[labels.len() - 2u64]
+    second == "example" && (tld == "com" || tld == "net" || tld == "org")
+}
+
+priv fn http_hex_digit(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i32() + 10i32 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i32() + 10i32 }
+    -1i32
+}
+
+priv fn http_find_byte(s: str, needle: u8, from: u64) -> i64 {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == needle {
+            return i.to_i64()
+        }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+priv fn http_find_bytes(data: [u8], needle: u8, from: u64) -> i64 {
+    let i = from
+    while i < data.len() {
+        if data[i] == needle {
+            return i.to_i64()
+        }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+pub fn http_valid_path(path: str) -> bool {
+    let n = path.len()
+    if n == 0u64 || n > http_MAX_PATH || path.byte(0) != '/' {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b = path.byte(i)
+        let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        let special = b == '/' || b == '.' || b == '_' || b == '-' || b == '%' || b == '?' || b == '=' || b == '&'
+        if !alnum && !special {
+            return false
+        }
+        if b == '%' {
+            if i + 2u64 >= n {
+                return false
+            }
+            let hi = http_hex_digit(path.byte(i + 1u64))
+            let lo = http_hex_digit(path.byte(i + 2u64))
+            if hi < 0i32 || lo < 0i32 {
+                return false
+            }
+            let val = (hi * 16i32 + lo).to_u64()
+            if val < 0x20u64 || val == 0x7fu64 {
+                return false
+            }
+        }
+        i = i + 1u64
+    }
+    let qpos = http_find_byte(path, '?', 0u64)
+    let route = if qpos >= 0i64 { path[0u64..qpos.to_u64()].clone() } else { path.clone() }
+    let low = std.text.ascii_lower_str(route.clone())
+    if low.contains("//") || low.contains("%2f") || low.contains("%5c")
+        || low.contains("%3f") || low.contains("%23") || low.contains("%25") {
+        return false
+    }
+    let normalized = low.replace("%2e", ".")
+    for seg in std.text.split(normalized, "/") {
+        if seg == "." || seg == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn http_url_parse_grammar(url: str) -> HttpUrl fails { FarmError } {
+    if !url.starts_with("https://") {
+        fail http_fail(.Invalid, "expected a public HTTPS provider origin on port 443")
+    }
+    let rest = url[8u64..url.len()].clone()
+    let slash = http_find_byte(rest.clone(), '/', 0u64)
+    let authority = if slash >= 0i64 { rest[0u64..slash.to_u64()].clone() } else { rest.clone() }
+    let path = if slash >= 0i64 {
+        let p = rest[slash.to_u64()..rest.len()].clone()
+        if p.len() == 0u64 { "/" } else { p }
+    } else {
+        "/"
+    }
+    let origin = "https://${authority}"
+    if !http_origin_grammar_valid(origin) {
+        fail http_fail(.Invalid, "expected a public HTTPS provider origin on port 443")
+    }
+    let host = if authority.ends_with(":443") && authority.len() >= 4u64 {
+        authority[0u64..authority.len() - 4u64].clone()
+    } else {
+        authority.clone()
+    }
+    if !http_valid_path(path) {
+        fail http_fail(.Invalid, "invalid provider request path")
+    }
+    HttpUrl { scheme: "https", host: host.clone(), port: 443u16, path: path.clone() }
+}
+
+pub fn http_url_parse(url: str) -> HttpUrl fails { FarmError } {
+    let u = http_url_parse_grammar(url)?
+    if http_host_is_example(u.host.clone()) {
+        fail http_fail(.Invalid, "expected a public HTTPS provider origin on port 443")
+    }
+    u
+}
+
+priv fn http_host_header(url: HttpUrl) -> str {
+    if url.port == 443u16 {
+        url.host.clone()
+    } else {
+        "${url.host}:${url.port.to_u64()}"
+    }
+}
+
+priv fn http_header_valid_name(name: str) -> bool {
+    if name.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\''
+            || b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_'
+            || b == '`' || b == '|' || b == '~'
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn http_header_valid_value(value: str) -> bool {
+    let i: u64 = 0u64
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == 9u8 {
+            i = i + 1u64
+            continue
+        }
+        if b < 0x20u8 || b == 0x7fu8 || b > 0x7eu8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn http_list_has_header(headers: Vec<HttpHeader>, lower_name: str) -> bool {
+    for h in headers {
+        if std.text.ascii_lower_str(h.name) == lower_name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn http_req_auth_key(req: HttpRequest) -> Option<str> {
+    let auth_seen = false
+    let auth_key: Option<str> = .None
+    let xkey: Option<str> = .None
+    for h in req.headers {
+        let lower = std.text.ascii_lower_str(h.name.clone())
+        if lower == "authorization" {
+            auth_seen = true
+            if h.value.starts_with("Bearer ") && h.value.len() >= 7u64 {
+                auth_key = .Some(h.value[7u64..h.value.len()].clone())
+            }
+        } else if lower == "x-api-key" {
+            xkey = .Some(h.value.clone())
+        }
+    }
+    if auth_seen {
+        return auth_key
+    }
+    xkey
+}
+
+priv fn http_title_header(name: str) -> str {
+    let out = ""
+    let upper_next = true
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b = name.byte(i)
+        if b == '-' {
+            out.push_byte('-')
+            upper_next = true
+        } else if upper_next {
+            if b >= 'a' && b <= 'z' {
+                out.push_byte(b - 32u8)
+            } else {
+                out.push_byte(b)
+            }
+            upper_next = false
+        } else {
+            if b >= 'A' && b <= 'Z' {
+                out.push_byte(b + 32u8)
+            } else {
+                out.push_byte(b)
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn http_build_request(req: HttpRequest, url: HttpUrl, host_header: str) -> Vec<u8> fails { FarmError } {
+    let method = req.method.clone()
+    let valid_method = method == "POST" || ((method == "GET" || method == "DELETE") && req.body.len() == 0u64)
+    if !valid_method {
+        fail http_fail(.Invalid, "invalid provider request method")
+    }
+    if req.body.len() > http_MAX_REQUEST {
+        fail http_fail(.Invalid, "provider request too large")
+    }
+    for h in req.headers {
+        if !http_header_valid_name(h.name) || !http_header_valid_value(h.value) {
+            fail http_fail(.Invalid, "invalid provider request header")
+        }
+    }
+    let out = Vec.with_capacity<u8>(req.body.len() + 512u64)
+    out.push_str("${method} ${url.path} HTTP/1.1\r\n")
+    out.push_str("Host: ${host_header}\r\n")
+    let has_accept = http_list_has_header(req.headers.clone(), "accept")
+    let has_ct = http_list_has_header(req.headers.clone(), "content-type")
+    for h in req.headers {
+        let lower = std.text.ascii_lower_str(h.name.clone())
+        if lower == "host" || lower == "content-length" {
+            continue
+        }
+        out.push_str("${http_title_header(h.name)}: ${h.value}\r\n")
+    }
+    if !has_accept {
+        out.push_str("Accept: application/json\r\n")
+    }
+    if !has_ct && req.body.len() > 0u64 {
+        out.push_str("Content-Type: application/json\r\n")
+    }
+    if method == "POST" || req.body.len() > 0u64 {
+        out.push_str("Content-Length: ${req.body.len()}\r\n")
+    }
+    out.push_str("Accept-Encoding: identity\r\n")
+    out.push_str("Connection: close\r\n")
+    out.push_str("\r\n")
+    out.push_bytes(req.body)
+    out
+}
+
+pub fn http_request_headers(req: HttpRequest) -> Vec<u8> needs {} {
+    let parsed: Option<HttpUrl> = try { .Some(http_url_parse(req.url.clone())?) } catch { _ => .None }
+    let url = match parsed {
+        .Some(u) => u,
+        .None => HttpUrl { scheme: "https", host: "", port: 443u16, path: "/" },
+    }
+    let host_header = if url.host.len() > 0u64 { http_host_header(url.clone()) } else { "".clone() }
+    let res: Result<Vec<u8>, ()> = try { .Ok(http_build_request(req, url, host_header)?) } catch { _ => .Err(()) }
+    match res {
+        .Ok(bytes) => bytes,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+// ---------------- response parsing ----------------
+
+priv fn http_error_body_has_fields(body: [u8]) -> bool {
+    let take = if body.len() > 16384u64 { 16384u64 } else { body.len() }
+    if take == 0u64 { return false }
+    let slice = body[0u64..take]
+    let doc_opt: Option<JsonDoc> = try { Option.Some(json_parse_strict(slice, 64u64, true)?) } catch { _ => Option.None }
+    if doc_opt is .None { return false }
+    let doc = doc_opt ?? return false
+    let root = doc.root()
+    if !(doc.kind(root) is .Obj) { return false }
+    let d = doc.obj_get(root, "detail")
+    if d is .Some(dn) { if doc.kind(dn) is .Str { return true } }
+    let m = doc.obj_get(root, "message")
+    if m is .Some(mn) { if doc.kind(mn) is .Str { return true } }
+    let e = doc.obj_get(root, "error")
+    if e is .Some(en) {
+        if doc.kind(en) is .Str { return true }
+        if doc.kind(en) is .Obj {
+            let ed = doc.obj_get(en, "detail")
+            if ed is .Some(x) { if doc.kind(x) is .Str { return true } }
+            let em = doc.obj_get(en, "message")
+            if em is .Some(x) { if doc.kind(x) is .Str { return true } }
+        }
+    }
+    false
+}
+
+priv fn http_response_done(status: u16, headers: Vec<HttpHeader>, body: Vec<u8>) -> HttpResp fails { FarmError } {
+    if status == 429u16 || status == 503u16 {
+        if !http_error_body_has_fields(body.view_of()) {
+            fail http_fail(.Protocol, "provider rejected the request")
+        }
+    }
+    HttpResp { status: status, headers: headers.clone(), body: body.clone() }
+}
+
+pub fn http_response_parse(bytes: [u8]) -> HttpResp fails { FarmError } {
+    let head = http_parse_head(bytes)?
+    let status = head.0
+    let headers = head.1
+    let body_start = head.2
+    let allowed_status = (status >= 200u16 && status <= 299u16)
+        || status == 400u16 || status == 403u16 || status == 404u16
+        || status == 409u16 || status == 422u16 || status == 429u16 || status == 503u16
+    if !allowed_status {
+        fail http_fail(.Protocol, "provider rejected the request")
+    }
+    let has_te = false
+    let te_chunked = false
+    let has_cl = false
+    let cl_value: u64 = 0u64
+    let cl_count: u64 = 0u64
+    for h in headers {
+        let lower = std.text.ascii_lower_str(h.name.clone())
+        if lower == "transfer-encoding" {
+            has_te = true
+            let v = std.text.ascii_lower_str(h.value.trim().clone())
+            if v == "chunked" || v.ends_with(", chunked") {
+                te_chunked = true
+            } else {
+                fail http_fail(.Protocol, "unsupported response transfer-encoding")
+            }
+        } else if lower == "content-length" {
+            has_cl = true
+            cl_count = cl_count + 1u64
+            let v = h.value.trim().clone()
+            if v.len() == 0u64 {
+                fail http_fail(.Protocol, "invalid Content-Length")
+            }
+            let n: u64 = 0u64
+            let i: u64 = 0u64
+            while i < v.len() {
+                let b = v.byte(i)
+                if b < '0' || b > '9' {
+                    fail http_fail(.Protocol, "invalid Content-Length")
+                }
+                let d = (b - '0').to_u64()
+                if n > (std.u64.MAX - d) / 10u64 {
+                    fail http_fail(.Protocol, "invalid Content-Length")
+                }
+                n = n * 10u64 + d
+                i = i + 1u64
+            }
+            cl_value = n
+        }
+    }
+    if has_te && has_cl {
+        fail http_fail(.Protocol, "conflicting Content-Length and Transfer-Encoding")
+    }
+    if cl_count > 1u64 {
+        fail http_fail(.Protocol, "invalid Content-Length")
+    }
+    let body = Vec.new<u8>()
+    if status == 204u16 || status == 304u16 {
+        if has_cl && cl_value != 0u64 {
+            fail http_fail(.Protocol, "invalid Content-Length")
+        }
+        return http_response_done(status, headers, body)?
+    }
+    if has_te && te_chunked {
+        let raw = bytes[body_start..bytes.len()]
+        let decoded = http_decode_chunked(raw)?
+        if decoded.len() > http_MAX_RESPONSE {
+            fail http_fail(.Protocol, "could not read bounded provider response")
+        }
+        return http_response_done(status, headers, decoded)?
+    }
+    if has_cl {
+        if cl_value > http_MAX_RESPONSE {
+            fail http_fail(.Protocol, "could not read bounded provider response")
+        }
+        if bytes.len() - body_start < cl_value {
+            fail http_fail(.Protocol, "incomplete HTTP response body")
+        }
+        body.push_bytes(bytes[body_start..body_start + cl_value])
+        return http_response_done(status, headers, body)?
+    }
+    let rest_len = bytes.len() - body_start
+    if rest_len > http_MAX_RESPONSE {
+        fail http_fail(.Protocol, "could not read bounded provider response")
+    }
+    body.push_bytes(bytes[body_start..bytes.len()])
+    http_response_done(status, headers, body)?
+}
+
+priv fn http_parse_head(bytes: [u8]) -> (u16, Vec<HttpHeader>, u64) fails { FarmError } {
+    let header_end: i64 = -1i64
+    let limit = if bytes.len() < http_MAX_HEADER_BYTES + 4u64 { bytes.len() } else { http_MAX_HEADER_BYTES + 4u64 }
+    let i: u64 = 0u64
+    while i + 4u64 <= limit {
+        if bytes[i] == 13u8 && bytes[i + 1u64] == 10u8 && bytes[i + 2u64] == 13u8 && bytes[i + 3u64] == 10u8 {
+            header_end = (i + 4u64).to_i64()
+            break
+        }
+        i = i + 1u64
+    }
+    if header_end < 0i64 {
+        if bytes.len() > http_MAX_HEADER_BYTES + 4u64 {
+            fail http_fail(.Protocol, "provider response headers exceed 32 KiB")
+        }
+        fail http_fail(.Protocol, "incomplete HTTP response headers")
+    }
+    let end = header_end.to_u64()
+    if end > http_MAX_HEADER_BYTES + 4u64 {
+        fail http_fail(.Protocol, "provider response headers exceed 32 KiB")
+    }
+    let first_lf = http_find_bytes(bytes, 10u8, 0u64)
+    if first_lf < 1i64 || first_lf.to_u64() + 1u64 > end || bytes[first_lf.to_u64() - 1u64] != 13u8 {
+        fail http_fail(.Protocol, "invalid HTTP status line")
+    }
+    let line_end = first_lf.to_u64() - 1u64
+    let line = try { std.text.from_utf8_slice(bytes[0u64..line_end])? } catch { _ => fail http_fail(.Protocol, "invalid HTTP status line") }
+    let parts = std.text.split(line, " ")
+    if parts.len() < 2u64 {
+        fail http_fail(.Protocol, "invalid HTTP status line")
+    }
+    let version = parts[0u64]
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        fail http_fail(.Protocol, "invalid HTTP status line")
+    }
+    let status_s = parts[1u64]
+    if status_s.len() != 3u64 {
+        fail http_fail(.Protocol, "invalid HTTP status line")
+    }
+    let status_v: u64 = 0u64
+    let si: u64 = 0u64
+    while si < 3u64 {
+        let b = status_s.byte(si)
+        if b < '0' || b > '9' {
+            fail http_fail(.Protocol, "invalid HTTP status line")
+        }
+        status_v = status_v * 10u64 + (b - '0').to_u64()
+        si = si + 1u64
+    }
+    if status_v > 599u64 {
+        fail http_fail(.Protocol, "invalid HTTP status line")
+    }
+    let status = status_v.to_u16()
+    let headers = Vec.new<HttpHeader>()
+    let pos = line_end + 2u64
+    while pos < end - 2u64 {
+        let nl = http_find_bytes(bytes, 10u8, pos)
+        if nl < 0i64 || nl.to_u64() >= end {
+            fail http_fail(.Protocol, "invalid HTTP response header")
+        }
+        if nl.to_u64() == 0u64 || bytes[nl.to_u64() - 1u64] != 13u8 {
+            fail http_fail(.Protocol, "invalid HTTP response header")
+        }
+        let le = nl.to_u64() - 1u64
+        if le > pos {
+            let hline = try { std.text.from_utf8_slice(bytes[pos..le])? } catch { _ => fail http_fail(.Protocol, "invalid HTTP response header") }
+            let colon = http_find_byte(hline.clone(), ':', 0u64)
+            if colon <= 0i64 {
+                fail http_fail(.Protocol, "invalid HTTP response header")
+            }
+            let cpos = colon.to_u64()
+            let name = hline[0u64..cpos].clone()
+            let value = hline[cpos + 1u64..hline.len()].trim().clone()
+            if !http_header_valid_name(name) || !http_header_valid_value(value) {
+                fail http_fail(.Protocol, "invalid HTTP response header")
+            }
+            let lower = std.text.ascii_lower_str(name.clone())
+            if lower == "link" || lower == "content-range" || lower == "trailer" {
+                fail http_fail(.Protocol, "incomplete or paginated provider response")
+            }
+            headers.push(HttpHeader { name: name, value: value })
+        }
+        pos = nl.to_u64() + 1u64
+    }
+    if status == 206u16 {
+        fail http_fail(.Protocol, "incomplete or paginated provider response")
+    }
+    if status >= 300u16 && status <= 399u16 {
+        fail http_fail(.Protocol, "provider rejected the request")
+    }
+    if status < 200u16 {
+        fail http_fail(.Protocol, "provider rejected the request")
+    }
+    (status, headers, end)
+}
+
+priv fn http_decode_chunked(raw: [u8]) -> Vec<u8> fails { FarmError } {
+    let out = Vec.new<u8>()
+    let pos = 0u64
+    loop {
+        let nl = http_find_bytes(raw, 10u8, pos)
+        if nl < 0i64 {
+            fail http_fail(.Protocol, "incomplete chunked response body")
+        }
+        if nl.to_u64() == 0u64 || raw[nl.to_u64() - 1u64] != 13u8 {
+            fail http_fail(.Protocol, "invalid chunked response")
+        }
+        let le = nl.to_u64() - 1u64
+        if le <= pos {
+            fail http_fail(.Protocol, "invalid chunked response")
+        }
+        let size_end = le
+        let semi = http_find_bytes(raw[pos..le], ';', 0u64)
+        if semi >= 0i64 {
+            size_end = pos + semi.to_u64()
+        }
+        if size_end <= pos {
+            fail http_fail(.Protocol, "invalid chunked response")
+        }
+        let size: u64 = 0u64
+        let si = pos
+        while si < size_end {
+            let d = http_hex_digit(raw[si])
+            if d < 0i32 {
+                fail http_fail(.Protocol, "invalid chunked response")
+            }
+            if size > (std.u64.MAX - d.to_u64()) / 16u64 {
+                fail http_fail(.Protocol, "invalid chunked response")
+            }
+            size = size * 16u64 + d.to_u64()
+            si = si + 1u64
+        }
+        pos = nl.to_u64() + 1u64
+        if size == 0u64 {
+            loop {
+                let starting = pos
+                let tnl = http_find_bytes(raw, 10u8, pos)
+                if tnl < 0i64 {
+                    fail http_fail(.Protocol, "incomplete chunked response trailers")
+                }
+                if tnl.to_u64() == 0u64 || raw[tnl.to_u64() - 1u64] != 13u8 {
+                    fail http_fail(.Protocol, "invalid chunked response")
+                }
+                let tle = tnl.to_u64() - 1u64
+                pos = tnl.to_u64() + 1u64
+                if tle == starting {
+                    return out
+                }
+            }
+        }
+        if size > http_MAX_RESPONSE || out.len() + size > http_MAX_RESPONSE {
+            fail http_fail(.Protocol, "could not read bounded provider response")
+        }
+        if pos + size + 2u64 > raw.len() {
+            fail http_fail(.Protocol, "incomplete chunked response body")
+        }
+        out.push_bytes(raw[pos..pos + size])
+        if raw[pos + size] != 13u8 || raw[pos + size + 1u64] != 10u8 {
+            fail http_fail(.Protocol, "invalid chunked response")
+        }
+        pos = pos + size + 2u64
+    }
+    out
+}
+
+priv fn http_response_complete(raw: [u8]) -> i32 {
+    let header_end: i64 = -1i64
+    let limit = if raw.len() < http_MAX_HEADER_BYTES + 4u64 { raw.len() } else { http_MAX_HEADER_BYTES + 4u64 }
+    let i: u64 = 0u64
+    while i + 4u64 <= limit {
+        if raw[i] == 13u8 && raw[i + 1u64] == 10u8 && raw[i + 2u64] == 13u8 && raw[i + 3u64] == 10u8 {
+            header_end = (i + 4u64).to_i64()
+            break
+        }
+        i = i + 1u64
+    }
+    if header_end < 0i64 {
+        if raw.len() > http_MAX_HEADER_BYTES + 4u64 {
+            return 1i32
+        }
+        return 0i32
+    }
+    let end = header_end.to_u64()
+    let parsed: Result<(u16, Vec<HttpHeader>, u64), FarmError> = try { .Ok(http_parse_head(raw)?) } catch { _ => .Err(http_fail(.Protocol, "invalid HTTP response")) }
+    match parsed {
+        .Err(_) => return 1i32,
+        .Ok(head) => {
+            let status = head.0
+            let headers = head.1
+            let has_te = false
+            let te_chunked = false
+            let has_cl = false
+            let cl_value: u64 = 0u64
+            let cl_count: u64 = 0u64
+            for h in headers {
+                let lower = std.text.ascii_lower_str(h.name.clone())
+                if lower == "transfer-encoding" {
+                    has_te = true
+                    let v = std.text.ascii_lower_str(h.value.trim().clone())
+                    if v == "chunked" || v.ends_with(", chunked") { te_chunked = true } else { return 1i32 }
+                } else if lower == "content-length" {
+                    has_cl = true
+                    cl_count = cl_count + 1u64
+                    if cl_count > 1u64 { return 1i32 }
+                    let v = h.value.trim().clone()
+                    if v.len() == 0u64 { return 1i32 }
+                    let n: u64 = 0u64
+                    let k: u64 = 0u64
+                    while k < v.len() {
+                        let b = v.byte(k)
+                        if b < '0' || b > '9' { return 1i32 }
+                        let d = (b - '0').to_u64()
+                        if n > (std.u64.MAX - d) / 10u64 { return 1i32 }
+                        n = n * 10u64 + d
+                        k = k + 1u64
+                    }
+                    cl_value = n
+                }
+            }
+            if has_te && has_cl { return 1i32 }
+            if status == 204u16 || status == 304u16 {
+                if has_cl && cl_value != 0u64 { return 1i32 }
+                return 1i32
+            }
+            if has_te && te_chunked {
+                return http_chunked_complete(raw[end..raw.len()])
+            }
+            if has_cl {
+                if cl_value > http_MAX_RESPONSE { return 1i32 }
+                if raw.len() - end >= cl_value { return 1i32 }
+                return 0i32
+            }
+            return 0i32
+        }
+    }
+    0i32
+}
+
+priv fn http_chunked_complete(body: [u8]) -> i32 {
+    let pos = 0u64
+    loop {
+        let nl = http_find_bytes(body, 10u8, pos)
+        if nl < 0i64 { return 0i32 }
+        if nl.to_u64() == 0u64 || body[nl.to_u64() - 1u64] != 13u8 { return 1i32 }
+        let le = nl.to_u64() - 1u64
+        if le <= pos { return 1i32 }
+        let size_end = le
+        let semi = http_find_bytes(body[pos..le], ';', 0u64)
+        if semi >= 0i64 {
+            size_end = pos + semi.to_u64()
+        }
+        let size: u64 = 0u64
+        let si = pos
+        while si < size_end {
+            let d = http_hex_digit(body[si])
+            if d < 0i32 { return 1i32 }
+            if size > (std.u64.MAX - d.to_u64()) / 16u64 { return 1i32 }
+            size = size * 16u64 + d.to_u64()
+            si = si + 1u64
+        }
+        if size > http_MAX_RESPONSE { return 1i32 }
+        pos = nl.to_u64() + 1u64
+        if size == 0u64 {
+            loop {
+                let starting = pos
+                if pos + 2u64 <= body.len() && body[pos] == 13u8 && body[pos + 1u64] == 10u8 {
+                    return 1i32
+                }
+                let tnl = http_find_bytes(body, 10u8, pos)
+                if tnl < 0i64 { return 0i32 }
+                if tnl.to_u64() == 0u64 || body[tnl.to_u64() - 1u64] != 13u8 { return 1i32 }
+                let tle = tnl.to_u64() - 1u64
+                pos = tnl.to_u64() + 1u64
+                if tle == starting {
+                    return 1i32
+                }
+            }
+        }
+        if pos + size + 2u64 > body.len() { return 0i32 }
+        if body[pos + size] != 13u8 || body[pos + size + 1u64] != 10u8 { return 1i32 }
+        pos = pos + size + 2u64
+    }
+    0i32
+}
+
+// ---------------- sockets, polling and TLS ----------------
+
+priv fn http_poll_wait(fd: i32, want_write: bool, timeout_ms: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool
+    needs { std.sys.Poll, std.sys.Clock } {
+    if timeout_ms == 0u64 {
+        return false
+    }
+    let p = try { std.sys.Poll.open()? } catch { _ => return false }
+    let token = std.sys.Token { raw: 1u64 }
+    let interest = if want_write {
+        std.sys.Interest.of(std.sys.InterestFlag.Writable)
+    } else {
+        std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    }
+    let registered = try {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+        true
+    } catch {
+        _ => false
+    }
+    if !registered {
+        let _ = try { std.sys.Poll.close(mut p)?; 0i32 } catch { _ => 0i32 }
+        return false
+    }
+    let start = fos_now_ms()
+    let deadline = if timeout_ms > std.u64.MAX - start { std.u64.MAX } else { start + timeout_ms }
+    let out = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let ready = false
+    loop {
+        if stop_is_set(stop) {
+            break
+        }
+        let now = fos_now_ms()
+        if now >= deadline {
+            break
+        }
+        let rem = deadline - now
+        let slice = if rem > 100u64 { 100u64 } else { rem }
+        out.clear()
+        let wait_ns = slice * 1000000u64
+        let failed = false
+        let n = try {
+            let got = std.sys.Poll.wait(mut p, mut out, .Some(wait_ns))?
+            got
+        } catch {
+            _ => {
+                failed = true
+                0u64
+            }
+        }
+        if failed {
+            break
+        }
+        if n > 0u64 {
+            ready = true
+            break
+        }
+    }
+    let _ = try { std.sys.Poll.deregister(mut p, fd)?; 0i32 } catch { _ => 0i32 }
+    let _ = try { std.sys.Poll.close(mut p)?; 0i32 } catch { _ => 0i32 }
+    ready
+}
+
+priv fn http_connect_one(sa: std.sys.SocketAddr, timeout_ms: u64) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let ms = if timeout_ms == 0u64 { 1u64 } else { timeout_ms }
+    let secs = (ms / 1000u64).to_i64()
+    let nsecs = ((ms % 1000u64) * 1000000u64).to_i64()
+    let ts = std.os.Timespec { sec: secs, nsec: nsecs }
+    let r: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(sa, .Some(ts))?)
+    } catch {
+        _ => .None
+    }
+    r
+}
+
+priv fn http_socket_addr(ip_text: str, port: u16) -> Option<std.sys.SocketAddr> {
+    let r: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(ip_text, port)?)
+    } catch {
+        _ => .None
+    }
+    r
+}
+
+priv fn http_finish_connect(move fd: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let nb = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        _ => false
+    }
+    if nb {
+        return .Some(fd)
+    }
+    std.sys.Net.close_quiet(move fd)
+    .None
+}
+
+priv fn http_connect_any(addrs: Vec<str>, port: u16, timeout_ms: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock } fails { FarmError } {
+    for a in addrs {
+        if stop_is_set(stop) {
+            fail http_fail(.Cancelled, "provider request cancelled")
+        }
+        let sa_opt = http_socket_addr(a, port)
+        match sa_opt {
+            .Some(sa) => {
+                let fd_opt = http_connect_one(sa, timeout_ms)
+                match fd_opt {
+                    .Some(fd) => {
+                        let ready = http_finish_connect(move fd)
+                        match ready {
+                            .Some(f) => return f,
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    fail http_fail(.Io, "provider connection failed")
+}
+
+priv fn http_connect_loopback(port: u16, timeout_ms: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock } fails { FarmError } {
+    if stop_is_set(stop) {
+        fail http_fail(.Cancelled, "provider request cancelled")
+    }
+    let sa = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), port)
+    let fd_opt = http_connect_one(sa, timeout_ms)
+    match fd_opt {
+        .Some(fd) => {
+            let ready = http_finish_connect(move fd)
+            match ready {
+                .Some(f) => return f,
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    fail http_fail(.Io, "provider connection failed")
+}
+
+priv fn http_wait_remaining(deadline_ms: u64, now_ms: u64) -> u64 {
+    if deadline_ms > now_ms { deadline_ms - now_ms } else { 0u64 }
+}
+
+priv fn http_tls_flush(move s: tls.io.Stream, deadline_ms: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> tls.io.Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { FarmError } {
+    loop (cur: tls.io.Stream = s) {
+        let now = fos_now_ms()
+        if now >= deadline_ms {
+            tls.io.Stream.close(move cur)
+            fail http_fail(.Timeout, "provider connection failed")
+        }
+        if stop_is_set(stop) {
+            tls.io.Stream.close(move cur)
+            fail http_fail(.Cancelled, "provider request cancelled")
+        }
+        let fl = tls.io.Stream.flush(mut cur)
+        match fl {
+            .Done => return cur,
+            .Pending => {
+                let b = tls.io.Stream.borrow_fd(cur)
+                let raw = b.raw_fd()
+                let step_deadline = if now + http_STEP_TIMEOUT_MS < deadline_ms { now + http_STEP_TIMEOUT_MS } else { deadline_ms }
+                let wait_ms = http_wait_remaining(step_deadline, now)
+                let _ = http_poll_wait(raw, true, wait_ms, stop)
+                continue(cur)
+            }
+            .Failed { error } => {
+                tls.io.Stream.close(move cur)
+                fail http_fail(.Io, "provider connection failed")
+            }
+        }
+    }
+}
+
+priv fn http_tls_stream_exchange(move s: tls.io.Stream, request: [u8], deadline_ms: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { FarmError } {
+    let req_len = request.len()
+    let rx = std.bytes.Bytes.new()
+    loop (cur: tls.io.Stream = s, sent_state: bool = false) {
+        let now = fos_now_ms()
+        if now >= deadline_ms {
+            tls.io.Stream.close(move cur)
+            fail http_fail(.Timeout, "provider connection failed")
+        }
+        if stop_is_set(stop) {
+            tls.io.Stream.close(move cur)
+            fail http_fail(.Cancelled, "provider request cancelled")
+        }
+        if !sent_state {
+            let (s2, flow) = tls.io.Stream.write(move cur, request)
+            match flow {
+                .Moved { n } => {
+                    if n != req_len {
+                        tls.io.Stream.close(move s2)
+                        fail http_fail(.Protocol, "provider connection failed")
+                    }
+                    let s3 = http_tls_flush(s2, deadline_ms, stop)?
+                    continue(s3, true)
+                }
+                .Blocked => {
+                    let s3 = http_tls_flush(s2, deadline_ms, stop)?
+                    continue(s3, false)
+                }
+                .Ended => {
+                    tls.io.Stream.close(move s2)
+                    fail http_fail(.Closed, "provider connection failed")
+                }
+                .Failed { error } => {
+                    tls.io.Stream.close(move s2)
+                    fail http_fail(.Io, "provider connection failed")
+                }
+            }
+        } else {
+            let (s2, flow) = tls.io.Stream.read(move cur, mut rx)
+            match flow {
+                .Moved { n } => {
+                    if rx.len() > http_MAX_RESPONSE_RAW {
+                        tls.io.Stream.close(move s2)
+                        fail http_fail(.Protocol, "could not read bounded provider response")
+                    }
+                    if http_response_complete(rx.view_of()) == 1i32 {
+                        tls.io.Stream.close(move s2)
+                        return std.bytes.Bytes.into_vec(move rx)
+                    }
+                    continue(s2, true)
+                }
+                .Blocked => {
+                    let b = tls.io.Stream.borrow_fd(s2)
+                    let raw = b.raw_fd()
+                    let step_deadline = if now + http_STEP_TIMEOUT_MS < deadline_ms { now + http_STEP_TIMEOUT_MS } else { deadline_ms }
+                    let wait_ms = http_wait_remaining(step_deadline, now)
+                    let _ = http_poll_wait(raw, false, wait_ms, stop)
+                    continue(s2, true)
+                }
+                .Ended => {
+                    tls.io.Stream.close(move s2)
+                    if rx.len() == 0u64 {
+                        fail http_fail(.Closed, "provider connection failed")
+                    }
+                    return std.bytes.Bytes.into_vec(move rx)
+                }
+                .Failed { error } => {
+                    tls.io.Stream.close(move s2)
+                    fail http_fail(.Io, "provider connection failed")
+                }
+            }
+        }
+    }
+    Vec.new<u8>()
+}
+
+priv fn http_tls_exchange(move fd: std.os.Fd, move config: tls.ClientConfig, seed: [u8; 32],
+    request: [u8], deadline_ms: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
+    let now_ms = fos_now_ms()
+    if now_ms >= deadline_ms {
+        std.sys.Net.close_quiet(move fd)
+        fail http_fail(.Timeout, "provider connection failed")
+    }
+    let now_ts = std.sys.Clock.wall()
+    let remaining = deadline_ms - now_ms
+    let hs_res: Result<tls.io.Handshake, tls.Error> = try {
+        .Ok(tls.io.Handshake.client(move config, move fd, seed, now_ts, now_ms, remaining)?)
+    } catch {
+        e => .Err(e)
+    }
+    let hs = match hs_res {
+        .Ok(h) => h,
+        .Err(_) => fail http_fail(.Io, "provider connection failed"),
+    }
+    loop (state: tls.io.Handshake = hs) {
+        let t = fos_now_ms()
+        if t >= deadline_ms {
+            tls.io.Handshake.close(move state)
+            fail http_fail(.Timeout, "provider connection failed")
+        }
+        if stop_is_set(stop) {
+            tls.io.Handshake.close(move state)
+            fail http_fail(.Cancelled, "provider request cancelled")
+        }
+        let drive: tls.io.Drive = try {
+            tls.io.Handshake.drive(move state, t)?
+        } catch {
+            _ => fail http_fail(.Io, "provider connection failed")
+        }
+        match drive {
+            .Open { stream } => {
+                return http_tls_stream_exchange(move stream, request, deadline_ms, stop)?
+            }
+            .Waiting { hs: next } => {
+                let b = tls.io.Handshake.borrow_fd(next)
+                let raw = b.raw_fd()
+                let write = tls.io.Handshake.wants_write(next)
+                let step_deadline = if t + http_STEP_TIMEOUT_MS < deadline_ms { t + http_STEP_TIMEOUT_MS } else { deadline_ms }
+                let wait_ms = http_wait_remaining(step_deadline, t)
+                let ready = http_poll_wait(raw, write, wait_ms, stop)
+                let now2 = fos_now_ms()
+                if !ready {
+                    if stop_is_set(stop) {
+                        tls.io.Handshake.close(move next)
+                        fail http_fail(.Cancelled, "provider request cancelled")
+                    }
+                    if now2 >= deadline_ms {
+                        tls.io.Handshake.close(move next)
+                        fail http_fail(.Timeout, "provider connection failed")
+                    }
+                }
+                continue(next)
+            }
+        }
+    }
+    Vec.new<u8>()
+}
+
+priv fn http_drain_plain(move fd: std.os.Fd, request: [u8], deadline_ms: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FarmError } {
+    let wire = tls.io.Wire.new(move fd)
+    defer tls.io.Wire.close(move wire)
+    tls.io.Wire.queue_write(mut wire, request)
+    let rx = std.bytes.Bytes.new()
+    let sent = false
+    loop {
+        let now = fos_now_ms()
+        if now >= deadline_ms {
+            fail http_fail(.Timeout, "provider connection failed")
+        }
+        if stop_is_set(stop) {
+            fail http_fail(.Cancelled, "provider request cancelled")
+        }
+        if !sent {
+            let fl = tls.io.Wire.flush(mut wire)
+            match fl {
+                .Done => {
+                    sent = true
+                }
+                .Pending => {
+                    let b = tls.io.Wire.borrow(wire)
+                    let raw = b.raw_fd()
+                    let step_deadline = if now + http_STEP_TIMEOUT_MS < deadline_ms { now + http_STEP_TIMEOUT_MS } else { deadline_ms }
+                    let wait_ms = http_wait_remaining(step_deadline, now)
+                    let _ = http_poll_wait(raw, true, wait_ms, stop)
+                }
+                .Failed { error } => {
+                    fail http_fail(.Io, "provider connection failed")
+                }
+            }
+        } else {
+            let flow = tls.io.Wire.receive(mut wire)
+            match flow {
+                .Moved { n } => {
+                    tls.io.Wire.take_read(mut wire, mut rx)
+                    if rx.len() > http_MAX_RESPONSE_RAW {
+                        fail http_fail(.Protocol, "could not read bounded provider response")
+                    }
+                    if http_response_complete(rx.view_of()) == 1i32 {
+                        break
+                    }
+                }
+                .Blocked => {
+                    let b = tls.io.Wire.borrow(wire)
+                    let raw = b.raw_fd()
+                    let step_deadline = if now + http_STEP_TIMEOUT_MS < deadline_ms { now + http_STEP_TIMEOUT_MS } else { deadline_ms }
+                    let wait_ms = http_wait_remaining(step_deadline, now)
+                    let _ = http_poll_wait(raw, false, wait_ms, stop)
+                }
+                .Ended => {
+                    if rx.len() == 0u64 {
+                        fail http_fail(.Closed, "provider connection failed")
+                    }
+                    break
+                }
+                .Failed { error } => {
+                    fail http_fail(.Io, "provider connection failed")
+                }
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move rx)
+}
+
+// ---------------- mock HTTP seam helpers ----------------
+
+priv fn http_path_norm(p: str) -> str {
+    let n = p.len()
+    if n == 0u64 {
+        return ""
+    }
+    let end = n
+    while end > 1u64 && p.byte(end - 1u64) == '/' {
+        end = end - 1u64
+    }
+    let out = ""
+    let prev_slash = false
+    let i: u64 = 0u64
+    while i < end {
+        let b = p.byte(i)
+        if b == '/' {
+            if !prev_slash {
+                out.push_byte('/')
+                prev_slash = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_slash = false
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn http_path_abs(p: str) -> bool {
+    if p.len() == 0u64 {
+        return false
+    }
+    if p.byte(0) == '/' {
+        return true
+    }
+    if p.len() >= 3u64 && p.byte(1) == ':' && (p.byte(2) == '/' || p.byte(2) == '\\') {
+        let b = p.byte(0)
+        return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+    }
+    false
+}
+
+priv fn http_path_parent_exists(p: str) -> bool {
+    let np = http_path_norm(p)
+    let n = np.len()
+    if n <= 1u64 {
+        return false
+    }
+    if n == 3u64 && np.byte(1) == ':' && (np.byte(2) == '/' || np.byte(2) == '\\') {
+        return false
+    }
+    true
+}
+
+priv fn http_path_has_parent_dir(p: str) -> bool {
+    for seg in std.text.split(p.clone(), "/") {
+        if seg == ".." {
+            return true
+        }
+    }
+    for seg in std.text.split(p.clone(), "\\") {
+        if seg == ".." {
+            return true
+        }
+    }
+    false
+}
+
+priv fn http_path_is_symlink(p: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(p)?) } catch { _ => .None }
+    match st {
+        .Some(s) => s.kind is .Symlink,
+        .None => false,
+    }
+}
+
+priv fn http_mock_root_ok(p: str) -> bool needs { std.sys.Fs } {
+    if !http_path_abs(p) || !http_path_parent_exists(p) || http_path_has_parent_dir(p) || http_path_is_symlink(p) {
+        return false
+    }
+    true
+}
+
+priv fn http_mock_parse_addr(addr: str) -> Option<u16> {
+    if !addr.starts_with("127.0.0.1:") {
+        return .None
+    }
+    if addr.len() <= 10u64 || addr.len() > 15u64 {
+        return .None
+    }
+    let port_s = addr[10u64..addr.len()].clone()
+    if port_s.len() < 1u64 || port_s.len() > 5u64 {
+        return .None
+    }
+    if port_s.byte(0) == '0' {
+        return .None
+    }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < port_s.len() {
+        let b = port_s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        v = v * 10u64 + (b - '0').to_u64()
+        i = i + 1u64
+    }
+    if v == 0u64 || v > 65535u64 {
+        return .None
+    }
+    let canon = "${v}"
+    if canon != port_s {
+        return .None
+    }
+    .Some(v.to_u16())
+}
+
+// Returns http://127.0.0.1:<port> when the isolated mock seam is enabled, None for
+// the live public-HTTPS path. Rejects the dummy credential when the seam is absent.
+pub fn http_mock_origin(env: FarmEnv, api_key: str) -> Option<str> needs { std.sys.Fs } fails { FarmError } {
+    if env.mock_http is .None {
+        if api_key == http_MOCK_DUMMY_KEY {
+            fail http_fail(.Auth, "missing provider test endpoint")
+        }
+        return .None
+    }
+    let addr = env.mock_http ?? ""
+    if api_key != http_MOCK_DUMMY_KEY {
+        fail http_fail(.Invalid, "invalid isolated provider test configuration")
+    }
+    let port_opt = http_mock_parse_addr(addr)
+    if port_opt is .None {
+        fail http_fail(.Invalid, "invalid isolated provider test configuration")
+    }
+    let port = port_opt ?? 0u16
+    let cfg_opt = FarmEnv.get(env, "XDG_CONFIG_HOME")
+    let state_opt = FarmEnv.get(env, "BAKU_STATE_DIR")
+    let run_opt = FarmEnv.get(env, "BAKU_RUNTIME_DIR")
+    if cfg_opt is .None || state_opt is .None || run_opt is .None {
+        fail http_fail(.Invalid, "invalid isolated provider test configuration")
+    }
+    let config = http_path_norm(cfg_opt ?? "")
+    let state = http_path_norm(state_opt ?? "")
+    let runtime = http_path_norm(run_opt ?? "")
+    if !http_mock_root_ok(config) || !http_mock_root_ok(state) || !http_mock_root_ok(runtime) {
+        fail http_fail(.Invalid, "invalid isolated provider test configuration")
+    }
+    let config_baku = if config == "/" { "/baku" } else { "${config}/baku" }
+    if state == runtime || config == state || config == runtime || config_baku == state || config_baku == runtime {
+        fail http_fail(.Invalid, "invalid isolated provider test configuration")
+    }
+    let home_opt = FarmEnv.get(env, "HOME")
+    if home_opt is .Some(home_raw) {
+        let home = http_path_norm(home_raw)
+        if home.len() > 0u64 {
+            if config == "${home}/.config" || state == "${home}/.local/state/baku" || runtime == "${home}/.baku" {
+                fail http_fail(.Invalid, "invalid isolated provider test configuration")
+            }
+        }
+    }
+    let appdata_opt = FarmEnv.get(env, "APPDATA")
+    if appdata_opt is .Some(ad_raw) {
+        let ad = http_path_norm(ad_raw)
+        if ad.len() > 0u64 && config == ad {
+            fail http_fail(.Invalid, "invalid isolated provider test configuration")
+        }
+    }
+    let local_opt = FarmEnv.get(env, "LOCALAPPDATA")
+    if local_opt is .Some(ld_raw) {
+        let ld = http_path_norm(ld_raw)
+        if ld.len() > 0u64 && state == "${ld}/baku" {
+            fail http_fail(.Invalid, "invalid isolated provider test configuration")
+        }
+    }
+    .Some("http://127.0.0.1:${port.to_u64()}")
+}
+
+priv fn http_mock_port(origin: str) -> Option<u16> {
+    if !origin.starts_with("http://127.0.0.1:") {
+        return .None
+    }
+    http_mock_parse_addr(origin[7u64..origin.len()].clone())
+}
+
+// ---------------- request orchestration ----------------
+
+
+priv fn http_timeout_total(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0u64 || timeout_ms > http_TOTAL_TIMEOUT_MS {
+        http_TOTAL_TIMEOUT_MS
+    } else {
+        timeout_ms
+    }
+}
+
+priv fn http_request_send_internal(req: HttpRequest, mock_origin: Option<str>,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> HttpResp
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
+    let valid_method = req.method == "POST" || ((req.method == "GET" || req.method == "DELETE") && req.body.len() == 0u64)
+    if !valid_method {
+        fail http_fail(.Invalid, "invalid provider request method")
+    }
+    if req.body.len() > http_MAX_REQUEST {
+        fail http_fail(.Invalid, "provider request too large")
+    }
+    let key_opt = http_req_auth_key(req.clone())
+    let now0 = fos_now_ms()
+    let total = http_timeout_total(req.timeout_ms)
+    let deadline = if total > std.u64.MAX - now0 { std.u64.MAX } else { now0 + total }
+    if mock_origin is .Some(origin) {
+        let url = http_url_parse_grammar(req.url.clone())?
+        let port_opt = http_mock_port(origin)
+        if port_opt is .None {
+            fail http_fail(.Invalid, "invalid isolated provider test configuration")
+        }
+        let port = port_opt ?? 0u16
+        let key = key_opt ?? ""
+        if key != http_MOCK_DUMMY_KEY {
+            fail http_fail(.Invalid, "invalid isolated provider test configuration")
+        }
+        let host_header = "127.0.0.1:${port.to_u64()}"
+        let request = http_build_request(req, url, host_header)?
+        let remaining = http_wait_remaining(deadline, fos_now_ms())
+        let ct = if remaining < http_CONNECT_TIMEOUT_MS { remaining } else { http_CONNECT_TIMEOUT_MS }
+        if ct == 0u64 {
+            fail http_fail(.Timeout, "provider connection failed")
+        }
+        let fd = http_connect_loopback(port, ct, stop)?
+        let bytes = http_drain_plain(move fd, request, deadline, stop)?
+        return http_response_parse(bytes)?
+    }
+    if key_opt is .Some(k) {
+        if k == http_MOCK_DUMMY_KEY {
+            fail http_fail(.Auth, "missing provider test endpoint")
+        }
+    }
+    let url = http_url_parse_grammar(req.url.clone())?
+    if http_host_is_example(url.host.clone()) {
+        fail http_fail(.Io, "provider connection failed")
+    }
+    let lookup_host = "${std.text.ascii_lower_str(url.host.clone())}."
+    let t_resolve = fos_now_ms()
+    let resolved: Vec<str> = try {
+        std.sys.Dns.resolve(lookup_host)?
+    } catch {
+        _ => fail http_fail(.Io, "provider connection failed")
+    }
+    let after_resolve = fos_now_ms()
+    if after_resolve >= deadline || after_resolve - t_resolve > http_RESOLVE_TIMEOUT_MS {
+        fail http_fail(.Timeout, "provider connection failed")
+    }
+    if resolved.len() == 0u64 {
+        fail http_fail(.Io, "provider connection failed")
+    }
+    let pinned = Vec.new<str>()
+    for ip_text in resolved {
+        let parsed = parse_ip_addr(ip_text.clone())
+        match parsed {
+            .Some(ip) => {
+                if !ip_is_public(ip) {
+                    fail http_fail(.Io, "provider connection failed")
+                }
+                pinned.push(ip_text.clone())
+            }
+            .None => fail http_fail(.Io, "provider connection failed"),
+        }
+    }
+    let sn = try {
+        tls.ServerName.parse(url.host.clone())?
+    } catch {
+        _ => fail http_fail(.Io, "provider connection failed")
+    }
+    let roots = try {
+        tls.TrustStore.system()?
+    } catch {
+        _ => fail http_fail(.Io, "provider connection failed")
+    }
+    let cfg = tls.ClientConfig { server_name: sn, roots: roots }
+    let seed = try {
+        rand_hash32()?
+    } catch {
+        _ => fail http_fail(.Other, "OS random source failed while opening provider connection")
+    }
+    let request = http_build_request(req, url, http_host_header(url.clone()))?
+    let remaining = http_wait_remaining(deadline, fos_now_ms())
+    let ct = if remaining < http_CONNECT_TIMEOUT_MS { remaining } else { http_CONNECT_TIMEOUT_MS }
+    if ct == 0u64 {
+        fail http_fail(.Timeout, "provider connection failed")
+    }
+    let fd = http_connect_any(pinned, 443u16, ct, stop)?
+    let bytes = http_tls_exchange(move fd, move cfg, seed, request, deadline, stop)?
+    http_response_parse(bytes)?
+}
+
+pub fn http_request_send(req: HttpRequest,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> HttpResp
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
+    http_request_send_internal(req, .None, stop)?
+}
+
+pub fn http_request_send_env(req: HttpRequest, env: FarmEnv,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> HttpResp
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
+    let key = http_req_auth_key(req.clone()) ?? ""
+    let mock = http_mock_origin(env, key)?
+    http_request_send_internal(req, mock, stop)?
+}
+
+pub fn http_get(url: str, headers: Vec<HttpHeader>, timeout_ms: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> HttpResp
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
+    http_request_send(HttpRequest { method: "GET", url: url.clone(), headers: headers.clone(), body: Vec.new<u8>(), timeout_ms: timeout_ms }, stop)?
+}
+
+pub fn http_post(url: str, headers: Vec<HttpHeader>, body: [u8], timeout_ms: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> HttpResp
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
+    let b = body.to_vec()
+    http_request_send(HttpRequest { method: "POST", url: url.clone(), headers: headers.clone(), body: b, timeout_ms: timeout_ms }, stop)?
+}
+
+pub fn http_delete(url: str, headers: Vec<HttpHeader>, timeout_ms: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> HttpResp
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
+    http_request_send(HttpRequest { method: "DELETE", url: url.clone(), headers: headers.clone(), body: Vec.new<u8>(), timeout_ms: timeout_ms }, stop)?
+}

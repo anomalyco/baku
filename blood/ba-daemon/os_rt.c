@@ -965,7 +965,7 @@ uint64_t ba_os_kv_new(void) {
         g_last_errno = rc;
         return 0;
     }
-    kv->seed = ba_os_random_u64();
+    kv->seed = os_platform_random_u64();
     return (uint64_t)(uintptr_t)kv;
 }
 

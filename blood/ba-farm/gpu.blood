@@ -1,0 +1,453 @@
+namespace ba_farm
+
+// GPU probing, cohort identity, device admission policy and slot handles over
+// the stateless host-bridge opcodes RT_GPU_PROBE (43) and RT_GPU_SLOT_OP (47).
+
+@derive(Copy, Eq) pub struct GpuCohort { pub abi: Hash32, pub profile: Hash32,
+    pub device: Device, pub known_release: bool }
+@derive(Copy, Eq) pub struct GpuSlotInfo { pub has_slot: bool, pub index: u32,
+    pub is_bypass: bool, pub holds_vram_reservation: bool, pub child_pid: u32 }
+pub struct GpuProbeInfo {
+    pub os: str,
+    pub arch: str,
+    pub ba_version: str,
+    pub ba_commit: str,
+    pub ba_build_date: str,
+    pub cycles_worker_path: str,
+    pub cycles_worker_len: u64,
+    pub cycles_worker_mtime_ns: u64,
+    pub cycles_worker_sha256: Hash32,
+    pub ocio_config_path: str,
+    pub ocio_hash: Hash32,
+    pub cycles_worker_version: u32,
+    pub nvidia_kernel_module: str,
+    pub nvidia_driver: str,
+    pub cuda_driver_version: i32,
+    pub os_build: str,
+    pub runtimes: Vec<(str, u64, u64)>,
+    pub gpus: Vec<(u8, str)>,
+}
+pub struct GpuPolicy { pub device: Option<str>, pub mixed: Option<bool> }
+
+priv const gpu_OP_PROBE: u32 = 43u32
+priv const gpu_OP_SLOT: u32 = 47u32
+priv const gpu_GP_DEVICES: u8 = 1u8
+priv const gpu_GP_COHORT: u8 = 2u8
+priv const gpu_GP_INFO: u8 = 3u8
+priv const gpu_GS_OPEN: u8 = 1u8
+priv const gpu_GS_CLOSE: u8 = 2u8
+priv const gpu_GS_BUSY: u8 = 3u8
+priv const gpu_GS_PRESSURE: u8 = 4u8
+priv const gpu_GS_ACQUIRE: u8 = 5u8
+priv const gpu_GS_RELEASE: u8 = 6u8
+priv const gpu_GS_SLOT_INFO: u8 = 7u8
+priv const gpu_GS_LOCAL_PRIORITY: u8 = 8u8
+priv const gpu_GS_PREFIX: u8 = 9u8
+
+priv fn gpu_bridge_err(what: str, rc: i32) -> FarmError needs { ba_bridge.Bridge } {
+    let msg = ba_bridge.take_err_str()
+    let detail = if msg.len() > 0u64 {
+        msg
+    } else {
+        "${what} failed with status ${rc}"
+    }
+    farm_err_at(.Unavailable, detail, what, "check the engine host bridge, GPU driver and farm configuration, then retry")
+}
+
+priv fn gpu_rt_call(op: u32, payload: [u8], what: str) -> Vec<u8>
+    needs { ba_bridge.Bridge } fails { FarmError } {
+    let rc = ba_bridge.Bridge.eng_runtime(op, payload)
+    if rc != 0i32 {
+        fail gpu_bridge_err(what, rc)
+    }
+    ba_bridge.take_out_bytes()
+}
+
+priv fn gpu_perr(msg: str) -> FarmError {
+    farm_err_at(.Protocol, msg, "GPU host bridge reply", "update the host bridge to match the farm package and retry")
+}
+
+priv fn gpu_payload_sub(sub: u8) -> Vec<u8> {
+    let w = BinWriter.with_cap(1u64)
+    w.put_u8(sub)
+    BinWriter.into_vec(move w)
+}
+
+priv fn gpu_payload_cfg(sub: u8, cfg: u64) -> Vec<u8> {
+    let w = BinWriter.with_cap(9u64)
+    w.put_u8(sub)
+    w.put_u64_le(cfg)
+    BinWriter.into_vec(move w)
+}
+
+priv fn gpu_payload_cfg_bool(sub: u8, cfg: u64, gpu: bool) -> Vec<u8> {
+    let w = BinWriter.with_cap(10u64)
+    w.put_u8(sub)
+    w.put_u64_le(cfg)
+    w.put_u8(if gpu { 1u8 } else { 0u8 })
+    BinWriter.into_vec(move w)
+}
+
+pub fn gpu_probe_devices() -> Vec<Device> needs { ba_bridge.Bridge } fails { FarmError } {
+    let payload = gpu_payload_sub(gpu_GP_DEVICES)
+    let out = gpu_rt_call(gpu_OP_PROBE, payload, "probe farm GPU devices")?
+    if out.len() < 1u64 {
+        fail gpu_perr("GPU device probe reply is empty")
+    }
+    let count = out[0].to_u64()
+    if out.len() != 1u64 + count {
+        fail gpu_perr("GPU device probe reply declares ${count} device(s) but carries ${out.len() - 1u64} code(s)")
+    }
+    let devices = Vec.with_capacity<Device>(count)
+    for i in 0..count {
+        let code = out[1u64 + i]
+        let dev = match Device.from_u8(code) {
+            .Some(v) => v,
+            .None => fail gpu_perr("GPU device probe returned unknown device code ${code.to_u64()}"),
+        }
+        devices.push(dev)
+    }
+    devices
+}
+
+priv fn gpu_parse_probe_info(out: [u8]) -> GpuProbeInfo fails { CodecError } {
+    let c = BinCur.new()
+    let version = c.get_u8(out)?
+    if version != 1u8 {
+        fail CodecError { message: "GPU probe info format version ${version.to_u64()} is not supported; expected 1" }
+    }
+    let os = c.get_le_str(out, out.len())?
+    let arch = c.get_le_str(out, out.len())?
+    let ba_version = c.get_le_str(out, out.len())?
+    let ba_commit = c.get_le_str(out, out.len())?
+    let ba_build_date = c.get_le_str(out, out.len())?
+    let cycles_worker_path = c.get_le_str(out, out.len())?
+    let cycles_worker_len = c.get_u64_le(out)?
+    let cycles_worker_mtime_ns = c.get_u64_le(out)?
+    let cycles_worker_sha256 = Hash32 { raw: c.get_arr32(out)? }
+    let ocio_config_path = c.get_le_str(out, out.len())?
+    let ocio_hash = Hash32 { raw: c.get_arr32(out)? }
+    let cycles_worker_version = c.get_u32_le(out)?
+    let nvidia_kernel_module = c.get_le_str(out, out.len())?
+    let nvidia_driver = c.get_le_str(out, out.len())?
+    let cuda_driver_version = c.get_i32_le(out)?
+    let os_build = c.get_le_str(out, out.len())?
+    let runtimes_count = c.get_u32_le(out)?.to_u64()
+    let runtimes = Vec.with_capacity<(str, u64, u64)>(runtimes_count)
+    for _ in 0..runtimes_count {
+        let path = c.get_le_str(out, out.len())?
+        let len = c.get_u64_le(out)?
+        let mtime_ns = c.get_u64_le(out)?
+        runtimes.push((path, len, mtime_ns))
+    }
+    let gpu_count = c.get_u32_le(out)?.to_u64()
+    let gpus = Vec.with_capacity<(u8, str)>(gpu_count)
+    for _ in 0..gpu_count {
+        let code = c.get_u8(out)?
+        let model = c.get_le_str(out, out.len())?
+        gpus.push((code, model))
+    }
+    c.finish(out)?
+    GpuProbeInfo {
+        os: os,
+        arch: arch,
+        ba_version: ba_version,
+        ba_commit: ba_commit,
+        ba_build_date: ba_build_date,
+        cycles_worker_path: cycles_worker_path,
+        cycles_worker_len: cycles_worker_len,
+        cycles_worker_mtime_ns: cycles_worker_mtime_ns,
+        cycles_worker_sha256: cycles_worker_sha256,
+        ocio_config_path: ocio_config_path,
+        ocio_hash: ocio_hash,
+        cycles_worker_version: cycles_worker_version,
+        nvidia_kernel_module: nvidia_kernel_module,
+        nvidia_driver: nvidia_driver,
+        cuda_driver_version: cuda_driver_version,
+        os_build: os_build,
+        runtimes: runtimes,
+        gpus: gpus,
+    }
+}
+
+pub fn gpu_probe_info() -> GpuProbeInfo needs { ba_bridge.Bridge } fails { FarmError } {
+    let payload = gpu_payload_sub(gpu_GP_INFO)
+    let out = gpu_rt_call(gpu_OP_PROBE, payload, "probe Cycles and GPU runtime info")?
+    let info = try {
+        gpu_parse_probe_info(out)?
+    } catch {
+        CodecError { message } => fail gpu_perr("GPU probe info reply is malformed: ${message}")
+    }
+    info
+}
+
+pub fn gpu_cohort(device: Device, mixed: bool) -> GpuCohort
+    needs { ba_bridge.Bridge } fails { FarmError } {
+    let w = BinWriter.with_cap(3u64)
+    w.put_u8(gpu_GP_COHORT)
+    w.put_u8(device.to_u8())
+    w.put_u8(if mixed { 1u8 } else { 0u8 })
+    let payload = BinWriter.into_vec(move w)
+    let out = gpu_rt_call(gpu_OP_PROBE, payload, "compute farm GPU cohort")?
+    if out.len() != 66u64 {
+        fail gpu_perr("GPU cohort reply is ${out.len()} bytes; expected 66")
+    }
+    let abi_raw: [u8; 32] = [0u8; 32]
+    let profile_raw: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        abi_raw[i] = out[i]
+        profile_raw[i] = out[32u64 + i]
+    }
+    let dev = match Device.from_u8(out[64]) {
+        .Some(v) => v,
+        .None => fail gpu_perr("GPU cohort reply returned unknown device code ${out[64].to_u64()}"),
+    }
+    let known_byte = out[65]
+    if known_byte > 1u8 {
+        fail gpu_perr("GPU cohort reply returned invalid known_release flag ${known_byte.to_u64()}")
+    }
+    GpuCohort {
+        abi: Hash32 { raw: abi_raw },
+        profile: Hash32 { raw: profile_raw },
+        device: dev,
+        known_release: known_byte == 1u8,
+    }
+}
+
+pub fn gpu_cfg_open(config_path: str) -> u64 needs { ba_bridge.Bridge } fails { FarmError } {
+    let w = BinWriter.with_cap(5u64 + config_path.len())
+    w.put_u8(gpu_GS_OPEN)
+    w.put_le_str(config_path)
+    let payload = BinWriter.into_vec(move w)
+    let out = gpu_rt_call(gpu_OP_SLOT, payload, "open GPU slot configuration")?
+    if out.len() < 8u64 {
+        fail gpu_perr("GPU configuration open reply is truncated")
+    }
+    let handle = std.bytes.load_u64_le(out, 0u64)
+    if handle == 0u64 {
+        fail gpu_perr("GPU configuration open returned an invalid zero handle")
+    }
+    handle
+}
+
+pub fn gpu_cfg_close(cfg_handle: u64) -> () needs { ba_bridge.Bridge } {
+    let payload = gpu_payload_cfg(gpu_GS_CLOSE, cfg_handle)
+    let _ = ba_bridge.Bridge.eng_runtime(gpu_OP_SLOT, payload)
+}
+
+pub fn gpu_busy(cfg_handle: u64, gpu: bool) -> bool needs { ba_bridge.Bridge } {
+    let payload = gpu_payload_cfg_bool(gpu_GS_BUSY, cfg_handle, gpu)
+    let rc = ba_bridge.Bridge.eng_runtime(gpu_OP_SLOT, payload)
+    if rc != 0i32 {
+        return false
+    }
+    let out = ba_bridge.take_out_bytes()
+    if out.len() < 1u64 {
+        return false
+    }
+    out[0] != 0u8
+}
+
+pub fn gpu_pressure(cfg_handle: u64, gpu: bool) -> bool needs { ba_bridge.Bridge } {
+    let payload = gpu_payload_cfg_bool(gpu_GS_PRESSURE, cfg_handle, gpu)
+    let rc = ba_bridge.Bridge.eng_runtime(gpu_OP_SLOT, payload)
+    if rc != 0i32 {
+        return false
+    }
+    let out = ba_bridge.take_out_bytes()
+    if out.len() < 1u64 {
+        return false
+    }
+    out[0] != 0u8
+}
+
+pub fn gpu_try_acquire(cfg_handle: u64, gpu: bool, child_pid: u32) -> Option<u64>
+    needs { ba_bridge.Bridge } fails { FarmError } {
+    let w = BinWriter.with_cap(14u64)
+    w.put_u8(gpu_GS_ACQUIRE)
+    w.put_u64_le(cfg_handle)
+    w.put_u8(if gpu { 1u8 } else { 0u8 })
+    w.put_u32_le(child_pid)
+    let payload = BinWriter.into_vec(move w)
+    let out = gpu_rt_call(gpu_OP_SLOT, payload, "acquire farm GPU slot")?
+    if out.len() < 1u64 {
+        fail gpu_perr("GPU slot acquire reply is empty")
+    }
+    let has = out[0]
+    if has == 0u8 {
+        return .None
+    }
+    if has != 1u8 {
+        fail gpu_perr("GPU slot acquire reply has invalid has_slot flag ${has.to_u64()}")
+    }
+    if out.len() < 9u64 {
+        fail gpu_perr("GPU slot acquire reply is missing its slot handle")
+    }
+    let handle = std.bytes.load_u64_le(out, 1u64)
+    if handle == 0u64 {
+        fail gpu_perr("GPU slot acquire returned an invalid zero slot handle")
+    }
+    .Some(handle)
+}
+
+pub fn gpu_slot_release(slot_handle: u64) -> () needs { ba_bridge.Bridge } {
+    let payload = gpu_payload_cfg(gpu_GS_RELEASE, slot_handle)
+    let _ = ba_bridge.Bridge.eng_runtime(gpu_OP_SLOT, payload)
+}
+
+priv fn gpu_empty_slot_info() -> GpuSlotInfo {
+    GpuSlotInfo {
+        has_slot: false,
+        index: 0u32,
+        is_bypass: false,
+        holds_vram_reservation: false,
+        child_pid: 0u32,
+    }
+}
+
+pub fn gpu_slot_info(slot_handle: u64) -> GpuSlotInfo needs { ba_bridge.Bridge } {
+    let payload = gpu_payload_cfg(gpu_GS_SLOT_INFO, slot_handle)
+    let rc = ba_bridge.Bridge.eng_runtime(gpu_OP_SLOT, payload)
+    if rc != 0i32 {
+        return gpu_empty_slot_info()
+    }
+    let out = ba_bridge.take_out_bytes()
+    if out.len() < 11u64 {
+        return gpu_empty_slot_info()
+    }
+    GpuSlotInfo {
+        has_slot: out[0] != 0u8,
+        index: std.bytes.load_u32_le(out, 1u64),
+        is_bypass: out[5] != 0u8,
+        holds_vram_reservation: out[6] != 0u8,
+        child_pid: std.bytes.load_u32_le(out, 7u64),
+    }
+}
+
+pub fn gpu_local_priority(runtime_root: str) -> bool needs { ba_bridge.Bridge } {
+    let w = BinWriter.with_cap(5u64 + runtime_root.len())
+    w.put_u8(gpu_GS_LOCAL_PRIORITY)
+    w.put_le_str(runtime_root)
+    let payload = BinWriter.into_vec(move w)
+    let rc = ba_bridge.Bridge.eng_runtime(gpu_OP_SLOT, payload)
+    if rc != 0i32 {
+        return false
+    }
+    let out = ba_bridge.take_out_bytes()
+    if out.len() < 1u64 {
+        return false
+    }
+    out[0] == 1u8
+}
+
+pub fn gpu_prefix(cfg_handle: u64) -> str needs { ba_bridge.Bridge } {
+    let payload = gpu_payload_cfg(gpu_GS_PREFIX, cfg_handle)
+    let rc = ba_bridge.Bridge.eng_runtime(gpu_OP_SLOT, payload)
+    if rc != 0i32 {
+        return ""
+    }
+    let out = ba_bridge.take_out_bytes()
+    if out.len() < 4u64 {
+        return ""
+    }
+    let n = std.bytes.load_u32_le(out, 0u64).to_u64()
+    if 4u64 + n > out.len() {
+        return ""
+    }
+    std.text.from_utf8_lossy(out[4u64..4u64 + n])
+}
+
+pub fn gpu_policy_load(path: str) -> Option<GpuPolicy>
+    needs { std.sys.Fs } fails { FarmError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return .None
+    }
+    let raw = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, 8192u64)?
+    } catch {
+        std.sys.IoError { kind, path } => fail farm_err_at(.Invalid, "invalid farm policy: ${kind.message()} (${path})", "read farm-policy.json", "make farm-policy.json a private regular file no larger than 8192 bytes")
+    }
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    let doc = try {
+        json_parse_strict(bytes, 16u64, true)?
+    } catch {
+        CodecError { message } => fail farm_err_at(.Invalid, "invalid farm-policy.json: ${message}", "parse farm policy", "write a valid JSON object in farm-policy.json")
+    }
+    let root = JsonDoc.root(doc)
+    if !(doc.kind(root) is .Obj) {
+        fail farm_err_at(.Invalid, "invalid farm-policy.json: the document must be a JSON object", "parse farm policy", "write a JSON object with policy fields")
+    }
+    let device_opt: Option<str> = .None
+    let mixed_opt: Option<bool> = .None
+    let count = doc.obj_len(root)
+    for i in 0..count {
+        let key = doc.obj_key_at(root, i) ?? fail farm_err_at(.Invalid, "invalid farm-policy.json: malformed object", "parse farm policy", "write a valid JSON object")
+        let node = doc.obj_val_at(root, i) ?? fail farm_err_at(.Invalid, "invalid farm-policy.json: malformed field ${key}", "parse farm policy", "write a valid JSON object")
+        if key == "device" {
+            let v = doc.as_str(node) ?? fail farm_err_at(.Invalid, "invalid farm-policy.json: field 'device' must be a string", "parse farm policy", "set device to AUTO, GPU, CPU, OPTIX, CUDA, HIP, ONEAPI or METAL")
+            device_opt = .Some(v)
+        } else if key == "mixed" {
+            let v = doc.as_bool(node) ?? fail farm_err_at(.Invalid, "invalid farm-policy.json: field 'mixed' must be a boolean", "parse farm policy", "set mixed to true or false")
+            mixed_opt = .Some(v)
+        }
+    }
+    .Some(GpuPolicy { device: device_opt, mixed: mixed_opt })
+}
+
+pub fn gpu_candidates(device_pin: Option<str>, config_device: str, gpu_off: bool,
+    gpu_slots: u32, cpu_override: bool) -> Vec<Device>
+    needs { ba_bridge.Bridge } fails { FarmError } {
+    let policy_present = cpu_override || (device_pin is .Some)
+    let requested = if cpu_override {
+        "CPU".clone()
+    } else {
+        match device_pin {
+            .Some(v) => v,
+            .None => {
+                if config_device.len() > 0u64 {
+                    config_device.clone()
+                } else {
+                    "AUTO".clone()
+                }
+            },
+        }
+    }
+    let can_gpu = !gpu_off && gpu_slots > 0u32
+    if !can_gpu {
+        if policy_present && !(requested == "AUTO" || requested == "CPU") {
+            fail farm_err_at(.Unavailable, "GPU admission is disabled for farm device policy '${requested}'", "farm device policy", "enable the GPU in config or set farm-policy.json device to AUTO or CPU")
+        }
+        let out = Vec.with_capacity<Device>(1u64)
+        out.push(.Cpu)
+        return out
+    }
+    if requested != "AUTO" && requested != "GPU" {
+        let dev = match Device.from_str(requested) {
+            .Some(v) => v,
+            .None => fail farm_err_at(.Invalid, "unsupported farm device '${requested}'", "farm device policy", "use AUTO, GPU, CPU, OPTIX, CUDA, HIP, ONEAPI or METAL"),
+        }
+        let out = Vec.with_capacity<Device>(1u64)
+        out.push(dev)
+        return out
+    }
+    let devices = gpu_probe_devices()?
+    if requested == "AUTO" {
+        devices.push(.Cpu)
+    }
+    if devices.len() == 0u64 {
+        fail farm_err_at(.Unavailable, "no supported farm GPU is available", "farm device discovery", "install a supported GPU driver or set farm-policy.json device to CPU or AUTO")
+    }
+    devices
+}
+
+pub fn gpu_mixed(policy_mixed: Option<bool>, device: Device, known_release: bool) -> bool needs {} {
+    match policy_mixed {
+        .Some(v) => v,
+        .None => (!(device is .Cpu)) && known_release,
+    }
+}

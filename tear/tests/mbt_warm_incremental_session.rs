@@ -48,12 +48,10 @@ fn find_bin(name: &str, env_keys: &[&str]) -> Option<PathBuf> {
     let root = repo_root();
     let mut dirs = Vec::new();
     if let Some(td) = env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
-        let td = PathBuf::from(td);
-        dirs.push(td.join("debug"));
-        dirs.push(td.join("release"));
+        dirs.push(PathBuf::from(td).join("blood-host/bin"));
     }
-    dirs.push(root.join("target/debug"));
-    dirs.push(root.join("target/release"));
+    dirs.push(root.join("target/blood-host/bin"));
+    dirs.push(root.join("dist/blood-host/bin"));
     for dir in dirs {
         let cand = dir.join(&exe);
         if cand.is_file() {

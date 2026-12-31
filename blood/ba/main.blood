@@ -66,10 +66,30 @@ fn call_registry(verb: u32, g_bsl: [u8], args: Vec<str>) -> i32 needs { ba_bridg
     cli_registry(verb, g_bsl, ba_bridge.encode_bsl(args))
 }
 
+fn capture_farm_env() -> Result<ba_farm.FarmEnv, ba_farm.FarmError>
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, ba_farm.FarmOs, ba_bridge.Bridge }
+{
+    try {
+        let env = ba_farm.cfarm_capture_env()?
+        Result.Ok(move env)
+    } catch {
+        ba_farm.FarmError { kind, message, where_at, fix } => {
+            Result.Err(ba_farm.FarmError { kind, message, where_at, fix })
+        }
+    }
+}
+
 pub fn main() -> u8 {
-    provide { ba_bridge.Bridge, baku_client.SceneSocket, std.os.Libc, std.sys.Host } {
+    provide { ba_bridge.Bridge, baku_client.SceneSocket, std.os.Libc, std.sys.Host, std.sys.Threads.Live, ba_farm.FarmOs, ba_farm.Iroh, ba_farm.FarmTransport.Iroh, tls.Unaudited } {
         std.sys.Process.ignore_sigpipe()
-        cli_capture_cloud_keys()
+        let farm_env_res = capture_farm_env()
+        let farm_env = match farm_env_res {
+            .Ok(e) => e,
+            .Err(err) => {
+                std.sys.Stdio.eprintln(ba_farm.FarmError.format(err))
+                return exit_u8(EXIT_FAILURE)
+            }
+        }
 
         // `std.os.args()` already omits `argv[0]`.
         let argv = std.os.args()
@@ -88,6 +108,10 @@ pub fn main() -> u8 {
         let parsed = match parse_args(argv) {
             .Ok(p) => p
             .Err(err) => {
+                if !err.misplaced.is_empty() {
+                    let rc = cli_misplaced_flag(err.misplaced)
+                    return exit_u8(if rc != 0 { rc } else { err.exit_code })
+                }
                 let rc = print_cli_error(err.code, err.message, err.hint, err.exit_code, false)
                 return exit_u8(if rc != 0 { rc } else { err.exit_code })
             }
@@ -147,11 +171,11 @@ pub fn main() -> u8 {
             .ClothPresets => call_registry(ba_bridge.REG_CLOTH_PRESETS, g_bsl, Vec.new<str>())
             .SoftbodyPresets => call_registry(ba_bridge.REG_SOFTBODY_PRESETS, g_bsl, Vec.new<str>())
             .Fluid(args) => exec_subcmd(g, "fluid", args)
-            .Worker(args) => exec_subcmd(g, "worker", args)
+            .Worker(args) => ba_farm.cworker_run(farm_env, g_bsl, args)
             .Mcp(args) => exec_subcmd(g, "mcp", args)
             .Update(args) => exec_subcmd(g, "update", args)
             .Changelog(args) => exec_subcmd(g, "changelog", args)
-            .RunScript(args) => exec_run(g, args)
+            .RunScript(args) => exec_run(g, farm_env, args)
             .Run { cmd, args } => {
                 if cmd == "program.run" {
                     exec_program_run(g, args)
@@ -160,7 +184,7 @@ pub fn main() -> u8 {
                 } else if cmd == "__bku1_ping" {
                     bku1_probe(g)
                 } else {
-                    exec_command(g, cmd, args)
+                    exec_command(g, farm_env, cmd, args)
                 }
             }
         }

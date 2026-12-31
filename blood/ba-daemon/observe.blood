@@ -539,7 +539,7 @@ priv fn obs_run(
     ctx: DaemonCtx,
     read_bin: [u8],
     interval_ms: u64,
-) -> Option<str> needs { Os, ba_bridge.Bridge } {
+) -> Option<str> needs { Os, ba_bridge.Bridge, std.sys.Random } {
     let prev = Os.atomic_add(ctx.subscriptions, 1u64)
     if prev >= OBS_MAX_OBSERVERS {
         let _ = Os.atomic_sub(ctx.subscriptions, 1u64)
@@ -555,7 +555,7 @@ priv fn obs_run(
 
     let cursor_id: u64 = 0u64
     let eff_read = if is_ui_sub && !read_bin.is_empty() && read_bin[0u64] == OBS_READ_SCENE {
-        cursor_id = Os.random_u64() | 1u64
+        cursor_id = os_random_u64() | 1u64
         let cid_bytes = codec_u64_le(cursor_id)
         obs_encode_read(OBS_READ_SCENE, cid_bytes)
     } else {
@@ -589,7 +589,7 @@ pub fn observe_serve_bku1(
     observe_kind: u8,
     observe_args: [u8],
     runtime_root: str,
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Random } {
     let reply = ObsReply { fd: fd, is_binary: true, bin_id: id, partial: false }
     let empty = Vec.new<u8>()
 
@@ -633,7 +633,7 @@ pub fn observe_serve_legacy(
     fd: i32,
     raw_req: [u8],
     runtime_root: str,
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Random } {
     let reply = ObsReply { fd: fd, is_binary: false, bin_id: 0u32, partial: false }
 
     if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_ADMIT, raw_req) != 0 {

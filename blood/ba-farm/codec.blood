@@ -1,0 +1,2286 @@
+namespace ba_farm
+
+// Packed binary codecs, strict little-endian readers, canonical LEB128 varints,
+// checksums, encodings, the strict JSON arena parser/writer, IP helpers and the
+// iroh-compatible EndpointAddr/EndpointTicket postcard layout.
+
+pub struct CodecError {
+    pub message: str
+}
+
+const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3u64
+
+// ---------------------------------------------------------------------------
+// Binary writer
+// ---------------------------------------------------------------------------
+
+pub struct BinWriter {
+    pub buf: Vec<u8>
+}
+
+pub fn BinWriter.new() -> BinWriter {
+    BinWriter { buf: Vec.new<u8>() }
+}
+
+pub fn BinWriter.with_cap(cap: u64) -> BinWriter {
+    BinWriter { buf: Vec.with_capacity<u8>(cap) }
+}
+
+pub fn BinWriter.into_vec(move w: BinWriter) -> Vec<u8> {
+    w.buf
+}
+
+pub fn BinWriter.len(w: BinWriter) -> u64 {
+    w.buf.len()
+}
+
+pub fn BinWriter.put_u8(mut w: BinWriter, v: u8) {
+    w.buf.push(v)
+}
+
+pub fn BinWriter.put_bool(mut w: BinWriter, v: bool) {
+    w.buf.push(if v { 1u8 } else { 0u8 })
+}
+
+pub fn BinWriter.put_u16_le(mut w: BinWriter, v: u16) {
+    w.buf.push_u16_le(v)
+}
+
+pub fn BinWriter.put_u16_be(mut w: BinWriter, v: u16) {
+    w.buf.push_u16_be(v)
+}
+
+pub fn BinWriter.put_u32_le(mut w: BinWriter, v: u32) {
+    w.buf.push_u32_le(v)
+}
+
+pub fn BinWriter.put_u32_be(mut w: BinWriter, v: u32) {
+    w.buf.push_u32_be(v)
+}
+
+pub fn BinWriter.put_u64_le(mut w: BinWriter, v: u64) {
+    w.buf.push_u64_le(v)
+}
+
+pub fn BinWriter.put_u64_be(mut w: BinWriter, v: u64) {
+    w.buf.push_u64_be(v)
+}
+
+pub fn BinWriter.put_i32_le(mut w: BinWriter, v: i32) {
+    w.buf.push_u32_le(v.to_u32())
+}
+
+pub fn BinWriter.put_i32_be(mut w: BinWriter, v: i32) {
+    w.buf.push_u32_be(v.to_u32())
+}
+
+pub fn BinWriter.put_i64_le(mut w: BinWriter, v: i64) {
+    w.buf.push_u64_le(v.to_u64())
+}
+
+pub fn BinWriter.put_i64_be(mut w: BinWriter, v: i64) {
+    w.buf.push_u64_be(v.to_u64())
+}
+
+pub fn BinWriter.put_raw(mut w: BinWriter, data: [u8]) {
+    w.buf.push_bytes(data)
+}
+
+pub fn BinWriter.put_f32_le(mut w: BinWriter, v: f32) {
+    w.buf.push_u32_le(std.f32.to_bits(v))
+}
+
+pub fn BinWriter.put_f64_le(mut w: BinWriter, v: f64) {
+    w.buf.push_u64_le(std.f64.to_bits(v))
+}
+
+pub fn BinWriter.put_var_u64(mut w: BinWriter, v: u64) {
+    let x = v
+    while x >= 0x80u64 {
+        w.buf.push((x & 0x7fu64).to_u8() | 0x80u8)
+        x = x >> 7u64
+    }
+    w.buf.push(x.to_u8())
+}
+
+pub fn BinWriter.put_var_u32(mut w: BinWriter, v: u32) {
+    w.put_var_u64(v.to_u64())
+}
+
+pub fn BinWriter.put_var_u16(mut w: BinWriter, v: u16) {
+    w.put_var_u64(v.to_u64())
+}
+
+pub fn BinWriter.put_var_i32(mut w: BinWriter, v: i32) {
+    let u = v.to_u32()
+    let zz: u32 = if v < 0 { (u << 1u32) ^ 0xffff_ffffu32 } else { u << 1u32 }
+    w.put_var_u32(zz)
+}
+
+pub fn BinWriter.put_var_i64(mut w: BinWriter, v: i64) {
+    let u = v.to_u64()
+    let zz: u64 = if v < 0 { (u << 1u64) ^ std.u64.MAX } else { u << 1u64 }
+    w.put_var_u64(zz)
+}
+
+pub fn BinWriter.put_pc_bytes(mut w: BinWriter, data: [u8]) {
+    w.put_var_u64(data.len())
+    w.buf.push_bytes(data)
+}
+
+pub fn BinWriter.put_pc_str(mut w: BinWriter, s: str) {
+    w.put_var_u64(s.len())
+    w.buf.push_str(s)
+}
+
+pub fn BinWriter.put_le_bytes(mut w: BinWriter, data: [u8]) {
+    w.buf.push_u32_le(data.len().to_u32())
+    w.buf.push_bytes(data)
+}
+
+pub fn BinWriter.put_le_str(mut w: BinWriter, s: str) {
+    w.buf.push_u32_le(s.len().to_u32())
+    w.buf.push_str(s)
+}
+
+pub fn BinWriter.put_le_u16_str(mut w: BinWriter, s: str) {
+    w.buf.push_u16_le(s.len().to_u16())
+    w.buf.push_str(s)
+}
+
+// Postcard-style Option<bool>: 0 = None, 1 followed by a strict 0/1 bool = Some.
+pub fn BinWriter.put_opt_bool(mut w: BinWriter, v: Option<bool>) {
+    match v {
+        .None => w.put_u8(0u8),
+        .Some(b) => {
+            w.put_u8(1u8)
+            w.put_bool(b)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Binary cursor reader
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct BinCur {
+    pub pos: u64 = 0
+}
+
+pub fn BinCur.new() -> BinCur {
+    BinCur { pos: 0u64 }
+}
+
+pub fn BinCur.at(pos: u64) -> BinCur {
+    BinCur { pos: pos }
+}
+
+pub fn BinCur.rem(c: BinCur, data: [u8]) -> u64 {
+    if c.pos >= data.len() { 0u64 } else { data.len() - c.pos }
+}
+
+pub fn BinCur.at_end(c: BinCur, data: [u8]) -> bool {
+    c.pos >= data.len()
+}
+
+pub fn BinCur.finish(c: BinCur, data: [u8]) -> () fails { CodecError } {
+    let left = c.rem(data)
+    if left != 0 {
+        fail CodecError {
+            message: "trailing bytes after value: ${left} byte(s) remain at offset ${c.pos}; pass exactly the decoded slice"
+        }
+    }
+}
+
+priv fn need_bytes(c: BinCur, data: [u8], n: u64, what: str) -> () fails { CodecError } {
+    let r = c.rem(data)
+    if r < n {
+        fail CodecError {
+            message: "truncated input reading ${what} at byte offset ${c.pos}: need ${n} byte(s), only ${r} remain"
+        }
+    }
+}
+
+priv fn bytes_as_str(data: [u8], from: u64, to: u64) -> str fails { CodecError } {
+    let s = try { std.text.from_utf8_slice(data[from..to])? } catch {
+        std.Malformed { .. } => fail CodecError {
+            message: "invalid UTF-8 string bytes at offsets ${from}..${to}: fix the producer or encode as raw bytes"
+        },
+    }
+    s
+}
+
+pub fn BinCur.get_u8(mut c: BinCur, data: [u8]) -> u8 fails { CodecError } {
+    need_bytes(c, data, 1u64, "u8")?
+    let v = data[c.pos]
+    c.pos += 1u64
+    v
+}
+
+pub fn BinCur.get_bool(mut c: BinCur, data: [u8]) -> bool fails { CodecError } {
+    let v = c.get_u8(data)?
+    if v == 0u8 { return false }
+    if v == 1u8 { return true }
+    fail CodecError {
+        message: "invalid bool at byte offset ${c.pos - 1u64}: expected 0 or 1, found ${v.to_u64()}"
+    }
+}
+
+pub fn BinCur.get_opt_bool(mut c: BinCur, data: [u8]) -> Option<bool> fails { CodecError } {
+    let tag = c.get_u8(data)?
+    if tag == 0u8 { return .None }
+    if tag == 1u8 { return .Some(c.get_bool(data)?) }
+    fail CodecError {
+        message: "invalid option tag at byte offset ${c.pos - 1u64}: expected 0 or 1, found ${tag.to_u64()}"
+    }
+}
+
+pub fn BinCur.get_u16_le(mut c: BinCur, data: [u8]) -> u16 fails { CodecError } {
+    need_bytes(c, data, 2u64, "u16 little-endian")?
+    let v = std.bytes.load_u16_le(data, c.pos)
+    c.pos += 2u64
+    v
+}
+
+pub fn BinCur.get_u16_be(mut c: BinCur, data: [u8]) -> u16 fails { CodecError } {
+    need_bytes(c, data, 2u64, "u16 big-endian")?
+    let v = std.bytes.load_u16_be(data, c.pos)
+    c.pos += 2u64
+    v
+}
+
+pub fn BinCur.get_u32_le(mut c: BinCur, data: [u8]) -> u32 fails { CodecError } {
+    need_bytes(c, data, 4u64, "u32 little-endian")?
+    let v = std.bytes.load_u32_le(data, c.pos)
+    c.pos += 4u64
+    v
+}
+
+pub fn BinCur.get_u32_be(mut c: BinCur, data: [u8]) -> u32 fails { CodecError } {
+    need_bytes(c, data, 4u64, "u32 big-endian")?
+    let v = std.bytes.load_u32_be(data, c.pos)
+    c.pos += 4u64
+    v
+}
+
+pub fn BinCur.get_u64_le(mut c: BinCur, data: [u8]) -> u64 fails { CodecError } {
+    need_bytes(c, data, 8u64, "u64 little-endian")?
+    let v = std.bytes.load_u64_le(data, c.pos)
+    c.pos += 8u64
+    v
+}
+
+pub fn BinCur.get_u64_be(mut c: BinCur, data: [u8]) -> u64 fails { CodecError } {
+    need_bytes(c, data, 8u64, "u64 big-endian")?
+    let v = std.bytes.load_u64_be(data, c.pos)
+    c.pos += 8u64
+    v
+}
+
+pub fn BinCur.get_i32_le(mut c: BinCur, data: [u8]) -> i32 fails { CodecError } {
+    need_bytes(c, data, 4u64, "i32 little-endian")?
+    let v = std.bytes.load_i32_le(data, c.pos)
+    c.pos += 4u64
+    v
+}
+
+pub fn BinCur.get_i32_be(mut c: BinCur, data: [u8]) -> i32 fails { CodecError } {
+    need_bytes(c, data, 4u64, "i32 big-endian")?
+    let v = std.bytes.load_i32_be(data, c.pos)
+    c.pos += 4u64
+    v
+}
+
+pub fn BinCur.get_i64_le(mut c: BinCur, data: [u8]) -> i64 fails { CodecError } {
+    need_bytes(c, data, 8u64, "i64 little-endian")?
+    let v = std.bytes.load_i64_le(data, c.pos)
+    c.pos += 8u64
+    v
+}
+
+pub fn BinCur.get_i64_be(mut c: BinCur, data: [u8]) -> i64 fails { CodecError } {
+    need_bytes(c, data, 8u64, "i64 big-endian")?
+    let v = std.bytes.load_i64_be(data, c.pos)
+    c.pos += 8u64
+    v
+}
+
+pub fn BinCur.get_f32_le(mut c: BinCur, data: [u8]) -> f32 fails { CodecError } {
+    let bits = c.get_u32_le(data)?
+    std.f32.from_bits(bits)
+}
+
+pub fn BinCur.get_f64_le(mut c: BinCur, data: [u8]) -> f64 fails { CodecError } {
+    let bits = c.get_u64_le(data)?
+    std.f64.from_bits(bits)
+}
+
+pub fn BinCur.get_raw(mut c: BinCur, data: [u8], n: u64) -> Vec<u8> fails { CodecError } {
+    need_bytes(c, data, n, "raw bytes")?
+    let start = c.pos
+    c.pos += n
+    data[start..c.pos].to_vec()
+}
+
+pub fn BinCur.get_arr16(mut c: BinCur, data: [u8]) -> [u8; 16] fails { CodecError } {
+    need_bytes(c, data, 16u64, "16-byte array")?
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        out[i] = data[c.pos + i]
+    }
+    c.pos += 16u64
+    out
+}
+
+pub fn BinCur.get_arr32(mut c: BinCur, data: [u8]) -> [u8; 32] fails { CodecError } {
+    need_bytes(c, data, 32u64, "32-byte array")?
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        out[i] = data[c.pos + i]
+    }
+    c.pos += 32u64
+    out
+}
+
+pub fn BinCur.get_arr64(mut c: BinCur, data: [u8]) -> [u8; 64] fails { CodecError } {
+    need_bytes(c, data, 64u64, "64-byte array")?
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..64u64 {
+        out[i] = data[c.pos + i]
+    }
+    c.pos += 64u64
+    out
+}
+
+// Strict canonical LEB128 u64: rejects overlong encodings and a 10th byte above 1.
+pub fn BinCur.get_var_u64(mut c: BinCur, data: [u8]) -> u64 fails { CodecError } {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    let index: u64 = 0u64
+    while index < 10u64 {
+        need_bytes(c, data, 1u64, "u64 varint byte")?
+        let b = data[c.pos]
+        c.pos += 1u64
+        if index > 0u64 && b == 0u8 {
+            fail CodecError {
+                message: "non-canonical varint at byte offset ${c.pos - 1u64}: trailing zero byte makes the LEB128 encoding overlong"
+            }
+        }
+        if index == 9u64 && b > 1u8 {
+            fail CodecError {
+                message: "varint overflow at byte offset ${c.pos - 1u64}: 10th LEB128 byte must be 0 or 1 for u64"
+            }
+        }
+        result = result | (b & 0x7fu8).to_u64() << shift
+        if b < 0x80u8 {
+            return result
+        }
+        shift += 7u64
+        index += 1u64
+    }
+    fail CodecError {
+        message: "varint overflow at byte offset ${c.pos}: u64 LEB128 uses more than 10 bytes"
+    }
+}
+
+pub fn BinCur.get_var_u32(mut c: BinCur, data: [u8]) -> u32 fails { CodecError } {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    let index: u64 = 0u64
+    while index < 5u64 {
+        need_bytes(c, data, 1u64, "u32 varint byte")?
+        let b = data[c.pos]
+        c.pos += 1u64
+        if index > 0u64 && b == 0u8 {
+            fail CodecError {
+                message: "non-canonical varint at byte offset ${c.pos - 1u64}: overlong u32 LEB128 encoding"
+            }
+        }
+        if index == 4u64 && b > 0x0fu8 {
+            fail CodecError {
+                message: "varint overflow at byte offset ${c.pos - 1u64}: 5th LEB128 byte exceeds 0x0f for u32"
+            }
+        }
+        result = result | (b & 0x7fu8).to_u64() << shift
+        if b < 0x80u8 {
+            return result.to_u32()
+        }
+        shift += 7u64
+        index += 1u64
+    }
+    fail CodecError {
+        message: "varint overflow at byte offset ${c.pos}: u32 LEB128 uses more than 5 bytes"
+    }
+}
+
+pub fn BinCur.get_var_u16(mut c: BinCur, data: [u8]) -> u16 fails { CodecError } {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    let index: u64 = 0u64
+    while index < 3u64 {
+        need_bytes(c, data, 1u64, "u16 varint byte")?
+        let b = data[c.pos]
+        c.pos += 1u64
+        if index > 0u64 && b == 0u8 {
+            fail CodecError {
+                message: "non-canonical varint at byte offset ${c.pos - 1u64}: overlong u16 LEB128 encoding"
+            }
+        }
+        if index == 2u64 && b > 0x03u8 {
+            fail CodecError {
+                message: "varint overflow at byte offset ${c.pos - 1u64}: 3rd LEB128 byte exceeds 0x03 for u16"
+            }
+        }
+        result = result | (b & 0x7fu8).to_u64() << shift
+        if b < 0x80u8 {
+            return result.to_u16()
+        }
+        shift += 7u64
+        index += 1u64
+    }
+    fail CodecError {
+        message: "varint overflow at byte offset ${c.pos}: u16 LEB128 uses more than 3 bytes"
+    }
+}
+
+pub fn BinCur.get_var_i32(mut c: BinCur, data: [u8]) -> i32 fails { CodecError } {
+    let n = c.get_var_u32(data)?
+    let half = (n >> 1u32).to_i32()
+    if n & 1u32 == 1u32 { ~half } else { half }
+}
+
+pub fn BinCur.get_var_i64(mut c: BinCur, data: [u8]) -> i64 fails { CodecError } {
+    let n = c.get_var_u64(data)?
+    let half = (n >> 1u64).to_i64()
+    if n & 1u64 == 1u64 { ~half } else { half }
+}
+
+pub fn BinCur.get_pc_bytes(mut c: BinCur, data: [u8], max_len: u64) -> Vec<u8> fails { CodecError } {
+    let n = c.get_var_u64(data)?
+    if n > max_len {
+        fail CodecError {
+            message: "length-prefixed byte field at offset ${c.pos}: declared ${n} bytes exceeds limit ${max_len}"
+        }
+    }
+    c.get_raw(data, n)?
+}
+
+pub fn BinCur.get_pc_str(mut c: BinCur, data: [u8], max_len: u64) -> str fails { CodecError } {
+    let bytes = c.get_pc_bytes(data, max_len)?
+    bytes_as_str(bytes, 0u64, bytes.len())?
+}
+
+pub fn BinCur.get_le_bytes(mut c: BinCur, data: [u8], max_len: u64) -> Vec<u8> fails { CodecError } {
+    let n32 = c.get_u32_le(data)?
+    let n = n32.to_u64()
+    if n > max_len {
+        fail CodecError {
+            message: "u32-length byte field at offset ${c.pos}: declared ${n} bytes exceeds limit ${max_len}"
+        }
+    }
+    c.get_raw(data, n)?
+}
+
+pub fn BinCur.get_le_str(mut c: BinCur, data: [u8], max_len: u64) -> str fails { CodecError } {
+    let bytes = c.get_le_bytes(data, max_len)?
+    bytes_as_str(bytes, 0u64, bytes.len())?
+}
+
+pub fn BinCur.get_le_u16_str(mut c: BinCur, data: [u8], max_len: u64) -> str fails { CodecError } {
+    let n16 = c.get_u16_le(data)?
+    let n = n16.to_u64()
+    if n > max_len {
+        fail CodecError {
+            message: "u16-length string at offset ${c.pos}: declared ${n} bytes exceeds limit ${max_len}"
+        }
+    }
+    need_bytes(c, data, n, "u16-length string body")?
+    let start = c.pos
+    c.pos += n
+    bytes_as_str(data, start, start + n)?
+}
+
+// ---------------------------------------------------------------------------
+// BSL string lists (u32le count followed by u32le-length UTF-8 strings)
+// ---------------------------------------------------------------------------
+
+pub fn bsl_encode(items: Vec<str>) -> Vec<u8> {
+    let w = BinWriter.with_cap(4u64 + items.len() * 8u64)
+    w.put_u32_le(items.len().to_u32())
+    for i in 0..items.len() {
+        w.put_le_str(items[i])
+    }
+    BinWriter.into_vec(move w)
+}
+
+pub fn bsl_decode(data: [u8]) -> Vec<str> fails { CodecError } {
+    let c = BinCur.new()
+    let count32 = c.get_u32_le(data)?
+    let count = count32.to_u64()
+    if count > c.rem(data) / 4u64 {
+        fail CodecError {
+            message: "BSL list header declares ${count} strings but only ${c.rem(data)} byte(s) remain for their length prefixes"
+        }
+    }
+    let out = Vec.with_capacity<str>(count)
+    for _ in 0..count {
+        let item = c.get_le_str(data, data.len())?
+        out.push(item)
+    }
+    c.finish(data)?
+    out
+}
+
+// ---------------------------------------------------------------------------
+// FNV-1a 64
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn fnv1a_64(data: [u8]) -> u64 {
+    let h = FNV1A_64_OFFSET
+    for i in 0..data.len() {
+        h = (h ^ data[i].to_u64()) * FNV1A_64_PRIME
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn fnv1a_64_parts(a: [u8], b: [u8]) -> u64 {
+    let h = FNV1A_64_OFFSET
+    for i in 0..a.len() {
+        h = (h ^ a[i].to_u64()) * FNV1A_64_PRIME
+    }
+    // 0x00 separator between the two parts.
+    h = h * FNV1A_64_PRIME
+    for i in 0..b.len() {
+        h = (h ^ b[i].to_u64()) * FNV1A_64_PRIME
+    }
+    h
+}
+
+pub fn fnv1a_64_hex(v: u64) -> str {
+    std.text.fmt_hex_u64(v, 16u64)
+}
+
+// ---------------------------------------------------------------------------
+// Hex and Base32
+// ---------------------------------------------------------------------------
+
+pub fn hex_encode(data: [u8]) -> str {
+    std.enc.hex_str(data)
+}
+
+pub fn hex_encode_16(data: [u8; 16]) -> str {
+    std.enc.hex_str(data)
+}
+
+pub fn hex_encode_32(data: [u8; 32]) -> str {
+    std.enc.hex_32(data)
+}
+
+priv fn take_arr16(data: [u8]) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { out[i] = data[i] }
+    out
+}
+
+priv fn take_arr32(data: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = data[i] }
+    out
+}
+
+pub fn hex_decode_strict_lower(s: str) -> Vec<u8> fails { CodecError } {
+    if s.len() % 2u64 != 0u64 {
+        fail CodecError {
+            message: "hex string has odd length ${s.len()}: every byte needs two hex digits"
+        }
+    }
+    if !std.enc.is_lower_hex(s) {
+        fail CodecError {
+            message: "hex string must be lowercase digits 0-9a-f; uppercase or non-hex characters found"
+        }
+    }
+    let out = try { std.enc.hex_decode_vec(s)? } catch {
+        std.Malformed { .. } => fail CodecError {
+            message: "hex string could not be decoded; expected lowercase digits 0-9a-f with even length"
+        },
+    }
+    out
+}
+
+pub fn hex_decode_any(s: str) -> Vec<u8> fails { CodecError } {
+    if s.len() % 2u64 != 0u64 {
+        fail CodecError {
+            message: "hex string has odd length ${s.len()}: every byte needs two hex digits"
+        }
+    }
+    let out = try { std.enc.hex_decode_vec(s)? } catch {
+        std.Malformed { .. } => fail CodecError {
+            message: "hex string contains a non-hex character; expected digits 0-9a-f or 0-9A-F"
+        },
+    }
+    out
+}
+
+pub fn hex_decode_16(s: str) -> [u8; 16] fails { CodecError } {
+    let v = hex_decode_any(s)?
+    if v.len() != 16u64 {
+        fail CodecError {
+            message: "hex string decodes to ${v.len()} byte(s), expected exactly 16 bytes (32 hex digits)"
+        }
+    }
+    take_arr16(v)
+}
+
+pub fn hex_decode_32(s: str) -> [u8; 32] fails { CodecError } {
+    let v = hex_decode_any(s)?
+    if v.len() != 32u64 {
+        fail CodecError {
+            message: "hex string decodes to ${v.len()} byte(s), expected exactly 32 bytes (64 hex digits)"
+        }
+    }
+    take_arr32(v)
+}
+
+pub fn base32_lower_nopad_encode(data: [u8]) -> str {
+    let upper = std.enc.base32_str(data, std.enc.Base32.StandardNoPad)
+    std.text.ascii_lower_str(upper)
+}
+
+pub fn base32_lower_nopad_decode(s: str) -> Vec<u8> fails { CodecError } {
+    let n = s.len()
+    let rem = n % 8u64
+    if rem == 1u64 || rem == 3u64 || rem == 6u64 {
+        fail CodecError {
+            message: "base32 string length ${n} is not a valid unpadded RFC 4648 length (remainder ${rem} mod 8)"
+        }
+    }
+    for i in 0..n {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '2' && b <= '7')
+        if !ok {
+            fail CodecError {
+                message: "base32 string contains invalid byte at offset ${i}: expected lowercase a-z and 2-7 without padding"
+            }
+        }
+    }
+    let upper = std.text.ascii_upper_str(s)
+    let bytes = try { std.enc.base32_decode_vec(upper, std.enc.Base32.StandardNoPad)? } catch {
+        std.Malformed { .. } => fail CodecError {
+            message: "base32 string could not be decoded; check the lowercase RFC 4648 no-pad alphabet and length"
+        },
+    }
+    let canonical = base32_lower_nopad_encode(bytes)
+    if canonical != s {
+        fail CodecError {
+            message: "non-canonical base32 string: trailing padding bits are non-zero or encoding is not minimal"
+        }
+    }
+    bytes
+}
+
+// ---------------------------------------------------------------------------
+// Hashes, crypto and randomness
+// ---------------------------------------------------------------------------
+
+pub fn sha256_bytes(data: [u8]) -> [u8; 32] {
+    std.crypto.sha256(data)
+}
+
+pub fn sha256_two(a: [u8], b: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(a)
+    h.update(b)
+    h.finish()
+}
+
+pub fn sha256_three(a: [u8], b: [u8], c: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(a)
+    h.update(b)
+    h.update(c)
+    h.finish()
+}
+
+pub fn blake3_bytes(data: [u8]) -> [u8; 32] {
+    std.hash.blake3(data)
+}
+
+pub fn blake3_derive(ctx: str, material: [u8]) -> [u8; 32] {
+    std.hash.blake3_derive_key(ctx, material)
+}
+
+pub fn blake3_keyed(key: [u8; 32], data: [u8]) -> [u8; 32] {
+    std.hash.blake3_keyed(key, data)
+}
+
+pub fn crc32_ieee(data: [u8]) -> u32 {
+    std.hash.crc32(data)
+}
+
+pub fn ed25519_pub(seed: [u8; 32]) -> [u8; 32] {
+    std.crypto.ed25519_public(seed)
+}
+
+pub fn ed25519_sign(seed: [u8; 32], msg: [u8]) -> [u8; 64] {
+    std.crypto.ed25519_sign_bytes(seed, msg)
+}
+
+pub fn ed25519_verify(pk: [u8; 32], msg: [u8], sig: [u8; 64]) -> bool {
+    match std.crypto.ed25519_verify_bytes(pk, msg, sig) {
+        .Valid => true,
+        .Invalid => false,
+    }
+}
+
+pub fn ct_eq_bytes(a: [u8], b: [u8]) -> bool {
+    std.crypto.ct_eq(a, b)
+}
+
+pub fn ct_eq_32(a: [u8; 32], b: [u8; 32]) -> bool {
+    std.crypto.ct_eq_fixed(a, b)
+}
+
+pub fn rand_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { CodecError } {
+    let out = try { std.sys.Random.bytes(n)? } catch {
+        std.os.Errno { .. } => fail CodecError {
+            message: "OS random source failed while requesting ${n} byte(s); check the process entropy source"
+        },
+    }
+    out
+}
+
+pub fn rand_id16() -> [u8; 16] needs { std.sys.Random } fails { CodecError } {
+    let b = rand_bytes(16u64)?
+    take_arr16(b)
+}
+
+pub fn rand_hash32() -> [u8; 32] needs { std.sys.Random } fails { CodecError } {
+    let b = rand_bytes(32u64)?
+    take_arr32(b)
+}
+
+pub fn rand_u64() -> u64 needs { std.sys.Random } fails { CodecError } {
+    let b = rand_bytes(8u64)?
+    std.bytes.load_u64_le(b, 0u64)
+}
+
+pub fn rand_nonzero_u64() -> u64 needs { std.sys.Random } fails { CodecError } {
+    let v = rand_u64()?
+    while v == 0u64 {
+        v = rand_u64()?
+    }
+    v
+}
+
+pub fn rand_hex(nbytes: u64) -> str needs { std.sys.Random } fails { CodecError } {
+    let b = rand_bytes(nbytes)?
+    hex_encode(b)
+}
+
+// ---------------------------------------------------------------------------
+// Formatting and strict scalar parsing
+// ---------------------------------------------------------------------------
+
+pub fn pad_u64_zero(v: u64, width: u64) -> str {
+    let digits = u64_to_str(v)
+    let out = std.text.with_capacity(width)
+    if digits.len() < width {
+        for _ in digits.len()..width {
+            out.push_byte('0')
+        }
+    }
+    out.push(digits)
+    out
+}
+
+pub fn u64_to_str(v: u64) -> str {
+    let s = ""
+    s.push_u64(v)
+    s
+}
+
+pub fn i64_to_str(v: i64) -> str {
+    let s = ""
+    s.push_i64(v)
+    s
+}
+
+pub fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.len() == 0u64 { return .None }
+    let v: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        let max_before = (std.u64.MAX - d) / 10u64
+        if v > max_before { return .None }
+        v = v * 10u64 + d
+    }
+    .Some(v)
+}
+
+pub fn parse_i64_strict(s: str) -> Option<i64> {
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let mut_pos = 0u64
+    let neg = s.byte(0) == '-'
+    if neg { mut_pos = 1u64 }
+    if mut_pos >= n { return .None }
+    let mag: u64 = 0u64
+    for i in mut_pos..n {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        let max_before = (std.u64.MAX - d) / 10u64
+        if mag > max_before { return .None }
+        mag = mag * 10u64 + d
+    }
+    if neg {
+        if mag == 0u64 { return .Some(0i64) }
+        if mag > 9223372036854775808u64 { return .None }
+        if mag == 9223372036854775808u64 { return .Some(std.i64.MIN) }
+        return .Some(-mag.to_i64())
+    }
+    if mag > 9223372036854775807u64 { return .None }
+    .Some(mag.to_i64())
+}
+
+pub fn parse_u16_strict(s: str) -> Option<u16> {
+    let v = parse_u64_strict(s) ?? return .None
+    if v > 65535u64 { return .None }
+    .Some(v.to_u16())
+}
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    std.bytes.eq(a, b)
+}
+
+pub fn bytes_cmp(a: [u8], b: [u8]) -> Ordering {
+    std.bytes.cmp(a, b)
+}
+
+pub fn bytes_starts_with(a: [u8], prefix: [u8]) -> bool {
+    std.bytes.starts_with(a, prefix)
+}
+
+pub fn bytes_slice_vec(data: [u8], from: u64, to: u64) -> Vec<u8> {
+    data[from..to].to_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Strict JSON arena
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum JsonKind {
+    Null,
+    Bool,
+    Int,
+    Uint,
+    Float,
+    Str,
+    Arr,
+    Obj,
+}
+
+pub struct JsonNode {
+    pub kind: JsonKind
+    pub bool_value: bool = false
+    pub int_value: i64 = 0
+    pub uint_value: u64 = 0
+    pub float_value: f64 = 0.0
+    pub raw: str = ""
+    pub str_value: str = ""
+    pub start: u32 = 0
+    pub count: u32 = 0
+}
+
+pub struct JsonDoc {
+    pub nodes: Vec<JsonNode>
+    pub elems: Vec<u32>
+    pub keys: Vec<str>
+    pub vals: Vec<u32>
+    pub root_node: u32 = 0
+}
+
+pub fn JsonDoc.root(doc: JsonDoc) -> u32 {
+    doc.root_node
+}
+
+pub fn JsonDoc.kind(doc: JsonDoc, node: u32) -> JsonKind {
+    if node.to_u64() >= doc.nodes.len() { return .Null }
+    doc.nodes[node.to_u64()].kind
+}
+
+pub fn JsonDoc.is_null(doc: JsonDoc, node: u32) -> bool {
+    doc.kind(node) is .Null
+}
+
+pub fn JsonDoc.as_bool(doc: JsonDoc, node: u32) -> Option<bool> {
+    let i = node.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    let n = doc.nodes[i]
+    if n.kind is .Bool { return .Some(n.bool_value) }
+    .None
+}
+
+pub fn JsonDoc.as_i64(doc: JsonDoc, node: u32) -> Option<i64> {
+    let i = node.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    let n = doc.nodes[i]
+    match n.kind {
+        .Int => .Some(n.int_value),
+        .Uint => {
+            if n.uint_value <= 9223372036854775807u64 {
+                .Some(n.uint_value.to_i64())
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+pub fn JsonDoc.as_u64(doc: JsonDoc, node: u32) -> Option<u64> {
+    let i = node.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    let n = doc.nodes[i]
+    match n.kind {
+        .Uint => .Some(n.uint_value),
+        .Int => {
+            if n.int_value >= 0i64 {
+                .Some(n.int_value.to_u64())
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+pub fn JsonDoc.as_f64(doc: JsonDoc, node: u32) -> Option<f64> {
+    let i = node.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    let n = doc.nodes[i]
+    match n.kind {
+        .Float => .Some(n.float_value),
+        .Int => .Some(n.int_value.to_f64()),
+        .Uint => .Some(n.uint_value.to_f64()),
+        _ => .None,
+    }
+}
+
+pub fn JsonDoc.as_str(doc: JsonDoc, node: u32) -> Option<str> {
+    let i = node.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    let n = doc.nodes[i]
+    if n.kind is .Str { return .Some(n.str_value.clone()) }
+    .None
+}
+
+pub fn JsonDoc.arr_len(doc: JsonDoc, node: u32) -> u64 {
+    let i = node.to_u64()
+    if i >= doc.nodes.len() { return 0u64 }
+    let n = doc.nodes[i]
+    if n.kind is .Arr { n.count.to_u64() } else { 0u64 }
+}
+
+pub fn JsonDoc.arr_at(doc: JsonDoc, node: u32, index: u64) -> Option<u32> {
+    let i = node.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    let n = doc.nodes[i]
+    if !(n.kind is .Arr) { return .None }
+    if index >= n.count.to_u64() { return .None }
+    let at = n.start.to_u64() + index
+    if at >= doc.elems.len() { return .None }
+    .Some(doc.elems[at])
+}
+
+pub fn JsonDoc.obj_len(doc: JsonDoc, node: u32) -> u64 {
+    let i = node.to_u64()
+    if i >= doc.nodes.len() { return 0u64 }
+    let n = doc.nodes[i]
+    if n.kind is .Obj { n.count.to_u64() } else { 0u64 }
+}
+
+pub fn JsonDoc.obj_key_at(doc: JsonDoc, node: u32, index: u64) -> Option<str> {
+    let i = node.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    let n = doc.nodes[i]
+    if !(n.kind is .Obj) { return .None }
+    if index >= n.count.to_u64() { return .None }
+    let at = n.start.to_u64() + index
+    if at >= doc.keys.len() { return .None }
+    .Some(doc.keys[at].clone())
+}
+
+pub fn JsonDoc.obj_val_at(doc: JsonDoc, node: u32, index: u64) -> Option<u32> {
+    let i = node.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    let n = doc.nodes[i]
+    if !(n.kind is .Obj) { return .None }
+    if index >= n.count.to_u64() { return .None }
+    let at = n.start.to_u64() + index
+    if at >= doc.vals.len() { return .None }
+    .Some(doc.vals[at])
+}
+
+pub fn JsonDoc.obj_get(doc: JsonDoc, node: u32, key: str) -> Option<u32> {
+    let i = node.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    let n = doc.nodes[i]
+    if !(n.kind is .Obj) { return .None }
+    let start = n.start.to_u64()
+    let count = n.count.to_u64()
+    for j in 0..count {
+        let at = start + j
+        if at < doc.keys.len() && at < doc.vals.len() {
+            if doc.keys[at] == key { return .Some(doc.vals[at]) }
+        }
+    }
+    .None
+}
+
+pub fn JsonDoc.obj_check_only_keys(doc: JsonDoc, node: u32, allowed: [str]) -> bool {
+    let i = node.to_u64()
+    if i >= doc.nodes.len() { return false }
+    let n = doc.nodes[i]
+    if !(n.kind is .Obj) { return false }
+    let start = n.start.to_u64()
+    let count = n.count.to_u64()
+    for j in 0..count {
+        let at = start + j
+        let key = doc.keys[at]
+        let found = false
+        for a in 0..allowed.len() {
+            if allowed[a] == key {
+                found = true
+                break
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn decode_pointer_token(ptr: str, from: u64, to: u64) -> Option<str> {
+    let has_tilde = false
+    for i in from..to {
+        if ptr.byte(i) == '~' { has_tilde = true; break }
+    }
+    if !has_tilde {
+        let owned = ""
+        owned.push(ptr[from..to])
+        return .Some(owned)
+    }
+    let out = ""
+    let chunk = from
+    let i = from
+    while i < to {
+        if ptr.byte(i) == '~' {
+            if i + 1u64 >= to { return .None }
+            let next = ptr.byte(i + 1u64)
+            if i > chunk { out.push(ptr[chunk..i]) }
+            if next == '0' { out.push_byte('~') }
+            else if next == '1' { out.push_byte('/') }
+            else { return .None }
+            i += 2u64
+            chunk = i
+        } else {
+            i += 1u64
+        }
+    }
+    if to > chunk { out.push(ptr[chunk..to]) }
+    .Some(out)
+}
+
+priv fn pointer_array_index(tok: str) -> Option<u64> {
+    if tok.len() == 0u64 { return .None }
+    let first = tok.byte(0)
+    if first == '0' {
+        if tok.len() == 1u64 { return .Some(0u64) }
+        return .None
+    }
+    if first < '1' || first > '9' { return .None }
+    let v: u64 = 0u64
+    for i in 0..tok.len() {
+        let b = tok.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10u64 { return .None }
+        v = v * 10u64 + d
+    }
+    .Some(v)
+}
+
+pub fn JsonDoc.pointer(doc: JsonDoc, node: u32, ptr: str) -> Option<u32> {
+    if ptr.len() == 0u64 { return .Some(node) }
+    if ptr.byte(0) != '/' { return .None }
+    let cur = node
+    let n = ptr.len()
+    let i: u64 = 1u64
+    while i <= n {
+        let end: u64 = i
+        while end < n && ptr.byte(end) != '/' { end += 1u64 }
+        let tok = decode_pointer_token(ptr, i, end) ?? return .None
+        match doc.kind(cur) {
+            .Obj => {
+                let next = doc.obj_get(cur, tok) ?? return .None
+                cur = next
+            },
+            .Arr => {
+                let idx = pointer_array_index(tok) ?? return .None
+                let next = doc.arr_at(cur, idx) ?? return .None
+                cur = next
+            },
+            _ => return .None,
+        }
+        if end >= n { break }
+        i = end + 1u64
+    }
+    .Some(cur)
+}
+
+// Strict JSON parser.
+
+priv struct JsonParser {
+    nodes: Vec<JsonNode>
+    elems: Vec<u32>
+    keys: Vec<str>
+    vals: Vec<u32>
+    pos: u64
+    max_depth: u64
+    reject_dup: bool
+}
+
+priv fn JsonParser.peek(p: JsonParser, src: [u8]) -> Option<u8> {
+    if p.pos < src.len() { .Some(src[p.pos]) } else { .None }
+}
+
+priv fn JsonParser.skip_ws(mut p: JsonParser, src: [u8]) {
+    let going = true
+    while going && p.pos < src.len() {
+        let b = src[p.pos]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            p.pos += 1u64
+        } else {
+            going = false
+        }
+    }
+}
+
+priv fn JsonParser.push_node(mut p: JsonParser, move node: JsonNode) -> u32 {
+    p.nodes.push(node)
+    (p.nodes.len() - 1u64).to_u32()
+}
+
+priv fn JsonParser.parse_hex4(mut p: JsonParser, src: [u8]) -> u32 fails { CodecError } {
+    if p.pos + 4u64 > src.len() {
+        fail CodecError {
+            message: "invalid JSON at byte ${p.pos}: incomplete \\uXXXX escape; expected 4 hex digits"
+        }
+    }
+    let v: u32 = 0u32
+    for i in 0..4u64 {
+        let b = src[p.pos + i]
+        let nib = std.enc.hex_nibble(b) ?? fail CodecError {
+            message: "invalid JSON at byte ${p.pos + i}: \\uXXXX escape expects hex digits 0-9a-fA-F"
+        }
+        v = (v << 4u32) | nib.to_u32()
+    }
+    p.pos += 4u64
+    v
+}
+
+priv fn JsonParser.parse_string(mut p: JsonParser, src: [u8]) -> str fails { CodecError } {
+    // Caller verified src[p.pos] == '"'.
+    p.pos += 1u64
+    let out = ""
+    let chunk = p.pos
+    while p.pos < src.len() {
+        let b = src[p.pos]
+        if b == '"' {
+            if p.pos > chunk {
+                out.push(bytes_as_str(src, chunk, p.pos)?)
+            }
+            p.pos += 1u64
+            return out
+        }
+        if b < 0x20u8 {
+            fail CodecError {
+                message: "invalid JSON at byte ${p.pos}: unescaped control character in string (use \\u00XX)"
+            }
+        }
+        if b == '\\' {
+            if p.pos > chunk {
+                out.push(bytes_as_str(src, chunk, p.pos)?)
+            }
+            p.pos += 1u64
+            if p.pos >= src.len() {
+                fail CodecError {
+                    message: "invalid JSON at byte ${p.pos}: unterminated escape sequence at end of input"
+                }
+            }
+            let esc = src[p.pos]
+            p.pos += 1u64
+            match esc {
+                '"' => out.push_byte('"'),
+                '\\' => out.push_byte('\\'),
+                '/' => out.push_byte('/'),
+                'b' => out.push_byte(0x08u8),
+                'f' => out.push_byte(0x0cu8),
+                'n' => out.push_byte(0x0au8),
+                'r' => out.push_byte(0x0du8),
+                't' => out.push_byte(0x09u8),
+                'u' => {
+                    let code = p.parse_hex4(src)?
+                    if code >= 0xd800u32 && code <= 0xdbffu32 {
+                        if p.pos + 2u64 > src.len() || src[p.pos] != '\\' || src[p.pos + 1u64] != 'u' {
+                            fail CodecError {
+                                message: "invalid JSON at byte ${p.pos}: lone high surrogate \\u${std.text.fmt_hex_u64(code.to_u64(), 4u64)}; add its low surrogate escape"
+                            }
+                        }
+                        p.pos += 2u64
+                        let low = p.parse_hex4(src)?
+                        if low < 0xdc00u32 || low > 0xdfffu32 {
+                            fail CodecError {
+                                message: "invalid JSON at byte ${p.pos}: high surrogate must be followed by a low surrogate in 0xdc00..0xdfff"
+                            }
+                        }
+                        let cp = 0x10000u32 + (((code - 0xd800u32) << 10u32) | (low - 0xdc00u32))
+                        out.push_scalar(cp)
+                    } else if code >= 0xdc00u32 && code <= 0xdfffu32 {
+                        fail CodecError {
+                            message: "invalid JSON at byte ${p.pos}: lone low surrogate escape is not a valid scalar value"
+                        }
+                    } else {
+                        out.push_scalar(code)
+                    }
+                },
+                _ => fail CodecError {
+                    message: "invalid JSON at byte ${p.pos - 1u64}: unknown string escape; use \\\" \\\\ \\/ \\b \\f \\n \\r \\t or \\uXXXX"
+                },
+            }
+            chunk = p.pos
+        } else {
+            p.pos += 1u64
+        }
+    }
+    fail CodecError {
+        message: "invalid JSON at byte ${p.pos}: unterminated string literal"
+    }
+}
+
+priv fn JsonParser.parse_number(mut p: JsonParser, src: [u8]) -> JsonNode fails { CodecError } {
+    let start = p.pos
+    let neg = src[p.pos] == '-'
+    if neg { p.pos += 1u64 }
+    if p.pos >= src.len() {
+        fail CodecError {
+            message: "invalid JSON at byte ${p.pos}: expected digits after '-'"
+        }
+    }
+    let first = src[p.pos]
+    if first == '0' {
+        p.pos += 1u64
+        if p.pos < src.len() {
+            let nb = src[p.pos]
+            if nb >= '0' && nb <= '9' {
+                fail CodecError {
+                    message: "invalid JSON at byte ${p.pos}: leading zero in number"
+                }
+            }
+        }
+    } else if first >= '1' && first <= '9' {
+        p.pos += 1u64
+        while p.pos < src.len() {
+            let nb = src[p.pos]
+            if nb >= '0' && nb <= '9' { p.pos += 1u64 } else { break }
+        }
+    } else {
+        fail CodecError {
+            message: "invalid JSON at byte ${p.pos}: number must start with 0 or 1-9"
+        }
+    }
+    let is_float = false
+    if p.pos < src.len() && src[p.pos] == '.' {
+        is_float = true
+        p.pos += 1u64
+        if p.pos >= src.len() || src[p.pos] < '0' || src[p.pos] > '9' {
+            fail CodecError {
+                message: "invalid JSON at byte ${p.pos}: missing digits after decimal point"
+            }
+        }
+        while p.pos < src.len() {
+            let nb = src[p.pos]
+            if nb >= '0' && nb <= '9' { p.pos += 1u64 } else { break }
+        }
+    }
+    if p.pos < src.len() && (src[p.pos] == 'e' || src[p.pos] == 'E') {
+        is_float = true
+        p.pos += 1u64
+        if p.pos < src.len() && (src[p.pos] == '+' || src[p.pos] == '-') {
+            p.pos += 1u64
+        }
+        if p.pos >= src.len() || src[p.pos] < '0' || src[p.pos] > '9' {
+            fail CodecError {
+                message: "invalid JSON at byte ${p.pos}: missing exponent digits"
+            }
+        }
+        while p.pos < src.len() {
+            let nb = src[p.pos]
+            if nb >= '0' && nb <= '9' { p.pos += 1u64 } else { break }
+        }
+    }
+    let raw = bytes_as_str(src, start, p.pos)?
+    if is_float {
+        let f = try { std.num.parse_f64(raw)? } catch {
+            std.Malformed { .. } => fail CodecError {
+                message: "invalid JSON float literal at byte ${start}: '${raw}' is not a decimal float"
+            },
+        }
+        if !std.f64.is_finite(f) {
+            fail CodecError {
+                message: "invalid JSON float literal at byte ${start}: '${raw}' is not finite"
+            }
+        }
+        return JsonNode { kind: JsonKind.Float, float_value: f, raw: raw }
+    }
+    let dstart = if neg { start + 1u64 } else { start }
+    let digits = bytes_as_str(src, dstart, p.pos)?
+    let mag = try { std.text.parse_u64(digits)? } catch {
+        std.Malformed { .. } => fail CodecError {
+            message: "invalid JSON integer at byte ${start}: expected decimal digits"
+        },
+        std.Overflow { .. } => fail CodecError {
+            message: "invalid JSON integer at byte ${start}: '${raw}' does not fit in 64 bits"
+        },
+    }
+    if neg {
+        if mag == 0u64 {
+            return JsonNode { kind: JsonKind.Int, int_value: 0i64 }
+        }
+        if mag > 9223372036854775808u64 {
+            fail CodecError {
+                message: "invalid JSON integer at byte ${start}: '${raw}' is below the i64 minimum"
+            }
+        }
+        if mag == 9223372036854775808u64 {
+            return JsonNode { kind: JsonKind.Int, int_value: std.i64.MIN }
+        }
+        return JsonNode { kind: JsonKind.Int, int_value: -mag.to_i64() }
+    }
+    if mag <= 9223372036854775807u64 {
+        return JsonNode { kind: JsonKind.Int, int_value: mag.to_i64() }
+    }
+    JsonNode { kind: JsonKind.Uint, uint_value: mag }
+}
+
+priv fn JsonParser.parse_array(mut p: JsonParser, src: [u8], depth: u64) -> u32 fails { CodecError } {
+    p.pos += 1u64
+    p.skip_ws(src)
+    if p.peek(src) is .Some(c) && c == ']' {
+        p.pos += 1u64
+        let start = p.elems.len().to_u32()
+        return p.push_node(JsonNode { kind: JsonKind.Arr, start: start, count: 0u32 })
+    }
+    let elems_here = Vec.new<u32>()
+    let looping = true
+    while looping {
+        let child = p.parse_value(src, depth + 1u64)?
+        elems_here.push(child)
+        p.skip_ws(src)
+        let ch = p.peek(src) ?? fail CodecError {
+            message: "invalid JSON at byte ${p.pos}: unterminated array; expected ',' or ']'"
+        }
+        if ch == ',' {
+            p.pos += 1u64
+        } else if ch == ']' {
+            p.pos += 1u64
+            break
+        } else {
+            fail CodecError {
+                message: "invalid JSON at byte ${p.pos}: expected ',' or ']' in array"
+            }
+        }
+    }
+    let start = p.elems.len().to_u32()
+    let count = elems_here.len().to_u32()
+    for ei in 0..elems_here.len() {
+        p.elems.push(elems_here[ei])
+    }
+    p.push_node(JsonNode { kind: JsonKind.Arr, start: start, count: count })
+}
+
+priv fn JsonParser.parse_object(mut p: JsonParser, src: [u8], depth: u64) -> u32 fails { CodecError } {
+    p.pos += 1u64
+    p.skip_ws(src)
+    let keys_here = Vec.new<str>()
+    let vals_here = Vec.new<u32>()
+    if p.peek(src) is .Some(c) && c == '}' {
+        p.pos += 1u64
+        let start = p.keys.len().to_u32()
+        return p.push_node(JsonNode { kind: JsonKind.Obj, start: start, count: 0u32 })
+    }
+    let looping = true
+    while looping {
+        p.skip_ws(src)
+        let kp = p.peek(src) ?? fail CodecError {
+            message: "invalid JSON at byte ${p.pos}: unterminated object; expected a key string"
+        }
+        if kp != '"' {
+            fail CodecError {
+                message: "invalid JSON at byte ${p.pos}: expected object key string (no trailing comma allowed)"
+            }
+        }
+        let key = p.parse_string(src)?
+        if p.reject_dup {
+            for j in 0..keys_here.len() {
+                if keys_here[j] == key {
+                    fail CodecError {
+                        message: "invalid JSON at byte ${p.pos}: duplicate object key \"${json_escape_str(key)}\""
+                    }
+                }
+            }
+        }
+        p.skip_ws(src)
+        let cp = p.peek(src) ?? fail CodecError {
+            message: "invalid JSON at byte ${p.pos}: expected ':' after object key"
+        }
+        if cp != ':' {
+            fail CodecError {
+                message: "invalid JSON at byte ${p.pos}: expected ':' after object key"
+            }
+        }
+        p.pos += 1u64
+        let val = p.parse_value(src, depth + 1u64)?
+        keys_here.push(key)
+        vals_here.push(val)
+        p.skip_ws(src)
+        let sep = p.peek(src) ?? fail CodecError {
+            message: "invalid JSON at byte ${p.pos}: unterminated object; expected ',' or '}'"
+        }
+        if sep == ',' {
+            p.pos += 1u64
+        } else if sep == '}' {
+            p.pos += 1u64
+            break
+        } else {
+            fail CodecError {
+                message: "invalid JSON at byte ${p.pos}: expected ',' or '}' in object"
+            }
+        }
+    }
+    let start_before = p.keys.len()
+    for j in 0..keys_here.len() {
+        p.keys.push(keys_here[j].clone())
+        p.vals.push(vals_here[j])
+    }
+    let count = keys_here.len().to_u32()
+    let start = start_before.to_u32()
+    p.push_node(JsonNode { kind: JsonKind.Obj, start: start, count: count })
+}
+
+priv fn JsonParser.parse_literal(mut p: JsonParser, src: [u8], lit: [u8], move node: JsonNode) -> u32 fails { CodecError } {
+    if p.pos + lit.len() > src.len() || !std.bytes.eq(src[p.pos..p.pos + lit.len()], lit) {
+        fail CodecError {
+            message: "invalid JSON at byte ${p.pos}: expected literal '${bytes_as_str(lit, 0u64, lit.len()) ?? ""}'"
+        }
+    }
+    p.pos += lit.len()
+    p.push_node(node)
+}
+
+priv fn JsonParser.parse_value(mut p: JsonParser, src: [u8], depth: u64) -> u32 fails { CodecError } {
+    if depth > p.max_depth {
+        fail CodecError {
+            message: "invalid JSON at byte ${p.pos}: nesting depth ${depth} exceeds limit ${p.max_depth}"
+        }
+    }
+    p.skip_ws(src)
+    if p.pos >= src.len() {
+        fail CodecError {
+            message: "invalid JSON at byte ${p.pos}: unexpected end of input"
+        }
+    }
+    let b = src[p.pos]
+    if b == 'n' {
+        return p.parse_literal(src, b"null", JsonNode { kind: JsonKind.Null })?
+    }
+    if b == 't' {
+        return p.parse_literal(src, b"true", JsonNode { kind: JsonKind.Bool, bool_value: true })?
+    }
+    if b == 'f' {
+        return p.parse_literal(src, b"false", JsonNode { kind: JsonKind.Bool, bool_value: false })?
+    }
+    if b == '"' {
+        let s = p.parse_string(src)?
+        return p.push_node(JsonNode { kind: JsonKind.Str, str_value: s })
+    }
+    if b == '[' {
+        return p.parse_array(src, depth)?
+    }
+    if b == '{' {
+        return p.parse_object(src, depth)?
+    }
+    if b == '-' || (b >= '0' && b <= '9') {
+        let n = p.parse_number(src)?
+        return p.push_node(n)
+    }
+    fail CodecError {
+        message: "invalid JSON at byte ${p.pos}: unexpected byte ${b.to_u64()}; expected a JSON value"
+    }
+}
+
+pub fn json_parse_strict(src: [u8], max_depth: u64, reject_dup_keys: bool) -> JsonDoc fails { CodecError } {
+    if !std.bytes.is_valid_utf8(src) {
+        fail CodecError {
+            message: "invalid JSON: input is not valid UTF-8"
+        }
+    }
+    let p = JsonParser {
+        nodes: Vec.new<JsonNode>(),
+        elems: Vec.new<u32>(),
+        keys: Vec.new<str>(),
+        vals: Vec.new<u32>(),
+        pos: 0u64,
+        max_depth: max_depth,
+        reject_dup: reject_dup_keys,
+    }
+    let root = p.parse_value(src, 0u64)?
+    p.skip_ws(src)
+    if p.pos < src.len() {
+        fail CodecError {
+            message: "invalid JSON at byte ${p.pos}: trailing data after top-level value"
+        }
+    }
+    JsonDoc {
+        nodes: p.nodes,
+        elems: p.elems,
+        keys: p.keys,
+        vals: p.vals,
+        root_node: root,
+    }
+}
+
+// JSON rendering and builder.
+
+pub fn json_escape_str(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let chunk = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let needs = b == '"' || b == '\\' || b < 0x20u8
+        if needs {
+            if i > chunk { out.push(s[chunk..i]) }
+            if b == '"' { out.push("\\\"") }
+            else if b == '\\' { out.push("\\\\") }
+            else if b == 0x08u8 { out.push("\\b") }
+            else if b == 0x0cu8 { out.push("\\f") }
+            else if b == 0x0au8 { out.push("\\n") }
+            else if b == 0x0du8 { out.push("\\r") }
+            else if b == 0x09u8 { out.push("\\t") }
+            else {
+                out.push("\\u00")
+                out.push_hex_u64(b.to_u64(), 2u64)
+            }
+            chunk = i + 1u64
+        }
+    }
+    if s.len() > chunk { out.push(s[chunk..s.len()]) }
+    out
+}
+
+pub struct JsonWriter {
+    pub out: str
+    pub pretty: bool = false
+    pub indent: u64 = 0
+    pub stack: Vec<bool> = []
+    pub after_key: bool = false
+}
+
+pub fn JsonWriter.new() -> JsonWriter {
+    JsonWriter { out: "", pretty: false, indent: 0u64, stack: Vec.new<bool>(), after_key: false }
+}
+
+pub fn JsonWriter.new_pretty(indent: u64) -> JsonWriter {
+    JsonWriter { out: "", pretty: true, indent: indent, stack: Vec.new<bool>(), after_key: false }
+}
+
+pub fn JsonWriter.with_pretty(indent: u64) -> JsonWriter {
+    JsonWriter.new_pretty(indent)
+}
+
+pub fn JsonWriter.finish(move w: JsonWriter) -> str {
+    w.out
+}
+
+priv fn JsonWriter.write_indent(mut w: JsonWriter) {
+    let n = w.stack.len() * w.indent
+    for _ in 0..n {
+        w.out.push_byte(' ')
+    }
+}
+
+priv fn JsonWriter.begin_item(mut w: JsonWriter) {
+    if w.stack.len() > 0u64 {
+        let top = w.stack.len() - 1u64
+        if w.stack[top] {
+            w.out.push_byte(',')
+        } else {
+            w.stack[top] = true
+        }
+        if w.pretty {
+            w.out.push_byte('\n')
+            w.write_indent()
+        }
+    }
+}
+
+priv fn JsonWriter.pre_value(mut w: JsonWriter) {
+    if w.after_key {
+        if w.pretty { w.out.push(": ") } else { w.out.push(":") }
+        w.after_key = false
+        return
+    }
+    w.begin_item()
+}
+
+pub fn JsonWriter.begin_obj(mut w: JsonWriter) {
+    w.pre_value()
+    w.out.push("{")
+    w.stack.push(false)
+}
+
+pub fn JsonWriter.end_obj(mut w: JsonWriter) {
+    let had = false
+    if w.stack.len() > 0u64 {
+        let top = w.stack.len() - 1u64
+        had = w.stack[top]
+        w.stack.pop() ?? false
+    }
+    if had && w.pretty {
+        w.out.push_byte('\n')
+        w.write_indent()
+    }
+    w.out.push("}")
+}
+
+pub fn JsonWriter.begin_arr(mut w: JsonWriter) {
+    w.pre_value()
+    w.out.push("[")
+    w.stack.push(false)
+}
+
+pub fn JsonWriter.end_arr(mut w: JsonWriter) {
+    let had = false
+    if w.stack.len() > 0u64 {
+        let top = w.stack.len() - 1u64
+        had = w.stack[top]
+        w.stack.pop() ?? false
+    }
+    if had && w.pretty {
+        w.out.push_byte('\n')
+        w.write_indent()
+    }
+    w.out.push("]")
+}
+
+pub fn JsonWriter.key(mut w: JsonWriter, name: str) {
+    w.begin_item()
+    w.out.push_byte('"')
+    w.out.push(json_escape_str(name))
+    w.out.push_byte('"')
+    w.after_key = true
+}
+
+pub fn JsonWriter.null(mut w: JsonWriter) {
+    w.pre_value()
+    w.out.push("null")
+}
+
+pub fn JsonWriter.bool(mut w: JsonWriter, v: bool) {
+    w.pre_value()
+    if v { w.out.push("true") } else { w.out.push("false") }
+}
+
+pub fn JsonWriter.i64(mut w: JsonWriter, v: i64) {
+    w.pre_value()
+    w.out.push_i64(v)
+}
+
+pub fn JsonWriter.u64(mut w: JsonWriter, v: u64) {
+    w.pre_value()
+    w.out.push_u64(v)
+}
+
+pub fn JsonWriter.f64(mut w: JsonWriter, v: f64) {
+    w.pre_value()
+    if !std.f64.is_finite(v) {
+        w.out.push("null")
+    } else {
+        w.out.push_f64_shortest(v)
+    }
+}
+
+pub fn JsonWriter.str(mut w: JsonWriter, v: str) {
+    w.pre_value()
+    w.out.push_byte('"')
+    w.out.push(json_escape_str(v))
+    w.out.push_byte('"')
+}
+
+pub fn JsonWriter.raw_number(mut w: JsonWriter, raw: str) {
+    w.pre_value()
+    w.out.push(raw)
+}
+
+pub fn JsonWriter.raw_value(mut w: JsonWriter, raw: str) {
+    w.pre_value()
+    w.out.push(raw)
+}
+
+pub fn JsonWriter.field_str(mut w: JsonWriter, name: str, v: str) {
+    w.key(name)
+    w.str(v)
+}
+
+pub fn JsonWriter.field_i64(mut w: JsonWriter, name: str, v: i64) {
+    w.key(name)
+    w.i64(v)
+}
+
+pub fn JsonWriter.field_u64(mut w: JsonWriter, name: str, v: u64) {
+    w.key(name)
+    w.u64(v)
+}
+
+pub fn JsonWriter.field_bool(mut w: JsonWriter, name: str, v: bool) {
+    w.key(name)
+    w.bool(v)
+}
+
+pub fn JsonWriter.field_null(mut w: JsonWriter, name: str) {
+    w.key(name)
+    w.null()
+}
+
+priv fn render_json_node(doc: JsonDoc, node: u32, mut w: JsonWriter) {
+    match doc.kind(node) {
+        .Null => w.null(),
+        .Bool => w.bool(doc.nodes[node.to_u64()].bool_value),
+        .Int => w.i64(doc.nodes[node.to_u64()].int_value),
+        .Uint => w.u64(doc.nodes[node.to_u64()].uint_value),
+        .Float => {
+            let n = doc.nodes[node.to_u64()]
+            if n.raw.len() > 0u64 { w.raw_number(n.raw) } else { w.f64(n.float_value) }
+        },
+        .Str => w.str(doc.nodes[node.to_u64()].str_value),
+        .Arr => {
+            w.begin_arr()
+            let count = doc.arr_len(node)
+            for i in 0..count {
+                let child_opt = doc.arr_at(node, i)
+                if child_opt is .Some(child) {
+                    render_json_node(doc, child, mut w)
+                }
+            }
+            w.end_arr()
+        },
+        .Obj => {
+            w.begin_obj()
+            let count = doc.obj_len(node)
+            for i in 0..count {
+                let key_opt = doc.obj_key_at(node, i)
+                if key_opt is .Some(key) {
+                    w.key(key)
+                    let val_opt = doc.obj_val_at(node, i)
+                    if val_opt is .Some(val) {
+                        render_json_node(doc, val, mut w)
+                    }
+                }
+            }
+            w.end_obj()
+        },
+    }
+}
+
+pub fn JsonDoc.render_compact(doc: JsonDoc, node: u32) -> str {
+    let w = JsonWriter.new()
+    render_json_node(doc, node, mut w)
+    JsonWriter.finish(move w)
+}
+
+pub fn JsonDoc.render_pretty(doc: JsonDoc, node: u32, indent: u64) -> str {
+    let w = JsonWriter.new_pretty(indent)
+    render_json_node(doc, node, mut w)
+    JsonWriter.finish(move w)
+}
+
+// ---------------------------------------------------------------------------
+// IP addresses and socket addresses
+// ---------------------------------------------------------------------------
+
+priv fn parse_ipv4_range(s: str, from: u64, to: u64) -> Option<[u8; 4]> {
+    if from >= to { return .None }
+    let out: [u8; 4] = [0u8; 4]
+    let octets: u64 = 0u64
+    let i = from
+    while i < to {
+        if octets >= 4u64 { return .None }
+        let digits: u64 = 0u64
+        let val: u64 = 0u64
+        let first_zero = false
+        while i < to {
+            let b = s.byte(i)
+            if b < '0' || b > '9' { break }
+            if digits == 0u64 && b == '0' { first_zero = true }
+            let d = (b - '0').to_u64()
+            val = val * 10u64 + d
+            if val > 255u64 { return .None }
+            digits += 1u64
+            i += 1u64
+        }
+        if digits == 0u64 { return .None }
+        if digits > 1u64 && first_zero { return .None }
+        out[octets] = val.to_u8()
+        octets += 1u64
+        if i >= to {
+            if octets != 4u64 { return .None }
+            return .Some(out)
+        }
+        if s.byte(i) != '.' { return .None }
+        i += 1u64
+        if i >= to { return .None }
+    }
+    .None
+}
+
+priv fn parse_hex_group(s: str, from: u64, to: u64) -> Option<u16> {
+    let len = to - from
+    if len == 0u64 || len > 4u64 { return .None }
+    let v: u32 = 0u32
+    for i in from..to {
+        let b = s.byte(i)
+        let nib = std.enc.hex_nibble(b) ?? return .None
+        v = (v << 4u32) | nib.to_u32()
+    }
+    .Some(v.to_u16())
+}
+
+priv fn parse_ipv6_part(s: str, from: u64, to: u64, allow_v4: bool) -> Option<Vec<u16>> {
+    let out = Vec.new<u16>()
+    if from == to { return .Some(out) }
+    let i = from
+    while i < to {
+        let start = i
+        while i < to && s.byte(i) != ':' { i += 1u64 }
+        if i == start { return .None }
+        let has_dot = false
+        for j in start..i {
+            if s.byte(j) == '.' { has_dot = true; break }
+        }
+        if has_dot {
+            if !allow_v4 || i != to { return .None }
+            let v4 = parse_ipv4_range(s, start, i) ?? return .None
+            let hi = (v4[0].to_u32() << 8u32) | v4[1].to_u32()
+            let lo = (v4[2].to_u32() << 8u32) | v4[3].to_u32()
+            out.push(hi.to_u16())
+            out.push(lo.to_u16())
+            break
+        }
+        let g = parse_hex_group(s, start, i) ?? return .None
+        out.push(g)
+        if i >= to { break }
+        i += 1u64
+        if i >= to { return .None }
+    }
+    .Some(out)
+}
+
+priv fn parse_ipv6_range(s: str, from: u64, to: u64) -> Option<[u8; 16]> {
+    let n = to - from
+    if n == 0u64 { return .None }
+    let mut_at: i64 = -1i64
+    let j = from
+    while j + 1u64 < to {
+        if s.byte(j) == ':' && s.byte(j + 1u64) == ':' {
+            mut_at = j.to_i64()
+            break
+        }
+        j += 1u64
+    }
+    let segs: [u16; 8] = [0u16; 8]
+    if mut_at < 0i64 {
+        let groups = parse_ipv6_part(s, from, to, true) ?? return .None
+        if groups.len() != 8u64 { return .None }
+        for k in 0..8u64 { segs[k] = groups[k] }
+    } else {
+        let at = mut_at.to_u64()
+        let left = parse_ipv6_part(s, from, at, false) ?? return .None
+        let right = parse_ipv6_part(s, at + 2u64, to, true) ?? return .None
+        let total = left.len() + right.len()
+        if total >= 8u64 { return .None }
+        for k in 0..left.len() { segs[k] = left[k] }
+        let zero_count = 8u64 - total
+        for k in 0..right.len() {
+            segs[left.len() + zero_count + k] = right[k]
+        }
+    }
+    let out: [u8; 16] = [0u8; 16]
+    for k in 0..8u64 {
+        let v = segs[k]
+        out[k * 2u64] = (v >> 8u8).to_u8()
+        out[k * 2u64 + 1u64] = v.to_u8()
+    }
+    .Some(out)
+}
+
+priv fn parse_ip_range(s: str, from: u64, to: u64) -> Option<IpAddr> {
+    if from >= to { return .None }
+    let has_colon = false
+    for i in from..to {
+        if s.byte(i) == ':' { has_colon = true; break }
+    }
+    if has_colon {
+        let octets = parse_ipv6_range(s, from, to) ?? return .None
+        return .Some(.V6 { octets: octets })
+    }
+    let octets = parse_ipv4_range(s, from, to) ?? return .None
+    .Some(.V4 { octets: octets })
+}
+
+pub fn parse_ip_addr(s: str) -> Option<IpAddr> {
+    parse_ip_range(s, 0u64, s.len())
+}
+
+priv fn format_ipv4(octets: [u8; 4]) -> str {
+    "${octets[0]}.${octets[1]}.${octets[2]}.${octets[3]}"
+}
+
+priv fn format_ipv6(octets: [u8; 16]) -> str {
+    let segs: [u16; 8] = [0u16; 8]
+    for k in 0..8u64 {
+        let hi = octets[k * 2u64].to_u32() << 8u32
+        let lo = octets[k * 2u64 + 1u64].to_u32()
+        segs[k] = (hi | lo).to_u16()
+    }
+    // Rust std::net Ipv6Addr Display prints IPv4-mapped addresses as ::ffff:a.b.c.d.
+    if segs[0] == 0u16 && segs[1] == 0u16 && segs[2] == 0u16 && segs[3] == 0u16 && segs[4] == 0u16 && segs[5] == 0xffffu16 {
+        let a = octets[12]
+        let b = octets[13]
+        let c = octets[14]
+        let d = octets[15]
+        return "::ffff:${a}.${b}.${c}.${d}"
+    }
+    let best_start: u64 = 0u64
+    let best_len: u64 = 0u64
+    let i = 0u64
+    while i < 8u64 {
+        if segs[i] == 0u16 {
+            let j = i
+            while j < 8u64 && segs[j] == 0u16 { j += 1u64 }
+            let run = j - i
+            if run > best_len {
+                best_len = run
+                best_start = i
+            }
+            i = j
+        } else {
+            i += 1u64
+        }
+    }
+    if best_len < 2u64 { best_len = 0u64 }
+    let out = ""
+    let idx = 0u64
+    while idx < 8u64 {
+        if best_len >= 2u64 && idx == best_start {
+            out.push("::")
+            idx += best_len
+        } else {
+            if out.len() > 0u64 && !out.ends_with(":") {
+                out.push_byte(':')
+            }
+            out.push(std.text.fmt_hex_u64(segs[idx].to_u64(), 1u64))
+            idx += 1u64
+        }
+    }
+    out
+}
+
+pub fn format_ip_addr(ip: IpAddr) -> str {
+    match ip {
+        .V4 { octets: o } => format_ipv4(o),
+        .V6 { octets: o } => format_ipv6(o),
+    }
+}
+
+priv fn parse_port_range(s: str, from: u64, to: u64) -> Option<u16> {
+    if from >= to { return .None }
+    let v: u64 = 0u64
+    let digits: u64 = 0u64
+    for i in from..to {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        v = v * 10u64 + d
+        if v > 65535u64 { return .None }
+        digits += 1u64
+    }
+    if digits == 0u64 { return .None }
+    .Some(v.to_u16())
+}
+
+pub fn parse_sock_addr(s: str) -> Option<SockAddr> {
+    let n = s.len()
+    if n == 0u64 { return .None }
+    if s.byte(0) == '[' {
+        let rb: i64 = -1i64
+        for i in 1..n {
+            if s.byte(i) == ']' {
+                rb = i.to_i64()
+                break
+            }
+        }
+        if rb < 0i64 { return .None }
+        let r = rb.to_u64()
+        if r + 2u64 > n || s.byte(r + 1u64) != ':' { return .None }
+        let ip = parse_ipv6_range(s, 1u64, r) ?? return .None
+        let port = parse_port_range(s, r + 2u64, n) ?? return .None
+        return .Some(SockAddr { ip: .V6 { octets: ip }, port: port })
+    }
+    let colon: i64 = -1i64
+    for i in 0..n {
+        if s.byte(i) == ':' {
+            if colon >= 0i64 { return .None }
+            colon = i.to_i64()
+        }
+    }
+    if colon < 0i64 { return .None }
+    let c = colon.to_u64()
+    let ipv4 = parse_ipv4_range(s, 0u64, c) ?? return .None
+    let port = parse_port_range(s, c + 1u64, n) ?? return .None
+    .Some(SockAddr { ip: .V4 { octets: ipv4 }, port: port })
+}
+
+pub fn format_sock_addr(sa: SockAddr) -> str {
+    match sa.ip {
+        .V4 { octets: o } => "${format_ipv4(o)}:${sa.port}",
+        .V6 { octets: o } => "[${format_ipv6(o)}]:${sa.port}",
+    }
+}
+
+priv fn ipv4_is_public(octets: [u8; 4]) -> bool {
+    let a = octets[0]
+    let b = octets[1]
+    let c = octets[2]
+    let d = octets[3]
+    if a == 0u8 || a == 10u8 || a == 127u8 { return false }
+    if a == 100u8 && b >= 64u8 && b <= 127u8 { return false }
+    if a == 169u8 && b == 254u8 { return false }
+    if a == 172u8 && b >= 16u8 && b <= 31u8 { return false }
+    if a == 192u8 && b == 0u8 && (c == 0u8 || c == 2u8) { return false }
+    if a == 192u8 && b == 31u8 && c == 196u8 { return false }
+    if a == 192u8 && b == 52u8 && c == 193u8 { return false }
+    if a == 192u8 && b == 88u8 && c == 99u8 { return false }
+    if a == 192u8 && b == 168u8 { return false }
+    if a == 192u8 && b == 175u8 && c == 48u8 { return false }
+    if a == 198u8 && (b == 18u8 || b == 19u8) { return false }
+    if a == 198u8 && b == 51u8 && c == 100u8 { return false }
+    if a == 203u8 && b == 0u8 && c == 113u8 { return false }
+    if a >= 224u8 { return false }
+    if a == 168u8 && b == 63u8 && c == 129u8 && d == 16u8 { return false }
+    true
+}
+
+priv fn ipv6_is_public(octets: [u8; 16]) -> bool {
+    let s0 = (octets[0].to_u32() << 8u32) | octets[1].to_u32()
+    let s1 = (octets[2].to_u32() << 8u32) | octets[3].to_u32()
+    let s2 = (octets[4].to_u32() << 8u32) | octets[5].to_u32()
+    if s0 < 0x2000u32 || s0 > 0x3fffu32 { return false }
+    if s0 == 0x2001u32 && (s1 <= 0x01ffu32 || s1 == 0x0db8u32) { return false }
+    if s0 == 0x2002u32 { return false }
+    if s0 == 0x2620u32 && s1 == 0x004fu32 && s2 == 0x8000u32 { return false }
+    if s0 == 0x3ffeu32 || s0 == 0x3fffu32 { return false }
+    true
+}
+
+pub fn ip_is_public(ip: IpAddr) -> bool {
+    match ip {
+        .V4 { octets: o } => ipv4_is_public(o),
+        .V6 { octets: o } => ipv6_is_public(o),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// iroh EndpointAddr / EndpointTicket postcard codec
+// ---------------------------------------------------------------------------
+
+priv fn ip_addr_cmp(a: IpAddr, b: IpAddr) -> Ordering {
+    match (a, b) {
+        (.V4 { octets: oa }, .V4 { octets: ob }) => bytes_cmp(oa, ob),
+        (.V6 { octets: oa }, .V6 { octets: ob }) => bytes_cmp(oa, ob),
+        (.V4 { .. }, .V6 { .. }) => .Less,
+        (.V6 { .. }, .V4 { .. }) => .Greater,
+    }
+}
+
+priv fn sock_addr_cmp(a: SockAddr, b: SockAddr) -> Ordering {
+    let c = ip_addr_cmp(a.ip, b.ip)
+    if c is .Equal { a.port.cmp(b.port) } else { c }
+}
+
+priv fn transport_addr_cmp(a: TransportAddr, b: TransportAddr) -> Ordering {
+    match (a, b) {
+        (.Relay { url: ua }, .Relay { url: ub }) => std.text.cmp(ua, ub),
+        (.Ip { addr: sa }, .Ip { addr: sb }) => sock_addr_cmp(sa, sb),
+        (.Relay { .. }, .Ip { .. }) => .Less,
+        (.Ip { .. }, .Relay { .. }) => .Greater,
+    }
+}
+
+pub fn encode_endpoint_addr(addr: EndpointAddr) -> Vec<u8> {
+    let w = BinWriter.new()
+    w.put_raw(addr.id.raw)
+    // Mirror BTreeSet<TransportAddr> ordering: deduplicate and sort by Relay < Ip(V4) < Ip(V6).
+    let n = addr.addrs.len()
+    let used = Vec.filled<bool>(n, false)
+    let sorted = Vec.new<TransportAddr>()
+    for _ in 0..n {
+        let best: i64 = -1i64
+        for i in 0..n {
+            if !used[i] {
+                if best < 0i64 || transport_addr_cmp(addr.addrs[i], addr.addrs[best.to_u64()]) is .Less {
+                    best = i.to_i64()
+                }
+            }
+        }
+        if best >= 0i64 {
+            let bi = best.to_u64()
+            used[bi] = true
+            let dup = false
+            if sorted.len() > 0u64 {
+                dup = transport_addr_cmp(sorted[sorted.len() - 1u64], addr.addrs[bi]) is .Equal
+            }
+            if !dup {
+                sorted.push(addr.addrs[bi].clone())
+            }
+        }
+    }
+    w.put_var_u64(sorted.len())
+    for i in 0..sorted.len() {
+        match sorted[i] {
+            .Relay { url } => {
+                w.put_var_u32(0u32)
+                w.put_pc_str(url)
+            },
+            .Ip { addr: sa } => {
+                w.put_var_u32(1u32)
+                match sa.ip {
+                    .V4 { octets: o } => {
+                        w.put_var_u32(0u32)
+                        w.put_raw(o)
+                        w.put_var_u16(sa.port)
+                    },
+                    .V6 { octets: o } => {
+                        w.put_var_u32(1u32)
+                        w.put_raw(o)
+                        w.put_var_u16(sa.port)
+                    },
+                }
+            },
+        }
+    }
+    BinWriter.into_vec(move w)
+}
+
+priv fn decode_transport_addr(mut c: BinCur, data: [u8]) -> TransportAddr fails { CodecError } {
+    let tag = c.get_var_u32(data)?
+    if tag == 0u32 {
+        let max_len = data.len()
+        let url = c.get_pc_str(data, max_len)?
+        return .Relay { url: url }
+    }
+    if tag == 1u32 {
+        let family = c.get_var_u32(data)?
+        if family == 0u32 {
+            let a = c.get_u8(data)?
+            let b = c.get_u8(data)?
+            let d = c.get_u8(data)?
+            let e = c.get_u8(data)?
+            let port = c.get_var_u16(data)?
+            let sa = SockAddr { ip: .V4 { octets: [a, b, d, e] }, port: port }
+            return .Ip { addr: sa }
+        }
+        if family == 1u32 {
+            let octets = c.get_arr16(data)?
+            let port = c.get_var_u16(data)?
+            let sa = SockAddr { ip: .V6 { octets: octets }, port: port }
+            return .Ip { addr: sa }
+        }
+        fail CodecError {
+            message: "unsupported IP address family tag ${family} in endpoint address; expected 0 (IPv4) or 1 (IPv6)"
+        }
+    }
+    fail CodecError {
+        message: "unsupported transport address tag ${tag} in endpoint address; expected 0 (Relay) or 1 (Ip)"
+    }
+}
+
+pub fn decode_endpoint_addr(data: [u8]) -> EndpointAddr fails { CodecError } {
+    let c = BinCur.new()
+    let id = c.get_arr32(data)?
+    let count = c.get_var_u64(data)?
+    let rem = c.rem(data)
+    if count > rem / 2u64 {
+        fail CodecError {
+            message: "endpoint address declares ${count} addrs but only ${rem} byte(s) remain (each addr needs at least 2 bytes)"
+        }
+    }
+    let addrs = Vec.with_capacity<TransportAddr>(count)
+    for _ in 0..count {
+        let item = decode_transport_addr(mut c, data)?
+        if addrs.len() > 0u64 {
+            let order = transport_addr_cmp(addrs[addrs.len() - 1u64], item)
+            if order is .Equal {
+                fail CodecError {
+                    message: "duplicate transport addr in endpoint address; BTreeSet form must not repeat entries"
+                }
+            }
+            if order is .Greater {
+                fail CodecError {
+                    message: "transport addrs are not sorted (Relay < IPv4 < IPv6); encode with encode_endpoint_addr"
+                }
+            }
+        }
+        addrs.push(item)
+    }
+    c.finish(data)?
+    EndpointAddr { id: Hash32 { raw: id }, addrs: addrs }
+}
+
+pub fn encode_endpoint_ticket(addr: EndpointAddr) -> Vec<u8> {
+    let body = encode_endpoint_addr(addr)
+    let w = BinWriter.with_cap(1u64 + body.len())
+    w.put_u8(0u8)
+    w.put_raw(body)
+    BinWriter.into_vec(move w)
+}
+
+pub fn decode_endpoint_ticket(data: [u8]) -> EndpointAddr fails { CodecError } {
+    if data.len() < 1u64 {
+        fail CodecError {
+            message: "endpoint ticket bytes are empty; expected variant tag 0 followed by an endpoint address"
+        }
+    }
+    if data[0] != 0u8 {
+        fail CodecError {
+            message: "unsupported endpoint ticket variant ${data[0].to_u64()}; expected variant 0"
+        }
+    }
+    decode_endpoint_addr(data[1..])?
+}

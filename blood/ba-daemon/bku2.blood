@@ -116,10 +116,10 @@ pub fn bku2_broadcast_ext_state(payload: [u8]) needs { Os } {
     Os.mutex_unlock(g.mtx)
 }
 
-priv fn bku2_alloc_uid() -> u64 needs { Os } {
+priv fn bku2_alloc_uid() -> u64 needs { Os, std.sys.Random } {
     match bku2_global_load() {
         .Some(g) => Os.atomic_add(g.next_uid, 1u64),
-        .None => Os.random_u64(),
+        .None => os_random_u64(),
     }
 }
 
@@ -164,7 +164,7 @@ priv struct Bku2Sess {
     root_box: u64,
 }
 
-priv fn bku2_sess_new(fd: i32, peer_caps: u32, peer_inline_limit: u32, runtime_root: str) -> Bku2Sess needs { Os } {
+priv fn bku2_sess_new(fd: i32, peer_caps: u32, peer_inline_limit: u32, runtime_root: str) -> Bku2Sess needs { Os, std.sys.Random } {
     let capped = if peer_inline_limit < BKU2_DEFAULT_INLINE_LIMIT {
         peer_inline_limit
     } else {
@@ -661,7 +661,7 @@ pub fn bku2_serve_conn(
     ctx: DaemonCtx,
     fd: i32,
     meta: DaemonMeta,
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Random } {
     let asm = bku2_asm_new()
     let .Some((fk0, p0)) = bku2_read_next_frame(ctx, fd, mut asm) else { return }
     if fk0 != BKU2_FK_HELLO {

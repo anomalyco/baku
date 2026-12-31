@@ -19,7 +19,7 @@ pub fn bku1_serve_conn(
     ctx: DaemonCtx,
     fd: i32,
     meta: DaemonMeta,
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Random } {
     let hdr_raw = match proto_read_exact(ctx, fd, BKU1_ENVELOPE_LEN) {
         .Ok { data } => move data,
         .Eof | .Truncated => {

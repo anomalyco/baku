@@ -5,7 +5,7 @@ use crate::{
     decode_bsl, decode_bsl_kv, decode_bsl_prefix, encode_bsl, read_lp, set_err, set_err_vec,
     set_out, set_out_vec,
 };
-use ba_daemon::engine_ops;
+use crate::engine_ops;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::Path;
@@ -539,6 +539,36 @@ pub(crate) fn runtime_dispatch(op: u32, payload: &[u8]) -> i32 {
             set_out(engine_ops::work_idle_ms().to_le_bytes());
             0
         }
+        #[cfg(feature = "farm")]
+        40 => crate::farm_engine::render_child_op(payload),
+        #[cfg(feature = "farm")]
+        41 => crate::farm_engine::remote_run_op(payload),
+        #[cfg(feature = "farm")]
+        42 => crate::farm_engine::remote_edit_op(payload),
+        #[cfg(feature = "farm")]
+        43 => crate::gpu_probe::gpu_probe_op(payload),
+        #[cfg(feature = "farm")]
+        44 => crate::farm_engine::verify_exr_op(payload),
+        #[cfg(feature = "farm")]
+        45 => crate::service_ops::farm_paths_op(payload),
+        #[cfg(feature = "farm")]
+        46 => crate::service_ops::service_op(payload),
+        #[cfg(feature = "farm")]
+        47 => crate::service_ops::gpu_slot_op(payload),
+        #[cfg(feature = "farm")]
+        48 => crate::service_ops::cli_cloud_rpc_op(payload),
+        #[cfg(feature = "farm")]
+        49 => crate::service_ops::cloud_mock_env_op(payload),
+        #[cfg(not(feature = "farm"))]
+        40..=48 => {
+            set_err("farm feature is not enabled in this build");
+            -1
+        }
+        #[cfg(not(feature = "farm"))]
+        49 => {
+            let _ = payload;
+            0
+        }
         other => {
             set_err(format!("unknown runtime op {other}"));
             -1
@@ -576,6 +606,10 @@ fn run_process(payload: &[u8]) -> i32 {
     let user_set_blood_cache =
         std::env::var_os("BLOOD_CACHE_DIR").is_some_and(|v| !v.is_empty());
     for (k, v) in env_kv {
+        if k == "BLOOD_DB" && v.is_empty() {
+            cmd.env_remove(&k);
+            continue;
+        }
         if k == "BLOOD_CACHE_DIR" && !v.is_empty() && !user_set_blood_cache {
             let dir = std::path::Path::new(&v);
             let _ = std::fs::create_dir_all(dir);

@@ -1187,6 +1187,9 @@ impl Lease<'_> {
             return;
         }
         let is_dead = |id: &str| dead.iter().any(|(d, _)| d == id);
+        // Hold the provider's exclusive ledger lock before releasing dead
+        // `.use` flock handles so cleanup cannot race a peer claim or reap.
+        let opened = registry::open(&self.provider, true);
         let mut i = 0;
         while i < self.ids.len() {
             if is_dead(&self.ids[i]) {
@@ -1198,7 +1201,7 @@ impl Lease<'_> {
                 i += 1;
             }
         }
-        let Ok((c, mut store)) = registry::open(&self.provider, true) else {
+        let Ok((c, mut store)) = opened else {
             eprintln!(
                 "warning: could not open provider '{}' ledger to retire dropped worker(s); run ba farm reconcile",
                 self.provider
@@ -1219,9 +1222,24 @@ impl Lease<'_> {
             }
         }
     }
-    fn finish(&self) -> Result<()> {
+    fn finish(&mut self) -> Result<()> {
         let (c, mut store) = registry::open(&self.provider, true)?;
-        let now = now_secs();
+        self.finish_with(
+            &DaemonBroker(self.globals),
+            &LiveProvider(&c),
+            &c.namespace,
+            &mut store,
+            now_secs(),
+        )
+    }
+    fn finish_with(
+        &mut self,
+        broker: &dyn BrokerOps,
+        provider: &dyn ProviderOps,
+        ns: &str,
+        store: &mut Store,
+        now: u64,
+    ) -> Result<()> {
         let mut tags = Vec::new();
         for row in &mut store.ledger.instances {
             if !self.ids.contains(&row.invite) {
@@ -1240,9 +1258,14 @@ impl Lease<'_> {
         }
         store.ledger.updated_at = store.ledger.updated_at.max(now);
         store.save()?;
+        // `store` still holds the exclusive ledger lock, so no peer can claim,
+        // reuse or reap these rows mid-retire. Dropping our own `.use` flock
+        // handles lets `retire_with` unlink `<tag>.use` and avoids self-blocking
+        // `use_lock_held` in `destroy_with`.
+        self.claims.clear();
         let mut failed = false;
         for tag in tags {
-            if retire(self.globals, &mut store, &c, &tag).is_err() {
+            if retire_with(broker, provider, ns, store, &tag, false, now).is_err() {
                 failed = true;
             }
         }
@@ -2505,5 +2528,107 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("pod-0 (state=gone)"), "{msg}");
         assert!(msg.contains("pod-1 (timed out in state=pending)"), "{msg}");
+    }
+
+    fn finish_fixture(unacknowledged: bool) -> (tempfile::TempDir, Store, Instance) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path(), "studio").unwrap();
+        let pid = store.ledger.provider_id.clone();
+        let mut row = wedged_row(&pid);
+        row.retiring = false;
+        if unacknowledged {
+            row.id = None;
+            row.observed_live = false;
+        } else {
+            row.id = Some("pod-1".into());
+            row.observed_live = true;
+        }
+        store.ledger.updated_at = row.started_at;
+        store.ledger.instances.push(row.clone());
+        store.save().unwrap();
+        (dir, store, row)
+    }
+
+    fn finish_lease<'a>(
+        globals: &'a Globals,
+        store: &Store,
+        row: &Instance,
+        committed: bool,
+        keep: u64,
+    ) -> Lease<'a> {
+        Lease {
+            globals,
+            provider: "studio".to_owned(),
+            ids: vec![row.invite.clone()],
+            presets: Vec::new(),
+            claims: vec![claim(store, row).unwrap().expect("acquire .use lock")],
+            created: vec![row.tag.clone()],
+            committed,
+            keep,
+        }
+    }
+
+    #[test]
+    fn finish_with_releases_use_locks_under_the_ledger_lock() {
+        let broker = MockBroker {
+            inspect_reply: std::cell::RefCell::new(vec![Ok("gone".into())]),
+            revoke_reply: Ok(()),
+        };
+        let provider = MockProvider {
+            list_reply: Ok(Vec::new()),
+        };
+        let globals = Globals::default();
+
+        // (a) Committed with keep=0 retires the worker and removes its .use lock.
+        let (_dir_a, mut store_a, row_a) = finish_fixture(false);
+        let tag_a = row_a.tag.clone();
+        let now_a = row_a.started_at + 10;
+        let mut lease_a = finish_lease(&globals, &store_a, &row_a, true, 0);
+        lease_a
+            .finish_with(&broker, &provider, "studio", &mut store_a, now_a)
+            .unwrap();
+        lease_a.ids.clear();
+        assert!(store_a.ledger.instances.is_empty());
+        assert!(!store_a.directory().join(format!("{tag_a}.use")).exists());
+
+        // (b) Uncommitted create retires its created worker and removes .use.
+        let (_dir_b, mut store_b, row_b) = finish_fixture(false);
+        let tag_b = row_b.tag.clone();
+        let now_b = row_b.started_at + 10;
+        let mut lease_b = finish_lease(&globals, &store_b, &row_b, false, 0);
+        lease_b
+            .finish_with(&broker, &provider, "studio", &mut store_b, now_b)
+            .unwrap();
+        lease_b.ids.clear();
+        assert!(store_b.ledger.instances.is_empty());
+        assert!(!store_b.directory().join(format!("{tag_b}.use")).exists());
+
+        // (c) Committed keep-warm retains the row but releases the .use lock.
+        let (_dir_c, mut store_c, row_c) = finish_fixture(false);
+        let tag_c = row_c.tag.clone();
+        let now_c = row_c.started_at + 10;
+        let mut lease_c = finish_lease(&globals, &store_c, &row_c, true, 300);
+        lease_c
+            .finish_with(&broker, &provider, "studio", &mut store_c, now_c)
+            .unwrap();
+        lease_c.ids.clear();
+        assert_eq!(store_c.ledger.instances.len(), 1);
+        assert_eq!(store_c.ledger.instances[0].keep_warm_s, 300);
+        assert!(!use_lock_held(&store_c, &tag_c).unwrap());
+
+        // (d) Unacknowledged create within BOOT_S stays pending (and retiring)
+        // while its .use lock is released.
+        let (_dir_d, mut store_d, row_d) = finish_fixture(true);
+        let tag_d = row_d.tag.clone();
+        let now_d = row_d.started_at + 10;
+        let mut lease_d = finish_lease(&globals, &store_d, &row_d, false, 0);
+        let err = lease_d
+            .finish_with(&broker, &provider, "studio", &mut store_d, now_d)
+            .unwrap_err();
+        lease_d.ids.clear();
+        assert_eq!(err.to_string(), "cloud termination pending");
+        assert_eq!(store_d.ledger.instances.len(), 1);
+        assert!(store_d.ledger.instances[0].retiring);
+        assert!(!use_lock_held(&store_d, &tag_d).unwrap());
     }
 }

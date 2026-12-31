@@ -1585,9 +1585,7 @@ pub fn reload_libraries_with(
 
     let mut parsed_libs: Vec<(u64, Blend<'_>)> = Vec::new();
     for (lib_old, bytes) in &loaded_libs {
-        let Ok(src) = Blend::parse(bytes) else {
-            continue;
-        };
+        let src = Blend::parse(bytes)?;
         if src.header().pointer_size != h.pointer_size || src.header().endian != h.endian {
             continue;
         }

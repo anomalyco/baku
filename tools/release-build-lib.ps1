@@ -112,7 +112,7 @@ function Test-Sdk([string] $Sdk) {
     if ($headers -cmatch '\b_?(Py[A-Z_]|BPY_|boost.*python)' -or $headers -match 'python.*\.dll') {
         throw 'Python symbols or dependencies'
     }
-    foreach ($symbol in 'ba_last_error', 'ba_bytes_free', 'ba_scene_new', 'ba_fluid_step_ns', 'ba_render_bsg1_with_options', 'ba_farm_start_home', 'ba_farm_cas_put') {
+    foreach ($symbol in 'ba_last_error', 'ba_bytes_free', 'ba_scene_new', 'ba_fluid_step_ns', 'ba_render_bsg1_with_options') {
         # With a local PDB, dumpbin appends " = name" to the export.
         if (!($headers -cmatch "^\s*\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+$symbol(\s+=\s+$symbol)?\s*$")) {
             throw "Missing export $symbol"

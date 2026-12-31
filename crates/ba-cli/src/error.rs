@@ -115,6 +115,15 @@ pub fn complete_error_body(body: &mut Map<String, Value>) {
     {
         body.insert("code".into(), json!("BLOOD_COMPILE_ERROR"));
     }
+    if body.get("code").and_then(Value::as_str) == Some("BLOOD_COMPILE_ERROR") {
+        if !body.get("details").is_some_and(Value::is_object) {
+            body.insert("details".into(), json!({}));
+        }
+        if let Some(Value::Object(map)) = body.get_mut("details") {
+            map.entry("blood_code".to_string())
+                .or_insert_with(|| json!("BLOOD_COMPILE_ERROR"));
+        }
+    }
     if !body.contains_key("retryable") {
         let code = body.get("code").and_then(Value::as_str).unwrap_or("");
         let retryable = ba_mcp::result::retryable(code);

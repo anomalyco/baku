@@ -1,0 +1,1543 @@
+namespace ba_farm
+
+// Bounded, crash-safe local verified outbox for completed worker frames.
+
+pub const out_MAX_META_BYTES: u64 = 4096u64
+pub const out_MAX_CLEARED_RUNS: u64 = 64u64
+
+priv const out_PNG_MAGIC: [u8;8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+priv const out_EXR_MAGIC: [u8;4] = [118u8, 47u8, 49u8, 1u8]
+priv const out_CHUNK_MAGIC: [u8;4] = [66u8, 67u8, 82u8, 49u8]
+
+pub struct OutFrame {
+    pub ordinal: u32,
+    pub frame: i32,
+    pub profile: Hash32,
+    pub sha256: Hash32,
+    pub chunk_root: Hash32,
+    pub timing_ms: u64,
+    pub len: u64,
+    pub image: Vec<u8>,
+}
+
+pub struct OutBox {
+    pub dir: str,
+    pub max_bytes: u64,
+    pub frames: Vec<OutFrame>,
+    pub next_seq: u32,
+}
+
+pub struct OutStats {
+    pub frames: u32,
+    pub bytes: u64,
+    pub max_bytes: u64,
+}
+
+@derive(Copy, Eq)
+pub struct OutKey {
+    pub run: Id16,
+    pub offer: Id16,
+    pub attempt: Id16,
+    pub ordinal: u32,
+}
+
+pub struct OutMeta {
+    pub key: OutKey,
+    pub frame: i32,
+    pub recipe: Recipe,
+    pub profile: Hash32,
+    pub sha256: Hash32,
+    pub len: u64,
+    pub timing_ms: u64,
+    pub created_unix: u64,
+}
+
+pub struct OutKeyedBox {
+    pub dir: str,
+    pub max_bytes: u64,
+    pub entries: Vec<OutMeta>,
+    pub next_seq: u32,
+    pub cleared_runs: Vec<Id16>,
+}
+
+priv struct OutRecovered {
+    meta: OutMeta,
+    image: Vec<u8>,
+    chunk_root: Option<Hash32>,
+}
+
+// ---------------- basic helpers ----------------
+
+priv fn out_join_dir(base: str, child: str) -> str {
+    if base.len() > 0u64 && std.text.byte(base, base.len() - 1u64) == '/' {
+        return "${base}${child}"
+    }
+    "${base}/${child}"
+}
+
+priv fn out_io_fail(what: str) -> FarmError needs { FarmOs } {
+    let e = FarmOs.last_errno().to_u64()
+    farm_err_at(.Io, "${what} failed (errno ${e})", "outbox file system", "check the path, ownership, permissions and free disk space")
+}
+
+priv fn out_io_fail_code(what: str, code: i32) -> FarmError needs { FarmOs } {
+    if code == -6i32 {
+        return farm_err_at(.Corrupt, "${what}: refused a symlink, non-regular file or unsafe path element", "outbox file system", "remove the invalid entry and retry")
+    }
+    out_io_fail(what)
+}
+
+priv fn out_wall_unix() -> u64 needs { std.sys.Clock } {
+    let s = fos_wall_secs()
+    if s < 0i64 { 0u64 } else { s.to_u64() }
+}
+
+priv fn out_is_png_magic(image: [u8]) -> bool {
+    if image.len() < 8u64 { return false }
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if image[i] != out_PNG_MAGIC[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn out_is_exr_magic(image: [u8]) -> bool {
+    if image.len() < 4u64 { return false }
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if image[i] != out_EXR_MAGIC[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn out_bytes_eq_str(data: [u8], from: u64, to: u64, text: str) -> bool {
+    if to < from || to - from != text.len() { return false }
+    let i: u64 = 0u64
+    while i < text.len() {
+        if data[from + i] != std.text.byte(text, i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn out_png_dims(image: [u8]) -> Option<(u32, u32)> {
+    if image.len() < 24u64 || !out_is_png_magic(image) { return Option.None }
+    if std.bytes.load_u32_be(image, 8u64) != 13u32 { return Option.None }
+    if !out_bytes_eq_str(image, 12u64, 16u64, "IHDR") { return Option.None }
+    let w = std.bytes.load_u32_be(image, 16u64)
+    let h = std.bytes.load_u32_be(image, 20u64)
+    if w == 0u32 || h == 0u32 { return Option.None }
+    Option.Some((w, h))
+}
+
+priv fn out_exr_cstr_end(data: [u8], mut pos: u64) -> u64 fails { FarmError } {
+    while pos < data.len() {
+        if data[pos] == 0u8 { return pos }
+        pos += 1u64
+    }
+    fail farm_err_at(.Corrupt, "truncated EXR header string", "outbox image validation", "supply a complete EXR header")
+}
+
+priv fn out_exr_dims(image: [u8]) -> Option<(u32, u32)> fails { FarmError } {
+    if image.len() < 8u64 || !out_is_exr_magic(image) { return Option.None }
+    let version = std.bytes.load_u32_le(image, 4u64)
+    if (version & 0xffu32) != 2u32 {
+        fail farm_err_at(.Corrupt, "unsupported EXR header version", "outbox image validation", "use an OpenEXR version 2 image")
+    }
+    let pos: u64 = 8u64
+    let found = false
+    let fw: u32 = 0u32
+    let fh: u32 = 0u32
+    while pos < image.len() {
+        if image[pos] == 0u8 { break }
+        let name_start = pos
+        let name_end = out_exr_cstr_end(image, mut pos)?
+        pos = name_end + 1u64
+        if pos >= image.len() {
+            fail farm_err_at(.Corrupt, "truncated EXR attribute type", "outbox image validation", "supply a complete EXR header")
+        }
+        let type_start = pos
+        let type_end = out_exr_cstr_end(image, mut pos)?
+        pos = type_end + 1u64
+        if pos > image.len() || image.len() - pos < 4u64 {
+            fail farm_err_at(.Corrupt, "truncated EXR attribute size", "outbox image validation", "supply a complete EXR header")
+        }
+        let size = std.bytes.load_u32_le(image, pos).to_u64()
+        pos += 4u64
+        if size > image.len() || pos > image.len() - size {
+            fail farm_err_at(.Corrupt, "truncated EXR attribute value", "outbox image validation", "supply a complete EXR header")
+        }
+        if out_bytes_eq_str(image, name_start, name_end, "dataWindow") && out_bytes_eq_str(image, type_start, type_end, "box2i") {
+            if size != 16u64 {
+                fail farm_err_at(.Corrupt, "EXR dataWindow attribute is not 16 bytes", "outbox image validation", "supply a valid box2i dataWindow")
+            }
+            let xmin = std.bytes.load_i32_le(image, pos).to_i64()
+            let ymin = std.bytes.load_i32_le(image, pos + 4u64).to_i64()
+            let xmax = std.bytes.load_i32_le(image, pos + 8u64).to_i64()
+            let ymax = std.bytes.load_i32_le(image, pos + 12u64).to_i64()
+            let w = xmax - xmin + 1i64
+            let h = ymax - ymin + 1i64
+            if w <= 0i64 || h <= 0i64 || w > 65536i64 || h > 65536i64 {
+                fail farm_err_at(.Corrupt, "EXR dataWindow has invalid dimensions", "outbox image validation", "use a positive dataWindow within 65536 pixels per side")
+            }
+            fw = w.to_u32()
+            fh = h.to_u32()
+            found = true
+        }
+        pos += size
+    }
+    if !found {
+        fail farm_err_at(.Corrupt, "EXR header is missing the dataWindow attribute", "outbox image validation", "supply a complete OpenEXR header")
+    }
+    Option.Some((fw, fh))
+}
+
+priv fn out_validate_image(image: [u8], recipe: Recipe) -> () fails { FarmError } {
+    if out_is_exr_magic(image) {
+        let dims = match out_exr_dims(image)? {
+            .Some(d) => d,
+            .None => fail farm_err_at(.Corrupt, "invalid EXR frame payload", "outbox image validation", "supply an OpenEXR image"),
+        }
+        match recipe.dimensions() {
+            .Some(rd) => {
+                if rd.0 != dims.0 || rd.1 != dims.1 {
+                    fail farm_err_at(.Corrupt, "outbox EXR dimensions mismatch", "outbox image validation", "match the image dataWindow to the render recipe dimensions")
+                }
+            },
+            .None => {},
+        }
+        return
+    }
+    if !out_is_png_magic(image) {
+        fail farm_err_at(.Corrupt, "invalid outbox PNG payload", "outbox image validation", "store a valid PNG or OpenEXR frame")
+    }
+    let dims = match out_png_dims(image) {
+        .Some(d) => d,
+        .None => fail farm_err_at(.Corrupt, "malformed outbox PNG header", "outbox image validation", "store a complete PNG with an IHDR header"),
+    }
+    match recipe.dimensions() {
+        .Some(rd) => {
+            if rd.0 != dims.0 || rd.1 != dims.1 {
+                fail farm_err_at(.Corrupt, "outbox PNG dimensions mismatch", "outbox image validation", "match the PNG dimensions to the render recipe dimensions")
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn out_recipe_for_image(image: [u8]) -> Recipe fails { FarmError } {
+    let dims: (u32, u32) = (0u32, 0u32)
+    if out_is_png_magic(image) {
+        match out_png_dims(image) {
+            .Some(d) => dims = d,
+            .None => fail farm_err_at(.Corrupt, "malformed outbox PNG header", "outbox image validation", "store a complete PNG with an IHDR header"),
+        }
+    } else if out_is_exr_magic(image) {
+        match out_exr_dims(image)? {
+            .Some(d) => dims = d,
+            .None => fail farm_err_at(.Corrupt, "invalid EXR frame payload", "outbox image validation", "supply an OpenEXR image"),
+        }
+    } else {
+        fail farm_err_at(.Corrupt, "invalid outbox PNG payload", "outbox image validation", "store a valid PNG or OpenEXR frame")
+    }
+    if dims.0 == 0u32 || dims.1 == 0u32 || dims.0 > 65536u32 || dims.1 > 65536u32 {
+        fail farm_err_at(.Corrupt, "outbox image dimensions are outside the render range", "outbox image validation", "store a frame within 65536 pixels per side")
+    }
+    Recipe { product: .Sequence, device: .Cpu, width: dims.0, height: dims.1, percentage: 100u32, samples: 1u32 }
+}
+
+priv fn out_sha_hash(data: [u8]) -> Hash32 {
+    Hash32 { raw: sha256_bytes(data) }
+}
+
+priv fn out_chunk_root_zero() -> Hash32 {
+    ZERO_HASH32
+}
+
+// ---------------- postcard meta codec ----------------
+
+priv fn out_read_var_u32(data: [u8], mut pos: u64) -> u32 fails { FarmError } {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    let index: u64 = 0u64
+    while index < 5u64 {
+        if pos >= data.len() {
+            fail farm_err_at(.Corrupt, "truncated outbox meta varint", "outbox meta", "recreate the outbox entry")
+        }
+        let b = data[pos]
+        pos += 1u64
+        if index > 0u64 && b == 0u8 {
+            fail farm_err_at(.Corrupt, "non-canonical overlong outbox meta varint", "outbox meta", "rewrite the outbox metadata canonically")
+        }
+        if index == 4u64 && b > 0x0fu8 {
+            fail farm_err_at(.Corrupt, "outbox meta u32 varint overflows", "outbox meta", "recreate the outbox entry")
+        }
+        result = result | (b & 0x7fu8).to_u64() << shift
+        if b < 0x80u8 { return result.to_u32() }
+        shift += 7u64
+        index += 1u64
+    }
+    fail farm_err_at(.Corrupt, "outbox meta u32 varint is too long", "outbox meta", "recreate the outbox entry")
+}
+
+priv fn out_read_var_u64(data: [u8], mut pos: u64) -> u64 fails { FarmError } {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    let index: u64 = 0u64
+    while index < 10u64 {
+        if pos >= data.len() {
+            fail farm_err_at(.Corrupt, "truncated outbox meta varint", "outbox meta", "recreate the outbox entry")
+        }
+        let b = data[pos]
+        pos += 1u64
+        if index > 0u64 && b == 0u8 {
+            fail farm_err_at(.Corrupt, "non-canonical overlong outbox meta varint", "outbox meta", "rewrite the outbox metadata canonically")
+        }
+        if index == 9u64 && b > 1u8 {
+            fail farm_err_at(.Corrupt, "outbox meta u64 varint overflows", "outbox meta", "recreate the outbox entry")
+        }
+        result = result | (b & 0x7fu8).to_u64() << shift
+        if b < 0x80u8 { return result }
+        shift += 7u64
+        index += 1u64
+    }
+    fail farm_err_at(.Corrupt, "outbox meta u64 varint is too long", "outbox meta", "recreate the outbox entry")
+}
+
+priv fn out_read_var_i32(data: [u8], mut pos: u64) -> i32 fails { FarmError } {
+    let n = out_read_var_u32(data, mut pos)?
+    let half = (n >> 1u32).to_i32()
+    if (n & 1u32) == 1u32 { ~half } else { half }
+}
+
+priv fn out_read_arr16(data: [u8], mut pos: u64) -> [u8;16] fails { FarmError } {
+    if pos > data.len() || data.len() - pos < 16u64 {
+        fail farm_err_at(.Corrupt, "truncated outbox meta id", "outbox meta", "recreate the outbox entry")
+    }
+    let out: [u8;16] = [0u8;16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = data[pos + i]
+        i += 1u64
+    }
+    pos += 16u64
+    out
+}
+
+priv fn out_read_arr32(data: [u8], mut pos: u64) -> [u8;32] fails { FarmError } {
+    if pos > data.len() || data.len() - pos < 32u64 {
+        fail farm_err_at(.Corrupt, "truncated outbox meta digest", "outbox meta", "recreate the outbox entry")
+    }
+    let out: [u8;32] = [0u8;32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = data[pos + i]
+        i += 1u64
+    }
+    pos += 32u64
+    out
+}
+
+priv fn out_meta_encode(meta: OutMeta, chunk_root: Option<Hash32>) -> Vec<u8> {
+    let w = BinWriter.with_cap(128u64)
+    w.put_raw(meta.key.run.raw)
+    w.put_raw(meta.key.offer.raw)
+    w.put_raw(meta.key.attempt.raw)
+    w.put_var_u32(meta.key.ordinal)
+    w.put_var_i32(meta.frame)
+    w.put_var_u32(meta.recipe.product.to_u8().to_u32())
+    w.put_var_u32(meta.recipe.device.to_u8().to_u32())
+    w.put_var_u32(meta.recipe.width)
+    w.put_var_u32(meta.recipe.height)
+    w.put_var_u32(meta.recipe.percentage)
+    w.put_var_u32(meta.recipe.samples)
+    w.put_raw(meta.profile.raw)
+    w.put_raw(meta.sha256.raw)
+    w.put_var_u64(meta.len)
+    w.put_var_u64(meta.timing_ms)
+    w.put_var_u64(meta.created_unix)
+    let out = w.into_vec()
+    match chunk_root {
+        .Some(root) => {
+            out.push_bytes(out_CHUNK_MAGIC)
+            out.push_bytes(root.raw)
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn out_meta_decode(data: [u8]) -> (OutMeta, Option<Hash32>) fails { FarmError } {
+    let pos: u64 = 0u64
+    let run = out_read_arr16(data, mut pos)?
+    let offer = out_read_arr16(data, mut pos)?
+    let attempt = out_read_arr16(data, mut pos)?
+    let ordinal = out_read_var_u32(data, mut pos)?
+    let frame = out_read_var_i32(data, mut pos)?
+    let pt = out_read_var_u32(data, mut pos)?
+    let dt = out_read_var_u32(data, mut pos)?
+    if pt > 2u32 || dt > 5u32 {
+        fail farm_err_at(.Corrupt, "invalid outbox recipe tag", "outbox meta", "recreate the outbox entry")
+    }
+    let product = match Product.from_u8(pt.to_u8()) {
+        .Some(v) => v,
+        .None => fail farm_err_at(.Corrupt, "invalid outbox product tag", "outbox meta", "recreate the outbox entry"),
+    }
+    let device = match Device.from_u8(dt.to_u8()) {
+        .Some(v) => v,
+        .None => fail farm_err_at(.Corrupt, "invalid outbox device tag", "outbox meta", "recreate the outbox entry"),
+    }
+    let width = out_read_var_u32(data, mut pos)?
+    let height = out_read_var_u32(data, mut pos)?
+    let percentage = out_read_var_u32(data, mut pos)?
+    let samples = out_read_var_u32(data, mut pos)?
+    let profile = Hash32 { raw: out_read_arr32(data, mut pos)? }
+    let sha256 = Hash32 { raw: out_read_arr32(data, mut pos)? }
+    let len = out_read_var_u64(data, mut pos)?
+    let timing_ms = out_read_var_u64(data, mut pos)?
+    let created_unix = out_read_var_u64(data, mut pos)?
+    let meta = OutMeta {
+        key: OutKey { run: Id16 { raw: run }, offer: Id16 { raw: offer }, attempt: Id16 { raw: attempt }, ordinal: ordinal },
+        frame: frame,
+        recipe: Recipe { product: product, device: device, width: width, height: height, percentage: percentage, samples: samples },
+        profile: profile,
+        sha256: sha256,
+        len: len,
+        timing_ms: timing_ms,
+        created_unix: created_unix,
+    }
+    if pos == data.len() {
+        return (meta, Option<Hash32>.None)
+    }
+    if data.len() - pos != 36u64 {
+        fail farm_err_at(.Corrupt, "trailing bytes in outbox meta", "outbox meta", "recreate the outbox entry")
+    }
+    let mi: u64 = 0u64
+    while mi < 4u64 {
+        if data[pos + mi] != out_CHUNK_MAGIC[mi] {
+            fail farm_err_at(.Corrupt, "bad outbox meta chunk-root trailer", "outbox meta", "recreate the outbox entry")
+        }
+        mi += 1u64
+    }
+    let root = Hash32 { raw: out_read_arr32(data, mut pos + 4u64)? }
+    (meta, Option.Some(root))
+}
+
+priv fn out_stem_key(k: OutKey) -> str {
+    let stem = hex_encode_16(k.run.raw)
+    stem.push("-")
+    stem.push(hex_encode_16(k.offer.raw))
+    stem.push("-")
+    stem.push(hex_encode_16(k.attempt.raw))
+    stem.push("-")
+    stem.push_u64(k.ordinal.to_u64())
+    stem
+}
+
+priv fn out_zero_key(ordinal: u32) -> OutKey {
+    OutKey { run: ZERO_ID16, offer: ZERO_ID16, attempt: ZERO_ID16, ordinal: ordinal }
+}
+
+// ---------------- directory and file helpers ----------------
+
+priv fn out_ensure_private_dir(path: str) -> () needs { FarmOs } fails { FarmError } {
+    let pb = std.bytes.of_str(path)
+    let fd = FarmOs.open_dir_anchored(pb, 1i32, 448u32)
+    if fd < 0i32 {
+        fail out_io_fail("open private outbox directory")
+    }
+    let raw = Vec.filled(48u64, 0u8)
+    let rc = FarmOs.fstat(fd, mut raw)
+    if rc != 0i32 {
+        let _ = FarmOs.fd_close(fd)
+        fail out_io_fail("stat private outbox directory")
+    }
+    let st = FosStat.from_bytes(raw)
+    if st.kind != 2u32 {
+        let _ = FarmOs.fd_close(fd)
+        fail farm_err_at(.Corrupt, "outbox is not a real directory", "outbox file system", "remove the non-directory path or choose another spool directory")
+    }
+    if st.uid != FarmOs.geteuid() {
+        let _ = FarmOs.fd_close(fd)
+        fail farm_err_at(.Auth, "outbox directory is owned by another user", "outbox file system", "use a spool directory owned by the current user")
+    }
+    let mrc = FarmOs.fchmod(fd, 448u32)
+    let _ = FarmOs.fd_close(fd)
+    if mrc != 0i32 && mrc != -7i32 {
+        fail out_io_fail("restrict private outbox directory to its owner")
+    }
+}
+
+priv fn out_open_dir(path: str) -> i32 needs { FarmOs } fails { FarmError } {
+    let pb = std.bytes.of_str(path)
+    let fd: i32 = if std.text.starts_with(path, "/") {
+        FarmOs.open_dir_anchored(pb, 0i32, 0u32)
+    } else {
+        FarmOs.open_nofollow(pb, 64u32, 0u32)
+    }
+    if fd < 0i32 {
+        fail out_io_fail_code("open outbox directory", fd)
+    }
+    fd
+}
+
+priv fn out_read_bounded_fd(fd: i32, what: str, max_bytes: u64) -> Vec<u8> needs { FarmOs } fails { FarmError } {
+    let raw = Vec.filled(48u64, 0u8)
+    let src = FarmOs.fstat(fd, mut raw)
+    if src != 0i32 {
+        fail out_io_fail("stat outbox entry")
+    }
+    let st = FosStat.from_bytes(raw)
+    if st.kind != 1u32 {
+        fail farm_err_at(.Corrupt, "outbox entry is not a regular file", "outbox entry", "remove the non-regular outbox entry")
+    }
+    if st.nlink != 1u32 {
+        fail farm_err_at(.Corrupt, "outbox entry has multiple links", "outbox entry", "replace the outbox entry with a singly linked file")
+    }
+    if st.size > max_bytes {
+        fail farm_err_at(.Corrupt, "outbox file exceeds byte bound", "outbox entry", "remove the oversized outbox entry")
+    }
+    let out = Vec.with_capacity<u8>(if st.size > 0u64 && st.size < 1048576u64 { st.size } else { 4096u64 })
+    while true {
+        let chunk = Vec.filled(65536u64, 0u8)
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_read(fd, mut chunk, -1i32, mut n)
+        if rc != 0i32 {
+            fail out_io_fail("read outbox entry")
+        }
+        if n == 0u64 { break }
+        if out.len() + n > max_bytes {
+            fail farm_err_at(.Corrupt, "outbox file grew past bound", "outbox entry", "remove the growing outbox entry")
+        }
+        out.push_bytes(chunk[0u64..n])
+    }
+    out
+}
+
+priv fn out_read_bounded(dirfd: i32, name: str, max_bytes: u64) -> Vec<u8> needs { FarmOs } fails { FarmError } {
+    let nb = std.bytes.of_str(name)
+    let fd = FarmOs.openat_nofollow(dirfd, nb, 128u32, 0u32)
+    if fd < 0i32 {
+        fail out_io_fail_code("open outbox entry without following symlinks", fd)
+    }
+    let out = try { out_read_bounded_fd(fd, name, max_bytes)? } catch {
+        FarmError { .. } => {
+            let _ = FarmOs.fd_close(fd)
+            fail farm_err_at(.Corrupt, "outbox entry failed its bounded read", "outbox entry", "remove the invalid outbox entry")
+        },
+    }
+    let _ = FarmOs.fd_close(fd)
+    out
+}
+
+priv fn out_write_fd_all(fd: i32, bytes: [u8], what: str) needs { FarmOs } fails { FarmError } {
+    let off: u64 = 0u64
+    while off < bytes.len() {
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_write(fd, bytes[off..], -1i32, mut n)
+        if rc != 0i32 || n == 0u64 {
+            fail out_io_fail(what)
+        }
+        off += n
+    }
+}
+
+priv fn out_write_atomic(dirfd: i32, dest: str, bytes: [u8]) needs { FarmOs } fails { FarmError } {
+    let pid = FarmOs.getpid().to_u64()
+    let attempt: u64 = 0u64
+    let fd: i32 = -1i32
+    let tname = "".clone()
+    while attempt < 16u64 {
+        let mix = std.perf.now_ns() ^ (pid << 32u64) ^ (attempt.wrapping_mul(0x9e3779b97f4a7c15u64))
+        let hex = std.text.fmt_hex_u64(mix, 16u64)
+        let tn = ".tmp-${hex}"
+        let tb = std.bytes.of_str(tn)
+        let r = FarmOs.openat_nofollow(dirfd, tb, 13u32, 384u32)
+        if r >= 0i32 {
+            fd = r
+            tname = tn
+            break
+        }
+        let e = FarmOs.last_errno()
+        if e != 17i32 && e != 183i32 {
+            fail out_io_fail("create outbox temporary file")
+        }
+        attempt += 1u64
+    }
+    if fd < 0i32 {
+        fail farm_err_at(.Io, "could not allocate a unique outbox temporary file after 16 attempts", "outbox file system", "remove stale .tmp-* files in the outbox")
+    }
+    let tb = std.bytes.of_str(tname)
+    try { out_write_fd_all(fd, bytes, "write outbox temporary file")? } catch {
+        FarmError { .. } => {
+            let _ = FarmOs.fd_close(fd)
+            let _ = FarmOs.unlinkat(dirfd, tb, 0i32)
+            fail out_io_fail("write outbox temporary file")
+        },
+    }
+    if FarmOs.fsync(fd, 0i32) != 0i32 {
+        let _ = FarmOs.fd_close(fd)
+        let _ = FarmOs.unlinkat(dirfd, tb, 0i32)
+        fail out_io_fail("flush outbox temporary file")
+    }
+    if FarmOs.fd_close(fd) != 0i32 {
+        let _ = FarmOs.unlinkat(dirfd, tb, 0i32)
+        fail out_io_fail("close outbox temporary file")
+    }
+    let nb = std.bytes.of_str(dest)
+    let rrc = FarmOs.renameat(dirfd, tb, nb)
+    if rrc != 0i32 {
+        let _ = FarmOs.unlinkat(dirfd, tb, 0i32)
+        fail out_io_fail("rename outbox temporary file into place")
+    }
+    let _ = FarmOs.fsync(dirfd, 1i32)
+}
+
+priv fn out_unlink_pair(dirfd: i32, stem: str) needs { FarmOs } {
+    let png = "${stem}.png"
+    let meta = "${stem}.meta"
+    let pb = std.bytes.of_str(png)
+    let mb = std.bytes.of_str(meta)
+    let _ = FarmOs.unlinkat(dirfd, pb, 0i32)
+    let _ = FarmOs.unlinkat(dirfd, mb, 0i32)
+}
+
+priv fn out_lstat_name(dirfd: i32, name: str) -> Option<FosStat> needs { FarmOs } {
+    let nb = std.bytes.of_str(name)
+    let raw = Vec.filled(48u64, 0u8)
+    let rc = FarmOs.fstatat_nofollow(dirfd, nb, mut raw)
+    if rc != 0i32 { return Option.None }
+    Option.Some(FosStat.from_bytes(raw))
+}
+
+priv fn out_remove_stem_from_dir(dirfd: i32, stem: str) needs { FarmOs } {
+    let png = "${stem}.png"
+    let pb = std.bytes.of_str(png)
+    let _ = FarmOs.unlinkat(dirfd, pb, 0i32)
+    let mb = std.bytes.of_str("${stem}.meta")
+    let _ = FarmOs.unlinkat(dirfd, mb, 0i32)
+}
+
+// ---------------- postcard meta recovery helpers ----------------
+
+priv fn out_meta_before(a: OutMeta, b: OutMeta) -> bool {
+    if a.created_unix != b.created_unix { return a.created_unix < b.created_unix }
+    a.key.ordinal < b.key.ordinal
+}
+
+priv fn out_sort_recovered(mut recs: Vec<OutRecovered>) {
+    let i: u64 = 0u64
+    while i < recs.len() {
+        let min = i
+        let j: u64 = i + 1u64
+        while j < recs.len() {
+            if out_meta_before(recs[j].meta, recs[min].meta) {
+                min = j
+            }
+            j += 1u64
+        }
+        if min != i {
+            recs.swap(i, min)
+        }
+        i += 1u64
+    }
+}
+
+priv fn out_frame_clone(f: OutFrame) -> OutFrame {
+    OutFrame {
+        ordinal: f.ordinal,
+        frame: f.frame,
+        profile: f.profile,
+        sha256: f.sha256,
+        chunk_root: f.chunk_root,
+        timing_ms: f.timing_ms,
+        len: f.len,
+        image: f.image.clone(),
+    }
+}
+
+priv fn out_frame_from_meta(meta: OutMeta, root: Option<Hash32>, move image: Vec<u8>) -> OutFrame {
+    let chunk_root = match root {
+        .Some(v) => v,
+        .None => ZERO_HASH32,
+    }
+    OutFrame {
+        ordinal: meta.key.ordinal,
+        frame: meta.frame,
+        profile: meta.profile,
+        sha256: meta.sha256,
+        chunk_root: chunk_root,
+        timing_ms: meta.timing_ms,
+        len: meta.len,
+        image: image,
+    }
+}
+
+priv fn out_frames_bytes(o: OutBox) -> u64 {
+    let total: u64 = 0u64
+    for f in o.frames {
+        total = total.saturating_add(f.len)
+    }
+    total
+}
+
+priv fn out_find_frame_idx(o: OutBox, ordinal: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < o.frames.len() {
+        if o.frames[i].ordinal == ordinal { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn out_prune_expired(mut o: OutBox) -> () needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    if o.frames.len() == 0u64 { return }
+    let now_u = out_wall_unix()
+    let dirfd = out_open_dir(o.dir)?
+    let keep = Vec.new<OutFrame>()
+    let idx = 0u64
+    while idx < o.frames.len() {
+        let f = o.frames[idx]
+        let stem = out_stem_key(out_zero_key(f.ordinal))
+        let meta_name = "${stem}.meta"
+        let drop = false
+        let read: Option<Vec<u8>> = try { Option.Some(out_read_bounded(dirfd, meta_name, out_MAX_META_BYTES)?) } catch {
+            FarmError { .. } => .None,
+        }
+        match read {
+            .Some(raw) => {
+                let decoded: Option<(OutMeta, Option<Hash32>)> = try { Option.Some(out_meta_decode(raw)?) } catch {
+                    FarmError { .. } => .None,
+                }
+                match decoded {
+                    .Some(d) => {
+                        let created = d.0.created_unix
+                        let age = if now_u >= created { now_u - created } else { 0u64 }
+                        if age >= OUTBOX_TTL_S {
+                            out_unlink_pair(dirfd, stem)
+                            drop = true
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        if !drop {
+            keep.push(out_frame_clone(f))
+        }
+        idx += 1u64
+    }
+    let _ = FarmOs.fd_close(dirfd)
+    o.frames = keep
+}
+
+// ---------------- public OutBox API ----------------
+
+pub fn out_open(spool_dir: str, max_bytes: u64) -> OutBox needs { FarmOs, std.sys.Clock, std.sys.Fs } fails { FarmError } {
+    if max_bytes < 1024u64 {
+        fail farm_err_at(.Invalid, "invalid outbox cap", "outbox open", "set a byte cap of at least 1024 bytes")
+    }
+    let dir = out_join_dir(spool_dir, "outbox")
+    try { std.sys.Fs.make_dir_all(spool_dir)? } catch {
+        std.sys.IoError { .. } => fail farm_err_at(.Io, "creating outbox parent failed", "outbox open", "check the spool directory path and permissions"),
+    }
+    out_ensure_private_dir(dir)?
+    let dirfd = out_open_dir(dir)?
+    let now_u = out_wall_unix()
+    let listed = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => {
+            let _ = FarmOs.fd_close(dirfd)
+            fail farm_err_at(.Io, "listing outbox directory failed", "outbox open", "check the outbox directory permissions")
+        },
+    }
+    let names = Vec.with_capacity<str>(listed.len())
+    for e in listed {
+        names.push(e.name.clone())
+    }
+    let recs = Vec.new<OutRecovered>()
+    for name in names {
+        if std.text.starts_with(name, ".tmp-") {
+            let nb = std.bytes.of_str(name)
+            let _ = FarmOs.unlinkat(dirfd, nb, 0i32)
+            continue
+        }
+        if !std.text.ends_with(name, ".meta") { continue }
+        let raw: Option<Vec<u8>> = try { Option.Some(out_read_bounded(dirfd, name, out_MAX_META_BYTES)?) } catch {
+            FarmError { .. } => .None,
+        }
+        let raw_bytes = match raw {
+            .Some(v) => v,
+            .None => {
+                let nb = std.bytes.of_str(name)
+                let _ = FarmOs.unlinkat(dirfd, nb, 0i32)
+                continue
+            },
+        }
+        let decoded: Option<(OutMeta, Option<Hash32>)> = try { Option.Some(out_meta_decode(raw_bytes)?) } catch {
+            FarmError { .. } => .None,
+        }
+        let pair = match decoded {
+            .Some(v) => v,
+            .None => {
+                let nb = std.bytes.of_str(name)
+                let _ = FarmOs.unlinkat(dirfd, nb, 0i32)
+                continue
+            },
+        }
+        let meta = pair.0
+        let root = pair.1
+        let stem_expected = out_stem_key(meta.key)
+        let stem_name: view str = name[0u64..name.len() - 5u64]
+        if stem_name != stem_expected {
+            let nb = std.bytes.of_str(name)
+            let _ = FarmOs.unlinkat(dirfd, nb, 0i32)
+            continue
+        }
+        let age = if now_u >= meta.created_unix { now_u - meta.created_unix } else { 0u64 }
+        let png_name = "${stem_expected}.png"
+        let intact = age < OUTBOX_TTL_S && meta.len >= 8u64 && out_lstat_valid_image(dirfd, png_name, meta.len)
+        if !intact {
+            out_unlink_pair(dirfd, stem_expected)
+            continue
+        }
+        let image = try { Option.Some(out_read_bounded(dirfd, png_name, meta.len)?) } catch {
+            FarmError { .. } => .None,
+        }
+        match image {
+            .Some(img) => {
+                if img.len() != meta.len {
+                    out_unlink_pair(dirfd, stem_expected)
+                } else if recs.len() >= 256u64 {
+                    break
+                } else {
+                    recs.push(OutRecovered { meta: meta, image: img, chunk_root: root })
+                }
+            },
+            .None => out_unlink_pair(dirfd, stem_expected),
+        }
+    }
+    out_sort_recovered(mut recs)
+    let frames = Vec.new<OutFrame>()
+    let accepted = Vec.new<str>()
+    let total_bytes: u64 = 0u64
+    for rec in move recs {
+        let overflow = total_bytes > max_bytes || rec.meta.len > max_bytes - total_bytes
+        if frames.len() >= OUTBOX_MAX || overflow {
+            let stem = out_stem_key(rec.meta.key)
+            out_unlink_pair(dirfd, stem)
+            continue
+        }
+        total_bytes += rec.meta.len
+        accepted.push(out_stem_key(rec.meta.key))
+        frames.push(out_frame_from_meta(rec.meta, rec.chunk_root, move rec.image))
+    }
+    for name in names {
+        if std.text.ends_with(name, ".png") {
+            let stem: view str = name[0u64..name.len() - 4u64]
+            let ok = false
+            for a in accepted {
+                if a == stem { ok = true }
+            }
+            if !ok {
+                let nb = std.bytes.of_str(name)
+                let _ = FarmOs.unlinkat(dirfd, nb, 0i32)
+            }
+        } else if std.text.ends_with(name, ".meta") {
+            let stem: view str = name[0u64..name.len() - 5u64]
+            let ok = false
+            for a in accepted {
+                if a == stem { ok = true }
+            }
+            if !ok {
+                let nb = std.bytes.of_str(name)
+                let _ = FarmOs.unlinkat(dirfd, nb, 0i32)
+            }
+        }
+    }
+    let _ = FarmOs.fd_close(dirfd)
+    let next_seq: u32 = 0u32
+    for f in frames {
+        if f.ordinal >= next_seq {
+            if f.ordinal < 4294967295u32 {
+                next_seq = f.ordinal + 1u32
+            }
+        }
+    }
+    OutBox { dir: dir, max_bytes: max_bytes, frames: frames, next_seq: next_seq }
+}
+
+priv fn out_lstat_valid_image(dirfd: i32, name: str, len: u64) -> bool needs { FarmOs } {
+    let st = match out_lstat_name(dirfd, name) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    st.kind == 1u32 && st.nlink == 1u32 && st.size == len
+}
+
+pub fn out_append(mut o: OutBox, frame: OutFrame) -> u32 needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    out_prune_expired(mut o)?
+    let recipe = out_recipe_for_image(frame.image)?
+    out_validate_image(frame.image, recipe)?
+    let image_len = frame.image.len()
+    if image_len == 0u64 || image_len > o.max_bytes {
+        fail farm_err_at(.Invalid, "frame exceeds outbox byte cap", "outbox append", "raise the outbox byte cap or store a smaller frame")
+    }
+    let digest = out_sha_hash(frame.image)
+    let dirfd = out_open_dir(o.dir)?
+    let existing = out_find_frame_idx(o, frame.ordinal)
+    if existing is .Some(idx) {
+        let old = o.frames[idx]
+        let old_stem = out_stem_key(out_zero_key(old.ordinal))
+        out_unlink_pair(dirfd, old_stem)
+        let _ = o.frames.try_remove(idx)
+    }
+    while o.frames.len() >= OUTBOX_MAX || {
+        let total = out_frames_bytes(o)
+        total > o.max_bytes || image_len > o.max_bytes - total
+    } {
+        if o.frames.len() == 0u64 { break }
+        let oldest = o.frames[0u64]
+        let old_stem = out_stem_key(out_zero_key(oldest.ordinal))
+        out_unlink_pair(dirfd, old_stem)
+        let _ = o.frames.try_remove(0u64)
+    }
+    let total_now = out_frames_bytes(o)
+    if o.frames.len() >= OUTBOX_MAX || total_now > o.max_bytes || image_len > o.max_bytes - total_now {
+        let _ = FarmOs.fd_close(dirfd)
+        fail farm_err_at(.Invalid, "outbox capacity busy", "outbox append", "drain or remove outbox entries before appending")
+    }
+    let key = out_zero_key(frame.ordinal)
+    let meta = OutMeta {
+        key: key,
+        frame: frame.frame,
+        recipe: recipe,
+        profile: frame.profile,
+        sha256: digest,
+        len: image_len,
+        timing_ms: frame.timing_ms,
+        created_unix: out_wall_unix(),
+    }
+    let meta_bytes = out_meta_encode(meta, Option.Some(frame.chunk_root))
+    if meta_bytes.len() > out_MAX_META_BYTES {
+        let _ = FarmOs.fd_close(dirfd)
+        fail farm_err_at(.Invalid, "oversize outbox meta", "outbox append", "store a smaller frame or fewer metadata fields")
+    }
+    let stem = out_stem_key(key)
+    let png_name = "${stem}.png"
+    let meta_name = "${stem}.meta"
+    try { out_write_atomic(dirfd, png_name, frame.image)? } catch {
+        FarmError { .. } => {
+            let _ = FarmOs.fd_close(dirfd)
+            fail out_io_fail("write outbox PNG")
+        },
+    }
+    try { out_write_atomic(dirfd, meta_name, meta_bytes)? } catch {
+        FarmError { .. } => {
+            let pb = std.bytes.of_str(png_name)
+            let _ = FarmOs.unlinkat(dirfd, pb, 0i32)
+            let _ = FarmOs.fd_close(dirfd)
+            fail out_io_fail("write outbox meta")
+        },
+    }
+    let _ = FarmOs.fd_close(dirfd)
+    let stored = OutFrame {
+        ordinal: frame.ordinal,
+        frame: frame.frame,
+        profile: frame.profile,
+        sha256: digest,
+        chunk_root: frame.chunk_root,
+        timing_ms: frame.timing_ms,
+        len: image_len,
+        image: frame.image.clone(),
+    }
+    o.frames.push(stored)
+    if o.next_seq == 4294967295u32 {
+        o.next_seq = 1u32
+    } else {
+        o.next_seq += 1u32
+    }
+    o.next_seq
+}
+
+pub fn out_len(o: OutBox) -> u32 {
+    o.frames.len().to_u32()
+}
+
+pub fn out_peek(o: OutBox, ordinal: u32) -> Option<OutFrame> needs { FarmOs } fails { FarmError } {
+    let idx = match out_find_frame_idx(o, ordinal) {
+        .Some(i) => i,
+        .None => return Option.None,
+    }
+    let cached = o.frames[idx]
+    let key = out_zero_key(ordinal)
+    let stem = out_stem_key(key)
+    let meta_name = "${stem}.meta"
+    let png_name = "${stem}.png"
+    let dirfd = out_open_dir(o.dir)?
+    let meta_raw = try { Option.Some(out_read_bounded(dirfd, meta_name, out_MAX_META_BYTES)?) } catch {
+        FarmError { .. } => {
+            let _ = FarmOs.fd_close(dirfd)
+            fail farm_err_at(.Corrupt, "outbox meta is missing or unreadable", "outbox peek", "remove the corrupt outbox entry")
+        },
+    }
+    let meta_data = match meta_raw {
+        .Some(v) => v,
+        .None => {
+            let _ = FarmOs.fd_close(dirfd)
+            return Option.None
+        },
+    }
+    let pair = try { out_meta_decode(meta_data)? } catch {
+        FarmError { .. } => {
+            out_unlink_pair(dirfd, stem)
+            let _ = FarmOs.fd_close(dirfd)
+            fail farm_err_at(.Corrupt, "outbox meta is corrupt", "outbox peek", "remove the corrupt outbox entry")
+        },
+    }
+    let meta = pair.0
+    let root = pair.1
+    if meta.key.ordinal != ordinal || out_stem_key(meta.key) != stem {
+        out_unlink_pair(dirfd, stem)
+        let _ = FarmOs.fd_close(dirfd)
+        fail farm_err_at(.Corrupt, "outbox meta key disagrees with its file name", "outbox peek", "remove the corrupt outbox entry")
+    }
+    let img_raw = try { Option.Some(out_read_bounded(dirfd, png_name, meta.len)?) } catch {
+        FarmError { .. } => {
+            out_unlink_pair(dirfd, stem)
+            let _ = FarmOs.fd_close(dirfd)
+            fail farm_err_at(.Corrupt, "outbox PNG is missing or unreadable", "outbox peek", "remove the corrupt outbox entry")
+        },
+    }
+    let bytes = match img_raw {
+        .Some(v) => v,
+        .None => {
+            let _ = FarmOs.fd_close(dirfd)
+            return Option.None
+        },
+    }
+    let ok = bytes.len() == meta.len && (out_is_png_magic(bytes) || out_is_exr_magic(bytes)) && ct_eq_32(sha256_bytes(bytes), meta.sha256.raw)
+    if !ok {
+        out_unlink_pair(dirfd, stem)
+        let _ = FarmOs.fd_close(dirfd)
+        fail farm_err_at(.Corrupt, "outbox PNG integrity mismatch", "outbox peek", "remove the corrupt outbox entry")
+    }
+    let _ = FarmOs.fd_close(dirfd)
+    let _ = cached
+    Option.Some(out_frame_from_meta(meta, root, move bytes))
+}
+
+pub fn out_remove(mut o: OutBox, ordinal: u32) -> () needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    match out_find_frame_idx(o, ordinal) {
+        .Some(idx) => {
+            let old = o.frames[idx]
+            let stem = out_stem_key(out_zero_key(old.ordinal))
+            let dirfd = out_open_dir(o.dir)?
+            out_unlink_pair(dirfd, stem)
+            let _ = FarmOs.fd_close(dirfd)
+            let _ = o.frames.try_remove(idx)
+        },
+        .None => {},
+    }
+}
+
+pub fn out_clear(mut o: OutBox) -> () needs { FarmOs, std.sys.Clock, std.sys.Fs } fails { FarmError } {
+    let listed = try { std.sys.Fs.list(o.dir)? } catch {
+        std.sys.IoError { .. } => fail farm_err_at(.Io, "listing outbox directory failed", "outbox clear", "check the outbox directory permissions"),
+    }
+    let dirfd = out_open_dir(o.dir)?
+    for e in listed {
+        let name = e.name.clone()
+        if std.text.starts_with(name, ".tmp-") || std.text.ends_with(name, ".png") || std.text.ends_with(name, ".meta") {
+            let nb = std.bytes.of_str(name)
+            let _ = FarmOs.unlinkat(dirfd, nb, 0i32)
+        }
+    }
+    let _ = FarmOs.fd_close(dirfd)
+    let _ = o.frames.clear()
+    o.next_seq = 0u32
+}
+
+pub fn out_stats(o: OutBox) -> OutStats {
+    OutStats { frames: o.frames.len().to_u32(), bytes: out_frames_bytes(o), max_bytes: o.max_bytes }
+}
+
+pub fn out_frames(o: OutBox) -> Vec<OutFrame> {
+    let out = Vec.with_capacity<OutFrame>(o.frames.len())
+    for f in o.frames {
+        out.push(out_frame_clone(f))
+    }
+    out
+}
+
+pub fn out_flush_plan(o: OutBox) -> Vec<OutFrame> {
+    let out = Vec.with_capacity<OutFrame>(o.frames.len())
+    for f in o.frames {
+        out.push(out_frame_clone(f))
+    }
+    let i: u64 = 1u64
+    while i < out.len() {
+        let j = i
+        while j > 0u64 && out[j - 1u64].ordinal > out[j].ordinal {
+            out.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+// ---------------- keyed OutKey/OutMeta API ----------------
+
+priv fn out_key_eq(a: OutKey, b: OutKey) -> bool {
+    a.ordinal == b.ordinal && id16_eq(a.run, b.run) && id16_eq(a.offer, b.offer) && id16_eq(a.attempt, b.attempt)
+}
+
+priv fn out_id16_cmp(a: Id16, b: Id16) -> i32 {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if a.raw[i] < b.raw[i] { return -1i32 }
+        if a.raw[i] > b.raw[i] { return 1i32 }
+        i += 1u64
+    }
+    0i32
+}
+
+priv fn out_key_cmp(a: OutKey, b: OutKey) -> i32 {
+    let c1 = out_id16_cmp(a.run, b.run)
+    if c1 != 0i32 { return c1 }
+    let c2 = out_id16_cmp(a.offer, b.offer)
+    if c2 != 0i32 { return c2 }
+    let c3 = out_id16_cmp(a.attempt, b.attempt)
+    if c3 != 0i32 { return c3 }
+    if a.ordinal < b.ordinal { return -1i32 }
+    if a.ordinal > b.ordinal { return 1i32 }
+    0i32
+}
+
+priv fn out_attempt_seq(a: Id16) -> u64 {
+    let v: u64 = 0u64
+    let i: u64 = 8u64
+    while i < 16u64 {
+        v = (v << 8u64) | a.raw[i].to_u64()
+        i += 1u64
+    }
+    v
+}
+
+priv fn out_cleared_contains(runs: Vec<Id16>, run: Id16) -> bool {
+    for r in runs {
+        if id16_eq(r, run) { return true }
+    }
+    false
+}
+
+priv fn out_meta_clone(m: OutMeta) -> OutMeta {
+    OutMeta {
+        key: m.key,
+        frame: m.frame,
+        recipe: m.recipe,
+        profile: m.profile,
+        sha256: m.sha256,
+        len: m.len,
+        timing_ms: m.timing_ms,
+        created_unix: m.created_unix,
+    }
+}
+
+pub fn out_keyed_open(spool_dir: str, max_bytes: u64) -> OutKeyedBox needs { FarmOs, std.sys.Clock, std.sys.Fs } fails { FarmError } {
+    if max_bytes < 1024u64 {
+        fail farm_err_at(.Invalid, "invalid outbox cap", "outbox open", "set a byte cap of at least 1024 bytes")
+    }
+    let dir = out_join_dir(spool_dir, "outbox")
+    try { std.sys.Fs.make_dir_all(spool_dir)? } catch {
+        std.sys.IoError { .. } => fail farm_err_at(.Io, "creating outbox parent failed", "outbox open", "check the spool directory path and permissions"),
+    }
+    out_ensure_private_dir(dir)?
+    let dirfd = out_open_dir(dir)?
+    let now_u = out_wall_unix()
+    let listed = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => {
+            let _ = FarmOs.fd_close(dirfd)
+            fail farm_err_at(.Io, "listing outbox directory failed", "outbox open", "check the outbox directory permissions")
+        },
+    }
+    let names = Vec.with_capacity<str>(listed.len())
+    for e in listed {
+        names.push(e.name.clone())
+    }
+    let recs = Vec.new<OutMeta>()
+    for name in names {
+        if std.text.starts_with(name, ".tmp-") {
+            let nb = std.bytes.of_str(name)
+            let _ = FarmOs.unlinkat(dirfd, nb, 0i32)
+            continue
+        }
+        if !std.text.ends_with(name, ".meta") { continue }
+        let raw: Option<Vec<u8>> = try { Option.Some(out_read_bounded(dirfd, name, out_MAX_META_BYTES)?) } catch {
+            FarmError { .. } => .None,
+        }
+        let raw_bytes = match raw {
+            .Some(v) => v,
+            .None => {
+                let nb = std.bytes.of_str(name)
+                let _ = FarmOs.unlinkat(dirfd, nb, 0i32)
+                continue
+            },
+        }
+        let decoded: Option<(OutMeta, Option<Hash32>)> = try { Option.Some(out_meta_decode(raw_bytes)?) } catch {
+            FarmError { .. } => .None,
+        }
+        let meta = match decoded {
+            .Some(d) => d.0,
+            .None => {
+                let nb = std.bytes.of_str(name)
+                let _ = FarmOs.unlinkat(dirfd, nb, 0i32)
+                continue
+            },
+        }
+        let stem = out_stem_key(meta.key)
+        let stem_name: view str = name[0u64..name.len() - 5u64]
+        if stem_name != stem {
+            let nb = std.bytes.of_str(name)
+            let _ = FarmOs.unlinkat(dirfd, nb, 0i32)
+            continue
+        }
+        let age = if now_u >= meta.created_unix { now_u - meta.created_unix } else { 0u64 }
+        let png_name = "${stem}.png"
+        let intact = age < OUTBOX_TTL_S && meta.len >= 8u64 && out_lstat_valid_image(dirfd, png_name, meta.len)
+        if !intact {
+            out_unlink_pair(dirfd, stem)
+            continue
+        }
+        if recs.len() >= 256u64 { break }
+        recs.push(meta)
+    }
+    let i: u64 = 0u64
+    while i < recs.len() {
+        let min = i
+        let j: u64 = i + 1u64
+        while j < recs.len() {
+            if out_meta_before(recs[j], recs[min]) { min = j }
+            j += 1u64
+        }
+        if min != i { recs.swap(i, min) }
+        i += 1u64
+    }
+    let entries = Vec.new<OutMeta>()
+    let accepted = Vec.new<str>()
+    let total_bytes: u64 = 0u64
+    for meta in move recs {
+        let overflow = total_bytes > max_bytes || meta.len > max_bytes - total_bytes
+        if entries.len() >= OUTBOX_MAX || overflow {
+            let stem = out_stem_key(meta.key)
+            out_unlink_pair(dirfd, stem)
+            continue
+        }
+        total_bytes += meta.len
+        accepted.push(out_stem_key(meta.key))
+        entries.push(meta.clone())
+    }
+    for name in names {
+        if std.text.ends_with(name, ".png") {
+            let stem: view str = name[0u64..name.len() - 4u64]
+            let ok = false
+            for a in accepted { if a == stem { ok = true } }
+            if !ok {
+                let nb = std.bytes.of_str(name)
+                let _ = FarmOs.unlinkat(dirfd, nb, 0i32)
+            }
+        } else if std.text.ends_with(name, ".meta") {
+            let stem: view str = name[0u64..name.len() - 5u64]
+            let ok = false
+            for a in accepted { if a == stem { ok = true } }
+            if !ok {
+                let nb = std.bytes.of_str(name)
+                let _ = FarmOs.unlinkat(dirfd, nb, 0i32)
+            }
+        }
+    }
+    let _ = FarmOs.fd_close(dirfd)
+    let next_seq: u32 = 0u32
+    for e in entries {
+        if e.key.ordinal >= next_seq && e.key.ordinal < 4294967295u32 {
+            next_seq = e.key.ordinal + 1u32
+        }
+    }
+    OutKeyedBox { dir: dir, max_bytes: max_bytes, entries: entries, next_seq: next_seq, cleared_runs: Vec.new<Id16>() }
+}
+
+priv fn out_keyed_find(b: OutKeyedBox, key: OutKey) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < b.entries.len() {
+        if out_key_eq(b.entries[i].key, key) { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn out_keyed_bytes(b: OutKeyedBox) -> u64 {
+    let total: u64 = 0u64
+    for e in b.entries { total = total.saturating_add(e.len) }
+    total
+}
+
+pub fn out_keyed_append(mut b: OutKeyedBox, key: OutKey, frame: i32, recipe: Recipe, profile: Hash32, timing_ms: u64, image: [u8]) -> OutMeta needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    if out_cleared_contains(b.cleared_runs, key.run) {
+        fail farm_err_at(.Cancelled, "outbox run was cancelled", "outbox append", "do not store frames for a cancelled run")
+    }
+    out_validate_image(image, recipe)?
+    let image_len = image.len()
+    if image_len == 0u64 || image_len > b.max_bytes {
+        fail farm_err_at(.Invalid, "frame exceeds outbox byte cap", "outbox append", "raise the outbox byte cap or store a smaller frame")
+    }
+    let digest = out_sha_hash(image)
+    let dirfd = out_open_dir(b.dir)?
+    let now_u = out_wall_unix()
+    let keep = Vec.new<OutMeta>()
+    let idx = 0u64
+    while idx < b.entries.len() {
+        let e = b.entries[idx]
+        let age = if now_u >= e.created_unix { now_u - e.created_unix } else { 0u64 }
+        if age >= OUTBOX_TTL_S {
+            let stem = out_stem_key(e.key)
+            out_unlink_pair(dirfd, stem)
+        } else {
+            keep.push(out_meta_clone(e))
+        }
+        idx += 1u64
+    }
+    b.entries = keep
+    match out_keyed_find(b, key) {
+        .Some(idx) => {
+            let old = b.entries[idx]
+            let stem = out_stem_key(old.key)
+            out_unlink_pair(dirfd, stem)
+            let _ = b.entries.try_remove(idx)
+        },
+        .None => {},
+    }
+    while b.entries.len() >= OUTBOX_MAX || {
+        let total = out_keyed_bytes(b)
+        total > b.max_bytes || image_len > b.max_bytes - total
+    } {
+        if b.entries.len() == 0u64 { break }
+        let oldest = b.entries[0u64]
+        let stem = out_stem_key(oldest.key)
+        out_unlink_pair(dirfd, stem)
+        let _ = b.entries.try_remove(0u64)
+    }
+    let total_now = out_keyed_bytes(b)
+    if b.entries.len() >= OUTBOX_MAX || total_now > b.max_bytes || image_len > b.max_bytes - total_now {
+        let _ = FarmOs.fd_close(dirfd)
+        fail farm_err_at(.Invalid, "outbox capacity busy", "outbox append", "drain or remove outbox entries before appending")
+    }
+    let meta = OutMeta {
+        key: key,
+        frame: frame,
+        recipe: recipe,
+        profile: profile,
+        sha256: digest,
+        len: image_len,
+        timing_ms: timing_ms,
+        created_unix: now_u,
+    }
+    let meta_bytes = out_meta_encode(meta, Option<Hash32>.None)
+    if meta_bytes.len() > out_MAX_META_BYTES {
+        let _ = FarmOs.fd_close(dirfd)
+        fail farm_err_at(.Invalid, "oversize outbox meta", "outbox append", "store a smaller frame")
+    }
+    let stem = out_stem_key(key)
+    let png_name = "${stem}.png"
+    let meta_name = "${stem}.meta"
+    try { out_write_atomic(dirfd, png_name, image)? } catch {
+        FarmError { .. } => {
+            let _ = FarmOs.fd_close(dirfd)
+            fail out_io_fail("write outbox PNG")
+        },
+    }
+    try { out_write_atomic(dirfd, meta_name, meta_bytes)? } catch {
+        FarmError { .. } => {
+            let pb = std.bytes.of_str(png_name)
+            let _ = FarmOs.unlinkat(dirfd, pb, 0i32)
+            let _ = FarmOs.fd_close(dirfd)
+            fail out_io_fail("write outbox meta")
+        },
+    }
+    let _ = FarmOs.fd_close(dirfd)
+    b.entries.push(out_meta_clone(meta))
+    if b.next_seq == 4294967295u32 {
+        b.next_seq = 1u32
+    } else {
+        b.next_seq += 1u32
+    }
+    meta
+}
+
+pub fn out_keyed_read(b: OutKeyedBox, key: OutKey) -> (OutMeta, Vec<u8>) needs { FarmOs } fails { FarmError } {
+    let idx = match out_keyed_find(b, key) {
+        .Some(i) => i,
+        .None => fail farm_err_at(.NotFound, "outbox entry missing", "outbox read", "peek the current outbox entries"),
+    }
+    let cached = b.entries[idx]
+    let stem = out_stem_key(cached.key)
+    let meta_name = "${stem}.meta"
+    let png_name = "${stem}.png"
+    let dirfd = out_open_dir(b.dir)?
+    let meta_raw = try { out_read_bounded(dirfd, meta_name, out_MAX_META_BYTES)? } catch {
+        FarmError { .. } => {
+            let _ = FarmOs.fd_close(dirfd)
+            fail farm_err_at(.Corrupt, "outbox meta is missing or unreadable", "outbox read", "remove the corrupt outbox entry")
+        },
+    }
+    let pair = try { out_meta_decode(meta_raw)? } catch {
+        FarmError { .. } => {
+            out_unlink_pair(dirfd, stem)
+            let _ = FarmOs.fd_close(dirfd)
+            fail farm_err_at(.Corrupt, "outbox meta is corrupt", "outbox read", "remove the corrupt outbox entry")
+        },
+    }
+    let meta = pair.0
+    if !out_key_eq(meta.key, key) {
+        out_unlink_pair(dirfd, stem)
+        let _ = FarmOs.fd_close(dirfd)
+        fail farm_err_at(.Corrupt, "outbox meta key disagrees with its request", "outbox read", "remove the corrupt outbox entry")
+    }
+    let img_raw = try { out_read_bounded(dirfd, png_name, meta.len)? } catch {
+        FarmError { .. } => {
+            out_unlink_pair(dirfd, stem)
+            let _ = FarmOs.fd_close(dirfd)
+            fail farm_err_at(.Corrupt, "outbox PNG is missing or unreadable", "outbox read", "remove the corrupt outbox entry")
+        },
+    }
+    let bytes = img_raw
+    let ok = bytes.len() == meta.len && (out_is_png_magic(bytes) || out_is_exr_magic(bytes)) && ct_eq_32(sha256_bytes(bytes), meta.sha256.raw)
+    if !ok {
+        out_unlink_pair(dirfd, stem)
+        let _ = FarmOs.fd_close(dirfd)
+        fail farm_err_at(.Corrupt, "outbox PNG integrity mismatch", "outbox read", "remove the corrupt outbox entry")
+    }
+    let _ = FarmOs.fd_close(dirfd)
+    (out_meta_clone(meta), bytes)
+}
+
+pub fn out_keyed_remove(mut b: OutKeyedBox, key: OutKey) -> bool needs { FarmOs } fails { FarmError } {
+    match out_keyed_find(b, key) {
+        .Some(idx) => {
+            let old = b.entries[idx]
+            let stem = out_stem_key(old.key)
+            let dirfd = out_open_dir(b.dir)?
+            out_unlink_pair(dirfd, stem)
+            let _ = FarmOs.fd_close(dirfd)
+            let _ = b.entries.try_remove(idx)
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn out_keyed_clear_run(mut b: OutKeyedBox, run: Id16) -> u32 needs { FarmOs } fails { FarmError } {
+    if !out_cleared_contains(b.cleared_runs, run) {
+        if b.cleared_runs.len() >= out_MAX_CLEARED_RUNS {
+            let _ = b.cleared_runs.try_remove(0u64)
+        }
+        b.cleared_runs.push(run)
+    }
+    let dirfd = out_open_dir(b.dir)?
+    let keep = Vec.new<OutMeta>()
+    let removed: u64 = 0u64
+    let idx = 0u64
+    while idx < b.entries.len() {
+        let e = b.entries[idx]
+        if id16_eq(e.key.run, run) {
+            let stem = out_stem_key(e.key)
+            out_unlink_pair(dirfd, stem)
+            removed += 1u64
+        } else {
+            keep.push(out_meta_clone(e))
+        }
+        idx += 1u64
+    }
+    let _ = FarmOs.fd_close(dirfd)
+    b.entries = keep
+    removed.to_u32()
+}
+
+pub fn out_keyed_clear_all(mut b: OutKeyedBox) -> () needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let listed = try { std.sys.Fs.list(b.dir)? } catch {
+        std.sys.IoError { .. } => fail farm_err_at(.Io, "listing outbox directory failed", "outbox clear", "check the outbox directory permissions"),
+    }
+    let dirfd = out_open_dir(b.dir)?
+    for e in listed {
+        let name = e.name.clone()
+        if std.text.starts_with(name, ".tmp-") || std.text.ends_with(name, ".png") || std.text.ends_with(name, ".meta") {
+            let nb = std.bytes.of_str(name)
+            let _ = FarmOs.unlinkat(dirfd, nb, 0i32)
+        }
+    }
+    let _ = FarmOs.fd_close(dirfd)
+    let _ = b.entries.clear()
+    b.next_seq = 0u32
+}
+
+pub fn out_keyed_entries(b: OutKeyedBox) -> Vec<OutMeta> {
+    let out = Vec.with_capacity<OutMeta>(b.entries.len())
+    for e in b.entries {
+        out.push(out_meta_clone(e))
+    }
+    out
+}
+
+pub fn out_keyed_flush_plan(b: OutKeyedBox) -> Vec<OutMeta> {
+    let out = Vec.with_capacity<OutMeta>(b.entries.len())
+    for e in b.entries {
+        out.push(out_meta_clone(e))
+    }
+    let i: u64 = 1u64
+    while i < out.len() {
+        let j = i
+        while j > 0u64 && out_key_cmp(out[j - 1u64].key, out[j].key) > 0i32 {
+            out.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn out_keyed_drop_superseded(mut b: OutKeyedBox) -> Vec<OutMeta> needs { FarmOs } fails { FarmError } {
+    let keep = Vec.new<OutMeta>()
+    let removed = Vec.new<OutMeta>()
+    let dirfd = out_open_dir(b.dir)?
+    let idx = 0u64
+    while idx < b.entries.len() {
+        let e = b.entries[idx]
+        let seq = out_attempt_seq(e.key.attempt)
+        let superseded = false
+        let j: u64 = 0u64
+        while j < b.entries.len() {
+            if j != idx {
+                let o = b.entries[j]
+                if o.key.ordinal == e.key.ordinal && id16_eq(o.key.run, e.key.run) && id16_eq(o.key.offer, e.key.offer) {
+                    if out_attempt_seq(o.key.attempt) > seq {
+                        superseded = true
+                    }
+                }
+            }
+            j += 1u64
+        }
+        if superseded {
+            let stem = out_stem_key(e.key)
+            out_unlink_pair(dirfd, stem)
+            removed.push(out_meta_clone(e))
+        } else {
+            keep.push(out_meta_clone(e))
+        }
+        idx += 1u64
+    }
+    let _ = FarmOs.fd_close(dirfd)
+    b.entries = keep
+    removed
+}

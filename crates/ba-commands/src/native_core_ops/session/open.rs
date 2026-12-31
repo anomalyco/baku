@@ -89,7 +89,16 @@ pub(super) fn handle_open(
             file.display()
         )));
     }
-    let objects = ctx.engine.file_open(&file).map_err(shim)?;
+    let objects = ctx.engine.file_open(&file).map_err(|err| {
+        let cmd_err = shim(err);
+        if cmd_err.fix_hint.is_some() {
+            cmd_err
+        } else {
+            cmd_err.with_hint(
+                "Verify that the .blend file and any linked library files exist and are intact, then retry.",
+            )
+        }
+    })?;
     ctx.state.dirty = false;
     let mut result = json!({"path": path, "object_count": objects, "dirty": false});
     let open_warnings = scene_open_warnings(ctx.engine);

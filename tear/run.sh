@@ -1,6 +1,6 @@
 #!/bin/bash
-# tear/run.sh [--gpu] [TEAR TEST FLAGS...]: build Baku's release binaries (ba, ba-daemon)
-# and the suite's host (ba-tear) into one target folder, then run `tear test` on the host with the
+# tear/run.sh [--gpu] [--bin-dir DIR] [TEAR TEST FLAGS...]: build Baku's pure-Blood binaries (ba, ba-daemon)
+# via tools/build-blood-host.sh and the suite's host (ba-tear), then run `tear test` on the host with the
 # tear CLI built from the revision tear/Cargo.toml pins for tear-host (a CLI from another revision
 # may speak another protocol). The CLI installs once per revision into ~/.cache/tear-cli-<rev>/bin.
 #   tear/run.sh                              # every GPU-free test at the default count
@@ -26,9 +26,15 @@ set -eu
 cd "$(dirname "$0")/.."
 export PATH=$HOME/.cargo/bin:$PATH
 gpu=0
+bin_dir="${BA_TEAR_BIN_DIR:-}"
 args=()
-for a in "$@"; do
-  if [ "$a" = "--gpu" ]; then gpu=1; else args+=("$a"); fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --gpu) gpu=1; shift ;;
+    --bin-dir) bin_dir="$2"; shift 2 ;;
+    --bin-dir=*) bin_dir="${1#*=}"; shift ;;
+    *) args+=("$1"); shift ;;
+  esac
 done
 # tear/ is its own workspace: without one target folder its host would build into tear/target.
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target}
@@ -37,9 +43,14 @@ export CARGO_NET_GIT_FETCH_WITH_CLI=true
 rev=$(sed -n 's/^tear-host = .*rev = "\([0-9a-f]*\)".*/\1/p' tear/Cargo.toml)
 tear=$HOME/.cache/tear-cli-${rev:0:7}/bin/tear
 [ -x "$tear" ] || cargo install --locked --git https://github.com/anomalyco/tear --rev "$rev" --root "$HOME/.cache/tear-cli-${rev:0:7}" tear-cli
-cargo build --release -q -p ba-cli -p ba-daemon
+if [ -z "$bin_dir" ]; then
+  CARGO_LOCKED=true ./tools/build-blood-host.sh --out "$CARGO_TARGET_DIR/blood-host"
+  bin_dir=$CARGO_TARGET_DIR/blood-host/bin
+else
+  bin_dir=$(cd "$bin_dir" && pwd)
+fi
 cargo build --release -q --manifest-path tear/Cargo.toml --bin ba-tear
-export BA_TEAR_BIN_DIR=$CARGO_TARGET_DIR/release
+export BA_TEAR_BIN_DIR=$bin_dir
 export BA_TEAR_GPU=$gpu
 if [ -z "${BA_TEAR_STOCK_BLENDER:-}" ] && [ -n "${BA_STOCK_BLENDER:-}" ]; then
   export BA_TEAR_STOCK_BLENDER=$BA_STOCK_BLENDER
