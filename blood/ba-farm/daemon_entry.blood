@@ -1247,12 +1247,10 @@ priv fn dentry_publish_worker_status(runtime_root: str, hc: view std.sync.Shared
 }
 
 priv fn dentry_tmp_dir(farm_env: FarmEnv) -> str {
-    match farm_env.get("TMPDIR") {
-        .Some(v) => {
-            if v.len() > 0u64 { v } else { "/tmp".clone() }
-        },
-        .None => "/tmp".clone(),
-    }
+    if farm_env.get("TMPDIR") is .Some(v) && v.len() > 0u64 { return v }
+    if farm_env.get("TMP") is .Some(v) && v.len() > 0u64 { return v }
+    if farm_env.get("TEMP") is .Some(v) && v.len() > 0u64 { return v }
+    "/tmp".clone()
 }
 
 priv fn dentry_remove_any_quiet(path: str) needs { std.sys.Fs } {

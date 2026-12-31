@@ -333,7 +333,7 @@ priv fn trust_prepare_dir_impl(dir: str) needs { FarmOs } fails { FarmError } {
     }
     if st.mode != FOS_MODE_PRIVATE_DIR {
         let rc = FarmOs.fchmod(fd, FOS_MODE_PRIVATE_DIR)
-        if rc != 0i32 {
+        if rc != 0i32 && rc != -7i32 {
             let e = farm_err_at(.Io, "restrict ${dir} to its owner", "farm trust store", "set the trust directory mode to 0700")
             fail e
         }

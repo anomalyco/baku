@@ -476,15 +476,10 @@ pub fn led_budget_summary(l: LedLedger, max_total_micro: u64, max_hourly_micro: 
 }
 
 priv fn led_parent(path: str) -> Option<str> {
-    let i = path.len()
-    while i > 0u64 {
-        i = i - 1u64
-        if path.byte(i) == '/' {
-            if i == 0u64 { return .Some("/") }
-            return .Some(path[0u64..i].clone())
-        }
+    match std.path.parent_view_in(std.path.host_flavor(), path) {
+        .Some(p) => if p.len() == 0u64 { .None } else { .Some(p.to_owned()) },
+        .None => .None,
     }
-    .None
 }
 
 priv fn led_check_existing_dir(path: str) -> () needs { FarmOs } fails { FarmError } {

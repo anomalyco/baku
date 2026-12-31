@@ -1044,11 +1044,17 @@ priv fn pool_reconcile_store(ctx: CloudCtx, p: PoolProviderCfg, key: str, cloud_
 // ---------------- watcher ----------------
 
 priv fn pool_daemon_exe(ctx: CloudCtx) -> str fails { FarmError } {
-    let parent = try { std.path.parent_in(std.path.host_flavor(), ctx.env.self_exe.clone())? } catch { std.NotFound { .. } => {
+    let raw = ctx.env.self_exe.clone()
+    let exe = if std.os.windows() && std.text.starts_with(raw, "\\\\?\\") && raw.len() >= 7u64 && raw.byte(5u64) == ':' {
+        raw[4u64..raw.len()].clone()
+    } else {
+        raw
+    }
+    let parent = try { std.path.parent_in(std.path.host_flavor(), exe)? } catch { std.NotFound { .. } => {
         fail farm_err(.NotFound, "no ba-daemon beside ${ctx.env.self_exe}")
     } }
-    let name = if std.text.ends_with(ctx.env.self_exe.clone(), ".exe") { "ba-daemon.exe" } else { "ba-daemon" }
-    std.path.join(parent, name)
+    let name = if std.text.ascii_lower_str(exe).ends_with(".exe") || std.os.windows() { "ba-daemon.exe" } else { "ba-daemon" }
+    std.path.join_in(std.path.host_flavor(), parent, name)
 }
 
 priv fn pool_env_lines(ctx: CloudCtx, strip_keys: bool) -> Vec<str> {
@@ -1069,11 +1075,12 @@ priv fn pool_env_lines(ctx: CloudCtx, strip_keys: bool) -> Vec<str> {
 priv fn pool_start_watcher(ctx: CloudCtx, p: PoolProviderCfg, key: str) -> () needs { FarmOs } fails { FarmError } {
     let env = Vec.new<str>()
     for kv in ctx.env.vars {
-        if kv.key == "HOME" || kv.key == "USERPROFILE" || kv.key == "APPDATA"
-            || kv.key == "LOCALAPPDATA" || kv.key == "SystemRoot" || kv.key == "PATH"
-            || kv.key == "TEMP" || kv.key == "TMP" || kv.key == "TMPDIR"
-            || kv.key == "XDG_CONFIG_HOME" || kv.key == "XDG_STATE_HOME"
-            || kv.key == "BAKU_CONFIG" || kv.key == "BAKU_GPU" || kv.key == "BAKU_CYCLES_DEVICE"
+        let k = if std.os.windows() { std.text.ascii_upper_str(kv.key) } else { kv.key.clone() }
+        if k == "HOME" || k == "USERPROFILE" || k == "APPDATA"
+            || k == "LOCALAPPDATA" || k == "SYSTEMROOT" || k == "SystemRoot" || k == "WINDIR" || k == "PATH"
+            || k == "TEMP" || k == "TMP" || k == "TMPDIR"
+            || k == "XDG_CONFIG_HOME" || k == "XDG_STATE_HOME"
+            || k == "BAKU_CONFIG" || k == "BAKU_GPU" || k == "BAKU_CYCLES_DEVICE"
         {
             env.push("${kv.key}=${kv.value}")
         }
