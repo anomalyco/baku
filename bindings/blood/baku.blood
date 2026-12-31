@@ -741,6 +741,7 @@ pub extern service Baku {
     fn object_duplicate(scene: u64, id: u32, new_name: std.ffi.CStr, linked_data: u32, mut out_id: u32) -> i32 = "ba_object_duplicate";
     fn object_delete(scene: u64, id: u32) -> i32 = "ba_object_delete";
     fn object_set_hidden(scene: u64, id: u32, hidden: u32) -> i32 = "ba_object_set_hidden";
+    fn object_key_hidden(scene: u64, id: u32, frame: u32, hidden: u32) -> i32 = "ba_object_key_hidden";
     fn object_is_hidden(scene: u64, id: u32, mut out_hidden: u32) -> i32 = "ba_object_is_hidden";
     fn object_place_on(scene: u64, id: u32, target_id: u32, gap: f32) -> i32 = "ba_object_place_on";
     fn object_align_to(scene: u64, id: u32, target_id: u32, axis_mask: u32, mode: u32) -> i32 = "ba_object_align_to";

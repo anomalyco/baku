@@ -2479,6 +2479,7 @@ typedef struct BaHostApi {
       const BaObstacle *obstacles, size_t obstacle_count,
       const BaLiquidOptions *options, const BaWindowKey *window_keys, size_t window_key_count,
       const char *nested_parent_dir, const char *nested_export_dir);
+  BaStatus (*object_key_hidden)(BaScene scene, uint32_t id, uint32_t frame, uint32_t hidden);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */
@@ -2546,6 +2547,10 @@ BaStatus ba_scene_liquid_ex(BaScene scene, const char *preset, uint32_t material
                             const BaLiquidOptions *options, const BaWindowKey *window_keys,
                             size_t window_key_count, const char *nested_parent_dir,
                             const char *nested_export_dir);
+
+/* Key an object's render and viewport visibility at frame (hidden != 0 hides it from
+ * that frame on; the keys hold until the next one). Engine-backed scenes only. */
+BaStatus ba_object_key_hidden(BaScene scene, uint32_t id, uint32_t frame, uint32_t hidden);
 
 const BaHostApi *ba_host_api(void);
 typedef int32_t (*BaBloodEntryFn)(const BaHostApi *api, BaScene scene);

@@ -652,6 +652,12 @@ pub fn Obj.set_hidden(o: Obj, hidden: bool) -> Obj needs { Baku } fails { BaErro
     expect_ok(Baku.object_set_hidden(o.scene.handle, o.id, if hidden { 1u32 } else { 0u32 }))?
     o
 }
+/// Key render and viewport visibility at `frame`: the object hides (or shows) from that frame
+/// until the next visibility key. `hide`/`show` set the static flags; this one animates them.
+pub fn Obj.key_hidden(o: Obj, frame: u32, hidden: bool) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.object_key_hidden(o.scene.handle, o.id, frame, if hidden { 1u32 } else { 0u32 }))?
+    o
+}
 pub fn Obj.is_hidden(o: Obj) -> bool needs { Baku } fails { BaError } {
     let hidden = 0u32
     expect_ok(Baku.object_is_hidden(o.scene.handle, o.id, mut hidden))?

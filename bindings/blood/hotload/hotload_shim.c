@@ -1364,4 +1364,6 @@ BA_HIDDEN BaStatus ba_scene_liquid_ex(BaScene s, const char *preset, uint32_t ma
                                       size_t window_key_count, const char *nested_parent_dir,
                                       const char *nested_export_dir) {
   BA_REQ_API(); return BA_TLS_HOST->scene_liquid_ex(s, preset, material, domain, look, emitters, emitter_count, obstacles, obstacle_count, options, window_keys, window_key_count, nested_parent_dir, nested_export_dir);
+BA_HIDDEN BaStatus ba_object_key_hidden(BaScene scene, uint32_t id, uint32_t frame, uint32_t hidden) {
+  BA_REQ_API(); return BA_TLS_HOST->object_key_hidden(scene, id, frame, hidden);
 }
