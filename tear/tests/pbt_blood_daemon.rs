@@ -64,7 +64,7 @@ fn find_blood_bin() -> Option<PathBuf> {
         }
     }
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let cand = PathBuf::from(home).join(".local/share/blood-0.0.26/blood");
+        let cand = PathBuf::from(home).join(".local/share/blood-0.0.28/blood");
         if cand.is_file() {
             return Some(cand);
         }
@@ -142,7 +142,7 @@ impl Bins {
             }
         }
         if need_compiler && bins.blood_bin.is_none() {
-            missing.push("BLOOD_BIN (blood 0.0.26 compiler)".to_string());
+            missing.push("BLOOD_BIN (blood 0.0.28 compiler)".to_string());
         }
         if !missing.is_empty() {
             if required {

@@ -35,7 +35,7 @@ fn program_run_describes_code_path_and_plugin() {
     assert!(registry.get("script.run").is_none());
     assert!(registry.get("script.run_blood").is_none());
     let spec = registry.get("program.run").expect("program.run");
-    assert!(spec.summary.contains("Blood 0.0.26"), "{}", spec.summary);
+    assert!(spec.summary.contains("Blood 0.0.28"), "{}", spec.summary);
     for key in ["code", "path", "plugin", "render", "views"] {
         assert!(
             spec.params_schema["properties"].get(key).is_some(),

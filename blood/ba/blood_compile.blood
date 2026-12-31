@@ -1,6 +1,6 @@
 namespace ba_cli
 
-// Direct (zero-BaHostApi, zero-hotload_shim.c) Blood 0.0.26 script compiler and
+// Direct (zero-BaHostApi, zero-hotload_shim.c) Blood 0.0.28 script compiler and
 // BLAKE3 artifact cache.
 //
 // Compiles `.blood` scripts (`pub fn run(s: baku.Scene) ...`) into C-ABI shared
@@ -9,13 +9,13 @@ namespace ba_cli
 // Warm cache hits verify the `.verified-blood` stamp and return with zero
 // subprocess spawns.
 
-pub const EXPECTED_BLOOD_VERSION: str = "0.0.26"
+pub const EXPECTED_BLOOD_VERSION: str = "0.0.28"
 pub const BLOOD_CACHE_SUBDIR: str = "blood-cache"
 pub const BLOOD_COMPILE_CACHE_SUBDIR: str = "blood-compile-cache"
 
 pub const MISSING_EXT_FIX_HINT: str = "Install the missing extension into ~/.local/share/baku/extensions/ or <project>/.baku/extensions/, or set BA_EXTENSIONS_DIR to its directory. Run `ba guide --list` to inspect installed extensions (or `ba farm ext add <id> --source <path|url>` for farm workers)."
 
-/// Produce a concise, actionable `fix_hint` for a Blood 0.0.26 compile diagnostic.
+/// Produce a concise, actionable `fix_hint` for a Blood 0.0.28 compile diagnostic.
 pub fn blood_compile_fix_hint(diagnostics: str) -> str {
     let lower = std.text.ascii_lower_str(diagnostics)
     if lower.contains("is not installed") && lower.contains("extension") {
@@ -67,7 +67,7 @@ pub fn blood_compile_fix_hint(diagnostics: str) -> str {
     {
         return "Type mismatch: Blood requires explicit numeric suffixes (`0u32`, `1.0`) and conversions (`.to_f32()`, `.to_u32()`) with no implicit int/float coercion. See `ba guide blood` or the `blood` skill."
     }
-    "Fix the Blood compile error at the reported line and column; run `ba guide blood` or consult the `blood` skill for Blood 0.0.26 syntax and SDK signatures."
+    "Fix the Blood compile error at the reported line and column; run `ba guide blood` or consult the `blood` skill for Blood 0.0.28 syntax and SDK signatures."
 }
 pub const DIRECT_WS_SUBDIR: str = "ws-direct"
 pub const DIRECT_LOCK_NAME: str = "compiler-direct.lock"

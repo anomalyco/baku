@@ -56,7 +56,7 @@ fn find_blood() -> Option<PathBuf> {
         let version = blood_version(&path);
         assert!(
             version >= (0, 0, 26),
-            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.26",
+            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.28",
             path.display(),
             version.0,
             version.1,
@@ -75,7 +75,7 @@ fn find_blood() -> Option<PathBuf> {
         }
     }
     eprintln!(
-        "skipping pure-Blood extension test: blood >= 0.0.26 not found via BLOOD_BIN or PATH"
+        "skipping pure-Blood extension test: blood >= 0.0.28 not found via BLOOD_BIN or PATH"
     );
     None
 }
@@ -478,7 +478,7 @@ pub fn errx_op_fail(ctx: u64, scene: u64, req: [u8], out: u64) -> i32 {
 const ERR_EXT_PACKAGE: &str = r#"Package {
     name: "err_ext"
     version: "1.0.0"
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     ffi: Ffi { symbols: ["@indirect", "ba_ext_*", "errx_*"] }
 }
 "#;

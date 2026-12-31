@@ -36,7 +36,7 @@ fn the_listed_schemas_describe_program_run_and_camera_fit() {
     assert!(
         prog["properties"]["code"]["description"]
             .as_str()
-            .is_some_and(|d| d.contains("Blood 0.0.26")),
+            .is_some_and(|d| d.contains("Blood 0.0.28")),
         "{prog}"
     );
     let fit = input_schema(registry.get("camera.fit").expect("camera.fit"));

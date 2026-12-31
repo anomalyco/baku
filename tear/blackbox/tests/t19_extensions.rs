@@ -43,7 +43,7 @@ state_slots = ["demo.min.slot"]
 const DEMO_PACKAGE: &str = r#"Package {
     name: "demo_min"
     version: "__VERSION__"
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     ffi: Ffi { symbols: ["@indirect", "ba_ext_*", "mine_*"] }
 }
 "#;
@@ -530,7 +530,7 @@ fn fixtures() -> Option<&'static Fixtures> {
 }
 
 fn skip_without_blood(prop: &str) {
-    eprintln!("skipping {prop}: blood 0.0.26 compiler not found");
+    eprintln!("skipping {prop}: blood 0.0.28 compiler not found");
 }
 
 fn copy_tree(src: &Path, dst: &Path) {

@@ -924,7 +924,7 @@ fn p_bb_05_4_concurrent_compile_lock_and_failing_compiler() {
     let fail_wrapper = fail_dir.path().join("blood-failing");
     write_executable(
         &fail_wrapper,
-        "#!/bin/sh\ncase \"$1\" in --version) printf 'blood 0.0.26\\n'; exit 0 ;; esac\nprintf 'synthetic compiler failure\\n' >&2\nexit 1\n",
+        "#!/bin/sh\ncase \"$1\" in --version) printf 'blood 0.0.28\\n'; exit 0 ;; esac\nprintf 'synthetic compiler failure\\n' >&2\nexit 1\n",
     );
     let fail_sb = Sandbox::with_opts(
         "t05-failcc",
@@ -1104,11 +1104,11 @@ fn p_bb_05_5_compile_diagnostics_and_toolchain_gate() {
     let message = envelope["error"]["message"].as_str().unwrap_or("");
     let hint = envelope["error"]["fix_hint"].as_str().unwrap_or("");
     assert!(
-        message.contains("0.0.26") && message.contains("0.0.21"),
+        message.contains("0.0.28") && message.contains("0.0.21"),
         "{PROP}: version error must name expected and actual: {message}"
     );
     assert!(
-        hint.contains("0.0.26") && hint.contains("BLOOD") && hint.contains("PATH"),
+        hint.contains("0.0.28") && hint.contains("BLOOD") && hint.contains("PATH"),
         "{PROP}: version hint must be actionable: {hint}"
     );
     let calls = fs::read_to_string(&fake_log).unwrap_or_default();
@@ -1152,7 +1152,7 @@ fn p_bb_05_5_compile_diagnostics_and_toolchain_gate() {
     let envelope = check_cli_error(&out, PROP, "BLOOD_COMPILE_ERROR", 1);
     let hint = envelope["error"]["fix_hint"].as_str().unwrap_or("");
     assert!(
-        hint.contains("0.0.26") && hint.contains("BLOOD") && hint.contains("PATH"),
+        hint.contains("0.0.28") && hint.contains("BLOOD") && hint.contains("PATH"),
         "{PROP}: missing compiler hint not actionable: {hint}"
     );
     assert_eq!(count_plugin_files(&cache_dir), before_count);
