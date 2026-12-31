@@ -777,6 +777,27 @@ test "substep index range follows emitted steps not frames times substeps" {
     assert rt_estimate_rejects(bodies, bad)
 }
 
+test "estimate_bytes counts retained packed inputs and upload copies and allows record-only max counts" {
+    let verts: Vec<[f32; 3]> = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32]]
+    let faces = Vec.filled<[u32; 3]>(2048u64, [0u32, 1u32, 2u32])
+    let mesh = Body.new(Shape.Mesh { vertices: move verts, faces: move faces }, [0.0f32, 0.0f32, 0.0f32], 0.0f32)
+    let ball = rt_sphere(0.25f32, [0.0f32, 0.0f32, 2.0f32], 1.0f32)
+    let bodies: Vec<Body> = [move mesh, move ball]
+    let s = rt_settings(2u32, 24.0f32, 1u32, 1u32, [0.0f32, 0.0f32, -9.81f32])
+    s.budget_bytes = 128u64 << 10u64
+    assert rt_estimate_rejects(bodies, s)
+    let big = s
+    big.budget_bytes = 16u64 << 20u64
+    let need = estimate_bytes(bodies.view_of(), big)?
+    assert need > 2u64 * 2048u64 * 48u64
+
+    let one = rt_one(rt_sphere(0.25f32, [0.0f32, 0.0f32, 0.0f32], 1.0f32))
+    let rec_only = rt_settings(1u32, 24.0f32, std.u32.MAX, std.u32.MAX, [0.0f32, 0.0f32, 0.0f32])
+    rec_only.budget_bytes = 16u64 << 20u64
+    let rec_bytes = estimate_bytes(one.view_of(), rec_only)?
+    assert rec_bytes > 0u64
+}
+
 test "pack hull marks unique vertex corners and prism rests symmetrically" {
     let radius = 0.25f32
     let half_h = 0.25f32

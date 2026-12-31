@@ -154,8 +154,12 @@ priv fn rigid_plan_capped(bodies: [Body], s: Settings, cap_arg: u64, align: u64)
         keys = checked_add_u64(keys, body.keyframes.len())?
         bi = bi + 1u64
     }
-    let iters_plus3 = checked_add_u64(iterations64, 3u64)?
-    let per_frame = checked_add_u64(checked_mul_u64(substeps64, iters_plus3)?, 1u64)?
+    let per_frame = if frames64 == 1u64 {
+        1u64
+    } else {
+        let iters_plus3 = checked_add_u64(iterations64, 3u64)?
+        checked_add_u64(checked_mul_u64(substeps64, iters_plus3)?, 1u64)?
+    }
     let hist_div = RIGID_MAX_HISTORY / frame_bytes
     let hist_frames = if hist_div < 1u64 { 1u64 } else { hist_div }
     let substep_div = RIGID_MAX_SUBSTEPS_PER_SUBMIT / substeps64
@@ -190,24 +194,41 @@ priv fn rigid_plan_capped(bodies: [Body], s: Settings, cap_arg: u64, align: u64)
     rigid_check_u32_words(s6)?
     rigid_check_u32_words(s7)?
     rigid_check_u32_words(s8)?
-    let total = 0u64
-    total = checked_add_u64(total, s0)?
-    total = checked_add_u64(total, s1)?
-    total = checked_add_u64(total, s2)?
-    total = checked_add_u64(total, s3)?
-    total = checked_add_u64(total, s4)?
-    total = checked_add_u64(total, s5)?
-    total = checked_add_u64(total, s6)?
-    total = checked_add_u64(total, s7)?
-    // History readback holds the GPU history buffer, its staging buffer, the
-    // host raw byte buffer and the decoded u32 output simultaneously.
-    total = checked_add_u64(total, s8)?
-    total = checked_add_u64(total, s8)?
-    total = checked_add_u64(total, s8)?
-    total = checked_add_u64(total, s8)?
-    // Status readback: 4B staging + 4B raw bytes + 4B u32 output.
-    total = checked_add_u64(total, 12u64)?
-    total = checked_add_u64(total, checked_mul_u64(frame_bytes, frames64)?)?
+    // Persistent GPU buffers (s1..s8) plus retained host packed inputs kept
+    // alive across the solve for deterministic contact-growth retries.
+    let gpu_persistent = 0u64
+    gpu_persistent = checked_add_u64(gpu_persistent, s1)?
+    gpu_persistent = checked_add_u64(gpu_persistent, s2)?
+    gpu_persistent = checked_add_u64(gpu_persistent, s3)?
+    gpu_persistent = checked_add_u64(gpu_persistent, s4)?
+    gpu_persistent = checked_add_u64(gpu_persistent, s5)?
+    gpu_persistent = checked_add_u64(gpu_persistent, s6)?
+    gpu_persistent = checked_add_u64(gpu_persistent, s7)?
+    gpu_persistent = checked_add_u64(gpu_persistent, s8)?
+    let host_inputs = 0u64
+    host_inputs = checked_add_u64(host_inputs, s1)?
+    host_inputs = checked_add_u64(host_inputs, s3)?
+    host_inputs = checked_add_u64(host_inputs, s4)?
+    host_inputs = checked_add_u64(host_inputs, s5)?
+    host_inputs = checked_add_u64(host_inputs, s7)?
+    // First-run upload phase: pending_bufs copies all 5 inputs, ubo_plan.data
+    // (and later its GPU UBO buffer) holds s0, and one input at a time is
+    // converted via words_to_bytes plus an optional backend staging buffer.
+    let max_upload = std.num.max(s1, std.num.max(s3, std.num.max(s4, std.num.max(s5, s7))))
+    let upload_scratch = checked_mul_u64(max_upload, 2u64)?
+    let ubo_pair = checked_mul_u64(s0, 2u64)?
+    let upload_peak = checked_add_u64(
+        host_inputs,
+        std.num.max(checked_add_u64(s0, upload_scratch)?, ubo_pair),
+    )?
+    // Steady-state/readback phase (after pending_bufs are dropped): retained
+    // output poses plus either the per-submit UBO pair or history readback
+    // (staging + host raw bytes + decoded u32 words) and status readback (12B).
+    let readback_scratch = checked_add_u64(checked_mul_u64(s8, 3u64)?, 12u64)?
+    let retained = checked_mul_u64(frame_bytes, frames64)?
+    let run_peak = checked_add_u64(retained, std.num.max(ubo_pair, readback_scratch))?
+    let transient_peak = std.num.max(upload_peak, run_peak)
+    let total = checked_add_u64(checked_add_u64(gpu_persistent, host_inputs)?, transient_peak)?
     if total > s.budget_bytes {
         fail err("rigid bake needs ${total} bytes; budget is ${s.budget_bytes}")
     }

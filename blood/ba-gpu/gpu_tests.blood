@@ -2033,8 +2033,12 @@ priv fn gt_remesh_cube(x: f32, material: u32) -> ba_remesh_gpu.Mesh {
     }
 }
 
-priv fn gt_remesh_cube_continuous_uv(x: f32, material: u32) -> ba_remesh_gpu.Mesh {
+priv fn gt_remesh_cube_continuous_uv(x: f32, y: f32, z: f32, material: u32) -> ba_remesh_gpu.Mesh {
     let m = gt_remesh_cube(x, material)
+    for vi in 0u64..m.positions.len() {
+        let p = m.positions[vi]
+        m.positions[vi] = [p[0u64], p[1u64] + y, p[2u64] + z]
+    }
     for i in 0u64..m.triangles.len() {
         let tri = m.triangles[i]
         for k in 0u64..3u64 {
@@ -3336,8 +3340,11 @@ priv fn gt_mesh_orig_close(
 priv fn gt_remesh_differential() needs { graphics.gpu.Gpu, std.test.Asserts } {
     let a_disc = gt_remesh_cube(0.0f32, 2u32)
     let b_disc = gt_remesh_cube(0.5f32, 3u32)
-    let a_cont = gt_remesh_cube_continuous_uv(0.0f32, 2u32)
-    let b_cont = gt_remesh_cube_continuous_uv(0.5f32, 3u32)
+    // Offset b_cont on all three axes so the two operands do not share exact
+    // coplanar faces where a 1-ULP vertex difference flips sample.source.
+    // The coplanar a_disc/b_disc pair below still checks exact geometry and determinism.
+    let a_cont = gt_remesh_cube_continuous_uv(0.0f32, 0.0f32, 0.0f32, 2u32)
+    let b_cont = gt_remesh_cube_continuous_uv(0.4f32, 0.15f32, 0.2f32, 3u32)
     let runner = graphics.dispatch.gpu.Runner.new()
     defer runner.destroy()
     let cache = ba_remesh_gpu.KernelCache.new()
