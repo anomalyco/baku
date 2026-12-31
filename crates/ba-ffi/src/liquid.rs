@@ -170,6 +170,249 @@ impl Default for BaLiquidDomain {
     }
 }
 
+/// One explicit moving-window keyframe for [`BaLiquidOptions`]. Mirrors `baku.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BaWindowKey {
+    pub frame: i32,
+    pub center: [f32; 3],
+}
+
+const _: () = assert!(size_of::<BaWindowKey>() == 16);
+
+pub const BA_LIQUID_HAS_TRANSFORM: u32 = 1 << 0;
+pub const BA_LIQUID_HAS_BOUNDARIES: u32 = 1 << 1;
+pub const BA_LIQUID_SPARSE_ENABLED: u32 = 1 << 2;
+pub const BA_LIQUID_SPARSE_HOST_PAGING: u32 = 1 << 3;
+pub const BA_LIQUID_WINDOW_ENABLED: u32 = 1 << 4;
+pub const BA_LIQUID_WINDOW_OUTFLOW_ONLY: u32 = 1 << 5;
+pub const BA_LIQUID_NESTED_ENABLED: u32 = 1 << 6;
+
+const BA_LIQUID_KNOWN_FLAGS: u32 = BA_LIQUID_HAS_TRANSFORM
+    | BA_LIQUID_HAS_BOUNDARIES
+    | BA_LIQUID_SPARSE_ENABLED
+    | BA_LIQUID_SPARSE_HOST_PAGING
+    | BA_LIQUID_WINDOW_ENABLED
+    | BA_LIQUID_WINDOW_OUTFLOW_ONLY
+    | BA_LIQUID_NESTED_ENABLED;
+
+/// Extended native liquid domain options (92 bytes, 23 packed 4-byte fields).
+/// Mirrors `BaLiquidOptions` in `baku.h`; every field is 4-byte aligned with zero
+/// implicit padding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BaLiquidOptions {
+    pub abi_size: u32,
+    pub version: u32,
+    pub flags: u32,
+    pub boundary_closed_mask: u32,
+    pub origin: [f32; 3],
+    pub rotation_xyzw: [f32; 4],
+    pub sparse_ghost_bricks: u32,
+    pub sparse_sleep_frames: u32,
+    pub sparse_sleep_speed: f32,
+    pub window_anchor_offset: [f32; 3],
+    pub window_sponge_cells: u32,
+    pub window_sponge_strength: f32,
+    pub nested_band_cells: u32,
+    pub nested_relax_rate: f32,
+    pub nested_ppc: u32,
+    pub reserved: u32,
+}
+
+const _: () = assert!(size_of::<BaLiquidOptions>() == 92);
+
+impl Default for BaLiquidOptions {
+    fn default() -> Self {
+        Self {
+            abi_size: 92,
+            version: 1,
+            flags: 0,
+            boundary_closed_mask: 0,
+            origin: [0.0; 3],
+            rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            sparse_ghost_bricks: 1,
+            sparse_sleep_frames: 0,
+            sparse_sleep_speed: 0.02,
+            window_anchor_offset: [0.0; 3],
+            window_sponge_cells: 4,
+            window_sponge_strength: 0.35,
+            nested_band_cells: 4,
+            nested_relax_rate: 0.65,
+            nested_ppc: 8,
+            reserved: 0,
+        }
+    }
+}
+
+impl BaLiquidOptions {
+    fn validate(&self) -> Result {
+        if self.abi_size != 92 {
+            return Err(invalid("BaLiquidOptions.abi_size must be 92"));
+        }
+        if self.version != 1 {
+            return Err(invalid("BaLiquidOptions.version must be 1"));
+        }
+        if self.flags & !BA_LIQUID_KNOWN_FLAGS != 0 {
+            return Err(invalid("BaLiquidOptions.flags has unknown bits"));
+        }
+        Ok(())
+    }
+
+    fn hash_into(&self, h: &mut blake3::Hasher) {
+        let put_u32 = |h: &mut blake3::Hasher, v: u32| {
+            h.update(&v.to_le_bytes());
+        };
+        put_u32(h, self.abi_size);
+        put_u32(h, self.version);
+        put_u32(h, self.flags);
+        put_u32(h, self.boundary_closed_mask);
+        for v in self.origin {
+            h.update(&v.to_bits().to_le_bytes());
+        }
+        for v in self.rotation_xyzw {
+            h.update(&v.to_bits().to_le_bytes());
+        }
+        put_u32(h, self.sparse_ghost_bricks);
+        put_u32(h, self.sparse_sleep_frames);
+        for v in [
+            self.sparse_sleep_speed,
+            self.window_anchor_offset[0],
+            self.window_anchor_offset[1],
+            self.window_anchor_offset[2],
+        ] {
+            h.update(&v.to_bits().to_le_bytes());
+        }
+        put_u32(h, self.window_sponge_cells);
+        h.update(&self.window_sponge_strength.to_bits().to_le_bytes());
+        put_u32(h, self.nested_band_cells);
+        h.update(&self.nested_relax_rate.to_bits().to_le_bytes());
+        put_u32(h, self.nested_ppc);
+        put_u32(h, self.reserved);
+    }
+}
+
+struct ResolvedLiquidOptions {
+    raw: BaLiquidOptions,
+    non_default: bool,
+}
+
+fn resolve_liquid_options(
+    raw: BaLiquidOptions,
+    has_window_keys: bool,
+    has_nested_parent: bool,
+    has_nested_export: bool,
+) -> Result<ResolvedLiquidOptions> {
+    raw.validate()?;
+    let non_default = raw.flags != 0
+        || raw.boundary_closed_mask != 0
+        || has_window_keys
+        || has_nested_parent
+        || has_nested_export;
+    Ok(ResolvedLiquidOptions { raw, non_default })
+}
+
+fn apply_liquid_options(
+    domain: &mut DomainConfig,
+    opts: &BaLiquidOptions,
+    keys: &[BaWindowKey],
+    nested_parent_dir: Option<&str>,
+    nested_export_dir: Option<&str>,
+) -> Result {
+    let flags = opts.flags;
+    if flags & BA_LIQUID_HAS_TRANSFORM != 0 {
+        domain.transform = ba_fluid_gpu::DomainTransform::from_origin_quat_xyzw(
+            opts.origin,
+            opts.rotation_xyzw,
+        )
+        .map_err(|e| invalid(&e.to_string()))?;
+    }
+    if flags & BA_LIQUID_HAS_BOUNDARIES != 0 {
+        let m = opts.boundary_closed_mask;
+        domain.boundaries = ba_fluid_gpu::BoundaryMask {
+            x_min_closed: m & (1 << 0) != 0,
+            x_max_closed: m & (1 << 1) != 0,
+            y_min_closed: m & (1 << 2) != 0,
+            y_max_closed: m & (1 << 3) != 0,
+            z_min_closed: m & (1 << 4) != 0,
+            z_max_closed: m & (1 << 5) != 0,
+        };
+    }
+    if flags & BA_LIQUID_SPARSE_ENABLED != 0 {
+        let d = ba_fluid_gpu::SparseGridConfig::default();
+        domain.liquid.sparse = ba_fluid_gpu::SparseGridConfig {
+            enabled: true,
+            ghost_bricks: if opts.sparse_ghost_bricks == 0 {
+                d.ghost_bricks
+            } else {
+                opts.sparse_ghost_bricks
+            },
+            sleep_frames: opts.sparse_sleep_frames,
+            sleep_speed_mps: if opts.sparse_sleep_speed <= 0.0 {
+                d.sleep_speed_mps
+            } else {
+                opts.sparse_sleep_speed
+            },
+            host_paging: flags & BA_LIQUID_SPARSE_HOST_PAGING != 0,
+            vram_target_bytes: 0,
+        };
+    }
+    if flags & BA_LIQUID_WINDOW_ENABLED != 0 {
+        if flags & BA_LIQUID_HAS_BOUNDARIES == 0 {
+            domain.boundaries = ba_fluid_gpu::BoundaryMask::open_all();
+        }
+        let d = ba_fluid_gpu::WindowConfig::default();
+        domain.window = ba_fluid_gpu::WindowConfig {
+            enabled: true,
+            keyframes: keys
+                .iter()
+                .map(|k| ba_fluid_gpu::WindowKeyframe {
+                    frame: k.frame,
+                    center: k.center,
+                })
+                .collect(),
+            anchor_offset: opts.window_anchor_offset,
+            sponge_cells: if opts.window_sponge_cells == 0 {
+                d.sponge_cells
+            } else {
+                opts.window_sponge_cells
+            },
+            sponge_strength: if opts.window_sponge_strength == 0.0 {
+                d.sponge_strength
+            } else {
+                opts.window_sponge_strength
+            },
+            outflow_only: flags & BA_LIQUID_WINDOW_OUTFLOW_ONLY != 0,
+        };
+    }
+    let nested_requested = flags & BA_LIQUID_NESTED_ENABLED != 0
+        || nested_parent_dir.is_some()
+        || nested_export_dir.is_some();
+    if nested_requested {
+        let d = ba_fluid_gpu::NestedConfig::default();
+        domain.nested = ba_fluid_gpu::NestedConfig {
+            enabled: true,
+            band_cells: if opts.nested_band_cells == 0 {
+                d.band_cells
+            } else {
+                opts.nested_band_cells
+            },
+            relax_rate: if opts.nested_relax_rate <= 0.0 {
+                d.relax_rate
+            } else {
+                opts.nested_relax_rate
+            },
+            particles_per_cell: if opts.nested_ppc == 0 {
+                d.particles_per_cell
+            } else {
+                opts.nested_ppc
+            },
+            parent_dir: nested_parent_dir.map(str::to_owned),
+            export_dir: nested_export_dir.map(str::to_owned),
+        };
+    }
+    Ok(())
+}
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct BaWeather {
@@ -1465,9 +1708,10 @@ impl Source {
                 ..
             } => {
                 let d = sim.domain()?;
+                let (min, max) = d.world_aabb();
                 Some(LiquidCouplingInfo {
-                    min: d.domain_min,
-                    max: d.domain_max,
+                    min,
+                    max,
                     config_hash: *sim_config_hash,
                     auto_stain_color: *auto_stain_color,
                     auto_temp_c: *auto_temp_c,
@@ -2059,7 +2303,87 @@ pub unsafe extern "C" fn ba_scene_liquid(
     obstacles: *const BaObstacle,
     obstacle_count: usize,
 ) -> BaStatus {
-    boundary(|| {
+    unsafe {
+        ba_scene_liquid_ex(
+            scene,
+            preset,
+            material,
+            domain_cfg,
+            look,
+            emitters,
+            emitter_count,
+            obstacles,
+            obstacle_count,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    }
+}
+
+/// Extended native liquid scene source with optional domain transform,
+/// boundaries, sparse bricks, moving window and nested band options.
+///
+/// # Safety
+/// All non-null pointers must be readable for the duration of the call and
+/// slices must contain their declared element counts.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_liquid_ex(
+    scene: u64,
+    preset: *const c_char,
+    material: u32,
+    domain_cfg: *const BaLiquidDomain,
+    look: *const BaLiquidLook,
+    emitters: *const BaEmitter,
+    emitter_count: usize,
+    obstacles: *const BaObstacle,
+    obstacle_count: usize,
+    options: *const BaLiquidOptions,
+    window_keys: *const BaWindowKey,
+    window_key_count: usize,
+    nested_parent_dir: *const c_char,
+    nested_export_dir: *const c_char,
+) -> BaStatus {
+    boundary(|| unsafe {
+        scene_liquid_impl(
+            scene,
+            preset,
+            material,
+            domain_cfg,
+            look,
+            emitters,
+            emitter_count,
+            obstacles,
+            obstacle_count,
+            options,
+            window_keys,
+            window_key_count,
+            nested_parent_dir,
+            nested_export_dir,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn scene_liquid_impl(
+    scene: u64,
+    preset: *const c_char,
+    material: u32,
+    domain_cfg: *const BaLiquidDomain,
+    look: *const BaLiquidLook,
+    emitters: *const BaEmitter,
+    emitter_count: usize,
+    obstacles: *const BaObstacle,
+    obstacle_count: usize,
+    options: *const BaLiquidOptions,
+    window_keys: *const BaWindowKey,
+    window_key_count: usize,
+    nested_parent_dir: *const c_char,
+    nested_export_dir: *const c_char,
+) -> Result {
         let cfg = unsafe { pointer(domain_cfg.cast_mut())?.read() };
         let preset = LiquidPreset::parse(&unsafe { text(preset)? })
             .ok_or_else(|| invalid("liquid preset"))?;
@@ -2070,22 +2394,39 @@ pub unsafe extern "C" fn ba_scene_liquid(
             if look_raw.custom != 0 { Some(&look) } else { None },
         );
         let auto_temp_c = ba_snow_gpu::derive_liquid_temp_c(preset);
-        if emitter_count == 0 || emitter_count > isize::MAX as usize / size_of::<BaEmitter>() {
+        let raw_options = if options.is_null() {
+            BaLiquidOptions::default()
+        } else {
+            unsafe { pointer(options.cast_mut())?.read() }
+        };
+        let keys = unsafe { slice(window_keys, window_key_count)? };
+        let nested_parent = if nested_parent_dir.is_null() {
+            None
+        } else {
+            Some(unsafe { path_text(nested_parent_dir)? })
+        };
+        let nested_export = if nested_export_dir.is_null() {
+            None
+        } else {
+            Some(unsafe { path_text(nested_export_dir)? })
+        };
+        let resolved_options = resolve_liquid_options(
+            raw_options,
+            !keys.is_empty(),
+            nested_parent.is_some(),
+            nested_export.is_some(),
+        )?;
+        if emitter_count == 0 && nested_parent.is_none() {
+            return Err(invalid("fluid requires at least one emitter"));
+        }
+        if emitter_count > isize::MAX as usize / size_of::<BaEmitter>() {
             return Err(invalid("fluid requires at least one emitter"));
         }
         if obstacle_count > isize::MAX as usize / size_of::<BaObstacle>() {
             return Err(invalid("collider count"));
         }
-        let emitters = unsafe {
-            std::slice::from_raw_parts(pointer(emitters.cast_mut())?.as_ptr(), emitter_count)
-        };
-        let obstacles = if obstacle_count == 0 {
-            &[][..]
-        } else {
-            unsafe {
-                std::slice::from_raw_parts(pointer(obstacles.cast_mut())?.as_ptr(), obstacle_count)
-            }
-        };
+        let emitters = unsafe { slice(emitters, emitter_count)? };
+        let obstacles = unsafe { slice(obstacles, obstacle_count)? };
         let mut refs = Vec::new();
         for em in emitters {
             if matches!(em.kind, BA_EMITTER_MESH_VOLUME | BA_EMITTER_MESH_SURFACE) {
@@ -2257,12 +2598,51 @@ pub unsafe extern "C" fn ba_scene_liquid(
             ballistic_only = true;
         }
 
+        apply_liquid_options(
+            &mut domain,
+            &resolved_options.raw,
+            keys,
+            nested_parent.as_deref(),
+            nested_export.as_deref(),
+        )?;
+
         let mut config_hasher = blake3::Hasher::new();
         config_hasher.update(b"ba_scene_liquid_v2");
         config_hasher.update(&[u8::from(ballistic_only)]);
         config_hasher.update(
             &serde_json::to_vec(&domain).map_err(|e| invalid(&e.to_string()))?,
         );
+        if resolved_options.non_default {
+            config_hasher.update(b"ba_liquid_options_v1");
+            resolved_options.raw.hash_into(&mut config_hasher);
+            config_hasher.update(
+                &u64::try_from(keys.len())
+                    .unwrap_or(u64::MAX)
+                    .to_le_bytes(),
+            );
+            for k in keys {
+                config_hasher.update(&k.frame.to_le_bytes());
+                for v in k.center {
+                    config_hasher.update(&v.to_bits().to_le_bytes());
+                }
+            }
+            for dir in [nested_parent.as_deref(), nested_export.as_deref()] {
+                match dir {
+                    Some(s) => {
+                        config_hasher.update(&[1]);
+                        config_hasher.update(
+                            &u64::try_from(s.len())
+                                .unwrap_or(u64::MAX)
+                                .to_le_bytes(),
+                        );
+                        config_hasher.update(s.as_bytes());
+                    }
+                    None => {
+                        config_hasher.update(&[0]);
+                    }
+                }
+            }
+        }
 
         let mut sim = FluidSession::new();
         sim.init_domain(domain)
@@ -2544,7 +2924,6 @@ pub unsafe extern "C" fn ba_scene_liquid(
             },
         )
         })
-    })
 }
 
 /// # Safety

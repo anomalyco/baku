@@ -9,6 +9,7 @@
 //! count or call order. Gas emitters are packed into the 64-byte [`GpuGasEmitter`] consumed by
 //! `gas_advect.wgsl` (shape codes `0 = Sphere, 1 = Box, 2 = Cylinder, 3 = Jet`).
 
+use std::collections::HashMap;
 use std::f32::consts::TAU;
 use std::f64::consts::PI as PI64;
 
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{DomainConfig, SolverMode};
 use crate::error::{FluidError, FluidResult};
+use crate::transform::DomainTransform;
 use crate::types::{GpuGasEmitter, GpuParticle};
 
 /// Smallest accepted geometric extent (radius, height, half extent) in meters.
@@ -867,11 +869,23 @@ impl LiquidEmitter {
             } => MeshCdf::new(vertices, triangles),
             _ => MeshCdf::empty(),
         };
-        let desired = self.shape.desired_count(
-            f64::from(geometry.dx),
-            f64::from(self.particles_per_cell),
-            mesh.total_area,
-        );
+        let solid = match &self.shape {
+            LiquidEmitterShape::MeshSurface {
+                vertices,
+                triangles,
+            } => MeshSolid::new(vertices, triangles),
+            _ => None,
+        };
+        let desired = if let Some(solid) = &solid {
+            solid.volume / f64::from(geometry.dx).powi(3)
+                * f64::from(self.particles_per_cell)
+        } else {
+            self.shape.desired_count(
+                f64::from(geometry.dx),
+                f64::from(self.particles_per_cell),
+                mesh.total_area,
+            )
+        };
         let target = clamp_count(desired).min(max_to_emit).min(geometry.capacity);
         if target == 0 {
             return Ok(Vec::new());
@@ -1108,6 +1122,19 @@ impl LiquidEmitter {
                 vertices,
                 triangles,
             } => {
+                if let Some(solid) = &solid {
+                    for index in 0..target {
+                        let pos = solid.sample(index, target, &ctx);
+                        push_particle(
+                            &mut out,
+                            &geometry,
+                            ctx.mass,
+                            pos,
+                            self.initial_velocity,
+                        );
+                    }
+                    return Ok(out);
+                }
                 if mesh.entries.is_empty() || mesh.total_area <= 0.0 {
                     return Ok(out);
                 }
@@ -1168,6 +1195,122 @@ impl LiquidEmitter {
         }
         out.truncate(target);
         Ok(out)
+    }
+
+    /// Re-express this emitter in a domain-local frame: `p_local =
+    /// R^T (p_world - origin)`.
+    ///
+    /// Point and direction shapes transform directly. Rotated `Box` and
+    /// `Cylinder` emitters become closed `MeshSurface` shapes, which emit
+    /// uniformly inside their solid volume, so particles stay strictly inside
+    /// the exact rotated world shape instead of its inflated local AABB.
+    pub fn transformed_to_local(&self, xf: &DomainTransform) -> Self {
+        if xf.is_identity() {
+            return self.clone();
+        }
+        let mut out = self.clone();
+        out.initial_velocity = xf.dir_world_to_local(self.initial_velocity);
+        out.keyframes = self
+            .keyframes
+            .iter()
+            .map(|k| EmitterKeyframe {
+                frame: k.frame,
+                origin: k.origin.map(|o| xf.point_world_to_local(o)),
+                direction: k.direction.map(|d| transform_direction(xf, d)),
+                radius: k.radius,
+                speed: k.speed,
+                initial_velocity: k
+                    .initial_velocity
+                    .map(|v| xf.dir_world_to_local(v)),
+                spread: k.spread,
+                turbulence: k.turbulence,
+                turbulence_scale: k.turbulence_scale,
+            })
+            .collect();
+        out.shape = match &self.shape {
+            LiquidEmitterShape::Sphere { center, radius } => LiquidEmitterShape::Sphere {
+                center: xf.point_world_to_local(*center),
+                radius: *radius,
+            },
+            LiquidEmitterShape::Box { min, max } => {
+                let pure_translation = xf.rotation == [0.0, 0.0, 0.0, 1.0]
+                    || xf.rotation == [0.0, 0.0, 0.0, -1.0];
+                if pure_translation {
+                    LiquidEmitterShape::Box {
+                        min: xf.point_world_to_local(*min),
+                        max: xf.point_world_to_local(*max),
+                    }
+                } else {
+                    transformed_box_mesh(xf, *min, *max)
+                }
+            }
+            LiquidEmitterShape::Cylinder {
+                center,
+                radius,
+                height,
+            } => {
+                let center_local = xf.point_world_to_local(*center);
+                let axis_local = xf.dir_world_to_local([0.0, 1.0, 0.0]);
+                let axis_aligned = axis_local[0].abs() < 1.0e-7
+                    && axis_local[2].abs() < 1.0e-7
+                    && axis_local[1] > 0.0;
+                if axis_aligned {
+                    LiquidEmitterShape::Cylinder {
+                        center: center_local,
+                        radius: *radius,
+                        height: *height,
+                    }
+                } else {
+                    rotated_cylinder_mesh(center_local, axis_local, *radius, *height)
+                }
+            }
+            LiquidEmitterShape::Jet {
+                origin,
+                direction,
+                radius,
+            } => LiquidEmitterShape::Jet {
+                origin: xf.point_world_to_local(*origin),
+                direction: transform_direction(xf, *direction),
+                radius: *radius,
+            },
+            LiquidEmitterShape::CrownRing {
+                center,
+                major_radius,
+                tube_radius,
+                outward_speed,
+                upward_speed,
+            } => LiquidEmitterShape::CrownRing {
+                center: xf.point_world_to_local(*center),
+                major_radius: *major_radius,
+                tube_radius: *tube_radius,
+                outward_speed: *outward_speed,
+                upward_speed: *upward_speed,
+            },
+            LiquidEmitterShape::WallSplat {
+                origin,
+                target_normal,
+                radius,
+                speed,
+                spread_angle_rad,
+            } => LiquidEmitterShape::WallSplat {
+                origin: xf.point_world_to_local(*origin),
+                target_normal: transform_direction(xf, *target_normal),
+                radius: *radius,
+                speed: *speed,
+                spread_angle_rad: *spread_angle_rad,
+            },
+            LiquidEmitterShape::MeshSurface {
+                vertices,
+                triangles,
+            } => LiquidEmitterShape::MeshSurface {
+                vertices: vertices
+                    .iter()
+                    .map(|v| xf.point_world_to_local(*v))
+                    .collect(),
+                triangles: triangles.clone(),
+            },
+        };
+        out
     }
 }
 // ---------------------------------------------------------------------------------------------
@@ -1325,6 +1468,62 @@ impl GasEmitter {
     /// Whether this emitter injects on `frame`.
     pub fn is_active(&self, frame: u32) -> bool {
         self.enabled && frame_in_window(self.start_frame, self.end_frame, frame)
+    }
+
+    /// Re-express this gas emitter in a domain-local frame.
+    ///
+    /// Spheres, jets and cylinder anchors transform their centre/origin and
+    /// direction; a rotated box becomes the local AABB of its rotated corners
+    /// (the GPU gas emitter packs axis-aligned extents).
+    pub fn transformed_to_local(&self, xf: &DomainTransform) -> Self {
+        if xf.is_identity() {
+            return self.clone();
+        }
+        let mut out = self.clone();
+        out.shape = match &self.shape {
+            GasEmitterShape::Sphere { center, radius } => GasEmitterShape::Sphere {
+                center: xf.point_world_to_local(*center),
+                radius: *radius,
+            },
+            GasEmitterShape::Box {
+                center,
+                half_extents,
+            } => {
+                let local_axes = [
+                    xf.dir_world_to_local([1.0, 0.0, 0.0]),
+                    xf.dir_world_to_local([0.0, 1.0, 0.0]),
+                    xf.dir_world_to_local([0.0, 0.0, 1.0]),
+                ];
+                let local_half = std::array::from_fn(|axis| {
+                    local_axes[0][axis].abs() * half_extents[0]
+                        + local_axes[1][axis].abs() * half_extents[1]
+                        + local_axes[2][axis].abs() * half_extents[2]
+                });
+                GasEmitterShape::Box {
+                    center: xf.point_world_to_local(*center),
+                    half_extents: local_half,
+                }
+            }
+            GasEmitterShape::Cylinder {
+                center,
+                radius,
+                half_height,
+            } => GasEmitterShape::Cylinder {
+                center: xf.point_world_to_local(*center),
+                radius: *radius,
+                half_height: *half_height,
+            },
+            GasEmitterShape::Jet {
+                origin,
+                direction,
+                radius,
+            } => GasEmitterShape::Jet {
+                origin: xf.point_world_to_local(*origin),
+                direction: transform_direction(xf, *direction),
+                radius: *radius,
+            },
+        };
+        out
     }
 
     /// Pack into the 64-byte `GpuGasEmitter` read by `gas_advect.wgsl`.
@@ -1642,6 +1841,130 @@ fn orthonormal_basis(normal: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     (first, second)
 }
 
+fn transform_direction(xf: &DomainTransform, direction: [f32; 3]) -> [f32; 3] {
+    let local = xf.dir_world_to_local(direction);
+    normalize_or(local, normalize_or(direction, [0.0, 0.0, 1.0]))
+}
+
+/// Closed, outward-oriented mesh of the exactly rotated local box corners.
+fn transformed_box_mesh(
+    xf: &DomainTransform,
+    min: [f32; 3],
+    max: [f32; 3],
+) -> LiquidEmitterShape {
+    let corner = |x: f32, y: f32, z: f32| xf.point_world_to_local([x, y, z]);
+    let vertices = vec![
+        corner(min[0], min[1], min[2]),
+        corner(max[0], min[1], min[2]),
+        corner(max[0], max[1], min[2]),
+        corner(min[0], max[1], min[2]),
+        corner(min[0], min[1], max[2]),
+        corner(max[0], min[1], max[2]),
+        corner(max[0], max[1], max[2]),
+        corner(min[0], max[1], max[2]),
+    ];
+    let triangles = vec![
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [3, 7, 6],
+        [3, 6, 2],
+        [0, 4, 7],
+        [0, 7, 3],
+        [1, 6, 5],
+        [1, 2, 6],
+    ];
+    LiquidEmitterShape::MeshSurface {
+        vertices,
+        triangles,
+    }
+}
+
+/// Closed mesh of a cylinder whose exact axis has been rotated into local space.
+fn rotated_cylinder_mesh(
+    center: [f32; 3],
+    axis: [f32; 3],
+    radius: f32,
+    height: f32,
+) -> LiquidEmitterShape {
+    const SIDES: usize = 64;
+    let axis = normalize_or(axis, [0.0, 1.0, 0.0]);
+    let (u, v) = orthonormal_basis(axis);
+    let half_height = 0.5 * height;
+    let centroid = center;
+    let mut vertices = Vec::with_capacity(SIDES * 2);
+    for i in 0..SIDES {
+        let angle = TAU * i as f32 / SIDES as f32;
+        let (sin, cos) = angle.sin_cos();
+        vertices.push([
+            center[0] + axis[0] * -half_height + radius * (u[0] * cos + v[0] * sin),
+            center[1] + axis[1] * -half_height + radius * (u[1] * cos + v[1] * sin),
+            center[2] + axis[2] * -half_height + radius * (u[2] * cos + v[2] * sin),
+        ]);
+    }
+    for i in 0..SIDES {
+        let angle = TAU * i as f32 / SIDES as f32;
+        let (sin, cos) = angle.sin_cos();
+        vertices.push([
+            center[0] + axis[0] * half_height + radius * (u[0] * cos + v[0] * sin),
+            center[1] + axis[1] * half_height + radius * (u[1] * cos + v[1] * sin),
+            center[2] + axis[2] * half_height + radius * (u[2] * cos + v[2] * sin),
+        ]);
+    }
+    let mut triangles = Vec::with_capacity(SIDES * 4);
+    let push_oriented = |tri: [u32; 3], triangles: &mut Vec<[u32; 3]>| {
+        let a = vertices[tri[0] as usize];
+        let b = vertices[tri[1] as usize];
+        let c = vertices[tri[2] as usize];
+        let to_centroid = [
+            a[0] - centroid[0],
+            a[1] - centroid[1],
+            a[2] - centroid[2],
+        ];
+        let rel_b = [
+            b[0] - centroid[0],
+            b[1] - centroid[1],
+            b[2] - centroid[2],
+        ];
+        let rel_c = [
+            c[0] - centroid[0],
+            c[1] - centroid[1],
+            c[2] - centroid[2],
+        ];
+        let cross_bc = cross(rel_b, rel_c);
+        let vol6 = to_centroid[0] * cross_bc[0]
+            + to_centroid[1] * cross_bc[1]
+            + to_centroid[2] * cross_bc[2];
+        if vol6 < 0.0 {
+            triangles.push([tri[0], tri[2], tri[1]]);
+        } else {
+            triangles.push(tri);
+        }
+    };
+    for i in 0..SIDES {
+        let j = (i + 1) % SIDES;
+        let bi = i as u32;
+        let bj = j as u32;
+        let ti = (SIDES + i) as u32;
+        let tj = (SIDES + j) as u32;
+        push_oriented([bi, bj, tj], &mut triangles);
+        push_oriented([bi, tj, ti], &mut triangles);
+    }
+    let top0 = SIDES as u32;
+    let bot0 = 0u32;
+    for i in 1..(SIDES as u32 - 1) {
+        push_oriented([top0, top0 + i, top0 + i + 1], &mut triangles);
+        push_oriented([bot0, bot0 + i + 1, bot0 + i], &mut triangles);
+    }
+    LiquidEmitterShape::MeshSurface {
+        vertices,
+        triangles,
+    }
+}
+
 /// World up axis for the domain (`-gravity` normalized, `+Y` when gravity is zero).
 fn up_direction(domain: &DomainConfig) -> [f32; 3] {
     let gravity = domain.gravity;
@@ -1691,6 +2014,151 @@ impl MeshCdf {
             entries,
             total_area,
         }
+    }
+}
+
+/// One tetrahedron of a closed star-shaped mesh's solid decomposition.
+struct SolidTet {
+    a: [f32; 3],
+    b: [f32; 3],
+    c: [f32; 3],
+    cumulative: f64,
+}
+
+/// Closed, consistently oriented triangle mesh decomposed into volume tets
+/// around its vertex centroid. Sampling is uniform by volume and strictly
+/// inside the mesh.
+struct MeshSolid {
+    centroid: [f32; 3],
+    tets: Vec<SolidTet>,
+    volume: f64,
+}
+
+impl MeshSolid {
+    fn new(vertices: &[[f32; 3]], triangles: &[[u32; 3]]) -> Option<Self> {
+        if vertices.len() < 4 || triangles.len() < 4 {
+            return None;
+        }
+        let mut edges: HashMap<(u32, u32), i32> = HashMap::with_capacity(triangles.len() * 3);
+        let mut used = vec![false; vertices.len()];
+        for triangle in triangles {
+            for &index in triangle {
+                if index as usize >= vertices.len() {
+                    return None;
+                }
+                used[index as usize] = true;
+            }
+            let [a, b, c] = *triangle;
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                if u == v {
+                    return None;
+                }
+                *edges.entry((u, v)).or_default() += 1;
+                *edges.entry((v, u)).or_default() -= 1;
+            }
+        }
+        if edges.values().any(|&balance| balance != 0) {
+            return None;
+        }
+        let mut sum = [0.0f64; 3];
+        let mut count = 0usize;
+        for (i, vertex) in vertices.iter().enumerate() {
+            if !used[i] {
+                continue;
+            }
+            for axis in 0..3 {
+                sum[axis] += f64::from(vertex[axis]);
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return None;
+        }
+        let centroid = [
+            (sum[0] / count as f64) as f32,
+            (sum[1] / count as f64) as f32,
+            (sum[2] / count as f64) as f32,
+        ];
+        let g = centroid;
+        let mut tets = Vec::with_capacity(triangles.len());
+        let mut cumulative = 0.0f64;
+        let mut sign = 0.0f64;
+        for triangle in triangles {
+            let a = *vertices.get(triangle[0] as usize)?;
+            let b = *vertices.get(triangle[1] as usize)?;
+            let c = *vertices.get(triangle[2] as usize)?;
+            let rel = |p: [f32; 3]| {
+                [
+                    f64::from(p[0] - g[0]),
+                    f64::from(p[1] - g[1]),
+                    f64::from(p[2] - g[2]),
+                ]
+            };
+            let (ra, rb, rc) = (rel(a), rel(b), rel(c));
+            let cross = [
+                rb[1] * rc[2] - rb[2] * rc[1],
+                rb[2] * rc[0] - rb[0] * rc[2],
+                rb[0] * rc[1] - rb[1] * rc[0],
+            ];
+            let v6 = ra[0] * cross[0] + ra[1] * cross[1] + ra[2] * cross[2];
+            if !v6.is_finite() || v6.abs() <= 1.0e-12 {
+                continue;
+            }
+            if sign == 0.0 {
+                sign = v6.signum();
+            } else if v6.signum() != sign {
+                return None;
+            }
+            cumulative += v6.abs();
+            tets.push(SolidTet {
+                a,
+                b,
+                c,
+                cumulative,
+            });
+        }
+        if tets.is_empty() || cumulative <= 0.0 {
+            return None;
+        }
+        Some(Self {
+            centroid,
+            tets,
+            volume: cumulative / 6.0,
+        })
+    }
+
+    fn sample(&self, index: usize, target: usize, ctx: &SeedCtx) -> [f32; 3] {
+        let fraction = (((index as f64)
+            + 0.5
+            + (f64::from(ctx.unit(index, 0)) - 0.5) * f64::from(ctx.jitter))
+            / target as f64)
+            .clamp(0.0, 1.0 - f64::EPSILON);
+        let threshold = fraction * self.tets.last().map_or(0.0, |t| t.cumulative);
+        let slot = self
+            .tets
+            .partition_point(|tet| tet.cumulative < threshold)
+            .min(self.tets.len() - 1);
+        let tet = &self.tets[slot];
+        let mut r = [ctx.unit(index, 1), ctx.unit(index, 2), ctx.unit(index, 3)];
+        r.sort_by(|a, b| a.total_cmp(b));
+        let d0 = f64::from(r[0]);
+        let d1 = f64::from(r[1] - r[0]);
+        let d2 = f64::from(r[2] - r[1]);
+        let d3 = f64::from(1.0 - r[2]);
+        [
+            (d0 * f64::from(tet.a[0])
+                + d1 * f64::from(tet.b[0])
+                + d2 * f64::from(tet.c[0])
+                + d3 * f64::from(self.centroid[0])) as f32,
+            (d0 * f64::from(tet.a[1])
+                + d1 * f64::from(tet.b[1])
+                + d2 * f64::from(tet.c[1])
+                + d3 * f64::from(self.centroid[1])) as f32,
+            (d0 * f64::from(tet.a[2])
+                + d1 * f64::from(tet.b[2])
+                + d2 * f64::from(tet.c[2])
+                + d3 * f64::from(self.centroid[2])) as f32,
+        ]
     }
 }
 
@@ -1918,7 +2386,7 @@ mod tests {
     use super::*;
     use crate::config::LiquidConfig;
 
-    fn test_domain() -> DomainConfig {
+    pub(super) fn test_domain() -> DomainConfig {
         DomainConfig {
             resolution: [32, 32, 32],
             domain_min: [-1.0, -1.0, -1.0],
@@ -1927,7 +2395,7 @@ mod tests {
         }
     }
 
-    fn emitter(shape: LiquidEmitterShape) -> LiquidEmitter {
+    pub(super) fn emitter(shape: LiquidEmitterShape) -> LiquidEmitter {
         LiquidEmitter {
             keyframes: Vec::new(),
             phase: None,
@@ -1958,7 +2426,7 @@ mod tests {
         }
     }
 
-    fn position(particle: &GpuParticle) -> [f32; 3] {
+    pub(super) fn position(particle: &GpuParticle) -> [f32; 3] {
         [
             particle.pos_mass[0],
             particle.pos_mass[1],
@@ -1966,7 +2434,7 @@ mod tests {
         ]
     }
 
-    fn velocity(particle: &GpuParticle) -> [f32; 3] {
+    pub(super) fn velocity(particle: &GpuParticle) -> [f32; 3] {
         [
             particle.vel_vol[0],
             particle.vel_vol[1],
@@ -1974,7 +2442,7 @@ mod tests {
         ]
     }
 
-    fn assert_finite(particle: &GpuParticle) {
+    pub(super) fn assert_finite(particle: &GpuParticle) {
         for component in [
             particle.pos_mass,
             particle.vel_vol,
@@ -3260,5 +3728,106 @@ mod metered_nozzle {
                 .get("keyframes")
                 .is_none()
         );
+    }
+
+    // -- world -> local rigid emitter transform ------------------------------
+    use super::tests::{assert_finite, emitter, position, test_domain, velocity};
+
+    fn transform_30() -> DomainTransform {
+        DomainTransform::from_euler_xyz(
+            [0.12, -0.08, 0.05],
+            [std::f32::consts::PI / 6.0, 0.0, std::f32::consts::PI / 6.0],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn transformed_tilted_box_emits_inside_exact_rotated_world_box() {
+        let xf = transform_30();
+        let min = [-0.2, -0.15, -0.1];
+        let max = [0.3, 0.2, 0.12];
+        let mut world = emitter(LiquidEmitterShape::Box { min, max });
+        world.initial_velocity = [1.5, -0.8, 2.2];
+        let local = world.transformed_to_local(&xf);
+        local.validate().unwrap();
+        assert!(matches!(&local.shape, LiquidEmitterShape::MeshSurface { .. }));
+        let particles = local.emit_particles(&test_domain(), 3, 11, 4096).unwrap();
+        assert!(!particles.is_empty());
+        let expected_world_vel = world.initial_velocity;
+        for particle in &particles {
+            assert_finite(particle);
+            let p_world = xf.point_local_to_world(position(particle));
+            for axis in 0..3 {
+                assert!(
+                    p_world[axis] > min[axis] - 1.0e-5
+                        && p_world[axis] < max[axis] + 1.0e-5,
+                    "particle {p_world:?} outside rotated world box on axis {axis}"
+                );
+            }
+            let v_world = xf.dir_local_to_world(velocity(particle));
+            for axis in 0..3 {
+                assert!((v_world[axis] - expected_world_vel[axis]).abs() < 1.0e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn transformed_sphere_emits_inside_exact_rotated_world_sphere() {
+        let xf = transform_30();
+        let center = [0.1, -0.05, 0.08];
+        let radius = 0.24;
+        let mut world = emitter(LiquidEmitterShape::Sphere { center, radius });
+        world.initial_velocity = [-0.6, 1.1, 0.4];
+        let local = world.transformed_to_local(&xf);
+        local.validate().unwrap();
+        let particles = local.emit_particles(&test_domain(), 0, 5, 4096).unwrap();
+        assert!(!particles.is_empty());
+        for particle in &particles {
+            let p_world = xf.point_local_to_world(position(particle));
+            let d = vec_norm(sub(p_world, center));
+            assert!(d <= radius + 1.0e-5, "particle {p_world:?} outside sphere ({d})");
+            let v_world = xf.dir_local_to_world(velocity(particle));
+            for axis in 0..3 {
+                assert!((v_world[axis] - world.initial_velocity[axis]).abs() < 1.0e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn transformed_jet_emits_inside_exact_rotated_world_jet() {
+        let xf = transform_30();
+        let origin = [-0.05, 0.02, -0.08];
+        let direction = [0.2, 0.1, 1.0];
+        let radius = 0.07;
+        let mut world = emitter(LiquidEmitterShape::Jet {
+            origin,
+            direction,
+            radius,
+        });
+        world.initial_velocity = [0.4, -0.3, 1.2];
+        let local = world.transformed_to_local(&xf);
+        local.validate().unwrap();
+        let particles = local.emit_particles(&test_domain(), 0, 9, 2048).unwrap();
+        assert!(!particles.is_empty());
+        let axis = normalize_or(direction, [0.0, 0.0, 1.0]);
+        let length = JET_STUB_RADII * radius;
+        for particle in &particles {
+            let p_world = xf.point_local_to_world(position(particle));
+            let rel = sub(p_world, origin);
+            let axial = rel[0] * axis[0] + rel[1] * axis[1] + rel[2] * axis[2];
+            let radial = sub(rel, [axis[0] * axial, axis[1] * axial, axis[2] * axial]);
+            assert!(
+                axial >= -1.0e-5 && axial <= length + 1.0e-5,
+                "jet particle axial {axial} outside [0, {length}]"
+            );
+            assert!(
+                vec_norm(radial) <= radius + 1.0e-5,
+                "jet particle radial distance outside radius"
+            );
+            let v_world = xf.dir_local_to_world(velocity(particle));
+            for axis in 0..3 {
+                assert!((v_world[axis] - world.initial_velocity[axis]).abs() < 1.0e-4);
+            }
+        }
     }
 }

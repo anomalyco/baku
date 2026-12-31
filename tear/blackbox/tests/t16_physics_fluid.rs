@@ -3025,3 +3025,98 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
         failed.summary()
     );
 }
+// ---------------------------------------------------------------------------
+// P-BB-16-15..16 — SOTA fluid Blood API and GPU tilted sparse render
+// ---------------------------------------------------------------------------
+
+const SOTA_FLUID_VALIDATION_SCRIPT: &str = r#"use baku;
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let _ = s.liquid(baku.Fluid {
+        look: baku.liquid(.ArterialBlood),
+        min: [0.0, 0.0, 0.0],
+        max: [160.0, 32.0, 64.0],
+        grid: [640u32, 128u32, 256u32],
+        fps: 24.0f32,
+        origin: [45.0, 16.0, 32.0],
+        velocity: [0.0, 0.0, 0.0],
+        radius: 0.0,
+        first: 0u32,
+        last: 1u32,
+        particles_per_cell: 4u32,
+        max_particles: 4096u32,
+        max_whitewater: 0u32,
+        couple_snow: false,
+        prefills: [baku.FluidEmitter.box([45.0, 15.0, 31.0], [46.0, 16.0, 32.0])],
+        rotation: .Some { value: [0.0, 0.5235988, 0.0] },
+        boundaries: .Some { value: baku.BA_FLUID_WALLS_ALL },
+        sparse: .Some { value: baku.FluidSparse {} },
+        window: .Some { value: baku.FluidWindow {} },
+        nested: .Some { value: baku.FluidNested {} },
+    })?
+}
+"#;
+
+/// P-BB-16-15: GPU-free Blood `s.liquid` registration compiles and validates
+/// the SOTA rotated, sparse, moving-window, nested-domain and boundary API fields.
+#[test]
+fn p_bb_16_15_sota_fluid_blood_api_gpu_free() {
+    let sb = Sandbox::new("t16-sota-val").unwrap();
+    let prop = "P-BB-16-15";
+    let out = sb
+        .run_blood("sota_val", SOTA_FLUID_VALIDATION_SCRIPT, &["--reset"])
+        .unwrap();
+    out.assert_ok(prop);
+}
+
+const SOTA_FLUID_GPU_SCRIPT: &str = r#"use baku;
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.render_engine("CYCLES")?
+    s.frame_range(1i32, 2i32)?
+    s.sky(0.02, 0.02, 0.02)?
+    let _ = s.light(baku.point(500.0, 0.1).at(4.0, 1.0, 6.0))?
+    let _ = s.liquid(baku.Fluid {
+        look: baku.liquid(.ArterialBlood),
+        min: [0.0, 0.0, 0.0],
+        max: [12.0, 8.0, 8.0],
+        grid: [48u32, 32u32, 32u32],
+        fps: 24.0f32,
+        emitters: [
+            baku.FluidEmitter.sphere([3.732, 4.0, 2.464], 1.4).with_velocity([3.464, 0.0, -2.0]),
+        ],
+        radius: 0.0,
+        particles_per_cell: 8u32,
+        max_particles: 16000u32,
+        max_whitewater: 128u32,
+        couple_snow: false,
+        rotation: .Some { value: [0.0, 0.5235988, 0.0] },
+        sparse: .Some { value: baku.FluidSparse {} },
+    })?
+    s.shot(baku.Shot { frame: 1u32, name: "Main", camera: baku.camera(45.0).at(6.2, 1.0, 4.6).look_at(3.85, 4.0, 2.35) })?
+}
+"#;
+
+/// P-BB-16-16: tilted sparse fluid renders a
+/// small non-blank workbench frame through `ba run` + `render.frame`.
+#[test]
+#[ignore = "gpu"]
+fn gpu_fluid_sota_tilted_sparse() {
+    require_gpu("P-BB-16-16");
+    let sb = Sandbox::new_gpu("t16-gpu-sota").unwrap();
+    let prop = "P-BB-16-16";
+    let run = sb
+        .run_blood("sota", SOTA_FLUID_GPU_SCRIPT, &["--reset", "--no-qa"])
+        .unwrap();
+    run.assert_ok(prop);
+    let png = sb.path("sota_frame.png");
+    render_frame_workbench(&sb, "sota", 1, &png, prop).assert_ok(prop);
+    assert!(png.is_file(), "{prop}: missing rendered PNG");
+    let img = read_image(&png).unwrap();
+    assert_eq!((img.width, img.height), (32, 32), "{prop}: PNG dims");
+    assert!(
+        img.mean_luma > 0.5 && img.luma_stddev > 0.5 && img.non_black_frac > 0.05,
+        "{prop}: SOTA fluid render is blank (luma={}, stddev={}, nonblack={})",
+        img.mean_luma,
+        img.luma_stddev,
+        img.non_black_frac
+    );
+}

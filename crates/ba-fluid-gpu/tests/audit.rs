@@ -120,6 +120,13 @@ fn ballistic_no_mesh_round_trip() {
                 .unwrap()
                 .mesh
                 .vertex_count(),
+            n[f as usize - 1] * ba_fluid_gpu::sequence::Surface::DROPLET_VERTICES
+        );
+        assert_eq!(
+            take.load_spray_points(dir.path(), f)
+                .unwrap()
+                .mesh
+                .vertex_count(),
             n[f as usize - 1]
         );
     }

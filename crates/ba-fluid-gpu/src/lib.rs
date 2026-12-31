@@ -46,12 +46,11 @@ mod film_surface;
 pub mod gas_solver;
 pub mod gpu_context;
 pub mod liquid_solver;
-pub use liquid_solver::{
-    DynamicSolidBuffers, LiquidCouplingView, measure_mgpcg_wave_residual,
-};
+pub use liquid_solver::{DynamicSolidBuffers, LiquidCouplingView, measure_mgpcg_wave_residual};
 pub mod materials;
 pub mod mc_tables;
 pub mod mesher;
+pub mod nested;
 mod overlap;
 mod phase;
 pub mod precipitation;
@@ -63,6 +62,7 @@ pub mod session;
 pub mod shallow_water;
 pub mod sparse_grid;
 pub mod thin_film;
+pub mod transform;
 pub mod types;
 pub mod vdb_writer;
 pub mod wake;
@@ -73,8 +73,11 @@ pub mod wetting;
 // ---------------------------------------------------------------------------
 
 pub use config::*;
+pub use config::{NestedConfig, SparseGridConfig, WindowConfig, WindowKeyframe};
 pub use error::{FluidError, FluidResult};
+pub use transform::DomainTransform;
 pub use types::*;
+pub use vdb_writer::VdbWriteOptions;
 
 /// Version of the `ba-fluid-gpu` crate, as declared in its `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

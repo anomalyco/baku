@@ -1168,6 +1168,40 @@ typedef struct {
 } BaSnowLiquidCoupling;
 BaStatus ba_scene_couple_snow_liquid(BaScene scene, const BaSnowLiquidCoupling *cfg);
 
+/* Extended liquid options: every field is 4-byte aligned with zero implicit
+ * padding (sizeof == 92). abi_size must be 92 and version must be 1. */
+typedef struct {
+  int32_t frame;
+  float center[3];
+} BaWindowKey;
+
+#define BA_LIQUID_HAS_TRANSFORM (1u << 0)
+#define BA_LIQUID_HAS_BOUNDARIES (1u << 1)
+#define BA_LIQUID_SPARSE_ENABLED (1u << 2)
+#define BA_LIQUID_SPARSE_HOST_PAGING (1u << 3)
+#define BA_LIQUID_WINDOW_ENABLED (1u << 4)
+#define BA_LIQUID_WINDOW_OUTFLOW_ONLY (1u << 5)
+#define BA_LIQUID_NESTED_ENABLED (1u << 6)
+
+typedef struct {
+  uint32_t abi_size;
+  uint32_t version;
+  uint32_t flags;
+  uint32_t boundary_closed_mask; /* bits 0..5: x-,x+,y-,y+,z-,z+ closed */
+  float origin[3];
+  float rotation_xyzw[4];
+  uint32_t sparse_ghost_bricks;
+  uint32_t sparse_sleep_frames;
+  float sparse_sleep_speed;
+  float window_anchor_offset[3];
+  uint32_t window_sponge_cells;
+  float window_sponge_strength;
+  uint32_t nested_band_cells;
+  float nested_relax_rate;
+  uint32_t nested_ppc;
+  uint32_t reserved;
+} BaLiquidOptions;
+
 /* Bake a map for target_id using Cycles, optionally from source_ids in selected-to-active mode.
  * opts_json is a UTF-8 JSON object (nullable or empty for defaults); it selects pass type,
  * resolution, samples, margin, normal swizzle, cage, device, format, output path or image_name,
@@ -2439,6 +2473,12 @@ typedef struct BaHostApi {
                                 const float *radii, size_t count, uint32_t *out_id);
   BaStatus (*object_set_instance_ids)(BaScene scene, uint32_t object, const uint32_t *ids,
                                       size_t count);
+  BaStatus (*scene_liquid_ex)(BaScene scene, const char *preset, uint32_t material,
+      const BaLiquidDomain *domain, const BaLiquidLook *look,
+      const BaEmitter *emitters, size_t emitter_count,
+      const BaObstacle *obstacles, size_t obstacle_count,
+      const BaLiquidOptions *options, const BaWindowKey *window_keys, size_t window_key_count,
+      const char *nested_parent_dir, const char *nested_export_dir);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */
@@ -2499,6 +2539,13 @@ BaStatus ba_scene_point_cloud(BaScene scene, const char *name, const float *posi
 /* Per-instance random ids for an instance cloud object. */
 BaStatus ba_object_set_instance_ids(BaScene scene, uint32_t object, const uint32_t *ids,
                                     size_t count);
+BaStatus ba_scene_liquid_ex(BaScene scene, const char *preset, uint32_t material,
+                            const BaLiquidDomain *domain, const BaLiquidLook *look,
+                            const BaEmitter *emitters, size_t emitter_count,
+                            const BaObstacle *obstacles, size_t obstacle_count,
+                            const BaLiquidOptions *options, const BaWindowKey *window_keys,
+                            size_t window_key_count, const char *nested_parent_dir,
+                            const char *nested_export_dir);
 
 const BaHostApi *ba_host_api(void);
 typedef int32_t (*BaBloodEntryFn)(const BaHostApi *api, BaScene scene);

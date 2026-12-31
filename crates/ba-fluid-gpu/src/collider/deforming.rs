@@ -23,6 +23,7 @@ use super::{
     dot, edge_key, len, len_sq, mesh_bvh, normalize_or, packed, scale, sub,
 };
 use crate::error::{FluidError, FluidResult};
+use crate::transform::DomainTransform;
 use crate::types::GpuColliderPrim;
 
 /// Float count of the header written by [`DeformingBvh::pack_snow_slot`].
@@ -77,6 +78,28 @@ impl DeformingMeshData {
     #[inline]
     pub fn is_animated(&self) -> bool {
         self.frames.len() > 1
+    }
+
+    /// Re-express every frame snapshot in a domain-local frame.
+    pub fn transformed_to_local(&self, xf: &DomainTransform) -> Self {
+        if xf.is_identity() {
+            return self.clone();
+        }
+        Self {
+            triangles: self.triangles.clone(),
+            frames: self
+                .frames
+                .iter()
+                .map(|frame| DeformingMeshFrame {
+                    frame: frame.frame,
+                    vertices: frame
+                        .vertices
+                        .iter()
+                        .map(|v| xf.point_world_to_local(*v))
+                        .collect(),
+                })
+                .collect(),
+        }
     }
 
     /// Strictly validates topology, vertex counts, finiteness, and frame order.
@@ -414,7 +437,11 @@ impl DeformingMeshData {
                 hi = hi.max(p);
             }
         } else {
-            for (a, b) in self.frames[i0].vertices.iter().zip(&self.frames[i1].vertices) {
+            for (a, b) in self.frames[i0]
+                .vertices
+                .iter()
+                .zip(&self.frames[i1].vertices)
+            {
                 let p = Vec3::from(*a).lerp(Vec3::from(*b), alpha);
                 lo = lo.min(p);
                 hi = hi.max(p);
@@ -765,8 +792,9 @@ impl DeformingBvh {
         let vcount = mesh.vertex_count();
         let is_open = mesh_is_open_fast(&mesh.triangles);
 
-        let (kept_tris, kept_orig, active_verts, bvh_verts) =
-            if let Some((dmin, dmax, pad)) = domain {
+        let (kept_tris, kept_orig, active_verts, bvh_verts) = if let Some((dmin, dmax, pad)) =
+            domain
+        {
             let dlo = Vec3::from(dmin) - Vec3::splat(pad.max(0.0));
             let dhi = Vec3::from(dmax) + Vec3::splat(pad.max(0.0));
             let mut v_lo = vec![Vec3::splat(f32::INFINITY); vcount];
@@ -1221,8 +1249,7 @@ impl DeformingBvh {
                     scope.spawn(move || {
                         for i in 0..len {
                             let tri = tris[i];
-                            let (ia, ib, ic) =
-                                (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                            let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
                             let (a1, b1, c1) = (x1[ia], x1[ib], x1[ic]);
                             let va1 = Vec3::from(a1);
                             let vb1 = Vec3::from(b1);

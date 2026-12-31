@@ -7,7 +7,7 @@ use bytemuck::{Pod, Zeroable};
 
 /// Liquid particle with full 3x3 APIC affine velocity matrix `C` (80 bytes).
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
 pub struct GpuParticle {
     /// `xyz` = world position (m), `w` = particle mass (kg).
     pub pos_mass: [f32; 4],

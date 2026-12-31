@@ -12,6 +12,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -23,11 +24,15 @@ use crate::error::{FluidError, FluidResult};
 use crate::gas_solver::{GasVolumeFrame, GpuGasSolver};
 use crate::gpu_context::{GpuAdapterSummary, GpuContext};
 use crate::liquid_solver::GpuLiquidSolver;
+use crate::liquid_solver::sparse::{SparseLiquidSolver, SparseStats};
+use crate::liquid_solver::window::{WindowShiftStats, WindowState, reconcile_particles_for_window};
 use crate::mesher::{FluidMesh, GpuMesher};
+use crate::nested::{CoarseSnapshot, NestedFeedStats};
 use crate::shallow_water::{ShallowWaterConfig, ShallowWaterSolver, ShallowWaterStats};
 use crate::thin_film::{ThinFilmConfig, ThinFilmSolver, ThinFilmStats};
+use crate::transform::DomainTransform;
 use crate::types::{GpuParticle, GpuWhitewater};
-use crate::vdb_writer;
+use crate::vdb_writer::{self, VdbWriteOptions};
 use crate::wetting::{self, Chart, Receiver};
 use glam::Vec3;
 
@@ -115,7 +120,11 @@ pub struct FluidSession {
     time_s: f32,
     cancelled: Arc<AtomicBool>,
     ctx: Option<Arc<GpuContext>>,
+    transform: DomainTransform,
     liquid: Option<GpuLiquidSolver>,
+    sparse_liquid: Option<SparseLiquidSolver>,
+    sparse_window: Option<WindowState>,
+    last_window_stats: Option<WindowShiftStats>,
     band_summary: Option<BandSummary>,
     gas: Option<GpuGasSolver>,
     mesher: Option<GpuMesher>,
@@ -152,7 +161,11 @@ impl FluidSession {
             time_s: 0.0,
             cancelled: Arc::new(AtomicBool::new(false)),
             ctx: None,
+            transform: DomainTransform::identity(),
             liquid: None,
+            sparse_liquid: None,
+            sparse_window: None,
+            last_window_stats: None,
             band_summary: None,
             gas: None,
             mesher: None,
@@ -171,12 +184,16 @@ impl FluidSession {
     pub fn init_domain(&mut self, mut config: DomainConfig) -> FluidResult<()> {
         config.validate()?;
         config.meshing.surface_scale = config.effective_surface_scale(u64::MAX);
+        self.transform = config.transform;
         self.domain = Some(config);
         self.render_drops = None;
         self.frame = 0;
         self.time_s = 0.0;
         self.cancelled.store(false, Ordering::SeqCst);
         self.liquid = None;
+        self.sparse_liquid = None;
+        self.sparse_window = None;
+        self.last_window_stats = None;
         self.band_summary = None;
         if !self.explicit_receivers {
             self.charts.take();
@@ -539,6 +556,13 @@ impl FluidSession {
         {
             return true;
         }
+        if self
+            .sparse_liquid
+            .as_ref()
+            .is_some_and(|s| s.total_particle_count() > 0)
+        {
+            return true;
+        }
         let f = self.frame;
         self.liquid_emitters.iter().any(|e| e.is_active(f))
     }
@@ -549,6 +573,49 @@ impl FluidSession {
 
     pub fn domain(&self) -> Option<&DomainConfig> {
         self.domain.as_ref()
+    }
+
+    /// Rigid local-to-world transform authored on the domain.
+    #[must_use]
+    pub fn domain_transform(&self) -> DomainTransform {
+        self.transform
+    }
+
+    fn local_domain(&self, domain: &DomainConfig) -> DomainConfig {
+        let mut local = domain.clone();
+        if !self.transform.is_identity() {
+            local.gravity = self.transform.dir_world_to_local(domain.gravity);
+            local.wind = self.transform.dir_world_to_local(domain.wind);
+            local.transform = DomainTransform::identity();
+        }
+        local
+    }
+
+    fn local_colliders(&self) -> Option<Vec<Collider>> {
+        (!self.transform.is_identity()).then(|| {
+            self.colliders
+                .iter()
+                .map(|c| c.transformed_to_local(&self.transform))
+                .collect()
+        })
+    }
+
+    fn local_liquid_emitters(&self) -> Option<Vec<LiquidEmitter>> {
+        (!self.transform.is_identity()).then(|| {
+            self.liquid_emitters
+                .iter()
+                .map(|e| e.transformed_to_local(&self.transform))
+                .collect()
+        })
+    }
+
+    fn local_gas_emitters(&self) -> Option<Vec<GasEmitter>> {
+        (!self.transform.is_identity()).then(|| {
+            self.gas_emitters
+                .iter()
+                .map(|e| e.transformed_to_local(&self.transform))
+                .collect()
+        })
     }
 
     pub fn is_initialized(&self) -> bool {
@@ -631,8 +698,24 @@ impl FluidSession {
         &mut self,
         mesh: &FluidMesh,
     ) -> FluidResult<crate::sequence::PointFields> {
+        let local_mesh = if self.transform.is_identity() {
+            None
+        } else {
+            let mut m = mesh.clone();
+            for p in &mut m.positions {
+                *p = self.transform.point_world_to_local(*p);
+            }
+            for n in &mut m.normals {
+                *n = self.transform.dir_world_to_local(*n);
+            }
+            for v in &mut m.velocities {
+                *v = self.transform.dir_world_to_local(*v);
+            }
+            Some(m)
+        };
+        let query = local_mesh.as_ref().unwrap_or(mesh);
         match &mut self.liquid {
-            Some(s) => s.attributes(mesh, self.mesher.as_ref().and_then(GpuMesher::staging)),
+            Some(s) => s.attributes(query, self.mesher.as_ref().and_then(GpuMesher::staging)),
             None => Ok(vec![]),
         }
     }
@@ -648,23 +731,34 @@ impl FluidSession {
 
     fn ensure_solvers(&mut self) -> FluidResult<()> {
         let domain = self.require_domain()?.clone();
+        let local = self.local_domain(&domain);
         let ctx = self.ensure_gpu()?;
 
         if matches!(domain.mode, SolverMode::Liquid | SolverMode::Coupled)
             && self.liquid.is_none()
+            && self.sparse_liquid.is_none()
             && !self.sheet_only()
         {
-            let solver = GpuLiquidSolver::with_receivers(
-                Arc::clone(&ctx),
-                domain.clone(),
-                self.receiver_charts()?,
-                crate::phase::Palette::new(&domain, &self.liquid_emitters)?,
-            )?;
-            self.liquid = Some(solver);
-            self.colliders_dirty = true;
+            if local.mode == SolverMode::Liquid && local.liquid.sparse.enabled {
+                let solver = SparseLiquidSolver::new(ctx.as_ref(), &local)?;
+                self.sparse_liquid = Some(solver);
+                self.sparse_window = Some(WindowState::new(local.domain_min, local.domain_max));
+                self.colliders_dirty = true;
+            } else {
+                let local_emitters = self.local_liquid_emitters();
+                let emitters = local_emitters.as_deref().unwrap_or(&self.liquid_emitters);
+                let solver = GpuLiquidSolver::with_receivers(
+                    Arc::clone(&ctx),
+                    local.clone(),
+                    self.receiver_charts()?,
+                    crate::phase::Palette::new(&local, emitters)?,
+                )?;
+                self.liquid = Some(solver);
+                self.colliders_dirty = true;
+            }
         }
         if matches!(domain.mode, SolverMode::Gas | SolverMode::Coupled) && self.gas.is_none() {
-            let solver = GpuGasSolver::new(Arc::clone(&ctx), domain)?;
+            let solver = GpuGasSolver::new(Arc::clone(&ctx), local)?;
             self.gas = Some(solver);
             self.colliders_dirty = true;
         }
@@ -675,14 +769,158 @@ impl FluidSession {
         if !self.colliders_dirty {
             return Ok(());
         }
+        let local_colliders = self.local_colliders();
+        let colliders = local_colliders.as_deref().unwrap_or(&self.colliders);
         if let Some(liquid) = self.liquid.as_mut() {
-            liquid.upload_colliders(&self.colliders)?;
+            liquid.upload_colliders(colliders)?;
         }
         if let Some(gas) = self.gas.as_mut() {
-            gas.upload_colliders(&self.colliders)?;
+            gas.upload_colliders(colliders)?;
         }
         self.colliders_dirty = false;
         Ok(())
+    }
+
+    /// Current sparse active-brick solver statistics, if sparse execution is active.
+    #[must_use]
+    pub fn sparse_stats(&self) -> Option<SparseStats> {
+        self.sparse_liquid.as_ref().map(SparseLiquidSolver::stats)
+    }
+
+    /// Exact byte size of the active solver's grid buffers.
+    #[must_use]
+    pub fn grid_vram_bytes(&self) -> u64 {
+        if let Some(sparse) = &self.sparse_liquid {
+            return sparse.stats().gpu_grid_bytes;
+        }
+        self.liquid
+            .as_ref()
+            .map_or(0, GpuLiquidSolver::grid_vram_bytes)
+    }
+
+    /// Restore every parked sleeping sparse tile to GPU memory.
+    pub fn page_in_all_sleeping(&mut self) -> FluidResult<usize> {
+        if self.sparse_liquid.is_none() {
+            return Ok(0);
+        }
+        let ctx = self.ensure_gpu()?;
+        self.sparse_liquid
+            .as_mut()
+            .map_or(Ok(0), |solver| solver.page_in_all(ctx.as_ref()))
+    }
+
+    /// Statistics of the most recent moving-window shift.
+    #[must_use]
+    pub fn last_window_stats(&self) -> Option<WindowShiftStats> {
+        self.last_window_stats
+    }
+
+    /// Current local-space simulation bounds.
+    #[must_use]
+    pub fn current_domain_bounds_local(&self) -> ([f32; 3], [f32; 3]) {
+        self.domain
+            .as_ref()
+            .map_or(([0.0; 3], [0.0; 3]), |d| (d.domain_min, d.domain_max))
+    }
+
+    /// Move the simulation window to center on a world-space point, snapping
+    /// the grid origin to exact integer cells.
+    pub fn set_window_center_world(
+        &mut self,
+        center_world: [f32; 3],
+    ) -> FluidResult<WindowShiftStats> {
+        if center_world.iter().any(|v| !v.is_finite()) {
+            return Err(FluidError::InvalidConfig(format!(
+                "window center {center_world:?} must be finite"
+            )));
+        }
+        let domain = self.require_domain()?.clone();
+        let center_local = self.transform.point_world_to_local(center_world);
+        if center_local.iter().any(|v| !v.is_finite()) {
+            return Err(FluidError::InvalidConfig(format!(
+                "local window center {center_local:?} must be finite"
+            )));
+        }
+        let dx = domain.voxel_size();
+        let cfg = domain.window.clone();
+        let stats = if let Some(liquid) = self.liquid.as_mut() {
+            liquid.shift_domain_to_center(center_local, &cfg)?
+        } else {
+            let state = self
+                .sparse_window
+                .get_or_insert_with(|| WindowState::new(domain.domain_min, domain.domain_max));
+            let delta = state.compute_delta(center_local, dx);
+            if delta == [0; 3] {
+                let (new_min, new_max) = state.current_bounds(dx);
+                WindowShiftStats {
+                    shift_cells: [0; 3],
+                    total_offset_cells: state.cell_offset,
+                    shift_events: state.shift_events,
+                    new_min,
+                    new_max,
+                    ..WindowShiftStats::default()
+                }
+            } else {
+                let (new_min, new_max) = state.apply_delta(delta, dx);
+                let total_offset_cells = state.cell_offset;
+                let shift_events = state.shift_events;
+                let sparse_ctx = if self.sparse_liquid.is_some() {
+                    Some(self.require_ctx()?)
+                } else {
+                    None
+                };
+                let (culled_particles, damped_particles) =
+                    if let Some(sparse) = self.sparse_liquid.as_mut() {
+                        let ctx = sparse_ctx.as_ref().ok_or_else(|| {
+                            FluidError::InvalidState("sparse GPU context missing".into())
+                        })?;
+                        let mut particles = sparse.read_particles(ctx)?;
+                        let (culled, damped) = reconcile_particles_for_window(
+                            &mut particles,
+                            new_min,
+                            new_max,
+                            dx,
+                            &domain.boundaries,
+                            cfg.sponge_cells,
+                            cfg.sponge_strength,
+                            cfg.outflow_only,
+                            delta,
+                        );
+                        sparse.set_domain_bounds(new_min, new_max);
+                        sparse.upload_particles(ctx, &particles)?;
+                        (culled, damped)
+                    } else {
+                        (0, 0)
+                    };
+                WindowShiftStats {
+                    shift_cells: delta,
+                    total_offset_cells,
+                    shift_events,
+                    culled_particles,
+                    damped_particles,
+                    new_min,
+                    new_max,
+                }
+            }
+        };
+        if stats.shift_cells != [0; 3] {
+            if let Some(dom) = self.domain.as_mut() {
+                dom.domain_min = stats.new_min;
+                dom.domain_max = stats.new_max;
+            }
+            if let Some(mesher) = self.mesher.as_mut() {
+                mesher.set_domain_bounds(stats.new_min, stats.new_max);
+            }
+        }
+        self.last_window_stats = Some(stats);
+        Ok(stats)
+    }
+
+    fn require_ctx(&self) -> FluidResult<Arc<GpuContext>> {
+        self.ctx
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| FluidError::InvalidState("GPU context missing".into()))
     }
 
     /// Advance the simulation by one frame (`frame_dt = time_scale / fps`).
@@ -695,12 +933,58 @@ impl FluidSession {
         if self.is_cancelled() {
             return Err(FluidError::Cancelled);
         }
-        let domain = self.require_domain()?.clone();
+        let _ = self.require_domain()?;
         self.ensure_solvers()?;
         self.sync_colliders_if_needed()?;
 
         let frame_idx = self.frame;
         let time_s = self.time_s;
+
+        let window_center = self
+            .require_domain()?
+            .window
+            .evaluate_center(frame_idx as f32);
+        if let Some(center_world) = window_center {
+            self.set_window_center_world(center_world)?;
+        }
+
+        let nested_parent = {
+            let d = self.require_domain()?;
+            if d.nested.enabled {
+                d.nested.parent_dir.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(dir) = nested_parent {
+            let mut snapshot = None;
+            let mut f = frame_idx;
+            loop {
+                let path = Path::new(&dir).join(crate::nested::snapshot_filename(f));
+                if path.is_file() {
+                    snapshot = Some(crate::nested::read_bnst_file(&path)?);
+                    break;
+                }
+                if f == 0 {
+                    break;
+                }
+                f -= 1;
+            }
+            if let Some(snap) = snapshot {
+                let _ = self.apply_nested_snapshot(&snap)?;
+            }
+        }
+
+        let world_domain = self.require_domain()?.clone();
+        let domain = self.local_domain(&world_domain);
+        let local_colliders = self.local_colliders();
+        let colliders: &[Collider] = local_colliders.as_deref().unwrap_or(&self.colliders);
+        let local_liquid_emitters = self.local_liquid_emitters();
+        let liquid_emitters: &[LiquidEmitter] = local_liquid_emitters
+            .as_deref()
+            .unwrap_or(&self.liquid_emitters);
+        let clearance = &self.clearance;
+
         let mut liquid_tel = None;
         let mut gas_tel = None;
 
@@ -716,10 +1000,9 @@ impl FluidSession {
             let max_particles = domain.liquid.max_particles as usize;
             let mut remaining = max_particles.saturating_sub(current_count);
             let dx = domain.voxel_size();
-            let active_colliders: Vec<_> = self
-                .colliders
+            let active_colliders: Vec<_> = colliders
                 .iter()
-                .zip(&self.clearance)
+                .zip(clearance)
                 .filter(|(c, _)| c.enabled)
                 .map(|(c, clearance)| {
                     (
@@ -739,8 +1022,7 @@ impl FluidSession {
                     // appended the step must run to completion to avoid committing a partial
                     // particle set (and desyncing a Coupled liquid/gas frame).
                     if domain.liquid.v6 && domain.liquid.lip_inlet {
-                        let jets: Vec<_> = self
-                            .liquid_emitters
+                        let jets: Vec<_> = liquid_emitters
                             .iter()
                             .enumerate()
                             .filter(|(_, e)| e.at_lip(&domain) && e.is_active(frame_idx))
@@ -754,7 +1036,7 @@ impl FluidSession {
                         stats = Some(solver.step_with_inlets(
                             frame_idx,
                             time_s,
-                            &self.colliders,
+                            colliders,
                             speed,
                             |step, steps, palette, births| {
                                 for &(ei, emitter) in &jets {
@@ -767,16 +1049,19 @@ impl FluidSession {
                                     let mut batch = emitter.emit_substep(
                                         &domain, frame_idx, seed, budget, step, steps,
                                     )?;
-                                    if !batch.is_empty() && !self.colliders.is_empty() {
+                                    if !batch.is_empty() && !colliders.is_empty() {
                                         let end = f64::from(frame_idx)
                                             + f64::from(step + 1) / f64::from(steps);
-                                        let posed: Vec<_> = self
-                                            .colliders
+                                        let posed: Vec<_> = colliders
                                             .iter()
-                                            .zip(&self.clearance)
+                                            .zip(clearance)
                                             .filter(|(c, _)| c.enabled)
                                             .map(|(c, clearance)| {
-                                                (&c.shape, c.pose(end, domain.frame_dt()), clearance)
+                                                (
+                                                    &c.shape,
+                                                    c.pose(end, domain.frame_dt()),
+                                                    clearance,
+                                                )
                                             })
                                             .collect();
                                         let push_out = !emitter.id.starts_with("Prefill.");
@@ -795,10 +1080,10 @@ impl FluidSession {
                         )?);
                         break;
                     }
-                    stats = Some(solver.step_frame_synced(frame_idx, time_s, &self.colliders)?);
+                    stats = Some(solver.step_frame_synced(frame_idx, time_s, colliders)?);
                     remaining = max_particles.saturating_sub(solver.particle_count() as usize);
                 }
-                for (ei, emitter) in self.liquid_emitters.iter().enumerate() {
+                for (ei, emitter) in liquid_emitters.iter().enumerate() {
                     if remaining == 0 {
                         break;
                     }
@@ -854,18 +1139,121 @@ impl FluidSession {
                 step_ms: stats.step_ms,
                 overflow_flags: stats.overflow_flags,
             });
+        } else if self.sparse_liquid.is_some() {
+            if self.is_cancelled() {
+                return Err(FluidError::Cancelled);
+            }
+            let dx = domain.voxel_size();
+            let active_colliders: Vec<_> = colliders
+                .iter()
+                .zip(clearance)
+                .filter(|(c, _)| c.enabled)
+                .map(|(c, clearance)| {
+                    (
+                        &c.shape,
+                        c.pose(f64::from(frame_idx), domain.frame_dt()),
+                        clearance,
+                    )
+                })
+                .collect();
+            let ctx = self
+                .ctx
+                .as_deref()
+                .ok_or_else(|| FluidError::InvalidState("GPU context missing".into()))?;
+            let palette = if liquid_emitters.iter().any(|e| e.phase.is_some()) {
+                Some(crate::phase::Palette::new(&domain, liquid_emitters)?)
+            } else {
+                None
+            };
+            let sparse = self
+                .sparse_liquid
+                .as_mut()
+                .ok_or_else(|| FluidError::InvalidState("sparse liquid solver missing".into()))?;
+            let max_particles = domain.liquid.max_particles as usize;
+            let mut remaining = max_particles.saturating_sub(sparse.total_particle_count());
+            let mut emitted = Vec::new();
+            for (ei, emitter) in liquid_emitters.iter().enumerate() {
+                if remaining == 0 {
+                    break;
+                }
+                let frame_mix = if emitter.continuous {
+                    (u64::from(frame_idx)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                } else {
+                    0
+                };
+                let seed = domain
+                    .seed
+                    .wrapping_add((ei as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    .wrapping_add(frame_mix);
+                let mut batch = emitter.emit_particles(&domain, frame_idx, seed, remaining)?;
+                if !active_colliders.is_empty() && !batch.is_empty() {
+                    let push_out = !emitter.id.starts_with("Prefill.");
+                    project_or_filter_births(
+                        &mut batch,
+                        &active_colliders,
+                        &domain,
+                        f64::from(frame_idx),
+                        dx,
+                        push_out,
+                    );
+                }
+                if !batch.is_empty() {
+                    if emitter.phase.is_some()
+                        && let Some(palette) = &palette
+                    {
+                        palette.bind(ei, &mut batch);
+                    }
+                    remaining = remaining.saturating_sub(batch.len());
+                    emitted.extend(batch);
+                }
+            }
+            if !emitted.is_empty() {
+                sparse.append_particles(ctx, &emitted)?;
+            }
+            let frame_dt = domain.frame_dt();
+            let speed = domain.max_speed.max(1.0e-3);
+            let dt_cfl = domain.cfl * dx / speed;
+            let min_substeps = domain.min_substeps.max(1);
+            let max_substeps = domain.max_substeps.max(min_substeps);
+            let requested = if dt_cfl.is_finite() && dt_cfl > 0.0 {
+                ((frame_dt / dt_cfl).ceil() as u32).max(min_substeps)
+            } else {
+                max_substeps
+            };
+            let substeps = requested.clamp(min_substeps, max_substeps);
+            let started = Instant::now();
+            let stats =
+                sparse.step_frame(ctx, frame_dt, time_s, domain.gravity, substeps, colliders)?;
+            let particle_count = u32::try_from(sparse.total_particle_count()).unwrap_or(u32::MAX);
+            liquid_tel = Some(LiquidTelemetry {
+                band: None,
+                resident_bytes: stats
+                    .gpu_grid_bytes
+                    .saturating_add(u64::from(particle_count).saturating_mul(80)),
+                substeps,
+                requested_substeps: requested,
+                primary_speed_clamps: 0,
+                particle_count,
+                whitewater_count: 0,
+                whitewater_rejected: 0,
+                stuck_particles: 0,
+                max_speed: 0.0,
+                step_ms: started.elapsed().as_secs_f64() * 1000.0,
+                overflow_flags: 0,
+            });
         }
 
         if matches!(domain.mode, SolverMode::Gas | SolverMode::Coupled) {
             // Likewise, the gas phase always completes once the liquid phase has
             // advanced: bailing out here would advance liquid without gas and
             // desync the coupled frame.
+            let local_gas_emitters = self.local_gas_emitters();
+            let gas_emitters = local_gas_emitters.as_deref().unwrap_or(&self.gas_emitters);
             let solver = self
                 .gas
                 .as_mut()
                 .ok_or_else(|| FluidError::InvalidState("gas solver missing".into()))?;
-            let stats =
-                solver.step_frame(frame_idx, time_s, &self.gas_emitters, &self.colliders)?;
+            let stats = solver.step_frame(frame_idx, time_s, gas_emitters, colliders)?;
             gas_tel = Some(GasTelemetry {
                 substeps: stats.substeps,
                 active_bricks: stats.active_bricks,
@@ -887,11 +1275,10 @@ impl FluidSession {
                 .as_ref()
                 .map(|l| (l.particle_buffer(), l.particle_count()));
             if let Some(film) = self.thin_film.as_mut() {
-                thin_film_tel = Some(film.step_with_colliders(
-                    domain.frame_dt(),
-                    part_view,
-                    &self.colliders,
-                )?);
+                let film_colliders: &[Collider] =
+                    local_colliders.as_deref().unwrap_or(&self.colliders);
+                thin_film_tel =
+                    Some(film.step_with_colliders(domain.frame_dt(), part_view, film_colliders)?);
             }
         }
 
@@ -925,6 +1312,26 @@ impl FluidSession {
                 shallow_water_tel =
                     Some(sw.step_with_colliders(domain.frame_dt(), &self.colliders)?);
             }
+        }
+
+        let nested_export = {
+            let d = self.require_domain()?;
+            if d.nested.enabled {
+                d.nested.export_dir.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(dir) = nested_export
+            && (self.liquid.is_some() || self.sparse_liquid.is_some())
+        {
+            let path = Path::new(&dir);
+            std::fs::create_dir_all(path)?;
+            let snap = self.capture_nested_snapshot()?;
+            crate::nested::write_bnst_file(
+                path.join(crate::nested::snapshot_filename(frame_idx)),
+                &snap,
+            )?;
         }
 
         self.render_drops = None;
@@ -984,18 +1391,32 @@ impl FluidSession {
     /// Actual live wgpu buffer lengths, including the staging high-water
     /// mark. Does not include graphics driver or pipeline cache overhead.
     pub fn liquid_live_bytes(&self) -> u64 {
-        self.liquid
-            .as_ref()
-            .map_or(0, |s| s.last_stats().resident_bytes)
-            + self.mesher.as_ref().map_or(0, |m| m.live_buffer_bytes())
+        let solver_bytes = if let Some(sparse) = &self.sparse_liquid {
+            sparse.stats().gpu_grid_bytes
+                + u64::try_from(sparse.total_particle_count())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(80)
+        } else {
+            self.liquid
+                .as_ref()
+                .map_or(0, |s| s.last_stats().resident_bytes)
+        };
+        solver_bytes + self.mesher.as_ref().map_or(0, |m| m.live_buffer_bytes())
     }
 
     /// Estimated peak of solver-resident buffers plus mesher and readback capacity.
     pub fn liquid_buffer_bytes(&self) -> u64 {
-        self.liquid
-            .as_ref()
-            .map_or(0, |s| s.last_stats().resident_bytes)
-            + self.mesher.as_ref().map_or(0, |m| m.reserved_bytes())
+        let solver_bytes = if let Some(sparse) = &self.sparse_liquid {
+            sparse.stats().gpu_grid_bytes
+                + u64::try_from(sparse.total_particle_count())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(80)
+        } else {
+            self.liquid
+                .as_ref()
+                .map_or(0, |s| s.last_stats().resident_bytes)
+        };
+        solver_bytes + self.mesher.as_ref().map_or(0, |m| m.reserved_bytes())
     }
     /// Actual linear sampling scale, after budget and device checks.
     pub fn surface_scale(&self) -> u32 {
@@ -1024,6 +1445,9 @@ impl FluidSession {
         if !domain.meshing.enabled {
             return Ok(FluidMesh::default());
         }
+        if self.sparse_liquid.is_some() {
+            return self.extract_sparse_mesh(canonical);
+        }
         let Some(liquid) = self.liquid.as_ref() else {
             return Ok(FluidMesh::default());
         };
@@ -1031,39 +1455,79 @@ impl FluidSession {
         if count == 0 && !liquid.has_grid_interior_liquid() {
             return Ok(FluidMesh::default());
         }
+        let local_domain = self.local_domain(&domain);
         if self.mesher.is_none() {
             let ctx = self.ensure_gpu()?;
-            self.mesher = Some(GpuMesher::new(ctx, domain)?);
+            self.mesher = Some(GpuMesher::new(ctx, local_domain.clone())?);
         }
-        let liquid = self.liquid.as_ref().expect("liquid checked above");
-        let mesher = self.mesher.as_mut().expect("mesher initialized above");
-        let shapes: Vec<_> = self
-            .colliders
-            .iter()
-            .filter(|c| c.enabled && c.shape.is_analytic())
-            .map(|c| {
-                (
-                    &c.shape,
-                    c.pose(f64::from(self.frame), mesher.config().frame_dt()),
-                )
-            })
-            .collect();
-        // Don't perform a deprojected collider read per SDF splat
-        // in an empty scene. Triangle bands still count as obstacles.
-        let obstacles = if self.colliders.iter().any(|c| c.enabled) {
-            liquid.obstacle_sdf().clone()
-        } else {
-            mesher.empty_obstacles()
+        let local_colliders = self.local_colliders();
+        let colliders = local_colliders.as_deref().unwrap_or(&self.colliders);
+        let (mut mesh, optical) = {
+            let liquid = self.liquid.as_ref().expect("liquid checked above");
+            let mesher = self.mesher.as_mut().expect("mesher initialized above");
+            let shapes: Vec<_> = colliders
+                .iter()
+                .filter(|c| c.enabled && c.shape.is_analytic())
+                .map(|c| {
+                    (
+                        &c.shape,
+                        c.pose(f64::from(self.frame), mesher.config().frame_dt()),
+                    )
+                })
+                .collect();
+            // Don't perform a deprojected collider read per SDF splat
+            // in an empty scene. Triangle bands still count as obstacles.
+            let obstacles = if colliders.iter().any(|c| c.enabled) {
+                liquid.obstacle_sdf().clone()
+            } else {
+                mesher.empty_obstacles()
+            };
+            let mesh = mesher.extract_with_solids(
+                liquid.particle_buffer(),
+                count,
+                &obstacles,
+                liquid.grid_interior(),
+                &shapes,
+                canonical,
+            )?;
+            let optical = if mesher.config().liquid.v6 && mesher.config().liquid.uses_foam() {
+                Some(liquid.optical_drops()?)
+            } else {
+                None
+            };
+            (mesh, optical)
         };
-        let mesh = mesher.extract_with_solids(
-            liquid.particle_buffer(),
-            count,
-            &obstacles,
-            liquid.grid_interior(),
-            &shapes,
-            canonical,
-        )?;
-        if let Some(box_) = mesher.config().dry_witness
+        if let Some((mut points, mut fields)) = optical {
+            crate::mesher::foam::reconcile(
+                &mesh,
+                &mut points,
+                &mut fields,
+                local_domain.voxel_size(),
+            );
+            self.render_drops = Some((points, fields));
+        }
+        self.transform_mesh_to_world(&mut mesh);
+        self.check_dry_witness(&mesh, &domain)?;
+        Ok(mesh)
+    }
+
+    fn transform_mesh_to_world(&self, mesh: &mut FluidMesh) {
+        if self.transform.is_identity() {
+            return;
+        }
+        for p in &mut mesh.positions {
+            *p = self.transform.point_local_to_world(*p);
+        }
+        for n in &mut mesh.normals {
+            *n = self.transform.dir_local_to_world(*n);
+        }
+        for v in &mut mesh.velocities {
+            *v = self.transform.dir_local_to_world(*v);
+        }
+    }
+
+    fn check_dry_witness(&self, mesh: &FluidMesh, domain: &DomainConfig) -> FluidResult<()> {
+        if let Some(box_) = &domain.dry_witness
             && self.frame <= box_.through
             && let Some(point) = mesh.positions.iter().find(|p| box_.contains(**p))
         {
@@ -1072,16 +1536,122 @@ impl FluidSession {
                 self.frame
             )));
         }
-        if mesher.config().liquid.v6 && mesher.config().liquid.uses_foam() {
-            let (mut points, mut fields) = liquid.optical_drops()?;
-            crate::mesher::foam::reconcile(
-                &mesh,
-                &mut points,
-                &mut fields,
-                mesher.config().voxel_size(),
-            );
-            self.render_drops = Some((points, fields));
+        Ok(())
+    }
+
+    fn extract_sparse_mesh(&mut self, canonical: bool) -> FluidResult<FluidMesh> {
+        let domain = self.require_domain()?.clone();
+        if !domain.meshing.enabled {
+            return Ok(FluidMesh::default());
         }
+        let ctx = self.ensure_gpu()?;
+        let live: Vec<GpuParticle> = {
+            let sparse = self
+                .sparse_liquid
+                .as_ref()
+                .ok_or_else(|| FluidError::InvalidState("sparse liquid solver missing".into()))?;
+            let all = sparse.read_particles(ctx.as_ref())?;
+            all.into_iter()
+                .filter(|p| {
+                    p.c2_flags[3].to_bits() & 1 != 0
+                        && p.pos_mass[..3].iter().all(|v| v.is_finite())
+                })
+                .collect()
+        };
+        if live.is_empty() {
+            return Ok(FluidMesh::default());
+        }
+        let dx = domain.voxel_size();
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for p in &live {
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(p.pos_mass[axis]);
+                hi[axis] = hi[axis].max(p.pos_mass[axis]);
+            }
+        }
+        let pad = 4.0 * dx;
+        let mut domain_min = [0.0f32; 3];
+        let mut resolution = [0u32; 3];
+        for axis in 0..3 {
+            let raw_min = ((lo[axis] - pad) / dx).floor() * dx;
+            let raw_max = ((hi[axis] + pad) / dx).ceil() * dx;
+            let span = ((raw_max - raw_min) / dx).ceil();
+            if !raw_min.is_finite() || !raw_max.is_finite() || !span.is_finite() || span <= 0.0 {
+                return Err(FluidError::InvalidGeometry(
+                    "sparse mesh bounds are not finite".into(),
+                ));
+            }
+            let cells = (span as u32).max(8);
+            let cells = cells
+                .checked_add(7)
+                .and_then(|v| v.checked_div(8))
+                .and_then(|v| v.checked_mul(8))
+                .ok_or_else(|| FluidError::InvalidGeometry("sparse mesh grid overflow".into()))?;
+            domain_min[axis] = raw_min;
+            resolution[axis] = cells;
+        }
+        let mut local_cfg = self.local_domain(&domain);
+        local_cfg.domain_min = domain_min;
+        local_cfg.domain_max = [
+            domain_min[0] + resolution[0] as f32 * dx,
+            domain_min[1] + resolution[1] as f32 * dx,
+            domain_min[2] + resolution[2] as f32 * dx,
+        ];
+        local_cfg.resolution = resolution;
+        local_cfg.liquid.sparse.enabled = false;
+        let reuse = self
+            .mesher
+            .as_ref()
+            .is_some_and(|m| m.config().resolution == resolution);
+        if reuse {
+            if let Some(mesher) = self.mesher.as_mut() {
+                mesher.set_domain_bounds(local_cfg.domain_min, local_cfg.domain_max);
+            }
+        } else {
+            self.mesher = Some(GpuMesher::new(Arc::clone(&ctx), local_cfg.clone())?);
+        }
+        let live_count = u32::try_from(live.len()).map_err(|_| FluidError::BufferOverflow {
+            kind: "sparse mesh particles",
+            needed: live.len() as u64,
+            capacity: u64::from(u32::MAX),
+        })?;
+        let bytes = (live.len() as u64)
+            .saturating_mul(std::mem::size_of::<GpuParticle>() as u64)
+            .max(16);
+        let particles_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sparse mesh particles"),
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        ctx.queue
+            .write_buffer(&particles_buf, 0, bytemuck::cast_slice(&live));
+        let local_colliders = self.local_colliders();
+        let colliders = local_colliders.as_deref().unwrap_or(&self.colliders);
+        let frame_dt = local_cfg.frame_dt();
+        let shapes: Vec<_> = colliders
+            .iter()
+            .filter(|c| c.enabled && c.shape.is_analytic())
+            .map(|c| (&c.shape, c.pose(f64::from(self.frame), frame_dt)))
+            .collect();
+        let mut mesh = {
+            let mesher = self
+                .mesher
+                .as_mut()
+                .ok_or_else(|| FluidError::InvalidState("mesher missing".into()))?;
+            let obstacles = mesher.empty_obstacles();
+            mesher.extract_with_solids(
+                &particles_buf,
+                live_count,
+                &obstacles,
+                None,
+                &shapes,
+                canonical,
+            )?
+        };
+        self.transform_mesh_to_world(&mut mesh);
+        self.check_dry_witness(&mesh, &domain)?;
         Ok(mesh)
     }
 
@@ -1104,20 +1674,69 @@ impl FluidSession {
         gas.extract_volume_frame(self.frame, threshold)
     }
 
+    fn gas_vdb_frame(
+        &mut self,
+        include_velocity: bool,
+    ) -> FluidResult<(GasVolumeFrame, VdbWriteOptions)> {
+        let mut frame = self.extract_gas_frame(1e-3)?;
+        let identity = self.transform.is_identity();
+        if !identity {
+            for brick in &mut frame.active_bricks {
+                for velocity in &mut brick.velocity {
+                    *velocity = self.transform.dir_local_to_world(*velocity);
+                }
+            }
+        }
+        let opts = VdbWriteOptions {
+            include_velocity,
+            affine_row_vector: (!identity).then(|| {
+                self.transform
+                    .to_vdb_affine_row_vector(frame.domain_min, frame.voxel_size)
+            }),
+        };
+        Ok((frame, opts))
+    }
+
     /// Export the current gas/smoke/fire frame directly as an OpenVDB 224 `.vdb` file
     /// readable natively by Blender 5.3 `Volume` objects.
     pub fn export_vdb(&mut self, path: &Path, include_velocity: bool) -> FluidResult<usize> {
-        let frame = self.extract_gas_frame(1e-3)?;
-        vdb_writer::write_vdb_file(path, &frame, include_velocity)
+        let (frame, opts) = self.gas_vdb_frame(include_velocity)?;
+        vdb_writer::write_vdb_file_with_options(path, &frame, &opts)
     }
 
-    /// Read current liquid particles back to host memory.
-    pub fn read_particles(&self) -> FluidResult<Vec<GpuParticle>> {
+    /// Encode the current gas/smoke/fire frame as OpenVDB 224 bytes.
+    pub fn export_vdb_bytes(&mut self, include_velocity: bool) -> FluidResult<Vec<u8>> {
+        let (frame, opts) = self.gas_vdb_frame(include_velocity)?;
+        vdb_writer::write_vdb_bytes_with_options(&frame, &opts)
+    }
+
+    /// Number of live liquid particles (dense or sparse solver).
+    #[must_use]
+    pub fn particle_count(&self) -> u32 {
+        if let Some(sparse) = &self.sparse_liquid {
+            return u32::try_from(sparse.total_particle_count()).unwrap_or(u32::MAX);
+        }
+        self.liquid
+            .as_ref()
+            .map_or(0, GpuLiquidSolver::particle_count)
+    }
+
+    /// Read current liquid particles in domain-local space.
+    pub fn read_particles_local(&self) -> FluidResult<Vec<GpuParticle>> {
         let domain = self.require_domain()?;
         if !matches!(domain.mode, SolverMode::Liquid | SolverMode::Coupled) {
             return Err(FluidError::InvalidState(
                 "read_particles requires Liquid or Coupled mode".into(),
             ));
+        }
+        if let Some(sparse) = &self.sparse_liquid {
+            let ctx = self
+                .ctx
+                .as_deref()
+                .ok_or_else(|| FluidError::InvalidState("sparse GPU context missing".into()))?;
+            let mut particles = sparse.read_particles(ctx)?;
+            particles.retain(|p| p.c2_flags[3].to_bits() & 1 != 0);
+            return Ok(particles);
         }
         match self.liquid.as_ref() {
             Some(solver) => solver.read_particles(),
@@ -1125,30 +1744,146 @@ impl FluidSession {
         }
     }
 
+    /// Read current liquid particles back to host memory in world space.
+    pub fn read_particles(&self) -> FluidResult<Vec<GpuParticle>> {
+        let mut particles = self.read_particles_local()?;
+        if !self.transform.is_identity() {
+            for p in &mut particles {
+                let pos = self.transform.point_local_to_world([
+                    p.pos_mass[0],
+                    p.pos_mass[1],
+                    p.pos_mass[2],
+                ]);
+                p.pos_mass[..3].copy_from_slice(&pos);
+                let vel =
+                    self.transform
+                        .dir_local_to_world([p.vel_vol[0], p.vel_vol[1], p.vel_vol[2]]);
+                p.vel_vol[..3].copy_from_slice(&vel);
+            }
+        }
+        Ok(particles)
+    }
+
     pub(crate) fn optical_drops(
         &self,
     ) -> FluidResult<(Vec<GpuWhitewater>, crate::sequence::PointFields)> {
-        if let Some(drops) = &self.render_drops {
-            return Ok(drops.clone());
+        let (mut drops, fields) = if let Some(drops) = &self.render_drops {
+            drops.clone()
+        } else {
+            self.liquid
+                .as_ref()
+                .ok_or_else(|| FluidError::InvalidState("missing liquid".into()))?
+                .optical_drops()?
+        };
+        if !self.transform.is_identity() {
+            for drop in &mut drops {
+                let pos = self.transform.point_local_to_world([
+                    drop.pos_life[0],
+                    drop.pos_life[1],
+                    drop.pos_life[2],
+                ]);
+                drop.pos_life[..3].copy_from_slice(&pos);
+                let vel = self.transform.dir_local_to_world([
+                    drop.vel_kind[0],
+                    drop.vel_kind[1],
+                    drop.vel_kind[2],
+                ]);
+                drop.vel_kind[..3].copy_from_slice(&vel);
+            }
         }
-        self.liquid
-            .as_ref()
-            .ok_or_else(|| FluidError::InvalidState("missing liquid".into()))?
-            .optical_drops()
+        Ok((drops, fields))
     }
 
-    /// Read current secondary whitewater (spray/foam/bubble) particles back to host memory.
-    pub fn read_whitewater(&self) -> FluidResult<Vec<GpuWhitewater>> {
+    /// Read current secondary whitewater particles in domain-local space.
+    pub fn read_whitewater_local(&self) -> FluidResult<Vec<GpuWhitewater>> {
         let domain = self.require_domain()?;
         if !matches!(domain.mode, SolverMode::Liquid | SolverMode::Coupled) {
             return Err(FluidError::InvalidState(
                 "read_whitewater requires Liquid or Coupled mode".into(),
             ));
         }
+        if self.sparse_liquid.is_some() {
+            return Ok(Vec::new());
+        }
         match self.liquid.as_ref() {
             Some(solver) => solver.read_whitewater(),
             None => Ok(Vec::new()),
         }
+    }
+
+    /// Read current secondary whitewater (spray/foam/bubble) particles back to host memory.
+    pub fn read_whitewater(&self) -> FluidResult<Vec<GpuWhitewater>> {
+        let mut drops = self.read_whitewater_local()?;
+        if !self.transform.is_identity() {
+            for drop in &mut drops {
+                let pos = self.transform.point_local_to_world([
+                    drop.pos_life[0],
+                    drop.pos_life[1],
+                    drop.pos_life[2],
+                ]);
+                drop.pos_life[..3].copy_from_slice(&pos);
+                let vel = self.transform.dir_local_to_world([
+                    drop.vel_kind[0],
+                    drop.vel_kind[1],
+                    drop.vel_kind[2],
+                ]);
+                drop.vel_kind[..3].copy_from_slice(&vel);
+            }
+        }
+        Ok(drops)
+    }
+
+    /// Capture the current local particle state as a coarse `BNST` snapshot.
+    pub fn capture_nested_snapshot(&self) -> FluidResult<CoarseSnapshot> {
+        let domain = self.require_domain()?.clone();
+        let particles_local = self.read_particles_local()?;
+        Ok(crate::nested::build_from_particles(
+            self.frame,
+            f64::from(self.time_s),
+            domain.frame_dt(),
+            domain.voxel_size(),
+            domain.resolution,
+            domain.domain_min,
+            &self.transform,
+            &particles_local,
+            domain.nested.particles_per_cell,
+        ))
+    }
+
+    /// Feed a coarse parent snapshot into this child's boundary band.
+    pub fn apply_nested_snapshot(&mut self, snap: &CoarseSnapshot) -> FluidResult<NestedFeedStats> {
+        self.ensure_solvers()?;
+        let domain = self.require_domain()?.clone();
+        let coarse = crate::nested::CoarseField::from_snapshot(snap);
+        let mut particles_local = self.read_particles_local()?;
+        let (seeded, stats) = crate::nested::apply_boundary_feed(
+            &coarse,
+            domain.domain_min,
+            domain.resolution,
+            domain.voxel_size(),
+            &self.transform,
+            domain.nested.band_cells,
+            domain.nested.relax_rate,
+            domain.nested.particles_per_cell,
+            &mut particles_local,
+            domain.seed,
+            self.frame,
+            domain.liquid.rest_density,
+        );
+        particles_local.extend(seeded);
+        let cap = domain.liquid.max_particles as usize;
+        if particles_local.len() > cap {
+            particles_local.truncate(cap);
+        }
+        if self.sparse_liquid.is_some() {
+            let ctx = self.require_ctx()?;
+            if let Some(sparse) = self.sparse_liquid.as_mut() {
+                sparse.upload_particles(ctx.as_ref(), &particles_local)?;
+            }
+        } else if let Some(liquid) = self.liquid.as_mut() {
+            liquid.replace_particles(&particles_local)?;
+        }
+        Ok(stats)
     }
 
     /// Reset simulation state (frame=0, time=0, clear cancellation, clear GPU particle & grid buffers).
@@ -1163,6 +1898,9 @@ impl FluidSession {
         self.shallow_water = None;
         self.sw_impact_applied = false;
         self.band_summary = None;
+        self.sparse_liquid = None;
+        self.sparse_window = None;
+        self.last_window_stats = None;
         *self
             .skin_film
             .lock()
@@ -1207,10 +1945,9 @@ fn project_or_filter_births(
     let dom_max = Vec3::from(domain.domain_max) - Vec3::splat(margin);
     batch.retain_mut(|p| {
         let mut pos = Vec3::new(p.pos_mass[0], p.pos_mass[1], p.pos_mass[2]);
-        if colliders
-            .iter()
-            .all(|(shape, pose, clearance)| clearance.clear_at(shape, pose, frame, frame_dt, pos, skin))
-        {
+        if colliders.iter().all(|(shape, pose, clearance)| {
+            clearance.clear_at(shape, pose, frame, frame_dt, pos, skin)
+        }) {
             return true;
         }
         if !push_out {
@@ -1247,10 +1984,9 @@ fn project_or_filter_births(
         if !pos.is_finite() || pos.cmplt(dom_min).any() || pos.cmpgt(dom_max).any() {
             return false;
         }
-        if !colliders
-            .iter()
-            .all(|(shape, pose, clearance)| clearance.clear_at(shape, pose, frame, frame_dt, pos, skin))
-        {
+        if !colliders.iter().all(|(shape, pose, clearance)| {
+            clearance.clear_at(shape, pose, frame, frame_dt, pos, skin)
+        }) {
             return false;
         }
         p.pos_mass[0] = pos.x;

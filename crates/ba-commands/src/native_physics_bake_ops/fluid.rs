@@ -38,6 +38,7 @@ use ba_fluid_gpu::gpu_context::GpuContext;
 use ba_fluid_gpu::precipitation::{RAIN_MANIFEST, RainConfig, RainSequence};
 use ba_fluid_gpu::sequence::{Binding, Layer, MANIFEST, Output, Sequence, Sidecar};
 use ba_fluid_gpu::session::FluidSession;
+use ba_fluid_gpu::transform::DomainTransform;
 use ba_fluid_gpu::{FluidError, LiquidRecipe, MAX_GRID_RES, MIN_GRID_RES};
 use ba_protocol::{CommandError, ErrorCode};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -1271,13 +1272,16 @@ impl MapBatch {
     fn stage_cache(&mut self, source: &Path, dest: &Path) -> std::io::Result<()> {
         for entry in std::fs::read_dir(source)? {
             let entry = entry?;
-            if !entry.file_type()?.is_file() {
+            let path = entry.path();
+            let file_type = entry.file_type()?;
+            let target = dest.join(entry.file_name());
+            if file_type.is_dir() {
+                self.stage_cache(&path, &target)?;
+            } else if file_type.is_file() {
+                self.staged.push((tempfile::TempPath::try_from_path(path)?, target));
+            } else {
                 return Err(std::io::Error::other("expected a regular cache file"));
             }
-            self.staged.push((
-                tempfile::TempPath::try_from_path(entry.path())?,
-                dest.join(entry.file_name()),
-            ));
         }
         Ok(())
     }
@@ -2173,6 +2177,7 @@ fn run_gpu_fluid_bake(
             blend_file: &blend_file,
             host: Some(&*ctx.host),
         },
+        Some(&*ctx.engine),
         gpu_fluid,
     )?;
     let GpuFluidPlan {
@@ -2526,6 +2531,10 @@ fn run_gpu_fluid_bake(
     let mut spray_samples = 0usize;
     let mut peak_bricks = 0u32;
     let mut max_temp_k = 0.0f32;
+    let mut sparse_active_bricks = 0u32;
+    let mut sparse_total_bricks = 0u64;
+    let mut grid_vram_bytes = 0u64;
+    let mut window_shift_events = 0u64;
     let mut surface_frames = 0u32;
     let mut final_surfaces = BTreeMap::new();
     let mut live_counts = BTreeMap::<Layer, u32>::new();
@@ -2573,6 +2582,14 @@ fn run_gpu_fluid_bake(
             step_ms += gas.step_ms;
             peak_bricks = peak_bricks.max(gas.active_bricks);
             max_temp_k = max_temp_k.max(gas.max_temp_k);
+        }
+        if let Some(stats) = session.sparse_stats() {
+            sparse_active_bricks = sparse_active_bricks.max(stats.active_bricks);
+            sparse_total_bricks = sparse_total_bricks.max(stats.total_domain_bricks);
+            grid_vram_bytes = grid_vram_bytes.max(stats.gpu_grid_bytes);
+        }
+        if let Some(window) = session.last_window_stats() {
+            window_shift_events = window_shift_events.max(window.shift_events);
         }
         // Advance the welded film on the solver clock even on skipped frames.
         let wet_cells = uv
@@ -2659,6 +2676,15 @@ fn run_gpu_fluid_bake(
         }
     }
 
+    if let Some(stats) = session.sparse_stats() {
+        sparse_active_bricks = sparse_active_bricks.max(stats.active_bricks);
+        sparse_total_bricks = sparse_total_bricks.max(stats.total_domain_bricks);
+        grid_vram_bytes = grid_vram_bytes.max(stats.gpu_grid_bytes);
+    }
+    grid_vram_bytes = grid_vram_bytes.max(session.grid_vram_bytes());
+    if let Some(window) = session.last_window_stats() {
+        window_shift_events = window_shift_events.max(window.shift_events);
+    }
     let adapter = session.adapter_summary();
     let fallback = adapter.as_ref().and_then(|gpu| {
         domain.surface_fallback(gpu.max_storage_buffer_binding_size, gpu.max_buffer_size)
@@ -2901,6 +2927,14 @@ fn run_gpu_fluid_bake(
     details["optics"] = json!(sequence.optics);
     details["surface_scale"] = json!(surface_scale);
     details["requested_surface_scale"] = json!(requested_scale);
+    if sparse_active_bricks > 0 || sparse_total_bricks > 0 || domain.liquid.sparse.enabled {
+        details["sparse_active_bricks"] = json!(sparse_active_bricks);
+        details["sparse_total_bricks"] = json!(sparse_total_bricks);
+        details["grid_vram_bytes"] = json!(grid_vram_bytes);
+    }
+    if domain.window.enabled || window_shift_events > 0 {
+        details["window_shift_events"] = json!(window_shift_events);
+    }
     if surface_scale < requested_scale
         && let Some(reason) = fallback
         && let Some(warnings) = details["warnings"].as_array_mut()
@@ -3048,7 +3082,11 @@ fn overwrite_flag(map: &Map<String, Value>, gpu_fluid: &Value) -> Result<bool, C
 }
 
 /// Resolve `gpu_fluid` into a fully validated plan (no GPU work).
-fn gpu_fluid_plan(paths: &Paths<'_>, params: &Value) -> Result<GpuFluidPlan, CommandError> {
+fn gpu_fluid_plan(
+    paths: &Paths<'_>,
+    engine: Option<&NativeEngine>,
+    params: &Value,
+) -> Result<GpuFluidPlan, CommandError> {
     let empty = Value::Object(Map::new());
     let params = if params.is_null() { &empty } else { params };
     let Some(map) = params.as_object() else {
@@ -3097,6 +3135,13 @@ fn gpu_fluid_plan(paths: &Paths<'_>, params: &Value) -> Result<GpuFluidPlan, Com
         "auto_material",
         "receivers",
         "overwrite",
+        "domain_origin",
+        "rotation",
+        "domain_rotation",
+        "rotation_quat",
+        "domain_object",
+        "window",
+        "nested",
     ];
     let mut errors = map
         .keys()
@@ -3189,7 +3234,7 @@ fn gpu_fluid_plan(paths: &Paths<'_>, params: &Value) -> Result<GpuFluidPlan, Com
 
     let mut fields: Map<_, _> = map
         .iter()
-        .filter(|(k, v)| LiquidRecipe::is_field(k) && !v.is_null())
+        .filter(|(k, v)| k.as_str() != "sparse" && LiquidRecipe::is_field(k) && !v.is_null())
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     collect(
@@ -3280,8 +3325,41 @@ fn gpu_fluid_plan(paths: &Paths<'_>, params: &Value) -> Result<GpuFluidPlan, Com
     if let Some(value) = collect(option(map, "memory_budget"), &mut errors).flatten() {
         domain.memory_budget = value;
     }
+    let explicit_boundaries = get(map, "boundaries").is_some();
     if let Some(value) = collect(option(map, "boundaries"), &mut errors).flatten() {
         domain.boundaries = value;
+    }
+    domain.transform = transform_settings(map, engine, &mut errors);
+    if let Some(value) = get(map, "sparse") {
+        match value {
+            Value::Bool(enabled) => domain.liquid.sparse.enabled = *enabled,
+            Value::Object(fields) => {
+                domain.liquid.sparse =
+                    checked_patch(domain.liquid.sparse, fields, "sparse", &mut errors);
+            }
+            _ => errors.push("sparse must be a boolean or object".into()),
+        }
+    }
+    if let Some(value) = get(map, "window") {
+        match value {
+            Value::Bool(enabled) => domain.window.enabled = *enabled,
+            Value::Object(fields) => {
+                domain.window = checked_patch(domain.window.clone(), fields, "window", &mut errors);
+            }
+            _ => errors.push("window must be a boolean or object".into()),
+        }
+        if domain.window.enabled && !explicit_boundaries {
+            domain.boundaries = BoundaryMask::open_all();
+        }
+    }
+    if let Some(value) = get(map, "nested") {
+        match value {
+            Value::Bool(enabled) => domain.nested.enabled = *enabled,
+            Value::Object(fields) => {
+                domain.nested = checked_patch(domain.nested.clone(), fields, "nested", &mut errors);
+            }
+            _ => errors.push("nested must be a boolean or object".into()),
+        }
     }
     if let Some(value) = get(map, "emitters") {
         liquid = collect(liquid_emitters(value), &mut errors).unwrap_or_default();
@@ -3388,6 +3466,96 @@ fn option<T: DeserializeOwned>(
             })
         })
         .transpose()
+}
+
+fn transform_settings(
+    map: &Map<String, Value>,
+    engine: Option<&NativeEngine>,
+    errors: &mut Vec<String>,
+) -> DomainTransform {
+    let mut origin = [0.0f32; 3];
+    let mut rotation = [0.0f32, 0.0, 0.0, 1.0];
+    let mut touched = false;
+    if let Some(value) = get(map, "domain_object") {
+        let Some(name) = value.as_str().filter(|name| !name.trim().is_empty()) else {
+            errors.push("domain_object must be a non-empty object name".into());
+            return DomainTransform::identity();
+        };
+        touched = true;
+        let Some(engine) = engine else {
+            errors.push("domain_object requires a scene".into());
+            return DomainTransform::identity();
+        };
+        match engine.find(Kind::Object, name) {
+            Ok(handle) => match scene::world_matrix(engine, handle) {
+                Ok(matrix) => {
+                    let (location, quat_wxyz, _) = super::xform::decompose(matrix);
+                    if location.iter().all(|v| v.is_finite())
+                        && quat_wxyz.iter().all(|v| v.is_finite())
+                    {
+                        origin = [
+                            location[0] as f32,
+                            location[1] as f32,
+                            location[2] as f32,
+                        ];
+                        rotation = [
+                            quat_wxyz[1] as f32,
+                            quat_wxyz[2] as f32,
+                            quat_wxyz[3] as f32,
+                            quat_wxyz[0] as f32,
+                        ];
+                    } else {
+                        errors.push(format!("domain_object '{name}' has a non-finite transform"));
+                        touched = false;
+                    }
+                }
+                Err(error) => {
+                    errors.push(format!("domain_object '{name}': {}", error.message));
+                    touched = false;
+                }
+            },
+            Err(_) => {
+                errors.push(format!("domain_object '{name}' was not found"));
+                touched = false;
+            }
+        }
+    }
+    if let Some(value) = get(map, "domain_origin")
+        && let Some(v) = collect(vec3(value, "domain_origin"), errors)
+    {
+        origin = v;
+        touched = true;
+    }
+    let rotation_euler = match (get(map, "rotation"), get(map, "domain_rotation")) {
+        (Some(a), Some(b)) if a != b => {
+            errors.push("gpu_fluid.rotation conflicts with gpu_fluid.domain_rotation".into());
+            None
+        }
+        (Some(a), _) => collect(vec3(a, "rotation"), errors),
+        (None, Some(b)) => collect(vec3(b, "domain_rotation"), errors),
+        (None, None) => None,
+    };
+    let rotation_quat = get(map, "rotation_quat")
+        .and_then(|value| collect(vec4(value, "rotation_quat"), errors));
+    if rotation_euler.is_some() && rotation_quat.is_some() {
+        errors.push("gpu_fluid.rotation conflicts with gpu_fluid.rotation_quat".into());
+    }
+    let result = if let Some(quat) = rotation_quat.filter(|_| rotation_euler.is_none()) {
+        DomainTransform::from_origin_quat_xyzw(origin, quat)
+    } else if let Some(euler) = rotation_euler {
+        DomainTransform::from_euler_xyz(origin, euler)
+    } else if touched {
+        DomainTransform::from_origin_quat_xyzw(origin, rotation)
+    } else {
+        Ok(DomainTransform::identity())
+    };
+    match result {
+        Ok(transform) => transform,
+        Err(error) => {
+            errors.push(format!("domain transform: {error}"));
+            DomainTransform::identity()
+        }
+    }
 }
 
 fn output_name(map: &Map<String, Value>, key: &str) -> Result<String, CommandError> {
@@ -3946,6 +4114,28 @@ fn vec3(value: &Value, key: &str) -> Result<[f32; 3], CommandError> {
     }
 }
 
+fn vec4(value: &Value, key: &str) -> Result<[f32; 4], CommandError> {
+    let items = as_array(value, key)?;
+    if items.len() != 4 {
+        return Err(validation(
+            format!("'{key}' must hold exactly 4 numbers, got {}", items.len()),
+            format!("Pass {key}: [x, y, z, w] as a unit quaternion."),
+        ));
+    }
+    let mut out = [0.0f32; 4];
+    let mut errors = vec![];
+    for (axis, item) in items.iter().enumerate() {
+        if let Some(v) = collect(number(item, &format!("{key}[{axis}]")), &mut errors) {
+            out[axis] = v;
+        }
+    }
+    if errors.is_empty() {
+        Ok(out)
+    } else {
+        Err(config_errors(errors))
+    }
+}
+
 fn resolution(value: &Value) -> Result<[u32; 3], CommandError> {
     let items = as_array(value, "resolution")?;
     if items.len() != 3 {
@@ -4414,7 +4604,7 @@ mod tests {
     }
 
     fn plan(params: Value) -> Result<GpuFluidPlan, CommandError> {
-        gpu_fluid_plan(&document(""), &params)
+        gpu_fluid_plan(&document(""), None, &params)
     }
 
     fn validation_error(params: Value) -> CommandError {
@@ -4707,7 +4897,7 @@ mod tests {
     #[test]
     fn blend_relative_cache_directories_are_expanded() {
         let request = json!({"mode": "gas", "vdb_dir": "//fluid_cache"});
-        let plan = gpu_fluid_plan(&document("/tmp/hero.blend"), &request).unwrap();
+        let plan = gpu_fluid_plan(&document("/tmp/hero.blend"), None, &request).unwrap();
         assert_eq!(plan.vdb_dir.as_deref(), Some(Path::new("/tmp/fluid_cache")));
         assert!(plan.bfluid_dir.is_none());
         let unsaved = validation_error(request.clone());
@@ -4721,10 +4911,11 @@ mod tests {
             blend_file: "",
             host: Some(&host),
         };
-        let plan = gpu_fluid_plan(&rooted, &json!({"mode": "gas", "vdb_dir": "run/vdb"})).unwrap();
+        let plan =
+            gpu_fluid_plan(&rooted, None, &json!({"mode": "gas", "vdb_dir": "run/vdb"})).unwrap();
         let expected = host.resolve(Path::new("run/vdb"), true).unwrap();
         assert_eq!(plan.vdb_dir, Some(expected));
-        let error = gpu_fluid_plan(&rooted, &json!({"sequence_dir": "../elsewhere"}))
+        let error = gpu_fluid_plan(&rooted, None, &json!({"sequence_dir": "../elsewhere"}))
             .err()
             .expect("a directory outside the root is refused");
         assert_eq!(error.code, ErrorCode::ValidationError);
@@ -4756,6 +4947,31 @@ mod tests {
         ] {
             validation_error(params);
         }
+    }
+
+    #[test]
+    fn oriented_domain_and_advanced_features_are_parsed() {
+        let parsed = plan(json!({
+            "domain_origin": [1.0, 2.0, 3.0],
+            "rotation": [0.0, 0.0, 0.0],
+            "sparse": {"enabled": true, "ghost_bricks": 2},
+            "window": {
+                "enabled": true,
+                "keyframes": [{"frame": 0, "center": [0.0, 0.0, 1.0]}],
+                "sponge_cells": 3,
+            },
+            "nested": {"enabled": true, "band_cells": 2, "relax_rate": 0.5},
+        }))
+        .unwrap();
+        assert_eq!(parsed.domain.transform.origin, [1.0, 2.0, 3.0]);
+        assert!(parsed.domain.liquid.sparse.enabled);
+        assert_eq!(parsed.domain.liquid.sparse.ghost_bricks, 2);
+        assert!(parsed.domain.window.enabled);
+        assert_eq!(parsed.domain.window.sponge_cells, 3);
+        assert_eq!(parsed.domain.boundaries, BoundaryMask::open_all());
+        assert!(parsed.domain.nested.enabled);
+        assert_eq!(parsed.domain.nested.band_cells, 2);
+        validation_error(json!({"rotation_quat": [0.0, 0.0, 0.0, 2.0]}));
     }
 
     #[test]
