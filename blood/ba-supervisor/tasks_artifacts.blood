@@ -1,0 +1,791 @@
+namespace ba_supervisor
+
+// Opt-in reuse of declared file derivatives in the task log. A hit needs the same
+// name, build, producer recipe (settings, engine/device) and the bytes of each named
+// input. Plain puts still just publish a path. No stat-based cache hits.
+
+pub const TSKA_LIMIT: u64 = 536870912
+pub const TSKA_MAX_BLOBS: u64 = 256
+
+pub struct Producer {
+    pub content: str
+    pub gpu: str
+    pub fence: str
+    pub scene: Option<str>
+}
+
+pub struct TskaIdentity {
+    pub len: u64
+    pub volume: u64
+    pub id_lo: u64
+    pub id_hi: u64
+    pub change_sec: i64
+    pub change_nsec: i64
+}
+
+pub enum TskaPlan {
+    Miss(str),
+    Ready(TskaPrepared),
+}
+
+pub struct TskaPrepared {
+    pub hit: bool
+    pub entry: CacheEntry
+    pub inputs: Vec<(str, u64)>
+    pub observed: Vec<(str, TskaIdentity)>
+    pub source_task: Option<u64>
+    pub blob: Option<str>
+    pub staged: str
+    pub destination: str
+}
+
+pub struct TskaRestored {
+    pub path: str
+    pub identity: TskaIdentity
+}
+
+priv fn tska_blake3_hex(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    std.enc.hex_str(std.hash.blake3(bytes.view_of()))
+}
+
+priv fn tska_hash_value(v: std.json.Value) -> str {
+    tska_blake3_hex(tsk_encode_sorted(v))
+}
+
+priv fn tska_jbytes_hex(n: u64, width: u64, mut s: str) {
+    // Little-endian bytes appended as decimal JSON numbers.
+    let first = true
+    for i in 0..width {
+        let b = ((n >> (i * 8)) & 0xff)
+        if !first { s.push(",") }
+        s.push_u64(b)
+        first = false
+    }
+}
+
+priv fn tska_identity_json(id: TskaIdentity) -> str {
+    let idbytes = ""
+    tska_jbytes_hex(id.id_lo, 8, mut idbytes)
+    idbytes.push(",")
+    tska_jbytes_hex(id.id_hi, 8, mut idbytes)
+    "{\"len\":${id.len},\"volume\":${id.volume},\"id\":[${idbytes}],\"change\":[${id.change_sec},${id.change_nsec}]}"
+}
+
+priv fn tska_observed_json(observed: Vec<(str, TskaIdentity)>) -> str {
+    let out = "["
+    let first = true
+    for pair in observed {
+        if !first { out.push(",") }
+        out.push("[")
+        out.push(tsk_jstr(pair.0))
+        out.push(",")
+        out.push(tska_identity_json(pair.1))
+        out.push("]")
+        first = false
+    }
+    out.push("]")
+    out
+}
+
+priv fn tska_inputs_json(inputs: Vec<(str, u64)>) -> str {
+    let out = "["
+    let first = true
+    for pair in inputs {
+        if !first { out.push(",") }
+        out.push("[")
+        out.push(tsk_jstr(pair.0))
+        out.push(",")
+        out.push("${pair.1}")
+        out.push("]")
+        first = false
+    }
+    out.push("]")
+    out
+}
+
+priv fn tska_identity_of_stat(st: std.sys.Stat) -> TskaIdentity {
+    let ns = st.changed.ns
+    let sec = ns / 1_000_000_000
+    let nsec = ns % 1_000_000_000
+    TskaIdentity {
+        len: st.len,
+        volume: st.dev,
+        id_lo: st.inode,
+        id_hi: st.inode_hi,
+        change_sec: sec,
+        change_nsec: nsec,
+    }
+}
+
+priv fn tska_identity_eq(a: TskaIdentity, b: TskaIdentity) -> bool {
+    a.len == b.len && a.volume == b.volume && a.id_lo == b.id_lo && a.id_hi == b.id_hi && a.change_sec == b.change_sec && a.change_nsec == b.change_nsec
+}
+
+priv fn tska_still_current(path: str, old: TskaIdentity) -> bool needs { std.sys.Fs } {
+    let lst = try { std.sys.Fs.lstat(path.clone())? } catch { _ => return false }
+    if !(lst.kind is .File) {
+        return false
+    }
+    let fd = try { std.sys.Fs.open(path.clone(), .Read)? } catch { _ => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat(path.clone())? } catch { _ => return false }
+    tska_identity_eq(tska_identity_of_stat(st), old)
+}
+
+priv fn tska_all_current(observed: Vec<(str, TskaIdentity)>) -> bool needs { std.sys.Fs } {
+    for pair in observed {
+        if !tska_still_current(pair.0.clone(), pair.1) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tska_file_hash(path: str, mut observed: Vec<(str, TskaIdentity)>) -> str needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    let lmeta = try { std.sys.Fs.lstat(path.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot inspect", path.clone(), kind) }
+    if !(lmeta.kind is .File) {
+        fail tsk_invalid("artifact cache needs a regular file: ${path}")
+    }
+    let fd = try { std.sys.Fs.open(path.clone(), .Read)? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot open", path.clone(), kind) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat(path.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot inspect", path.clone(), kind) }
+    observed.push((path.clone(), tska_identity_of_stat(st)))
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let h = std.hash.Blake3.new()
+    loop {
+        buf.clear()
+        let n = try { std.sys.Fs.read_some(fd, mut buf)? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot hash", path.clone(), kind) }
+        if n == 0 {
+            break
+        }
+        h.update(buf.view_of())
+    }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn tska_resolve_abs(raw: str) -> str needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    if std.path.is_abs_in(std.path.host_flavor(), raw) {
+        return raw.clone()
+    }
+    let cwd = try { std.path.resolve(".")? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot resolve", raw.clone(), kind) }
+    std.path.join(cwd, raw)
+}
+
+priv fn tska_norm_abs(raw: str) -> str {
+    if std.os.windows() {
+        return std.path.normalize_in(std.path.host_flavor(), raw)
+    }
+    let out = ""
+    let parts = std.text.split(raw.clone(), "/")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part == "." || part.is_empty() {
+            continue
+        }
+        if out.is_empty() {
+            out.push("/")
+            out.push(part)
+        } else {
+            out.push("/")
+            out.push(part)
+        }
+    }
+    if out.is_empty() {
+        return "/"
+    }
+    if raw.ends_with("/") && !out.ends_with("/") {
+        out.push("/")
+    }
+    out
+}
+
+priv fn tska_absolute(raw: str) -> str needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    if std.path.is_abs_in(std.path.host_flavor(), raw) {
+        return tska_norm_abs(raw)
+    }
+    let cwd = try { std.path.resolve(".")? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot resolve", raw.clone(), kind) }
+    let joined = std.path.join(cwd, raw)
+    tska_norm_abs(joined)
+}
+
+priv fn tska_copy_bytes(xs: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity(xs.len())
+    for b in xs {
+        out.push(b)
+    }
+    out
+}
+
+priv fn tska_bytes_less(a: Vec<u8>, b: Vec<u8>) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] < b[i] {
+            return true
+        }
+        if a[i] > b[i] {
+            return false
+        }
+    }
+    a.len() < b.len()
+}
+
+priv fn tska_bytes_json(bytes: Vec<u8>) -> str {
+    let out = "["
+    for i in 0..bytes.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("${bytes[i]}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn tska_env_hash(mut paths: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } fails { ba_protocol.CommandError } {
+    let config = ba_protocol.BaConfig.config_path()
+    let exists = try { std.sys.Fs.exists(config.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot inspect", config.clone(), kind) }
+    if exists {
+        let abs = tska_absolute(config.clone())?
+        paths.push(abs)
+    }
+    let entries = Vec.new<(Vec<u8>, Vec<u8>)>()
+    for e in std.sys.Env.vars_bytes() {
+        let kb = e.key.view_of()
+        let k = try { std.text.from_utf8_slice(kb)? } catch { std.Malformed { .. } => continue }
+        let selected = k.starts_with("OCIO") || k.starts_with("BAKU_") || k == "CUDA_VISIBLE_DEVICES" || k == "HIP_VISIBLE_DEVICES" || k == "ROCR_VISIBLE_DEVICES" || k == "BLENDER_SYSTEM_RESOURCES"
+        let excluded = k == "BAKU_TOKEN" || k == "BAKU_SOCKET" || k == "BAKU_SESSION"
+        if !selected || excluded {
+            continue
+        }
+        let vb = e.value.view_of()
+        if k == "OCIO" && vb.len() > 0 {
+            let val = try { std.text.from_utf8_slice(vb)? } catch { std.Malformed { .. } => "" }
+            if val.len() > 0 {
+                let abs = tska_absolute(val)?
+                paths.push(abs)
+            }
+        }
+        entries.push((tska_copy_bytes(kb), tska_copy_bytes(vb)))
+    }
+    entries.sort_by { a, b => if tska_bytes_less(a.0.clone(), b.0.clone()) { std.Ordering.Less } else if tska_bytes_less(b.0.clone(), a.0.clone()) { std.Ordering.Greater } else { std.Ordering.Equal } }
+    // BTreeMap keeps the last duplicate key.
+    let dedup: Vec<(Vec<u8>, Vec<u8>)> = Vec.new<(Vec<u8>, Vec<u8>)>()
+    for pair in entries {
+        if dedup.len() > 0 && dedup[dedup.len() - 1].0 == pair.0 {
+            dedup[dedup.len() - 1].1 = pair.1.clone()
+        } else {
+            dedup.push(pair.clone())
+        }
+    }
+    let out = "["
+    for i in 0..dedup.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("[")
+        out.push(tska_bytes_json(dedup[i].0.clone()))
+        out.push(",")
+        out.push(tska_bytes_json(dedup[i].1.clone()))
+        out.push("]")
+    }
+    out.push("]")
+    tska_blake3_hex(out)
+}
+
+priv fn tska_arch() -> str needs { std.sys.Env } {
+    match std.os.host_arch() {
+        .Some(.X86_64) => "x86_64",
+        .Some(.Aarch64) => "aarch64",
+        .None => "x86_64",
+    }
+}
+
+priv fn tska_os_name() -> str {
+    match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "macos",
+        .Windows => "windows",
+        _ => "unknown",
+    }
+}
+
+priv fn tska_capture_impl(context: std.json.Value, gpu: std.json.Value, generation: u64, paths: Vec<str>) -> Producer needs { std.sys.Fs, std.sys.Env } fails { ba_protocol.CommandError } {
+    let observed = Vec.new<(str, TskaIdentity)>()
+    let all_paths = paths.clone()
+    let env_hash = tska_env_hash(mut all_paths)?
+    let paths_sorted = all_paths.clone()
+    paths_sorted.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+    let paths_dedup = Vec.new<str>()
+    for p in paths_sorted {
+        if paths_dedup.len() == 0 || paths_dedup[paths_dedup.len() - 1] != p {
+            paths_dedup.push(p.clone())
+        }
+    }
+    let files = Vec.new<(str, str)>()
+    for p in paths_dedup {
+        if !std.path.is_abs_in(std.path.host_flavor(), p.clone()) {
+            fail tsk_invalid("Cannot resolve an external dependency; use a plain put")
+        }
+        let canon = try { std.path.resolve(p.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot resolve", p.clone(), kind) }
+        let digest = tska_file_hash(canon.clone(), mut observed)?
+        files.push((canon, digest))
+    }
+    if !tska_all_current(observed.clone()) {
+        fail tsk_invalid("An external dependency changed while hashing")
+    }
+    let files_json = "["
+    for i in 0..files.len() {
+        if i > 0 { files_json.push(",") }
+        files_json.push("[")
+        files_json.push(tsk_jstr(files[i].0.clone()))
+        files_json.push(",")
+        files_json.push(tsk_jstr(files[i].1.clone()))
+        files_json.push("]")
+    }
+    files_json.push("]")
+    let content_json = "[${tsk_encode_sorted(context.clone())},${tsk_jstr(env_hash)},${files_json}]"
+    let content = tska_blake3_hex(content_json)
+    let gpu_hash = tska_hash_value(gpu)
+    let fence_json = "[${generation},${tska_observed_json(observed)}]"
+    let fence = tska_blake3_hex(fence_json)
+    Producer { content, gpu: gpu_hash, fence, scene: .None }
+}
+
+pub fn tska_capture(context: std.json.Value, gpu: std.json.Value, generation: u64, paths: Vec<str>) -> Result<Producer, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
+    try tska_capture_impl(context, gpu, generation, paths)
+}
+
+pub fn Producer.capture(context: std.json.Value, gpu: std.json.Value, generation: u64, paths: Vec<str>) -> Result<Producer, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
+    try tska_capture_impl(context, gpu, generation, paths)
+}
+
+pub fn tska_producer_to_capture_value(p: Producer) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("content", tsk_js(p.content)))
+    pairs.push(("gpu", tsk_js(p.gpu)))
+    pairs.push(("fence", tsk_js(p.fence)))
+    tsk_jobj(pairs)
+}
+
+pub fn Producer.from_info(info: std.json.Value) -> Result<Producer, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
+    try tska_from_info_impl(info)
+}
+
+priv fn tska_from_info_impl(info: std.json.Value) -> Producer needs { std.sys.Fs, std.sys.Env } fails { ba_protocol.CommandError } {
+    let prod = match tsk_vget(info.clone(), "producer") {
+        .Some(x) => match x {
+            .Object { .. } => x,
+            _ => fail tsk_invalid("The running daemon cannot verify recipes; restart it before using recipe"),
+        },
+        .None => fail tsk_invalid("The running daemon cannot verify recipes; restart it before using recipe"),
+    }
+    let p_content = match tsk_vstr(prod.clone(), "content") {
+        .Some(s) => s,
+        .None => fail tsk_invalid("The running daemon cannot verify recipes; restart it before using recipe"),
+    }
+    let p_gpu = match tsk_vstr(prod.clone(), "gpu") {
+        .Some(s) => s,
+        .None => fail tsk_invalid("The running daemon cannot verify recipes; restart it before using recipe"),
+    }
+    let p_fence = match tsk_vstr(prod.clone(), "fence") {
+        .Some(s) => s,
+        .None => fail tsk_invalid("The running daemon cannot verify recipes; restart it before using recipe"),
+    }
+    let session = match tsk_vstr(info.clone(), "session_id") {
+        .Some(s) => if s.len() > 0 { s } else { fail tsk_invalid("The producer must identify its running session") },
+        .None => fail tsk_invalid("The producer must identify its running session"),
+    }
+    let host = tska_capture_impl(std.json.Value.Null, std.json.Value.Null, 0, Vec.new<str>())?
+    let content = tska_blake3_hex("[${tsk_jstr(p_content)},${tsk_jstr(host.content)}]")
+    let fence = tska_blake3_hex("[${tsk_jstr(session)},${tsk_jstr(p_fence)},${tsk_jstr(host.fence)}]")
+    let scene: Option<str> = match tsk_vget(info.clone(), "filepath") {
+        .Some(x) => match x {
+            .Str { value } => try { Option.Some(std.path.resolve(value.clone())?) } catch { _ => Option.None },
+            _ => .None,
+        },
+        .None => .None,
+    }
+    Producer { content, gpu: p_gpu, fence, scene }
+}
+
+pub fn tska_is_producer_json(v: std.json.Value) -> bool {
+    if !v.is_object() {
+        return false
+    }
+    tsk_vstr(v.clone(), "content").is_some() && tsk_vstr(v.clone(), "gpu").is_some() && tsk_vstr(v.clone(), "fence").is_some()
+}
+
+priv fn tska_key(state: State, name: str, inputs: Vec<(str, u64)>, producer: Producer, recipe: str, mut observed: Vec<(str, TskaIdentity)>) -> (str, str) needs { std.sys.Fs, std.sys.Env } fails { ba_protocol.CommandError } {
+    let content = Vec.new<(str, str)>()
+    for iidx in 0..inputs.len() {
+        let iname = inputs[iidx].0.clone()
+        let version = inputs[iidx].1
+        let art = match tsk_state_latest(state.clone(), iname.clone()) {
+            .Some(a) => a,
+            .None => fail tsk_internal("validated input missing"),
+        }
+        if tsk_state_stale(state.clone(), iname.clone(), version) || tsk_state_cancelled(state.clone(), art.task) {
+            fail tsk_invalid("input '${iname}' is stale or cancelled; publish it again")
+        }
+        let p = art.path.clone()
+        let ext = std.path.extension_view_in(std.path.host_flavor(), p.clone())
+        let is_blend = match ext {
+            .Some(e) => std.text.eq_ignore_ascii_case(e.clone(), "blend"),
+            .None => false,
+        }
+        if is_blend {
+            let own = match producer.scene {
+                .Some(sc) => {
+                    let resolved: Option<str> = try { Option.Some(std.path.resolve(p.clone())?) } catch { _ => Option.None }
+                    match resolved {
+                        .Some(actual) => actual == sc,
+                        .None => false,
+                    }
+                },
+                .None => false,
+            }
+            if !own {
+                fail tsk_invalid("A .blend input must be the producer session's own scene; open it first")
+            }
+        }
+        let digest = tska_file_hash(p.clone(), mut observed)?
+        match art.cache {
+            .Some(c) => {
+                if c.digest != digest {
+                    fail tsk_invalid("input '${iname}' changed on disk; publish it again")
+                }
+            },
+            .None => {},
+        }
+        content.push((iname, digest))
+    }
+    let content_json = "["
+    for i in 0..content.len() {
+        if i > 0 { content_json.push(",") }
+        content_json.push("[${tsk_jstr(content[i].0.clone())},${tsk_jstr(content[i].1.clone())}]")
+    }
+    content_json.push("]")
+    let base_json = "[${tsk_jstr(tska_os_name())},${tsk_jstr(tska_arch())},${tsk_jstr(name)},${tsk_jstr(producer.content)},${tsk_jstr(recipe)},${content_json}]"
+    let base = tska_blake3_hex(base_json)
+    let reuse = tska_blake3_hex("[${tsk_jstr(base)},${tsk_jstr(producer.gpu)}]")
+    (reuse, base)
+}
+
+priv fn tska_lookup(state: State, name: str, key: str) -> Option<Artifact> {
+    let idx = state.artifacts.len()
+    while idx > 0 {
+        idx -= 1
+        let rec = state.artifacts[idx].clone()
+        if rec.name == name && !tsk_state_cancelled(state.clone(), rec.art.task) {
+            match rec.art.cache {
+                .Some(c) => {
+                    if c.key == key {
+                        return .Some(rec.art.clone())
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    .None
+}
+
+priv fn tska_lower_digest(hex: str) -> str fails { ba_protocol.CommandError } {
+    if hex.len() != 64 {
+        fail tsk_invalid("bad artifact digest")
+    }
+    let out = ""
+    for i in 0..hex.len() {
+        let b = hex.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            fail tsk_invalid("bad artifact digest")
+        }
+        let lower = std.text.ascii_lower(b)
+        out.push_byte(lower)
+    }
+    out
+}
+
+priv fn tska_stage_tmp_core(source: str, temp_path: str, mode: u32, is_record: bool, mut observed: Vec<(str, TskaIdentity)>) -> (u64, str) needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    if is_record {
+        let lmeta = try { std.sys.Fs.lstat(source.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot inspect", source.clone(), kind) }
+        if !(lmeta.kind is .File) {
+            fail tsk_invalid("artifact cache needs a regular file: ${source}")
+        }
+    }
+    let src = try { std.sys.Fs.open(source.clone(), .Read)? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error(if is_record { "cannot open" } else { "cannot read" }, source.clone(), kind) }
+    defer std.sys.Fs.close_quiet(move src)
+    if is_record {
+        let st = try { std.sys.Fs.stat(source.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot inspect", source.clone(), kind) }
+        observed.push((source.clone(), tska_identity_of_stat(st)))
+    }
+    let out = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp_path.clone()), .ReadWriteCreateNew, mode)? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot stage in", source.clone(), kind) }
+    defer std.sys.Fs.close_quiet(move out)
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let h = std.hash.Blake3.new()
+    let size: u64 = 0
+    loop {
+        buf.clear()
+        let n = try { std.sys.Fs.read_some(src, mut buf)? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot read", source.clone(), kind) }
+        if n == 0 {
+            break
+        }
+        size += n
+        if size > TSKA_LIMIT {
+            fail tsk_invalid("cache limit is 512 MiB; omit recipe to publish larger files")
+        }
+        h.update(buf.view_of())
+        try { std.sys.Fs.write_all(out, buf.view_of())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot stage", source.clone(), kind) }
+    }
+    try { std.sys.Fs.sync(out, .Stable)? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot sync", source.clone(), kind) }
+    (size, std.enc.hex_32(h.finish()))
+}
+
+priv fn tska_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+}
+
+priv fn tska_stage_tmp(source: str, parent: str, mode: u32, is_record: bool, mut observed: Vec<(str, TskaIdentity)>) -> (str, str, u64) needs { std.sys.Fs, std.sys.Random } fails { ba_protocol.CommandError } {
+    let rnd = try { std.sys.Random.bytes(16)? } catch { std.os.Errno { .. } => fail tsk_internal("cannot stage in ${parent}: random unavailable") }
+    let hex = std.enc.hex_str(rnd.view_of())
+    let temp_path = std.path.join(parent.clone(), ".tmp-${hex}")
+    let res = try { tska_stage_tmp_core(source.clone(), temp_path.clone(), mode, is_record, mut observed)? }
+    let (size, digest) = match res {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            tska_remove_quiet(temp_path.clone())
+            fail e
+        },
+    }
+    (temp_path, digest, size)
+}
+
+pub fn tska_prepare(store_dir: str, name: str, path: str, from: Vec<str>, producer: Producer, recipe: str, record: Option<str>) -> Result<TskaPlan, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    try tska_prepare_impl(store_dir, name, path, from, producer, recipe, record)
+}
+
+priv fn tska_prepare_impl(store_dir: str, name: str, path: str, from: Vec<str>, producer: Producer, recipe: str, record: Option<str>) -> TskaPlan needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { ba_protocol.CommandError } {
+    if from.is_empty() {
+        fail tsk_invalid("recipe needs at least one named input in from")
+    }
+    let hit = record.is_none()
+    let dir = std.path.join(store_dir, "artifacts")
+    let (state, _evs) = tsk_read_state(store_dir)?
+    let inputs = tsk_state_inputs(state.clone(), from.clone())?
+    let observed = Vec.new<(str, TskaIdentity)>()
+    let key_base = tska_key(state.clone(), name.clone(), inputs.clone(), producer.clone(), recipe, mut observed)?
+    let key = key_base.0
+    let base = key_base.1
+    let inputs_json = tska_inputs_json(inputs.clone())
+    let observed_json = tska_observed_json(observed.clone())
+    let ticket = tska_blake3_hex("[${tsk_jstr(base.clone())},${tsk_jstr(producer.fence.clone())},${inputs_json},${observed_json}]")
+    match record {
+        .Some(expected) => {
+            if expected != ticket {
+                fail tsk_invalid("recipe or inputs changed; check for reuse again")
+            }
+        },
+        .None => {},
+    }
+    let source_task: Option<u64> = .None
+    let source = path.clone()
+    let expected: Option<str> = .None
+    if hit {
+        let exists = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot inspect", path.clone(), kind) }
+        if exists {
+            fail tsk_invalid("reuse never overwrites ${path}")
+        }
+        let art = match tska_lookup(state.clone(), name.clone(), key.clone()) {
+            .Some(a) => a,
+            .None => return TskaPlan.Miss(ticket),
+        }
+        source_task = art.task
+        let entry = match art.cache {
+            .Some(c) => c,
+            .None => fail tsk_internal("matched artifact without cache"),
+        }
+        let digest = tska_lower_digest(entry.digest.clone())?
+        let object = std.path.join(dir.clone(), digest.clone())
+        let blob_exists = try { std.sys.Fs.exists(object.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot read", object.clone(), kind) }
+        if !blob_exists {
+            return TskaPlan.Miss(ticket)
+        }
+        source = object
+        expected = .Some(digest)
+    } else {
+        try { std.sys.Fs.make_dir_all(dir.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot create", dir.clone(), kind) }
+    }
+    let parent = if hit {
+        match std.path.parent_view_in(std.path.host_flavor(), path.clone()) {
+            .Some(p) => p.to_owned(),
+            .None => fail tsk_invalid("reuse needs a file path"),
+        }
+    } else {
+        dir.clone()
+    }
+    let mode: u32 = if hit { 0o666 } else { 0o600 }
+    let obs_for_stage = observed.clone()
+    let (temp_path, digest, _size) = tska_stage_tmp(source.clone(), parent, mode, !hit, mut obs_for_stage)?
+    if hit {
+        match expected {
+            .Some(exp) => {
+                if digest != exp {
+                    tska_remove_quiet(temp_path.clone())
+                    return TskaPlan.Miss(ticket)
+                }
+            },
+            .None => {},
+        }
+    }
+    let normalized = match expected {
+        .Some(exp) => exp,
+        .None => digest,
+    }
+    let entry = CacheEntry { key: key.clone(), digest: normalized.clone() }
+    let destination = if hit { path.clone() } else { std.path.join(dir.clone(), normalized.clone()) }
+    let blob: Option<str> = if hit { .Some(source) } else { .None }
+    TskaPlan.Ready(TskaPrepared {
+        hit,
+        entry,
+        inputs,
+        observed,
+        source_task,
+        blob,
+        staged: temp_path,
+        destination,
+    })
+}
+
+priv fn tska_sync_parent(path: str) needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    let parent = match std.path.parent_view_in(std.path.host_flavor(), path.clone()) {
+        .Some(p) => p.to_owned(),
+        .None => fail tsk_invalid("a file path has no folder"),
+    }
+    tsk_sync_dir(parent)?
+}
+
+priv fn tska_touch(blob: str) needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    let fd = try { std.sys.Fs.open(blob.clone(), .WriteOnly)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        std.sys.IoError { kind, .. } => fail tsk_io_error("cannot mark as used", blob.clone(), kind),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.set_times(blob.clone(), .Omit, .Now)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => {},
+        std.sys.IoError { kind, .. } => fail tsk_io_error("cannot mark as used", blob.clone(), kind),
+    }
+}
+
+priv fn tska_prune(dir: str, published: str, limit: u64, max: u64) needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    let entries = try { std.sys.Fs.list(dir.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot prune", published.clone(), kind) }
+    let blobs = Vec.new<(bool, i64, str, u64)>()
+    for e in entries {
+        if e.name.len() != 64 {
+            continue
+        }
+        let valid = true
+        for i in 0..e.name.len() {
+            let b = e.name.byte(i)
+            let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+            if !ok { valid = false }
+        }
+        if !valid || !(e.kind is .File) {
+            continue
+        }
+        let p = std.path.join(dir.clone(), e.name.clone())
+        let st = try { std.sys.Fs.stat(p.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot prune", published.clone(), kind) }
+        blobs.push((p == published, st.modified.ns, p, st.len))
+    }
+    blobs.sort_by { a, b => {
+        if a.0 != b.0 { if a.0 { std.Ordering.Greater } else { std.Ordering.Less } }
+        else if a.1 != b.1 { if a.1 < b.1 { std.Ordering.Less } else { std.Ordering.Greater } }
+        else { let c = std.text.cmp(a.2.clone(), b.2.clone()); if c is std.Ordering.Equal { if a.3 < b.3 { std.Ordering.Less } else if a.3 > b.3 { std.Ordering.Greater } else { std.Ordering.Equal } } else { c } }
+    } }
+    let bytes: u64 = 0
+    let kept: u64 = 0
+    let idx = blobs.len()
+    while idx > 0 {
+        idx -= 1
+        let b = blobs[idx].clone()
+        bytes += b.3
+        if bytes > limit || kept >= max {
+            try { std.sys.Fs.remove(b.2.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot prune", published.clone(), kind) }
+        }
+        kept += 1
+    }
+}
+
+pub fn tska_prepared_publish(plan: TskaPrepared, name: str, state: State, inputs: Vec<(str, u64)>, task: Option<u64>) -> Result<(CacheEntry, Option<TskaRestored>), ba_protocol.CommandError> needs { std.sys.Fs } {
+    try tska_publish_impl(plan, name, state, inputs, task)
+}
+
+priv fn tska_publish_impl(plan: TskaPrepared, name: str, state: State, inputs: Vec<(str, u64)>, task: Option<u64>) -> (CacheEntry, Option<TskaRestored>) needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    if !tska_all_current(plan.observed.clone()) || plan.inputs != inputs || tsk_state_cancelled(state.clone(), task) || tsk_state_cancelled(state.clone(), plan.source_task) {
+        fail tsk_invalid("artifact inputs changed or task cancelled; check status before publishing")
+    }
+    for inp in inputs {
+        if tsk_state_stale(state.clone(), inp.0.clone(), inp.1) || tsk_state_cancelled(state.clone(), match tsk_state_latest(state.clone(), inp.0.clone()) { .Some(a) => a.task, .None => .None }) {
+            fail tsk_invalid("artifact inputs changed or task cancelled; check status before publishing")
+        }
+    }
+    if !plan.hit {
+        try { std.sys.Fs.rename(plan.staged.clone(), plan.destination.clone())? } catch {
+            std.sys.IoError { kind, .. } => {
+                tska_remove_quiet(plan.staged.clone())
+                fail tsk_io_error("cannot cache", plan.destination.clone(), kind)
+            },
+        }
+        tska_sync_parent(plan.destination.clone())?
+        let dir = match std.path.parent_view_in(std.path.host_flavor(), plan.destination.clone()) { .Some(p) => p.to_owned(), .None => fail tsk_internal("store has no parent") }
+        tska_prune(dir, plan.destination.clone(), TSKA_LIMIT, TSKA_MAX_BLOBS)?
+        return (plan.entry.clone(), .None)
+    }
+    let current: Option<CacheEntry> = match tska_lookup(state.clone(), name.clone(), plan.entry.key.clone()) {
+        .Some(a) => a.cache,
+        .None => Option.None,
+    }
+    let same = match current {
+        .Some(c) => c.key == plan.entry.key && c.digest == plan.entry.digest,
+        .None => false,
+    }
+    if !same {
+        tska_remove_quiet(plan.staged.clone())
+        fail tsk_invalid("a newer output was recorded for this recipe; check for reuse again")
+    }
+    match plan.blob {
+        .Some(blob) => tska_touch(blob)?,
+        .None => {},
+    }
+    try { std.sys.Fs.link_os(std.path.OsPath.from_str(plan.staged.clone()), std.path.OsPath.from_str(plan.destination.clone()))? } catch {
+        std.sys.IoError { kind, .. } => {
+            tska_remove_quiet(plan.staged.clone())
+            fail tsk_io_error("cannot restore", plan.destination.clone(), kind)
+        },
+    }
+    tska_remove_quiet(plan.staged.clone())
+    let st = try { std.sys.Fs.stat(plan.destination.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot inspect", plan.destination.clone(), kind) }
+    let restored = TskaRestored { path: plan.destination.clone(), identity: tska_identity_of_stat(st) }
+    let synced = try { tska_sync_parent(plan.destination.clone())? }
+    match synced {
+        .Ok(_) => {},
+        .Err(e) => {
+            match tska_restored_undo(restored.clone()) {
+                .Ok(_) => fail e,
+                .Err(undo) => fail undo,
+            }
+        },
+    }
+    (plan.entry.clone(), .Some(restored))
+}
+
+pub fn tska_restored_undo(r: TskaRestored) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    try tska_undo_impl(r)
+}
+
+priv fn tska_undo_impl(r: TskaRestored) -> () needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    if tska_still_current(r.path.clone(), r.identity) {
+        try { std.sys.Fs.remove(r.path.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot remove", r.path.clone(), kind) }
+    }
+}

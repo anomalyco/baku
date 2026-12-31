@@ -1,0 +1,742 @@
+namespace ba_protocol
+
+// Persistent daemon configuration and BAKU_* environment overrides.
+
+pub const ENV_CONFIG_PATH: str = "BAKU_CONFIG"
+
+pub const ENV_OVERRIDES: [str; 14] = [
+    "BAKU_GPU",
+    "BAKU_DEFAULT_ENGINE",
+    "BAKU_CYCLES_DEVICE",
+    "BAKU_CACHE_DIR",
+    "BAKU_DEFAULT_TIMEOUT_MS",
+    "BAKU_IDLE_SHUTDOWN_SECS",
+    "BAKU_RENDER_STALL_SECS",
+    "BAKU_LOG_LEVEL",
+    "BAKU_SHADER_CACHE_SIZE",
+    "BAKU_GPU_SLOTS",
+    "BAKU_GPU_MIN_FREE_MIB",
+    "BAKU_GPU_SLOT_PREFIX",
+    "BAKU_GPU_SLOTS_FOR_CPU_RENDERS",
+    "BAKU_TASKS",
+]
+
+pub const DEFAULT_GPU_SLOTS: u64 = 2
+pub const DEFAULT_MAX_GPU_SESSIONS: u64 = 3
+pub const MAX_GPU_SESSIONS_CEILING: u64 = 64
+pub const DEFAULT_MAX_PARKED_BYTES: u64 = 4294967296
+pub const MAX_PARKED_BYTES_CEILING: u64 = 1099511627776
+pub const DEFAULT_PARKED_TTL_SECS: u64 = 86400
+pub const PARKED_TTL_SECS_CEILING: u64 = 604800
+pub const DEFAULT_FILE_ROLLBACK_MAX_BYTES: u64 = 4294967296
+pub const FILE_ROLLBACK_MAX_BYTES_CEILING: u64 = 1099511627776
+pub const DEFAULT_RENDER_STALL_SECS: u64 = 300
+pub const DEFAULT_SHADER_CACHE_SIZE: u64 = 4294967296
+pub const SHADER_CACHE_SIZE_CEILING: u64 = 68719476736
+
+pub const HOST_POLICY_KEYS: [str; 3] = ["max_gpu_sessions", "max_parked_bytes", "parked_ttl_secs"]
+pub const CYCLES_DEVICES: [str; 7] = ["AUTO", "CPU", "CUDA", "OPTIX", "HIP", "METAL", "ONEAPI"]
+pub const CYCLES_AUTO_ORDER: [str; 6] = ["OPTIX", "CUDA", "HIP", "ONEAPI", "METAL", "CPU"]
+
+@derive(Copy, Eq)
+pub enum GpuMode {
+    Auto
+    On
+    Off
+}
+
+pub fn GpuMode.parse(raw: str) -> Option<GpuMode> {
+    let low = std.text.ascii_lower_str(std.text.trim(raw))
+    if low == "auto" { return .Some(.Auto) }
+    if low == "1" || low == "true" || low == "yes" || low == "on" { return .Some(.On) }
+    if low == "0" || low == "false" || low == "no" || low == "off" { return .Some(.Off) }
+    .None
+}
+
+pub fn GpuMode.to_json_value(m: GpuMode) -> std.json.Value {
+    match m {
+        .Auto => std.json.Value.Str { value: "auto" },
+        .On => std.json.Value.Bool { value: true },
+        .Off => std.json.Value.Bool { value: false }
+    }
+}
+
+pub fn GpuMode.from_json_value(v: std.json.Value) -> Option<GpuMode> {
+    match v {
+        .Bool { value } => { if value { .Some(.On) } else { .Some(.Off) } }
+        .Str { value } => GpuMode.parse(value)
+        _ => .None
+    }
+}
+
+pub fn GpuMode.as_str(m: GpuMode) -> str {
+    match m {
+        .Auto => "auto",
+        .On => "true",
+        .Off => "false"
+    }
+}
+
+pub struct BaConfig {
+    pub gpu: GpuMode
+    pub gpu_env: Option<str>
+    pub default_engine: str
+    pub cycles_device: str
+    pub cache_dir: Option<str>
+    pub default_timeout_ms: u64
+    pub idle_shutdown_secs: u64
+    pub render_stall_secs: u64
+    pub log_level: str
+    pub shader_cache_size: u64
+    pub gpu_slots: u64
+    pub gpu_min_free_mib: u64
+    pub gpu_slot_prefix: Option<str>
+    pub gpu_slots_for_cpu_renders: bool
+    pub gpu_priority: std.OrderedMap<str, i32>
+    pub file_rollback_max_bytes: u64
+    pub tasks: bool
+    pub farm: bool
+    pub max_gpu_sessions: u64
+    pub max_parked_bytes: u64
+    pub parked_ttl_secs: u64
+}
+
+pub fn BaConfig.default() -> BaConfig {
+    BaConfig {
+        gpu: .Auto
+        gpu_env: .None
+        default_engine: "BLENDER_EEVEE"
+        cycles_device: "AUTO"
+        cache_dir: .None
+        default_timeout_ms: 600000u64
+        idle_shutdown_secs: 600u64
+        render_stall_secs: DEFAULT_RENDER_STALL_SECS
+        log_level: "info"
+        shader_cache_size: DEFAULT_SHADER_CACHE_SIZE
+        gpu_slots: DEFAULT_GPU_SLOTS
+        gpu_min_free_mib: 0u64
+        gpu_slot_prefix: .None
+        gpu_slots_for_cpu_renders: false
+        gpu_priority: std.OrderedMap.new<str, i32>()
+        file_rollback_max_bytes: DEFAULT_FILE_ROLLBACK_MAX_BYTES
+        tasks: true
+        farm: false
+        max_gpu_sessions: DEFAULT_MAX_GPU_SESSIONS
+        max_parked_bytes: DEFAULT_MAX_PARKED_BYTES
+        parked_ttl_secs: DEFAULT_PARKED_TTL_SECS
+    }
+}
+
+pub fn BaConfig.equals(a: BaConfig, b: BaConfig) -> bool {
+    if a.gpu != b.gpu { return false }
+    if !cfg_opt_str_eq(a.gpu_env, b.gpu_env) { return false }
+    if a.default_engine != b.default_engine { return false }
+    if a.cycles_device != b.cycles_device { return false }
+    if !cfg_opt_str_eq(a.cache_dir, b.cache_dir) { return false }
+    if a.default_timeout_ms != b.default_timeout_ms { return false }
+    if a.idle_shutdown_secs != b.idle_shutdown_secs { return false }
+    if a.render_stall_secs != b.render_stall_secs { return false }
+    if a.log_level != b.log_level { return false }
+    if a.shader_cache_size != b.shader_cache_size { return false }
+    if a.gpu_slots != b.gpu_slots { return false }
+    if a.gpu_min_free_mib != b.gpu_min_free_mib { return false }
+    if !cfg_opt_str_eq(a.gpu_slot_prefix, b.gpu_slot_prefix) { return false }
+    if a.gpu_slots_for_cpu_renders != b.gpu_slots_for_cpu_renders { return false }
+    if a.file_rollback_max_bytes != b.file_rollback_max_bytes { return false }
+    if a.tasks != b.tasks { return false }
+    if a.farm != b.farm { return false }
+    if a.max_gpu_sessions != b.max_gpu_sessions { return false }
+    if a.max_parked_bytes != b.max_parked_bytes { return false }
+    if a.parked_ttl_secs != b.parked_ttl_secs { return false }
+    let ea = a.gpu_priority.entries()
+    let eb = b.gpu_priority.entries()
+    if ea.len() != eb.len() { return false }
+    for pair in ea {
+        if b.gpu_priority.get_cloned(pair.0) is .Some(pv) {
+            if pv != pair.1 { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+pub fn BaConfig.validate_host_policy(c: BaConfig) -> Result<(), str> {
+    if c.max_gpu_sessions < 1u64 || c.max_gpu_sessions > MAX_GPU_SESSIONS_CEILING {
+        return .Err("max_gpu_sessions must be 1..=${MAX_GPU_SESSIONS_CEILING} (got ${c.max_gpu_sessions})")
+    }
+    if c.max_parked_bytes > MAX_PARKED_BYTES_CEILING {
+        return .Err("max_parked_bytes must be 0..=${MAX_PARKED_BYTES_CEILING} (got ${c.max_parked_bytes})")
+    }
+    if c.parked_ttl_secs > PARKED_TTL_SECS_CEILING {
+        return .Err("parked_ttl_secs must be 0..=${PARKED_TTL_SECS_CEILING} (got ${c.parked_ttl_secs})")
+    }
+    .Ok(())
+}
+
+pub fn BaConfig.reset_host_policy(mut c: BaConfig) {
+    c.max_gpu_sessions = DEFAULT_MAX_GPU_SESSIONS
+    c.max_parked_bytes = DEFAULT_MAX_PARKED_BYTES
+    c.parked_ttl_secs = DEFAULT_PARKED_TTL_SECS
+}
+
+pub fn BaConfig.gpu_priority_of(c: BaConfig, session: str) -> i32 {
+    let found: Option<i32> = if c.gpu_priority.get_cloned(session) is .Some(p) {
+        .Some(p)
+    } else {
+        .None
+    }
+    let chosen: Option<i32> = if found is .Some(exact) {
+        .Some(exact)
+    } else {
+        let chosen_prefix: Option<i32> = .None
+        let best_len: i64 = -1i64
+        let entries = c.gpu_priority.entries()
+        for pair in entries {
+            let pattern: str = pair.0
+            if std.text.ends_with(pattern, "*") {
+                let prefix: str = pattern[0..pattern.len() - 1]
+                if std.text.starts_with(session, prefix) {
+                    let plen: i64 = prefix.len().to_i64()
+                    if plen > best_len {
+                        best_len = plen
+                        chosen_prefix = .Some(pair.1)
+                    }
+                }
+            }
+        }
+        chosen_prefix
+    }
+    let raw: i32 = match chosen {
+        .Some(p) => p,
+        .None => 0i32
+    }
+    if raw < -100i32 { -100i32 } else if raw > 100i32 { 100i32 } else { raw }
+}
+
+pub fn BaConfig.config_path() -> str needs { std.sys.Env } {
+    let raw = try { std.sys.Env.var_strict(ENV_CONFIG_PATH)? } catch { std.Malformed { .. } => .None }
+    if raw is .Some(p) {
+        if p.len() > 0 {
+            return p
+        }
+    }
+    std.path.join(config_dir(), "config.json")
+}
+
+pub fn BaConfig.load() -> Result<BaConfig, str> needs { std.sys.Env, std.sys.Fs } {
+    BaConfig.load_from(BaConfig.config_path())
+}
+
+pub fn BaConfig.load_from(path: str) -> Result<BaConfig, str> needs { std.sys.Env, std.sys.Fs } {
+    let c = match BaConfig.load_file(path) {
+        .Ok(cfg) => cfg,
+        .Err(msg) => { return .Err(msg) }
+    }
+    match BaConfig.apply_env_overrides(mut c) {
+        .Ok(()) => .Ok(c),
+        .Err(msg) => .Err(msg)
+    }
+}
+
+pub fn BaConfig.load_file(path: str) -> Result<BaConfig, str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return .Ok(BaConfig.default())
+            }
+            return .Err("could not read config file $path: ${std.sys.IoKind.message(kind)}")
+        }
+        std.Malformed { .. } => { return .Err("could not read config file $path: stream did not contain valid UTF-8") }
+    }
+    if std.text.trim_view(text).len() == 0 {
+        return .Ok(BaConfig.default())
+    }
+    match BaConfig.from_json(text) {
+        .Ok(cfg) => .Ok(cfg),
+        .Err(msg) => .Err("invalid JSON in config file $path: $msg")
+    }
+}
+
+pub fn BaConfig.from_json(raw: str) -> Result<BaConfig, str> {
+    let v = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => {
+        return .Err("expected value")
+    } }
+    BaConfig.from_json_value(v)
+}
+
+pub fn BaConfig.from_json_value(v: std.json.Value) -> Result<BaConfig, str> {
+    if !v.is_object() {
+        return .Err("invalid type: expected a config object")
+    }
+    let c = BaConfig.default()
+    if json_obj_get(v.clone(), "gpu") is .Some(g) {
+        if GpuMode.from_json_value(g.clone()) is .Some(mode) {
+            c.gpu = mode
+        } else {
+            return .Err("gpu must be \"auto\", true or false (got ${json_encode_sorted(g)})")
+        }
+    }
+    if json_obj_get(v.clone(), "default_engine") is .Some(x) {
+        match x.as_str() {
+            .Some(s) => c.default_engine = s,
+            .None => { return .Err("invalid type: expected a string for `default_engine`") }
+        }
+    }
+    if json_obj_get(v.clone(), "cycles_device") is .Some(x) {
+        match x.as_str() {
+            .Some(s) => c.cycles_device = s,
+            .None => { return .Err("invalid type: expected a string for `cycles_device`") }
+        }
+    }
+    if json_obj_get(v.clone(), "cache_dir") is .Some(x) {
+        if x.is_null() {
+            c.cache_dir = .None
+        } else if x.as_str() is .Some(s) {
+            c.cache_dir = .Some(s)
+        } else {
+            return .Err("invalid type: expected a string for `cache_dir`")
+        }
+    }
+    if json_obj_get(v.clone(), "default_timeout_ms") is .Some(x) {
+        match cfg_get_u64(x, "default_timeout_ms") {
+            .Ok(n) => c.default_timeout_ms = n,
+            .Err(m) => { return .Err(m) }
+        }
+    }
+    if json_obj_get(v.clone(), "idle_shutdown_secs") is .Some(x) {
+        match cfg_get_u64(x, "idle_shutdown_secs") {
+            .Ok(n) => c.idle_shutdown_secs = n,
+            .Err(m) => { return .Err(m) }
+        }
+    }
+    if json_obj_get(v.clone(), "render_stall_secs") is .Some(x) {
+        match cfg_get_u64(x, "render_stall_secs") {
+            .Ok(n) => c.render_stall_secs = n,
+            .Err(m) => { return .Err(m) }
+        }
+    }
+    if json_obj_get(v.clone(), "log_level") is .Some(x) {
+        match x.as_str() {
+            .Some(s) => c.log_level = s,
+            .None => { return .Err("invalid type: expected a string for `log_level`") }
+        }
+    }
+    if json_obj_get(v.clone(), "shader_cache_size") is .Some(x) {
+        match cfg_get_u64(x, "shader_cache_size") {
+            .Ok(n) => c.shader_cache_size = n,
+            .Err(m) => { return .Err(m) }
+        }
+    }
+    if json_obj_get(v.clone(), "gpu_slots") is .Some(x) {
+        match cfg_get_u64(x, "gpu_slots") {
+            .Ok(n) => c.gpu_slots = n,
+            .Err(m) => { return .Err(m) }
+        }
+    }
+    if json_obj_get(v.clone(), "gpu_min_free_mib") is .Some(x) {
+        match cfg_get_u64(x, "gpu_min_free_mib") {
+            .Ok(n) => c.gpu_min_free_mib = n,
+            .Err(m) => { return .Err(m) }
+        }
+    }
+    if json_obj_get(v.clone(), "gpu_slot_prefix") is .Some(x) {
+        if x.is_null() {
+            c.gpu_slot_prefix = .None
+        } else if x.as_str() is .Some(s) {
+            c.gpu_slot_prefix = .Some(s)
+        } else {
+            return .Err("invalid type: expected a string for `gpu_slot_prefix`")
+        }
+    }
+    if json_obj_get(v.clone(), "gpu_slots_for_cpu_renders") is .Some(x) {
+        match x.as_bool() {
+            .Some(b) => c.gpu_slots_for_cpu_renders = b,
+            .None => { return .Err("invalid type: expected a boolean for `gpu_slots_for_cpu_renders`") }
+        }
+    }
+    if json_obj_get(v.clone(), "gpu_priority") is .Some(x) {
+        if !x.is_object() {
+            return .Err("invalid type: expected a map for `gpu_priority`")
+        }
+        let keys = json_obj_keys(x.clone())
+        for key in keys {
+            let pv = json_obj_get(x.clone(), key) ?? .Null
+            let n = match pv.as_i64() {
+                .Some(n) => n,
+                .None => { return .Err("invalid type: expected an integer for gpu_priority value `$key`") }
+            }
+            if n < -2147483648i64 || n > 2147483647i64 {
+                return .Err("invalid value: gpu_priority value ouf of range for i32")
+            }
+            c.gpu_priority.insert(key.clone(), n.to_i32())
+        }
+    }
+    if json_obj_get(v.clone(), "file_rollback_max_bytes") is .Some(x) {
+        match cfg_get_u64(x, "file_rollback_max_bytes") {
+            .Ok(n) => c.file_rollback_max_bytes = n,
+            .Err(m) => { return .Err(m) }
+        }
+    }
+    if json_obj_get(v.clone(), "tasks") is .Some(x) {
+        match x.as_bool() {
+            .Some(b) => c.tasks = b,
+            .None => { return .Err("invalid type: expected a boolean for `tasks`") }
+        }
+    }
+    if json_obj_get(v.clone(), "farm") is .Some(x) {
+        match x.as_bool() {
+            .Some(b) => c.farm = b,
+            .None => { return .Err("invalid type: expected a boolean for `farm`") }
+        }
+    }
+    if json_obj_get(v.clone(), "max_gpu_sessions") is .Some(x) {
+        match cfg_get_u64(x, "max_gpu_sessions") {
+            .Ok(n) => c.max_gpu_sessions = n,
+            .Err(m) => { return .Err(m) }
+        }
+    }
+    if json_obj_get(v.clone(), "max_parked_bytes") is .Some(x) {
+        match cfg_get_u64(x, "max_parked_bytes") {
+            .Ok(n) => c.max_parked_bytes = n,
+            .Err(m) => { return .Err(m) }
+        }
+    }
+    if json_obj_get(v, "parked_ttl_secs") is .Some(x) {
+        match cfg_get_u64(x, "parked_ttl_secs") {
+            .Ok(n) => c.parked_ttl_secs = n,
+            .Err(m) => { return .Err(m) }
+        }
+    }
+    .Ok(c)
+}
+
+pub fn BaConfig.to_json_value(c: BaConfig) -> std.json.Value {
+    let o = std.json.object()
+    o.push("gpu", GpuMode.to_json_value(c.gpu))
+    o.push("default_engine", std.json.Value.Str { value: c.default_engine.clone() })
+    o.push("cycles_device", std.json.Value.Str { value: c.cycles_device.clone() })
+    match c.cache_dir {
+        .Some(d) => o.push("cache_dir", std.json.Value.Str { value: d.clone() }),
+        .None => o.push("cache_dir", .Null)
+    }
+    o.push("default_timeout_ms", std.json.Value.from_u64(c.default_timeout_ms))
+    o.push("idle_shutdown_secs", std.json.Value.from_u64(c.idle_shutdown_secs))
+    o.push("render_stall_secs", std.json.Value.from_u64(c.render_stall_secs))
+    o.push("log_level", std.json.Value.Str { value: c.log_level.clone() })
+    o.push("shader_cache_size", std.json.Value.from_u64(c.shader_cache_size))
+    o.push("gpu_slots", std.json.Value.from_u64(c.gpu_slots))
+    o.push("gpu_min_free_mib", std.json.Value.from_u64(c.gpu_min_free_mib))
+    match c.gpu_slot_prefix {
+        .Some(d) => o.push("gpu_slot_prefix", std.json.Value.Str { value: d.clone() }),
+        .None => o.push("gpu_slot_prefix", .Null)
+    }
+    o.push("gpu_slots_for_cpu_renders", std.json.Value.Bool { value: c.gpu_slots_for_cpu_renders })
+    let pr = std.json.object()
+    let entries = c.gpu_priority.entries()
+    for pair in entries {
+        pr.push(pair.0.clone(), std.json.Value.from_i64(pair.1.to_i64()))
+    }
+    o.push("gpu_priority", pr.finish())
+    o.push("file_rollback_max_bytes", std.json.Value.from_u64(c.file_rollback_max_bytes))
+    o.push("tasks", std.json.Value.Bool { value: c.tasks })
+    if c.farm {
+        o.push("farm", std.json.Value.Bool { value: true })
+    }
+    o.push("max_gpu_sessions", std.json.Value.from_u64(c.max_gpu_sessions))
+    o.push("max_parked_bytes", std.json.Value.from_u64(c.max_parked_bytes))
+    o.push("parked_ttl_secs", std.json.Value.from_u64(c.parked_ttl_secs))
+    o.finish()
+}
+
+pub fn BaConfig.to_json(c: BaConfig) -> str {
+    json_encode_sorted(BaConfig.to_json_value(c))
+}
+
+pub fn BaConfig.to_json_pretty(c: BaConfig) -> str {
+    json_encode_pretty_sorted(BaConfig.to_json_value(c))
+}
+
+pub fn BaConfig.save(c: BaConfig) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let path = BaConfig.config_path()
+    match BaConfig.save_to(c, path.clone()) {
+        .Ok(()) => .Ok(path),
+        .Err(msg) => .Err(msg)
+    }
+}
+
+pub fn BaConfig.save_to(c: BaConfig, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let parent: str = try { std.path.parent_in(std.path.host_flavor(), path)? } catch { std.NotFound { .. } => "" }
+    let dir: str = if parent.len() == 0 { "." } else { parent }
+    if dir != "." {
+        try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { kind, .. } => {
+            return .Err("could not write config file $path: ${std.sys.IoKind.message(kind)}")
+        } }
+    }
+    let text = BaConfig.to_json_pretty(c)
+    text.push("\n")
+    let name: str = try { std.path.file_name_in(std.path.host_flavor(), path)? } catch { std.NotFound { .. } => "config.json" }
+    let pid: u32 = std.os.current_pid()
+    let tmp: str = ""
+    let wrote: bool = false
+    let attempt: u64 = 0u64
+    while attempt < 32u64 && !wrote {
+        let cand: str = std.path.join(dir, ".${name}.tmp-${pid}-${attempt}")
+        let bytes = Vec.new<u8>()
+        bytes.push_str(text.clone())
+        match cfg_create_file(cand.clone(), bytes.view_of()) {
+            .Ok(()) => {
+                tmp = cand
+                wrote = true
+            }
+            .Err(msg) => {
+                if msg != "__exists__" {
+                    return .Err("could not write config file $path: $msg")
+                }
+            }
+        }
+        attempt = attempt + 1u64
+    }
+    if !wrote {
+        return .Err("could not write config file $path: temporary file collision")
+    }
+    match cfg_rename(tmp.clone(), path.clone()) {
+        .Ok(()) => {}
+        .Err(msg) => {
+            let _ = try { std.sys.Fs.remove(tmp.clone())? } catch { std.sys.IoError { .. } => {} }
+            return .Err("could not write config file $path: $msg")
+        }
+    }
+    if !std.os.windows() {
+        let chmod_err: Option<str> = try {
+            let fd2 = std.sys.Fs.open(path, .WriteOnly)?
+            let set_err: Option<str> = try {
+                std.sys.set_file_mode(fd2, 384u32)?
+                .None
+            } catch { std.sys.IoError { .. } => .Some("") }
+            std.sys.Fs.close_quiet(fd2)
+            let _ = set_err
+            .None
+        } catch { std.sys.IoError { .. } => .Some("") }
+        let _ = chmod_err
+    }
+    .Ok(())
+}
+
+priv fn cfg_create_file(path: str, data: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = try {
+        std.sys.Fs.open_mode_os(os_path, .CreateNew, 384u32)?
+    } catch { std.sys.IoError { kind, .. } => {
+        if kind is .Exists { return .Err("__exists__") }
+        return .Err(std.sys.IoKind.message(kind))
+    } }
+    let err: Option<str> = try {
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.sync(fd, .Ordered)?
+        .None
+    } catch { std.sys.IoError { kind, .. } => .Some(std.sys.IoKind.message(kind)) }
+    std.sys.Fs.close_quiet(fd)
+    match err {
+        .Some(m) => .Err(m),
+        .None => .Ok(())
+    }
+}
+
+priv fn cfg_rename(from: str, to: str) -> Result<(), str> needs { std.sys.Fs } {
+    let err: Option<str> = try {
+        std.sys.Fs.rename(from, to)?
+        .None
+    } catch { std.sys.IoError { kind, .. } => .Some(std.sys.IoKind.message(kind)) }
+    match err {
+        .Some(m) => .Err(m),
+        .None => .Ok(())
+    }
+}
+
+pub fn BaConfig.apply_env_overrides(mut c: BaConfig) -> Result<(), str> needs { std.sys.Env } {
+    let env = Map.new<str, str>()
+    let i: u64 = 0
+    while i < 14u64 {
+        let name = ENV_OVERRIDES[i]
+        let got = try { std.sys.Env.var_strict(name)? } catch { std.Malformed { .. } => .None }
+        if got is .Some(value) {
+            env.insert(name.clone(), value)
+        }
+        i = i + 1u64
+    }
+    BaConfig.apply_env_overrides_map(mut c, env)
+}
+
+pub fn BaConfig.apply_env_overrides_map(mut c: BaConfig, env: Map<str, str>) -> Result<(), str> {
+    if cfg_env_get(env, "BAKU_GPU") is .Some(value) {
+        match GpuMode.parse(value) {
+            .Some(mode) => {
+                c.gpu = mode
+                c.gpu_env = .Some("BAKU_GPU=$value")
+            }
+            .None => {
+                return .Err(cfg_invalid_env("BAKU_GPU", value, "expected auto or one of true/false, 1/0, yes/no, on/off"))
+            }
+        }
+    }
+    if cfg_env_get(env, "BAKU_DEFAULT_ENGINE") is .Some(value) {
+        if value.len() == 0 {
+            return .Err(cfg_invalid_env("BAKU_DEFAULT_ENGINE", value, "must not be empty"))
+        }
+        c.default_engine = value
+    }
+    if cfg_env_get(env, "BAKU_CYCLES_DEVICE") is .Some(value) {
+        if value.len() == 0 {
+            return .Err(cfg_invalid_env("BAKU_CYCLES_DEVICE", value, "must not be empty"))
+        }
+        c.cycles_device = value
+    }
+    if cfg_env_get(env, "BAKU_CACHE_DIR") is .Some(value) {
+        if value.len() == 0 {
+            c.cache_dir = .None
+        } else {
+            c.cache_dir = .Some(value)
+        }
+    }
+    if cfg_env_get(env, "BAKU_DEFAULT_TIMEOUT_MS") is .Some(value) {
+        match cfg_parse_u64(value) {
+            .Some(n) => c.default_timeout_ms = n,
+            .None => { return .Err(cfg_invalid_env("BAKU_DEFAULT_TIMEOUT_MS", value, "expected a u64")) }
+        }
+    }
+    if cfg_env_get(env, "BAKU_IDLE_SHUTDOWN_SECS") is .Some(value) {
+        match cfg_parse_u64(value) {
+            .Some(n) => c.idle_shutdown_secs = n,
+            .None => { return .Err(cfg_invalid_env("BAKU_IDLE_SHUTDOWN_SECS", value, "expected a u64")) }
+        }
+    }
+    if cfg_env_get(env, "BAKU_RENDER_STALL_SECS") is .Some(value) {
+        match cfg_parse_u64(value) {
+            .Some(n) => c.render_stall_secs = n,
+            .None => { return .Err(cfg_invalid_env("BAKU_RENDER_STALL_SECS", value, "expected a u64")) }
+        }
+    }
+    if cfg_env_get(env, "BAKU_LOG_LEVEL") is .Some(value) {
+        if value.len() == 0 {
+            return .Err(cfg_invalid_env("BAKU_LOG_LEVEL", value, "must not be empty"))
+        }
+        c.log_level = value
+    }
+    if cfg_env_get(env, "BAKU_SHADER_CACHE_SIZE") is .Some(value) {
+        match cfg_parse_u64(value) {
+            .Some(n) => c.shader_cache_size = n,
+            .None => { return .Err(cfg_invalid_env("BAKU_SHADER_CACHE_SIZE", value, "expected a u64")) }
+        }
+    }
+    if cfg_env_get(env, "BAKU_GPU_SLOTS") is .Some(value) {
+        match cfg_parse_u64(value) {
+            .Some(n) => c.gpu_slots = n,
+            .None => { return .Err(cfg_invalid_env("BAKU_GPU_SLOTS", value, "expected a usize")) }
+        }
+    }
+    if cfg_env_get(env, "BAKU_GPU_MIN_FREE_MIB") is .Some(value) {
+        match cfg_parse_u64(value) {
+            .Some(n) => c.gpu_min_free_mib = n,
+            .None => { return .Err(cfg_invalid_env("BAKU_GPU_MIN_FREE_MIB", value, "expected a u64")) }
+        }
+    }
+    if cfg_env_get(env, "BAKU_GPU_SLOT_PREFIX") is .Some(value) {
+        if value.len() == 0 {
+            c.gpu_slot_prefix = .None
+        } else {
+            c.gpu_slot_prefix = .Some(value)
+        }
+    }
+    if cfg_env_get(env, "BAKU_GPU_SLOTS_FOR_CPU_RENDERS") is .Some(value) {
+        match cfg_parse_bool(value) {
+            .Some(b) => c.gpu_slots_for_cpu_renders = b,
+            .None => { return .Err(cfg_invalid_env("BAKU_GPU_SLOTS_FOR_CPU_RENDERS", value, "expected one of true/false, 1/0, yes/no, on/off")) }
+        }
+    }
+    if cfg_env_get(env, "BAKU_TASKS") is .Some(value) {
+        match cfg_parse_bool(value) {
+            .Some(b) => c.tasks = b,
+            .None => { return .Err(cfg_invalid_env("BAKU_TASKS", value, "expected one of true/false, 1/0, yes/no, on/off")) }
+        }
+    }
+    .Ok(())
+}
+
+pub fn BaConfig.gpu_decision_from(c: BaConfig, device: Option<str>) -> (bool, str) {
+    let source: str = match c.gpu_env {
+        .Some(env) => "env $env",
+        .None => "config gpu=${GpuMode.as_str(c.gpu)}"
+    }
+    match c.gpu {
+        .On => (true, source),
+        .Off => (false, source),
+        .Auto => {
+            if device is .Some(d) {
+                (true, "$source: $d")
+            } else {
+                (false, "$source: no usable GPU device")
+            }
+        }
+    }
+}
+
+pub fn BaConfig.gpu_decision(c: BaConfig) -> (bool, str) needs { std.sys.Env, std.sys.Fs } {
+    match c.gpu {
+        .Auto => BaConfig.gpu_decision_from(c, usable_gpu_device()),
+        _ => BaConfig.gpu_decision_from(c, .None)
+    }
+}
+
+priv fn cfg_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y,
+            .None => false
+        },
+        .None => b is .None
+    }
+}
+
+priv fn cfg_get_u64(x: std.json.Value, key: str) -> Result<u64, str> {
+    match x.as_u64() {
+        .Some(n) => .Ok(n),
+        .None => .Err("invalid type: expected an unsigned integer for `$key`")
+    }
+}
+
+priv fn cfg_env_get(env: Map<str, str>, name: str) -> Option<str> {
+    if env.get_view(name) is .Some(raw) {
+        return .Some(std.text.trim(raw))
+    }
+    .None
+}
+
+priv fn cfg_invalid_env(var: str, value: str, reason: str) -> str {
+    let quoted = std.json.encode(std.json.Value.Str { value: value.clone() })
+    "invalid environment override $var=$quoted: $reason"
+}
+
+priv fn cfg_parse_u64(value: str) -> Option<u64> {
+    if value.len() == 0 { return .None }
+    let s = value.clone()
+    if s.byte(0u64) == '+' {
+        s = s[1..].clone()
+        if s.len() == 0 { return .None }
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        i = i + 1
+    }
+    let parsed = try { std.text.parse_u64(s)? } catch { _ => { return .None } }
+    .Some(parsed)
+}
+
+priv fn cfg_parse_bool(value: str) -> Option<bool> {
+    let low = std.text.ascii_lower_str(value)
+    if low == "1" || low == "true" || low == "yes" || low == "on" { return .Some(true) }
+    if low == "0" || low == "false" || low == "no" || low == "off" { return .Some(false) }
+    .None
+}

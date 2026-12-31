@@ -1648,7 +1648,7 @@ fn simulate(
             Some(parent) if !parent.as_os_str().is_empty() => parent.to_owned(),
             _ => std::path::PathBuf::from("."),
         },
-        None => ba_protocol::platform::runtime_dir().join("motion"),
+        None => ba_core::engine_abi::platform::runtime_dir().join("motion"),
     };
     let mut hash = blake3::Hasher::new();
     hash.update(&SOLVER_VERSION.to_le_bytes());

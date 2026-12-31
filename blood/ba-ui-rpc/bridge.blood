@@ -1,0 +1,422 @@
+namespace ba_ui_rpc
+
+pub enum BridgeQuery {
+    List {},
+    Watch { session: str, interval_ms: u64, once: bool },
+    Preview { session: str, samples: u8 },
+    PlaybackPack {
+        session: str, frame_start: Option<i32>, frame_end: Option<i32>,
+        include_skin: Option<bool>,
+    },
+}
+
+pub fn BridgeQuery.session(q: BridgeQuery) -> Option<str> {
+    match q {
+        .List { .. } => .None,
+        .Watch { session, .. } => .Some(session.clone()),
+        .Preview { session, .. } => .Some(session.clone()),
+        .PlaybackPack { session, .. } => .Some(session.clone()),
+    }
+}
+
+pub fn BridgeQuery.valid(q: BridgeQuery) -> bool {
+    match q {
+        .List { .. } => true,
+        .Watch { interval_ms, .. } => interval_ms == 0u64 || (interval_ms >= 8u64 && interval_ms <= 60000u64),
+        .Preview { samples, .. } => samples >= 1u8 && samples <= 16u8,
+        .PlaybackPack { frame_start, frame_end, include_skin, .. } => {
+            b1_playback_range_valid(frame_start, frame_end, include_skin)
+        },
+    }
+}
+
+pub fn bridge_request(q: BridgeQuery) -> Result<Vec<u8>, B1Error> {
+    try {
+        .Ok(bb_request_inner(q)?)
+    } catch {
+        B1Error { .. } => .Err(b1_err_invalid()),
+    }
+}
+
+priv fn bb_request_inner(q: BridgeQuery) -> Vec<u8> fails { B1Error } {
+    if !BridgeQuery.valid(q) {
+        return b1_bad()?
+    }
+    let e = B1Enc.new()
+    match BridgeQuery.session(q) {
+        .Some(s) => e.blob(std.bytes.of_str(s)),
+        .None => {},
+    }
+    let op: u8 = match q {
+        .List { .. } => OP_BRIDGE_LIST,
+        .Watch { once, interval_ms, .. } => {
+            if !once {
+                e.put_u32(interval_ms.to_u32())
+                OP_BRIDGE_WATCH
+            } else {
+                OP_BRIDGE_WATCH_ONCE
+            }
+        },
+        .Preview { samples, .. } => {
+            e.put_u8(samples)
+            OP_BRIDGE_PREVIEW
+        },
+        .PlaybackPack { frame_start, frame_end, include_skin, .. } => {
+            e.opt_i32(frame_start)
+            e.opt_i32(frame_end)
+            e.opt_bool(include_skin)
+            OP_BRIDGE_PLAYBACK_PACK
+        },
+    }
+    let body = e.finish()?
+    let env = b1_env_write(op, 0u8, 0u32, body.len())?
+    let out = Vec.with_capacity<u8>(4u64 + env.len() + body.len())
+    out.push_bytes(MAGIC)
+    out.push_bytes(env.view_of())
+    out.push_bytes(body.view_of())
+    out
+}
+
+pub fn bridge_decode(input: [u8]) -> Result<Option<BridgeQuery>, B1Error> {
+    try {
+        .Ok(bb_decode_inner(input)?)
+    } catch {
+        B1Error { .. } => .Err(b1_err_invalid()),
+    }
+}
+
+priv fn bb_decode_inner(input: [u8]) -> Option<BridgeQuery> fails { B1Error } {
+    if input.len() == 0u64 {
+        return .None
+    }
+    let first = input[0]
+    if !(first >= 0x11u8 && first <= 0x14u8 || first == 0x16u8) {
+        return .None
+    }
+    let (op, flags, id, len) = b1_env_read(input, HEADER)?
+    if !(flags == 0u8 && id == 0u32 && input.len() == 12u64 + len) {
+        return b1_bad()?
+    }
+    let body = input[12u64..12u64 + len]
+    let d = B1Dec.new(body, len)
+    let q: BridgeQuery = match op {
+        OP_BRIDGE_LIST => .List {},
+        OP_BRIDGE_WATCH => .Watch {
+            session: d.str()?,
+            interval_ms: d.u32()?.to_u64(),
+            once: false,
+        },
+        OP_BRIDGE_WATCH_ONCE => .Watch {
+            session: d.str()?,
+            interval_ms: 100u64,
+            once: true,
+        },
+        OP_BRIDGE_PREVIEW => .Preview { session: d.str()?, samples: d.u8()? },
+        OP_BRIDGE_PLAYBACK_PACK => .PlaybackPack {
+            session: d.str()?,
+            frame_start: d.opt_i32()?,
+            frame_end: d.opt_i32()?,
+            include_skin: d.opt_bool()?,
+        },
+        _ => return b1_bad()?,
+    }
+    if d.left != 0u64 || !BridgeQuery.valid(q) {
+        return b1_bad()?
+    }
+    .Some(q)
+}
+
+pub fn bridge_prefix(header: std.json.Value) -> Result<Vec<u8>, B1Error> {
+    try {
+        .Ok(bb_prefix_inner(header)?)
+    } catch {
+        B1Error { .. } => .Err(b1_err_invalid()),
+    }
+}
+
+priv fn bb_prefix_inner(header: std.json.Value) -> Vec<u8> fails { B1Error } {
+    let lengths = bb_frame_lengths(header.clone())?
+    let n = bb_sum_lengths(lengths)?
+    let e = B1Enc.new()
+    let val = BinVal.from_json(header)?
+    bv_enc_binval(mut e, val, 1u64)
+    let body = e.finish()?
+    let env = b1_env_write(OP_BRIDGE_REPLY, 0u8, 0u32, body.len() + n)?
+    let out = Vec.with_capacity<u8>(env.len() + body.len())
+    out.push_bytes(env.view_of())
+    out.push_bytes(body.view_of())
+    out
+}
+
+pub fn bridge_read(input: [u8]) -> Result<(std.json.Value, u64), B1Error> {
+    try {
+        .Ok(bb_read_inner(input)?)
+    } catch {
+        B1Error { .. } => .Err(b1_err_invalid()),
+    }
+}
+
+priv fn bb_metadata_ok(v: BinVal) -> bool {
+    match v {
+        .Bytes { .. } => false,
+        .Array { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                if !bb_metadata_ok(items[i].clone()) { return false }
+                i += 1u64
+            }
+            true
+        },
+        .Map { entries } => {
+            let i: u64 = 0
+            while i < entries.len() {
+                if !bb_metadata_ok(entries[i].1.clone()) { return false }
+                i += 1u64
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+priv fn bb_read_inner(input: [u8]) -> (std.json.Value, u64) fails { B1Error } {
+    let (op, flags, id, len) = b1_env_read(input, MAX_FRAME)?
+    if !(op == OP_BRIDGE_REPLY && flags == 0u8 && id == 0u32) {
+        return b1_bad()?
+    }
+    if input.len() < 12u64 + len {
+        return b1_bad()?
+    }
+    let limit = if len < HEADER { len } else { HEADER }
+    let body = input[12u64..12u64 + len]
+    let d = B1Dec.new(body[0u64..limit], limit)
+    let value = bv_dec_binval(mut d, 1u64)?
+    if !bb_metadata_ok(value.clone()) {
+        return b1_bad()?
+    }
+    let header = bv_binval_to_json(value)
+    let lengths = bb_frame_lengths(header.clone())?
+    let n = bb_sum_lengths(lengths)?
+    if limit - d.left + n != len {
+        return b1_bad()?
+    }
+    (header, 12u64 + len)
+}
+
+pub fn bb_sum_lengths(lengths: Vec<u64>) -> u64 fails { B1Error } {
+    let total = 0u64
+    let i: u64 = 0
+    while i < lengths.len() {
+        if lengths[i] > std.u64.MAX - total {
+            return b1_bad()?
+        }
+        total += lengths[i]
+        i += 1u64
+    }
+    total
+}
+
+pub fn bb_frame_lengths(header: std.json.Value) -> Result<Vec<u64>, B1Error> {
+    try {
+        .Ok(bb_frame_lengths_inner(header)?)
+    } catch {
+        B1Error { .. } => .Err(b1_err_invalid()),
+    }
+}
+
+priv fn bb_frame_lengths_inner(header: std.json.Value) -> Vec<u64> fails { B1Error } {
+    let is_obj = header is .Object { .. }
+    if !is_obj {
+        return b1_bad()?
+    }
+    if bv_get(header.clone(), "meshes").is_some() && bv_get(header.clone(), "png_bytes").is_some() {
+        return b1_bad()?
+    }
+    let schema = bv_as_str(bv_idx(header.clone(), "schema"))
+    let is_playback = schema is .Some(s) && s == SCHEMA_PLAYBACK
+    if bv_get(header.clone(), "binary_bytes").is_some() || is_playback {
+        if bv_get(header.clone(), "meshes").is_some()
+            || bv_get(header.clone(), "png_bytes").is_some()
+            || bv_get(header.clone(), "idle").is_some()
+            || bv_get(header.clone(), "error").is_some() {
+            return b1_bad()?
+        }
+        let layout = match bb_playback_layout_from_header(header)?
+        {
+            .Some(l) => l,
+            .None => return b1_bad()?,
+        }
+        let out = Vec.with_capacity<u64>(1u64)
+        out.push(layout.bytes)
+        return out
+    }
+    let lengths = Vec.new<u64>()
+    let mut_total = 0u64
+    match bv_get(header.clone(), "meshes") {
+        .Some(meshes_val) => {
+            let meshes = bv_array(meshes_val)?
+            let i: u64 = 0
+            while i < meshes.len() {
+                let m = meshes[i].clone()
+                let size = match bv_as_u64(bv_idx(m, "bytes")) {
+                    .Some(v) => v,
+                    .None => return b1_bad()?,
+                }
+                if size == 0u64 || size > CHUNK {
+                    return b1_bad()?
+                }
+                if size > TOTAL - mut_total {
+                    return b1_bad()?
+                }
+                mut_total += size
+                lengths.push(size)
+                i += 1u64
+            }
+        },
+        .None => {
+            match bv_get(header.clone(), "png_bytes") {
+                .Some(sv) => {
+                    let size = match bv_as_u64(sv) {
+                        .Some(v) => v,
+                        .None => return b1_bad()?,
+                    }
+                    if size == 0u64 || size > PNG {
+                        return b1_bad()?
+                    }
+                    if size > TOTAL - mut_total {
+                        return b1_bad()?
+                    }
+                    mut_total += size
+                    lengths.push(size)
+                },
+                .None => {},
+            }
+        },
+    }
+    lengths
+}
+
+pub fn bb_playback_layout_from_header(h: std.json.Value) -> Result<Option<PlaybackLayout>, B1Error> {
+    try {
+        .Ok(bb_playback_layout_inner(h)?)
+    } catch {
+        B1Error { .. } => .Err(b1_err_invalid()),
+    }
+}
+
+priv fn bb_size_of(v: std.json.Value) -> Option<u64> {
+    bv_as_u64(v)
+}
+
+priv fn bb_i32_of(v: std.json.Value) -> Option<i32> {
+    match v.as_i64() {
+        .Some(n) => {
+            if n < -2147483648i64 || n > 2147483647i64 {
+                .None
+            } else {
+                .Some(n.to_i32())
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn bb_playback_layout_inner(h: std.json.Value) -> Option<PlaybackLayout> fails { B1Error } {
+    let fs = bb_i32_of(bv_idx(h.clone(), "frame_start")) ?? { return .None }
+    let fe = bb_i32_of(bv_idx(h.clone(), "frame_end")) ?? { return .None }
+    let diff = fe.to_i64() - fs.to_i64() + 1i64
+    if diff < 1i64 || diff > 4096i64 {
+        return .None
+    }
+    let frames = diff.to_u64()
+    let objects = match bv_get(h.clone(), "animated_objects") {
+        .Some(v) => bv_array(v)?,
+        .None => return .None,
+    }
+    let cameras = match bv_get(h.clone(), "animated_cameras") {
+        .Some(v) => bv_array(v)?,
+        .None => return .None,
+    }
+    let arms = match bv_get(h.clone(), "armatures") {
+        .Some(v) => bv_array(v)?,
+        .None => return .None,
+    }
+    let mut_bones = 0u64
+    let ai: u64 = 0
+    while ai < arms.len() {
+        let a = arms[ai].clone()
+        let bnames = match bv_get(a.clone(), "bone_names") {
+            .Some(v) => bv_array(v)?,
+            .None => return .None,
+        }
+        let blen = bnames.len()
+        let bcount = bb_size_of(bv_idx(a, "bone_count")) ?? { return .None }
+        if bcount != blen {
+            return .None
+        }
+        mut_bones = bs_checked_add(mut_bones, blen) ?? { return .None }
+        ai += 1u64
+    }
+    let meshes = match bv_get(h.clone(), "skinned_meshes") {
+        .Some(v) => bv_array(v)?,
+        .None => return .None,
+    }
+    let mut_vertices = 0u64
+    let mi: u64 = 0
+    while mi < meshes.len() {
+        let m = meshes[mi].clone()
+        let vc = bb_size_of(bv_idx(m, "vertex_count")) ?? { return .None }
+        mut_vertices = bs_checked_add(mut_vertices, vc) ?? { return .None }
+        mi += 1u64
+    }
+    let layout = playback_layout_new(frames, objects.len(), cameras.len(), mut_bones, mut_vertices) ?? { return .None }
+    let schema_ok = match bv_as_str(bv_idx(h.clone(), "schema")) {
+        .Some(s) => s == SCHEMA_PLAYBACK,
+        .None => false,
+    }
+    if !schema_ok {
+        return .None
+    }
+    if (bb_size_of(bv_idx(h.clone(), "frame_count")) ?? { return .None }) != frames {
+        return .None
+    }
+    if (bb_size_of(bv_idx(h.clone(), "binary_bytes")) ?? { return .None }) != layout.bytes {
+        return .None
+    }
+    let offsets = bv_idx(h.clone(), "offsets")
+    if !(offsets is .Object { .. }) {
+        return .None
+    }
+    if (bb_size_of(bv_idx(offsets.clone(), "transforms")) ?? { return .None }) != layout.transforms { return .None }
+    if (bb_size_of(bv_idx(offsets.clone(), "visibility")) ?? { return .None }) != layout.visibility { return .None }
+    if (bb_size_of(bv_idx(offsets.clone(), "camera_lenses")) ?? { return .None }) != layout.camera_lenses { return .None }
+    if (bb_size_of(bv_idx(offsets.clone(), "bone_palettes")) ?? { return .None }) != layout.bone_palettes { return .None }
+    if (bb_size_of(bv_idx(offsets.clone(), "skin_joints")) ?? { return .None }) != layout.skin_joints { return .None }
+    if (bb_size_of(bv_idx(offsets.clone(), "skin_weights")) ?? { return .None }) != layout.skin_weights { return .None }
+    if (bb_size_of(bv_idx(offsets.clone(), "rest_positions")) ?? { return .None }) != layout.rest_positions { return .None }
+    if (bb_size_of(bv_idx(offsets.clone(), "rest_normals")) ?? { return .None }) != layout.rest_normals { return .None }
+    if (bb_size_of(bv_idx(offsets.clone(), "bytes")) ?? { return .None }) != layout.bytes { return .None }
+    let mut_v = 0u64
+    let mj: u64 = 0
+    while mj < meshes.len() {
+        let m = meshes[mj].clone()
+        let aidx = bb_size_of(bv_idx(m.clone(), "armature_index")) ?? { return .None }
+        if aidx >= arms.len() {
+            return .None
+        }
+        let joff = bb_size_of(bv_idx(m.clone(), "joints_offset")) ?? { return .None }
+        let woff = bb_size_of(bv_idx(m.clone(), "weights_offset")) ?? { return .None }
+        let poff = bb_size_of(bv_idx(m.clone(), "positions_offset")) ?? { return .None }
+        let noff = bb_size_of(bv_idx(m.clone(), "normals_offset")) ?? { return .None }
+        if joff != layout.skin_joints + mut_v * 8u64
+            || woff != layout.skin_weights + mut_v * 16u64
+            || poff != layout.rest_positions + mut_v * 12u64
+            || noff != layout.rest_normals + mut_v * 12u64 {
+            return .None
+        }
+        let vc = bb_size_of(bv_idx(m, "vertex_count")) ?? { return .None }
+        mut_v += vc
+        mj += 1u64
+    }
+    .Some(layout)
+}

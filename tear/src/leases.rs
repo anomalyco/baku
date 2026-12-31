@@ -4,7 +4,7 @@ use crate::harness::{
     AppTest, Choice, Ctx, Daemon, DaemonOpts,
     daemon::{SIGKILL, TrialDir, bin_tool, trial_dir},
 };
-use ba_protocol::ErrorCode;
+use ba_core::engine_abi::ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -169,7 +169,7 @@ impl AppTest for Leases {
             Op::Crash(i) => {
                 let d = &mut app.workers[i];
                 if !d.signal(SIGKILL)
-                    || !ba_supervisor::liveness::wait_gone(
+                    || !crate::harness::sup_shim::wait_gone(
                         d.life_lock(),
                         Instant::now() + Duration::from_secs(5),
                     )

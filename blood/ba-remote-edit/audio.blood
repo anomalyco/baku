@@ -1,0 +1,329 @@
+namespace ba_remote_edit
+
+// Read-only, pre-fader waveform previews. Keep placement and gain even when a
+// source is offline, unsupported, or outside the preview budget.
+
+pub const AUDIO_MAX_BINS: u64 = 512u64
+pub const AUDIO_MAX_TOTAL_BINS: u64 = 127999u64
+pub const AUDIO_MAX_DECODE_SAMPLES: u64 = 67108864u64
+pub const AUDIO_MAX_FILES: u64 = 256u64
+pub const AUDIO_MAX_FILE_BYTES: u64 = 16777216u64
+pub const AUDIO_MAX_READ_BYTES: u64 = 134217728u64
+pub const AUDIO_MAX_SCAN_FRAMES: u64 = 33554432u64
+pub const AUDIO_SAMPLE_RATE: u64 = 48000u64
+
+pub struct WavInfo {
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub bits: u32,
+    pub format_tag: u32,
+    pub frames: u64,
+    pub total_samples: u64,
+}
+
+pub fn audio_bins(total: u64) -> u64 {
+    let n = if total == 0u64 { 1u64 } else { total }
+    let per = AUDIO_MAX_TOTAL_BINS / n
+    if per < AUDIO_MAX_BINS { per } else { AUDIO_MAX_BINS }
+}
+
+pub fn stem_gain(gain_ratio: [u32; 2], gain_db: f64) -> f32  fails { RemoteEditError } {
+    let num = gain_ratio[0].to_f64()
+    let den = gain_ratio[1].to_f64()
+    let pow = std.f64.pow(10.0f64, gain_db / 20.0f64)
+    let gain = (num / den * pow).to_f32()
+    if !gain.is_finite() {
+        fail edit_error("invalid stem gain")
+    }
+    (gain)
+}
+
+fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 {
+        return Option<u64>.Some(0u64)
+    }
+    if a > 18446744073709551615u64 / b {
+        return Option<u64>.None
+    }
+    Option<u64>.Some(a * b)
+}
+
+pub fn stem_window_bounds(rate: u32, source_in: u64, samples: u64, levels_len: u64) -> Option<(u64, u64)> {
+    if samples == 0u64 || rate == 0u32 {
+        return Option<(u64, u64)>.None
+    }
+    let a = checked_mul_u64(source_in, rate.to_u64())
+    let start = match a { .Some(v) => v / AUDIO_SAMPLE_RATE, .None => return Option<(u64, u64)>.None }
+    let sum_opt: Option<u64> = try { Option<u64>.Some(std.u64.checked_add(source_in, samples)?) } catch { _ => Option<u64>.None }
+    let sum = match sum_opt { .Some(v) => v, .None => return Option<(u64, u64)>.None }
+    let b = checked_mul_u64(sum, rate.to_u64())
+    let end = match b { .Some(v) => v / AUDIO_SAMPLE_RATE, .None => return Option<(u64, u64)>.None }
+    if start >= levels_len || levels_len == 0u64 {
+        return Option<(u64, u64)>.None
+    }
+    let lo = start + 1u64
+    if end > lo {
+        lo = end
+    }
+    if lo > levels_len {
+        lo = levels_len
+    }
+    Option<(u64, u64)>.Some((start, lo))
+}
+
+pub fn peaks_from_levels(window: [u8], bins: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let count = if bins < window.len() { bins } else { window.len() }
+    if count == 0u64 {
+        return out
+    }
+    let wl = window.len()
+    let i: u64 = 0u64
+    while i < count {
+        let from = (i * wl) / count
+        let to = ((i + 1u64) * wl) / count
+        let maxv: u8 = 0u8
+        let k: u64 = from
+        while k < to {
+            if window[k] > maxv {
+                maxv = window[k]
+            }
+            k = k + 1u64
+        }
+        out.push(maxv)
+        i = i + 1u64
+    }
+    out
+}
+
+// Read a RIFF WAVE header without allocating sample buffers.
+pub fn wav_info(bytes: [u8]) -> Option<WavInfo> {
+    if bytes.len() < 12u64 {
+        return Option<WavInfo>.None
+    }
+    if bytes[0u64] != 82u8 || bytes[1u64] != 73u8 || bytes[2u64] != 70u8 || bytes[3u64] != 70u8 {
+        return Option<WavInfo>.None
+    }
+    if bytes[8u64] != 87u8 || bytes[9u64] != 65u8 || bytes[10u64] != 86u8 || bytes[11u64] != 69u8 {
+        return Option<WavInfo>.None
+    }
+    let format_tag: u32 = 0u32
+    let channels: u32 = 0u32
+    let sample_rate: u32 = 0u32
+    let bits: u32 = 0u32
+    let have_fmt: bool = false
+    let have_data: bool = false
+    let data_len: u64 = 0u64
+    let pos: u64 = 12u64
+    while pos + 8u64 <= bytes.len() {
+        let cid0 = bytes[pos]
+        let cid1 = bytes[pos + 1u64]
+        let cid2 = bytes[pos + 2u64]
+        let cid3 = bytes[pos + 3u64]
+        let size = std.bytes.load_u32_le(bytes, pos + 4u64).to_u64()
+        let body = pos + 8u64
+        if body + size > bytes.len() {
+            break
+        }
+        if cid0 == 102u8 && cid1 == 109u8 && cid2 == 116u8 && cid3 == 32u8 {
+            if size >= 16u64 {
+                format_tag = std.bytes.load_u16_le(bytes, body).to_u32()
+                channels = std.bytes.load_u16_le(bytes, body + 2u64).to_u32()
+                sample_rate = std.bytes.load_u32_le(bytes, body + 4u64)
+                bits = std.bytes.load_u16_le(bytes, body + 14u64).to_u32()
+                have_fmt = true
+            }
+        } else if cid0 == 100u8 && cid1 == 97u8 && cid2 == 116u8 && cid3 == 97u8 {
+            data_len = size
+            have_data = true
+            break
+        }
+        pos = body + size
+        if (size & 1u64) == 1u64 {
+            pos = pos + 1u64
+        }
+    }
+    if !have_fmt || !have_data || channels == 0u32 || bits == 0u32 {
+        return Option<WavInfo>.None
+    }
+    let bpf = channels * (bits / 8u32)
+    if bpf == 0u32 {
+        return Option<WavInfo>.None
+    }
+    let frames = data_len / bpf.to_u64()
+    Option<WavInfo>.Some(WavInfo {
+        sample_rate: sample_rate,
+        channels: channels,
+        bits: bits,
+        format_tag: format_tag,
+        frames: frames,
+        total_samples: frames * channels.to_u64(),
+    })
+}
+
+pub fn wav_valid(info: WavInfo) -> bool {
+    (info.channels >= 1u32 && info.channels <= 2u32)
+        && (info.sample_rate >= 8000u32 && info.sample_rate <= 192000u32)
+        && (info.bits == 8u32 || info.bits == 16u32 || info.bits == 24u32 || info.bits == 32u32)
+}
+
+pub fn stems(dir: str, t: Timeline) -> Vec<EditStem> needs { std.sys.Fs, ba_bridge.Bridge }  fails { RemoteEditError } {
+    if t.stems.len() > 65536u64 {
+        fail edit_error("too many stems")
+    }
+    let id_bytes: u64 = 1048576u64
+    let out = Vec.new<EditStem>()
+    let sources = std.BTreeMap.new<str, Vec<u64>>()
+    let n = t.stems.len()
+    let i: u64 = 0u64
+    while i < n {
+        let stem = t.stems[i].clone()
+        if id_bytes < stem.id.len() {
+            fail edit_error("stem IDs too large")
+        }
+        id_bytes = id_bytes - stem.id.len()
+        let gain = stem_gain(stem.gain_ratio, stem.gain_db)?
+        if stem.samples > 9223372036854775807u64 {
+            fail edit_error("invalid stem duration")
+        }
+        out.push(EditStem {
+            id: stem.id.clone(),
+            start: stem.at,
+            duration: stem.samples.to_i64(),
+            gain: gain,
+            peaks: Vec.new<u8>(),
+        })
+        if stem.source.len() <= 4096u64 {
+            let existing = sources.get_cloned(stem.source.clone())
+            let list = match existing {
+                .Some(v) => v,
+                .None => Vec.new<u64>(),
+            }
+            list.push(i)
+            sources.insert(stem.source.clone(), list)
+        }
+        i = i + 1u64
+    }
+    let bins = audio_bins(out.len())
+    let bytes_left: u64 = AUDIO_MAX_READ_BYTES
+    let samples_left: u64 = AUDIO_MAX_DECODE_SAMPLES
+    let frames_left: u64 = AUDIO_MAX_SCAN_FRAMES
+    let source_keys = sources.keys_cloned()
+    let files: u64 = 0u64
+    for path in source_keys {
+        if files >= AUDIO_MAX_FILES {
+            break
+        }
+        if bytes_left == 0u64 || samples_left == 0u64 || frames_left == 0u64 {
+            break
+        }
+        files = files + 1u64
+        let limit = if bytes_left < AUDIO_MAX_FILE_BYTES { bytes_left } else { AUDIO_MAX_FILE_BYTES }
+        let bytes_opt: Option<Vec<u8>> = try {
+            Option<Vec<u8>>.Some(read_scoped(dir.clone(), path.clone(), limit)?)
+        } catch {
+            _ => Option<Vec<u8>>.None
+        }
+        let bytes = match bytes_opt {
+            .Some(b) => b,
+            .None => continue,
+        }
+        bytes_left = bytes_left - bytes.len()
+        let ext = "wav".clone()
+        if bytes.len() >= 3u64 && bytes[0u64] == 73u8 && bytes[1u64] == 68u8 && bytes[2u64] == 51u8 {
+            ext = "mp3".clone()
+        } else if bytes.len() >= 1u64 && bytes[0u64] == 255u8 {
+            ext = "mp3".clone()
+        }
+        let wav_ok: bool = true
+        let wav_rate: u32 = 0u32
+        let wav_levels: u64 = 0u64
+        let debited: bool = false
+        if ext == "wav" {
+            match wav_info(bytes.view_of()) {
+                .Some(info) => {
+                    if !wav_valid(info) {
+                        wav_ok = false
+                    } else {
+                        wav_rate = info.sample_rate
+                        wav_levels = info.frames
+                        if info.total_samples > samples_left {
+                            wav_ok = false
+                        } else {
+                            samples_left = samples_left - info.total_samples
+                            debited = true
+                        }
+                    }
+                },
+                .None => wav_ok = false,
+            }
+        }
+        if !wav_ok {
+            continue
+        }
+        let placements = match sources.get_cloned(path.clone()) { .Some(v) => v, .None => continue }
+        for pi in placements {
+            if frames_left == 0u64 {
+                break
+            }
+            let stem = t.stems[pi].clone()
+            if stem.samples == 0u64 {
+                continue
+            }
+            let start_s = stem.source_in.to_f64() / 48000.0f64
+            let dur_s = stem.samples.to_f64() / 48000.0f64
+            let params = "{\"ext\":\"${ext}\",\"bins\":${bins},\"start_s\":${start_s},\"dur_s\":${dur_s},\"mode\":\"peaks\"}"
+            let payload = Vec.new<u8>()
+            push_lp_text(mut payload, params)
+            push_lp_bytes(mut payload, bytes.view_of())
+            let out_opt: Option<Vec<u8>> = try {
+                Option<Vec<u8>>.Some(engine_media(5u8, payload)?)
+            } catch {
+                _ => Option<Vec<u8>>.None
+            }
+            let decoded = match out_opt {
+                .Some(v) => v,
+                .None => continue,
+            }
+            if decoded.len() < 16u64 {
+                continue
+            }
+            let rate = std.bytes.load_u32_le(decoded.clone(), 0u64)
+            let ch = std.bytes.load_u32_le(decoded.clone(), 4u64)
+            let dur_ms = std.bytes.load_u64_le(decoded.clone(), 8u64)
+            if rate == 0u32 || ch == 0u32 || ch > 2u32 {
+                continue
+            }
+            if !debited {
+                let est_frames = (dur_ms * rate.to_u64()) / 1000u64
+                let total = est_frames * ch.to_u64()
+                if total > samples_left {
+                    continue
+                }
+                samples_left = samples_left - total
+                debited = true
+            }
+            let levels_len = if ext == "wav" && wav_levels > 0u64 {
+                wav_levels
+            } else {
+                (dur_ms * rate.to_u64()) / 1000u64
+            };
+            let bounds = stem_window_bounds(rate, stem.source_in, stem.samples, levels_len)
+            let window_len = match bounds {
+                .Some(b) => b.1 - b.0,
+                .None => continue,
+            }
+            if window_len > frames_left {
+                continue
+            }
+            frames_left = frames_left - window_len
+            let peaks = decoded[16u64..].to_vec()
+            if peaks.len() <= AUDIO_MAX_BINS {
+                out[pi].peaks = peaks
+            } else {
+                out[pi].peaks = peaks[0u64..AUDIO_MAX_BINS].to_vec()
+            }
+        }
+    }
+    (out)
+}

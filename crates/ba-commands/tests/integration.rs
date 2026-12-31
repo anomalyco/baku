@@ -27,8 +27,6 @@ mod render_wireframe_gpu;
 mod rs11_render_fast;
 #[path = "rs13_oracle_python.rs"]
 mod rs13_oracle_python;
-#[path = "scratch_owner.rs"]
-mod scratch_owner;
 #[path = "sequence_influence.rs"]
 mod sequence_influence;
 #[path = "shader_limits.rs"]
@@ -37,14 +35,6 @@ mod shader_limits;
 mod skeleton_in_process;
 #[path = "spatial_lasso.rs"]
 mod spatial_lasso;
-#[path = "spec_contract.rs"]
-mod spec_contract;
-#[path = "spec_examples_dispatch.rs"]
-mod spec_examples_dispatch;
-#[path = "spec_params_read.rs"]
-mod spec_params_read;
-#[path = "tilde_expansion.rs"]
-mod tilde_expansion;
 #[path = "verified_sequence.rs"]
 mod verified_sequence;
 

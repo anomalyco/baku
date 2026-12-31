@@ -10,7 +10,7 @@ mod unused;
 use super::support::{bool_param, i64_param, invalid_state, round, shim, validation};
 use super::{NativeCommandContext, NativeRegistry};
 use ba_core::dom::NativeEngine;
-use ba_protocol::{BaConfig, CommandError, ErrorCode};
+use ba_core::engine_abi::{BaConfig, CommandError, ErrorCode};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 
@@ -65,7 +65,7 @@ fn handle_ping(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Val
         "idle_seconds": crate::handlers::session::idle_seconds(),
         "gpu": gpu_state(ctx.engine, ctx.config),
         "stopping": crate::handlers::jobs::stopping(),
-        "protocol": ba_protocol::PROTOCOL_VERSION,
+        "protocol": ba_core::engine_abi::PROTOCOL_VERSION,
     }))
 }
 
@@ -296,15 +296,73 @@ fn producer(
         filepath,
         ctx.config
     ]);
-    let mut producer = json!(ba_supervisor::tasks::Producer::capture(
+    let mut producer = capture_producer(
         &context,
         &gpu,
         ctx.state.producer_generation,
-        paths
-    )?);
+        paths,
+    )?;
     // Readable, so a caller can tell why a recipe key changed: what `gpu` hashes.
     producer["renderer"] = gpu;
     Ok(producer)
+}
+
+fn push_lp(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn capture_producer(
+    context: &Value,
+    gpu: &Value,
+    generation: u64,
+    paths: Vec<PathBuf>,
+) -> Result<Value, CommandError> {
+    use ba_core::engine_abi::cp_hook::{self, CP_TASKS_PRODUCER};
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::test_cp_hook::ensure();
+    if !cp_hook::is_installed() {
+        return Ok(json!({"content": "", "gpu": "", "fence": ""}));
+    }
+    let mut path_strings = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let Some(text) = path.to_str() else {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                "Cannot resolve an external dependency; use a plain put",
+            ));
+        };
+        path_strings.push(text.to_owned());
+    }
+    let mut input = Vec::new();
+    push_lp(
+        &mut input,
+        &serde_json::to_vec(context).unwrap_or_else(|_| b"null".to_vec()),
+    );
+    push_lp(
+        &mut input,
+        &serde_json::to_vec(gpu).unwrap_or_else(|_| b"null".to_vec()),
+    );
+    input.extend_from_slice(&generation.to_le_bytes());
+    let mut bsl = Vec::new();
+    bsl.extend_from_slice(&(path_strings.len() as u32).to_le_bytes());
+    for text in &path_strings {
+        push_lp(&mut bsl, text.as_bytes());
+    }
+    push_lp(&mut input, &bsl);
+    match cp_hook::call(CP_TASKS_PRODUCER, &input) {
+        Some((0, out)) => serde_json::from_slice::<Value>(&out).map_err(|e| {
+            CommandError::new(
+                ErrorCode::InternalError,
+                format!("invalid producer reply: {e}"),
+            )
+        }),
+        Some((_, out)) => Err(CommandError::new(
+            ErrorCode::ValidationError,
+            String::from_utf8_lossy(&out).into_owned(),
+        )),
+        None => Ok(json!({"content": "", "gpu": "", "fence": ""})),
+    }
 }
 
 /// Build a scene-consistent status snapshot on the actor thread so out-of-band
@@ -433,8 +491,8 @@ fn reset_integer(
 fn handle_reset(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     // The same ResetSpec a pending reset describes, so a reset reply does not depend on whether
     // a daemon produced it.
-    let defaults = ba_spec::ResetSpec::default();
-    let reset = ba_spec::ResetSpec {
+    let defaults = crate::spec_abi::ResetSpec::default();
+    let reset = crate::spec_abi::ResetSpec {
         width: reset_integer(params, "width", defaults.width, 4, 65_536)?,
         height: reset_integer(params, "height", defaults.height, 4, 65_536)?,
         samples: reset_integer(params, "samples", defaults.samples, 1, 16_777_216)?,
@@ -509,7 +567,7 @@ mod tests {
         assert_eq!(pong["pong"], true);
         assert_eq!(pong["session_id"], json!(h.state.session_id));
         assert_eq!(pong["blender_version"], "5.3.0");
-        assert_eq!(pong["protocol"], ba_protocol::PROTOCOL_VERSION);
+        assert_eq!(pong["protocol"], ba_core::engine_abi::PROTOCOL_VERSION);
         assert_eq!(pong["stopping"], false);
         assert_eq!(pong["gpu"]["enabled"], false);
         assert_eq!(pong["gpu"]["backend"], "NONE");

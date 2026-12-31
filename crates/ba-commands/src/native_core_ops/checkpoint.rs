@@ -18,7 +18,7 @@
 use crate::SessionState;
 use crate::state::{LoadedSource, SceneAccess};
 use ba_core::dom::NativeEngine;
-use ba_supervisor::durable::{now_secs, sync_dir};
+use crate::engine_os::durable::{now_secs, sync_dir};
 use serde_json::{Map, Value, json};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -225,7 +225,7 @@ fn save_into(
         return Err(missing_blobs(&names));
     }
 
-    ba_protocol::platform::replace_file(tmp, &scene_file)
+    ba_core::engine_abi::platform::replace_file(tmp, &scene_file)
         .map_err(|e| format!("checkpoint: could not commit {}: {e}", scene_file.display()))?;
     staged.scene = Some(scene_file);
     if let Some(bytes) = state
@@ -257,7 +257,7 @@ fn save_into(
                 sync_file(&tmp_pin).map_err(|e| {
                     format!("checkpoint: could not flush {}: {e}", tmp_pin.display())
                 })?;
-                ba_protocol::platform::replace_file(&tmp_pin, &sidecar).map_err(|e| {
+                ba_core::engine_abi::platform::replace_file(&tmp_pin, &sidecar).map_err(|e| {
                     format!("checkpoint: could not commit {}: {e}", sidecar.display())
                 })?;
                 Ok(())
@@ -380,7 +380,7 @@ pub fn restore(
                     sidecar.display()
                 )
             })?;
-            let pin = ba_protocol::farm::remote_run::RemoteScenePin::decode_le(&bytes)
+            let pin = crate::farm_abi::remote_run::RemoteScenePin::decode_le(&bytes)
                 .map_err(|e| format!("checkpoint: invalid remote scene pin sidecar: {e}"))?;
             Some(pin)
         } else {
@@ -797,7 +797,7 @@ fn sync_file(path: &Path) -> std::io::Result<()> {
 mod tests {
     use super::super::testkit::Harness;
     use super::*;
-    use ba_supervisor::liveness::OwnedDir;
+    use crate::engine_os::OwnedDir;
 
     /// A process that never held the parked session: a fresh engine and the session's state in a
     /// scratch dir of its own.

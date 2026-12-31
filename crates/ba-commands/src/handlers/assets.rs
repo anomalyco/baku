@@ -5,7 +5,7 @@
 use crate::native_assets_ops::files::{DirectFiles, FileHost, Output};
 use crate::native_assets_ops::{self, NativeContext};
 use crate::{CommandContext, HandlerFn, HandlerRegistry, SessionState};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 

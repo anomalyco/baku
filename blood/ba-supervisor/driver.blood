@@ -1,0 +1,174 @@
+namespace ba_supervisor
+
+pub const DRIVER_RUNTIMES: [str; 13] = [
+    "libcuda.so",
+    "libnvoptix.so",
+    "libnvidia-",
+    "libamdhip64.so",
+    "libhsa-runtime64.so",
+    "libamd_comgr.so",
+    "libze_",
+    "libsycl.so",
+    "libEGL_mesa.so",
+    "libGLX_mesa.so",
+    "libgallium",
+    "libvulkan",
+    "libLLVM",
+]
+
+pub fn driver_identity() -> Result<std.json.Value, str> needs { SupOs, std.sys.Env, std.sys.Fs } {
+    driver_build_identity(false)
+}
+
+pub fn gpu_identity() -> Result<std.json.Value, str> needs { SupOs, std.sys.Env, std.sys.Fs } {
+    driver_build_identity(true)
+}
+
+priv fn driver_nvidia_present() -> bool needs { SupOs } {
+    SupOs.nvidia_present() != 0
+}
+
+priv fn driver_kernel_module() -> Result<str, str> needs { SupOs, std.sys.Env, std.sys.Fs } {
+    if sos_is_linux() {
+        let path = "/proc/driver/nvidia/version"
+        let res = try { std.sys.Fs.read_text(path)? } catch { _ => {
+            return .Err("read ${path}: io error")
+        } }
+        let lines = std.text.lines(res.clone())
+        if lines.len() == 0u64 {
+            return .Err("empty NVIDIA kernel module version")
+        }
+        let first = std.text.trim(lines[0].clone())
+        if first.len() == 0u64 {
+            return .Err("empty NVIDIA kernel module version")
+        }
+        return .Ok(first)
+    }
+    if sos_is_windows() {
+        let root = match std.sys.Env.var("SystemRoot") {
+            .Some(r) => r
+            .None => { return .Err("missing SystemRoot") }
+        }
+        let path = std.path.join(std.path.join(root, "System32"), "nvapi64.dll")
+        let raw = try { std.sys.Fs.read(path.clone())? } catch { std.sys.IoError { .. } => {
+            return .Err("${path}: io error")
+        } }
+        let digest = std.hash.blake3(raw.view_of())
+        return .Ok(std.enc.hex_str(digest))
+    }
+    .Err("unknown NVIDIA driver identity")
+}
+
+priv fn driver_runtime_match(path: str) -> bool {
+    let name = match std.path.file_name_view_in(std.path.host_flavor(), path) {
+        .Some(v) => v.to_owned()
+        .None => { return false }
+    }
+    if std.text.ends_with(name.clone(), "_dri.so") {
+        return true
+    }
+    for prefix in DRIVER_RUNTIMES {
+        if std.text.starts_with(name.clone(), prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn driver_runtimes() -> Result<std.json.Value, str> needs { SupOs, std.sys.Fs } {
+    let out = ba_protocol.json_empty_arr()
+    if !sos_is_linux() {
+        return .Ok(out)
+    }
+    let maps = try { std.sys.Fs.read_text("/proc/self/maps")? } catch { _ => {
+        return .Err("read /proc/self/maps: io error")
+    } }
+    let paths = Vec.new<str>()
+    for line in std.text.lines(maps) {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() <= 5u64 {
+            continue
+        }
+        let path = fields[5].clone()
+        if path.len() == 0u64 || path.byte(0) != '/' {
+            continue
+        }
+        if driver_runtime_match(path.clone()) {
+            paths.push(path.clone())
+        }
+    }
+    paths.sort()
+    let dedup = Vec.new<str>()
+    for p in paths {
+        let dup = false
+        if dedup.len() > 0u64 && dedup[dedup.len() - 1u64] == p {
+            dup = true
+        }
+        if !dup {
+            dedup.push(p.clone())
+        }
+    }
+    for p in dedup {
+        let st = sos_stat(p.clone())
+        if !st.exists {
+            return .Err("${p}: No such file or directory (os error 2)")
+        }
+        let item = ba_protocol.json_empty_arr()
+        ba_protocol.json_arr_push(mut item, std.json.Value.Str { value: p.clone() })
+        ba_protocol.json_arr_push(mut item, std.json.Value.from_u64(st.size))
+        ba_protocol.json_arr_push(mut item, std.json.Value.Str { value: "${st.mtime_ns}" })
+        ba_protocol.json_arr_push(mut out, item)
+    }
+    .Ok(out)
+}
+
+priv fn driver_os_build() -> Result<std.json.Value, str> needs { SupOs } {
+    if sos_is_macos() {
+        let rc = SupOs.os_build()
+        let raw = sos_tls_str()
+        if rc < 0i32 {
+            return .Err(raw)
+        }
+        return .Ok(std.json.Value.Str { value: raw })
+    }
+    .Ok(std.json.Value.Null)
+}
+
+priv fn driver_build_identity(with_nvml: bool) -> Result<std.json.Value, str> needs { SupOs, std.sys.Env, std.sys.Fs } {
+    let present = driver_nvidia_present()
+    let nvml_info: Option<(Option<str>, Option<i32>)> = if with_nvml && present {
+        vram_nvidia_driver()
+    } else {
+        .None
+    }
+    let obj = std.json.object()
+    if present {
+        let module = driver_kernel_module()?
+        let nv = std.json.object()
+        nv.push("module", std.json.Value.Str { value: module })
+        if with_nvml {
+            match nvml_info {
+                .Some((driver, cuda)) => {
+                    match driver {
+                        .Some(d) => nv.push("driver", std.json.Value.Str { value: d })
+                        .None => nv.push("driver", std.json.Value.Null)
+                    }
+                    match cuda {
+                        .Some(c) => nv.push("cuda", std.json.Value.from_i64(c.to_i64()))
+                        .None => nv.push("cuda", std.json.Value.Null)
+                    }
+                }
+                .None => {
+                    nv.push("driver", std.json.Value.Null)
+                    nv.push("cuda", std.json.Value.Null)
+                }
+            }
+        }
+        obj.push("nvidia", nv.finish())
+    } else {
+        obj.push("nvidia", std.json.Value.Null)
+    }
+    obj.push("runtimes", driver_runtimes()?)
+    obj.push("os", driver_os_build()?)
+    .Ok(obj.finish())
+}

@@ -12,7 +12,7 @@ use super::inspect::{inspect_op, scene_facts, scene_samples};
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
 use ba_blend::Value as Record;
 use ba_core::dom::NativeEngine;
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -344,7 +344,7 @@ mod tests {
     use crate::native_core_ops::testkit::Harness;
     use ba_blend::Blend;
     use ba_core::dom::{Handle, Kind, NativeEngine};
-    use ba_protocol::ErrorCode;
+    use ba_core::engine_abi::ErrorCode;
 
     /// A square of side `size` in the XY plane, centred on its origin and facing up.
     fn add_plane(h: &mut Harness, name: &str, size: f32, location: [f32; 3]) -> Handle {

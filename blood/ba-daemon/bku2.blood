@@ -645,14 +645,14 @@ priv fn bku2_read_next_frame(
     }
 }
 
-priv fn bku2_decode_frame(frame_kind: u8, payload: [u8]) -> Option<Vec<u8>> needs { ba_bridge.Bridge } {
+priv fn bku2_decode_frame(frame_kind: u8, payload: [u8]) -> Option<Vec<u8>> {
     let w = BinWriter.with_capacity(1u64 + payload.len())
     w.write_u8(frame_kind)
     w.write_bytes(payload)
-    if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_BKU2_DECODE_FRAME, BinWriter.into_vec(move w)) != 0 {
-        return .None
+    match proto_bku2_decode_frame(BinWriter.into_vec(move w)) {
+        .Ok(out) => .Some(out),
+        .Err(_) => .None,
     }
-    .Some(ba_bridge.take_out_bytes())
 }
 
 // --- Connection entry (called from server.blood after "BKU2" preface) ---
@@ -1717,7 +1717,7 @@ priv fn bku2_lookup_idem(s: Bku2Sess, idem: [u8]) -> Option<Bku2Reply> needs { O
     })
 }
 
-pub fn bku2_action_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+pub fn bku2_action_thread(arg: u64) needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let ctx = ctx_load()
     let .Some(s) = bku2_sess_unpack(arg) else {
         Os.box_release(arg)
@@ -1872,7 +1872,7 @@ priv fn bku2_exec_action(
     s: Bku2Sess,
     a: Bku2Action,
     runtime_root: str,
-) -> Bku2Reply needs { Os, ba_bridge.Bridge } {
+) -> Bku2Reply needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
     let cur_rev = ctx_scene_rev(ctx)
 
     // Cancel check.
@@ -1929,7 +1929,7 @@ priv fn bku2_exec_action_inner(
     tag: u8,
     mut r: BinReader,
     runtime_root: str,
-) -> Bku2Reply needs { Os, ba_bridge.Bridge } {
+) -> Bku2Reply needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
     let cur_rev = ctx_scene_rev(ctx)
 
     if tag == 1u8 {
@@ -1951,10 +1951,10 @@ priv fn bku2_exec_action_inner(
         let w = BinWriter.with_capacity(8u64)
         w.write_u32(4u32) // sub 4 = ExtList bytes
         w.write_u32(0u32)
-        if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_BKU2_ENCODE_FRAME, BinWriter.into_vec(move w)) != 0 {
-            return bku2_rep_err(cur_rev, "EXT_ERROR", ba_bridge.take_err_str())
+        match proto_bku2_encode_frame(BinWriter.into_vec(move w)) {
+            .Ok(out) => return bku2_rep_ok_val(cur_rev, out),
+            .Err(err) => return bku2_rep_err(cur_rev, "EXT_ERROR", err),
         }
-        return bku2_rep_ok_val(cur_rev, ba_bridge.take_out_bytes())
     }
 
     if tag == 3u8 {
@@ -2180,10 +2180,10 @@ priv fn bku2_exec_action_inner(
         w.write_u32(5u32) // sub 5 = SessionList bytes
         w.write_u32(0u32)
         w.write_lp_str(runtime_root)
-        if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_BKU2_ENCODE_FRAME, BinWriter.into_vec(move w)) != 0 {
-            return bku2_rep_err(cur_rev, "LIST_ERROR", ba_bridge.take_err_str())
+        match proto_bku2_encode_frame(BinWriter.into_vec(move w)) {
+            .Ok(out) => return bku2_rep_ok_val(cur_rev, out),
+            .Err(err) => return bku2_rep_err(cur_rev, "LIST_ERROR", err),
         }
-        return bku2_rep_ok_val(cur_rev, ba_bridge.take_out_bytes())
     }
 
     if tag == 14u8 {

@@ -1,0 +1,1470 @@
+namespace ba_supervisor
+
+// Bounded GPU residency: lifetime permits, park requests, wake sockets, LRU
+// policy and the two-regime memory/VRAM retire decision. Port of
+// crates/ba-supervisor/src/residency.rs, residency/farm.rs and residency/memory.rs.
+
+priv const res_PARK_WAIT_MS: u64 = 120000
+priv const res_RECHECK_MS: u64 = 1000
+priv const res_FORMAT: u64 = 1
+priv const res_CAPACITY: str = "SESSION_CAPACITY"
+priv const res_MAX_CEILING: u64 = 64
+priv const res_ALLOC_FILE: str = "alloc.lock"
+priv const res_WAKE_PREFIX: str = "wake-"
+priv const res_WAKE_SUFFIX: str = ".sock"
+priv const res_MIB: u64 = 1048576
+priv const res_GIANT: u64 = 8589934592
+priv const res_KIND_PERMIT: u32 = 6
+
+priv struct ResState {
+    format: u64
+    slot: u64
+    epoch: str
+    pid: u32
+    idle_ms: u64
+    eligible: bool
+    pinned: bool
+}
+
+priv struct ResRequest {
+    format: u64
+    slot: u64
+    target_epoch: str
+    requester_epoch: str
+    requester_pid: u32
+    at_ms: u64
+}
+
+priv struct ResOccupant {
+    slot: u64
+    state: ResState
+    requested: bool
+}
+
+priv struct ResPermit {
+    handle: u64
+    fd: i64
+    dir: str
+    index: u64
+    epoch: str
+    pinned: bool
+    limit: u64
+    rss: u64
+    last_idle_ms: u64
+}
+
+priv enum ResAttempt {
+    Permit { handle: u64 }
+    Wait { has_req: bool, slot: u64, writer: str }
+}
+
+priv fn res_dir(prefix: str) -> str {
+    "${prefix}-residency"
+}
+
+priv fn res_alloc_path(dir: str) -> str {
+    std.path.join(dir, res_ALLOC_FILE)
+}
+
+priv fn res_slot_lock_path(dir: str, slot: u64) -> str {
+    std.path.join(dir, "slot-${slot}.lock")
+}
+
+priv fn res_state_path(dir: str, slot: u64) -> str {
+    std.path.join(dir, "slot-${slot}.state")
+}
+
+priv fn res_request_path(dir: str, slot: u64) -> str {
+    std.path.join(dir, "slot-${slot}.request")
+}
+
+priv fn res_hex_trimmed(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.text.with_capacity(16)
+    let started = false
+    let shift: i64 = 60i64
+    while shift >= 0i64 {
+        let nib = (v >> shift.to_u64()) & 15u64
+        if nib != 0u64 || started || shift == 0i64 {
+            out.push_byte(digits.byte(nib))
+            started = true
+        }
+        shift = shift - 4i64
+    }
+    out
+}
+
+priv fn res_parse_hex_u64(s: str) -> Option<u64> {
+    if s.len() == 0u64 || s.len() > 16u64 { return .None }
+    let v = 0u64
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        v = (v << 4u64) | d
+        i = i + 1u64
+    }
+    .Some(v)
+}
+
+priv fn res_parse_u64_trim(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.len() == 0u64 { return .None }
+    try {
+        .Some(std.text.parse_u64(t)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn res_parse_u64_strict(s: str) -> Option<u64> {
+    if s.len() == 0u64 { return .None }
+    try {
+        .Some(std.text.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn res_parse_u32_name(name: str) -> Option<u32> {
+    if name.len() == 0u64 { return .None }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if b < '0' || b > '9' { return .None }
+        i = i + 1u64
+    }
+    if res_parse_u64_trim(name) is .Some(n) {
+        if n <= 4294967295u64 { return .Some(n.to_u32()) }
+    }
+    .None
+}
+
+priv fn res_vec_to_str(raw: Vec<u8>) -> Option<str> {
+    let r: Result<str, std.Malformed> = try std.text.from_utf8(raw)
+    match r {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None,
+    }
+}
+
+priv fn res_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+}
+
+priv fn res_list_entries(dir: str) -> Result<Vec<std.sys.DirEntry>, str> needs { std.sys.Fs } {
+    let r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    match r {
+        .Ok(entries) => .Ok(entries)
+        .Err(e) => .Err("${e}"),
+    }
+}
+
+priv fn res_ensure_private_dir(path: str) -> Result<(), str> needs { SupOs } {
+    match sos_mkdir_0700(path) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let st = sos_lstat(path)
+    if !st.exists || !st.is_dir {
+        return .Err("${path} exists but is not a directory")
+    }
+    if !sos_is_windows() {
+        if st.uid != sos_geteuid() {
+            return .Err("${path} belongs to another user")
+        }
+        if (st.mode & 0o777u32) != 0o700u32 {
+            match sos_chmod(path, 0o700u32) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e),
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn res_owned_dir(dir: str) -> bool needs { SupOs } {
+    let st = sos_lstat(dir)
+    if !st.exists || !st.is_dir { return false }
+    if !sos_is_windows() && st.uid != sos_geteuid() { return false }
+    true
+}
+
+priv fn res_signal_dir(dir: str) -> str needs { SupOs } {
+    if sos_is_windows() { return dir.clone() }
+    let limit: u64 = MAX_SOCKET_PATH_BYTES
+    if dir.len() + 40u64 <= limit {
+        return dir.clone()
+    }
+    let euid = sos_geteuid()
+    let hash = ba_protocol.fnv1a64_hex(dir)
+    "/tmp/baku-wake-${euid}-${hash}"
+}
+
+priv fn res_epoch_hash_hex(epoch: str) -> str {
+    res_hex_trimmed(ba_protocol.fnv1a64(epoch))
+}
+
+priv fn res_waiter_path(dir: str, pid: u32, epoch: str) -> str needs { SupOs } {
+    let signals = res_signal_dir(dir)
+    let name = "${res_WAKE_PREFIX}${pid}-${res_epoch_hash_hex(epoch)}${res_WAKE_SUFFIX}"
+    std.path.join(signals, name)
+}
+
+priv fn res_wake_name_parts(name: str) -> Option<(u32, u64)> {
+    if !name.starts_with(res_WAKE_PREFIX) || !name.ends_with(res_WAKE_SUFFIX) { return .None }
+    let rest = name[res_WAKE_PREFIX.len()..name.len() - res_WAKE_SUFFIX.len()].clone()
+    let dash: i64 = -1i64
+    let i: u64 = 0
+    while i < rest.len() {
+        if rest.byte(i) == '-' {
+            dash = i.to_i64()
+            break
+        }
+        i = i + 1u64
+    }
+    if dash <= 0i64 { return .None }
+    let pid_s = rest[0..dash.to_u64()].clone()
+    let hash_s = rest[dash.to_u64() + 1u64..].clone()
+    let pid_opt = res_parse_u32_name(pid_s)
+    let .Some(pid) = pid_opt else { return .None }
+    let hash_opt = res_parse_hex_u64(hash_s)
+    let .Some(hash) = hash_opt else { return .None }
+    .Some((pid, hash))
+}
+
+priv fn res_wake_code(path: str) -> i32 needs { SupOs } {
+    let r = sos_unix_connect(path.clone(), 0u64)
+    match r {
+        .Ok(fd) => {
+            sos_close(fd)
+            return 0i32
+        }
+        .Err(_) => {
+            let e = SupOs.last_errno()
+            if e == std.os.EPROTOTYPE { return 0i32 }
+            if e == std.os.ECONNREFUSED { return 1i32 }
+            return 2i32
+        }
+    }
+}
+
+priv fn res_waiter_alive(dir: str, pid: u32, epoch: str) -> bool needs { SupOs } {
+    let path = res_waiter_path(dir, pid, epoch)
+    if sos_is_windows() {
+        let st = sos_lstat(path)
+        if !st.exists { return false }
+        return sos_proc_alive(pid, 0u64)
+    }
+    res_wake_code(path) == 0i32
+}
+
+priv fn res_wake_waiters(dir: str) needs { SupOs, std.sys.Fs } {
+    let signals = res_signal_dir(dir)
+    let listed = res_list_entries(signals)
+    if listed is .Err(_) { return }
+    if listed is .Ok(entries) {
+        for entry in entries {
+            let name = entry.name.clone()
+            if name.starts_with(res_WAKE_PREFIX) && name.ends_with(res_WAKE_SUFFIX) {
+                let path = std.path.join(res_signal_dir(dir), name)
+                sos_wake_send(path)
+            }
+        }
+    }
+}
+
+pub fn res_contended(handle: u64) -> bool needs { SupOs, std.sys.Fs } {
+    let permit = match res_permit_load(handle) {
+        .Some(p) => p,
+        .None => { return false }
+    }
+    let signals = res_signal_dir(permit.dir.clone())
+    let listed = res_list_entries(signals)
+    if listed is .Ok(entries) {
+        for entry in entries {
+            let name = entry.name.clone()
+            if name.starts_with(res_WAKE_PREFIX) && name.ends_with(res_WAKE_SUFFIX) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn res_sweep_waiters(dir: str) needs { SupOs, std.sys.Fs } {
+    let signals = res_signal_dir(dir)
+    let listed = res_list_entries(signals.clone())
+    if listed is .Err(_) { return }
+    if listed is .Ok(entries) {
+        for entry in entries {
+            let name = entry.name.clone()
+            let parsed = res_wake_name_parts(name)
+            if parsed is .Some(pair) {
+                let pid = pair.0
+                if pid > 0u32 {
+                    let path = std.path.join(signals.clone(), name.clone())
+                    if sos_is_windows() {
+                        if !sos_proc_alive(pid, 0u64) {
+                            let _ = sos_unlink(path)
+                        }
+                    } else {
+                        if res_wake_code(path) == 1i32 {
+                            let _ = sos_unlink(std.path.join(signals.clone(), name))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn res_state_to_json(s: ResState) -> std.json.Value {
+    let o = std.json.object()
+    o.push("format", std.json.Value.from_u64(s.format))
+    o.push("slot", std.json.Value.from_u64(s.slot))
+    o.push("epoch", std.json.Value.Str { value: s.epoch.clone() })
+    o.push("pid", std.json.Value.from_u64(s.pid.to_u64()))
+    o.push("idle_ms", std.json.Value.from_u64(s.idle_ms))
+    o.push("eligible", std.json.Value.Bool { value: s.eligible })
+    o.push("pinned", std.json.Value.Bool { value: s.pinned })
+    o.finish()
+}
+
+priv fn res_state_from_json(v: std.json.Value) -> Option<ResState> {
+    let fmt_opt = ba_protocol.json_u64(v, "format")
+    let .Some(fmt) = fmt_opt else { return .None }
+    if fmt != res_FORMAT { return .None }
+    let slot_opt = ba_protocol.json_u64(v, "slot")
+    let .Some(slot) = slot_opt else { return .None }
+    let epoch_opt = ba_protocol.json_str(v, "epoch")
+    let .Some(epoch) = epoch_opt else { return .None }
+    let pid_opt = ba_protocol.json_u64(v, "pid")
+    let .Some(pid_u64) = pid_opt else { return .None }
+    if pid_u64 > 4294967295u64 { return .None }
+    let idle_opt = ba_protocol.json_u64(v, "idle_ms")
+    let .Some(idle_ms) = idle_opt else { return .None }
+    let elig_opt = ba_protocol.json_bool(v, "eligible")
+    let .Some(eligible) = elig_opt else { return .None }
+    let pinned = ba_protocol.json_bool(v, "pinned") ?? false
+    .Some(ResState {
+        format: fmt
+        slot: slot
+        epoch: epoch
+        pid: pid_u64.to_u32()
+        idle_ms: idle_ms
+        eligible: eligible
+        pinned: pinned
+    })
+}
+
+priv fn res_request_to_json(r: ResRequest) -> std.json.Value {
+    let o = std.json.object()
+    o.push("format", std.json.Value.from_u64(r.format))
+    o.push("slot", std.json.Value.from_u64(r.slot))
+    o.push("target_epoch", std.json.Value.Str { value: r.target_epoch.clone() })
+    o.push("requester_epoch", std.json.Value.Str { value: r.requester_epoch.clone() })
+    o.push("requester_pid", std.json.Value.from_u64(r.requester_pid.to_u64()))
+    o.push("at_ms", std.json.Value.from_u64(r.at_ms))
+    o.finish()
+}
+
+priv fn res_request_from_json(v: std.json.Value, slot_expected: u64) -> Option<ResRequest> {
+    let fmt_opt = ba_protocol.json_u64(v, "format")
+    let .Some(fmt) = fmt_opt else { return .None }
+    if fmt != res_FORMAT { return .None }
+    let slot_opt = ba_protocol.json_u64(v, "slot")
+    let .Some(slot) = slot_opt else { return .None }
+    if slot != slot_expected { return .None }
+    let target_opt = ba_protocol.json_str(v, "target_epoch")
+    let .Some(target) = target_opt else { return .None }
+    let req_epoch_opt = ba_protocol.json_str(v, "requester_epoch")
+    let .Some(req_epoch) = req_epoch_opt else { return .None }
+    let pid_opt = ba_protocol.json_u64(v, "requester_pid")
+    let .Some(pid_u64) = pid_opt else { return .None }
+    if pid_u64 > 4294967295u64 { return .None }
+    let at_opt = ba_protocol.json_u64(v, "at_ms")
+    let .Some(at_ms) = at_opt else { return .None }
+    .Some(ResRequest {
+        format: fmt
+        slot: slot
+        target_epoch: target
+        requester_epoch: req_epoch
+        requester_pid: pid_u64.to_u32()
+        at_ms: at_ms
+    })
+}
+
+priv fn res_write_state(dir: str, state: ResState) -> Result<(), str> needs { SupOs } {
+    let slot = state.slot
+    let text = std.json.Value.encode(res_state_to_json(state))
+    write_atomic(res_state_path(dir, slot), std.bytes.of_str(text))
+}
+
+priv fn res_read_state(path: str) -> Option<ResState> needs { std.sys.Fs } {
+    let text = res_read_text_opt(path)
+    let .Some(raw) = text else { return .None }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw.trim())
+    match parsed {
+        .Ok(v) => res_state_from_json(v)
+        .Err(_) => .None,
+    }
+}
+
+priv fn res_write_request(dir: str, request: ResRequest) -> Result<(), str> needs { SupOs } {
+    let slot = request.slot
+    let text = std.json.Value.encode(res_request_to_json(request))
+    match write_atomic(res_request_path(dir, slot), std.bytes.of_str(text)) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("${res_CAPACITY}: cannot write park request in ${dir}: ${e}"),
+    }
+}
+
+priv fn res_request_record(dir: str, slot: u64) -> Option<ResRequest> needs { std.sys.Fs } {
+    let text = res_read_text_opt(res_request_path(dir, slot))
+    let .Some(raw) = text else { return .None }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw.trim())
+    match parsed {
+        .Ok(v) => res_request_from_json(v, slot)
+        .Err(_) => .None,
+    }
+}
+
+priv fn res_request_live(dir: str, request: ResRequest) -> bool needs { SupOs } {
+    if res_now_ms().saturating_sub(request.at_ms) > res_PARK_WAIT_MS {
+        return false
+    }
+    res_waiter_alive(dir, request.requester_pid, request.requester_epoch)
+}
+
+priv fn res_read_request_live(dir: str, slot: u64) -> Option<ResRequest>
+    needs { SupOs, std.sys.Fs } {
+    let req = res_request_record(dir, slot)
+    let .Some(r) = req else { return .None }
+    if res_request_live(dir, r) { .Some(r) } else { .None }
+}
+
+priv fn res_now_ms() -> u64 needs { SupOs } {
+    sos_now_ms()
+}
+
+priv fn res_idle_next(last: u64) -> u64 needs { SupOs } {
+    let now = sos_now_ms()
+    if now > last { now } else { last.saturating_add(1u64) }
+}
+
+priv fn res_next_epoch() -> str needs { SupOs } {
+    let pid = sos_getpid()
+    let bytes = sos_random_bytes(16u64)
+    let a: u64 = if bytes.len() >= 16u64 {
+        let x = 0u64
+        let i: u64 = 0
+        while i < 8u64 {
+            x = x | (bytes[i].to_u64() << (8u64 * i))
+            i = i + 1u64
+        }
+        x
+    } else {
+        0u64
+    }
+    let b: u64 = if bytes.len() >= 16u64 {
+        let x = 0u64
+        let i: u64 = 8
+        while i < 16u64 {
+            x = x | (bytes[i].to_u64() << (8u64 * (i - 8u64)))
+            i = i + 1u64
+        }
+        x
+    } else {
+        sos_now_ms()
+    }
+    "${pid}-${res_hex_trimmed(sos_now_ms())}-${res_hex_trimmed(a)}-${res_hex_trimmed(b)}"
+}
+
+priv fn res_u64_i64(v: u64) -> i64 {
+    if v > 9223372036854775807u64 { 9223372036854775807i64 } else { v.to_i64() }
+}
+
+priv fn res_floor_mib() -> Option<u64> needs { std.sys.Env } {
+    let raw = std.sys.Env.var("BAKU_RENDERER_MIN_FREE_MIB")
+    let .Some(s) = raw else { return .None }
+    let parsed = res_parse_u64_strict(s)
+    let .Some(mib) = parsed else { return .None }
+    if mib > 18446744073709551615u64 / res_MIB { return .None }
+    .Some(mib)
+}
+
+priv fn res_headroom() -> Option<i64> needs { SupOs, std.sys.Env } {
+    let total_opt = sos_mem_total_bytes()
+    let avail_opt = sos_mem_available_bytes()
+    let .Some(total) = total_opt else { return .None }
+    let .Some(available) = avail_opt else { return .None }
+    let env_mib = res_floor_mib()
+    let floor: u64 = if env_mib is .Some(mm) {
+        mm * res_MIB
+    } else {
+        let pct = (total / 100u64) * 15u64
+        if pct > res_GIANT { pct } else { res_GIANT }
+    }
+    let free = res_u64_i64(available) - res_u64_i64(floor)
+    .Some(free)
+}
+
+priv fn res_memory_pressure(reserve: u64) -> bool needs { SupOs, std.sys.Env } {
+    match res_headroom() {
+        .Some(free) => free < res_u64_i64(reserve)
+        .None => false,
+    }
+}
+
+pub fn res_mem_retire(rss: u64, oldest: bool, idle_ms: u64) -> bool
+    needs { SupOs, std.sys.Env } {
+    let _ = idle_ms
+    match res_headroom() {
+        .None => false
+        .Some(free) => {
+            if free < 0i64 {
+                oldest
+            } else {
+                let bytes = res_u64_i64(rss)
+                bytes >= res_u64_i64(res_GIANT) && bytes > free
+            }
+        }
+    }
+}
+
+priv fn res_permit_to_json(p: ResPermit) -> std.json.Value {
+    let o = std.json.object()
+    o.push("k", std.json.Value.from_u64(res_KIND_PERMIT.to_u64()))
+    o.push("fd", std.json.Value.from_i64(p.fd))
+    o.push("dir", std.json.Value.Str { value: p.dir.clone() })
+    o.push("index", std.json.Value.from_u64(p.index))
+    o.push("epoch", std.json.Value.Str { value: p.epoch.clone() })
+    o.push("pinned", std.json.Value.Bool { value: p.pinned })
+    o.push("limit", std.json.Value.from_u64(p.limit))
+    o.push("rss", std.json.Value.from_u64(p.rss))
+    o.push("last_idle_ms", std.json.Value.from_u64(p.last_idle_ms))
+    o.finish()
+}
+
+priv fn res_permit_load(handle: u64) -> Option<ResPermit> needs { SupOs } {
+    let got = sos_ht_get(handle)
+    let .Some(raw) = got else { return .None }
+    let text = res_vec_to_str(raw)
+    let .Some(t) = text else { return .None }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(t)
+    let v = match parsed {
+        .Ok(v) => v
+        .Err(_) => return .None,
+    }
+    if ba_protocol.json_u64(v, "k") != .Some(res_KIND_PERMIT.to_u64()) { return .None }
+    let fd = ba_protocol.json_i64(v, "fd") ?? -1i64
+    let dir = ba_protocol.json_str(v, "dir") ?? ""
+    let index = ba_protocol.json_u64(v, "index") ?? 0u64
+    let epoch = ba_protocol.json_str(v, "epoch") ?? ""
+    let pinned = ba_protocol.json_bool(v, "pinned") ?? false
+    let limit = ba_protocol.json_u64(v, "limit") ?? 0u64
+    let rss = ba_protocol.json_u64(v, "rss") ?? 0u64
+    let last_idle_ms = ba_protocol.json_u64(v, "last_idle_ms") ?? 0u64
+    .Some(ResPermit {
+        handle: handle
+        fd: fd
+        dir: dir
+        index: index
+        epoch: epoch
+        pinned: pinned
+        limit: limit
+        rss: rss
+        last_idle_ms: last_idle_ms
+    })
+}
+
+priv fn res_permit_store(p: ResPermit) -> bool needs { SupOs } {
+    let text = std.json.Value.encode(res_permit_to_json(p))
+    sos_ht_set(p.handle, text)
+}
+
+priv fn res_unlock_close(fd: i64) needs { SupOs } {
+    if fd >= 0i64 {
+        sos_flock_unlock(fd)
+        sos_close(fd)
+    }
+}
+
+priv fn res_alloc_lock(dir: str) -> Result<i64, str> needs { SupOs } {
+    let path = res_alloc_path(dir)
+    let opened = sos_open_lock(path.clone(), true, false)
+    let fd: i64 = match opened {
+        .Ok(f) => f
+        .Err(e) => return .Err("${res_CAPACITY}: cannot open GPU residency lock ${path}: ${e}"),
+    }
+    match sos_flock_ex(fd) {
+        .Ok(_) => .Ok(fd)
+        .Err(e) => {
+            sos_close(fd)
+            .Err("${res_CAPACITY}: residency allocator lock failed: ${e}")
+        }
+    }
+}
+
+priv fn res_try_lock_path(path: str) -> Result<Option<i64>, str> needs { SupOs } {
+    loop {
+        let opened = sos_open_lock(path.clone(), true, false)
+        let fd: i64 = match opened {
+            .Ok(f) => f
+            .Err(e) => return .Err("${res_CAPACITY}: cannot open GPU residency lock ${path}: ${e}"),
+        }
+        let locked = sos_flock_try_ex(fd)
+        match locked {
+            .Ok(true) => {
+                if sos_same_file(fd, path) {
+                    return .Ok(.Some(fd))
+                }
+                sos_flock_unlock(fd)
+                sos_close(fd)
+            }
+            .Ok(false) => {
+                sos_close(fd)
+                return .Ok(.None)
+            }
+            .Err(e) => {
+                sos_close(fd)
+                return .Err("${res_CAPACITY}: flock failed on ${path}: ${e}")
+            }
+        }
+    }
+}
+
+priv fn res_remove_own_request(dir: str, slot: u64, requester_epoch: str) needs { SupOs, std.sys.Fs } {
+    let rec = res_request_record(dir, slot)
+    if rec is .Some(r) {
+        if r.requester_epoch == requester_epoch {
+            let _ = sos_unlink(res_request_path(dir, slot))
+        }
+    }
+}
+
+priv fn res_remove_request_for_target(dir: str, slot: u64, target_epoch: str) needs { SupOs, std.sys.Fs } {
+    let rec = res_request_record(dir, slot)
+    if rec is .Some(r) {
+        if r.target_epoch == target_epoch {
+            let _ = sos_unlink(res_request_path(dir, slot))
+        }
+    }
+}
+
+priv fn res_permit_from_file(dir: str, slot: u64, epoch: str, fd: i64, limit: u64)
+    -> Result<u64, str> needs { SupOs } {
+    let _ = sos_unlink(res_state_path(dir, slot))
+    let _ = sos_unlink(res_request_path(dir, slot))
+    let idle_val = res_idle_next(0u64)
+    let state = ResState {
+        format: res_FORMAT
+        slot: slot
+        epoch: epoch.clone()
+        pid: sos_getpid()
+        idle_ms: idle_val
+        eligible: false
+        pinned: false
+    }
+    match res_write_state(dir, state) {
+        .Ok(_) => {}
+        .Err(e) => {
+            sos_flock_unlock(fd)
+            sos_close(fd)
+            return .Err("${res_CAPACITY}: cannot publish residency state in ${dir}: ${e}")
+        }
+    }
+    let permit = ResPermit {
+        handle: 0u64
+        fd: fd
+        dir: dir.clone()
+        index: slot
+        epoch: epoch.clone()
+        pinned: false
+        limit: limit
+        rss: 0u64
+        last_idle_ms: idle_val
+    }
+    let text = std.json.Value.encode(res_permit_to_json(permit))
+    let handle = sos_ht_put(res_KIND_PERMIT, text)
+    .Ok(handle)
+}
+
+priv fn res_close_free(has_free: bool, fd: i64) needs { SupOs } {
+    if has_free && fd >= 0i64 {
+        sos_flock_unlock(fd)
+        sos_close(fd)
+    }
+}
+
+priv fn res_attempt(dir: str, limit: u64, epoch: str, pressure: bool)
+    -> Result<ResAttempt, str> needs { SupOs, std.sys.Fs } {
+    let occupants = Vec.new<ResOccupant>()
+    let has_free = false
+    let free_slot = 0u64
+    let free_fd = -1i64
+    let slot: u64 = 1u64
+    while slot <= limit {
+        let lock_path = res_slot_lock_path(dir, slot)
+        let locked = res_try_lock_path(lock_path)
+        match locked {
+            .Err(e) => {
+                res_close_free(has_free, free_fd)
+                return .Err(e.clone())
+            }
+            .Ok(.Some(fd)) => {
+                if pressure {
+                    if !has_free {
+                        has_free = true
+                        free_slot = slot
+                        free_fd = fd
+                    } else {
+                        sos_flock_unlock(fd)
+                        sos_close(fd)
+                    }
+                } else {
+                    let made = res_permit_from_file(dir, slot, epoch, fd, limit)
+                    match made {
+                        .Ok(handle) => return .Ok(ResAttempt.Permit { handle: handle })
+                        .Err(e) => return .Err(e),
+                    }
+                }
+            }
+            .Ok(.None) => {
+                let state_opt = res_read_state(res_state_path(dir, slot))
+                if state_opt is .Some(state) {
+                    let requested = false
+                    let live_req = res_read_request_live(dir, slot)
+                    if live_req is .Some(req) {
+                        if req.target_epoch == state.epoch && state.eligible {
+                            requested = true
+                        } else {
+                            let _ = sos_unlink(res_request_path(dir, slot))
+                        }
+                    }
+                    occupants.push(ResOccupant { slot: slot, state: state, requested: requested })
+                }
+            }
+        }
+        slot = slot + 1u64
+    }
+    let existing_slot = 0u64
+    let existing_epoch = ""
+    let has_existing = false
+    for occ in occupants {
+        if occ.requested && !has_existing {
+            has_existing = true
+            existing_slot = occ.slot
+            existing_epoch = occ.state.epoch.clone()
+        }
+    }
+    if has_existing {
+        res_close_free(has_free, free_fd)
+        return .Ok(ResAttempt.Wait { has_req: true, slot: existing_slot, writer: existing_epoch })
+    }
+    let has_victim = false
+    let victim_slot = 0u64
+    let victim_epoch = ""
+    let victim_idle = 0u64
+    for occ in occupants {
+        if occ.state.eligible {
+            if !has_victim || occ.state.idle_ms < victim_idle || (occ.state.idle_ms == victim_idle && occ.slot < victim_slot) {
+                has_victim = true
+                victim_slot = occ.slot
+                victim_epoch = occ.state.epoch.clone()
+                victim_idle = occ.state.idle_ms
+            }
+        }
+    }
+    if has_victim {
+        res_close_free(has_free, free_fd)
+        let request = ResRequest {
+            format: res_FORMAT
+            slot: victim_slot
+            target_epoch: victim_epoch
+            requester_epoch: epoch.clone()
+            requester_pid: sos_getpid()
+            at_ms: res_now_ms()
+        }
+        match res_write_request(dir, request) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
+        }
+        res_wake_waiters(dir)
+        return .Ok(ResAttempt.Wait { has_req: true, slot: victim_slot, writer: epoch.clone() })
+    }
+    if has_free {
+        let made = res_permit_from_file(dir, free_slot, epoch, free_fd, limit)
+        match made {
+            .Ok(handle) => return .Ok(ResAttempt.Permit { handle: handle })
+            .Err(e) => return .Err(e),
+        }
+    }
+    let any_unpinned = false
+    let reasons = ""
+    let first_reason = true
+    for occ in occupants {
+        if !occ.state.pinned { any_unpinned = true }
+        if !first_reason { reasons.push(", ") }
+        reasons.push("slot ${occ.slot} pid ${occ.state.pid} pinned")
+        first_reason = false
+    }
+    if any_unpinned {
+        return .Ok(ResAttempt.Wait { has_req: false, slot: 0u64, writer: "" })
+    }
+    let held = if reasons.len() == 0u64 { "workers without residency state" } else { reasons }
+    .Err("${res_CAPACITY}: all ${limit} GPU residency slots are held by non-parkable workers (${held})")
+}
+
+priv fn res_cleanup_own_request(dir: str, slot: u64, epoch: str) -> Result<(), str>
+    needs { SupOs, std.sys.Fs } {
+    let fd = res_alloc_lock(dir)?
+    res_remove_own_request(dir, slot, epoch)
+    res_unlock_close(fd)
+    .Ok(())
+}
+
+priv fn res_waiter_register(dir: str, epoch: str) -> Result<(i64, str), str>
+    needs { SupOs, std.sys.Fs } {
+    let signals = res_signal_dir(dir)
+    if signals != dir {
+        res_ensure_private_dir(signals)?
+    }
+    let path = res_waiter_path(dir, sos_getpid(), epoch)
+    let bound = sos_wake_bind(path.clone())
+    match bound {
+        .Ok(fd) => .Ok((fd, path))
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn res_waiter_drop(fd: i64, path: str) needs { SupOs } {
+    if path.len() > 0u64 { let _ = sos_unlink(path) }
+    if fd >= 0i64 { sos_close(fd) }
+}
+
+priv fn res_prepare_dir(dir: str) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    match res_ensure_private_dir(dir) {
+        .Ok(_) => {}
+        .Err(e) => return .Err("${res_CAPACITY}: cannot create GPU residency directory ${dir}: ${e}"),
+    }
+    let st = sos_lstat(dir)
+    if !st.exists {
+        return .Err("${res_CAPACITY}: cannot inspect GPU residency directory ${dir}: not found")
+    }
+    if !st.is_dir {
+        return .Err("${res_CAPACITY}: GPU residency path ${dir} is not a directory")
+    }
+    if !sos_is_windows() && st.uid != sos_geteuid() {
+        return .Err("${res_CAPACITY}: GPU residency directory ${dir} belongs to another user")
+    }
+    let net = sos_fs_network_name(dir)
+    if net.len() > 0u64 {
+        return .Err("${res_CAPACITY}: GPU residency directory ${dir} is on ${net}; flock needs local storage")
+    }
+    res_sweep_waiters(dir)
+    .Ok(())
+}
+
+pub fn res_acquire(is_renderer: bool, limit: u32, prefix: str, author_rss: u64) -> Result<u64, str>
+    needs { SupOs, std.sys.Fs, std.sys.Env } {
+    if limit == 0u32 || limit.to_u64() > res_MAX_CEILING {
+        return .Err("${res_CAPACITY}: GPU residency limit ${limit} is outside 1..=${res_MAX_CEILING}")
+    }
+    let lim = limit.to_u64()
+    let dir = res_dir(prefix)
+    res_prepare_dir(dir.clone())?
+    let epoch = res_next_epoch()
+    let reg = res_waiter_register(dir.clone(), epoch.clone())
+    let (wake_fd, wake_path) = match reg {
+        .Ok(pair) => pair
+        .Err(e) => return .Err("${res_CAPACITY}: cannot register residency waiter: ${e}"),
+    }
+    let deadline = sos_mono_ms().saturating_add(res_PARK_WAIT_MS)
+    let pressure = is_renderer && res_memory_pressure(author_rss)
+    let own_has = false
+    let own_slot = 0u64
+    let outcome: Result<u64, str> = loop {
+        let alc = res_alloc_lock(dir.clone())
+        let alc_fd: i64 = match alc {
+            .Ok(fd) => fd
+            .Err(e) => break .Err(e),
+        }
+        let att = res_attempt(dir.clone(), lim, epoch.clone(), pressure)
+        let step = match att {
+            .Ok(a) => {
+                res_unlock_close(alc_fd)
+                a
+            }
+            .Err(e) => {
+                res_unlock_close(alc_fd)
+                break .Err(e)
+            }
+        }
+        match step {
+            .Permit { handle } => break .Ok(handle)
+            .Wait { has_req, slot, writer } => {
+                if has_req && writer == epoch {
+                    own_has = true
+                    own_slot = slot
+                }
+            }
+        }
+        let left = deadline.saturating_sub(sos_mono_ms())
+        if left == 0u64 {
+            break .Err("${res_CAPACITY}: all ${limit} GPU residency slots are held and none was freed before the deadline")
+        }
+        let slice = if left < res_RECHECK_MS { left } else { res_RECHECK_MS }
+        if left > 0u64 {
+            let _ = sos_wake_wait(wake_fd, slice)
+        }
+    }
+    if own_has {
+        let cleaned = res_cleanup_own_request(dir.clone(), own_slot, epoch.clone())
+        if cleaned is .Err(e) {
+            res_waiter_drop(wake_fd, wake_path)
+            return .Err(e.clone())
+        }
+    }
+    res_waiter_drop(wake_fd, wake_path)
+    outcome
+}
+
+pub fn res_release(handle: u64) needs { SupOs, std.sys.Fs } {
+    let loaded = res_permit_load(handle)
+    let .Some(p) = loaded else { return }
+    let alc = res_alloc_lock(p.dir.clone())
+    match alc {
+        .Ok(afd) => {
+            let sp = res_state_path(p.dir.clone(), p.index)
+            let st_opt = res_read_state(sp.clone())
+            if st_opt is .Some(s) {
+                if s.epoch == p.epoch {
+                    let _ = sos_unlink(sp)
+                }
+            }
+            res_remove_request_for_target(p.dir.clone(), p.index, p.epoch.clone())
+            sos_flock_unlock(p.fd)
+            sos_close(p.fd)
+            res_unlock_close(afd)
+        }
+        .Err(_) => {
+            sos_flock_unlock(p.fd)
+            sos_close(p.fd)
+        }
+    }
+    res_wake_waiters(p.dir)
+    let _ = sos_ht_del(handle)
+}
+
+pub fn res_set_idle(handle: u64, idle: bool, idle_ms: u64)
+    needs { SupOs, std.sys.Fs, std.sys.Stdio } {
+    let loaded = res_permit_load(handle)
+    let .Some(p0) = loaded else { return }
+    let p = p0
+    if idle { p.pinned = false }
+    let used = if idle_ms == 0u64 { res_idle_next(p.last_idle_ms) } else { idle_ms }
+    p.last_idle_ms = used
+    let dir = p.dir.clone()
+    let slot = p.index
+    let state = ResState {
+        format: res_FORMAT
+        slot: slot
+        epoch: p.epoch.clone()
+        pid: sos_getpid()
+        idle_ms: used
+        eligible: idle
+        pinned: p.pinned
+    }
+    let wrote = res_write_state(dir.clone(), state)
+    let _ = res_permit_store(p)
+    match wrote {
+        .Ok(_) => res_wake_waiters(dir)
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[baku] warning: could not publish residency state for slot ${slot}: ${e}")
+        }
+    }
+}
+
+pub fn res_poll_request(handle: u64)
+    -> bool needs { SupOs, std.sys.Fs, std.sys.Stdio } {
+    let loaded = res_permit_load(handle)
+    let .Some(p) = loaded else { return false }
+    let rec = res_request_record(p.dir.clone(), p.index)
+    let .Some(req) = rec else { return false }
+    if !res_request_live(p.dir.clone(), req) {
+        res_reap_waiter_in(p.dir, req.requester_pid)
+        return false
+    }
+    req.target_epoch == p.epoch
+}
+
+pub fn res_decline(handle: u64) needs { SupOs, std.sys.Fs } {
+    let loaded = res_permit_load(handle)
+    let .Some(p0) = loaded else { return }
+    let p = p0
+    p.pinned = true
+    let dir = p.dir.clone()
+    let slot = p.index
+    let epoch = p.epoch.clone()
+    let idle_val = res_idle_next(p.last_idle_ms)
+    p.last_idle_ms = idle_val
+    let state = ResState {
+        format: res_FORMAT
+        slot: slot
+        epoch: epoch.clone()
+        pid: sos_getpid()
+        idle_ms: idle_val
+        eligible: false
+        pinned: true
+    }
+    let wrote = res_write_state(dir.clone(), state)
+    let _ = res_permit_store(p)
+    match wrote {
+        .Ok(_) => {
+            res_remove_request_for_target(dir.clone(), slot, epoch)
+            res_wake_waiters(dir)
+        }
+        .Err(_) => {}
+    }
+}
+
+pub fn res_oldest_idle(handle: u64) -> bool
+    needs { SupOs, std.sys.Fs } {
+    let loaded = res_permit_load(handle)
+    let .Some(p) = loaded else { return false }
+    let alc = res_alloc_lock(p.dir.clone())
+    let afd: i64 = match alc {
+        .Ok(fd) => fd
+        .Err(_) => return false,
+    }
+    let has_best = false
+    let best_idle = 0u64
+    let best_slot = 0u64
+    let best_epoch = ""
+    let slot: u64 = 1u64
+    while slot <= p.limit {
+        let st_opt = res_read_state(res_state_path(p.dir.clone(), slot))
+        if st_opt is .Some(st) {
+            if st.eligible {
+                let keep = true
+                if slot != p.index {
+                    let probe = res_try_lock_path(res_slot_lock_path(p.dir.clone(), slot))
+                    match probe {
+                        .Ok(.Some(fd)) => {
+                            sos_flock_unlock(fd)
+                            sos_close(fd)
+                            keep = false
+                        }
+                        .Ok(.None) => {}
+                        .Err(_) => {
+                            keep = false
+                        }
+                    }
+                }
+                if keep {
+                    if !has_best || st.idle_ms < best_idle || (st.idle_ms == best_idle && slot < best_slot) {
+                        has_best = true
+                        best_idle = st.idle_ms
+                        best_slot = slot
+                        best_epoch = st.epoch.clone()
+                    }
+                }
+            }
+        }
+        slot = slot + 1u64
+    }
+    res_unlock_close(afd)
+    has_best && best_epoch == p.epoch
+}
+
+pub fn res_should_retire(handle: u64) -> bool
+    needs { SupOs, std.sys.Fs, std.sys.Env } {
+    let loaded = res_permit_load(handle)
+    let .Some(p) = loaded else { return false }
+    match res_headroom() {
+        .None => false
+        .Some(free) => {
+            if free < 0i64 {
+                return res_oldest_idle(handle)
+            }
+            let rss_opt: Option<u64> = if p.rss != 0u64 {
+                .Some(p.rss)
+            } else {
+                sos_mem_rss_bytes()
+            }
+            match rss_opt {
+                .Some(bytes) => {
+                    let b = res_u64_i64(bytes)
+                    b >= res_u64_i64(res_GIANT) && b > free
+                }
+                .None => false,
+            }
+        }
+    }
+}
+
+pub fn res_set_rss(handle: u64, rss: u64) needs { SupOs } {
+    let loaded = res_permit_load(handle)
+    let .Some(p) = loaded else { return }
+    p.rss = rss
+    let _ = res_permit_store(p)
+}
+
+pub fn res_slot_index(handle: u64) -> u32 needs { SupOs } {
+    let loaded = res_permit_load(handle)
+    let .Some(p) = loaded else { return 0u32 }
+    if p.index > 4294967295u64 { 4294967295u32 } else { p.index.to_u32() }
+}
+
+priv fn res_reap_locked(dir: str, pid: u32) -> Result<(), str>
+    needs { SupOs, std.sys.Fs } {
+    let entries = res_list_entries(dir.clone())?
+    let removed = false
+    for entry in entries {
+        let name = entry.name.clone()
+        if !name.starts_with("slot-") || !name.ends_with(".request") { continue }
+        let mid = name[5u64..name.len() - 8u64].clone()
+        let slot_opt = res_parse_u64_trim(mid)
+        let .Some(slot) = slot_opt else { continue }
+        let rec = res_request_record(dir.clone(), slot)
+        if rec is .Some(req) {
+            if req.requester_pid == pid && !res_request_live(dir.clone(), req) {
+                let path = res_request_path(dir.clone(), slot)
+                let existed = sos_lstat(path.clone()).exists
+                match sos_unlink(path) {
+                    .Ok(_) => removed = true
+                    .Err(e) => {
+                        if existed {
+                            return .Err(e.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    res_sweep_waiters(dir.clone())
+    if removed {
+        res_wake_waiters(dir)
+    }
+    .Ok(())
+}
+
+priv fn res_reap_waiter_in(dir: str, pid: u32)
+    needs { SupOs, std.sys.Fs, std.sys.Stdio } {
+    if !res_owned_dir(dir.clone()) { return }
+    let alc = res_alloc_lock(dir.clone())
+    let afd: i64 = match alc {
+        .Ok(fd) => fd
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[baku] warning: retire residency waiter ${pid}: ${e}")
+            return
+        }
+    }
+    let outcome = res_reap_locked(dir, pid)
+    res_unlock_close(afd)
+    match outcome {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[baku] warning: retire residency waiter ${pid}: ${e}")
+        }
+    }
+}
+
+pub fn res_reap_waiter(prefix: str, pid: u32)
+    needs { SupOs, std.sys.Fs, std.sys.Stdio } {
+    res_reap_waiter_in(res_dir(prefix), pid)
+}
+
+pub fn res_has_idle_capacity(limit: u32, prefix: str) -> Result<bool, str>
+    needs { SupOs, std.sys.Fs } {
+    if limit == 0u32 || limit.to_u64() > res_MAX_CEILING {
+        return .Ok(false)
+    }
+    let dir = res_dir(prefix)
+    res_prepare_dir(dir.clone())?
+    let afd = res_alloc_lock(dir.clone())?
+    let found = false
+    let slot: u64 = 1u64
+    while slot <= limit.to_u64() {
+        let probe = res_try_lock_path(res_slot_lock_path(dir.clone(), slot))
+        match probe {
+            .Ok(.Some(fd)) => {
+                sos_flock_unlock(fd)
+                sos_close(fd)
+                found = true
+                break
+            }
+            .Ok(.None) => {}
+            .Err(e) => {
+                res_unlock_close(afd)
+                return .Err(e.clone())
+            }
+        }
+        slot = slot + 1u64
+    }
+    res_unlock_close(afd)
+    .Ok(found)
+}
+
+pub fn res_try_acquire_idle_capacity(limit: u32, prefix: str) -> Result<Option<u64>, str>
+    needs { SupOs, std.sys.Fs } {
+    if limit == 0u32 || limit.to_u64() > res_MAX_CEILING {
+        return .Err("${res_CAPACITY}: GPU residency limit ${limit} is outside 1..=${res_MAX_CEILING}")
+    }
+    let dir = res_dir(prefix)
+    res_prepare_dir(dir.clone())?
+    let epoch = res_next_epoch()
+    let afd = res_alloc_lock(dir.clone())?
+    let slot: u64 = 1u64
+    while slot <= limit.to_u64() {
+        let probe = res_try_lock_path(res_slot_lock_path(dir.clone(), slot))
+        match probe {
+            .Ok(.Some(fd)) => {
+                let made = res_permit_from_file(dir.clone(), slot, epoch.clone(), fd, limit.to_u64())
+                res_unlock_close(afd)
+                return match made {
+                    .Ok(handle) => .Ok(.Some(handle))
+                    .Err(e) => .Err(e),
+                }
+            }
+            .Ok(.None) => {}
+            .Err(e) => {
+                res_unlock_close(afd)
+                return .Err(e.clone())
+            }
+        }
+        slot = slot + 1u64
+    }
+    res_unlock_close(afd)
+    .Ok(.None)
+}
+
+
+priv fn res_test_u64(r: Result<u64, str>) -> u64 needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v
+        .Err(e) => {
+            std.test.fail_msg(e)
+            0u64
+        }
+    }
+}
+
+priv fn res_test_bool(r: Result<bool, str>) -> bool needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v
+        .Err(e) => {
+            std.test.fail_msg(e)
+            false
+        }
+    }
+}
+
+priv fn res_test_opt_u64(r: Result<Option<u64>, str>) -> Option<u64> needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v
+        .Err(e) => {
+            std.test.fail_msg(e)
+            .None
+        }
+    }
+}
+
+priv fn res_test_pair(move r: Result<(i64, str), str>) -> (i64, str) needs { std.test.Asserts } {
+    let .Ok(v) = r else {
+        std.test.fail_msg("residency waiter register failed")
+        return (0i64, "")
+    }
+    v
+}
+
+priv fn res_test_unit(r: Result<(), str>) needs { std.test.Asserts } {
+    match r {
+        .Ok(_) => {}
+        .Err(e) => std.test.fail_msg(e),
+    }
+}
+test "residency acquire release state files oldest idle and tie break" {
+    provide { std.sys.Host, SupOs } {
+        let root = ".a07-rsa-${sos_getpid()}"
+        std.sys.Fs.make_dir_all(root.clone())?
+        defer { let _ = sos_remove_tree(root.clone()) }
+        let prefix = std.path.join(root, "slot")
+        let h1 = res_test_u64(res_acquire(false, 2u32, prefix.clone(), 0u64))
+        assert h1 != 0u64
+        assert res_slot_index(h1) == 1u32
+        let dir = res_dir(prefix.clone())
+        assert (sos_stat(dir.clone()).mode & 0o777u32) == 0o700u32
+        assert sos_stat(dir.clone()).uid == sos_geteuid()
+        let lock1 = res_slot_lock_path(dir.clone(), 1u64)
+        assert (sos_stat(lock1.clone()).mode & 0o777u32) == 0o600u32
+        let st_opt = res_read_state(res_state_path(dir.clone(), 1u64))
+        let .Some(st) = st_opt else { return }
+        assert st.format == 1u64 && st.slot == 1u64 && st.pid == sos_getpid()
+        assert !st.eligible && !st.pinned
+        res_set_idle(h1, true, 12345u64)
+        let .Some(st1) = res_read_state(res_state_path(dir.clone(), 1u64)) else { return }
+        assert st1.eligible && !st1.pinned && st1.idle_ms == 12345u64
+        assert res_oldest_idle(h1)
+        let h2 = res_test_u64(res_acquire(false, 2u32, prefix.clone(), 0u64))
+        assert h2 != 0u64
+        assert res_slot_index(h2) == 2u32
+        res_set_idle(h2, true, 20000u64)
+        assert res_oldest_idle(h1)
+        assert !res_oldest_idle(h2)
+        res_set_idle(h2, true, 12345u64)
+        assert res_oldest_idle(h1)
+        assert !res_oldest_idle(h2)
+        res_release(h1)
+        assert !sos_stat(res_state_path(dir.clone(), 1u64)).exists
+        assert sos_stat(lock1.clone()).exists
+        assert res_read_state(res_state_path(dir.clone(), 2u64)) is .Some
+        res_release(h2)
+        assert !sos_stat(res_state_path(dir.clone(), 2u64)).exists
+    }
+}
+
+test "residency park request decline pin and dead waiter reap" {
+    provide { std.sys.Host, SupOs } {
+        let root = ".a07-rsp-${sos_getpid()}"
+        std.sys.Fs.make_dir_all(root.clone())?
+        defer { let _ = sos_remove_tree(root.clone()) }
+        let prefix = std.path.join(root, "slot")
+        let h = res_test_u64(res_acquire(false, 1u32, prefix.clone(), 0u64))
+        assert h != 0u64
+        res_set_idle(h, true, 1000u64)
+        let dir = res_dir(prefix.clone())
+        let .Some(st) = res_read_state(res_state_path(dir.clone(), 1u64)) else { return }
+        let epoch = st.epoch.clone()
+        let other = "other-epoch"
+        let (wfd, wpath) = res_test_pair(res_waiter_register(dir.clone(), other.clone()))
+        let req = ResRequest {
+            format: 1u64
+            slot: 1u64
+            target_epoch: epoch.clone()
+            requester_epoch: other.clone()
+            requester_pid: sos_getpid()
+            at_ms: res_now_ms()
+        }
+        res_test_unit(res_write_request(dir.clone(), req))
+        assert res_poll_request(h)
+        res_decline(h)
+        assert !res_poll_request(h)
+        let .Some(st2) = res_read_state(res_state_path(dir.clone(), 1u64)) else { return }
+        assert st2.pinned && !st2.eligible
+        assert !sos_stat(res_request_path(dir.clone(), 1u64)).exists
+        res_set_idle(h, true, 2000u64)
+        let .Some(st3) = res_read_state(res_state_path(dir.clone(), 1u64)) else { return }
+        assert !st3.pinned && st3.eligible
+        let stale = ResRequest {
+            format: 1u64
+            slot: 1u64
+            target_epoch: "bogus".clone()
+            requester_epoch: other.clone()
+            requester_pid: sos_getpid()
+            at_ms: res_now_ms()
+        }
+        res_test_unit(res_write_request(dir.clone(), stale))
+        assert !res_poll_request(h)
+        let req_path = res_request_path(dir.clone(), 1u64)
+        let _ = sos_unlink(req_path.clone())
+        let dead = ResRequest {
+            format: 1u64
+            slot: 1u64
+            target_epoch: epoch.clone()
+            requester_epoch: "dead-epoch".clone()
+            requester_pid: 999999u32
+            at_ms: res_now_ms()
+        }
+        res_test_unit(res_write_request(dir.clone(), dead))
+        assert !res_poll_request(h)
+        assert !sos_stat(req_path).exists
+        res_release(h)
+        res_waiter_drop(wfd, wpath)
+    }
+}
+
+test "residency pinned full capacity error and limit validation" {
+    provide { std.sys.Host, SupOs } {
+        let root = ".a07-rsc-${sos_getpid()}"
+        std.sys.Fs.make_dir_all(root.clone())?
+        defer { let _ = sos_remove_tree(root.clone()) }
+        let prefix = std.path.join(root, "slot")
+        let bad0 = res_acquire(false, 0u32, prefix.clone(), 0u64)
+        assert bad0 is .Err(m0) && m0 == "SESSION_CAPACITY: GPU residency limit 0 is outside 1..=64"
+        let bad65 = res_acquire(false, 65u32, prefix.clone(), 0u64)
+        assert bad65 is .Err(m65) && m65 == "SESSION_CAPACITY: GPU residency limit 65 is outside 1..=64"
+        let h = res_test_u64(res_acquire(false, 1u32, prefix.clone(), 0u64))
+        assert h != 0u64
+        res_decline(h)
+        let full = res_acquire(false, 1u32, prefix.clone(), 0u64)
+        let pid = sos_getpid().to_u64()
+        let want = "SESSION_CAPACITY: all 1 GPU residency slots are held by non-parkable workers (slot 1 pid ${pid} pinned)"
+        assert full is .Err(msg) && msg == want
+        res_release(h)
+    }
+}
+
+test "residency memory headroom retire regimes and should retire" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, SupOs } {
+        std.sys.Env.Test.set("BAKU_RENDERER_MIN_FREE_MIB", "999999999")
+        assert res_mem_retire(0u64, true, 0u64)
+        assert !res_mem_retire(0u64, false, 0u64)
+        let root = ".a07-rsm-${sos_getpid()}"
+        std.sys.Fs.make_dir_all(root.clone())?
+        defer { let _ = sos_remove_tree(root.clone()) }
+        let prefix = std.path.join(root, "slot")
+        let h = res_test_u64(res_acquire(false, 1u32, prefix.clone(), 0u64))
+        assert h != 0u64
+        res_set_idle(h, true, 1000u64)
+        assert res_should_retire(h)
+        std.sys.Env.Test.set("BAKU_RENDERER_MIN_FREE_MIB", "0")
+        res_set_rss(h, 1024u64)
+        assert !res_should_retire(h)
+        res_set_rss(h, 9223372036854775807u64)
+        assert res_should_retire(h)
+        res_release(h)
+    }
+}
+
+test "residency farm idle capacity probes without parking" {
+    provide { std.sys.Host, SupOs } {
+        let root = ".a07-rsf-${sos_getpid()}"
+        std.sys.Fs.make_dir_all(root.clone())?
+        defer { let _ = sos_remove_tree(root.clone()) }
+        let prefix = std.path.join(root, "slot")
+        assert res_test_bool(res_has_idle_capacity(1u32, prefix.clone()))
+        let h = res_test_u64(res_acquire(false, 1u32, prefix.clone(), 0u64))
+        assert h != 0u64
+        assert !res_test_bool(res_has_idle_capacity(1u32, prefix.clone()))
+        let none: Option<u64> = res_test_opt_u64(res_try_acquire_idle_capacity(1u32, prefix.clone()))
+        assert none is .None
+        let dir = res_dir(prefix.clone())
+        assert !sos_stat(res_request_path(dir.clone(), 1u64)).exists
+        res_release(h)
+        assert res_test_bool(res_has_idle_capacity(1u32, prefix.clone()))
+        let h2: Option<u64> = res_test_opt_u64(res_try_acquire_idle_capacity(1u32, prefix.clone()))
+        let .Some(hh) = h2 else { return }
+        assert res_slot_index(hh) == 1u32
+        res_release(hh)
+        assert !res_test_bool(res_has_idle_capacity(0u32, prefix.clone()))
+        let e0 = res_try_acquire_idle_capacity(0u32, prefix.clone())
+        assert e0 is .Err(em0) && em0 == "SESSION_CAPACITY: GPU residency limit 0 is outside 1..=64"
+        let e65 = res_try_acquire_idle_capacity(65u32, prefix.clone())
+        assert e65 is .Err(em65) && em65 == "SESSION_CAPACITY: GPU residency limit 65 is outside 1..=64"
+    }
+}

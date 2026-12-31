@@ -13,7 +13,7 @@ use super::{
     xform::{self, M4},
 };
 use ba_core::dom::{Handle, Kind, NativeEngine};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use glam::{Quat, Vec3};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

@@ -1,0 +1,244 @@
+namespace ba_ui_rpc
+
+pub const QOI_MAGIC: [u8; 4] = [113u8, 111u8, 105u8, 102u8]
+pub const QOI_HEADER_LEN: u64 = 14u64
+pub const QOI_END_MARKER: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+pub const MAX_RGBA_BYTES: u64 = TOTAL
+
+pub const QOI_OP_INDEX: u8 = 0x00u8
+pub const QOI_OP_DIFF: u8 = 0x40u8
+pub const QOI_OP_LUMA: u8 = 0x80u8
+pub const QOI_OP_RUN: u8 = 0xc0u8
+pub const QOI_OP_RGB: u8 = 0xfeu8
+pub const QOI_OP_RGBA: u8 = 0xffu8
+pub const QOI_MASK_2: u8 = 0xc0u8
+
+pub struct QoiImage {
+    pub width: u32,
+    pub height: u32,
+    pub channels: u8,
+    pub colorspace: u8,
+    pub pixels: Vec<u8>,
+}
+
+priv fn qoi_bad<T>(msg: str) -> T fails { B1Error } {
+    fail B1Error { message: msg.clone() }
+}
+
+priv fn qoi_hash(px: u32) -> u64 {
+    let r = (px & 255u32).to_u64()
+    let g = ((px >> 8u32) & 255u32).to_u64()
+    let b = ((px >> 16u32) & 255u32).to_u64()
+    let a = ((px >> 24u32) & 255u32).to_u64()
+    ((r.wrapping_mul(3u64).wrapping_add(g.wrapping_mul(5u64))
+        .wrapping_add(b.wrapping_mul(7u64))
+        .wrapping_add(a.wrapping_mul(11u64))) & 63u64)
+}
+
+pub fn qoi_encode_rgba8(width: u32, height: u32, rgba: [u8], colorspace: u8) -> Result<Vec<u8>, B1Error> {
+    try {
+        .Ok(qoi_encode_inner(width, height, rgba, colorspace)?)
+    } catch {
+        B1Error { message } => .Err(B1Error { message: message }),
+    }
+}
+
+priv fn qoi_encode_inner(width: u32, height: u32, rgba: [u8], colorspace: u8) -> Vec<u8> fails { B1Error } {
+    if width == 0u32 || height == 0u32 || colorspace > 1u8 {
+        return qoi_bad("invalid QOI dimensions or colorspace")?
+    }
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels > MAX_RGBA_BYTES / 4u64 {
+        return qoi_bad("QOI image dimensions exceed safety limit")?
+    }
+    let expected = pixels * 4u64
+    if rgba.len() != expected {
+        return qoi_bad("QOI input buffer length mismatch")?
+    }
+    let cap = QOI_HEADER_LEN + expected / 2u64 + 8u64
+    let out = Vec.with_capacity<u8>(cap)
+    out.push_bytes(QOI_MAGIC)
+    out.push_u32_be(width)
+    out.push_u32_be(height)
+    out.push_byte(4u8)
+    out.push_byte(colorspace)
+
+    let index: [u32; 64] = [0u32; 64]
+    let prev = 0xff000000u32
+    let run = 0u8
+    let total = pixels
+    let i: u64 = 0
+    while i < total {
+        let off = i * 4u64
+        let px = std.bytes.load_u32_le(rgba, off)
+        if px == prev {
+            run = run + 1u8
+            if run == 62u8 || i == total - 1u64 {
+                out.push_byte(QOI_OP_RUN | (run - 1u8))
+                run = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if run > 0u8 {
+            out.push_byte(QOI_OP_RUN | (run - 1u8))
+            run = 0u8
+        }
+        let idx = qoi_hash(px)
+        if index[idx] == px {
+            out.push_byte(QOI_OP_INDEX | idx.to_u8())
+        } else {
+            index[idx] = px
+            let pr = (prev & 255u32).to_u8()
+            let pg = ((prev >> 8u32) & 255u32).to_u8()
+            let pb = ((prev >> 16u32) & 255u32).to_u8()
+            let pa = ((prev >> 24u32) & 255u32).to_u8()
+            let r = (px & 255u32).to_u8()
+            let g = ((px >> 8u32) & 255u32).to_u8()
+            let b = ((px >> 16u32) & 255u32).to_u8()
+            let a = ((px >> 24u32) & 255u32).to_u8()
+            if a == pa {
+                let vr = std.u8.wrapping_sub(r, pr).to_i8()
+                let vg = std.u8.wrapping_sub(g, pg).to_i8()
+                let vb = std.u8.wrapping_sub(b, pb).to_i8()
+                let vg_r = std.i8.wrapping_sub(vr, vg)
+                let vg_b = std.i8.wrapping_sub(vb, vg)
+                if vr >= -2i8 && vr <= 1i8 && vg >= -2i8 && vg <= 1i8 && vb >= -2i8 && vb <= 1i8 {
+                    let byte = QOI_OP_DIFF | ((vr + 2i8).to_u8() << 4u8) | ((vg + 2i8).to_u8() << 2u8) | (vb + 2i8).to_u8()
+                    out.push_byte(byte)
+                } else if vg >= -32i8 && vg <= 31i8 && vg_r >= -8i8 && vg_r <= 7i8 && vg_b >= -8i8 && vg_b <= 7i8 {
+                    out.push_byte(QOI_OP_LUMA | (vg + 32i8).to_u8())
+                    out.push_byte(((vg_r + 8i8).to_u8() << 4u8) | (vg_b + 8i8).to_u8())
+                } else {
+                    out.push_byte(QOI_OP_RGB)
+                    out.push_byte(r)
+                    out.push_byte(g)
+                    out.push_byte(b)
+                }
+            } else {
+                out.push_byte(QOI_OP_RGBA)
+                out.push_byte(r)
+                out.push_byte(g)
+                out.push_byte(b)
+                out.push_byte(a)
+            }
+        }
+        prev = px
+        i += 1u64
+    }
+    out.push_bytes(QOI_END_MARKER)
+    out
+}
+
+pub fn qoi_decode_rgba8(data: [u8]) -> Result<QoiImage, B1Error> {
+    try {
+        .Ok(qoi_decode_inner(data)?)
+    } catch {
+        B1Error { message } => .Err(B1Error { message: message }),
+    }
+}
+
+priv fn qoi_decode_inner(data: [u8]) -> QoiImage fails { B1Error } {
+    if data.len() < QOI_HEADER_LEN + 8u64 {
+        return qoi_bad("truncated QOI stream")?
+    }
+    if !(data[0] == 113u8 && data[1] == 111u8 && data[2] == 105u8 && data[3] == 102u8) {
+        return qoi_bad("invalid QOI magic")?
+    }
+    let width = std.bytes.load_u32_be(data, 4u64)
+    let height = std.bytes.load_u32_be(data, 8u64)
+    let channels = data[12]
+    let colorspace = data[13]
+    if width == 0u32 || height == 0u32 || !(channels == 3u8 || channels == 4u8) || colorspace > 1u8 {
+        return qoi_bad("invalid QOI header fields")?
+    }
+    let pixels_n = width.to_u64() * height.to_u64()
+    if pixels_n > MAX_RGBA_BYTES / 4u64 {
+        return qoi_bad("QOI image exceeds safety limit")?
+    }
+    let rgba_len = pixels_n * 4u64
+    let end_at = data.len() - 8u64
+    let i_end: u64 = 0
+    while i_end < 8u64 {
+        if data[end_at + i_end] != QOI_END_MARKER[i_end] {
+            return qoi_bad("missing QOI 8-byte end marker")?
+        }
+        i_end += 1u64
+    }
+    let chunks_end = end_at
+    let mut_p = QOI_HEADER_LEN
+    let index: [u32; 64] = [0u32; 64]
+    let px = 0xff000000u32
+    let run = 0u8
+    let out = Vec.filled(rgba_len, 0u8)
+    let pi: u64 = 0
+    while pi < pixels_n {
+        if run > 0u8 {
+            run -= 1u8
+        } else {
+            if mut_p >= chunks_end {
+                return qoi_bad("truncated QOI pixel stream")?
+            }
+            let b1 = data[mut_p]
+            mut_p += 1u64
+            if b1 == QOI_OP_RGB {
+                if mut_p + 3u64 > chunks_end {
+                    return qoi_bad("truncated QOI_OP_RGB")?
+                }
+                let r = data[mut_p].to_u32()
+                let g = data[mut_p + 1u64].to_u32()
+                let b = data[mut_p + 2u64].to_u32()
+                px = (px & 0xff000000u32) | r | (g << 8u32) | (b << 16u32)
+                mut_p += 3u64
+            } else if b1 == QOI_OP_RGBA {
+                if mut_p + 4u64 > chunks_end {
+                    return qoi_bad("truncated QOI_OP_RGBA")?
+                }
+                px = std.bytes.load_u32_le(data, mut_p)
+                mut_p += 4u64
+            } else {
+                let op2 = b1 & QOI_MASK_2
+                if op2 == QOI_OP_INDEX {
+                    px = index[(b1 & 0x3fu8).to_u64()]
+                } else if op2 == QOI_OP_DIFF {
+                    let dr = ((b1 >> 4u8) & 3u8).wrapping_sub(2u8)
+                    let dg = ((b1 >> 2u8) & 3u8).wrapping_sub(2u8)
+                    let db = (b1 & 3u8).wrapping_sub(2u8)
+                    let pr = (px & 255u32).to_u8().wrapping_add(dr).to_u32()
+                    let pg = ((px >> 8u32) & 255u32).to_u8().wrapping_add(dg).to_u32()
+                    let pb = ((px >> 16u32) & 255u32).to_u8().wrapping_add(db).to_u32()
+                    px = (px & 0xff000000u32) | pr | (pg << 8u32) | (pb << 16u32)
+                } else if op2 == QOI_OP_LUMA {
+                    if mut_p >= chunks_end {
+                        return qoi_bad("truncated QOI_OP_LUMA")?
+                    }
+                    let b2 = data[mut_p]
+                    mut_p += 1u64
+                    let vg = (b1 & 0x3fu8).wrapping_sub(32u8)
+                    let pr = (px & 255u32).to_u8().wrapping_add(vg.wrapping_sub(8u8).wrapping_add((b2 >> 4u8) & 0x0fu8)).to_u32()
+                    let pg = ((px >> 8u32) & 255u32).to_u8().wrapping_add(vg).to_u32()
+                    let pb = ((px >> 16u32) & 255u32).to_u8().wrapping_add(vg.wrapping_sub(8u8).wrapping_add(b2 & 0x0fu8)).to_u32()
+                    px = (px & 0xff000000u32) | pr | (pg << 8u32) | (pb << 16u32)
+                } else {
+                    run = b1 & 0x3fu8
+                }
+            }
+            if (b1 & QOI_MASK_2) != QOI_OP_RUN || b1 >= QOI_OP_RGB {
+                index[qoi_hash(px)] = px
+            }
+        }
+        let off = pi * 4u64
+        out[off] = (px & 255u32).to_u8()
+        out[off + 1u64] = ((px >> 8u32) & 255u32).to_u8()
+        out[off + 2u64] = ((px >> 16u32) & 255u32).to_u8()
+        out[off + 3u64] = ((px >> 24u32) & 255u32).to_u8()
+        pi += 1u64
+    }
+    if mut_p != chunks_end || run != 0u8 {
+        return qoi_bad("trailing or overrun QOI pixel data")?
+    }
+    QoiImage {
+        width: width, height: height, channels: channels,
+        colorspace: colorspace, pixels: out,
+    }
+}

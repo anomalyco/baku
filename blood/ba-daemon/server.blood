@@ -99,7 +99,7 @@ pub fn server_accept_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdi
 /// `arg` is a `box` handle storing `(fd: i32 LE, conn_id: u64 LE)`.
 /// Releases `arg`, routes by 4-byte preface (BKU1 / BKU2 / BAKU+ver / legacy v6),
 /// and always unregisters/closes `fd` and decrements `connections` & `active_threads`.
-pub fn server_conn_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process } {
+pub fn server_conn_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, ba_supervisor.SupOs, std.sys.Fs } {
     let ctx = ctx_load()
     let raw = os_box_get(arg)
     Os.box_release(arg)
@@ -131,7 +131,7 @@ pub fn server_conn_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio,
     ctx_thread_leave(ctx)
 }
 
-priv fn server_dispatch_conn(ctx: DaemonCtx, fd: i32) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process } {
+priv fn server_dispatch_conn(ctx: DaemonCtx, fd: i32) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, ba_supervisor.SupOs, std.sys.Fs } {
     let meta = ctx_get_meta(ctx)
     let pre = match proto_read_exact(ctx, fd, BKU1_PREFACE_LEN) {
         .Ok { data } => move data,

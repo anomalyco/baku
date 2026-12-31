@@ -4,7 +4,7 @@
 //! legacy status codes, the RNA error kinds scripts already branch on, and the
 //! same protocol mapping protocol clients already expect.
 
-use ba_protocol::{CommandError, ErrorCode};
+use crate::engine_abi::{CommandError, ErrorCode};
 
 pub const BA_OK: i32 = 0;
 pub const BA_ERR_NOT_INIT: i32 = 1;

@@ -28,7 +28,7 @@ priv fn sand_fos_from_rc(what: str, rc: i32) -> FarmError needs { FarmOs } {
 }
 
 priv fn sand_parent(path: str) -> str {
-    let pv = std.path.parent_view(path)
+    let pv = std.path.parent_view_in(std.path.host_flavor(), path)
     match pv {
         .Some(p) => p.to_owned(),
         .None => "",
@@ -245,10 +245,10 @@ pub fn sand_available(device: Device) -> bool
 
 pub fn sand_prepare_outputs(input: str, output: str, scratch: Option<str>)
     -> SandPrepared needs { FarmOs, std.sys.Fs } fails { FarmError } {
-    if !std.path.is_abs(input) {
+    if !std.path.is_abs_in(std.path.host_flavor(), input) {
         fail farm_err_at(.Invalid, "render input must be absolute: ${input}", "render child startup", "pass an absolute BA_RENDER_INPUT path")
     }
-    if !std.path.is_abs(output) {
+    if !std.path.is_abs_in(std.path.host_flavor(), output) {
         fail farm_err_at(.Invalid, "render output must be absolute: ${output}", "render child startup", "pass an absolute BA_RENDER_OUTPUT path")
     }
     let ist = try {
@@ -454,13 +454,13 @@ priv fn sand_ensure_ready_dirs(prepared: SandPrepared) -> () needs { FarmOs, std
 pub fn sand_spawn_render_child(exe: str, prepared: SandPrepared, device: Device,
     ext_dirs: Vec<str>, host_env: Vec<EnvKv>) -> FosChild
     needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
-    if !std.path.is_abs(exe) {
+    if !std.path.is_abs_in(std.path.host_flavor(), exe) {
         fail farm_err_at(.Invalid, "render executable must be absolute: ${exe}", "sandbox spawn", "pass the absolute path of the Baku executable")
     }
-    if !std.path.is_abs(prepared.input) {
+    if !std.path.is_abs_in(std.path.host_flavor(), prepared.input) {
         fail farm_err_at(.Invalid, "render input must be absolute: ${prepared.input}", "sandbox spawn", "stage the scene below an absolute job directory")
     }
-    if !std.path.is_abs(prepared.output) {
+    if !std.path.is_abs_in(std.path.host_flavor(), prepared.output) {
         fail farm_err_at(.Invalid, "render output must be absolute: ${prepared.output}", "sandbox spawn", "stage the output below an absolute job directory")
     }
     let exe_st = try {
@@ -565,7 +565,7 @@ pub fn sand_read_frame(child: view FosChild, max: u64) -> Option<Vec<u8>>
 
 pub fn sand_reset_output(prepared: SandPrepared) -> ()
     needs { FarmOs, std.sys.Fs } fails { FarmError } {
-    if !std.path.is_abs(prepared.output) {
+    if !std.path.is_abs_in(std.path.host_flavor(), prepared.output) {
         fail farm_err_at(.Invalid, "output directory must be absolute: ${prepared.output}", "sandbox reset output", "stage the output below an absolute job directory")
     }
     let dirfd = FarmOs.open_nofollow(std.bytes.of_str(prepared.output), FOS_OPEN_RDONLY | FOS_OPEN_DIRECTORY, 0u32)
@@ -594,7 +594,7 @@ pub fn sand_reset_output(prepared: SandPrepared) -> ()
 
 pub fn sand_write_output(prepared: SandPrepared, bytes: [u8]) -> ()
     needs { FarmOs, std.sys.Fs } fails { FarmError } {
-    if !std.path.is_abs(prepared.output) {
+    if !std.path.is_abs_in(std.path.host_flavor(), prepared.output) {
         fail farm_err_at(.Invalid, "output directory must be absolute: ${prepared.output}", "sandbox write output", "stage the output below an absolute job directory")
     }
     let dirfd = FarmOs.open_nofollow(std.bytes.of_str(prepared.output), FOS_OPEN_RDONLY | FOS_OPEN_DIRECTORY, 0u32)
@@ -639,7 +639,7 @@ pub fn sand_write_output(prepared: SandPrepared, bytes: [u8]) -> ()
 
 pub fn sand_read_output(prepared: SandPrepared) -> Vec<u8>
     needs { FarmOs, std.sys.Fs } fails { FarmError } {
-    if !std.path.is_abs(prepared.output) {
+    if !std.path.is_abs_in(std.path.host_flavor(), prepared.output) {
         fail farm_err_at(.Invalid, "output directory must be absolute: ${prepared.output}", "sandbox read output", "stage the output below an absolute job directory")
     }
     let dirfd = FarmOs.open_nofollow(std.bytes.of_str(prepared.output), FOS_OPEN_RDONLY | FOS_OPEN_DIRECTORY, 0u32)

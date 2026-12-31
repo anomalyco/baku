@@ -1,0 +1,833 @@
+namespace ba_mcp
+
+
+// Bounded concurrent execution for the modern stdio era and newline-delimited
+// JSON-RPC framing (crates/ba-mcp/src/stdio/pool.rs).
+
+pub const MAX_FRAME_BYTES: u64 = 33554432u64
+pub const START_WAITS: u64 = 8u64
+pub const WORK_SLOTS: u64 = 16u64
+pub const QUICK_SLOTS: u64 = 4u64
+pub const WAIT_SLOTS: u64 = 32u64
+pub const MAX_QUEUED: u64 = 256u64
+pub const MAX_QUEUED_PER_SESSION: u64 = 64u64
+pub const WORK_QUEUE_BYTES: u64 = 2u64 * MAX_FRAME_BYTES
+pub const QUICK_QUEUE_BYTES: u64 = 3u64 * MAX_FRAME_BYTES
+pub const EOF_GRACE_MS: u64 = 500u64
+pub const WRITER_GRACE_MS: u64 = 1000u64
+
+pub const LANE_WORK: u8 = 0u8
+pub const LANE_QUICK: u8 = 1u8
+pub const LANE_WAIT: u8 = 2u8
+
+/// A configuration snapshot shared with modern worker threads.
+pub struct McpConfig {
+    pub compact: bool
+    pub output_schema: bool
+    pub registry_full: ToolIndex
+    pub edit_project: Option<str>
+    pub tasks_on: bool
+    pub tasks_root: str
+    pub tasks_cfg: ba_protocol.BaConfig
+    pub routing: SessionClientOptions
+    pub tools_addressed: ToolIndex
+    pub guide_md: str
+    pub instructions_full: str
+}
+
+pub struct Job {
+    pub bytes: u64
+    pub seq: u64
+    pub key: str
+    pub lane: u8
+    pub may_start: bool
+    pub session: str
+    pub message_json: str
+    pub cancel_flag_id: u64
+    pub cancel_sock_id: u64
+    pub queued_ms: u64
+}
+
+pub struct Flight {
+    pub key: str
+    pub seq: u64
+    pub progress_key: str
+    pub cancel_flag_id: u64
+    pub cancel_sock_id: u64
+}
+
+pub struct PoolState {
+    pub work: Vec<Job>
+    pub quick: Vec<Job>
+    pub wait: Vec<Job>
+    pub starting: u64
+    pub running: Vec<(str, u64)>
+    pub inflight: Vec<Flight>
+    pub queued: u64
+    pub sending: u64
+    pub bytes: u64
+    pub queued_by_session: Vec<(str, u64)>
+    pub closed: bool
+    pub seq: u64
+}
+
+pub fn PoolState.new() -> PoolState {
+    PoolState {
+        work: Vec.new<Job>(),
+        quick: Vec.new<Job>(),
+        wait: Vec.new<Job>(),
+        starting: 0u64,
+        running: Vec.new<(str, u64)>(),
+        inflight: Vec.new<Flight>(),
+        queued: 0u64,
+        sending: 0u64,
+        bytes: 0u64,
+        queued_by_session: Vec.new<(str, u64)>(),
+        closed: false,
+        seq: 0u64,
+    }
+}
+
+// Stdout writes run on a detached OS writer thread owned by sup_os.c (referenced
+// by an opaque `i64` handle) so shutdown never blocks past WRITER_GRACE_MS on a
+// full stdout pipe and write failures immediately wake the stdin reader.
+
+/// linear bag of worker threads (joined on shutdown).
+linear struct PoolThreads {
+    priv threads: Vec<std.sys.Thread<()>>,
+}
+
+pub fn PoolThreads.new() -> PoolThreads {
+    PoolThreads { threads: Vec.new_linear<std.sys.Thread<()>>() }
+}
+
+pub fn PoolThreads.push(mut b: PoolThreads, move t: std.sys.Thread<()>) {
+    b.threads.push_linear(move t)
+}
+
+pub fn PoolThreads.join_all(move b: PoolThreads) {
+    let PoolThreads { threads } = move b
+    threads.drain_with { move t => std.sys.Thread.join(move t) }
+}
+
+pub struct Pool {
+    pub shared: std.sync.Shared<std.sync.Mutex<PoolState>>
+    pub writer: i64
+    pub cfg: std.sync.Shared<std.sync.Mutex<McpConfig>>
+    pub threads: PoolThreads
+    pub started: bool
+    pub env_map: std.sys.EnvMap
+}
+
+pub struct WorkerCtx {
+    pub shared: std.sync.Shared<std.sync.Mutex<PoolState>>
+    pub writer: i64
+    pub cfg: std.sync.Shared<std.sync.Mutex<McpConfig>>
+    pub lane: u8
+    pub env_map: std.sys.EnvMap
+}
+
+// --- classification ------------------------------------------------------------------------
+
+pub fn mp_tool_name(tools: ToolIndex, message: std.json.Value) -> str {
+    let params = ba_protocol.json_obj_get(message.clone(), "params") ?? .Null
+    let raw = ba_protocol.json_str(params.clone(), "name") ?? "".clone()
+    match tools.resolve(raw.clone()) {
+        .Some(entry) => entry.spec.name.clone(),
+        .None => raw.clone()
+    }
+}
+
+pub fn mp_classify(tools: ToolIndex, message: std.json.Value) -> (u8, str) {
+    let method = ba_protocol.json_str(message.clone(), "method") ?? "".clone()
+    if method != "tools/call" {
+        return (LANE_QUICK, "".clone())
+    }
+    let params = ba_protocol.json_obj_get(message.clone(), "params") ?? .Null
+    let arguments = ba_protocol.json_obj_get(params, "arguments") ?? .Null
+    let session = ba_protocol.json_str(arguments.clone(), "session") ?? "".clone()
+    let name = mp_tool_name(tools.clone(), message.clone())
+    if name == TOOL_GUIDE {
+        return (LANE_QUICK, "".clone())
+    }
+    if name == TOOL_STATUS {
+        let action = ba_protocol.json_str(arguments.clone(), "action")
+        if action == .Some("wait") {
+            return (LANE_WAIT, "".clone())
+        }
+        return (LANE_QUICK, "".clone())
+    }
+    if name == TOOL_RUN || name == TOOL_CALL {
+        if session.len() == 0u64 {
+            return (LANE_WAIT, "".clone())
+        }
+        return (LANE_WORK, session.clone())
+    }
+    if name == TOOL {
+        let action = ba_protocol.json_str(arguments.clone(), "action")
+        if blocks(action) {
+            return (LANE_WAIT, "".clone())
+        }
+        return (LANE_QUICK, "".clone())
+    }
+    if name == "job.wait" || name == "wait" {
+        return (LANE_WAIT, "".clone())
+    }
+    if policy(name.clone()) == .Local || mp_quick_command(tools.clone(), name.clone()) {
+        return (LANE_QUICK, "".clone())
+    }
+    (LANE_WORK, session.clone())
+}
+
+priv fn mp_quick_command(tools: ToolIndex, name: str) -> bool {
+    if !std.text.starts_with(name.clone(), "job.") {
+        return false
+    }
+    if policy(name.clone()) != .Existing {
+        return false
+    }
+    match tools.resolve(name.clone()) {
+        .Some(entry) => match entry.spec.plane {
+            .Control => true,
+            _ => false
+        },
+        .None => false
+    }
+}
+
+// --- admission state -----------------------------------------------------------------------
+
+priv fn mp_busy(id: std.json.Value, reason: str) -> std.json.Value {
+    let data = std.json.object()
+    data.push("retryable", .Bool { value: true })
+    error_response(id, ProtocolError.new(BUSY, "server busy: ${reason}").with_data(data.finish()))
+}
+
+priv fn mp_unqueue(mut st: PoolState, job: Job) {
+    if st.queued > 0u64 {
+        st.queued = st.queued - 1u64
+    }
+    if st.bytes >= job.bytes {
+        st.bytes = st.bytes - job.bytes
+    }
+    if job.lane == LANE_WORK {
+        let idx = mp_find_pair(st.queued_by_session.clone(), job.session.clone())
+        if idx is .Some(i) {
+            let .Some(ii) = idx else { return }
+            let cur = st.queued_by_session[ii].1
+            if cur > 0u64 {
+                st.queued_by_session[ii].1 = cur - 1u64
+            }
+            if st.queued_by_session[ii].1 == 0u64 {
+                let _ = try { st.queued_by_session.remove(ii)? } catch { _ => ("".clone(), 0u64) }
+            }
+        }
+    }
+}
+
+priv fn mp_find_pair(items: Vec<(str, u64)>, key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].0 == key {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn mp_find_flight(items: Vec<Flight>, key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].key == key {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn mp_admit_inner(mut st: PoolState, message_json: str, bytes: u64, lane: u8, session_in: str, live: bool, cancel_flag_id: u64, cancel_sock_id: u64, queued_ms: u64) -> Result<(), std.json.Value> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(message_json.clone())
+    if parsed is .Err(_) {
+        return .Err(error_response(.Null, ProtocolError.new(PARSE_ERROR, "Parse error")))
+    }
+    let .Ok(message) = parsed else { return .Err(error_response(.Null, ProtocolError.new(PARSE_ERROR, "Parse error"))) }
+    let id = ba_protocol.json_obj_get(message.clone(), "id") ?? .Null
+    let key = ba_protocol.json_encode_sorted(id.clone())
+    let params = ba_protocol.json_obj_get(message.clone(), "params") ?? .Null
+    let name = ba_protocol.json_str(params.clone(), "name") ?? "".clone()
+    let creator = lane == LANE_WORK && policy(name.clone()) == .CreateOrReplace
+    let may_start = creator && !live
+    let progress_key = "".clone()
+    let has_progress = false
+    if ba_protocol.json_obj_get(params.clone(), "_meta") is .Some(meta) {
+        if ba_protocol.json_obj_get(meta, "progressToken") is .Some(tok) {
+            has_progress = true
+            progress_key = ba_protocol.json_encode_sorted(tok.clone())
+        }
+    }
+    if mp_find_flight(st.inflight.clone(), key.clone()) is .Some(_) {
+        let data = std.json.object()
+        data.push("retryable", .Bool { value: false })
+        return .Err(error_response(id.clone(), ProtocolError.new(INVALID_REQUEST,
+            "duplicate request id: that id is still in flight").with_data(data.finish())))
+    }
+    if has_progress {
+        let i: u64 = 0u64
+        while i < st.inflight.len() {
+            if st.inflight[i].progress_key == progress_key {
+                return .Err(error_response(id.clone(), ProtocolError.invalid_params("Duplicate progressToken in flight")))
+            }
+            i = i + 1u64
+        }
+    }
+    let reserve = if lane == LANE_QUICK { 0u64 } else { QUICK_SLOTS }
+    let budget = if lane == LANE_QUICK { QUICK_QUEUE_BYTES } else { WORK_QUEUE_BYTES }
+    if st.queued + reserve >= MAX_QUEUED || st.bytes + bytes > budget {
+        return .Err(mp_busy(id.clone(), "too many requests are pending; retry when some finish"))
+    }
+    if lane == LANE_WORK && session_in.len() > 0u64 {
+        let q = mp_find_pair(st.queued_by_session.clone(), session_in.clone())
+        if q is .Some(idx) {
+            let .Some(ii) = q else { return .Ok(()) }
+            if st.queued_by_session[ii].1 >= MAX_QUEUED_PER_SESSION {
+                return .Err(mp_busy(id.clone(), "too many requests are pending for session '${session_in}'"))
+            }
+        }
+    }
+    st.seq = st.seq + 1u64
+    let seq = st.seq
+    let session_key = if session_in.len() == 0u64 {
+        "::seq::${seq}".clone()
+    } else {
+        session_in.clone()
+    }
+    st.queued = st.queued + 1u64
+    st.bytes = st.bytes + bytes
+    if lane == LANE_WORK {
+        let q = mp_find_pair(st.queued_by_session.clone(), session_key.clone())
+        if q is .Some(idx) {
+            let .Some(ii) = q else { return .Ok(()) }
+            st.queued_by_session[ii].1 = st.queued_by_session[ii].1 + 1u64
+        } else {
+            st.queued_by_session.push((session_key.clone(), 1u64))
+        }
+    }
+    st.inflight.push(Flight {
+        key: key.clone(),
+        seq: seq,
+        progress_key: progress_key.clone(),
+        cancel_flag_id: cancel_flag_id,
+        cancel_sock_id: cancel_sock_id,
+    })
+    let job = Job {
+        bytes: bytes,
+        seq: seq,
+        key: key.clone(),
+        lane: lane,
+        may_start: may_start,
+        session: session_key.clone(),
+        message_json: message_json.clone(),
+        cancel_flag_id: cancel_flag_id,
+        cancel_sock_id: cancel_sock_id,
+        queued_ms: queued_ms,
+    }
+    if lane == LANE_WORK {
+        st.work.push(move job)
+    } else if lane == LANE_QUICK {
+        st.quick.push(move job)
+    } else {
+        st.wait.push(move job)
+    }
+    .Ok(())
+}
+
+pub fn mp_startable(mut st: PoolState, lane: u8) -> Option<Job> {
+    let queue_len = if lane == LANE_WORK { st.work.len() } else if lane == LANE_QUICK { st.quick.len() } else { st.wait.len() }
+    if queue_len == 0u64 {
+        return .None
+    }
+    if lane != LANE_WORK {
+        let job = if lane == LANE_QUICK {
+            try { st.quick.remove(0u64)? } catch { _ => return .None }
+        } else {
+            try { st.wait.remove(0u64)? } catch { _ => return .None }
+        }
+        mp_unqueue(mut st, job.clone())
+        return .Some(job)
+    }
+    let deferred = Vec.new<str>()
+    let pos: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < st.work.len() && pos is .None {
+        let job = st.work[i].clone()
+        if mp_find_pair(st.running.clone(), job.session.clone()) is .Some(_) {
+            i = i + 1u64
+            continue
+        }
+        if job.may_start && st.starting >= START_WAITS {
+            if !mp_has_str(deferred.clone(), job.session.clone()) {
+                deferred.push(job.session.clone())
+            }
+            i = i + 1u64
+            continue
+        }
+        if mp_has_str(deferred.clone(), job.session.clone()) {
+            i = i + 1u64
+            continue
+        }
+        pos = .Some(i)
+        i = i + 1u64
+    }
+    if pos is .None {
+        return .None
+    }
+    let .Some(pi) = pos else { return .None }
+    let job = try { st.work.remove(pi)? } catch { _ => return .None }
+    mp_unqueue(mut st, job.clone())
+    let ridx = mp_find_pair(st.running.clone(), job.session.clone())
+    if ridx is .Some(idx2) {
+        let .Some(ii) = ridx else { return .None }
+        st.running[ii].1 = st.running[ii].1 + 1u64
+    } else {
+        st.running.push((job.session.clone(), 1u64))
+    }
+    if job.may_start {
+        st.starting = st.starting + 1u64
+    }
+    .Some(job)
+}
+
+priv fn mp_has_str(xs: Vec<str>, s: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == s {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn mp_complete(mut st: PoolState, job: Job) -> bool {
+    let fidx = mp_find_flight(st.inflight.clone(), job.key.clone())
+    let ours = false
+    if fidx is .Some(i) {
+        let .Some(ii) = fidx else { return false }
+        if st.inflight[ii].seq == job.seq {
+            let _ = try { st.inflight.remove(ii)? } catch { _ => Flight { key: "".clone(), seq: 0u64, progress_key: "".clone(), cancel_flag_id: 0u64, cancel_sock_id: 0u64 } }
+            ours = true
+        }
+    }
+    if job.may_start && st.starting > 0u64 {
+        st.starting = st.starting - 1u64
+    }
+    if job.lane == LANE_WORK {
+        let ridx = mp_find_pair(st.running.clone(), job.session.clone())
+        if ridx is .Some(i) {
+            let .Some(ii) = ridx else { return ours }
+            let cur = st.running[ii].1
+            if cur > 0u64 {
+                st.running[ii].1 = cur - 1u64
+            }
+            if st.running[ii].1 == 0u64 {
+                let _ = try { st.running.remove(ii)? } catch { _ => ("".clone(), 0u64) }
+            }
+        }
+    }
+    st.sending = st.sending + 1u64
+    ours
+}
+
+pub fn mp_send_done(mut st: PoolState) {
+    if st.sending > 0u64 {
+        st.sending = st.sending - 1u64
+    }
+}
+
+// --- writer --------------------------------------------------------------------------------
+
+priv fn mp_prepare_payload(frame: std.json.Value) -> Result<Option<str>, str> needs { std.sys.Stdio } {
+    let bytes_text = ba_protocol.json_encode_sorted(frame.clone())
+    if bytes_text.len() + 1u64 > MAX_REPLY_BYTES {
+        match oversized_reply(frame.clone(), bytes_text.len()) {
+            .Some(rep) => {
+                bytes_text = ba_protocol.json_encode_sorted(rep.clone())
+            }
+            .None => {
+                std.sys.Stdio.eprintln("[baku-mcp] dropped a ${bytes_text.len()}-byte notification over the ${MAX_REPLY_BYTES >> 20u64} MiB reply limit")
+                return .Ok(.None)
+            }
+        }
+    }
+    bytes_text.push("\n")
+    .Ok(.Some(bytes_text))
+}
+
+pub fn msp_enqueue_frame(writer: i64, frame: std.json.Value) -> Result<(), str> needs { ba_supervisor.SupOs, std.sys.Stdio } {
+    let payload_opt = mp_prepare_payload(frame)?
+    if payload_opt is .None {
+        return .Ok(())
+    }
+    let .Some(payload) = payload_opt else { return .Ok(()) }
+    let _ = ba_supervisor.sos_writer_push(writer, std.bytes.of_str(payload), false)?
+    .Ok(())
+}
+
+pub fn msp_write_ordered(writer: i64, frame: std.json.Value) -> Result<(), str> needs { ba_supervisor.SupOs, std.sys.Stdio } {
+    let payload_opt = mp_prepare_payload(frame)?
+    if payload_opt is .None {
+        return .Ok(())
+    }
+    let .Some(payload) = payload_opt else { return .Ok(()) }
+    let seq = ba_supervisor.sos_writer_push(writer, std.bytes.of_str(payload), true)?
+    ba_supervisor.sos_writer_wait_seq(writer, seq)
+}
+
+pub fn msp_check(writer: i64) -> Result<(), str> needs { ba_supervisor.SupOs } {
+    ba_supervisor.sos_writer_check(writer)
+}
+
+// --- pool lifecycle ------------------------------------------------------------------------
+
+pub fn msp_pool_new_with_io(move config: McpConfig, out_fd: i64, wake_stdin_id: i64) -> Result<Pool, str> needs { ba_supervisor.SupOs, std.sys.Env } {
+    let writer = match ba_supervisor.sos_writer_open(out_fd, wake_stdin_id) {
+        .Ok(id) => id,
+        .Err(e) => { return .Err("cannot spawn stdout writer: ${e}") }
+    }
+    let shared = std.sync.Shared.new_mutex(PoolState.new())
+    let cfg = std.sync.Shared.new_mutex(config)
+    .Ok(Pool {
+        shared: shared,
+        writer: writer,
+        cfg: cfg,
+        threads: PoolThreads.new(),
+        started: false,
+        env_map: std.sys.Env.snapshot(),
+    })
+}
+
+pub fn msp_pool_new(move config: McpConfig) -> Result<Pool, str> needs { ba_supervisor.SupOs, std.sys.Env } {
+    msp_pool_new_with_io(move config, -1i64, 0i64)
+}
+
+priv fn mp_spawn_workers(mut p: Pool) -> Result<(), str> needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+    let specs: [u64; 3] = [WORK_SLOTS, QUICK_SLOTS, WAIT_SLOTS]
+    let lanes: [u8; 3] = [LANE_WORK, LANE_QUICK, LANE_WAIT]
+    let l: u64 = 0u64
+    while l < 3u64 {
+        let slots = specs[l]
+        let lane = lanes[l]
+        let i: u64 = 0u64
+        while i < slots {
+            let ctx = WorkerCtx {
+                shared: std.sync.Shared.share(p.shared),
+                writer: p.writer,
+                cfg: std.sync.Shared.share(p.cfg),
+                lane: lane,
+                env_map: p.env_map.clone(),
+            }
+            let name_opt = Option.Some(if lane == LANE_WORK { "mcp-work" } else if lane == LANE_QUICK { "mcp-quick" } else { "mcp-wait" })
+            let spawn_res = std.sys.Thread.spawn(move ctx, std.sys.Thread.Options { name: name_opt, stack_bytes: Option.None }, mp_worker_entry)
+            match spawn_res {
+                .Ok(t) => p.threads.push(move t),
+                .Err(std.sys.Thread.SpawnError { arg: failed, error }) => {
+                    mp_release_ctx(move failed)
+                    return .Err("cannot spawn MCP worker".clone())
+                }
+            }
+            i = i + 1u64
+        }
+        l = l + 1u64
+    }
+    .Ok(())
+}
+
+priv fn mp_release_ctx(move ctx: WorkerCtx) {
+    let WorkerCtx { shared, writer, cfg, lane, env_map } = move ctx
+    let _ = writer
+    let _ = lane
+    let _ = env_map
+    std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move cfg)
+}
+
+pub fn Pool.admit(mut p: Pool, server: McpServer, message: std.json.Value, bytes: u64) -> Result<(), std.json.Value> needs { std.sys.Env, ba_supervisor.SupOs, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+    if !p.started {
+        match mp_spawn_workers(mut p) {
+            .Ok(_) => {}
+            .Err(e) => {
+                return .Err(error_response(.Null, ProtocolError.new(INTERNAL_ERROR, e)))
+            }
+        }
+        p.started = true
+    }
+    let tools = server.tool_index()
+    let cls = mp_classify(tools.clone(), message.clone())
+    let lane = cls.0
+    let session = cls.1
+    let live = false
+    if lane == LANE_WORK && session.len() > 0u64 {
+        let tname = mp_tool_name(tools.clone(), message.clone())
+        if policy(tname.clone()) == .CreateOrReplace {
+            live = server.session_is_live(session.clone())
+        }
+    }
+    let cancel = Cancellation.new()
+    let message_json = ba_protocol.json_encode_sorted(message.clone())
+    let queued_ms = ba_supervisor.sos_mono_ms()
+    let res = std.sync.Shared.with_mutex(p.shared, { st => {
+        mp_admit_inner(mut st, message_json.clone(), bytes, lane, session.clone(), live, cancel.flag_id, cancel.sock_id, queued_ms)
+    }})
+    if res is .Err(resp) {
+        cancel.dispose()
+        return .Err(resp.clone())
+    }
+    .Ok(())
+}
+
+pub fn mp_cancel_inner_q(mut st: PoolState, key: str) -> (Option<Flight>, bool) {
+    let fidx = mp_find_flight(st.inflight.clone(), key.clone())
+    if fidx is .None {
+        return (Option.None, false)
+    }
+    let .Some(fi) = fidx else { return (Option.None, false) }
+    let flight = try { st.inflight.remove(fi)? } catch { _ => return (Option.None, false) }
+    let done_queue = false
+    let qi: u64 = 0u64
+    while qi < st.quick.len() && !done_queue {
+        if st.quick[qi].seq == flight.seq {
+            let job = try { st.quick.remove(qi)? } catch { _ => Job { bytes: 0u64, seq: 0u64, key: "".clone(), lane: 0u8, may_start: false, session: "".clone(), message_json: "".clone(), cancel_flag_id: 0u64, cancel_sock_id: 0u64, queued_ms: 0u64 } }
+            mp_unqueue(mut st, job.clone())
+            done_queue = true
+        }
+        qi = qi + 1u64
+    }
+    let wi: u64 = 0u64
+    while wi < st.wait.len() && !done_queue {
+        if st.wait[wi].seq == flight.seq {
+            let job = try { st.wait.remove(wi)? } catch { _ => Job { bytes: 0u64, seq: 0u64, key: "".clone(), lane: 0u8, may_start: false, session: "".clone(), message_json: "".clone(), cancel_flag_id: 0u64, cancel_sock_id: 0u64, queued_ms: 0u64 } }
+            mp_unqueue(mut st, job.clone())
+            done_queue = true
+        }
+        wi = wi + 1u64
+    }
+    let ki: u64 = 0u64
+    while ki < st.work.len() && !done_queue {
+        if st.work[ki].seq == flight.seq {
+            let job = try { st.work.remove(ki)? } catch { _ => Job { bytes: 0u64, seq: 0u64, key: "".clone(), lane: 0u8, may_start: false, session: "".clone(), message_json: "".clone(), cancel_flag_id: 0u64, cancel_sock_id: 0u64, queued_ms: 0u64 } }
+            mp_unqueue(mut st, job.clone())
+            done_queue = true
+        }
+        ki = ki + 1u64
+    }
+    (Option.Some(flight), done_queue)
+}
+
+pub fn mp_cancel_inner(mut st: PoolState, key: str) -> Option<Flight> {
+    mp_cancel_inner_q(mut st, key).0
+}
+
+pub fn Pool.cancel(p: Pool, id: std.json.Value) -> bool needs { ba_supervisor.SupOs } {
+    let key = ba_protocol.json_encode_sorted(id.clone())
+    let caught = std.sync.Shared.with_mutex(p.shared, { st => mp_cancel_inner_q(mut st, key.clone()) })
+    if caught.0 is .None {
+        return false
+    }
+    let .Some(flight) = caught.0 else { return false }
+    let on = Vec.with_capacity<u8>(1u64)
+    on.push(1u8)
+    let _ = ba_supervisor.sos_ht_set(flight.cancel_flag_id, on)
+    if ba_supervisor.sos_ht_take(flight.cancel_sock_id) is .Some(data) {
+        if data.len() >= 8u64 {
+            let fd = std.bytes.load_u64_le(data, 0u64).to_i64()
+            if fd > 0i64 {
+                ba_supervisor.sos_sock_shutdown(fd)
+            }
+        }
+    }
+    if caught.1 {
+        let _ = ba_supervisor.sos_ht_del(flight.cancel_flag_id)
+        let _ = ba_supervisor.sos_ht_del(flight.cancel_sock_id)
+    }
+    true
+}
+
+pub fn Pool.write(mut p: Pool, frame: std.json.Value) -> Result<(), str> needs { ba_supervisor.SupOs, std.sys.Stdio } {
+    msp_write_ordered(p.writer, frame)
+}
+
+pub fn Pool.check(p: Pool) -> Result<(), str> needs { ba_supervisor.SupOs } {
+    msp_check(p.writer)
+}
+
+pub fn Pool.drain(p: Pool, timeout_ms: u64) needs { ba_supervisor.SupOs, std.sys.Clock } {
+    let deadline = ba_supervisor.sos_mono_ms() + timeout_ms
+    loop {
+        let (queued, sending, inflight_len, running_len) = std.sync.Shared.with_mutex(p.shared, { st => {
+            (st.queued, st.sending, st.inflight.len(), st.running.len())
+        }})
+        if queued == 0u64 && sending == 0u64 && inflight_len == 0u64 {
+            return
+        }
+        if ba_supervisor.sos_mono_ms() >= deadline {
+            return
+        }
+        ba_supervisor.sos_sleep_ms(2u64)
+    }
+}
+
+/// Shut down workers and wait up to `grace_ms` for the detached stdout writer
+/// to flush. Never joins a writer blocked past `grace_ms`.
+/// Returns `Ok(true)` if flushed, `Ok(false)` if detached after timeout, or
+/// `Err(msg)` if a stdout write error was recorded.
+pub fn msp_pool_shutdown_with_grace(move p: Pool, grace_ms: u64) -> Result<bool, str> needs { ba_supervisor.SupOs, std.sys.Stdio, std.sys.Clock } {
+    let Pool { shared, writer, cfg, threads, started, env_map } = move p
+    let _ = started
+    let _ = env_map
+    let flights = std.sync.Shared.with_mutex(shared, { st => {
+        st.closed = true
+        let fl = st.inflight.clone()
+        st.inflight.clear()
+        st.work.clear()
+        st.quick.clear()
+        st.wait.clear()
+        st.queued = 0u64
+        st.bytes = 0u64
+        st.queued_by_session.clear()
+        fl
+    }})
+    let i: u64 = 0u64
+    while i < flights.len() {
+        let on = Vec.with_capacity<u8>(1u64)
+        on.push(1u8)
+        let _ = ba_supervisor.sos_ht_set(flights[i].cancel_flag_id, on)
+        if ba_supervisor.sos_ht_take(flights[i].cancel_sock_id) is .Some(data) {
+            if data.len() >= 8u64 {
+                let fd = std.bytes.load_u64_le(data, 0u64).to_i64()
+                if fd > 0i64 {
+                    ba_supervisor.sos_sock_shutdown(fd)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    // Wait bounded for running jobs to finish.
+    let deadline = ba_supervisor.sos_mono_ms() + grace_ms
+    loop {
+        let running_len = std.sync.Shared.with_mutex(shared, { st => st.running.len() })
+        if running_len == 0u64 || ba_supervisor.sos_mono_ms() >= deadline {
+            break
+        }
+        ba_supervisor.sos_sleep_ms(2u64)
+    }
+    // Dispose cancel handles now that running work is stopped.
+    let j: u64 = 0u64
+    while j < flights.len() {
+        let _ = ba_supervisor.sos_ht_del(flights[j].cancel_flag_id)
+        let _ = ba_supervisor.sos_ht_del(flights[j].cancel_sock_id)
+        j = j + 1u64
+    }
+    threads.join_all()
+    let close_res = ba_supervisor.sos_writer_close(writer, grace_ms)
+    std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move cfg)
+    close_res
+}
+
+pub fn msp_pool_shutdown(move p: Pool) -> Result<(), str> needs { ba_supervisor.SupOs, std.sys.Stdio, std.sys.Clock } {
+    match msp_pool_shutdown_with_grace(move p, WRITER_GRACE_MS) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+// --- worker --------------------------------------------------------------------------------
+
+priv fn mp_take_job(shared: view std.sync.Shared<std.sync.Mutex<PoolState>>, lane: u8) -> Option<Job> needs { ba_supervisor.SupOs } {
+    loop {
+        let res = std.sync.Shared.with_mutex(shared, { st => {
+            let got = mp_startable(mut st, lane)
+            if got is .Some(_) {
+                return (false, got)
+            }
+            (st.closed, Option.None)
+        }})
+        if res.1 is .Some(_) {
+            let .Some(job) = res.1 else { return Option.None }
+            return .Some(job)
+        }
+        if res.0 {
+            return Option.None
+        }
+        ba_supervisor.sos_sleep_ms(2u64)
+    }
+}
+
+priv fn mp_build_worker_server(cfg: view std.sync.Shared<std.sync.Mutex<McpConfig>>, cancel: Cancellation, qwait_ms: f64) -> McpServer {
+    std.sync.Shared.with_mutex(cfg, { c => McpServer {
+        registry_full: c.registry_full.clone(),
+        tools: c.tools_addressed.clone(),
+        era: ERA_MODERN,
+        protocol_version: STATELESS_VERSION.clone(),
+        instructions: c.instructions_full.clone(),
+        guide_md: c.guide_md.clone(),
+        output_schema: c.output_schema,
+        compact: c.compact,
+        edit_project: c.edit_project.clone(),
+        tasks_on: c.tasks_on,
+        tasks_root: c.tasks_root.clone(),
+        tasks_cfg: c.tasks_cfg.clone(),
+        routing: Option.Some(c.routing.clone()),
+        legacy_client: Option.None,
+        sessions_current: "".clone(),
+        sessions_enabled: false,
+        parked: Vec.new<(str, SessionClient)>(),
+        queue_wait_ms: qwait_ms,
+        cancel: cancel,
+    }})
+}
+
+priv fn mp_worker_entry(move ctx: WorkerCtx) needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+    let env = ctx.env_map.clone()
+    provide { std.sys.Env.Fixed(move env) } {
+        mp_worker_main(move ctx)
+    }
+}
+
+priv fn mp_worker_main(move ctx: WorkerCtx) needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+    let lane = ctx.lane
+    loop {
+        let job_opt = mp_take_job(ctx.shared, lane)
+        if job_opt is .None {
+            break
+        }
+        let .Some(job) = job_opt else { break }
+        let id = ba_protocol.json_obj_get(try { std.json.Value.parse(job.message_json.clone())? } catch { _ => std.json.Value.Null }, "id") ?? .Null
+        let cancel = Cancellation { flag_id: job.cancel_flag_id, sock_id: job.cancel_sock_id }
+        let now = ba_supervisor.sos_mono_ms()
+        let qwait = if now > job.queued_ms { (now - job.queued_ms).to_f64() } else { 0.0 }
+        let server = mp_build_worker_server(ctx.cfg, cancel, qwait)
+        let msg_parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(job.message_json.clone())?) } catch { _ => .None }
+        let response: Option<std.json.Value> = match move msg_parsed {
+            .Some(mv) => server.handle_message(mv, { notif => {
+                if !cancel.cancelled() {
+                    let _ = msp_enqueue_frame(ctx.writer, notif)
+                }
+            } }),
+            .None => .Some(error_response(id.clone(), ProtocolError.new(PARSE_ERROR, "Parse error")))
+        }
+        let live = std.sync.Shared.with_mutex(ctx.shared, { st => mp_complete(mut st, job.clone()) })
+        if live {
+            match move response {
+                .Some(resp) => { let _ = msp_enqueue_frame(ctx.writer, resp) },
+                .None => {}
+            }
+        }
+        let _ = std.sync.Shared.with_mutex(ctx.shared, { st => mp_send_done(mut st) })
+        let _ = ba_supervisor.sos_ht_del(job.cancel_flag_id)
+        let _ = ba_supervisor.sos_ht_del(job.cancel_sock_id)
+    }
+    mp_release_ctx(move ctx)
+}

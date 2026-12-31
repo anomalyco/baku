@@ -39,7 +39,7 @@
 use crate::harness::client::check_error;
 use crate::harness::{self, AppTest, Choice, Client, Ctx, Daemon, DaemonOpts};
 use crate::model::{self, Constraint, FCurve, Graph, MeshCounts, Modifier, Obj, Scene, Source, V3};
-use ba_protocol::ErrorCode;
+use ba_core::engine_abi::ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

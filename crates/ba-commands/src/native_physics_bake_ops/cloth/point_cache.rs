@@ -268,7 +268,7 @@ pub(crate) struct Take<'a> {
     pub goals: &'a [Vec<Point>],
 }
 
-fn io(action: &str, path: &Path, error: std::io::Error) -> ba_protocol::CommandError {
+fn io(action: &str, path: &Path, error: std::io::Error) -> ba_core::engine_abi::CommandError {
     state(
         format!("{action} {}: {error}", path.display()),
         "Check that the folder next to the document can be written.",

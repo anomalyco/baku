@@ -28,7 +28,7 @@ use crate::native_core_ops::support::{
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
 use ba_blend::Value as Record;
 use ba_core::dom::{Kind, NativeEngine, ShimError};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Map, Value, json};
 
 /// Largest frame a scene accepts, either side of zero.
@@ -274,6 +274,11 @@ fn correct_rows(
             }
         }
         if let Some(data) = row.get_mut("data") {
+            if let Some(dof) = data.get_mut("dof").and_then(Value::as_object_mut)
+                && dof.get("focus_object").is_some_and(Value::is_null)
+            {
+                dof.remove("focus_object");
+            }
             zero_nulls(data);
         }
         row.remove("world_bbox");

@@ -1,0 +1,1864 @@
+namespace ba_cli
+
+// Pure-Blood port of `crates/ba-cli/src/diag_cmd.rs` and the BPRF v1 decoder
+// from `crates/ba-core/src/perf_ring.rs`.
+
+priv const DG_DEFAULT_LIMIT: u64 = 10u64
+priv const DG_CONTEXT_WINDOW_NS: u64 = 500000000u64
+priv const DG_ACTIVE_PLAYBACK_GAP_NS: u64 = 250000000u64
+priv const DG_THRESHOLD_FRAME_US: u32 = 33000u32
+priv const DG_THRESHOLD_INPUT_PHOTON_US: u32 = 50000u32
+priv const DG_THRESHOLD_ACTION_US: u32 = 100000u32
+
+priv const DG_USAGE: str = "Usage: ba diag <file.bperf | dir>... [OPTIONS]\n\nRender a native text diagnostic report from BPRF v1 (.bperf) binary flight-recorder files.\n\nOptions:\n  --limit <N>            Maximum correlated waterfalls and anomaly rows to show (default: 10)\n  --trace <ID>           Inspect a specific non-zero trace_id (hex 0x... or decimal)\n  --anomalies-only       Filter span breakdown and trace waterfalls to anomalous spans\n  -h, --help             Show this usage summary\n"
+
+@derive(Copy, Eq)
+priv struct DgI128 {
+    hi: u64,
+    lo: u64,
+}
+
+priv fn dg_i128_zero() -> DgI128 {
+    DgI128 { hi: 0u64, lo: 0u64 }
+}
+
+priv fn dg_i128_from_u64(n: u64) -> DgI128 {
+    DgI128 { hi: 0u64, lo: n }
+}
+
+priv fn dg_i128_add(a: DgI128, b: DgI128) -> DgI128 {
+    let lo = a.lo.wrapping_add(b.lo)
+    let carry = if lo < a.lo { 1u64 } else { 0u64 }
+    let hi = a.hi.wrapping_add(b.hi).wrapping_add(carry)
+    DgI128 { hi: hi, lo: lo }
+}
+
+priv fn dg_i128_neg(a: DgI128) -> DgI128 {
+    let lo = 0u64.wrapping_sub(a.lo)
+    let borrow = if a.lo != 0u64 { 1u64 } else { 0u64 }
+    let hi = 0u64.wrapping_sub(a.hi).wrapping_sub(borrow)
+    DgI128 { hi: hi, lo: lo }
+}
+
+priv fn dg_i128_sub(a: DgI128, b: DgI128) -> DgI128 {
+    dg_i128_add(a, dg_i128_neg(b))
+}
+
+priv fn dg_i128_cmp(a: DgI128, b: DgI128) -> i32 {
+    let sa = (a.hi >> 63u64) != 0u64
+    let sb = (b.hi >> 63u64) != 0u64
+    if sa != sb {
+        return if sa { -1 } else { 1 }
+    }
+    if a.hi != b.hi {
+        return if a.hi < b.hi { -1 } else { 1 }
+    }
+    if a.lo != b.lo {
+        return if a.lo < b.lo { -1 } else { 1 }
+    }
+    0
+}
+
+priv fn dg_i128_gt(a: DgI128, b: DgI128) -> bool {
+    dg_i128_cmp(a, b) > 0
+}
+
+priv fn dg_i128_ge(a: DgI128, b: DgI128) -> bool {
+    dg_i128_cmp(a, b) >= 0
+}
+
+priv fn dg_i128_le(a: DgI128, b: DgI128) -> bool {
+    dg_i128_cmp(a, b) <= 0
+}
+
+priv fn dg_i128_to_f64(x: DgI128) -> f64 {
+    let neg = (x.hi >> 63u64) != 0u64
+    let m = if neg { dg_i128_neg(x) } else { x }
+    let f = m.hi.to_f64() * 18446744073709551616.0 + m.lo.to_f64()
+    if neg { -f } else { f }
+}
+
+priv fn dg_dur_ns(dur_us: u32) -> DgI128 {
+    dg_i128_from_u64(dur_us.to_u64().wrapping_mul(1000u64))
+}
+
+priv fn dg_wall_start(wall_epoch_ns: u64, mono_base_ns: u64, start_mono_ns: u64) -> DgI128 {
+    let base = dg_i128_add(
+        dg_i128_from_u64(wall_epoch_ns),
+        dg_i128_sub(
+            dg_i128_from_u64(start_mono_ns),
+            dg_i128_from_u64(mono_base_ns),
+        ),
+    )
+    base
+}
+
+priv fn dg_io_msg(kind: std.sys.IoKind) -> str {
+    std.sys.IoKind.message(kind)
+}
+
+priv fn dg_err_parse_hint(message: str) -> CliError {
+    cli_err_parse(message, DG_USAGE)
+}
+
+priv fn dg_err_validation_hint(message: str, hint: str) -> CliError {
+    CliError {
+        code: "VALIDATION_ERROR".clone(),
+        message: message.clone(),
+        fix_hint: hint.clone(),
+        details: .None,
+        exit_code: ba_protocol.exit_code_for_str("VALIDATION_ERROR"),
+    }
+}
+
+priv fn dg_parse_u64_radix(s: str, radix: u64) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let start: u64 = 0
+    if s.byte(0) == 43u8 {
+        if s.len() == 1u64 {
+            return .None
+        }
+        start = 1u64
+    }
+    let maxv: u64 = 18446744073709551615u64
+    let mut_val: u64 = 0u64
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        let d: u64 = 0u64
+        if b >= 48u8 && b <= 57u8 {
+            d = (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            d = (b - 97u8).to_u64() + 10u64
+        } else if b >= 65u8 && b <= 70u8 {
+            d = (b - 65u8).to_u64() + 10u64
+        } else {
+            return .None
+        }
+        if d >= radix {
+            return .None
+        }
+        if mut_val > (maxv - d) / radix {
+            return .None
+        }
+        mut_val = mut_val * radix + d
+        i = i + 1
+    }
+    .Some(mut_val)
+}
+
+priv struct DgOpts {
+    paths: Vec<str>,
+    limit: u64,
+    has_trace: bool,
+    trace_target: u64,
+    anomalies_only: bool,
+    help: bool,
+}
+
+priv fn dg_resolve_input_path(raw: str) -> str needs { std.sys.Env } {
+    if raw.starts_with("~") {
+        return ba_protocol.expand_home(raw)
+    }
+    raw.clone()
+}
+
+priv fn dg_parse_limit(raw: str) -> Result<u64, CliError> {
+    let trimmed = std.text.trim(raw)
+    let parsed = dg_parse_u64_radix(trimmed, 10u64)
+    if parsed is .None {
+        return .Err(dg_err_validation_hint(
+            "invalid --limit '${raw}': expected a positive integer",
+            DG_USAGE,
+        ))
+    }
+    let n = match parsed {
+        .Some(v) => v,
+        .None => 0u64
+    }
+    if n == 0u64 {
+        return .Err(dg_err_validation_hint(
+            "--limit must be at least 1",
+            DG_USAGE,
+        ))
+    }
+    .Ok(n)
+}
+
+priv fn dg_parse_trace_id(raw: str) -> Result<u64, CliError> {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() {
+        return .Err(dg_err_validation_hint(
+            "--trace expects a non-empty hex or decimal trace_id",
+            DG_USAGE,
+        ))
+    }
+    let is_hex_prefix = trimmed.len() >= 2u64
+        && trimmed.byte(0) == 48u8
+        && (trimmed.byte(1) == 120u8 || trimmed.byte(1) == 88u8)
+    let all_digits = true
+    let all_hex = true
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if !(b >= 48u8 && b <= 57u8) {
+            all_digits = false
+        }
+        let is_hex = (b >= 48u8 && b <= 57u8)
+            || (b >= 97u8 && b <= 102u8)
+            || (b >= 65u8 && b <= 70u8)
+        if !is_hex {
+            all_hex = false
+        }
+        i = i + 1
+    }
+    let parsed: Option<u64> = .None
+    if is_hex_prefix {
+        parsed = dg_parse_u64_radix(trimmed[2u64..trimmed.len()].clone(), 16u64)
+        if parsed is .None {
+            return .Err(dg_err_validation_hint(
+                "invalid --trace '${raw}': trace_id out of u64 range",
+                DG_USAGE,
+            ))
+        }
+    } else if all_digits {
+        parsed = dg_parse_u64_radix(trimmed, 10u64)
+        if parsed is .None {
+            return .Err(dg_err_validation_hint(
+                "invalid --trace '${raw}': trace_id out of u64 range",
+                DG_USAGE,
+            ))
+        }
+    } else if all_hex {
+        parsed = dg_parse_u64_radix(trimmed, 16u64)
+        if parsed is .None {
+            return .Err(dg_err_validation_hint(
+                "invalid --trace '${raw}': trace_id out of u64 range",
+                DG_USAGE,
+            ))
+        }
+    } else {
+        return .Err(dg_err_validation_hint(
+            "invalid --trace '${raw}': expected hex (0x...) or decimal u64",
+            DG_USAGE,
+        ))
+    }
+    let id = match parsed {
+        .Some(v) => v,
+        .None => 0u64
+    }
+    if id == 0u64 {
+        return .Err(dg_err_validation_hint(
+            "--trace requires a non-zero trace_id",
+            DG_USAGE,
+        ))
+    }
+    .Ok(id)
+}
+
+priv fn dg_parse_args(args: Vec<str>) -> Result<DgOpts, CliError> needs { std.sys.Env } {
+    let paths = Vec.new<str>()
+    let limit = DG_DEFAULT_LIMIT
+    let has_trace = false
+    let trace_target = 0u64
+    let anomalies_only = false
+    let help = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--" {
+            let j = i + 1u64
+            while j < args.len() {
+                paths.push(dg_resolve_input_path(args[j].clone()))
+                j = j + 1u64
+            }
+            break
+        }
+        if arg == "-h" || arg == "--help" {
+            help = true
+            i = i + 1u64
+        } else if arg == "--anomalies-only" {
+            anomalies_only = true
+            i = i + 1u64
+        } else if arg == "--limit" {
+            if i + 1u64 >= args.len() {
+                return .Err(dg_err_parse_hint("--limit expects a positive integer"))
+            }
+            let raw = args[i + 1u64].clone()
+            let n = match dg_parse_limit(raw) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e)
+            }
+            limit = n
+            i = i + 2u64
+        } else if arg == "--trace" {
+            if i + 1u64 >= args.len() {
+                return .Err(dg_err_parse_hint("--trace expects a hex or decimal trace_id"))
+            }
+            let raw = args[i + 1u64].clone()
+            let id = match dg_parse_trace_id(raw) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e)
+            }
+            has_trace = true
+            trace_target = id
+            i = i + 2u64
+        } else if arg.starts_with("--limit=") {
+            let raw = arg[8u64..arg.len()].clone()
+            let n = match dg_parse_limit(raw) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e)
+            }
+            limit = n
+            i = i + 1u64
+        } else if arg.starts_with("--trace=") {
+            let raw = arg[8u64..arg.len()].clone()
+            let id = match dg_parse_trace_id(raw) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e)
+            }
+            has_trace = true
+            trace_target = id
+            i = i + 1u64
+        } else if arg.starts_with("-") {
+            return .Err(dg_err_parse_hint("unknown diag option '${arg}'"))
+        } else {
+            paths.push(dg_resolve_input_path(arg))
+            i = i + 1u64
+        }
+    }
+    if !help && paths.is_empty() {
+        return .Err(dg_err_parse_hint(
+            "expected at least one .bperf file or directory",
+        ))
+    }
+    .Ok(DgOpts {
+        paths: paths,
+        limit: limit,
+        has_trace: has_trace,
+        trace_target: trace_target,
+        anomalies_only: anomalies_only,
+        help: help,
+    })
+}
+
+priv fn dg_span_wall_start(wall_epoch_ns: u64, mono_base_ns: u64, start_mono_ns: u64) -> DgI128 {
+    dg_wall_start(wall_epoch_ns, mono_base_ns, start_mono_ns)
+}
+
+priv struct DgHeader {
+    role: u8,
+    trigger: u8,
+    pid: u32,
+    wall_epoch_ns: u64,
+    mono_base_ns: u64,
+    span_count: u64,
+    dropped_spans: u64,
+    session: str,
+}
+
+priv struct DgSpan {
+    trace_id: u64,
+    req_id: u64,
+    start_mono_ns: u64,
+    dur_us: u32,
+    bytes: u32,
+    kind: u16,
+    role: u8,
+    flags: u8,
+    arg0: u32,
+    arg1: u32,
+    aux: str,
+}
+
+priv struct DgBatch {
+    header: DgHeader,
+    spans: Vec<DgSpan>,
+}
+
+priv fn dg_decode_fixed(data: [u8], off: u64, len: u64) -> str {
+    let end = off + len
+    let i = off
+    while i < end && data[i] != 0u8 {
+        i = i + 1u64
+    }
+    let decoded: Result<str, u8> = try {
+        let s = std.text.from_utf8_slice(data[off..i])?
+        Result.Ok(move s)
+    } catch {
+        std.Malformed { .. } => Result.Err(0u8)
+    }
+    match decoded {
+        .Ok(s) => s,
+        .Err(_) => "".clone()
+    }
+}
+
+priv fn dg_decode_span(data: [u8], off: u64) -> DgSpan {
+    DgSpan {
+        trace_id: ba_bridge.read_u64_le(data, off),
+        req_id: ba_bridge.read_u64_le(data, off + 8u64),
+        start_mono_ns: ba_bridge.read_u64_le(data, off + 16u64),
+        dur_us: ba_bridge.read_u32_le(data, off + 24u64),
+        bytes: ba_bridge.read_u32_le(data, off + 28u64),
+        kind: ba_bridge.read_u16_le(data, off + 32u64),
+        role: data[off + 34u64],
+        flags: data[off + 35u64],
+        arg0: ba_bridge.read_u32_le(data, off + 36u64),
+        arg1: ba_bridge.read_u32_le(data, off + 40u64),
+        aux: dg_decode_fixed(data, off + 44u64, 20u64),
+    }
+}
+
+priv fn dg_decode_bperf(data: [u8]) -> Result<Vec<DgBatch>, str> {
+    if data.len() % 64u64 != 0u64 {
+        return .Err("corrupt .bperf length ${data.len()} (not a multiple of 64 bytes)")
+    }
+    let batches = Vec.new<DgBatch>()
+    let off: u64 = 0
+    while off < data.len() {
+        if data[off] != 66u8 || data[off + 1u64] != 80u8 || data[off + 2u64] != 82u8 || data[off + 3u64] != 70u8 {
+            return .Err("invalid BPRF magic".clone())
+        }
+        let version = ba_bridge.read_u32_le(data, off + 4u64)
+        if version != 1u32 {
+            return .Err("unsupported BPRF version ${version}")
+        }
+        let role = data[off + 8u64]
+        if role < 1u8 || role > 4u8 {
+            return .Err("unknown BPRF role ${role.to_u64()}")
+        }
+        let trigger = data[off + 9u64]
+        if trigger > 4u8 {
+            return .Err("unknown BPRF trigger ${trigger.to_u64()}")
+        }
+        let reserved = ba_bridge.read_u16_le(data, off + 10u64)
+        if reserved != 0u16 {
+            return .Err("non-zero BPRF header reserved bytes".clone())
+        }
+        let pid = ba_bridge.read_u32_le(data, off + 12u64)
+        let wall_epoch_ns = ba_bridge.read_u64_le(data, off + 16u64)
+        let mono_base_ns = ba_bridge.read_u64_le(data, off + 24u64)
+        let span_count = ba_bridge.read_u64_le(data, off + 32u64)
+        let dropped_spans = ba_bridge.read_u64_le(data, off + 40u64)
+        let session = dg_decode_fixed(data, off + 48u64, 16u64)
+        let next = off + 64u64
+        if span_count > 288230376151711743u64 {
+            return .Err("BPRF span byte overflow".clone())
+        }
+        let need = span_count * 64u64
+        if data.len() - next < need {
+            return .Err("truncated BPRF span slice".clone())
+        }
+        let spans = Vec.with_capacity<DgSpan>(span_count)
+        let si: u64 = 0
+        let so = next
+        while si < span_count {
+            spans.push(dg_decode_span(data, so))
+            so = so + 64u64
+            si = si + 1u64
+        }
+        let header = DgHeader {
+            role: role,
+            trigger: trigger,
+            pid: pid,
+            wall_epoch_ns: wall_epoch_ns,
+            mono_base_ns: mono_base_ns,
+            span_count: span_count,
+            dropped_spans: dropped_spans,
+            session: session,
+        }
+        batches.push(DgBatch { header: header, spans: spans })
+        off = next + need
+    }
+    .Ok(batches)
+}
+
+priv fn dg_canonical_key(path: str) -> str needs { std.sys.Fs } {
+    let resolved: Result<str, u8> = try {
+        let p = std.sys.Fs.resolve(path.clone())?
+        Result.Ok(move p)
+    } catch {
+        std.sys.IoError { .. } => Result.Err(0u8)
+    }
+    match resolved {
+        .Ok(p) => p,
+        .Err(_) => path.clone()
+    }
+}
+
+priv fn dg_dirent_cmp(a: std.sys.DirEntry, b: std.sys.DirEntry) -> std.Ordering {
+    std.text.cmp(a.name, b.name)
+}
+
+priv fn dg_collect_dir(
+    dir: str,
+    mut seen: Vec<str>,
+    mut files: Vec<str>,
+) -> Result<(), CliError> needs { std.sys.Fs } {
+    let listed: Result<std.Vec<std.sys.DirEntry>, str> = try {
+        let v = std.sys.Fs.list(dir.clone())?
+        Result.Ok(move v)
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err(dg_io_msg(kind))
+    }
+    let entries = match listed {
+        .Ok(v) => v,
+        .Err(msg) => {
+            return .Err(cli_err_validation(
+                "cannot read directory '${dir}': ${msg}",
+            ))
+        }
+    }
+    entries.sort_by { a, b => dg_dirent_cmp(a, b) }
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        let path = std.path.join(dir.clone(), name)
+        if entries[i].kind is .Dir {
+            match dg_collect_dir(path, mut seen, mut files) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        } else {
+            let is_bperf = false
+            if std.path.extension_view_in(std.path.host_flavor(), path.clone()) is .Some(ext) {
+                if std.text.eq_ignore_ascii_case(ext, "bperf") {
+                    is_bperf = true
+                }
+            }
+            if is_bperf {
+                let meta: Result<std.sys.Stat, std.sys.IoKind> = try {
+                    let st = std.sys.Fs.stat(path.clone())?
+                    Result.Ok(move st)
+                } catch {
+                    std.sys.IoError { kind, .. } => Result.Err(kind)
+                }
+                match meta {
+                    .Ok(st) => {
+                        if st.kind is .File {
+                            let key = dg_canonical_key(path.clone())
+                            if !seen.contains(key.clone()) {
+                                seen.push(key)
+                                files.push(path)
+                            }
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn dg_discover_files(inputs: Vec<str>) -> Result<Vec<str>, CliError> needs { std.sys.Fs } {
+    let seen = Vec.new<str>()
+    let files = Vec.new<str>()
+    let i: u64 = 0
+    while i < inputs.len() {
+        let input = inputs[i].clone()
+        let meta: Result<std.sys.Stat, std.sys.IoKind> = try {
+            let st = std.sys.Fs.stat(input.clone())?
+            Result.Ok(move st)
+        } catch {
+            std.sys.IoError { kind, .. } => Result.Err(kind)
+        }
+        match meta {
+            .Ok(st) => {
+                if st.kind is .File {
+                    let key = dg_canonical_key(input.clone())
+                    if !seen.contains(key.clone()) {
+                        seen.push(key)
+                        files.push(input)
+                    }
+                } else if st.kind is .Dir {
+                    match dg_collect_dir(input, mut seen, mut files) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                } else {
+                    return .Err(cli_err_validation(
+                        "unsupported path '${input}': expected .bperf file or directory",
+                    ))
+                }
+            }
+            .Err(kind) => {
+                if kind is .NotFound {
+                    return .Err(cli_err_not_found("path does not exist: '${input}'"))
+                }
+                return .Err(cli_err_validation(
+                    "cannot access '${input}': ${dg_io_msg(kind)}",
+                ))
+            }
+        }
+        i = i + 1u64
+    }
+    if files.is_empty() {
+        let listed = Vec.with_capacity<str>(inputs.len())
+        let li: u64 = 0
+        while li < inputs.len() {
+            listed.push("'${inputs[li]}'")
+            li = li + 1u64
+        }
+        return .Err(CliError {
+            code: "NOT_FOUND".clone(),
+            message: "no .bperf files found in ${std.text.join(listed, ", ")}",
+            fix_hint: "Pass a .bperf file or a runtime logs directory containing *.bperf files.".clone(),
+            details: .None,
+            exit_code: ba_protocol.exit_code_for_str("NOT_FOUND"),
+        })
+    }
+    .Ok(files)
+}
+
+priv fn dg_decode_capture_file(path: str) -> Result<Vec<DgBatch>, CliError> needs { std.sys.Fs } {
+    let read: Result<Vec<u8>, str> = try {
+        let bytes = std.sys.Fs.read(path.clone())?
+        Result.Ok(move bytes)
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err(dg_io_msg(kind))
+    }
+    let bytes = match read {
+        .Ok(b) => b,
+        .Err(msg) => {
+            return .Err(cli_err_validation(
+                "corrupt .bperf file '${path}': ${msg}",
+            ))
+        }
+    }
+    let decoded = dg_decode_bperf(bytes)
+    let batches = match decoded {
+        .Ok(b) => b,
+        .Err(msg) => {
+            return .Err(cli_err_validation(
+                "corrupt .bperf file '${path}': ${msg}",
+            ))
+        }
+    }
+    if batches.is_empty() {
+        return .Err(cli_err_validation(
+            "corrupt .bperf file '${path}': empty file (missing BPRF v1 header)",
+        ))
+    }
+    .Ok(batches)
+}
+
+priv struct DgCapture {
+    path: str,
+    filename: str,
+    role: u8,
+    session: str,
+    pid: u32,
+    batches: Vec<DgBatch>,
+    total_spans: u64,
+    dropped_spans: u64,
+    duration_ms: f64,
+    triggers: Vec<u8>,
+}
+
+priv fn dg_capture_cmp(a: DgCapture, b: DgCapture) -> std.Ordering {
+    if a.role != b.role {
+        return if a.role < b.role { .Less } else { .Greater }
+    }
+    let s = std.text.cmp(a.session, b.session)
+    if s != .Equal {
+        return s
+    }
+    if a.pid != b.pid {
+        return if a.pid < b.pid { .Less } else { .Greater }
+    }
+    let f = std.text.cmp(a.filename, b.filename)
+    if f != .Equal {
+        return f
+    }
+    std.text.cmp(a.path, b.path)
+}
+
+priv fn dg_load_captures(files: Vec<str>) -> Result<Vec<DgCapture>, CliError> needs { std.sys.Fs } {
+    let captures = Vec.with_capacity<DgCapture>(files.len())
+    let fi: u64 = 0
+    while fi < files.len() {
+        let path = files[fi].clone()
+        let batches = match dg_decode_capture_file(path.clone()) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(e)
+        }
+        let role = batches[0].header.role
+        let session = batches[0].header.session.clone()
+        let pid = batches[0].header.pid
+        let filename = if std.path.file_name_view_in(std.path.host_flavor(), path.clone()) is .Some(name) {
+            name.to_owned()
+        } else {
+            path.clone()
+        }
+        let total_spans: u64 = 0
+        let dropped_spans: u64 = 0
+        let triggers = Vec.new<u8>()
+        let have = false
+        let min_wall = dg_i128_zero()
+        let max_wall = dg_i128_zero()
+        let bi: u64 = 0
+        while bi < batches.len() {
+            total_spans = total_spans.saturating_add(batches[bi].spans.len())
+            dropped_spans = dropped_spans.saturating_add(batches[bi].header.dropped_spans)
+            let trig = batches[bi].header.trigger
+            if !triggers.contains(trig) {
+                triggers.push(trig)
+            }
+            let wall = batches[bi].header.wall_epoch_ns
+            let mono = batches[bi].header.mono_base_ns
+            let si: u64 = 0
+            while si < batches[bi].spans.len() {
+                let sm = batches[bi].spans[si].start_mono_ns
+                let du = batches[bi].spans[si].dur_us
+                let start = dg_span_wall_start(wall, mono, sm)
+                let end = dg_i128_add(start, dg_dur_ns(du))
+                if !have {
+                    min_wall = start
+                    max_wall = end
+                    have = true
+                } else {
+                    if dg_i128_cmp(start, min_wall) < 0 {
+                        min_wall = start
+                    }
+                    if dg_i128_cmp(end, max_wall) > 0 {
+                        max_wall = end
+                    }
+                }
+                si = si + 1u64
+            }
+            bi = bi + 1u64
+        }
+        let duration_ms = if have && dg_i128_gt(max_wall, min_wall) {
+            dg_i128_to_f64(dg_i128_sub(max_wall, min_wall)) / 1000000.0
+        } else {
+            0.0
+        }
+        captures.push(DgCapture {
+            path: path,
+            filename: filename,
+            role: role,
+            session: session,
+            pid: pid,
+            batches: batches,
+            total_spans: total_spans,
+            dropped_spans: dropped_spans,
+            duration_ms: duration_ms,
+            triggers: triggers,
+        })
+        fi = fi + 1u64
+    }
+    captures.sort_by { a, b => dg_capture_cmp(a, b) }
+    .Ok(captures)
+}
+
+priv struct DgTimed {
+    capture_idx: u64,
+    batch_idx: u64,
+    span_idx: u64,
+    role: u8,
+    trigger: u8,
+    wall_start: DgI128,
+    wall_end: DgI128,
+    trace_id: u64,
+    req_id: u64,
+    dur_us: u32,
+    bytes: u32,
+    kind: u16,
+    flags: u8,
+    arg0: u32,
+    arg1: u32,
+    aux: str,
+}
+
+priv fn dg_flatten(captures: Vec<DgCapture>) -> Vec<DgTimed> {
+    let total: u64 = 0
+    let ci: u64 = 0
+    while ci < captures.len() {
+        total = total.saturating_add(captures[ci].total_spans)
+        ci = ci + 1u64
+    }
+    let out = Vec.with_capacity<DgTimed>(total)
+    let c: u64 = 0
+    while c < captures.len() {
+        let b: u64 = 0
+        while b < captures[c].batches.len() {
+            let h_wall = captures[c].batches[b].header.wall_epoch_ns
+            let h_mono = captures[c].batches[b].header.mono_base_ns
+            let h_role = captures[c].batches[b].header.role
+            let h_trig = captures[c].batches[b].header.trigger
+            let si: u64 = 0
+            while si < captures[c].batches[b].spans.len() {
+                let sp = captures[c].batches[b].spans[si].clone()
+                let role = if sp.role >= 1u8 && sp.role <= 4u8 {
+                    sp.role
+                } else {
+                    h_role
+                }
+                let start = dg_wall_start(h_wall, h_mono, sp.start_mono_ns)
+                let end = dg_i128_add(start, dg_dur_ns(sp.dur_us))
+                out.push(DgTimed {
+                    capture_idx: c,
+                    batch_idx: b,
+                    span_idx: si,
+                    role: role,
+                    trigger: h_trig,
+                    wall_start: start,
+                    wall_end: end,
+                    trace_id: sp.trace_id,
+                    req_id: sp.req_id,
+                    dur_us: sp.dur_us,
+                    bytes: sp.bytes,
+                    kind: sp.kind,
+                    flags: sp.flags,
+                    arg0: sp.arg0,
+                    arg1: sp.arg1,
+                    aux: sp.aux,
+                })
+                si = si + 1u64
+            }
+            b = b + 1u64
+        }
+        c = c + 1u64
+    }
+    out
+}
+
+priv fn dg_role_slug(role: u8) -> str {
+    match role {
+        1u8 => "ui".clone()
+        2u8 => "daemon".clone()
+        3u8 => "cycles-worker".clone()
+        4u8 => "farm".clone()
+        _ => "unknown".clone()
+    }
+}
+
+priv fn dg_trigger_str(t: u8) -> str {
+    match t {
+        0u8 => "shutdown".clone()
+        1u8 => "explicit".clone()
+        2u8 => "anomaly_frame_gt_33ms".clone()
+        3u8 => "anomaly_input_gt_50ms".clone()
+        4u8 => "anomaly_action_gt_100ms".clone()
+        _ => "shutdown".clone()
+    }
+}
+
+priv fn dg_is_anomaly_trigger(t: u8) -> bool {
+    t == 2u8 || t == 3u8 || t == 4u8
+}
+
+priv fn dg_kind_name(kind: u16) -> str {
+    match kind {
+        0x0101u16 => "ui.frame".clone()
+        0x0102u16 => "ui.mode_switch".clone()
+        0x0103u16 => "ui.clip_select".clone()
+        0x0104u16 => "ui.playback_frame".clone()
+        0x0105u16 => "ui.drag_handle".clone()
+        0x0106u16 => "ui.bku2_rx".clone()
+        0x0107u16 => "ui.bku2_tx".clone()
+        0x0108u16 => "ui.gpu_upload".clone()
+        0x0109u16 => "ui.bmot_decode".clone()
+        0x0201u16 => "daemon.action".clone()
+        0x0202u16 => "daemon.ik_solve".clone()
+        0x0203u16 => "daemon.bmot_chunk".clone()
+        0x0204u16 => "daemon.bsg1_publish".clone()
+        0x0205u16 => "daemon.get_blobs".clone()
+        0x0206u16 => "daemon.ext_panel".clone()
+        0x0207u16 => "daemon.ext_overlay".clone()
+        0x0208u16 => "daemon.ext_invoke".clone()
+        0x0209u16 => "daemon.clip_select".clone()
+        0x0301u16 => "cycles.progressive_pass".clone()
+        0x0401u16 => "farm.quic_stream".clone()
+        _ => "custom.span".clone()
+    }
+}
+
+priv fn dg_kind_label(kind: u16) -> str {
+    let name = dg_kind_name(kind)
+    if name == "custom.span" {
+        let s = "0x".clone()
+        std.text.push_hex_u64_upper(mut s, kind.to_u64(), 4u64)
+        return s
+    }
+    name
+}
+
+priv fn dg_flags_text(flags: u8) -> str {
+    if flags == 0u8 {
+        return "-".clone()
+    }
+    let parts = Vec.new<str>()
+    if (flags & 1u8) != 0u8 {
+        parts.push("ANOMALY")
+    }
+    if (flags & 2u8) != 0u8 {
+        parts.push("CACHE_HIT")
+    }
+    if (flags & 4u8) != 0u8 {
+        parts.push("ERROR")
+    }
+    if (flags & 8u8) != 0u8 {
+        parts.push("COALESCED")
+    }
+    if (flags & 16u8) != 0u8 {
+        parts.push("REGION_FD")
+    }
+    if (flags & 32u8) != 0u8 {
+        parts.push("POOL_SLOT")
+    }
+    let joined = std.text.join(parts, "|")
+    let extra = flags & 192u8
+    if extra != 0u8 {
+        if !joined.is_empty() {
+            joined.push("|")
+        }
+        joined.push("0x")
+        std.text.push_hex_u64_upper(mut joined, extra.to_u64(), 2u64)
+    }
+    joined
+}
+
+priv fn dg_non_empty_or_dash(s: str) -> str {
+    if s.is_empty() { "-".clone() } else { s.clone() }
+}
+
+priv fn dg_fmt_fixed(x: f64, decimals: u64) -> str {
+    std.text.fmt_f64_fixed(x, decimals)
+}
+
+priv fn dg_us_to_ms_str(us: u32) -> str {
+    dg_fmt_fixed(us.to_f64() / 1000.0, 3u64)
+}
+
+priv fn dg_hex16_lower(v: u64) -> str {
+    let s = "0x".clone()
+    std.text.push_hex_u64(mut s, v, 16u64)
+    s
+}
+
+priv fn dg_hex16_upper(v: u64) -> str {
+    let s = "0x".clone()
+    std.text.push_hex_u64_upper(mut s, v, 16u64)
+    s
+}
+
+priv fn dg_percentile(sorted_us: Vec<u32>, pct: u64) -> u32 {
+    let n = sorted_us.len()
+    let raw = pct * n
+    let rank = if raw % 100u64 == 0u64 {
+        raw / 100u64
+    } else {
+        raw / 100u64 + 1u64
+    }
+    let r = if rank < 1u64 { 1u64 } else { rank }
+    let idx = if r - 1u64 < n { r - 1u64 } else { n - 1u64 }
+    sorted_us[idx]
+}
+
+priv fn dg_threshold_us(kind: u16) -> Option<u32> {
+    match kind {
+        0x0101u16 | 0x0104u16 => .Some(DG_THRESHOLD_FRAME_US)
+        0x0105u16 => .Some(DG_THRESHOLD_INPUT_PHOTON_US)
+        0x0201u16 | 0x0208u16 | 0x0209u16 => .Some(DG_THRESHOLD_ACTION_US)
+        _ => .None
+    }
+}
+
+priv struct DgCol {
+    title: str,
+    right: bool,
+}
+
+priv fn dg_col(title: str, right: bool) -> DgCol {
+    DgCol { title: title.clone(), right: right }
+}
+
+priv fn dg_table_line(
+    mut out: str,
+    indent: str,
+    cols: Vec<DgCol>,
+    widths: Vec<u64>,
+    cells: Vec<str>,
+) {
+    out.push(indent.clone())
+    let i: u64 = 0
+    while i < cols.len() {
+        if i > 0u64 {
+            out.push("  ")
+        }
+        let cell = cells[i].clone()
+        let is_last = i + 1u64 == cols.len()
+        if !cols[i].right {
+            if is_last {
+                out.push(cell)
+            } else {
+                out.push(cell.clone())
+                let j = cell.len()
+                while j < widths[i] {
+                    out.push(" ")
+                    j = j + 1u64
+                }
+            }
+        } else {
+            let j = cell.len()
+            while j < widths[i] {
+                out.push(" ")
+                j = j + 1u64
+            }
+            out.push(cell)
+        }
+        i = i + 1u64
+    }
+    out.push("\n")
+}
+
+priv fn dg_render_table(
+    mut out: str,
+    indent: str,
+    cols: Vec<DgCol>,
+    rows: Vec<Vec<str>>,
+) {
+    let widths = Vec.with_capacity<u64>(cols.len())
+    let i: u64 = 0
+    while i < cols.len() {
+        widths.push(cols[i].title.len())
+        i = i + 1u64
+    }
+    let r: u64 = 0
+    while r < rows.len() {
+        let c: u64 = 0
+        while c < cols.len() && c < rows[r].len() {
+            if rows[r][c].len() > widths[c] {
+                widths[c] = rows[r][c].len()
+            }
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    let headers = Vec.with_capacity<str>(cols.len())
+    let h: u64 = 0
+    while h < cols.len() {
+        headers.push(cols[h].title.clone())
+        h = h + 1u64
+    }
+    dg_table_line(mut out, indent.clone(), cols.clone(), widths.clone(), headers)
+    let rr: u64 = 0
+    while rr < rows.len() {
+        let cells = Vec.with_capacity<str>(cols.len())
+        let c: u64 = 0
+        while c < cols.len() {
+            if c < rows[rr].len() {
+                cells.push(rows[rr][c].clone())
+            } else {
+                cells.push("".clone())
+            }
+            c = c + 1u64
+        }
+        dg_table_line(mut out, indent.clone(), cols.clone(), widths.clone(), cells)
+        rr = rr + 1u64
+    }
+}
+
+priv fn dg_section_processes(mut out: str, captures: Vec<DgCapture>) {
+    out.push("=== 1. Processes & Capture Summary ===\n")
+    let cols = Vec.with_capacity<DgCol>(9u64)
+    cols.push(dg_col("ROLE", false))
+    cols.push(dg_col("SESSION", false))
+    cols.push(dg_col("PID", true))
+    cols.push(dg_col("BATCHES", true))
+    cols.push(dg_col("SPANS", true))
+    cols.push(dg_col("DROPPED", true))
+    cols.push(dg_col("DURATION (ms)", true))
+    cols.push(dg_col("TRIGGERS", false))
+    cols.push(dg_col("FILE", false))
+    let rows = Vec.with_capacity<Vec<str>>(captures.len())
+    let i: u64 = 0
+    while i < captures.len() {
+        let cap = captures[i].clone()
+        let trigs = Vec.with_capacity<str>(cap.triggers.len())
+        let ti: u64 = 0
+        while ti < cap.triggers.len() {
+            trigs.push(dg_trigger_str(cap.triggers[ti]))
+            ti = ti + 1u64
+        }
+        let triggers = if trigs.is_empty() {
+            "-".clone()
+        } else {
+            std.text.join(trigs, ",")
+        }
+        let row = Vec.with_capacity<str>(9u64)
+        row.push(dg_role_slug(cap.role))
+        row.push(dg_non_empty_or_dash(cap.session.clone()))
+        row.push("${cap.pid.to_u64()}")
+        row.push("${cap.batches.len()}")
+        row.push("${cap.total_spans}")
+        row.push("${cap.dropped_spans}")
+        row.push(dg_fmt_fixed(cap.duration_ms, 3u64))
+        row.push(triggers)
+        row.push(cap.filename.clone())
+        rows.push(row)
+        i = i + 1u64
+    }
+    dg_render_table(mut out, "", cols, rows)
+}
+
+priv struct DgOrderIdx {
+    wall_start: DgI128,
+    role: u8,
+    req_id: u64,
+    kind: u16,
+    capture_idx: u64,
+    batch_idx: u64,
+    span_idx: u64,
+    idx: u64,
+}
+
+priv fn dg_order_idx_cmp(a: DgOrderIdx, b: DgOrderIdx) -> std.Ordering {
+    let c = dg_i128_cmp(a.wall_start, b.wall_start)
+    if c != 0 { return if c < 0 { .Less } else { .Greater } }
+    if a.role != b.role { return if a.role < b.role { .Less } else { .Greater } }
+    if a.req_id != b.req_id { return if a.req_id < b.req_id { .Less } else { .Greater } }
+    if a.kind != b.kind { return if a.kind < b.kind { .Less } else { .Greater } }
+    if a.capture_idx != b.capture_idx { return if a.capture_idx < b.capture_idx { .Less } else { .Greater } }
+    if a.batch_idx != b.batch_idx { return if a.batch_idx < b.batch_idx { .Less } else { .Greater } }
+    if a.span_idx != b.span_idx { return if a.span_idx < b.span_idx { .Less } else { .Greater } }
+    .Equal
+}
+
+priv fn dg_order_index_cmp(a: DgOrderIdx, b: DgOrderIdx) -> std.Ordering {
+    let c = dg_i128_cmp(a.wall_start, b.wall_start)
+    if c != 0 { return if c < 0 { .Less } else { .Greater } }
+    if a.capture_idx != b.capture_idx { return if a.capture_idx < b.capture_idx { .Less } else { .Greater } }
+    if a.batch_idx != b.batch_idx { return if a.batch_idx < b.batch_idx { .Less } else { .Greater } }
+    if a.span_idx != b.span_idx { return if a.span_idx < b.span_idx { .Less } else { .Greater } }
+    .Equal
+}
+
+priv fn dg_compute_playback_fps(order: Vec<DgOrderIdx>, all_spans: Vec<DgTimed>) -> f64 {
+    if order.is_empty() {
+        return 0.0
+    }
+    if order.len() >= 2u64 {
+        let active_intervals: u64 = 0
+        let active_ns = dg_i128_zero()
+        let i: u64 = 1u64
+        while i < order.len() {
+            let cur = all_spans[order[i].idx].wall_start
+            let prev = all_spans[order[i - 1u64].idx].wall_start
+            let dt = dg_i128_sub(cur, prev)
+            if dg_i128_gt(dt, dg_i128_zero()) && dg_i128_le(dt, dg_i128_from_u64(DG_ACTIVE_PLAYBACK_GAP_NS)) {
+                active_intervals = active_intervals + 1u64
+                active_ns = dg_i128_add(active_ns, dt)
+            }
+            i = i + 1u64
+        }
+        if active_intervals > 0u64 && dg_i128_gt(active_ns, dg_i128_zero()) {
+            return active_intervals.to_f64() * 1000000000.0 / dg_i128_to_f64(active_ns)
+        }
+        let first = all_spans[order[0].idx].wall_start
+        let last = all_spans[order[order.len() - 1u64].idx].wall_start
+        if dg_i128_gt(last, first) {
+            return (order.len() - 1u64).to_f64() * 1000000000.0 / dg_i128_to_f64(dg_i128_sub(last, first))
+        }
+    }
+    let total_dur_us: u64 = 0
+    let i: u64 = 0
+    while i < order.len() {
+        total_dur_us = total_dur_us.saturating_add(all_spans[order[i].idx].dur_us.to_u64())
+        i = i + 1u64
+    }
+    if total_dur_us > 0u64 {
+        order.len().to_f64() * 1000000.0 / total_dur_us.to_f64()
+    } else {
+        0.0
+    }
+}
+
+priv fn dg_render_key_highlights(
+    mut out: str,
+    all_spans: Vec<DgTimed>,
+    filtered: Vec<u64>,
+) {
+    let mode_switches = Vec.new<DgOrderIdx>()
+    let clip_selects = Vec.new<DgOrderIdx>()
+    let playback_frames = Vec.new<DgOrderIdx>()
+    let drag_handles = Vec.new<u64>()
+    let i: u64 = 0
+    while i < filtered.len() {
+        let idx = filtered[i]
+        let ts = all_spans[idx].clone()
+        let entry = DgOrderIdx {
+            wall_start: ts.wall_start,
+            role: ts.role,
+            req_id: ts.req_id,
+            kind: ts.kind,
+            capture_idx: ts.capture_idx,
+            batch_idx: ts.batch_idx,
+            span_idx: ts.span_idx,
+            idx: idx,
+        }
+        if ts.kind == 0x0102u16 {
+            mode_switches.push(entry)
+        } else if ts.kind == 0x0103u16 {
+            clip_selects.push(entry)
+        } else if ts.kind == 0x0104u16 {
+            playback_frames.push(entry)
+        } else if ts.kind == 0x0105u16 {
+            drag_handles.push(idx)
+        }
+        i = i + 1u64
+    }
+    if mode_switches.is_empty() && clip_selects.is_empty() && playback_frames.is_empty() && drag_handles.is_empty() {
+        return
+    }
+    mode_switches.sort_by { a, b => dg_order_index_cmp(a, b) }
+    clip_selects.sort_by { a, b => dg_order_index_cmp(a, b) }
+    playback_frames.sort_by { a, b => dg_order_index_cmp(a, b) }
+
+    out.push("\n--- Key Interaction Highlights ---\n")
+    let rows = Vec.new<Vec<str>>()
+    let mi: u64 = 0
+    while mi < mode_switches.len() {
+        let ts = all_spans[mode_switches[mi].idx].clone()
+        let label = dg_non_empty_or_dash(ts.aux.clone())
+        let row = Vec.with_capacity<str>(2u64)
+        row.push("ui.mode_switch")
+        row.push("${label} | dur=${dg_us_to_ms_str(ts.dur_us)} ms | rpcs=${ts.arg1}")
+        rows.push(row)
+        mi = mi + 1u64
+    }
+    let ci: u64 = 0
+    while ci < clip_selects.len() {
+        let ts = all_spans[clip_selects[ci].idx].clone()
+        let label = dg_non_empty_or_dash(ts.aux.clone())
+        let state = if (ts.flags & 2u8) != 0u8 { "CACHE_HIT" } else { "COLD" }
+        let row = Vec.with_capacity<str>(2u64)
+        row.push("ui.clip_select")
+        row.push("${label} | dur=${dg_us_to_ms_str(ts.dur_us)} ms | blob_bytes=${ts.arg0} | ${state}")
+        rows.push(row)
+        ci = ci + 1u64
+    }
+    if !playback_frames.is_empty() {
+        let frames = playback_frames.len()
+        let fps = dg_compute_playback_fps(playback_frames, all_spans)
+        let max_us: u32 = 0u32
+        let total_rpcs: u64 = 0
+        let pi: u64 = 0
+        while pi < playback_frames.len() {
+            let ts = all_spans[playback_frames[pi].idx].clone()
+            if pi == 0u64 || ts.dur_us > max_us {
+                max_us = ts.dur_us
+            }
+            total_rpcs = total_rpcs.saturating_add(ts.arg1.to_u64())
+            pi = pi + 1u64
+        }
+        let row = Vec.with_capacity<str>(2u64)
+        row.push("ui.playback_frame")
+        row.push("frames=${frames} | fps=${dg_fmt_fixed(fps, 2u64)} | max=${dg_us_to_ms_str(max_us)} ms | rpcs=${total_rpcs}")
+        rows.push(row)
+    }
+    if !drag_handles.is_empty() {
+        let durs = Vec.with_capacity<u32>(drag_handles.len())
+        let di: u64 = 0
+        while di < drag_handles.len() {
+            durs.push(all_spans[drag_handles[di]].dur_us)
+            di = di + 1u64
+        }
+        durs.sort_unstable()
+        let p50 = dg_percentile(durs.clone(), 50u64)
+        let p95 = dg_percentile(durs.clone(), 95u64)
+        let p99 = dg_percentile(durs.clone(), 99u64)
+        let maxd = durs[durs.len() - 1u64]
+        let row = Vec.with_capacity<str>(2u64)
+        row.push("ui.drag_handle")
+        row.push("count=${durs.len()} | p50=${dg_us_to_ms_str(p50)} ms | p95=${dg_us_to_ms_str(p95)} ms | p99=${dg_us_to_ms_str(p99)} ms | max=${dg_us_to_ms_str(maxd)} ms")
+        rows.push(row)
+    }
+    let cols = Vec.with_capacity<DgCol>(2u64)
+    cols.push(dg_col("INTERACTION", false))
+    cols.push(dg_col("HIGHLIGHT", false))
+    dg_render_table(mut out, "  ", cols, rows)
+}
+
+priv fn dg_section_breakdown(
+    mut out: str,
+    all_spans: Vec<DgTimed>,
+    anomalies_only: bool,
+) {
+    out.push("=== 2. Latency & Throughput Breakdown by Span Kind ===\n")
+    let filtered = Vec.new<u64>()
+    let i: u64 = 0
+    while i < all_spans.len() {
+        let ok = !anomalies_only || (all_spans[i].flags & 1u8) != 0u8
+        if ok {
+            filtered.push(i)
+        }
+        i = i + 1u64
+    }
+    if filtered.is_empty() {
+        if anomalies_only {
+            out.push("No anomalous spans recorded (--anomalies-only).\n")
+        } else {
+            out.push("No spans recorded.\n")
+        }
+        return
+    }
+    let roles = Vec.new<u8>()
+    let kinds = Vec.new<u16>()
+    let durs = Vec.new<Vec<u32>>()
+    let totals = Vec.new<u64>()
+    let hits = Vec.new<u64>()
+    let anoms = Vec.new<u64>()
+    let fi: u64 = 0
+    while fi < filtered.len() {
+        let ts = all_spans[filtered[fi]].clone()
+        let mut_slot = durs.len()
+        let k: u64 = 0
+        while k < roles.len() {
+            if roles[k] == ts.role && kinds[k] == ts.kind {
+                mut_slot = k
+                break
+            }
+            k = k + 1u64
+        }
+        if mut_slot == roles.len() {
+            roles.push(ts.role)
+            kinds.push(ts.kind)
+            durs.push(Vec.new<u32>())
+            totals.push(0u64)
+            hits.push(0u64)
+            anoms.push(0u64)
+        }
+        let list = durs[mut_slot].clone()
+        list.push(ts.dur_us)
+        durs[mut_slot] = list
+        totals[mut_slot] = totals[mut_slot].saturating_add(ts.bytes.to_u64())
+        if (ts.flags & 2u8) != 0u8 {
+            hits[mut_slot] = hits[mut_slot] + 1u64
+        }
+        if (ts.flags & 1u8) != 0u8 {
+            anoms[mut_slot] = anoms[mut_slot] + 1u64
+        }
+        fi = fi + 1u64
+    }
+    let order = Vec.with_capacity<u64>(roles.len())
+    let oi: u64 = 0
+    while oi < roles.len() {
+        order.push(oi)
+        oi = oi + 1u64
+    }
+    // Sort kind slots by (role, kind).
+    let n = order.len()
+    let a: u64 = 1u64
+    while a < n {
+        let key = order[a]
+        let mut_j = a
+        let go = true
+        while mut_j > 0u64 && go {
+            let prev = order[mut_j - 1u64]
+            let swap = if roles[prev] > roles[key] {
+                true
+            } else if roles[prev] < roles[key] {
+                false
+            } else {
+                kinds[prev] > kinds[key]
+            }
+            if swap {
+                order[mut_j] = prev
+                mut_j = mut_j - 1u64
+            } else {
+                go = false
+            }
+        }
+        order[mut_j] = key
+        a = a + 1u64
+    }
+    let cols = Vec.with_capacity<DgCol>(10u64)
+    cols.push(dg_col("ROLE", false))
+    cols.push(dg_col("SPAN KIND", false))
+    cols.push(dg_col("COUNT", true))
+    cols.push(dg_col("P50 (ms)", true))
+    cols.push(dg_col("P95 (ms)", true))
+    cols.push(dg_col("P99 (ms)", true))
+    cols.push(dg_col("MAX (ms)", true))
+    cols.push(dg_col("BYTES", true))
+    cols.push(dg_col("HITS", true))
+    cols.push(dg_col("ANOM", true))
+    let rows = Vec.with_capacity<Vec<str>>(order.len())
+    let oi2: u64 = 0
+    while oi2 < order.len() {
+        let slot = order[oi2]
+        let list = durs[slot].clone()
+        list.sort_unstable()
+        let p50 = dg_percentile(list.clone(), 50u64)
+        let p95 = dg_percentile(list.clone(), 95u64)
+        let p99 = dg_percentile(list.clone(), 99u64)
+        let maxd = list[list.len() - 1u64]
+        let row = Vec.with_capacity<str>(10u64)
+        row.push(dg_role_slug(roles[slot]))
+        row.push(dg_kind_label(kinds[slot]))
+        row.push("${list.len()}")
+        row.push(dg_us_to_ms_str(p50))
+        row.push(dg_us_to_ms_str(p95))
+        row.push(dg_us_to_ms_str(p99))
+        row.push(dg_us_to_ms_str(maxd))
+        row.push("${totals[slot]}")
+        row.push("${hits[slot]}")
+        row.push("${anoms[slot]}")
+        rows.push(row)
+        oi2 = oi2 + 1u64
+    }
+    dg_render_table(mut out, "", cols, rows)
+    dg_render_key_highlights(mut out, all_spans, filtered)
+}
+
+priv struct DgTraceGroup {
+    trace_id: u64,
+    idxs: Vec<u64>,
+    roles: Vec<u8>,
+    has_anomaly: bool,
+    max_dur_us: u32,
+    wall_span: DgI128,
+}
+
+priv fn dg_trace_cmp(a: DgTraceGroup, b: DgTraceGroup) -> std.Ordering {
+    if a.has_anomaly != b.has_anomaly {
+        return if a.has_anomaly { .Less } else { .Greater }
+    }
+    let am = a.roles.len() > 1u64
+    let bm = b.roles.len() > 1u64
+    if am != bm {
+        return if am { .Less } else { .Greater }
+    }
+    if a.roles.len() != b.roles.len() {
+        return if a.roles.len() > b.roles.len() { .Less } else { .Greater }
+    }
+    if a.max_dur_us != b.max_dur_us {
+        return if a.max_dur_us > b.max_dur_us { .Less } else { .Greater }
+    }
+    let c = dg_i128_cmp(a.wall_span, b.wall_span)
+    if c != 0 {
+        return if c > 0 { .Less } else { .Greater }
+    }
+    if a.trace_id < b.trace_id { .Less } else if a.trace_id > b.trace_id { .Greater } else { .Equal }
+}
+
+priv fn dg_section_waterfalls(
+    mut out: str,
+    all_spans: Vec<DgTimed>,
+    opts: DgOpts,
+) {
+    out.push("=== 3. Correlated Cross-Process trace_id Waterfalls ===\n")
+    let trace_ids = Vec.new<u64>()
+    let i: u64 = 0
+    while i < all_spans.len() {
+        let tid = all_spans[i].trace_id
+        if tid != 0u64 {
+            let keep = !opts.has_trace || tid == opts.trace_target
+            if keep && !trace_ids.contains(tid) {
+                trace_ids.push(tid)
+            }
+        }
+        i = i + 1u64
+    }
+    trace_ids.sort_unstable()
+    let traces = Vec.new<DgTraceGroup>()
+    let ti: u64 = 0
+    while ti < trace_ids.len() {
+        let tid = trace_ids[ti]
+        let order = Vec.new<DgOrderIdx>()
+        let j: u64 = 0
+        while j < all_spans.len() {
+            let ts = all_spans[j].clone()
+            if ts.trace_id == tid {
+                order.push(DgOrderIdx {
+                    wall_start: ts.wall_start,
+                    role: ts.role,
+                    req_id: ts.req_id,
+                    kind: ts.kind,
+                    capture_idx: ts.capture_idx,
+                    batch_idx: ts.batch_idx,
+                    span_idx: ts.span_idx,
+                    idx: j,
+                })
+            }
+            j = j + 1u64
+        }
+        if !opts.has_trace && order.len() < 2u64 {
+            ti = ti + 1u64
+            continue
+        }
+        order.sort_by { a, b => dg_order_idx_cmp(a, b) }
+        let has_anomaly = false
+        let max_dur_us: u32 = 0u32
+        let roles = Vec.new<u8>()
+        let base = all_spans[order[0].idx].wall_start
+        let end = all_spans[order[0].idx].wall_end
+        let mut_end = end
+        let oi: u64 = 0
+        while oi < order.len() {
+            let ts = all_spans[order[oi].idx].clone()
+            if (ts.flags & 1u8) != 0u8 {
+                has_anomaly = true
+            }
+            if oi == 0u64 || ts.dur_us > max_dur_us {
+                max_dur_us = ts.dur_us
+            }
+            if !roles.contains(ts.role) {
+                roles.push(ts.role)
+            }
+            if dg_i128_cmp(ts.wall_end, mut_end) > 0 {
+                mut_end = ts.wall_end
+            }
+            oi = oi + 1u64
+        }
+        if opts.anomalies_only && !has_anomaly {
+            ti = ti + 1u64
+            continue
+        }
+        let wall_span = if dg_i128_gt(mut_end, base) {
+            dg_i128_sub(mut_end, base)
+        } else {
+            dg_i128_zero()
+        }
+        let idxs = Vec.with_capacity<u64>(order.len())
+        let k: u64 = 0
+        while k < order.len() {
+            idxs.push(order[k].idx)
+            k = k + 1u64
+        }
+        traces.push(DgTraceGroup {
+            trace_id: tid,
+            idxs: idxs,
+            roles: roles,
+            has_anomaly: has_anomaly,
+            max_dur_us: max_dur_us,
+            wall_span: wall_span,
+        })
+        ti = ti + 1u64
+    }
+
+    if traces.is_empty() {
+        if opts.has_trace {
+            out.push("No spans matched trace_id ${dg_hex16_lower(opts.trace_target)} (${opts.trace_target}).\n")
+        } else if opts.anomalies_only {
+            out.push("No anomalous correlated multi-span traces found.\n")
+        } else {
+            out.push("No correlated multi-span traces found.\n")
+        }
+        return
+    }
+    traces.sort_by { a, b => dg_trace_cmp(a, b) }
+    let total_traces = traces.len()
+    let display_count = if opts.has_trace {
+        total_traces
+    } else if total_traces < opts.limit {
+        total_traces
+    } else {
+        opts.limit
+    }
+    let cols = Vec.with_capacity<DgCol>(8u64)
+    cols.push(dg_col("OFFSET", true))
+    cols.push(dg_col("ROLE", false))
+    cols.push(dg_col("SPAN KIND", false))
+    cols.push(dg_col("DUR (ms)", true))
+    cols.push(dg_col("BYTES", true))
+    cols.push(dg_col("REQ_ID", true))
+    cols.push(dg_col("FLAGS", false))
+    cols.push(dg_col("AUX", false))
+    let tr: u64 = 0
+    while tr < display_count {
+        if tr > 0u64 {
+            out.push("\n")
+        }
+        let trace = traces[tr].clone()
+        let hops_parts = Vec.with_capacity<str>(trace.roles.len())
+        let r: u64 = 0
+        while r < trace.roles.len() {
+            hops_parts.push(dg_role_slug(trace.roles[r]))
+            r = r + 1u64
+        }
+        let hops = std.text.join(hops_parts, " -> ")
+        let status = if trace.has_anomaly { " | ANOMALY".clone() } else { "".clone() }
+        out.push("Trace ${dg_hex16_lower(trace.trace_id)} (${trace.trace_id}) | spans=${trace.idxs.len()} | wall_span=${dg_fmt_fixed(dg_i128_to_f64(trace.wall_span) / 1000000.0, 3u64)} ms | hops=${hops}${status}\n")
+        let base_ns = all_spans[trace.idxs[0]].wall_start
+        let rows = Vec.with_capacity<Vec<str>>(trace.idxs.len())
+        let ti2: u64 = 0
+        while ti2 < trace.idxs.len() {
+            let ts = all_spans[trace.idxs[ti2]].clone()
+            let delta = dg_i128_sub(ts.wall_start, base_ns)
+            let off = if dg_i128_cmp(delta, dg_i128_zero()) < 0 {
+                dg_i128_zero()
+            } else {
+                delta
+            }
+            let offset_ms = dg_i128_to_f64(off) / 1000000.0
+            let row = Vec.with_capacity<str>(8u64)
+            row.push("+${dg_fmt_fixed(offset_ms, 3u64)} ms")
+            row.push(dg_role_slug(ts.role))
+            row.push(dg_kind_label(ts.kind))
+            row.push(dg_us_to_ms_str(ts.dur_us))
+            row.push("${ts.bytes}")
+            row.push("${ts.req_id}")
+            row.push(dg_flags_text(ts.flags))
+            row.push(dg_non_empty_or_dash(ts.aux.clone()))
+            rows.push(row)
+            ti2 = ti2 + 1u64
+        }
+        dg_render_table(mut out, "  ", cols.clone(), rows)
+        tr = tr + 1u64
+    }
+    if total_traces > display_count {
+        out.push("Showing ${display_count} of ${total_traces} correlated traces (pass --limit <N> for more).\n")
+    }
+}
+
+priv struct DgAnomBatch {
+    cap_idx: u64,
+    batch_idx: u64,
+}
+
+priv struct DgAnomKey {
+    dur_us: u32,
+    wall_start: DgI128,
+    trace_id: u64,
+    req_id: u64,
+    idx: u64,
+}
+
+priv fn dg_anom_cmp(a: DgAnomKey, b: DgAnomKey) -> std.Ordering {
+    if a.dur_us != b.dur_us {
+        return if a.dur_us > b.dur_us { .Less } else { .Greater }
+    }
+    let c = dg_i128_cmp(a.wall_start, b.wall_start)
+    if c != 0 { return if c < 0 { .Less } else { .Greater } }
+    if a.trace_id != b.trace_id {
+        return if a.trace_id < b.trace_id { .Less } else { .Greater }
+    }
+    if a.req_id != b.req_id {
+        return if a.req_id < b.req_id { .Less } else { .Greater }
+    }
+    .Equal
+}
+
+priv fn dg_anomaly_context(anom_idx: u64, all_spans: Vec<DgTimed>) -> str {
+    let anom = all_spans[anom_idx].clone()
+    let parts = Vec.with_capacity<str>(4u64)
+    parts.push("trigger=${dg_trigger_str(anom.trigger)}")
+    if dg_threshold_us(anom.kind) is .Some(limit_us) {
+        parts.push("threshold=${dg_fmt_fixed(limit_us.to_f64() / 1000.0, 1u64)}ms")
+    }
+    if anom.trace_id != 0u64 {
+        let peers: u64 = 0
+        let i: u64 = 0
+        while i < all_spans.len() {
+            let ts = all_spans[i].clone()
+            if ts.trace_id == anom.trace_id
+                && !(ts.capture_idx == anom.capture_idx
+                    && ts.batch_idx == anom.batch_idx
+                    && ts.span_idx == anom.span_idx)
+            {
+                peers = peers + 1u64
+            }
+            i = i + 1u64
+        }
+        if peers > 0u64 {
+            parts.push("trace_peers=${peers}")
+        }
+    }
+    let win_start = dg_i128_sub(anom.wall_start, dg_i128_from_u64(DG_CONTEXT_WINDOW_NS))
+    let win_end = dg_i128_add(anom.wall_end, dg_i128_from_u64(DG_CONTEXT_WINDOW_NS))
+    let nearby: u64 = 0
+    let have_slow = false
+    let slow_idx: u64 = 0
+    let slow_dur: u32 = 0u32
+    let i: u64 = 0
+    while i < all_spans.len() {
+        let ts = all_spans[i].clone()
+        if !(ts.capture_idx == anom.capture_idx
+            && ts.batch_idx == anom.batch_idx
+            && ts.span_idx == anom.span_idx)
+        {
+            if dg_i128_ge(ts.wall_end, win_start) && dg_i128_le(ts.wall_start, win_end) {
+                nearby = nearby + 1u64
+                if !have_slow || ts.dur_us > slow_dur {
+                    have_slow = true
+                    slow_idx = i
+                    slow_dur = ts.dur_us
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if have_slow {
+        let peer = all_spans[slow_idx].clone()
+        parts.push("window(+/-500ms)=${nearby} spans (max ${dg_role_slug(peer.role)}:${dg_kind_label(peer.kind)} ${dg_us_to_ms_str(peer.dur_us)}ms)")
+    } else {
+        parts.push("window(+/-500ms)=0 spans")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn dg_section_anomalies(
+    mut out: str,
+    captures: Vec<DgCapture>,
+    all_spans: Vec<DgTimed>,
+    opts: DgOpts,
+) {
+    out.push("=== 4. Anomaly Report ===\n")
+    let anomaly_idxs = Vec.new<u64>()
+    let i: u64 = 0
+    while i < all_spans.len() {
+        let ts = all_spans[i].clone()
+        if (ts.flags & 1u8) != 0u8 && (!opts.has_trace || ts.trace_id == opts.trace_target) {
+            anomaly_idxs.push(i)
+        }
+        i = i + 1u64
+    }
+    let anomaly_batches = Vec.new<DgAnomBatch>()
+    if !opts.has_trace {
+        let ci: u64 = 0
+        while ci < captures.len() {
+            let bi: u64 = 0
+            while bi < captures[ci].batches.len() {
+                if dg_is_anomaly_trigger(captures[ci].batches[bi].header.trigger) {
+                    anomaly_batches.push(DgAnomBatch { cap_idx: ci, batch_idx: bi })
+                }
+                bi = bi + 1u64
+            }
+            ci = ci + 1u64
+        }
+    }
+    if !opts.has_trace && anomaly_idxs.is_empty() && anomaly_batches.is_empty() {
+        out.push("ANOMALIES: 0 (all frames <= ${dg_fmt_fixed(33000.0 / 1000.0, 1u64)} ms, input-to-photon <= ${dg_fmt_fixed(50000.0 / 1000.0, 1u64)} ms, daemon actions <= ${dg_fmt_fixed(100000.0 / 1000.0, 1u64)} ms)\n")
+        return
+    }
+    if opts.has_trace && anomaly_idxs.is_empty() {
+        out.push("ANOMALIES (trace ${dg_hex16_lower(opts.trace_target)}): 0\n")
+        return
+    }
+    out.push("ANOMALIES: ${anomaly_idxs.len()} anomalous span(s), ${anomaly_batches.len()} anomaly-triggered batch(es)\n")
+    if !anomaly_batches.is_empty() {
+        let summaries = Vec.with_capacity<str>(anomaly_batches.len())
+        let bi: u64 = 0
+        while bi < anomaly_batches.len() {
+            let ab = anomaly_batches[bi].clone()
+            let cap = captures[ab.cap_idx].clone()
+            let batch = cap.batches[ab.batch_idx].clone()
+            summaries.push("${dg_role_slug(cap.role)}(pid=${cap.pid.to_u64()}, trigger=${dg_trigger_str(batch.header.trigger)}, spans=${batch.spans.len()})")
+            bi = bi + 1u64
+        }
+        out.push("Triggered Batches: ${std.text.join(summaries, ", ")}\n")
+    }
+    if anomaly_idxs.is_empty() {
+        return
+    }
+    let keys = Vec.with_capacity<DgAnomKey>(anomaly_idxs.len())
+    let ai: u64 = 0
+    while ai < anomaly_idxs.len() {
+        let idx = anomaly_idxs[ai]
+        let ts = all_spans[idx].clone()
+        keys.push(DgAnomKey {
+            dur_us: ts.dur_us,
+            wall_start: ts.wall_start,
+            trace_id: ts.trace_id,
+            req_id: ts.req_id,
+            idx: idx,
+        })
+        ai = ai + 1u64
+    }
+    keys.sort_by { a, b => dg_anom_cmp(a, b) }
+    let total_anomalies = keys.len()
+    let shown = if total_anomalies < opts.limit { total_anomalies } else { opts.limit }
+    let cols = Vec.with_capacity<DgCol>(9u64)
+    cols.push(dg_col("TRACE_ID", false))
+    cols.push(dg_col("REQ_ID", true))
+    cols.push(dg_col("ROLE", false))
+    cols.push(dg_col("SPAN KIND", false))
+    cols.push(dg_col("DUR (ms)", true))
+    cols.push(dg_col("ARG0", true))
+    cols.push(dg_col("ARG1", true))
+    cols.push(dg_col("AUX", false))
+    cols.push(dg_col("CONTEXT", false))
+    let rows = Vec.with_capacity<Vec<str>>(shown)
+    let ri: u64 = 0
+    while ri < shown {
+        let key = keys[ri].clone()
+        let ts = all_spans[key.idx].clone()
+        let row = Vec.with_capacity<str>(9u64)
+        row.push(dg_hex16_lower(ts.trace_id))
+        row.push("${ts.req_id}")
+        row.push(dg_role_slug(ts.role))
+        row.push(dg_kind_label(ts.kind))
+        row.push(dg_us_to_ms_str(ts.dur_us))
+        row.push("${ts.arg0}")
+        row.push("${ts.arg1}")
+        row.push(dg_non_empty_or_dash(ts.aux.clone()))
+        row.push(dg_anomaly_context(key.idx, all_spans))
+        rows.push(row)
+        ri = ri + 1u64
+    }
+    dg_render_table(mut out, "", cols, rows)
+    if total_anomalies > shown {
+        out.push("Showing ${shown} of ${total_anomalies} anomalous spans (pass --limit <N> for more).\n")
+    }
+}
+
+priv fn dg_render_report(captures: Vec<DgCapture>, opts: DgOpts) -> str {
+    let all_spans = dg_flatten(captures)
+    let total_batches: u64 = 0
+    let total_dropped: u64 = 0
+    let i: u64 = 0
+    while i < captures.len() {
+        total_batches = total_batches.saturating_add(captures[i].batches.len())
+        total_dropped = total_dropped.saturating_add(captures[i].dropped_spans)
+        i = i + 1u64
+    }
+    let out = ""
+    out.push("BPRF v1 Flight Recorder Report | files=${captures.len()} | batches=${total_batches} | spans=${all_spans.len()} | dropped=${total_dropped}\n")
+    out.push("\n")
+    dg_section_processes(mut out, captures)
+    out.push("\n")
+    dg_section_breakdown(mut out, all_spans, opts.anomalies_only)
+    out.push("\n")
+    dg_section_waterfalls(mut out, all_spans, opts)
+    out.push("\n")
+    dg_section_anomalies(mut out, captures, all_spans, opts)
+    out
+}
+
+priv fn dg_execute(args: Vec<str>) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Env } {
+    let opts = match dg_parse_args(args) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(e)
+    }
+    if opts.help {
+        return .Ok(DG_USAGE.clone())
+    }
+    let files = match dg_discover_files(opts.paths.clone()) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e)
+    }
+    let captures = match dg_load_captures(files) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e)
+    }
+    .Ok(dg_render_report(captures, opts))
+}
+
+pub fn exec_diag(g: Globals, args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let result = dg_execute(args)
+    match result {
+        .Ok(report) => {
+            cli_print_text(report)
+            EXIT_OK
+        }
+        .Err(error) => cli_print_err(error, g.pretty)
+    }
+}

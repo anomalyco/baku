@@ -158,16 +158,12 @@ priv fn hotload_dll_ext(mut cache: PluginCache) -> str needs { ba_bridge.Bridge 
     ext
 }
 
-priv fn hotload_resolve_root(runtime_root: str) -> str needs { ba_bridge.Bridge } {
+priv fn hotload_resolve_root(runtime_root: str) -> str needs { std.sys.Env, std.sys.Fs } {
     if !runtime_root.is_empty() {
         return runtime_root.clone()
     }
-    let empty = Vec.new<u8>()
-    if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_RESOLVE_RUNTIME_ROOT, empty) == 0 {
-        ba_bridge.take_out_str()
-    } else {
-        ""
-    }
+    let none_override: Option<str> = .None
+    ba_supervisor.resolve_runtime_root(none_override)
 }
 
 priv fn hotload_canonicalize(path: str) -> Option<str> needs { ba_bridge.Bridge } {
@@ -243,7 +239,7 @@ pub fn hotload_run_plugin_with_cancel(
     plugin_path: str,
     raw_legacy_req: [u8],
     cancel_ptr: u64,
-) -> HotloadOutcome needs { Os, ba_bridge.Bridge } {
+) -> HotloadOutcome needs { Os, ba_bridge.Bridge, std.sys.Env, std.sys.Fs } {
     if hotload_has_nul(plugin_path) {
         return .Err {
             code: "VALIDATION_ERROR",
@@ -397,6 +393,6 @@ pub fn hotload_run_plugin(
     runtime_root: str,
     plugin_path: str,
     raw_legacy_req: [u8],
-) -> HotloadOutcome needs { Os, ba_bridge.Bridge } {
+) -> HotloadOutcome needs { Os, ba_bridge.Bridge, std.sys.Env, std.sys.Fs } {
     hotload_run_plugin_with_cancel(mut cache, eng, runtime_root, plugin_path, raw_legacy_req, 0u64)
 }

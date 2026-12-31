@@ -5,8 +5,8 @@ use ba_commands::{
     handlers::{jobs, render_console::run_captured},
     render_executor::{self, Outcome, RenderExecutor, Task},
 };
-use ba_protocol::{BaConfig, CommandError, ErrorCode, GpuMode};
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::{BaConfig, CommandError, ErrorCode, GpuMode};
+use ba_commands::spec_abi::SpecRegistry;
 use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -123,8 +123,7 @@ fn degraded_warnings_follow_rendered_frames_and_strict_keeps_files() {
             );
             assert!(row["fix_hint"].as_str().unwrap().contains("Shadow Pool"));
         }
-        let schema = &specs.get("render.sequence").unwrap().result_schema;
-        let errors = ba_spec::validate_params(&result, schema);
+        let errors = ba_commands::spec_abi::check_result("render.sequence", &result);
         assert!(errors.is_empty(), "{errors:?}");
         for frame in [1, 3, 5, 7, 9] {
             assert!(out.join(format!("frame_{frame:04}.png")).is_file());
@@ -150,8 +149,7 @@ fn degraded_warnings_follow_rendered_frames_and_strict_keeps_files() {
     let details = error.details.unwrap();
     assert_eq!(details["degraded_warnings"][0]["frame"], 12);
     assert!(path.is_file() && details["result"]["path"] == json!(path));
-    let schema = &specs.get("render.frame").unwrap().result_schema;
-    let errors = ba_spec::validate_params(&details["result"], schema);
+    let errors = ba_commands::spec_abi::check_result("render.frame", &details["result"]);
     assert!(errors.is_empty(), "{errors:?}");
 }
 

@@ -10,8 +10,8 @@
 //! unit tests and never touches the GPU.
 
 use ba_commands::{HandlerRegistry, SessionState};
-use ba_protocol::BaConfig;
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::BaConfig;
+use ba_commands::spec_abi::SpecRegistry;
 use crate::support::NativeEngine;
 use serde_json::json;
 

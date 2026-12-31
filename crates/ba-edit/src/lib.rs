@@ -6,6 +6,7 @@
 //!
 //! Codecs load only for native media work. A Rune host can inject its own
 //! source renderer via [`Project::build_with`]; no UI, CLI or Blender linkage.
+#![deny(unsafe_op_in_unsafe_fn)]
 
 mod asset;
 mod blob;

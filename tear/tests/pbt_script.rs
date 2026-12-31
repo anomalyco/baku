@@ -16,8 +16,8 @@
 
 use ba_commands::handlers::blood::{self, BLOOD_CACHE_SUBDIR};
 use ba_commands::{CommandContext, HandlerRegistry, NativeEngine, SessionState};
-use ba_protocol::{BaConfig, ErrorCode};
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::{BaConfig, ErrorCode};
+use ba_commands::spec_abi::SpecRegistry;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -33,7 +33,7 @@ fn valid_name(byte: u8) -> String {
     format!("{hex}.{}", std::env::consts::DLL_EXTENSION)
 }
 
-fn run_plugin(runtime: &Path, plugin: &str) -> Result<Value, ba_protocol::CommandError> {
+fn run_plugin(runtime: &Path, plugin: &str) -> Result<Value, ba_core::engine_abi::CommandError> {
     let mut engine = NativeEngine::new().expect("engine");
     let before = sha256(engine.exact_save());
     let mut state = SessionState::new("pbt-scr");

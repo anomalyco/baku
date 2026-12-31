@@ -19,8 +19,8 @@
 //! overrides (`BAKU_*`) win over the file and are listed by `config.get`.
 
 use crate::CommandContext;
-use ba_protocol::platform::OwnerOnly;
-use ba_protocol::{BaConfig, CommandError, ErrorCode};
+use ba_core::engine_abi::platform::OwnerOnly;
+use ba_core::engine_abi::{BaConfig, CommandError, ErrorCode};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -52,7 +52,7 @@ pub const KEYS: &[&str] = &[
 /// Host policy keys: machine-wide limits read only from the host config file. `config.set`
 /// rejects them (persistent or not), so no session can raise a shared limit; they are not
 /// session overrides and no environment variable sets them.
-pub const HOST_KEYS: &[&str] = ba_protocol::config::HOST_POLICY_KEYS;
+pub const HOST_KEYS: &[&str] = ba_core::engine_abi::config::HOST_POLICY_KEYS;
 
 /// Environment variable -> config key overrides, applied on top of the file.
 pub const ENV_KEYS: &[(&str, &str)] = &[
@@ -211,10 +211,10 @@ pub fn apply_env_overrides(
 /// way [`crate::expand_path_params`] does for command parameters.
 fn expand_config_paths(cfg: &mut BaConfig) {
     if let Some(dir) = &mut cfg.cache_dir {
-        *dir = ba_protocol::platform::expand_home(&dir.to_string_lossy());
+        *dir = ba_core::engine_abi::platform::expand_home(&dir.to_string_lossy());
     }
     if let Some(prefix) = &mut cfg.gpu_slot_prefix {
-        *prefix = ba_protocol::platform::expand_home(&prefix.to_string_lossy());
+        *prefix = ba_core::engine_abi::platform::expand_home(&prefix.to_string_lossy());
     }
 }
 
@@ -227,7 +227,7 @@ fn parse_env_value(key: &str, raw: &str) -> Option<Value> {
         | "gpu_slots"
         | "gpu_min_free_mib"
         | "file_rollback_max_bytes" => raw.trim().parse::<u64>().ok().map(|n| json!(n)),
-        "gpu" => ba_protocol::GpuMode::parse(raw).map(ba_protocol::GpuMode::to_json),
+        "gpu" => ba_core::engine_abi::GpuMode::parse(raw).map(ba_core::engine_abi::GpuMode::to_json),
         "gpu_slots_for_cpu_renders" | "tasks" => match raw.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => Some(json!(true)),
             "0" | "false" | "no" | "off" => Some(json!(false)),
@@ -293,7 +293,7 @@ fn as_choice(key: &str, value: &Value, choices: &[&str]) -> Result<String, Comma
 pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), CommandError> {
     match key {
         "gpu" => {
-            cfg.gpu = ba_protocol::GpuMode::from_json(value)
+            cfg.gpu = ba_core::engine_abi::GpuMode::from_json(value)
                 .ok_or_else(|| invalid(key, "expected \"auto\", true or false"))?
         }
         "default_engine" => {
@@ -303,7 +303,7 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
                 &["BLENDER_EEVEE", "CYCLES", "BLENDER_WORKBENCH"],
             )?
         }
-        "cycles_device" => cfg.cycles_device = as_choice(key, value, ba_protocol::CYCLES_DEVICES)?,
+        "cycles_device" => cfg.cycles_device = as_choice(key, value, ba_core::engine_abi::CYCLES_DEVICES)?,
         "cache_dir" => {
             if value.is_null() {
                 cfg.cache_dir = None;
@@ -322,7 +322,7 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
                 key,
                 value,
                 0,
-                ba_protocol::config::SHADER_CACHE_SIZE_CEILING,
+                ba_core::engine_abi::config::SHADER_CACHE_SIZE_CEILING,
             )?
         }
         "gpu_slots" => cfg.gpu_slots = as_number(key, value, 0, 64)? as usize,
@@ -364,7 +364,7 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
                 key,
                 value,
                 0,
-                ba_protocol::config::FILE_ROLLBACK_MAX_BYTES_CEILING,
+                ba_core::engine_abi::config::FILE_ROLLBACK_MAX_BYTES_CEILING,
             )?
         }
         other => {
@@ -500,7 +500,7 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 /// temp file created 0600, fsynced, renamed over the target and the directory fsynced.
 fn write_config(path: &Path, text: &str) -> Result<u64, String> {
     ensure_parent(path)?;
-    ba_supervisor::durable::write_atomic(path, text.as_bytes()).map_err(|e| e.to_string())?;
+    crate::engine_os::durable::write_atomic(path, text.as_bytes()).map_err(|e| e.to_string())?;
     Ok(text.len() as u64)
 }
 
@@ -1003,7 +1003,7 @@ mod tests {
     /// (the command's own expansion happens once, in HandlerRegistry::dispatch).
     #[test]
     fn config_file_and_environment_paths_expand_home() {
-        let Some(home) = ba_protocol::platform::home_dir() else {
+        let Some(home) = ba_core::engine_abi::platform::home_dir() else {
             return;
         };
         let dir = temp_dir("expand-home");
@@ -1091,9 +1091,9 @@ mod tests {
         assert_eq!(cfg.cache_dir.as_deref(), Some(Path::new("/tmp/cache")));
         assert!(apply_update(&mut cfg, "unknown", &json!(1)).is_err());
         apply_update(&mut cfg, "gpu", &json!(false)).unwrap();
-        assert_eq!(cfg.gpu, ba_protocol::GpuMode::Off);
+        assert_eq!(cfg.gpu, ba_core::engine_abi::GpuMode::Off);
         apply_update(&mut cfg, "gpu", &json!("auto")).unwrap();
-        assert_eq!(cfg.gpu, ba_protocol::GpuMode::Auto);
+        assert_eq!(cfg.gpu, ba_core::engine_abi::GpuMode::Auto);
         assert!(apply_update(&mut cfg, "gpu", &json!("sometimes")).is_err());
     }
 
@@ -1285,7 +1285,7 @@ mod tests {
         let (mut config, _) = live_start(BTreeMap::new());
 
         let reg = crate::HandlerRegistry::new();
-        let specs = ba_spec::SpecRegistry::load_all();
+        let specs = crate::spec_abi::SpecRegistry::load_all();
         let names = reg.names();
         let scene = ba_core::dom::ResetSpec::default().encode().unwrap();
         let mut engine = crate::NativeEngine::from_bytes(&scene).unwrap();

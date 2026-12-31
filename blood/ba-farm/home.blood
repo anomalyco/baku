@@ -1538,7 +1538,7 @@ priv fn home_ext_root_for_path(path: str) -> Option<str> needs { std.sys.Fs } {
         if !home_fs_exists(clean.clone()) {
             return .None
         }
-        let p_opt: Option<str> = try { .Some(std.path.parent(clean.clone())?) } catch { _ => .None }
+        let p_opt: Option<str> = try { .Some(std.path.parent_in(std.path.host_flavor(), clean.clone())?) } catch { _ => .None }
         if p_opt is .Some(p) {
             return .Some(p)
         }
@@ -3960,6 +3960,10 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
                 broker_note_peer_epoch(mut st, peer, owner.epoch)
                 let old_target = st.peers[pi2].target.clone()
                 let old_reconnecting = st.peers[pi2].state == .Reconnecting
+                let in_grace = old_reconnecting && match st.peers[pi2].grace_until_ms {
+                    .Some(d) => now_reg < d,
+                    .None => false,
+                }
                 let ri: u64 = 0u64
                 while ri < st.runs.len() {
                     if old_reconnecting {
@@ -3968,6 +3972,19 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
                     }
                     sched_release(mut st.runs[ri].scheduler, old_owner)
                     ri = ri + 1u64
+                }
+                if in_grace {
+                    let ei: u64 = 0u64
+                    while ei < st.run_extra.len() {
+                        if !st.run_extra[ei].terminal && !st.run_extra[ei].complete_sent {
+                            if st.run_extra[ei].direct is .Some(d) {
+                                if hash32_eq(d.peer, old_owner.peer) && d.epoch == old_owner.epoch {
+                                    st.run_extra[ei].direct = .Some(owner)
+                                }
+                            }
+                        }
+                        ei = ei + 1u64
+                    }
                 }
                 st.peers[pi2].owner = owner
                 st.peers[pi2].device = caps.device
@@ -4692,11 +4709,13 @@ pub fn home_serve(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut s: H
             home_conn_close(conn, 1u32, "busy")
             continue
         }
+        let check_now = home_now_ms()
         let dup_handshake = h.with_mutex { st =>
             let dup = false
             match home_peer_index(st, peer) {
                 .Some(pi) => {
-                    if st.peers[pi].state == .Warming && now - st.peers[pi].last_seen_ms < HELLO_MS {
+                    let seen = st.peers[pi].last_seen_ms
+                    if st.peers[pi].state == .Warming && (check_now <= seen || check_now - seen < HELLO_MS) {
                         dup = true
                     }
                 },
@@ -4869,6 +4888,7 @@ priv fn home_cb_thread(move a: HomeCbArg) -> () needs { FarmOs, std.sys.Fs, std.
 
 priv fn home_watch_thread(move a: HomeWatchArg) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } {
     let HomeWatchArg { h, hub, conn, stop } = move a
+    defer watch_hub_release(move hub)
     defer std.sync.Shared.release_mutex(move h)
     defer stop_release(move stop)
     let Some(info) = home_conn_info(conn) else {
@@ -4880,13 +4900,12 @@ priv fn home_watch_thread(move a: HomeWatchArg) -> () needs { FarmOs, std.sys.Fs
         home_alpn_deny(h, conn, peer)
         return
     }
-    let local_hub = hub.clone()
-    let listed = watch_peer_allowed(local_hub, peer)
+    let listed = watch_peer_allowed(hub, peer)
     if !listed {
-        local_hub.peers.paired.push(peer)
+        hub.peers.paired.push(peer)
     }
     let _ = try {
-        watch_handle_remote(mut local_hub, conn, stop)?
+        watch_handle_remote(mut hub, conn, stop)?
         true
     } catch {
         FarmError { .. } => false
@@ -4980,11 +4999,13 @@ pub fn home_serve_full(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut
             continue
         }
         if is_render || is_mesh {
+            let check_now = home_now_ms()
             let dup_handshake = h.with_mutex { st =>
                 let dup = false
                 match home_peer_index(st, peer) {
                     .Some(pi) => {
-                        if st.peers[pi].state == .Warming && now - st.peers[pi].last_seen_ms < HELLO_MS {
+                        let seen = st.peers[pi].last_seen_ms
+                        if st.peers[pi].state == .Warming && (check_now <= seen || check_now - seen < HELLO_MS) {
                             dup = true
                         }
                     },
@@ -5060,13 +5081,13 @@ pub fn home_serve_full(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut
                 },
             }
         } else {
-            let arg = HomeWatchArg { h: std.sync.Shared.share(h), hub: watch.clone(), conn: conn, stop: stop_share(stop) }
+            let arg = HomeWatchArg { h: std.sync.Shared.share(h), hub: watch_hub_clone(watch), conn: conn, stop: stop_share(stop) }
             let spawned = std.sys.Thread.spawn(arg, std.sys.Thread.Options {}, home_watch_thread)
             match move spawned {
                 .Ok(t) => bag.push(move t),
                 .Err(std.sys.Thread.SpawnError { arg: failed, error }) => {
                     let HomeWatchArg { h: failed_h, hub: failed_hub, conn: failed_conn, stop: failed_stop } = failed
-                    let _ = failed_hub
+                    watch_hub_release(move failed_hub)
                     let _ = error
                     home_conn_close(failed_conn, 1u32, "busy")
                     std.sync.Shared.release_mutex(move failed_h)

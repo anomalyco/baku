@@ -9,7 +9,7 @@ use super::surfaces::{Shown, shown};
 use super::view::{Camera, r5, widen};
 use crate::native_core_ops::geom::math::{V3, lerp, transform_point};
 use ba_core::dom::NativeEngine;
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 

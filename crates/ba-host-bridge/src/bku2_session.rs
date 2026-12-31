@@ -10,6 +10,14 @@
 //!   zero QuickJS, zero mesh vertex skinning) and `ClipSelect` (`< 5 ms`, session-cached 96-frame
 //!   `.bmot` v1 chunks without invalidating `MeshRest` or `SkinWeights`).
 
+use crate::wire_min::binary::{
+    self, AnimKey, AnimTrack, BinVal, Camera as BinCamera, Delta, Entity as BinEntity,
+    Object as BinObject, OverlayBone, OverlayHandle, Response as BinResponse,
+};
+use crate::wire_min::bku2::{
+    AnimTimelineBody, BlobKind, BlobRef, BsgMeshRef, BsgSkinRef, ClipChunkRef, H, LiveBonePoseData,
+    LiveBonePoseMeta, PRIO_BULK, PRIO_INTERACTIVE, PRIO_OUTPUT, SceneStateBody,
+};
 use ba_anim::fullbody_ik::{
     DragMode, DragTarget, FullBodyIkRequest, HumanoidRole, JointInput, PinConstraint, PinMode,
     solve_fullbody_ik,
@@ -17,20 +25,11 @@ use ba_anim::fullbody_ik::{
 use ba_anim::key_author::KeyAuthor;
 use ba_blend::scene::ObjectType;
 use ba_commands::handlers;
+use ba_commands::spec_abi::SpecRegistry;
 use ba_commands::{CommandContext, HandlerRegistry, NativeEngine, SessionState};
 use ba_core::dom::{Handle, Kind};
+use ba_core::engine_abi::{BaConfig, CommandError, ErrorCode};
 use ba_core::perf_ring::{FLAG_CACHE_HIT, SpanGuard, kinds};
-use ba_protocol::{BaConfig, CommandError, ErrorCode};
-use ba_spec::SpecRegistry;
-use ba_ui_rpc::binary::{
-    self, AnimKey, AnimTrack, BinVal, Camera as BinCamera, Delta, Entity as BinEntity,
-    Object as BinObject, OverlayBone, OverlayHandle, Response as BinResponse,
-};
-use ba_ui_rpc::bku2::{
-    AnimTimelineBody, BlobKind, BlobRef, BsgMeshRef, BsgSkinRef, ClipChunkRef, H,
-    LiveBonePoseData, LiveBonePoseMeta, PRIO_BULK, PRIO_INTERACTIVE, PRIO_OUTPUT,
-    SceneStateBody,
-};
 use glam::{Mat3, Mat4, Quat, Vec3};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -151,7 +150,7 @@ pub(crate) struct Bku2TimelineSample {
 }
 
 pub(crate) struct PreviewRgbaSample {
-        #[allow(dead_code)]
+    #[allow(dead_code)]
     pub rev: u64,
     pub width: u32,
     pub height: u32,
@@ -159,7 +158,7 @@ pub(crate) struct PreviewRgbaSample {
 }
 
 pub(crate) struct Bku2DragSample {
-        #[allow(dead_code)]
+    #[allow(dead_code)]
     pub rev: u64,
     pub meta: LiveBonePoseMeta,
     pub data: LiveBonePoseData,
@@ -2222,14 +2221,7 @@ pub(crate) fn handle_actor_req_with(
             seq,
             reply,
         } => {
-            let res = cache.commit_drag_end(
-                engine,
-                state,
-                blobs,
-                bump_rev_animator,
-                trace_id,
-                seq,
-            );
+            let res = cache.commit_drag_end(engine, state, blobs, bump_rev_animator, trace_id, seq);
             if res.is_ok() {
                 playback.frame_changed();
             }

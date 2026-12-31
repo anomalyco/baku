@@ -10,7 +10,7 @@
 
 use crate::blend_digest::{SceneDigest, digest_blend_doc};
 use ba_core::dom::NativeEngine;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};

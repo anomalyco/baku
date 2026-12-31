@@ -6,7 +6,16 @@
 //! can never grow a queue or block the renderer.
 use crate::cycles_live::LiveFrame;
 use anyhow::{Context, Result, bail};
-use ba_ui_rpc::live::Event;
+/// One encoded progressive frame for remote viewport consumers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewportFrame {
+    pub revision: u64,
+    pub samples: u32,
+    pub width: u32,
+    pub height: u32,
+    pub converged: bool,
+    pub png: Vec<u8>,
+}
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -28,7 +37,7 @@ struct State {
 
 struct Packet {
     source: Option<(LiveFrame, bool)>,
-    encoded: OnceLock<Option<Arc<Event>>>,
+    encoded: OnceLock<Option<Arc<ViewportFrame>>>,
 }
 
 impl Viewport {
@@ -83,7 +92,7 @@ impl Viewport {
     }
 
     /// Encode at most once per viewed frame, after releasing the slot lock.
-    pub fn latest(&self, after: u64) -> Option<(u64, Arc<Event>)> {
+    pub fn latest(&self, after: u64) -> Option<(u64, Arc<ViewportFrame>)> {
         let (sequence, packet) = {
             let state = self.inner.lock().unwrap();
             if state.sequence <= after {
@@ -103,7 +112,7 @@ impl Viewport {
 ///
 /// Interactive frames use the fast deflate profile with sub filtering.
 /// Converged final frames use the best compression with adaptive filtering.
-pub fn encode(frame: &LiveFrame, converged: bool) -> Result<Event> {
+pub fn encode(frame: &LiveFrame, converged: bool) -> Result<ViewportFrame> {
     if frame.width == 0 || frame.height == 0 {
         bail!(
             "viewport frame dimensions must be non-zero, got {}x{}",
@@ -136,7 +145,7 @@ pub fn encode(frame: &LiveFrame, converged: bool) -> Result<Event> {
             ExtendedColorType::Rgba8,
         )
         .context("encoding viewport frame PNG")?;
-    Ok(Event::ViewportFrame {
+    Ok(ViewportFrame {
         revision: frame.revision,
         samples: frame.samples_done,
         width: frame.width,
@@ -187,18 +196,15 @@ mod tests {
         }
     }
 
-    fn assert_png(event: &Event, expected: &LiveFrame, converged: bool) {
-        let Event::ViewportFrame {
+    fn assert_png(event: &ViewportFrame, expected: &LiveFrame, converged: bool) {
+        let ViewportFrame {
             revision,
             samples,
             width,
             height,
             converged: flag,
             png,
-        } = event
-        else {
-            panic!("expected viewport frame");
-        };
+        } = event;
         assert_eq!(*revision, expected.revision);
         assert_eq!(*samples, expected.samples_done);
         assert_eq!((*width, *height), (expected.width, expected.height));
@@ -217,16 +223,11 @@ mod tests {
         let final_frame = encode(&frame, true)?;
         assert_png(&interactive, &frame, false);
         assert_png(&final_frame, &frame, true);
-        let Event::ViewportFrame {
+        let ViewportFrame {
             png: interactive_png,
             ..
-        } = &interactive
-        else {
-            unreachable!();
-        };
-        let Event::ViewportFrame { png: final_png, .. } = &final_frame else {
-            unreachable!();
-        };
+        } = &interactive;
+        let ViewportFrame { png: final_png, .. } = &final_frame;
         let raw = frame.rgba8.len();
         // Noisy 160x120 frames must not collapse like flat fixtures.
         assert!(
@@ -263,7 +264,7 @@ mod tests {
         assert_eq!(sequence, 1);
         assert!(matches!(
             event.as_ref(),
-            Event::ViewportFrame {
+            ViewportFrame {
                 converged: false,
                 ..
             }
@@ -277,7 +278,7 @@ mod tests {
         assert_eq!(sequence, 2);
         assert!(matches!(
             event.as_ref(),
-            Event::ViewportFrame {
+            ViewportFrame {
                 converged: true,
                 ..
             }
@@ -293,14 +294,14 @@ mod tests {
         assert_eq!(sequence, 34);
         assert!(matches!(
             current.as_ref(),
-            Event::ViewportFrame {
+            ViewportFrame {
                 converged: false,
                 ..
             }
         ));
         assert!(matches!(
             held.as_ref(),
-            Event::ViewportFrame {
+            ViewportFrame {
                 converged: true,
                 ..
             }

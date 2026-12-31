@@ -18,7 +18,7 @@ pub fn ba_daemon_thread_entry(kind: u32, arg: u64) {
     if kind == THREAD_NOOP {
         return
     }
-    provide { std.sys.Host, ba_bridge.Bridge, Os } {
+    provide { std.sys.Host, ba_bridge.Bridge, Os, ba_supervisor.SupOs } {
         if kind == THREAD_ACCEPT {
             server_accept_thread(arg)
         } else if kind == THREAD_CONN {
@@ -41,7 +41,7 @@ pub fn ba_daemon_thread_entry(kind: u32, arg: u64) {
 
 @c_fn("ba_daemon_progress_cb")
 pub fn ba_daemon_progress_cb(ctx: u64) {
-    provide { std.sys.Host, ba_bridge.Bridge, Os } {
+    provide { std.sys.Host, ba_bridge.Bridge, Os, ba_supervisor.SupOs } {
         jobs_on_progress_cb(ctx)
     }
 }
@@ -51,7 +51,7 @@ pub fn ba_daemon_job_cb(ctx: u64, op: u32) -> i32 {
     if op == THREAD_NOOP {
         return 0i32
     }
-    provide { std.sys.Host, ba_bridge.Bridge, Os } {
+    provide { std.sys.Host, ba_bridge.Bridge, Os, ba_supervisor.SupOs } {
         jobs_on_backend_cb(ctx, op)
     }
 }
@@ -61,7 +61,7 @@ pub fn ba_daemon_render_cb(ctx: u64, op: u32) -> i32 {
     if op == THREAD_NOOP {
         return 0i32
     }
-    provide { std.sys.Host, ba_bridge.Bridge, Os } {
+    provide { std.sys.Host, ba_bridge.Bridge, Os, ba_supervisor.SupOs } {
         renderer_on_cb(ctx, op)
     }
 }
@@ -92,7 +92,7 @@ priv fn main_to_exit_code(rc: i32) -> u8 {
     }
 }
 
-priv fn main_run() -> i32 needs { ba_bridge.Bridge, Os, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Threads, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Tty, ba_farm.FarmTransport, ba_farm.FarmOs, tls.Tls } {
+priv fn main_run() -> i32 needs { ba_bridge.Bridge, Os, ba_supervisor.SupOs, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Threads, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Tty, ba_farm.FarmTransport, ba_farm.FarmOs, tls.Tls } {
     let args = std.os.args()
     if args.len() > 0u64 {
         let first = args[0]
@@ -118,7 +118,7 @@ priv fn main_run() -> i32 needs { ba_bridge.Bridge, Os, std.sys.Env, std.sys.Std
     }
 
     Os.close_inherited_fds()
-    ba_bridge.rt_boot_stage(ba_bridge.BOOT_SETUP)
+    ba_supervisor.boot_enter(ba_bridge.BOOT_SETUP)
 
     let env = read_env()
     let parsed = parse_args(args, env)
@@ -144,38 +144,16 @@ priv fn main_run() -> i32 needs { ba_bridge.Bridge, Os, std.sys.Env, std.sys.Std
         },
     }
 
-    let root_override = if opts.has_runtime_root {
-        std.bytes.of_str(opts.runtime_root)
+    let root_override: Option<str> = if opts.has_runtime_root {
+        .Some(opts.runtime_root.clone())
     } else {
-        Vec.new<u8>()
+        .None
     }
-    if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_RESOLVE_RUNTIME_ROOT, root_override) != 0 {
-        let err = ba_bridge.take_err_str()
-        if err.is_empty() {
-            std.sys.Stdio.eprintln("daemon error: failed to resolve runtime root")
-        } else {
-            std.sys.Stdio.eprintln("daemon error: ${err}")
-        }
-        return 1
-    }
-    opts.runtime_root = ba_bridge.take_out_str()
+    opts.runtime_root = ba_supervisor.resolve_runtime_root(root_override)
     opts.has_runtime_root = true
 
     if !opts.has_socket {
-        let pair = Vec.new<str>()
-        pair.push(opts.runtime_root.clone())
-        pair.push(opts.session_id.clone())
-        let pair_bsl = ba_bridge.encode_bsl(pair)
-        if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SOCKET_PATH_FOR, pair_bsl) != 0 {
-            let err = ba_bridge.take_err_str()
-            if err.is_empty() {
-                std.sys.Stdio.eprintln("daemon error: failed to resolve socket path")
-            } else {
-                std.sys.Stdio.eprintln("daemon error: ${err}")
-            }
-            return 1
-        }
-        opts.socket_path = ba_bridge.take_out_str()
+        opts.socket_path = ba_supervisor.socket_path_for(opts.runtime_root.clone(), opts.session_id.clone())
         opts.has_socket = true
     }
 
@@ -189,7 +167,8 @@ pub fn main() -> u8 {
         let _ = ba_daemon_job_cb(0u64, THREAD_NOOP)
         let _ = ba_daemon_render_cb(0u64, THREAD_NOOP)
     }
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, ba_bridge.Bridge, Os, DaemonSyms, ba_farm.FarmOs, ba_farm.Iroh, ba_farm.FarmTransport.Iroh, tls.Unaudited } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, ba_bridge.Bridge, Os, DaemonSyms, ba_farm.FarmOs, ba_farm.Iroh, ba_farm.FarmTransport.Iroh, tls.Unaudited, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+        ba_bridge.Bridge.eng_install_cp_hook(ba_supervisor.cp_hook_tramp_addr(), 0u64)
         Os.set_thread_entry(std.ffi.CFn.raw(DaemonSyms.thread_entry_sym()))
         Os.set_progress_cb(std.ffi.CFn.raw(DaemonSyms.progress_cb_sym()))
         Os.set_job_cb(std.ffi.CFn.raw(DaemonSyms.job_cb_sym()))

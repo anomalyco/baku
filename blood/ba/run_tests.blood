@@ -463,3 +463,99 @@ test "run_uses_host_bridge detects cloud and remote flags before --" {
     pull_args.push("baked.blend")
     assert run_uses_host_bridge(pull_args)
 }
+
+test "local --frames list and range populate post_render sequence and reject negatives" {
+    let args = Vec.new<str>()
+    args.push("scene.blood")
+    args.push("--frames")
+    args.push("1,3")
+    args.push("--out-dir")
+    args.push("frames")
+    let opts = parse_run_opts(args)?
+    assert opts.frames is .None
+    assert opts.frame_list.len() == 2u64
+    assert opts.frame_list[0] == 1i32
+    assert opts.frame_list[1] == 3i32
+
+    let pr_res = rc_build_post_render(opts, "/work".clone(), .None, .Some("/work/frames".clone()), (320u32, 240u32), 8u32)
+    let pr = match pr_res {
+        .Ok(.Some(v)) => v,
+        _ => { assert false; return }
+    }
+    let seq = ba_protocol.json_obj_get(pr, "sequence") ?? std.json.Value.Null
+    assert ba_protocol.json_str(seq.clone(), "out_dir") == .Some("/work/frames")
+    assert (ba_protocol.json_obj_get(seq.clone(), "frames") ?? .Null).as_u64() == .Some(2u64)
+    let fl = ba_protocol.json_obj_get(seq, "frame_list") ?? std.json.Value.Null
+    match fl {
+        .List { items } => {
+            assert items.len() == 2u64
+            assert items[0].as_u64() == .Some(1u64)
+            assert items[1].as_u64() == .Some(3u64)
+        }
+        _ => assert false
+    }
+
+    // Later --frames replaces earlier mode cleanly.
+    let a2 = Vec.new<str>()
+    a2.push("scene.blood")
+    a2.push("--frames")
+    a2.push("1,3")
+    a2.push("--frames")
+    a2.push("4")
+    let o2 = parse_run_opts(a2)?
+    assert o2.frames == .Some(4u32)
+    assert o2.frame_list.is_empty()
+
+    let a3 = Vec.new<str>()
+    a3.push("scene.blood")
+    a3.push("--frames")
+    a3.push("4")
+    a3.push("--frames")
+    a3.push("2..3")
+    let o3 = parse_run_opts(a3)?
+    assert o3.frames is .None
+    assert o3.frame_list.len() == 2u64
+    assert o3.frame_list[0] == 2i32 && o3.frame_list[1] == 3i32
+
+    // Negative frame numbers fail cleanly for local rendering instead of wrapping.
+    let neg = Vec.new<str>()
+    neg.push("scene.blood")
+    neg.push("--frames")
+    neg.push("-1,3")
+    let on = parse_run_opts(neg)?
+    match rc_build_post_render(on, "/work".clone(), .None, .None, (320u32, 240u32), 8u32) {
+        .Err(e) => assert e.code == "VALIDATION_ERROR",
+        .Ok(_) => assert false
+    }
+}
+
+test "parse_run_opts handles i32::MAX frame-range endpoints without overflow" {
+    let a1 = Vec.new<str>()
+    a1.push("scene.blood")
+    a1.push("--frames")
+    a1.push("2147483647..2147483647")
+    let o1 = parse_run_opts(a1)?
+    assert o1.frame_list.len() == 1u64
+    assert o1.frame_list[0] == 2147483647i32
+    let pr = match rc_build_post_render(o1, "/work".clone(), .None, .None, (64u32, 64u32), 1u32) {
+        .Ok(.Some(v)) => v,
+        _ => { assert false; return }
+    }
+    let seq = ba_protocol.json_obj_get(pr, "sequence") ?? std.json.Value.Null
+    match ba_protocol.json_obj_get(seq, "frame_list") ?? std.json.Value.Null {
+        .List { items } => {
+            assert items.len() == 1u64
+            assert items[0].as_u64() == .Some(2147483647u64)
+        }
+        _ => assert false
+    }
+
+    let a2 = Vec.new<str>()
+    a2.push("scene.blood")
+    a2.push("--frames")
+    a2.push("2147483646..=2147483647")
+    let o2 = parse_run_opts(a2)?
+    assert o2.frame_list.len() == 2u64
+    assert o2.frame_list[0] == 2147483646i32
+    assert o2.frame_list[1] == 2147483647i32
+}

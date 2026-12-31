@@ -1,0 +1,1015 @@
+namespace ba_spec
+
+// Real runtime tests for the pure-Blood command specification registry,
+// validator, describe, search, guide, reset and canonical invariants.
+
+priv fn st_parse(raw: str) -> std.json.Value {
+    std.json.Value.parse(raw) ?? std.json.Value.Null
+}
+
+priv fn st_params_schema(cmd: str) -> std.json.Value {
+    match SpecRegistry.find_command(cmd) {
+        .Some(spec) => spec.params_schema.clone(),
+        .None => {
+            assert false
+            std.json.Value.Null
+        }
+    }
+}
+
+priv fn st_result_schema(cmd: str) -> std.json.Value {
+    match SpecRegistry.find_command(cmd) {
+        .Some(spec) => spec.result_schema.clone(),
+        .None => {
+            assert false
+            std.json.Value.Null
+        }
+    }
+}
+
+priv fn st_json_strs(items: Vec<str>) -> std.json.Value {
+    let arr = Vec.with_capacity<std.json.Value>(items.len())
+    for i in 0..items.len() {
+        arr.push(.Str { value: items[i].clone() })
+    }
+    spec_j_list(move arr)
+}
+
+priv fn st_vec_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn st_contains(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn st_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    try { .Some(std.text.find_from(s, needle, from)?) } catch { _ => .None }
+}
+
+priv fn st_read_guide() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("blood/ba-spec/guide.md")?
+}
+
+priv fn st_signature_line(cmd: str, more: str) -> str {
+    let spec = SpecRegistry.find_command(cmd) ?? {
+        assert false
+        return ""
+    }
+    let text = short_text(spec, more)
+    let first = text.lines()
+    if first.len() == 0u64 {
+        return ""
+    }
+    let line = first[0].clone()
+    match spec_s_find(line, " -> ") {
+        .Some(p) => line[0..p].clone(),
+        .None => line,
+    }
+}
+
+priv fn st_head(p: str) -> str {
+    let best: Option<u64> = .None
+    for which in 0..3u64 {
+        let ch: str = if which == 0u64 { ":" } else if which == 1u64 { "=" } else { "?" }
+        match spec_s_find(p, ch) {
+            .Some(c) => {
+                if best is .None {
+                    best = .Some(c)
+                } else if c < (best ?? c) {
+                    best = .Some(c)
+                }
+            }
+            .None => {}
+        }
+    }
+    match best {
+        .Some(c) => p[0..c].clone(),
+        .None => p.clone(),
+    }
+}
+
+priv fn st_shows_param(line: str, name: str) -> bool {
+    let parts = std.text.split(line, " ")
+    for i in 1..parts.len() {
+        let item = parts[i]
+        let trimmed = spec_trim_start_matches(item, "+")
+        let pieces = std.text.split(trimmed, ",")
+        for j in 0..pieces.len() {
+            let p = pieces[j]
+            let head = st_head(p)
+            if head == name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn st_walk_schema(
+    schema: std.json.Value,
+    path: str,
+    mut out: Vec<(str, str, std.json.Value)>,
+) {
+    match spec_j_get(schema, "properties") {
+        .Some(props) => {
+            if props.is_object() {
+                let names = spec_j_keys_sorted(props)
+                for i in 0..names.len() {
+                    let name = names[i].clone()
+                    if spec_j_get(props, name.clone()) is .Some(prop) {
+                        let here = "${path}.${name}"
+                        out.push((here.clone(), name.clone(), prop.clone()))
+                        st_walk_schema(prop, here, mut out)
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    match spec_j_get(schema, "items") {
+        .Some(inner) => {
+            if inner.is_object() {
+                st_walk_schema(inner, "${path}[]", mut out)
+            }
+        }
+        .None => {}
+    }
+    match spec_j_get(schema, "additionalProperties") {
+        .Some(inner) => {
+            if inner.is_object() {
+                st_walk_schema(inner, "${path}[]", mut out)
+            }
+        }
+        .None => {}
+    }
+    for key in 0..3u64 {
+        let comb: str = if key == 0u64 {
+            "anyOf"
+        } else if key == 1u64 {
+            "oneOf"
+        } else {
+            "allOf"
+        }
+        match spec_j_get(schema, comb) {
+            .Some(.List { items }) => {
+                for i in 0..items.len() {
+                    let branch = items[i].clone()
+                    st_walk_schema(branch, path.clone(), mut out)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn st_v(xs: [str]) -> Vec<str> {
+    xs.to_vec()
+}
+
+priv fn st_rfind(s: str, needle: str) -> Option<u64> {
+    try { .Some(std.text.rfind(s, needle)?) } catch { _ => .None }
+}
+
+test "all commands script functions and mesh ops parse and validate" {
+    let reg = SpecRegistry.load_all()
+    let all = reg.all()
+    assert all.len() == 76u64
+    assert reg.functions.len() == 9u64
+    let names = reg.names()
+    assert names.len() == 76u64
+    for i in 1..names.len() {
+        assert names[i - 1u64] < names[i]
+    }
+    let fn_names = Vec.new<str>()
+    for i in 0..reg.functions.len() {
+        fn_names.push(reg.functions[i].name.clone())
+        for j in 0..i {
+            assert reg.functions[j].name != reg.functions[i].name
+        }
+    }
+    for i in 1..fn_names.len() {
+        assert fn_names[i - 1u64] < fn_names[i]
+    }
+    let mcp_names = Vec.new<str>()
+    for i in 0..all.len() {
+        let spec = all[i].clone()
+        for j in 0..i {
+            assert all[j].name != spec.name
+            assert all[j].mcp_tool_name() != spec.mcp_tool_name()
+        }
+        assert spec.summary.len() > 0u64
+        assert spec.cost_hint.len() > 0u64
+        if spec.mutating {
+            assert spec.side_effects.len() > 0u64
+        }
+        assert spec.examples.len() > 0u64
+        assert spec.params_schema.is_object()
+        assert spec.result_schema.is_object()
+        for ei in 0..spec.examples.len() {
+            let ex = spec.examples[ei].clone()
+            assert ex.note.len() > 0u64
+            assert ex.params.is_object()
+            let errors = validate_params(ex.params, spec.params_schema)
+            assert errors.len() == 0u64
+        }
+        let bad = validate_params(st_parse(r#"{"__unexpected__":1}"#), spec.params_schema)
+        let found = false
+        for bi in 0..bad.len() {
+            if std.text.contains(bad[bi], "unexpected parameter") {
+                found = true
+            }
+        }
+        if spec.category == "session" || spec.category == "snapshot" || spec.category == "scene"
+            || spec.category == "config" || spec.category == "job" || spec.category == "camera"
+            || spec.category == "render" || spec.category == "asset" || spec.category == "schema"
+        {
+            assert found
+        }
+        mcp_names.push(spec.mcp_tool_name())
+    }
+    assert reg.by_category("session").len() == 6u64
+    assert reg.by_category("snapshot").len() == 3u64
+    assert reg.by_category("scene").len() == 5u64
+    assert reg.by_category("config").len() == 2u64
+    assert reg.by_category("job").len() == 4u64
+    assert reg.by_category("camera").len() == 2u64
+    assert reg.by_category("render").len() == 3u64
+    assert reg.by_category("asset").len() == 5u64
+    assert reg.by_category("schema").len() == 2u64
+    for ci in 0..9u64 {
+        let cat: str = if ci == 0u64 {
+            "session"
+        } else if ci == 1u64 {
+            "snapshot"
+        } else if ci == 2u64 {
+            "scene"
+        } else if ci == 3u64 {
+            "config"
+        } else if ci == 4u64 {
+            "job"
+        } else if ci == 5u64 {
+            "camera"
+        } else if ci == 6u64 {
+            "render"
+        } else if ci == 7u64 {
+            "asset"
+        } else {
+            "schema"
+        }
+        let group = reg.by_category(cat.clone())
+        for i in 0..group.len() {
+            assert std.text.starts_with(group[i].name, "${cat}.")
+        }
+    }
+    for i in 0..reg.functions.len() {
+        let f = reg.functions[i].clone()
+        assert f.summary.len() > 0u64
+        assert f.side_effects.len() > 0u64
+        for ei in 0..f.examples.len() {
+            assert validate_params(f.examples[ei].params, f.params_schema).len() == 0u64
+        }
+    }
+    assert reg.describable("bulk.mesh_upload") is .Some(_)
+    assert reg.describable("cloth.solve") is .Some(_)
+    let aliases = reg.cli_aliases()
+    assert aliases.len() == 4u64
+    let alias_names = Vec.new<str>()
+    for i in 0..aliases.len() {
+        alias_names.push(aliases[i].name.clone())
+    }
+    assert st_vec_eq(alias_names, st_v(["cloth.presets", "cloth.solve", "softbody.presets", "softbody.solve"]))
+    // mesh op schemas
+    let ops = mesh_op_names()
+    assert ops.len() == 13u64
+    for i in 0..ops.len() {
+        for j in 0..i {
+            assert ops[j] != ops[i]
+        }
+        let schema = match mesh_op_schema(ops[i]) {
+            .Some(s) => s,
+            .None => {
+                assert false
+                std.json.Value.Null
+            }
+        }
+        let opobj = st_parse(r#"{"op":"x"}"#)
+        let valid = std.json.Value.parse(r#"{"op":"placeholder"}"#) ?? std.json.Value.Null
+        let _ = valid
+        let req = std.text.replace(r#"{"op":"value"}"#, "value", ops[i])
+        assert validate_params(st_parse(req), schema).len() == 0u64
+        let badop = st_parse(r#"{"op":"placeholder","nope":1}"#)
+        assert validate_params(badop, schema).len() > 0u64
+    }
+    assert mesh_op_schema("spin").is_none()
+    let bevel = mesh_op_schema("bevel") ?? std.json.Value.Null
+    assert validate_params(st_parse(r#"{"op":"bevel","segments":3}"#), bevel).len() == 0u64
+    assert validate_params(st_parse(r#"{"op":"bevel","segments":0}"#), bevel).len() > 0u64
+    assert validate_params(st_parse(r#"{"op":"bevel","segments":33}"#), bevel).len() > 0u64
+    // mutating / returns_image contract
+    let img = st_v(["render.frame", "render.contact_sheet", "program.run"])
+    for i in 0..all.len() {
+        let s = all[i].clone()
+        let expect_img = st_contains(img, s.name)
+        assert s.returns_image == expect_img
+    }
+    // command planes
+    let control = st_v([
+        "config.get",
+        "job.cancel",
+        "job.list",
+        "job.status",
+        "job.wait",
+        "session.ping",
+        "session.shutdown",
+    ])
+    for i in 0..all.len() {
+        let s = all[i].clone()
+        let exp = if st_contains(control, s.name) { CommandPlane.Control } else { CommandPlane.Scene }
+        assert (s.plane is .Control) == (exp is .Control)
+        assert s.plane.as_str() == exp.as_str()
+    }
+}
+
+test "registry lookup job options detail and fast scene writes" {
+    let reg = SpecRegistry.load_all()
+    let all = reg.all()
+    let p0 = st_parse("{}")
+    let p1 = st_parse(r#"{"apply":true,"pack":true,"image_name":"x"}"#)
+    for i in 0..all.len() {
+        let s = all[i].clone()
+        assert SpecRegistry.find_command(s.name) is .Some(_)
+        assert fast_writes_scene(s.name, p0) == s.writes_scene(p0)
+        assert fast_writes_scene(s.name, p1) == s.writes_scene(p1)
+        assert SpecRegistry.via_exec(s.name) == (s.mcp_endpoint() == "ba_exec")
+        let http = st_parse(st_parse(r#"{"name":"x"}"#).encode())
+        let _ = http
+        assert reg.describable(s.name) is .Some(_)
+        assert reg.describable(s.mcp_tool_name()) is .Some(_)
+        let round = s.to_json_value()
+        let again = parse_command_spec_value(round) ?? {
+            assert false
+            return
+        }
+        assert again.name == s.name
+        assert again.to_json_value().encode() == s.to_json_value().encode()
+    }
+    assert fast_writes_scene("nope.cmd", p1) == false
+    assert SpecRegistry.find_command("bulk.mesh_upload").is_none()
+    assert SpecRegistry.find_script_function("bulk.mesh_upload") is .Some(_)
+    assert SpecRegistry.find_script_function("render.frame").is_none()
+    assert SpecRegistry.find_command("render_frame").is_none()
+    assert reg.get_by_mcp_name("snapshot_save") is .Some(_)
+    assert SpecRegistry.via_exec("anim.fullbody_ik")
+    assert SpecRegistry.via_exec("rig.check_poke_through")
+    assert SpecRegistry.via_exec("export.glb")
+    assert SpecRegistry.via_exec("scene.lint")
+    assert SpecRegistry.via_exec("snow.solve")
+    assert !SpecRegistry.via_exec("render.frame")
+    assert !SpecRegistry.via_exec("scene.inspect")
+    let mcp = reg.mcp_commands()
+    assert mcp.len() == 36u64
+    for i in 0..mcp.len() {
+        assert !SpecRegistry.via_exec(mcp[i].name)
+    }
+    // simple registry scan
+    let hits = reg.search("snapshot")
+    let snap = 0u64
+    for i in 0..hits.len() {
+        if hits[i].category == "snapshot" {
+            snap += 1u64
+        }
+    }
+    assert snap == 3u64
+    assert hits.len() > 3u64
+    assert reg.search("").len() == 76u64
+    // job options
+    assert st_vec_eq(job_option_keys(), st_v(["background", "job_name"]))
+    assert accepts_job_options("render.frame")
+    assert !accepts_job_options("job.wait")
+    let jw = st_params_schema("job.wait")
+    assert spec_j_get(jw, "properties") is .Some(_)
+    let props = spec_j_get(jw, "properties") ?? std.json.Value.Null
+    assert !spec_j_has(props, "background")
+    assert !spec_j_has(props, "job_name")
+    let rs = st_params_schema("render.sequence")
+    let rprops = spec_j_get(rs, "properties") ?? std.json.Value.Null
+    assert spec_j_has(rprops, "background")
+    assert spec_j_has(rprops, "job_name")
+    let lr = long_running_commands()
+    assert lr.len() == 10u64
+    for i in 0..lr.len() {
+        assert SpecRegistry.find_command(lr[i]) is .Some(_)
+    }
+    assert st_vec_eq(phase_commands(), st_v(["spatial.clearance", "render.frame", "render.contact_sheet", "render.sequence"]))
+    // detail
+    let detail_cmds = st_v(["render.contact_sheet", "render.sequence", "scene.inspect"])
+    for i in 0..all.len() {
+        let s = all[i].clone()
+        assert accepts_detail(s.name) == st_contains(detail_cmds, s.name)
+        assert accepts_detail_spec(s) == st_contains(detail_cmds, s.name)
+    }
+    assert accepts_detail("session.ping") == false
+    let dp = detail_param("per-object rows")
+    assert dp.encode() == r#"{"default":false,"description":"Return the full result. Compact omits per-object rows","type":"boolean"}"#
+    let ms = more_schema()
+    assert spec_j_str(ms, "type") == .Some("object")
+    let mprops = spec_j_get(ms, "properties") ?? std.json.Value.Null
+    assert spec_j_keys_sorted(mprops).len() == 3u64
+    // rigid aliases and result parity
+    let bake = SpecRegistry.find_command("bake.physics") ?? {
+        assert false
+        return
+    }
+    let solve = SpecRegistry.find_command("rigid.solve") ?? {
+        assert false
+        return
+    }
+    assert solve.result_schema.encode() == bake.result_schema.encode()
+    let sprops = spec_j_get(solve.params_schema, "properties") ?? std.json.Value.Null
+    let solver = spec_j_get(sprops, "solver") ?? std.json.Value.Null
+    assert spec_j_str(solver, "default") == .Some("AUTO")
+    let en = spec_j_get(solver, "enum") ?? std.json.Value.Null
+    let svec = Vec.new<str>()
+    for i in 0..en.len() {
+        let item = en.at_view(i) ?? std.json.Value.Null
+        svec.push(item.as_str() ?? "")
+    }
+    assert st_vec_eq(svec, st_v(["AUTO", "BULLET", "GPU"]))
+    assert validate_params(st_parse(r#"{"kind":"CLOTH"}"#), solve.params_schema).len() > 0u64
+    assert validate_params(st_parse(r#"{"solver":"MANTAFLOW"}"#), solve.params_schema).len() > 0u64
+    assert validate_params(st_parse(r#"{"kind":"RIGID_BODY","solver":"GPU","rigid_preset":"preview"}"#), solve.params_schema).len() == 0u64
+    let presets = SpecRegistry.find_command("rigid.presets") ?? {
+        assert false
+        return
+    }
+    let pprops = spec_j_get(presets.params_schema, "properties") ?? std.json.Value.Null
+    let pkeys = spec_j_keys_sorted(pprops)
+    for i in 0..pkeys.len() {
+        assert pkeys[i] == "background" || pkeys[i] == "job_name"
+    }
+    let rprops2 = spec_j_get(presets.result_schema, "properties") ?? std.json.Value.Null
+    let pv = spec_j_get(rprops2, "presets") ?? std.json.Value.Null
+    let ivals = spec_j_get(pv, "items") ?? std.json.Value.Null
+    let iev = spec_j_get(ivals, "enum") ?? std.json.Value.Null
+    let pv3 = Vec.new<str>()
+    for i in 0..iev.len() {
+        let item = iev.at_view(i) ?? std.json.Value.Null
+        pv3.push(item.as_str() ?? "")
+    }
+    assert st_vec_eq(pv3, st_v(["preview", "balanced", "quality"]))
+}
+
+test "validator keywords coercion fixes and messages" {
+    let schema = st_parse(r#"{"type":"object","properties":{"name":{"type":"string","minLength":2,"maxLength":4,"pattern":"^[a-z]+$"},"count":{"type":"integer","minimum":1,"maximum":3},"num":{"type":"number","exclusiveMinimum":0.5,"exclusiveMaximum":2.0},"mode":{"enum":["a","b",2,null]},"lit":{"const":"box"},"tags":{"type":"array","minItems":1,"maxItems":3,"uniqueItems":true,"items":{"type":"string"}},"tup":{"type":"array","items":[{"type":"string"},{"type":"integer"}]},"any":{"anyOf":[{"type":"string"},{"type":"integer","minimum":4}]},"one":{"oneOf":[{"required":["x"]},{"required":["y"]}]},"all":{"allOf":[{"type":"string"},{"minLength":2}]},"map":{"type":"object","additionalProperties":{"type":"integer"}},"nested":{"type":"object","properties":{"inner":{"type":"string"}},"additionalProperties":false},"union":{"type":["string","null"]},"badpat":{"type":"string","pattern":"("},"np":{"type":"object","minProperties":1,"maxProperties":2,"additionalProperties":false}},"required":["name"],"additionalProperties":false}"#)
+    assert validate_params(st_parse("[]"), schema)[0] == "params must be a JSON object"
+    let e = validate_params(st_parse("{}"), schema)
+    assert st_vec_eq(e, st_v(["params.name: missing required parameter"]))
+    let e2 = validate_params(st_parse(r#"{"name":"a","count":5,"mode":"c","tags":[1],"num":0.5,"lit":"sphere","zzz":1}"#), schema)
+    assert st_contains(e2, "params.name: string length 1 < minLength 2")
+    assert st_contains(e2, "params.count: 5 > maximum 3")
+    assert st_contains(e2, "params.mode: value \"c\" must be one of [\"a\", \"b\", 2, null]")
+    assert st_contains(e2, "params.tags[0]: expected type string, got integer: send \"text\"")
+    assert st_contains(e2, "params.num: 0.5 <= exclusiveMinimum 0.5")
+    assert st_contains(e2, "params.lit: value must be \"box\"")
+    assert st_contains(e2, "params.zzz: unexpected parameter")
+    let e3 = validate_params(st_parse(r#"{"name":"AB"}"#), schema)
+    assert st_vec_eq(e3, st_v(["params.name: string does not match pattern ^[a-z]+$"]))
+    let e4 = validate_params(st_parse(r#"{"name":"ab","badpat":"x"}"#), schema)
+    assert st_vec_eq(e4, st_v(["params.badpat: schema pattern ( is not a valid regex"]))
+    let e5 = validate_params(st_parse(r#"{"name":"ab","tup":["a","b",true]}"#), schema)
+    assert st_vec_eq(e5, st_v(["params.tup[1]: expected type integer, got string: send 1"]))
+    let e6 = validate_params(st_parse(r#"{"name":"ab","tags":["a","a"]}"#), schema)
+    assert st_vec_eq(e6, st_v(["params.tags[1]: duplicate item (uniqueItems)"]))
+    let e7 = validate_params(st_parse(r#"{"name":"ab","any":true}"#), schema)
+    assert st_vec_eq(e7, st_v(["params.any: value does not match any allowed schema variant"]))
+    let e8 = validate_params(st_parse(r#"{"name":"ab","one":{"x":1,"y":2}}"#), schema)
+    assert st_vec_eq(e8, st_v(["params.one: value must match exactly one schema variant (matched 2)"]))
+    let e9 = validate_params(st_parse(r#"{"name":"ab","one":{}}"#), schema)
+    assert st_vec_eq(e9, st_v(["params.one: value must match exactly one schema variant (matched 0)"]))
+    let e10 = validate_params(st_parse(r#"{"name":"ab","all":"a"}"#), schema)
+    assert st_vec_eq(e10, st_v(["params.all: string length 1 < minLength 2"]))
+    let e11 = validate_params(st_parse(r#"{"name":"ab","map":{"a":1,"b":"x"}}"#), schema)
+    assert st_vec_eq(e11, st_v(["params.map.b: expected type integer, got string: send 1"]))
+    let e12 = validate_params(st_parse(r#"{"name":"ab","nested":{"nope":1}}"#), schema)
+    assert st_vec_eq(e12, st_v(["params.nested.nope: unexpected parameter"]))
+    let e13 = validate_params(st_parse(r#"{"name":"ab","np":{}}"#), schema)
+    assert st_vec_eq(e13, st_v(["params.np: object has 0 properties < minProperties 1"]))
+    let e14 = validate_params(st_parse(r#"{"name":"ab","count":3.0}"#), schema)
+    assert e14.len() == 0u64
+    let e15 = validate_params(st_parse(r#"{"name":"ab","count":3.5}"#), schema)
+    assert st_vec_eq(e15, st_v(["params.count: expected type integer, got number: send 1"]))
+    let e16 = validate_params(st_parse(r#"{"name":"ab","union":null}"#), schema)
+    assert e16.len() == 0u64
+    let e17 = validate_params(st_parse(r#"{"name":"ab","union":2}"#), schema)
+    assert st_vec_eq(e17, st_v(["params.union: expected type [\"string\",\"null\"], got integer: send \"text\""]))
+    let np = st_parse(r#"{"name":"ab","num":"1.5"}"#)
+    assert validate_params(np, schema).len() == 1u64
+    coerce_params(mut np, schema)
+    assert validate_params(np, schema).len() == 0u64
+    // coercion
+    let cs = st_parse(r#"{"type":"object","properties":{"width":{"type":"integer"},"ok":{"type":"boolean"},"ratio":{"type":"number"},"keep":{"type":"string"},"either":{"type":["string","integer"]},"items":{"type":"array","items":{"type":"integer"}},"tuple":{"type":"array","items":[{"type":"integer"}]}}}"#)
+    let p = st_parse(r#"{"width":"320","ok":"true","ratio":"0.5","keep":"110","either":"5","items":["1","x"],"tuple":["2"]}"#)
+    coerce_params(mut p, cs)
+    assert p.encode() == r#"{"either":"5","items":[1,"x"],"keep":"110","ok":true,"ratio":0.5,"tuple":["2"],"width":320}"#
+    let p2 = st_parse(r#"{"ok":" 0 ","width":" 42 "}"#)
+    coerce_params(mut p2, cs)
+    assert p2.encode() == r#"{"ok":false,"width":42}"#
+    assert validate_params(p2, cs).len() == 0u64
+    // fix_for and check
+    let os = st_params_schema("scene.object_inspect")
+    let fx = fix_for("scene.object_inspect", st_parse(r#"{"nme":"Cube","frame":48}"#), os) ?? std.json.Value.Null
+    assert fx.encode() == r#"{"cmd":"scene.object_inspect","params":{"frame":48,"name":"Cube"}}"#
+    let fx2 = fix_for("scene.object_inspect", st_parse(r#"{"name":"Cube","zzzz":1}"#), os) ?? std.json.Value.Null
+    assert spec_j_str(fx2, "param") == .Some("params.zzzz")
+    let acc = spec_j_get(fx2, "accepted") ?? std.json.Value.Null
+    let declared = spec_j_get(os, "properties") ?? std.json.Value.Null
+    assert acc.len() == declared.len()
+    let inv = check("scene.object_inspect", st_parse(r#"{"name":"Cube","zzzz":1}"#), os)
+    match inv {
+        .Err(i) => {
+            assert i.message == "Invalid parameters for 'scene.object_inspect': params.zzzz: unexpected parameter"
+            assert i.hint == "params.zzzz is not a parameter of 'scene.object_inspect'; its parameters: ${validate_join_public(os)}. Run `ba describe scene.object_inspect` for types and defaults."
+            assert spec_j_str(i.details, "command") == .Some("scene.object_inspect")
+            let details_errs = spec_j_get(i.details, "errors") ?? std.json.Value.Null
+            assert details_errs.len() == 1u64
+            assert spec_j_get(i.details, "fix") is .Some(_)
+        }
+        .Ok(_) => {
+            assert false
+        }
+    }
+    let rf = st_params_schema("render.frame")
+    let fx3 = fix_for("render.frame", st_parse(r#"{"preset":"fast"}"#), rf) ?? std.json.Value.Null
+    assert spec_j_str(fx3, "param") == .Some("params.preset")
+    let accv = spec_j_get(fx3, "accepted") ?? std.json.Value.Null
+    assert accv.is_array() && accv.len() == 5u64
+    let inv2 = check("render.frame", st_parse(r#"{"preset":"fast"}"#), rf)
+    match inv2 {
+        .Err(i) => {
+            assert i.hint == "params.preset is not accepted; use one of: scene, workbench, wireframe, eevee_fast, eevee_full. Run `ba describe render.frame` for types and defaults."
+        }
+        .Ok(_) => {
+            assert false
+        }
+    }
+    let cp = st_params_schema("camera.project")
+    let badcp = st_parse(r#"{"camera":"Cam","object":["Hero"]}"#)
+    assert st_vec_eq(validate_params(badcp, cp), st_v(["params.object: unexpected parameter (did you mean objects?)"]))
+    let cfx = fix_for("camera.project", badcp, cp) ?? std.json.Value.Null
+    assert cfx.encode() == r#"{"cmd":"camera.project","params":{"camera":"Cam","objects":["Hero"]}}"#
+    let inv3 = check("camera.project", badcp, cp)
+    match inv3 {
+        .Err(i) => {
+            let h = std.text.replace(i.hint, "camera.project", "")
+            assert !std.text.contains(h, "camera")
+        }
+        .Ok(_) => {
+            assert false
+        }
+    }
+    let pathp = st_parse(r#"{"path":"a.png","pathh":"b.png"}"#)
+    assert st_vec_eq(validate_params(pathp, rf), st_v(["params.pathh: unexpected parameter"]))
+    let inv4 = check("render.frame", pathp, rf)
+    match inv4 {
+        .Err(i) => {
+            assert !std.text.contains(i.message, "did you mean path")
+            assert !std.text.contains(i.hint, "did you mean path")
+        }
+        .Ok(_) => {
+            assert false
+        }
+    }
+    let empty_schema = st_parse(r#"{"type":"object","properties":{},"additionalProperties":false}"#)
+    let inv5 = check("bare.cmd", st_parse(r#"{"x":1}"#), empty_schema)
+    match inv5 {
+        .Err(i) => {
+            assert i.hint == "params.x is not accepted; 'bare.cmd' takes no parameters."
+        }
+        .Ok(_) => {
+            assert false
+        }
+    }
+    let viewp = st_parse(r#"{"view":{"lens":50,"location":[0,0],"target":[1,0,0]}}"#)
+    let inv6 = check("render.frame", viewp, rf)
+    match inv6 {
+        .Err(i) => {
+            assert i.hint == "Each view needs a 16-number matrix_world or view_matrix, or distinct location and target arrays of three finite numbers; use a nonzero up vector, lens >= 1 mm and 0.000001 <= clip_start < clip_end."
+        }
+        .Ok(_) => {
+            assert false
+        }
+    }
+    // similar_params and edit_distance
+    assert edit_distance("lfit", "lift") == 1u64
+    assert edit_distance("pathh", "path") == 1u64
+    assert edit_distance("", "") == 0u64
+    let sschema = st_parse(r#"{"type":"object","properties":{"include_bounds":{"type":"boolean","description":"Add bounds."},"new_name":{"type":"string","description":"New name."},"name":{"type":"string","description":"Snapshot to compare against."},"objects":{"type":"array"}}}"#)
+    let sprops = spec_j_get(sschema, "properties") ?? std.json.Value.Null
+    assert st_vec_eq(similar_params("bounds", sprops, .None), st_v(["include_bounds"]))
+    assert st_vec_eq(similar_params("snapshot", sprops, .None), st_v(["name"]))
+    assert st_vec_eq(similar_params("snapshot", sprops, .Some(st_parse(r#"{"name":"x"}"#))), Vec.new<str>())
+    assert st_vec_eq(similar_params("objects", sprops, .Some(st_parse(r#"{"objects":[]}"#))), Vec.new<str>())
+    assert st_vec_eq(similar_params("nme", sprops, .None), st_v(["name"]))
+    let ap = accepted_params(sschema)
+    assert st_vec_eq(ap, st_v(["include_bounds", "name", "new_name", "objects"]))
+    assert accepted_params(std.json.Value.Null).len() == 0u64
+}
+
+priv fn validate_join_public(schema: std.json.Value) -> str {
+    let accepted = accepted_params(schema)
+    let out = std.text.with_capacity(64u64)
+    for i in 0..accepted.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(accepted[i])
+    }
+    out
+}
+
+test "describe short form exact parity and budget" {
+    let reg = SpecRegistry.load_all()
+    let ping = SpecRegistry.find_command("session.ping") ?? {
+        assert false
+        return
+    }
+    let more = "ba describe session.ping --full"
+    assert short_text(ping, more) == "session.ping init_gpu=false -> {pong,session_id,blender_version,uptime_s,idle_seconds,gpu,…}\nLiveness, Blender version, uptime and GPU state.\ne.g. {}  (Liveness check without touching the GPU.)\nba describe session.ping --full\n"
+    assert signature(ping, 230u64) == "session.ping init_gpu=false -> {pong,session_id,blender_version,uptime_s,idle_seconds,gpu,…}"
+    assert short_value(ping, more).encode() == r#"{"example":{},"mcp_name":"session_ping","more":"ba describe session.ping --full","name":"session.ping","signature":"session.ping init_gpu=false -> {pong,session_id,blender_version,uptime_s,idle_seconds,gpu,…}","summary":"Liveness, Blender version, uptime and GPU state."}"#
+    let set_loop = SpecRegistry.find_command("anim.clip.set_loop") ?? {
+        assert false
+        return
+    }
+    assert short_text(set_loop, "ba describe anim.clip.set_loop --full") == "anim.clip.set_loop loop?:bool actor?:str clip?:str looping?:bool\nSet whether the active or named clip loops.\ne.g. {\"loop\":true}  (Make the active clip loop.)\nba describe anim.clip.set_loop --full\n"
+    assert signature(set_loop, 230u64) == "anim.clip.set_loop loop?:bool actor?:str clip?:str looping?:bool"
+    let rf = SpecRegistry.find_command("render.frame") ?? {
+        assert false
+        return
+    }
+    assert short_text(rf, "ba describe render.frame --full") == "render.frame view?:{location+target|matrix_world|view_matrix,fov_v?,…} isolate?:[str] path?:str preset=scene|workbench|wireframe|eevee_fast|eevee_full attach?:full|small|none auto_bake?:bool bake_actors=false bloom?:bool|{glare_type,quality,size,strength,…} camera?:str denoise?:bool +device,engine +17 more -> {path,frame,width,height,bytes,render_ms,…}\nRender a still or preview (local by default; --worker/--farm for remote).\ne.g. {\"preset\":\"workbench\",\"view\":{\"lens\":50,\"location\":[0,-5,2],\"target\":[0,0,0]}}  (Custom viewpoint without scene edits.)\nba describe render.frame --full\n"
+    assert signature(rf, 230u64) == "render.frame view?:{location+target|matrix_world|view_matrix,fov_v?,…} isolate?:[str] path?:str preset=scene|workbench|wireframe|eevee_fast|eevee_full attach?:full|small|none +24 more -> {path,frame,width,height,bytes,render_ms,…}"
+    let cs = SpecRegistry.find_command("render.contact_sheet") ?? {
+        assert false
+        return
+    }
+    assert signature(cs, 230u64) == "render.contact_sheet path?:str views?:[{location+target|matrix_world|view_matrix,fov_v?,…}] images?:str|[str|{path,frame}] frames?:[int] tile_width?:int[px] tile_height?:int[px] +26 more -> {path,cells,width,height,cols,rows,…}"
+    let lint = SpecRegistry.find_command("scene.lint") ?? {
+        assert false
+        return
+    }
+    assert signature(lint, 230u64) == "scene.lint profile=default|geometry_only suppress?:[str] frames?:[int]|int|str step?:int rig=false rig_max_area_ratio=2.2 rig_max_edge_strain=1.65 rig_max_influences=4 +12 more -> {ok,frames,errors,warnings,findings,…}"
+    // budget, example and parameter coverage on every command
+    let all = reg.all()
+    let job_keys = job_option_keys()
+    for i in 0..all.len() {
+        let spec = all[i].clone()
+        let m = "More: ba describe ${spec.name} --full; ba guide"
+        let text = short_text(spec, m)
+        let lines = text.lines()
+        let without = 0u64
+        for li in 0..lines.len() {
+            if !lines[li].starts_with("e.g. ") {
+                without += lines[li].len() + 1u64
+            }
+        }
+        assert without <= SHORT_MAX_BYTES
+        if spec.examples.len() > 0u64 {
+            let has_example = false
+            for li in 0..lines.len() {
+                if lines[li].starts_with("e.g. ") {
+                    has_example = true
+                }
+            }
+            assert has_example
+        }
+        let sv = short_value(spec, m)
+        assert spec_j_str(sv, "more") == .Some(m)
+        assert spec_j_str(sv, "name") == .Some(spec.name.clone())
+        assert spec_j_str(sv, "summary") == .Some(first_sentence(spec.summary))
+        assert spec_j_str(sv, "mcp_name") == .Some(spec.mcp_endpoint())
+        let sig = spec_j_str(sv, "signature") ?? ""
+        assert lines[0] == sig
+        let props = spec_j_get(spec.params_schema, "properties") ?? std.json.Value.Null
+        let names = spec_j_keys_sorted(props)
+        let head: str = match spec_s_find(sig, " -> ") {
+            .Some(p) => sig[0..p].clone(),
+            .None => sig.clone(),
+        }
+        let items = std.text.split(head, " ")
+        let shown = Vec.new<str>()
+        for ii in 1..items.len() {
+            let item = items[ii]
+            if item.starts_with("+") {
+                let list = std.text.split(item[1..item.len()].clone(), ",")
+                for li in 0..list.len() {
+                    shown.push(list[li].clone())
+                }
+            } else {
+                shown.push(st_head(item))
+            }
+        }
+        let hidden = 0u64
+        for ni in 0..names.len() {
+            if st_contains(job_keys.clone(), names[ni].clone()) {
+                continue
+            }
+            if !st_contains(shown.clone(), names[ni].clone()) {
+                hidden += 1u64
+            }
+        }
+        let counted = 0u64
+        match spec_s_find(sig, " more") {
+            .Some(end) => {
+                let prefix = sig[0..end].clone()
+                let plus = match st_rfind(prefix, "+") {
+                    .Some(p) => p,
+                    .None => 0u64,
+                }
+                let num = prefix[plus + 1u64..prefix.len()].clone()
+                counted = try { std.text.parse_u64(num)? } catch { _ => 0u64 }
+            }
+            .None => {}
+        }
+        assert hidden == counted
+    }
+    // specific parameters stay visible
+    for p in ["path", "out_dir"] {
+        let cmd = if p == "path" { "render.contact_sheet" } else { "render.sequence" }
+        let line = st_signature_line(cmd, "More: ba describe ${cmd} --full; ba guide")
+        if p == "path" && cmd == "render.contact_sheet" {
+            assert st_shows_param(line, "path")
+        }
+        if cmd == "render.sequence" {
+            assert st_shows_param(line, "out_dir")
+        }
+    }
+    assert st_shows_param(st_signature_line("program.run", "More: x"), "post_render")
+    assert st_shows_param(st_signature_line("config.set", "More: x"), "log_level")
+    assert st_shows_param(st_signature_line("render.contact_sheet", "More: x"), "tile_height")
+    assert first_sentence("One. Two.") == "One."
+    assert first_sentence("  One   two\nthree ") == "One two three"
+}
+
+test "search BM25 and nearest parity" {
+    let reg = SpecRegistry.load_all()
+    let r1 = search(reg, "camera.fit")
+    assert r1.len() == 1u64 && r1[0].name == "camera.fit"
+    let r2 = search(reg, "render_frame")
+    assert r2.len() == 1u64 && r2[0].name == "render.frame"
+    let r3 = search(reg, "tools.ba.scene_inspect")
+    assert r3.len() == 1u64 && r3[0].name == "scene.inspect"
+    assert search(reg, "fit")[0].name == "camera.fit"
+    assert search(reg, "contact sheet")[0].name == "render.contact_sheet"
+    assert search(reg, "scene validate")[0].name == "scene.validate"
+    assert search(reg, "bmesh ops")[0].name == "mesh.bmesh_ops"
+    assert search(reg, "overlap zzzz")[0].name == "scene.overlaps"
+    let seq = search(reg, "sequences")
+    let got_seq = false
+    for i in 0..seq.len() {
+        if seq[i].name == "render.sequence" {
+            got_seq = true
+        }
+    }
+    assert got_seq
+    assert search(reg, "render").len() <= MAX_HITS
+    assert search(reg, "gore spurt").len() == 0u64
+    let n1 = nearest(reg, "snapshott restor")
+    assert st_contains(n1, "snapshot.restore")
+    assert nearest(reg, "gore spurt").len() > 0u64
+    assert nearest(reg, "gore spurt").len() <= 5u64
+    // exact list for a few queries
+    let top = Vec.new<str>()
+    let hits = search(reg, "camera.fit")
+    for i in 0..hits.len() { top.push(hits[i].name.clone()) }
+    assert st_vec_eq(top, st_v(["camera.fit"]))
+}
+
+test "guide reads guide.md and fills registry data" {
+    provide { std.sys.Host } {
+        let md = st_read_guide()?
+        assert md.len() > 40000u64
+        let reg = SpecRegistry.load_all()
+        let core = guide_core(md)
+        assert !std.text.contains(core, "\nMCP primer\n")
+        assert !std.text.contains(core, "\nCLI\n")
+        assert core.len() < md.len()
+        let primer = guide_mcp_primer(md)
+        assert !primer.ends_with(" ")
+        assert std.text.starts_with(primer, "  Baku: one live scene/session.")
+        let full = guide_full(md, reg)
+        assert !std.text.contains(full, "{signatures}")
+        assert !std.text.contains(full, "{commands}")
+        assert !std.text.contains(full, "{config_keys}")
+        assert std.text.contains(full, "\nCLI\n")
+        let parts = std.text.split(full, "\nCLI\n")
+        let after = parts[parts.len() - 1u64]
+        let lines = after.lines()
+        let cats = reg.categories()
+        for ci in 0..cats.len() {
+            let cat = cats[ci].clone()
+            let specs = reg.by_category(cat.clone())
+            let expected = std.text.with_capacity(128u64)
+            expected.push(cat)
+            expected.push(": ")
+            for si in 0..specs.len() {
+                if si > 0u64 {
+                    expected.push(" ")
+                }
+                expected.push(specs[si].name)
+            }
+            let found = 0u64
+            for li in 0..lines.len() {
+                let l = lines[li].trim()
+                if l == expected {
+                    found += 1u64
+                }
+            }
+            assert found == 1u64
+        }
+        let keys = guide_config_keys(reg)
+        assert keys.len() == 19u64
+        assert keys[0] == "cache_dir"
+        assert keys[keys.len() - 1u64] == "tasks"
+        let key_lines = lines
+        let key_cmds = key_commands()
+        let got_sigs = Vec.new<str>()
+        for li in 0..lines.len() {
+            let l = lines[li].trim()
+            let words = std.text.split_whitespace(l)
+            if words.len() > 0u64 && st_contains(key_cmds.clone(), words[0].clone()) {
+                got_sigs.push(l.clone())
+            }
+        }
+        assert got_sigs.len() == key_cmds.len()
+        for ki in 0..key_cmds.len() {
+            let spec = reg.get(key_cmds[ki]) ?? {
+                assert false
+                return
+            }
+            assert got_sigs[ki] == signature(spec, SIGNATURE_BYTES)
+        }
+        // guide_search_help exact
+        assert guide_search_help(md, "fluid") == .Some("fluid.solve\tphysics\tGPU liquid, shallow_water and rain: pinned puddles and glass beads (surface_drops). See ba describe fluid.solve for examples.")
+        assert guide_search_help(md, "rigid presets") == .Some("rigid.solve\trigid\tRigid-body solve with AUTO, BULLET or GPU; see ba rigid presets and ba describe rigid.solve.")
+        assert guide_search_help(md, "soft body") == .Some("softbody.solve\tsoftbody\tSoft-body solve with AUTO, GPU or BLENDER; see ba softbody presets and ba describe softbody.solve.")
+        assert guide_search_help(md, "compositor") == .Some("Compositor (5.3): render.frame / render.sequence {bloom:true} for one call. For a persistent graph:\n  create a CompositorNodeTree node group, assign it as the scene's compositing_node_group and\n  enable use_compositing; add an Image output socket (NodeSocketColor), then a Glare node with\n  Type Bloom, Render Layers output to Glare and Glare to Group Output.\n  Link Image Coordinates / Image Info's Image input or it returns constants. Check with scene.validate.")
+        assert guide_search_help(md, "reload_digest_mismatch") == .Some("render base differs after load: the GPU worker reloaded a different scene. No pixels were accepted.\n  Inspect error.details.first_difference (kind, name, section, block) and run scene.validate.\n  Compare the named datablock before/after reopening a copy in a fresh session. Keep the original\n  open; if unexpected, report the .blend, build and differing field. Retrying unchanged is not a fix.")
+        assert guide_search_help(md, "not a topic").is_none()
+        // every config key with underscore named in the guide exists
+        let all_keys = guide_config_keys(reg)
+        let at = 0u64
+        let searching = true
+        while searching {
+            match st_find_from(full, "config ", at) {
+                .Some(pos) => {
+                    let key = std.text.with_capacity(32u64)
+                    let i = pos + 7u64
+                    let scanning = true
+                    while scanning && i < full.len() {
+                        let b = std.text.byte(full, i)
+                        if (b >= 'a' && b <= 'z') || b == '_' {
+                            key.push_byte(b)
+                            i += 1u64
+                        } else {
+                            scanning = false
+                        }
+                    }
+                    if std.text.contains(key, "_") {
+                        assert st_contains(all_keys.clone(), key)
+                    }
+                    at = pos + 7u64
+                }
+                .None => {
+                    searching = false
+                }
+            }
+        }
+    }
+}
+
+test "reset spec defaults result and validation" {
+    let reg = SpecRegistry.load_all()
+    let spec = reg.get("session.reset") ?? {
+        assert false
+        return
+    }
+    let props = spec_j_get(spec.params_schema, "properties") ?? std.json.Value.Null
+    let d = ResetSpec.from_params(st_parse("{}"))
+    assert d.width.to_i64() == (spec_j_i64(spec_j_get(props, "width") ?? std.json.Value.Null, "default") ?? 0i64)
+    assert d.height.to_i64() == (spec_j_i64(spec_j_get(props, "height") ?? std.json.Value.Null, "default") ?? 0i64)
+    assert d.samples.to_i64() == (spec_j_i64(spec_j_get(props, "samples") ?? std.json.Value.Null, "default") ?? 0i64)
+    assert d.fps.to_i64() == (spec_j_i64(spec_j_get(props, "fps") ?? std.json.Value.Null, "default") ?? 0i64)
+    let cs = spec_j_get(props, "clear_snapshots") ?? std.json.Value.Null
+    assert d.clear_snapshots == (spec_j_bool(cs, "default") ?? true)
+    let r = ResetSpec.from_params(st_parse(r#"{"width":640,"height":360,"samples":4,"fps":25,"clear_snapshots":true}"#))
+    assert r.width == 640i32 && r.height == 360i32 && r.samples == 4i32 && r.fps == 25i32 && r.clear_snapshots
+    let dn = ResetSpec.from_params(std.json.Value.Null)
+    assert dn.width == 1920i32 && dn.height == 1080i32 && dn.samples == 16i32 && dn.fps == 24i32 && !dn.clear_snapshots
+    let r2 = ResetSpec.from_params(st_parse(r#"{"width":320,"height":180,"samples":1,"fps":12}"#))
+    assert r2.result().encode() == r#"{"engine":"BLENDER_EEVEE","fps":12,"object_count":0,"resolution":[320,180,100]}"#
+    assert validate_params(r2.result(), spec.result_schema).len() == 0u64
+    assert RESET_ENGINE == "BLENDER_EEVEE"
+}
+
+test "canonical schema names and timing invariants" {
+    let reg = SpecRegistry.load_all()
+    let all = reg.all()
+    let phases = phase_commands()
+    let wall = st_v(["ms", "total_ms", "duration_ms", "exec_ms", "wall_ms", "time_ms"])
+    for si in 0..all.len() {
+        let spec = all[si].clone()
+        let pprops = Vec.new<(str, str, std.json.Value)>()
+        st_walk_schema(spec.params_schema, "${spec.name} params", mut pprops)
+        let rprops = Vec.new<(str, str, std.json.Value)>()
+        st_walk_schema(spec.result_schema, "${spec.name} result", mut rprops)
+        for i in 0..pprops.len() {
+            let pp = pprops[i].clone()
+            assert !spec_j_has(pp.2, "deprecated")
+            if pp.1.starts_with("timeout") {
+                assert pp.1.ends_with("_ms")
+            }
+        }
+        for i in 0..rprops.len() {
+            let rp = rprops[i].clone()
+            assert !spec_j_has(rp.2, "deprecated")
+            if rp.1 == "exec_ms" && st_contains(phases.clone(), spec.name.clone()) && rp.0 == "${spec.name} result.exec_ms" {
+                continue
+            }
+            assert !st_contains(wall.clone(), rp.1)
+        }
+    }
+    // every command's result schema requires fields at top level or in each oneOf branch
+    for i in 0..all.len() {
+        let spec = all[i].clone()
+        if spec.category == "session"
+            || spec.category == "snapshot"
+            || spec.category == "scene"
+            || spec.category == "config"
+            || spec.category == "job"
+            || spec.category == "camera"
+            || spec.category == "render"
+            || spec.category == "asset"
+            || spec.category == "schema"
+        {
+            if spec_j_get(spec.result_schema, "oneOf") is .Some(_) {
+                let branches = spec_j_get(spec.result_schema, "oneOf") ?? std.json.Value.Null
+                assert branches.is_array()
+                for bi in 0..branches.len() {
+                    let br = branches.at_view(bi) ?? std.json.Value.Null
+                    assert spec_j_get(br, "required") is .Some(_)
+                }
+            } else {
+                let req = spec_j_get(spec.result_schema, "required") ?? std.json.Value.Null
+                assert req.is_array() && req.len() > 0u64
+            }
+        }
+    }
+    // no schema declares a deprecated alias
+    // mutating and returns-image flags
+    let mutating = st_v([
+        "session.reset", "session.open", "session.save", "session.shutdown",
+        "anim.keys.set", "anim.keys.delete", "anim.track.add", "anim.clip.set_length",
+        "anim.clip.set_loop", "rig.transfer_weights", "rig.reduce_game_rig",
+        "snapshot.save", "snapshot.restore", "config.set", "job.cancel",
+        "mesh.bmesh_ops", "mesh.sculpt_strokes", "mesh.remesh", "mesh.boolean",
+        "mesh.decimate", "mesh.from_buffers", "mesh.evaluate",
+        "mocap.import_bvh", "mocap.import_smpl", "mocap.apply_bmot", "mocap.export_bmot",
+        "bake.physics", "bake.clear", "bake.maps", "bake.cycles", "bake.snow",
+        "snow.solve", "rigid.solve", "asset.load", "asset.import", "program.run",
+        "camera.fit",
+    ])
+    for i in 0..all.len() {
+        let s = all[i].clone()
+        assert s.mutating == st_contains(mutating.clone(), s.name)
+    }
+    // guide.md generated key signature shows images
+    provide { std.sys.Host } {
+        let md = st_read_guide()?
+        let g = guide_full(md, reg)
+        let ls = g.lines()
+        let found = false
+        for i in 0..ls.len() {
+            let l = ls[i].trim_start()
+            if l.starts_with("render.contact_sheet ") {
+                assert st_shows_param(l, "images")
+                found = true
+            }
+        }
+        assert found
+    }
+}

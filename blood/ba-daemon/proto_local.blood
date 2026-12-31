@@ -1,0 +1,2069 @@
+namespace ba_daemon
+
+// Pure-Blood replacement for the retired ba-host-bridge `ba_eng_proto` codecs:
+// all 15 PROTO_* operations and all 18 CTRL_* legacy control responses.
+// BKU1/BKU2 codecs delegate to ba_ui_rpc; legacy JSON/binary codecs keep the
+// exact wire layout and error text of crates/ba-host-bridge/src/engine_ops.rs
+// and server_support.rs.
+
+priv struct PlErr {
+    pub msg: str = ""
+}
+
+// --- exact Reader<'_> semantics from engine_ops.rs ---
+priv struct PlReader {
+    pub data: [u8]
+    pub pos: u64
+}
+
+priv fn pl_reader(data: [u8]) -> PlReader {
+    PlReader { data: data, pos: 0u64 }
+}
+
+priv fn PlReader.remaining(r: PlReader) -> u64 {
+    if r.pos >= r.data.len() { 0u64 } else { r.data.len() - r.pos }
+}
+
+priv fn PlReader.rest(r: PlReader) -> Vec<u8> {
+    if r.pos >= r.data.len() {
+        return Vec.new<u8>()
+    }
+    slice_to_vec(r.data[r.pos..r.data.len()])
+}
+
+priv fn PlReader.take(mut r: PlReader, n: u64) -> Vec<u8> fails { PlErr } {
+    let end = r.pos + n
+    if end > r.data.len() {
+        fail PlErr { msg: "truncated binary payload: need ${n} bytes at offset ${r.pos}, have ${r.data.len()}" }
+    }
+    let s = slice_to_vec(r.data[r.pos..end])
+    r.pos = end
+    s
+}
+
+priv fn PlReader.u8(mut r: PlReader) -> u8 fails { PlErr } {
+    let b = r.take(1u64)?
+    b[0]
+}
+
+priv fn PlReader.u16(mut r: PlReader) -> u16 fails { PlErr } {
+    let b = r.take(2u64)?
+    std.bytes.load_u16_le(b, 0u64)
+}
+
+priv fn PlReader.u32(mut r: PlReader) -> u32 fails { PlErr } {
+    let b = r.take(4u64)?
+    std.bytes.load_u32_le(b, 0u64)
+}
+
+priv fn PlReader.i32(mut r: PlReader) -> i32 fails { PlErr } {
+    let b = r.take(4u64)?
+    std.bytes.load_i32_le(b, 0u64)
+}
+
+priv fn PlReader.u64(mut r: PlReader) -> u64 fails { PlErr } {
+    let b = r.take(8u64)?
+    std.bytes.load_u64_le(b, 0u64)
+}
+
+priv fn PlReader.f64(mut r: PlReader) -> f64 fails { PlErr } {
+    let bits = r.u64()?
+    std.f64.from_bits(bits)
+}
+
+priv fn PlReader.lp(mut r: PlReader) -> Vec<u8> fails { PlErr } {
+    let n = r.u32()?.to_u64()
+    r.take(n)?
+}
+
+priv fn PlReader.lp_str(mut r: PlReader) -> str fails { PlErr } {
+    let bytes = r.lp()?
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => fail PlErr { msg: "invalid UTF-8" },
+    }
+}
+
+priv fn PlReader.bsl(mut r: PlReader) -> Vec<str> fails { PlErr } {
+    let count = r.u32()?.to_u64()
+    let out = Vec.with_capacity<str>(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(r.lp_str()?)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn PlReader.opt_id(mut r: PlReader) -> Option<str> fails { PlErr } {
+    let has = r.u8()? != 0u8
+    let s = r.lp_str()?
+    if has {
+        return .Some(move s)
+    }
+    .None
+}
+
+priv fn pl_decode_bsl(data: [u8]) -> Vec<str> fails { PlErr } {
+    if data.len() == 0u64 {
+        return Vec.new<str>()
+    }
+    let r = pl_reader(data)
+    r.bsl()?
+}
+
+// --- JSON / number / response helpers ---
+priv fn pl_to_json_bytes(v: std.json.Value) -> Vec<u8> {
+    std.bytes.of_str(ba_protocol.json_encode_sorted(v))
+}
+
+priv fn pl_json_parse(bytes: [u8]) -> Result<std.json.Value, str> {
+    try {
+        let v = std.json.Value.parse_bytes(bytes)?
+        .Ok(v)
+    } catch {
+        std.json.Bad { .. } => .Err("invalid JSON"),
+    }
+}
+
+priv fn pl_trim_lower(raw: str) -> str {
+    let t = raw.trim()
+    if std.text.is_ascii(t) {
+        return std.text.ascii_lower_str(t)
+    }
+    ""
+}
+
+priv fn pl_parse_bool(raw: str) -> bool {
+    let low = pl_trim_lower(raw)
+    low == "1" || low == "true" || low == "yes" || low == "on"
+}
+
+priv fn pl_parse_error_code(raw: str) -> ba_protocol.ErrorCode {
+    if raw == "AUTH_ERROR" { return ba_protocol.ErrorCode.AuthError }
+    if raw == "PARSE_ERROR" { return ba_protocol.ErrorCode.ParseError }
+    if raw == "UNKNOWN_COMMAND" { return ba_protocol.ErrorCode.UnknownCommand }
+    if raw == "VALIDATION_ERROR" { return ba_protocol.ErrorCode.ValidationError }
+    if raw == "NOT_FOUND" { return ba_protocol.ErrorCode.NotFound }
+    if raw == "INVALID_STATE" { return ba_protocol.ErrorCode.InvalidState }
+    if raw == "DRIVER_UNSAFE" { return ba_protocol.ErrorCode.DriverUnsafe }
+    if raw == "BLENDER_ERROR" { return ba_protocol.ErrorCode.BlenderError }
+    if raw == "JOB_CANCELLED" { return ba_protocol.ErrorCode.JobCancelled }
+    if raw == "SESSION_STOPPING" { return ba_protocol.ErrorCode.SessionStopping }
+    if raw == "SESSION_CAPACITY" { return ba_protocol.ErrorCode.SessionCapacity }
+    if raw == "TIMEOUT" { return ba_protocol.ErrorCode.Timeout }
+    if raw == "SCRIPT_ERROR" { return ba_protocol.ErrorCode.ScriptError }
+    ba_protocol.ErrorCode.InternalError
+}
+
+priv fn pl_round3(value: f64) -> f64 {
+    std.f64.round(value * 1000.0) / 1000.0
+}
+
+priv fn pl_round_digits(value: f64, scale: f64) -> f64 {
+    let rounded = std.f64.round(value * scale) / scale
+    if !std.f64.is_finite(rounded) {
+        return value
+    }
+    if rounded == 0.0 {
+        return 0.0
+    }
+    rounded
+}
+
+priv fn pl_f32_value(x: f32) -> std.json.Value {
+    // std.json encodes f32 with the shortest round-trip representation, like serde_json.
+    std.json.Value.Number { value: std.json.Number { text: std.json.encode(x) } }
+}
+
+priv fn pl_push_lp(mut out: Vec<u8>, data: [u8]) {
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+priv fn pl_push_str(mut out: Vec<u8>, s: str) {
+    pl_push_lp(mut out, std.bytes.of_str(s))
+}
+
+priv fn pl_resp_ok(build: str, id: Option<str>, move result: std.json.Value, ms: f64) -> Vec<u8> {
+    let resp = ba_protocol.Response.ok_val(id, move result, ms).with_build(build)
+    pl_to_json_bytes(ba_protocol.Response.to_json_value(resp))
+}
+
+priv fn pl_resp_err(build: str, id: Option<str>, move err: ba_protocol.CommandError, ms: f64) -> Vec<u8> {
+    let body = ba_protocol.CommandError.to_body(move err)
+    let resp = ba_protocol.Response.err_body(id, body, ms).with_build(build)
+    pl_to_json_bytes(ba_protocol.Response.to_json_value(resp))
+}
+
+priv fn pl_build_commit() -> str needs { ba_bridge.Bridge } {
+    let items = ba_bridge.decode_bsl(ba_bridge.rt_static_data(6u8))
+    if items.len() > 1u64 {
+        return items[1].clone()
+    }
+    ""
+}
+
+priv fn pl_build_info() -> Vec<str> needs { ba_bridge.Bridge } {
+    ba_bridge.decode_bsl(ba_bridge.rt_static_data(6u8))
+}
+
+priv fn pl_build_version(info: Vec<str>) -> str {
+    if info.len() > 0u64 {
+        return info[0].clone()
+    }
+    ""
+}
+
+priv fn pl_build_commit_from(info: Vec<str>) -> str {
+    if info.len() > 1u64 {
+        return info[1].clone()
+    }
+    ""
+}
+
+priv fn pl_build_commit_time(info: Vec<str>) -> str {
+    if info.len() > 3u64 {
+        return info[3].clone()
+    }
+    ""
+}
+
+priv fn pl_logical_list(root: str) -> Result<std.json.Value, str> needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+    ba_supervisor.logical_list(root)
+}
+
+// --- RT_ENGINE_SNAPSHOT (62) helpers ---
+priv fn pl_snapshot_call(sub: u8, rest: [u8]) -> Result<Vec<u8>, str> needs { ba_bridge.Bridge } {
+    let p = Vec.with_capacity<u8>(1u64 + rest.len())
+    p.push_byte(sub)
+    p.push_bytes(rest)
+    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_ENGINE_SNAPSHOT, p)
+    if rc != 0 {
+        let err = ba_bridge.take_err_str()
+        if err.is_empty() {
+            return .Err("RT_ENGINE_SNAPSHOT failed")
+        }
+        return .Err(move err)
+    }
+    .Ok(ba_bridge.take_out_bytes())
+}
+
+priv fn pl_snapshot1(cfg_blob: [u8]) -> Result<std.json.Value, str> needs { ba_bridge.Bridge } {
+    let p = Vec.with_capacity<u8>(4u64 + cfg_blob.len())
+    pl_push_lp(mut p, cfg_blob)
+    match pl_snapshot_call(1u8, p) {
+        .Ok(raw) => pl_json_parse(raw),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn pl_snapshot2() -> Result<std.json.Value, str> needs { ba_bridge.Bridge } {
+    let empty = Vec.new<u8>()
+    match pl_snapshot_call(2u8, empty) {
+        .Ok(raw) => pl_json_parse(raw),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn pl_snapshot3(cmd: str, params_bytes: [u8]) -> Result<(u8, Vec<u8>), str> needs { ba_bridge.Bridge } {
+    let cmd_b = std.bytes.of_str(cmd)
+    let p = Vec.with_capacity<u8>(8u64 + cmd_b.len() + params_bytes.len())
+    pl_push_lp(mut p, cmd_b)
+    pl_push_lp(mut p, params_bytes)
+    let raw = match pl_snapshot_call(3u8, p) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if raw.len() < 1u64 {
+        return .Err("empty RT_ENGINE_SNAPSHOT sub 3 reply")
+    }
+    let tag = raw[0]
+    let rest = if raw.len() > 1u64 { slice_to_vec(raw[1..raw.len()]) } else { Vec.new<u8>() }
+    .Ok((tag, move rest))
+}
+
+priv fn pl_snapshot4(gpu_enabled: bool) -> Result<std.json.Value, str> needs { ba_bridge.Bridge } {
+    let st = std.json.object()
+    st.push("gpu", std.json.Value.Bool { value: gpu_enabled })
+    let jb = pl_to_json_bytes(st.finish())
+    let p = Vec.with_capacity<u8>(4u64 + jb.len())
+    pl_push_lp(mut p, jb)
+    match pl_snapshot_call(4u8, p) {
+        .Ok(raw) => pl_json_parse(raw),
+        .Err(e) => .Err(e),
+    }
+}
+
+// --- BKU1/BKU2 delegation (ba_ui_rpc) ---
+pub fn proto_bku1_validate(payload: [u8]) -> Result<(i32, Vec<u8>), str> {
+    ba_ui_rpc.proto_bku1_validate(payload)
+}
+
+pub fn proto_bku1_decode_call(payload: [u8]) -> Result<(i32, Vec<u8>), str> {
+    ba_ui_rpc.proto_bku1_decode_call(payload)
+}
+
+pub fn proto_bku1_encode_err(payload: [u8]) -> Result<Vec<u8>, str> {
+    ba_ui_rpc.proto_bku1_encode_err(payload)
+}
+
+pub fn proto_bku1_encode_hb(payload: [u8]) -> Result<Vec<u8>, str> {
+    ba_ui_rpc.proto_bku1_encode_hb(payload)
+}
+
+pub fn proto_bku1_encode_sample(payload: [u8]) -> Result<Vec<u8>, str> {
+    ba_ui_rpc.proto_bku1_encode_sample(payload)
+}
+
+pub fn proto_bku2_decode_frame(payload: [u8]) -> Result<Vec<u8>, str> {
+    ba_ui_rpc.proto_bku2_decode_frame(payload)
+}
+
+pub fn proto_bku2_encode_frame(payload: [u8]) -> Result<Vec<u8>, str> needs { ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+    let sub: u32 = if payload.len() >= 4u64 { ba_bridge.read_u32_le(payload, 0u64) } else { 4294967295u32 }
+    let ext: Vec<u8> = if sub == 4u32 { ba_bridge.rt_static_data(8u8) } else { Vec.new<u8>() }
+    let is_unix = !ba_supervisor.sos_is_windows()
+    if sub == 5u32 {
+        let r = pl_reader(payload)
+        let parsed: Result<str, str> = try {
+            let _s = r.u32()?
+            let _stream_id = r.u32()?
+            let root = r.lp_str()?
+            .Ok(root)
+        } catch {
+            PlErr { msg } => .Err(msg),
+        }
+        match parsed {
+            .Ok(root) => {
+                match pl_logical_list(root) {
+                    .Ok(list) => return ba_ui_rpc.proto_bku2_encode_frame(payload, is_unix, ext, .Some(list)),
+                    .Err(e) => return .Err(e),
+                }
+            },
+            .Err(msg) => return .Err(msg),
+        }
+    }
+    let no_list: Option<std.json.Value> = .None
+    ba_ui_rpc.proto_bku2_encode_frame(payload, is_unix, ext, no_list)
+}
+
+pub fn proto_bku1_session_rpc(payload: [u8]) -> Result<Vec<u8>, str> needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+    let sub: u32 = if payload.len() >= 4u64 { ba_bridge.read_u32_le(payload, 0u64) } else { 4294967295u32 }
+    if sub == 0u32 {
+        let r = pl_reader(payload)
+        let parsed: Result<str, str> = try {
+            let _s = r.u32()?
+            let _id = r.u32()?
+            let root = r.lp_str()?
+            .Ok(root)
+        } catch {
+            PlErr { msg } => .Err(msg),
+        }
+        match parsed {
+            .Ok(root) => {
+                match pl_logical_list(root) {
+                    .Ok(list) => return ba_ui_rpc.proto_bku1_session_rpc(payload, .Some(list)),
+                    .Err(e) => return .Err(e),
+                }
+            },
+            .Err(msg) => return .Err(msg),
+        }
+    }
+    let no_list: Option<std.json.Value> = .None
+    ba_ui_rpc.proto_bku1_session_rpc(payload, no_list)
+}
+
+// --- PROTO 6: legacy Request decode ---
+pub fn proto_legacy_decode(payload: [u8]) -> Result<(i32, Vec<u8>), str> needs { ba_bridge.Bridge } {
+    let build = pl_build_commit()
+    match ba_protocol.Request.decode(payload) {
+        .Ok(req) => {
+            let params_bytes = pl_to_json_bytes(req.params.clone())
+            let out = Vec.with_capacity<u8>(32u64 + req.cmd.len() + params_bytes.len())
+            out.push_u32_le(req.protocol)
+            match req.id {
+                .Some(id) => {
+                    out.push_byte(1u8)
+                    pl_push_str(mut out, id)
+                },
+                .None => {
+                    out.push_byte(0u8)
+                    pl_push_lp(mut out, Vec.new<u8>())
+                },
+            }
+            match req.token {
+                .Some(tok) => {
+                    out.push_byte(1u8)
+                    pl_push_str(mut out, tok)
+                },
+                .None => {
+                    out.push_byte(0u8)
+                    pl_push_lp(mut out, Vec.new<u8>())
+                },
+            }
+            pl_push_str(mut out, req.cmd)
+            pl_push_lp(mut out, params_bytes)
+            .Ok((0i32, out))
+        },
+        .Err(e) => {
+            let err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.ParseError, "Invalid request: ${e}")
+            let no_id: Option<str> = .None
+            .Ok((1i32, pl_resp_err(build, no_id, err, 0.0)))
+        },
+    }
+}
+
+// --- admission helpers ---
+priv fn pl_has_key(v: std.json.Value, k: str) -> bool {
+    match ba_protocol.json_obj_get(v, k) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn pl_extract_job_options(params: std.json.Value) -> (bool, Option<str>, std.json.Value) {
+    if !params.is_object() {
+        let none: Option<str> = .None
+        return (false, none, params.clone())
+    }
+    let background = match ba_protocol.json_bool(params.clone(), "background") {
+        .Some(b) => b,
+        .None => false,
+    }
+    let name = ba_protocol.json_str(params.clone(), "job_name")
+    let cleaned = params.clone()
+    ba_protocol.json_obj_remove(mut cleaned, "background")
+    ba_protocol.json_obj_remove(mut cleaned, "job_name")
+    (background, name, cleaned)
+}
+
+priv fn pl_unknown_command(cmd: str) -> ba_protocol.CommandError {
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.UnknownCommand, "Unknown command '${cmd}'")
+    .with_hint("Run `ba commands` or `ba search <term>` to list available commands.")
+}
+
+priv fn pl_validate_job_params(cmd: str, params: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    match ba_spec.SpecRegistry.find_command(cmd) {
+        .None => .Ok(()),
+        .Some(spec) => match ba_spec.check(cmd, params, spec.params_schema) {
+            .Ok(()) => .Ok(()),
+            .Err(inv) => {
+                let err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.ValidationError, inv.message)
+                .with_hint(inv.hint)
+                .with_details(inv.details)
+                .Err(err)
+            },
+        },
+    }
+}
+
+priv fn pl_request_params(req: ba_protocol.Request) -> std.json.Value {
+    let params: std.json.Value = if req.params.is_null() {
+        ba_protocol.json_empty_obj()
+    } else {
+        req.params.clone()
+    }
+    match ba_spec.SpecRegistry.find_command(req.cmd) {
+        .Some(spec) => ba_spec.coerce_params(mut params, spec.params_schema)
+        .None => {},
+    }
+    params
+}
+
+priv fn pl_error_from_body(body: ba_protocol.ErrorBody) -> ba_protocol.CommandError {
+    let ec = ba_protocol.ErrorCode.parse(body.code) ?? ba_protocol.ErrorCode.InternalError
+    ba_protocol.CommandError {
+        code: ec
+        message: body.message.clone()
+        fix_hint: body.fix_hint.clone()
+        details: body.details.clone()
+    }
+}
+
+priv fn pl_request_clone(r: ba_protocol.Request) -> ba_protocol.Request {
+    ba_protocol.Request {
+        id: r.id.clone()
+        cmd: r.cmd.clone()
+        params: r.params.clone()
+        token: r.token.clone()
+        protocol: r.protocol
+        extensions: r.extensions.clone()
+    }
+}
+
+// server::admit: special commands via RT_ENGINE_SNAPSHOT sub 3 (validation + handler check),
+// then normal spec lookup, EEVEE rewrite, coercion, schema check and job-option stripping.
+priv fn pl_admit(req: ba_protocol.Request) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_bridge.Bridge } {
+    let params_json = if req.params.is_null() {
+        pl_to_json_bytes(ba_protocol.json_empty_obj())
+    } else {
+        pl_to_json_bytes(req.params.clone())
+    }
+    let snap = match pl_snapshot3(req.cmd, params_json) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, msg))
+        },
+    }
+    let tag = snap.0
+    let rest = snap.1
+    if tag == 1u8 {
+        let r = pl_reader(rest)
+        let parsed: Result<Vec<u8>, str> = try {
+            let bytes = r.lp()?
+            .Ok(bytes)
+        } catch {
+            PlErr { msg } => .Err(msg),
+        }
+        match parsed {
+            .Ok(bytes) => {
+                match pl_json_parse(bytes) {
+                    .Ok(v) => return .Ok(v),
+                    .Err(msg) => {
+                        return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, msg))
+                    },
+                }
+            },
+            .Err(msg) => {
+                return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, msg))
+            },
+        }
+    }
+    if tag == 2u8 {
+        let r = pl_reader(rest)
+        let parsed: Result<Vec<u8>, str> = try {
+            let bytes = r.lp()?
+            .Ok(bytes)
+        } catch {
+            PlErr { msg } => .Err(msg),
+        }
+        match parsed {
+            .Ok(bytes) => {
+                match pl_json_parse(bytes) {
+                    .Ok(v) => {
+                        match ba_protocol.error_body_from_value(v) {
+                            .Ok(body) => {
+                                let not_reg = "Handler not registered for '${req.cmd}'"
+                                if body.message == not_reg {
+                                    match ba_spec.SpecRegistry.find_command(req.cmd) {
+                                        .None => return .Err(pl_unknown_command(req.cmd)),
+                                        .Some(_) => {},
+                                    }
+                                }
+                                return .Err(pl_error_from_body(body))
+                            },
+                            .Err(msg) => {
+                                return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, msg))
+                            },
+                        }
+                    },
+                    .Err(msg) => {
+                        return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, msg))
+                    },
+                }
+            },
+            .Err(msg) => {
+                return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, msg))
+            },
+        }
+    }
+    // tag 0: not a special command; handler is registered.
+    let spec = match ba_spec.SpecRegistry.find_command(req.cmd) {
+        .None => return .Err(pl_unknown_command(req.cmd)),
+        .Some(s) => s,
+    }
+    let clean: std.json.Value = if req.params.is_null() {
+        ba_protocol.json_empty_obj()
+    } else {
+        req.params.clone()
+    }
+    if req.cmd == "render.frame" || req.cmd == "render.sequence" {
+        match ba_protocol.json_str(clean.clone(), "engine") {
+            .Some(eng) => {
+                if eng == "EEVEE" {
+                    ba_protocol.json_obj_set(mut clean, "engine", std.json.Value.Str { value: "BLENDER_EEVEE" })
+                }
+            },
+            .None => {},
+        }
+    }
+    ba_spec.coerce_params(mut clean, spec.params_schema)
+    match ba_spec.check(req.cmd, clean.clone(), spec.params_schema) {
+        .Ok(()) => {},
+        .Err(inv) => {
+            let err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.ValidationError, inv.message)
+            .with_hint(inv.hint)
+            .with_details(inv.details)
+            return .Err(err)
+        },
+    }
+    let (_bg, _name, cleaned) = pl_extract_job_options(clean)
+    .Ok(cleaned)
+}
+
+priv fn pl_pack_admit(
+    plane: u8,
+    is_async: u8,
+    is_probe: u8,
+    scene_replace: u8,
+    work_kind: u8,
+    job_kind: u8,
+    wait_ms: Option<u64>,
+    job_id: Option<str>,
+    cmd: str,
+    params_blob: [u8],
+    warnings: Vec<str>,
+    extra: Vec<str>,
+) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(64u64 + cmd.len() + params_blob.len())
+    out.push_byte(plane)
+    out.push_byte(is_async)
+    out.push_byte(is_probe)
+    out.push_byte(scene_replace)
+    out.push_byte(work_kind)
+    out.push_byte(job_kind)
+    match wait_ms {
+        .Some(ms) => {
+            out.push_byte(1u8)
+            out.push_u64_le(ms)
+        },
+        .None => {
+            out.push_byte(0u8)
+            out.push_u64_le(0u64)
+        },
+    }
+    match job_id {
+        .Some(id) => {
+            out.push_byte(1u8)
+            pl_push_str(mut out, id)
+        },
+        .None => {
+            out.push_byte(0u8)
+            pl_push_lp(mut out, Vec.new<u8>())
+        },
+    }
+    pl_push_str(mut out, cmd)
+    pl_push_lp(mut out, params_blob)
+    let wb = ba_bridge.encode_bsl(warnings)
+    pl_push_lp(mut out, wb)
+    let eb = ba_bridge.encode_bsl(extra)
+    pl_push_lp(mut out, eb)
+    out
+}
+
+priv fn pl_normalize_state(state: str) -> str {
+    let low = pl_trim_lower(state)
+    if low == "done" || low == "complete" || low == "completed" || low == "ok" || low == "success" || low == "succeeded" {
+        return "succeeded"
+    }
+    if low == "error" || low == "errored" || low == "failed" || low == "failure" {
+        return "failed"
+    }
+    low
+}
+
+priv fn pl_push_state(mut out: Vec<str>, raw: str) {
+    let state = pl_normalize_state(raw)
+    if state.len() == 0u64 || state == "all" || state == "any" {
+        return
+    }
+    let i: u64 = 0u64
+    while i < out.len() {
+        if out[i] == state {
+            return
+        }
+        i = i + 1u64
+    }
+    out.push(move state)
+}
+
+priv fn pl_state_filter(v: Option<std.json.Value>) -> Option<Vec<str>> {
+    let out = Vec.new<str>()
+    match v {
+        .None => {},
+        .Some(val) => {
+            match val {
+                .Str { value } => pl_push_state(mut out, value),
+                .List { items } => {
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        match items[i].as_str() {
+                            .Some(raw) => pl_push_state(mut out, raw),
+                            .None => {},
+                        }
+                        i = i + 1u64
+                    }
+                },
+                _ => {},
+            }
+        },
+    }
+    if out.len() == 0u64 {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn pl_job_id_param(params: std.json.Value) -> Result<str, ba_protocol.CommandError> {
+    let raw_opt: Option<str> = .None
+    match ba_protocol.json_obj_get(params.clone(), "job_id") {
+        .Some(v) => match v.as_str() { .Some(s) => raw_opt = .Some(s), .None => {} },
+        .None => match ba_protocol.json_obj_get(params, "id") {
+            .Some(v) => match v.as_str() { .Some(s) => raw_opt = .Some(s), .None => {} },
+            .None => {},
+        },
+    }
+    let raw = match raw_opt { .Some(s) => s, .None => "" }
+    let id = raw.trim()
+    if id.len() == 0u64 {
+        let err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.ValidationError, "params.job_id: missing required parameter")
+        .with_hint("Use the job_id returned when the background job was submitted (see job.list).")
+        return .Err(err)
+    }
+    .Ok(id.clone())
+}
+
+priv fn pl_wait_timeout_ms(params: std.json.Value) -> Option<u64> {
+    match ba_protocol.json_obj_get(params, "timeout_ms") {
+        .Some(v) => match v.as_f64() {
+            .Some(ms) => {
+                if !std.f64.is_finite(ms) {
+                    return .None
+                }
+                let clamped = std.f64.clamp(ms, 0.0, 86400000.0)
+                .Some(std.f64.round(clamped).to_u64())
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+// --- PROTO 7: legacy admission ---
+pub fn proto_legacy_admit(payload: [u8]) -> Result<(i32, Vec<u8>), str> needs { ba_bridge.Bridge } {
+    let build = pl_build_commit()
+    let req = match ba_protocol.Request.decode(payload) {
+        .Ok(r) => r,
+        .Err(e) => {
+            let err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.ParseError, "Invalid request: ${e}")
+            let no_id: Option<str> = .None
+            return .Ok((1i32, pl_resp_err(build, no_id, err, 0.0)))
+        },
+    }
+    let req_id = req.id.clone()
+    let warnings = Vec.new<str>()
+    let no_job: Option<str> = .None
+    let no_wait: Option<u64> = .None
+
+    if req.cmd == "session.park_clean" {
+        let target = ba_protocol.json_str(req.params.clone(), "target") ?? ""
+        let build_s = ba_protocol.json_str(req.params.clone(), "build") ?? ""
+        let pid_s = match ba_protocol.json_u64(req.params.clone(), "pid") {
+            .Some(n) => "${n}",
+            .None => "",
+        }
+        let sess_s = ba_protocol.json_str(req.params.clone(), "session") ?? ""
+        let extra = Vec.new<str>()
+        extra.push("route")
+        extra.push("park_clean")
+        extra.push("target")
+        extra.push(target)
+        extra.push("build")
+        extra.push(build_s)
+        extra.push("pid")
+        extra.push(pid_s)
+        extra.push("session")
+        extra.push(sess_s)
+        let params_bytes = pl_to_json_bytes(req.params.clone())
+        let out = pl_pack_admit(0u8, 0u8, 1u8, 0u8, 0u8, 0u8, no_wait, no_job, req.cmd, params_bytes, warnings, extra)
+        return .Ok((0i32, out))
+    }
+
+    if ba_protocol.method(req.cmd) {
+        let extra = Vec.new<str>()
+        extra.push("route")
+        extra.push("observe")
+        let params_bytes = pl_to_json_bytes(req.params.clone())
+        let had_session = pl_has_key(req.params.clone(), "session")
+        let qreq = pl_request_clone(req)
+        match ba_protocol.Query.parse(qreq, .Some("__local__")) {
+            .Ok((_peer, q)) => {
+                let qsess = ba_protocol.Query.session(q.clone())
+                if had_session {
+                    match qsess {
+                        .Some(s) => {
+                            extra.push("session")
+                            extra.push(s)
+                        },
+                        .None => {},
+                    }
+                } else {
+                    match qsess {
+                        .Some(_) => {
+                            extra.push("session")
+                            extra.push("")
+                            extra.push("session_omitted")
+                            extra.push("1")
+                        },
+                        .None => {},
+                    }
+                }
+                match q {
+                    .List => {
+                        extra.push("obs_kind")
+                        extra.push("4")
+                    },
+                    .Watch { session: _s, interval_ms, once } => {
+                        extra.push("obs_kind")
+                        extra.push("0")
+                        extra.push("interval_ms")
+                        if once {
+                            extra.push("0")
+                        } else {
+                            extra.push("${interval_ms}")
+                        }
+                    },
+                    .Preview { session: _s, samples } => {
+                        extra.push("obs_kind")
+                        extra.push("3")
+                        extra.push("samples")
+                        extra.push("${samples}")
+                    },
+                    .PlaybackPack { session: _s, frame_start, frame_end, include_skin } => {
+                        extra.push("obs_kind")
+                        extra.push("1")
+                        match frame_start {
+                            .Some(s) => {
+                                extra.push("frame_start")
+                                extra.push("${s}")
+                            },
+                            .None => {},
+                        }
+                        match frame_end {
+                            .Some(e2) => {
+                                extra.push("frame_end")
+                                extra.push("${e2}")
+                            },
+                            .None => {},
+                        }
+                        match include_skin {
+                            .Some(k) => {
+                                extra.push("include_skin")
+                                if k { extra.push("1") } else { extra.push("0") }
+                            },
+                            .None => {},
+                        }
+                    },
+                }
+            },
+            .Err(_e) => {},
+        }
+        let out = pl_pack_admit(0u8, 0u8, 1u8, 0u8, 0u8, 0u8, no_wait, no_job, req.cmd, params_bytes, warnings, extra)
+        return .Ok((0i32, out))
+    }
+
+    let (background, job_name, cleaned_params) = pl_extract_job_options(req.params.clone())
+    let coerced = pl_request_params(req)
+    let extra = Vec.new<str>()
+    match job_name {
+        .Some(name) => {
+            extra.push("job_name")
+            extra.push(name)
+        },
+        .None => {},
+    }
+    match req.extensions {
+        .Some(ext) => {
+            if ext.len() > 0u64 {
+                extra.push("extensions")
+                let ext_owned: str = ext.clone()
+                extra.push(ext_owned)
+            }
+        },
+        .None => {},
+    }
+
+    if req.cmd.starts_with("job.") {
+        match pl_validate_job_params(req.cmd, coerced.clone()) {
+            .Ok(()) => {},
+            .Err(err) => {
+                let out = pl_resp_err(build, req_id, err, 0.0)
+                return .Ok((1i32, out))
+            },
+        }
+        let wait_ms: Option<u64> = .None
+        let job_id_opt: Option<str> = .None
+        if req.cmd == "job.list" {
+            let states_opt: Option<Vec<str>> = match ba_protocol.json_obj_get(coerced.clone(), "state") {
+                .Some(v) => pl_state_filter(.Some(v)),
+                .None => .None,
+            }
+            match states_opt {
+                .Some(states) => {
+                    let si: u64 = 0u64
+                    while si < states.len() {
+                        extra.push("state")
+                        extra.push(states[si].clone())
+                        si = si + 1u64
+                    }
+                },
+                .None => {},
+            }
+            match ba_protocol.json_str(coerced.clone(), "cmd") {
+                .Some(c) => {
+                    if c.len() > 0u64 {
+                        extra.push("filter_cmd")
+                        extra.push(c)
+                    }
+                },
+                .None => {},
+            }
+            let lim_raw = match ba_protocol.json_u64(coerced.clone(), "limit") {
+                .Some(n) => if n > 1000u64 { 1000u64 } else { n },
+                .None => 50u64,
+            }
+            extra.push("limit")
+            extra.push("${lim_raw}")
+        } else if req.cmd == "job.status" || req.cmd == "job.cancel" || req.cmd == "job.wait" {
+            match pl_job_id_param(coerced.clone()) {
+                .Ok(id) => job_id_opt = .Some(id),
+                .Err(err) => {
+                    let out = pl_resp_err(build, req_id, err, 0.0)
+                    return .Ok((1i32, out))
+                },
+            }
+            if req.cmd == "job.wait" {
+                match pl_wait_timeout_ms(coerced.clone()) {
+                    .Some(ms) => wait_ms = .Some(ms),
+                    .None => {},
+                }
+                let stream = match ba_protocol.json_bool(coerced.clone(), "stream_progress") {
+                    .Some(b) => b,
+                    .None => false,
+                }
+                extra.push("stream")
+                if stream { extra.push("1") } else { extra.push("0") }
+            }
+        } else {
+            let err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.UnknownCommand, "Unknown job command '${req.cmd}'")
+            .with_hint("Available job commands: job.list, job.status, job.wait, job.cancel.")
+            let out = pl_resp_err(build, req_id, err, 0.0)
+            return .Ok((1i32, out))
+        }
+        let is_probe: u8 = if background { 0u8 } else { 1u8 }
+        let out = pl_pack_admit(0u8, 0u8, is_probe, 0u8, 0u8, 0u8, wait_ms, job_id_opt, req.cmd, pl_to_json_bytes(coerced), warnings, extra)
+        return .Ok((0i32, out))
+    }
+
+    let wants_gpu = match ba_protocol.json_bool(coerced.clone(), "init_gpu") {
+        .Some(b) => b,
+        .None => false,
+    }
+    let spec_plane_control = match ba_spec.SpecRegistry.find_command(req.cmd) {
+        .Some(spec) => match spec.plane { .Control => true, .Scene => false },
+        .None => false,
+    }
+    let is_ctrl = !background && (req.cmd == "session.status" || (spec_plane_control && !(req.cmd == "session.ping" && wants_gpu) && (req.cmd == "session.ping" || req.cmd == "session.shutdown" || req.cmd == "config.get")))
+    if is_ctrl {
+        if req.cmd != "session.status" {
+            match pl_validate_job_params(req.cmd, coerced.clone()) {
+                .Ok(()) => {},
+                .Err(err) => {
+                    let out = pl_resp_err(build, req_id, err, 0.0)
+                    return .Ok((1i32, out))
+                },
+            }
+        }
+        let out = pl_pack_admit(0u8, 0u8, 1u8, 0u8, 0u8, 0u8, no_wait, no_job, req.cmd, pl_to_json_bytes(coerced), warnings, extra)
+        return .Ok((0i32, out))
+    }
+
+    let scene_replace: u8 = if req.cmd == "session.open" || req.cmd == "session.reset" { 1u8 } else { 0u8 }
+    if background {
+        let job_kind: u8 = 0u8
+        let norm_params: Vec<u8> = Vec.new<u8>()
+        if req.cmd == "daemon.selftest" {
+            match pl_validate_job_params(req.cmd, coerced.clone()) {
+                .Ok(()) => {},
+                .Err(err) => {
+                    let out = pl_resp_err(build, req_id, err, 0.0)
+                    return .Ok((1i32, out))
+                },
+            }
+            let (_b, _n, selftest_params) = pl_extract_job_options(coerced.clone())
+            let steps = match ba_protocol.json_i64(selftest_params.clone(), "steps") {
+                .Some(n) => if n < 1i64 { 1i64 } else if n > 5000i64 { 5000i64 } else { n },
+                .None => 20i64,
+            }
+            extra.push("total_frames")
+            extra.push("${steps}")
+            job_kind = 1u8
+            norm_params = pl_to_json_bytes(selftest_params)
+        } else {
+            match pl_admit(pl_request_clone(req)) {
+                .Ok(admitted) => {
+                    norm_params = pl_to_json_bytes(admitted)
+                },
+                .Err(err) => {
+                    let out = pl_resp_err(build, req_id, err, 0.0)
+                    return .Ok((1i32, out))
+                },
+            }
+        }
+        let out = pl_pack_admit(1u8, 1u8, 0u8, scene_replace, 0u8, job_kind, no_wait, no_job, req.cmd, norm_params, warnings, extra)
+        return .Ok((0i32, out))
+    }
+
+    let work_kind: u8 = 0u8
+    let pack_params = cleaned_params.clone()
+    if req.cmd == "render.farm_preflight" {
+        let pf = cleaned_params.clone()
+        let rg = match ba_protocol.json_bool(pf.clone(), "_cloud_require_gpu") {
+            .Some(b) => b,
+            .None => false,
+        }
+        let co = match ba_protocol.json_bool(pf.clone(), "_cloud_only") {
+            .Some(b) => b,
+            .None => false,
+        }
+        ba_protocol.json_obj_remove(mut pf, "_cloud_require_gpu")
+        ba_protocol.json_obj_remove(mut pf, "_cloud_only")
+        ba_protocol.json_obj_remove(mut pf, "_cloud_target")
+        let check_req = ba_protocol.Request {
+            id: req.id.clone()
+            cmd: "render.sequence"
+            params: pf
+            token: req.token.clone()
+            protocol: req.protocol
+            extensions: req.extensions.clone()
+        }
+        match pl_admit(check_req) {
+            .Ok(_) => {},
+            .Err(err) => {
+                let out = pl_resp_err(build, req_id, err, 0.0)
+                return .Ok((1i32, out))
+            },
+        }
+        let pf_flags: u8 = (if rg { 1u8 } else { 0u8 }) | (if co { 2u8 } else { 0u8 })
+        extra.push("pf_flags")
+        extra.push("${pf_flags}")
+        work_kind = 4u8
+    } else {
+        match pl_admit(pl_request_clone(req)) {
+            .Ok(_) => {},
+            .Err(err) => {
+                let out = pl_resp_err(build, req_id, err, 0.0)
+                return .Ok((1i32, out))
+            },
+        }
+    }
+    let out = pl_pack_admit(1u8, 0u8, 0u8, scene_replace, work_kind, 0u8, no_wait, no_job, req.cmd, pl_to_json_bytes(pack_params), warnings, extra)
+    .Ok((0i32, out))
+}
+
+// --- PROTO 8: legacy error encode ---
+pub fn proto_legacy_encode_err(payload: [u8]) -> Result<Vec<u8>, str> needs { ba_bridge.Bridge } {
+    let build = pl_build_commit()
+    let parsed: Vec<str> = try {
+        let items = pl_decode_bsl(payload)?
+        items
+    } catch {
+        PlErr { msg } => return .Err(msg),
+    }
+    let items = parsed
+    let has_id = pl_parse_bool(pl_item(items.clone(), 0u64))
+    let id_opt: Option<str> = if has_id { .Some(pl_item(items.clone(), 1u64)) } else { .None }
+    let code_raw = if items.len() > 2u64 { items[2].clone() } else { "INTERNAL_ERROR" }
+    let code = pl_parse_error_code(code_raw)
+    let msg = pl_item(items.clone(), 3u64)
+    let hint = pl_item(items.clone(), 4u64)
+    let reason = pl_item(items.clone(), 5u64)
+    let retryable = pl_parse_bool(pl_item(items.clone(), 6u64))
+    let elapsed_bits = std.text.parse_u64(pl_item(items.clone(), 7u64)) ?? 0u64
+    let elapsed_ms = if items.len() > 7u64 { std.f64.from_bits(elapsed_bits) } else { 0.0 }
+    let err0 = ba_protocol.CommandError.new(code, msg)
+    let err1 = if hint.len() > 0u64 { err0.with_hint(hint) } else { err0 }
+    let err2 = if reason.len() > 0u64 || retryable {
+        let d = std.json.object()
+        if reason == "other_build" {
+            d.push("status", std.json.Value.from_i64(100i64))
+            d.push("entry_invoked", std.json.Value.Bool { value: false })
+            d.push("rolled_back", std.json.Value.Bool { value: true })
+        }
+        if reason.len() > 0u64 {
+            d.push("reason", std.json.Value.Str { value: reason.clone() })
+        }
+        if retryable {
+            d.push("retryable", std.json.Value.Bool { value: true })
+        }
+        err1.with_details(d.finish())
+    } else {
+        err1
+    }
+    .Ok(pl_resp_err(build, id_opt, err2, elapsed_ms))
+}
+
+priv fn pl_item(items: Vec<str>, idx: u64) -> str {
+    if idx < items.len() {
+        return items[idx].clone()
+    }
+    ""
+}
+
+// --- JobViewBin decoding / JSON views ---
+priv struct PlJobView {
+    pub id: str
+    pub name: str
+    pub cmd: str
+    pub kind: u8
+    pub state: u8
+    pub has_queue_pos: bool
+    pub queue_pos: u64
+    pub progress: f64
+    pub frames_done: i32
+    pub total_frames: i32
+    pub last_frame: i32
+    pub stage: str
+    pub cancel_requested: bool
+    pub session_id: str
+    pub created_ms: u64
+    pub started_ms: u64
+    pub finished_ms: u64
+    pub raw_params: Vec<u8>
+    pub raw_result: Vec<u8>
+    pub raw_error: Vec<u8>
+}
+
+priv fn pl_decode_job_view(mut r: PlReader) -> PlJobView fails { PlErr } {
+    let id = r.lp_str()?
+    let name = r.lp_str()?
+    let cmd = r.lp_str()?
+    let kind = r.u8()?
+    let state = r.u8()?
+    let has_queue_pos = r.u8()? != 0u8
+    let queue_pos = r.u64()?
+    let progress = r.f64()?
+    let frames_done = r.i32()?
+    let total_frames = r.i32()?
+    let last_frame = r.i32()?
+    let stage = r.lp_str()?
+    let cancel_requested = r.u8()? != 0u8
+    let session_id = r.lp_str()?
+    let created_ms = r.u64()?
+    let started_ms = r.u64()?
+    let finished_ms = r.u64()?
+    let raw_params = r.lp()?
+    let raw_result = r.lp()?
+    let raw_error = r.lp()?
+    PlJobView {
+        id: id
+        name: name
+        cmd: cmd
+        kind: kind
+        state: state
+        has_queue_pos: has_queue_pos
+        queue_pos: queue_pos
+        progress: progress
+        frames_done: frames_done
+        total_frames: total_frames
+        last_frame: last_frame
+        stage: stage
+        cancel_requested: cancel_requested
+        session_id: session_id
+        created_ms: created_ms
+        started_ms: started_ms
+        finished_ms: finished_ms
+        raw_params: raw_params
+        raw_result: raw_result
+        raw_error: raw_error
+    }
+}
+
+priv fn pl_job_state_str(state: u8) -> str {
+    if state == 0u8 { return "queued" }
+    if state == 1u8 { return "running" }
+    if state == 2u8 { return "succeeded" }
+    if state == 3u8 { return "failed" }
+    if state == 4u8 { return "cancelled" }
+    "failed"
+}
+
+priv fn pl_parse_error_blob(raw: [u8]) -> std.json.Value {
+    if raw.len() == 0u64 {
+        return .Null
+    }
+    match pl_json_parse(raw) {
+        .Ok(v) => return v,
+        .Err(_) => {},
+    }
+    let strict: Option<Vec<str>> = try {
+        let items = pl_decode_bsl(raw)?
+        .Some(items)
+    } catch {
+        PlErr { msg: _m } => .None,
+    }
+    match strict {
+        .Some(items) => {
+            if items.len() > 0u64 {
+                let code = pl_parse_error_code(items[0])
+                let msg = if items.len() > 1u64 { items[1].clone() } else { "" }
+                let err0 = ba_protocol.CommandError.new(code, msg)
+                let err1 = if items.len() > 2u64 && items[2].len() > 0u64 {
+                    err0.with_hint(items[2].clone())
+                } else {
+                    err0
+                }
+                let body = ba_protocol.CommandError.to_body(err1)
+                return ba_protocol.ErrorBody.to_json_value(body)
+            }
+        },
+        .None => {},
+    }
+    let msg = std.text.from_utf8_lossy(raw)
+    let err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.JobCancelled, msg)
+    ba_protocol.ErrorBody.to_json_value(ba_protocol.CommandError.to_body(err))
+}
+
+priv fn pl_job_view_to_json(v: PlJobView, detailed: bool) -> std.json.Value needs { ba_supervisor.SupOs, ba_bridge.Bridge } {
+    let now = ba_supervisor.sos_now_secs_f64()
+    let created_at = v.created_ms.to_f64() / 1000.0
+    let has_started = v.started_ms != 0u64
+    let has_finished = v.finished_ms != 0u64
+    let started_at = if has_started { v.started_ms.to_f64() / 1000.0 } else { 0.0 }
+    let finished_at = if has_finished { v.finished_ms.to_f64() / 1000.0 } else { 0.0 }
+    let duration_ms: f64 = 0.0
+    if has_started && has_finished {
+        let diff = finished_at - started_at
+        duration_ms = pl_round3(std.f64.max(diff, 0.0) * 1000.0)
+    } else if has_started {
+        let diff = now - started_at
+        duration_ms = pl_round3(std.f64.max(diff, 0.0) * 1000.0)
+    }
+    let queued_ms: f64 = 0.0
+    if has_started {
+        let diff = started_at - created_at
+        queued_ms = pl_round3(std.f64.max(diff, 0.0) * 1000.0)
+    } else {
+        let diff = now - created_at
+        queued_ms = pl_round3(std.f64.max(diff, 0.0) * 1000.0)
+    }
+    let name = if v.name.len() == 0u64 { v.cmd.clone() } else { v.name.clone() }
+    let o = std.json.object()
+    o.push("job_id", std.json.Value.Str { value: v.id.clone() })
+    o.push("name", std.json.Value.Str { value: name })
+    o.push("cmd", std.json.Value.Str { value: v.cmd.clone() })
+    o.push("kind", std.json.Value.Str { value: if v.kind == 1u8 { "selftest" } else { "command" } })
+    o.push("state", std.json.Value.Str { value: pl_job_state_str(v.state) })
+    if v.has_queue_pos {
+        o.push("queue_position", std.json.Value.from_u64(v.queue_pos))
+    } else {
+        o.push("queue_position", .Null)
+    }
+    o.push("progress", std.json.Value.from_f64(pl_round3(v.progress)))
+    o.push("frames_done", std.json.Value.from_i64(v.frames_done.to_i64()))
+    o.push("total_frames", std.json.Value.from_i64(v.total_frames.to_i64()))
+    o.push("frame", std.json.Value.from_i64(v.last_frame.to_i64()))
+    o.push("stage", std.json.Value.Str { value: v.stage.clone() })
+    o.push("cancel_requested", std.json.Value.Bool { value: v.cancel_requested })
+    o.push("session_id", std.json.Value.Str { value: v.session_id.clone() })
+    o.push("created_at", std.json.Value.from_f64(pl_round3(created_at)))
+    if has_started {
+        o.push("started_at", std.json.Value.from_f64(pl_round3(started_at)))
+    } else {
+        o.push("started_at", .Null)
+    }
+    if has_finished {
+        o.push("finished_at", std.json.Value.from_f64(pl_round3(finished_at)))
+    } else {
+        o.push("finished_at", .Null)
+    }
+    o.push("elapsed_ms", std.json.Value.from_f64(duration_ms))
+    o.push("queued_ms", std.json.Value.from_f64(queued_ms))
+    let view = o.finish()
+    if v.state == 1u8 && v.stage == "gpu_wait" {
+        match pl_snapshot2() {
+            .Ok(q) => {
+                if !q.is_null() {
+                    ba_protocol.json_obj_set(mut view, "gpu_queue", q)
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    if detailed {
+        let params: std.json.Value = if v.raw_params.len() == 0u64 {
+            ba_protocol.json_empty_obj()
+        } else {
+            match pl_json_parse(v.raw_params) { .Ok(x) => x, .Err(_) => ba_protocol.json_empty_obj() }
+        }
+        let result: std.json.Value = if v.raw_result.len() == 0u64 {
+            .Null
+        } else {
+            match pl_json_parse(v.raw_result) { .Ok(x) => x, .Err(_) => .Null }
+        }
+        let err_val = pl_parse_error_blob(v.raw_error)
+        ba_protocol.json_obj_set(mut view, "params", params)
+        ba_protocol.json_obj_set(mut view, "result", result)
+        ba_protocol.json_obj_set(mut view, "error", err_val)
+    }
+    view
+}
+
+priv fn pl_decode_job_list(mut r: PlReader) -> std.json.Value needs { ba_supervisor.SupOs, ba_bridge.Bridge } fails { PlErr } {
+    let matched = r.u64()?
+    let total = r.u64()?
+    let queued = r.u64()?
+    let running = r.u64()?
+    let count = r.u32()?.to_u64()
+    let jobs = ba_protocol.json_empty_arr()
+    let i: u64 = 0u64
+    while i < count {
+        let rec = pl_decode_job_view(mut r)?
+        let view = pl_job_view_to_json(rec, false)
+        ba_protocol.json_arr_push(mut jobs, view)
+        i = i + 1u64
+    }
+    let o = std.json.object()
+    o.push("jobs", jobs)
+    o.push("count", std.json.Value.from_u64(count))
+    o.push("matched", std.json.Value.from_u64(matched))
+    o.push("total", std.json.Value.from_u64(total))
+    o.push("queued", std.json.Value.from_u64(queued))
+    o.push("running", std.json.Value.from_u64(running))
+    o.push("backend", std.json.Value.Str { value: "ba-daemon" })
+    o.finish()
+}
+
+priv fn pl_job_wait_value(rec: PlJobView, timed_out: bool) -> std.json.Value needs { ba_supervisor.SupOs, ba_bridge.Bridge } {
+    let view = pl_job_view_to_json(rec, true)
+    ba_protocol.json_obj_set(mut view, "timed_out", std.json.Value.Bool { value: timed_out })
+    if timed_out {
+        ba_protocol.json_obj_set(mut view, "hint", std.json.Value.Str { value: "Job still running; call job.wait again (job.status only for a one-off peek)." })
+    }
+    view
+}
+
+priv fn pl_running_view(mut r: PlReader) -> std.json.Value fails { PlErr } {
+    let kind = r.u8()?
+    if kind == 0u8 {
+        return .Null
+    }
+    if kind == 1u8 {
+        let cmd = r.lp_str()?
+        let ms = r.u64()?
+        let o = std.json.object()
+        o.push("command", std.json.Value.Str { value: cmd })
+        o.push("ms", std.json.Value.from_u64(ms))
+        return o.finish()
+    }
+    if kind == 2u8 {
+        let cmd = r.lp_str()?
+        let job_id = r.lp_str()?
+        let stage = r.lp_str()?
+        let o = std.json.object()
+        o.push("command", std.json.Value.Str { value: cmd })
+        o.push("job_id", std.json.Value.Str { value: job_id })
+        o.push("stage", std.json.Value.Str { value: stage })
+        return o.finish()
+    }
+    fail PlErr { msg: "unknown running_kind ${kind}" }
+}
+
+// --- watch sample encoding for CTRL_WATCH_FRAME sub 2 (binary_id None) ---
+priv fn pl_encode_sample_raw(sample: [u8]) -> Result<Vec<u8>, str> {
+    let r = pl_reader(sample)
+    let parsed: Result<(u8, Vec<u8>, Vec<u8>), str> = try {
+        let kind = r.u8()?
+        let _rev = r.u64()?
+        let hdr_bytes = r.lp()?
+        let payload = r.lp()?
+        .Ok((kind, hdr_bytes, payload))
+    } catch {
+        PlErr { msg } => .Err(msg),
+    }
+    match parsed {
+        .Ok(t) => {
+            let kind = t.0
+            let hdr_bytes = t.1
+            let payload = t.2
+            if hdr_bytes.len() == 0u64 {
+                return .Ok(Vec.new<u8>())
+            }
+            let header = match pl_json_parse(hdr_bytes) {
+                .Ok(v) => v,
+                .Err(msg) => return .Err(msg),
+            }
+            let header = header
+            ba_protocol.json_obj_remove(mut header, "_bku1_cameras")
+            let header_bytes = pl_to_json_bytes(header)
+            let out = match ba_protocol.encode_frame_with_limit(header_bytes, ba_protocol.HEADER) {
+                .Ok(b) => b,
+                .Err(e) => return .Err(e),
+            }
+            if kind == 0u8 {
+                let pr = pl_reader(payload)
+                let body: Result<(), str> = try {
+                    let count = pr.u32()?.to_u64()
+                    let i: u64 = 0u64
+                    while i < count {
+                        let _hash = pr.take(32u64)?
+                        let mesh_bytes = pr.lp()?
+                        out.push_bytes(mesh_bytes)
+                        i = i + 1u64
+                    }
+                    .Ok(())
+                } catch {
+                    PlErr { msg } => .Err(msg),
+                }
+                match body {
+                    .Ok(()) => {},
+                    .Err(msg) => return .Err(msg),
+                }
+            } else {
+                out.push_bytes(payload)
+            }
+            .Ok(out)
+        },
+        .Err(msg) => .Err(msg),
+    }
+}
+
+priv fn pl_frame_json(val: std.json.Value) -> Result<Vec<u8>, str> {
+    let bytes = pl_to_json_bytes(val)
+    ba_protocol.encode_frame_with_limit(bytes, ba_protocol.HEADER)
+}
+
+priv fn pl_gpu_compact(state: std.json.Value, enabled: bool) -> std.json.Value {
+    match state {
+        .Object { keys, values } => {
+            let o = std.json.object()
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let k = keys[i].clone()
+                let keep = k == "enabled" || k == "backend" || k == "renderer" || k == "cycles_device" || k == "cycles_kernels" || k == "worker_pid" || (k == "reason" && !enabled)
+                if keep {
+                    o.push(k, values[i].clone())
+                }
+                i = i + 1u64
+            }
+            o.finish()
+        },
+        _ => state,
+    }
+}
+
+priv fn pl_saved_file_state(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if path.len() == 0u64 {
+        return .None
+    }
+    let st = try {
+        std.sys.Fs.stat(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if st.modified.ns < 0i64 {
+        return .None
+    }
+    let mtime_raw = st.modified.ns.to_f64() / 1000000000.0
+    let mtime = pl_round_digits(mtime_raw, 1000000.0)
+    let o = std.json.object()
+    o.push("size", std.json.Value.from_u64(st.len))
+    o.push("mtime", std.json.Value.from_f64(mtime))
+    .Some(o.finish())
+}
+
+// --- PROTO 9: CTRL encoders ---
+priv fn pl_encode_ctrl_inner(payload: [u8]) -> Result<Vec<u8>, str> needs { ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+    let r = pl_reader(payload)
+    let ctrl: u32 = try {
+        let c = r.u32()?
+        c
+    } catch {
+        PlErr { msg } => return .Err(msg),
+    }
+    if ctrl == ba_bridge.CTRL_KEEPALIVE {
+        return .Ok(std.bytes.of_str(ba_protocol.keepalive_json()))
+    }
+    if ctrl == ba_bridge.CTRL_PING {
+        let parsed = try {
+            let id = r.opt_id()?
+            let elapsed_ms = r.f64()?
+            let session_id = r.lp_str()?
+            let blender_version = r.lp_str()?
+            let uptime_ms = r.u64()?
+            let gpu = r.u8()? != 0u8
+            let stopping = r.u8()? != 0u8
+            let parking = r.u8()? != 0u8
+            let unclaimed = r.u8()? != 0u8
+            let lease_rem_ms = r.u64()?
+            let running = pl_running_view(mut r)?
+            (id, elapsed_ms, session_id, blender_version, uptime_ms, gpu, stopping, parking, unclaimed, lease_rem_ms, running)
+        } catch {
+            PlErr { msg } => return .Err(msg),
+        }
+        let info = pl_build_info()
+        let version = pl_build_version(info.clone())
+        let commit = pl_build_commit_from(info.clone())
+        let commit_time = pl_build_commit_time(info)
+        let extra = match pl_snapshot4(parsed.5) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let gpu_state_raw = ba_protocol.json_obj_get(extra.clone(), "gpu_state") ?? .Null
+        let gpu_state = pl_gpu_compact(gpu_state_raw, parsed.5)
+        let gpu_queue = match pl_snapshot2() {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let idle_seconds = ba_protocol.json_f64(extra.clone(), "idle_seconds") ?? 0.0
+        let lease_val: std.json.Value = if parsed.8 {
+            std.json.Value.from_f64(pl_round3(parsed.9.to_f64() / 1000.0))
+        } else {
+            .Null
+        }
+        let cp = std.json.object()
+        cp.push("format", std.json.Value.from_u64(1u64))
+        cp.push("version", std.json.Value.Str { value: version })
+        cp.push("commit_time", std.json.Value.Str { value: commit_time })
+        let o = std.json.object()
+        o.push("pong", std.json.Value.Bool { value: true })
+        o.push("pid", std.json.Value.from_u64(ba_supervisor.sos_getpid().to_u64()))
+        o.push("session_id", std.json.Value.Str { value: parsed.2.clone() })
+        o.push("blender_version", std.json.Value.Str { value: parsed.3.clone() })
+        o.push("uptime_s", std.json.Value.from_f64(pl_round3(parsed.4.to_f64() / 1000.0)))
+        o.push("idle_seconds", std.json.Value.from_f64(idle_seconds))
+        o.push("gpu", gpu_state)
+        o.push("gpu_queue", gpu_queue)
+        o.push("stopping", std.json.Value.Bool { value: parsed.6 })
+        o.push("parking", std.json.Value.Bool { value: parsed.7 })
+        o.push("running", parsed.10)
+        o.push("protocol", std.json.Value.from_u64(ba_protocol.PROTOCOL_VERSION.to_u64()))
+        o.push("clean_park", cp.finish())
+        o.push("unclaimed", std.json.Value.Bool { value: parsed.8 })
+        o.push("lease_expires_in_s", lease_val)
+        return .Ok(pl_resp_ok(commit, parsed.0, o.finish(), parsed.1))
+    }
+    if ctrl == ba_bridge.CTRL_SHUTDOWN {
+        let parsed = try {
+            let id = r.opt_id()?
+            let elapsed_ms = r.f64()?
+            let session_id = r.lp_str()?
+            (id, elapsed_ms, session_id)
+        } catch {
+            PlErr { msg } => return .Err(msg),
+        }
+        let commit = pl_build_commit()
+        let o = std.json.object()
+        o.push("bye", std.json.Value.Bool { value: true })
+        o.push("session_id", std.json.Value.Str { value: parsed.2.clone() })
+        o.push("pid", std.json.Value.from_u64(ba_supervisor.sos_getpid().to_u64()))
+        return .Ok(pl_resp_ok(commit, parsed.0, o.finish(), parsed.1))
+    }
+    if ctrl == ba_bridge.CTRL_CONFIG_GET {
+        let parsed = try {
+            let id = r.opt_id()?
+            let elapsed_ms = r.f64()?
+            let cfg_blob = r.lp()?
+            (id, elapsed_ms, cfg_blob)
+        } catch {
+            PlErr { msg } => return .Err(msg),
+        }
+        let commit = pl_build_commit()
+        let val = match pl_snapshot1(parsed.2) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(pl_resp_ok(commit, parsed.0, val, parsed.1))
+    }
+    if ctrl == ba_bridge.CTRL_SESSION_STATUS {
+        let parsed = try {
+            let id = r.opt_id()?
+            let elapsed_ms = r.f64()?
+            let uptime_ms = r.u64()?
+            let gpu = r.u8()? != 0u8
+            let status_blob = r.lp()?
+            let running = pl_running_view(mut r)?
+            (id, elapsed_ms, uptime_ms, gpu, status_blob, running)
+        } catch {
+            PlErr { msg } => return .Err(msg),
+        }
+        let commit = pl_build_commit()
+        let info = match pl_json_parse(parsed.4) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let extra = match pl_snapshot4(parsed.3) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        ba_protocol.json_obj_set(mut info, "uptime_s", std.json.Value.from_f64(pl_round3(parsed.2.to_f64() / 1000.0)))
+        let idle_seconds = ba_protocol.json_f64(extra.clone(), "idle_seconds") ?? 0.0
+        ba_protocol.json_obj_set(mut info, "idle_seconds", std.json.Value.from_f64(idle_seconds))
+        let gpu_state = ba_protocol.json_obj_get(extra.clone(), "gpu_state") ?? .Null
+        ba_protocol.json_obj_set(mut info, "gpu", gpu_state)
+        let cache_val = ba_protocol.json_obj_get(extra.clone(), "cache_fallback") ?? .Null
+        if !cache_val.is_null() {
+            let gs = ba_protocol.json_obj_get(info.clone(), "gpu") ?? ba_protocol.json_empty_obj()
+            ba_protocol.json_obj_set(mut gs, "cache_fallback", cache_val)
+            ba_protocol.json_obj_set(mut info, "gpu", gs)
+        }
+        match ba_protocol.json_obj_get(extra.clone(), "runtime_fs") {
+            .Some(v) => {
+                if v.is_str() {
+                    ba_protocol.json_obj_set(mut info, "runtime_fs", v)
+                }
+            },
+            .None => {},
+        }
+        match ba_protocol.json_obj_get(info.clone(), "filepath") {
+            .Some(fv) => {
+                match fv.as_str() {
+                    .Some(path) => {
+                        match pl_saved_file_state(path) {
+                            .Some(file) => ba_protocol.json_obj_set(mut info, "file", file),
+                            .None => ba_protocol.json_obj_remove(mut info, "file"),
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        if !parsed.5.is_null() {
+            ba_protocol.json_obj_set(mut info, "running", parsed.5)
+        }
+        return .Ok(pl_resp_ok(commit, parsed.0, info, parsed.1))
+    }
+    if ctrl == ba_bridge.CTRL_JOB_SUBMITTED {
+        let parsed = try {
+            let id = r.opt_id()?
+            let elapsed_ms = r.f64()?
+            let job_id = r.lp_str()?
+            let cmd = r.lp_str()?
+            let state = r.lp_str()?
+            let session_id = r.lp_str()?
+            (id, elapsed_ms, job_id, cmd, state, session_id)
+        } catch {
+            PlErr { msg } => return .Err(msg),
+        }
+        let commit = pl_build_commit()
+        let job_id = parsed.2
+        let session_id = parsed.5
+        let o = std.json.object()
+        o.push("accepted", std.json.Value.Bool { value: true })
+        o.push("background", std.json.Value.Bool { value: true })
+        o.push("job_id", std.json.Value.Str { value: job_id.clone() })
+        o.push("cmd", std.json.Value.Str { value: parsed.3.clone() })
+        o.push("state", std.json.Value.Str { value: parsed.4.clone() })
+        o.push("session", std.json.Value.Str { value: session_id.clone() })
+        o.push("hint", std.json.Value.Str { value: "Call job.wait {\"job_id\": \"${job_id}\"} when you need the result (stream_progress: true adds per-frame ProgressEvent frames); job.status only for a one-off peek. Jobs run on this session's actor: its later scene commands wait until the job is done (job.*, session.ping and config.get still answer), so do other scene work in another session meanwhile; job calls for this job go to this session." })
+        o.push("cli", std.json.Value.Str { value: "ba --session <other> <command> works in another session meanwhile; ba --session ${session_id} job.wait --job_id ${job_id} waits for this job." })
+        return .Ok(pl_resp_ok(commit, parsed.0, o.finish(), parsed.1))
+    }
+    if ctrl == ba_bridge.CTRL_JOB_LIST {
+        let parsed = try {
+            let id = r.opt_id()?
+            let elapsed_ms = r.f64()?
+            (id, elapsed_ms)
+        } catch {
+            PlErr { msg } => return .Err(msg),
+        }
+        let commit = pl_build_commit()
+        let val: std.json.Value = try {
+            let v = pl_decode_job_list(mut r)?
+            v
+        } catch {
+            PlErr { msg } => return .Err(msg),
+        }
+        return .Ok(pl_resp_ok(commit, parsed.0, val, parsed.1))
+    }
+    if ctrl == ba_bridge.CTRL_JOB_STATUS {
+        let parsed = try {
+            let id = r.opt_id()?
+            let elapsed_ms = r.f64()?
+            (id, elapsed_ms)
+        } catch {
+            PlErr { msg } => return .Err(msg),
+        }
+        let commit = pl_build_commit()
+        let rec: PlJobView = try {
+            let v = pl_decode_job_view(mut r)?
+            v
+        } catch {
+            PlErr { msg } => return .Err(msg),
+        }
+        let val = pl_job_view_to_json(rec, true)
+        return .Ok(pl_resp_ok(commit, parsed.0, val, parsed.1))
+    }
+    if ctrl == ba_bridge.CTRL_JOB_CANCEL {
+        let parsed = try {
+            let id = r.opt_id()?
+            let elapsed_ms = r.f64()?
+            let job_id = r.lp_str()?
+            let cancelled = r.u8()? != 0u8
+            let state = r.lp_str()?
+            (id, elapsed_ms, job_id, cancelled, state)
+        } catch {
+            PlErr { msg } => return .Err(msg),
+        }
+        let commit = pl_build_commit()
+        let o = std.json.object()
+        o.push("job_id", std.json.Value.Str { value: parsed.2.clone() })
+        o.push("cancelled", std.json.Value.Bool { value: parsed.3 })
+        o.push("state", std.json.Value.Str { value: parsed.4.clone() })
+        return .Ok(pl_resp_ok(commit, parsed.0, o.finish(), parsed.1))
+    }
+    if ctrl == ba_bridge.CTRL_JOB_WAIT_EVENT {
+        let parsed: (Vec<u8>, str, i32, i32, i32, f64, str) = try {
+            let raw = r.lp()?
+            if raw.len() > 0u64 {
+                (raw, "", 0i32, 0i32, 0i32, 0.0, "")
+            } else {
+                let job_id = r.lp_str()?
+                let frame = r.i32()?
+                let frames_done = r.i32()?
+                let total_frames = r.i32()?
+                let progress = r.f64()?
+                let stage = r.lp_str()?
+                (Vec.new<u8>(), job_id, frame, frames_done, total_frames, progress, stage)
+            }
+        } catch {
+            PlErr { msg } => return .Err(msg),
+        }
+        if parsed.0.len() > 0u64 {
+            return .Ok(parsed.0)
+        }
+        let progress32: f32 = std.f64.to_f32(parsed.5)
+        let o = std.json.object()
+        o.push("job_id", std.json.Value.Str { value: parsed.1.clone() })
+        o.push("frame", std.json.Value.from_i64(parsed.2.to_i64()))
+        o.push("frames_done", std.json.Value.from_i64(parsed.3.to_i64()))
+        o.push("total_frames", std.json.Value.from_i64(parsed.4.to_i64()))
+        o.push("progress", pl_f32_value(progress32))
+        o.push("stage", std.json.Value.Str { value: parsed.6.clone() })
+        return .Ok(pl_to_json_bytes(o.finish()))
+    }
+    if ctrl == ba_bridge.CTRL_JOB_WAIT_DONE {
+        let parsed = try {
+            let id = r.opt_id()?
+            let elapsed_ms = r.f64()?
+            let timed_out = r.u8()? != 0u8
+            let rec = pl_decode_job_view(mut r)?
+            (id, elapsed_ms, timed_out, rec)
+        } catch {
+            PlErr { msg } => return .Err(msg),
+        }
+        let commit = pl_build_commit()
+        let val = pl_job_wait_value(parsed.3, parsed.2)
+        return .Ok(pl_resp_ok(commit, parsed.0, val, parsed.1))
+    }
+    if ctrl == ba_bridge.CTRL_UPGRADE {
+        let parsed = try {
+            let id = r.opt_id()?
+            let elapsed_ms = r.f64()?
+            let parked = r.u8()? != 0u8
+            (id, elapsed_ms, parked)
+        } catch {
+            PlErr { msg } => return .Err(msg),
+        }
+        let commit = pl_build_commit()
+        let o = std.json.object()
+        o.push("parked", std.json.Value.Bool { value: parsed.2 })
+        return .Ok(pl_resp_ok(commit, parsed.0, o.finish(), parsed.1))
+    }
+    if ctrl == ba_bridge.CTRL_SESSION_BUSY {
+        let parsed = try {
+            let id = r.opt_id()?
+            let elapsed_ms = r.f64()?
+            let replacing_scene = r.u8()? != 0u8
+            let session_id = r.lp_str()?
+            let cmd = r.lp_str()?
+            let queued2 = if replacing_scene { 0u64 } else { r.u64()? }
+            let running2 = if replacing_scene { 0u64 } else { r.u64()? }
+            let job_id_s = if replacing_scene { "" } else { r.lp_str()? }
+            let job_state = if replacing_scene { "" } else { r.lp_str()? }
+            (id, elapsed_ms, replacing_scene, session_id, cmd, queued2, running2, job_id_s, job_state)
+        } catch {
+            PlErr { msg } => return .Err(msg),
+        }
+        let commit = pl_build_commit()
+        let cmd_err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, "")
+        if parsed.2 {
+            let msg = "session '${parsed.3}' has a scene-replacing session.open/session.reset queued ahead; '${parsed.4}' was not queued."
+            let d = std.json.object()
+            d.push("reason", std.json.Value.Str { value: "SESSION_BUSY" })
+            d.push("session", std.json.Value.Str { value: parsed.3.clone() })
+            d.push("command", std.json.Value.Str { value: parsed.4.clone() })
+            d.push("replacing_scene", std.json.Value.Bool { value: true })
+            cmd_err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, msg)
+            .with_hint("Retry the submission once that scene replacement has finished: commands without background are ordered after it automatically.")
+            .with_details(d.finish())
+        } else {
+            let queued2 = parsed.5
+            let running2 = parsed.6
+            let job_id_s = parsed.7
+            let job_state = parsed.8
+            let state = if job_state.len() == 0u64 { "queued" } else { job_state.clone() }
+            let work = if running2 == 0u64 {
+                "${queued2} job(s) are queued"
+            } else if queued2 == 0u64 {
+                "${running2} job(s) are running"
+            } else {
+                "${running2} job(s) are running and ${queued2} queued"
+            }
+            let work2 = if job_id_s.len() > 0u64 {
+                "${work}, including ${job_id_s}"
+            } else {
+                work
+            }
+            let msg = "session '${parsed.3}' is busy: ${work2}; '${parsed.4}' did not run, so the job's scene is intact."
+            let d = std.json.object()
+            d.push("reason", std.json.Value.Str { value: "SESSION_BUSY" })
+            d.push("session", std.json.Value.Str { value: parsed.3.clone() })
+            d.push("command", std.json.Value.Str { value: parsed.4.clone() })
+            if job_id_s.len() > 0u64 {
+                d.push("job_id", std.json.Value.Str { value: job_id_s.clone() })
+            } else {
+                d.push("job_id", .Null)
+            }
+            d.push("job_state", std.json.Value.Str { value: state })
+            d.push("queued_jobs", std.json.Value.from_u64(queued2))
+            d.push("running_jobs", std.json.Value.from_u64(running2))
+            cmd_err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, msg)
+            .with_hint("Wait for the job (job.wait), or stop it (job.cancel), then repeat '${parsed.4}' (without background).")
+            .with_details(d.finish())
+        }
+        return .Ok(pl_resp_err(commit, parsed.0, cmd_err, parsed.1))
+    }
+    if ctrl == ba_bridge.CTRL_PARKING_ERR {
+        let parsed = try {
+            let id = r.opt_id()?
+            let elapsed_ms = r.f64()?
+            let session_id = r.lp_str()?
+            (id, elapsed_ms, session_id)
+        } catch {
+            PlErr { msg } => return .Err(msg),
+        }
+        let commit = pl_build_commit()
+        let d = std.json.object()
+        d.push("reason", std.json.Value.Str { value: "PARKING" })
+        d.push("retryable", std.json.Value.Bool { value: true })
+        d.push("session", std.json.Value.Str { value: parsed.2.clone() })
+        let err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, "session '${parsed.2}' is parking (saving its checkpoint); this request did not run")
+        .with_hint("Nothing ran and repeating is safe: send the same request again. A supervisor restores a parked session before the retry runs; if the park failed, this session answers it.")
+        .with_details(d.finish())
+        return .Ok(pl_resp_err(commit, parsed.0, err, parsed.1))
+    }
+    if ctrl == ba_bridge.CTRL_PROTOCOL_ERR {
+        let parsed = try {
+            let id = r.opt_id()?
+            let client_proto = r.u32()?
+            (id, client_proto)
+        } catch {
+            PlErr { msg } => return .Err(msg),
+        }
+        let commit = pl_build_commit()
+        let theirs = if parsed.1 == 0u32 { "none (a client from before protocol versions, ba 0.4.0 or older)" } else { "${parsed.1}" }
+        let restart = if parsed.1 > ba_protocol.PROTOCOL_VERSION {
+            "The daemon is the older one: restart the session (ba daemon restart --session NAME)."
+        } else {
+            "Restart your ba CLI / MCP server so it runs the same ba as this daemon."
+        }
+        let msg = "ba protocol mismatch: this daemon (build ${commit}) speaks protocol ${ba_protocol.PROTOCOL_VERSION}, the request carried protocol ${theirs}; the command did not run. ${restart}"
+        let d = std.json.object()
+        d.push("daemon_build", std.json.Value.Str { value: commit.clone() })
+        d.push("daemon_protocol", std.json.Value.from_u64(ba_protocol.PROTOCOL_VERSION.to_u64()))
+        d.push("client_protocol", std.json.Value.from_u64(parsed.1.to_u64()))
+        let err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, msg)
+        .with_hint(restart)
+        .with_details(d.finish())
+        return .Ok(pl_resp_err(commit, parsed.0, err, 0.0))
+    }
+    if ctrl == ba_bridge.CTRL_STOPPING_ERR {
+        let parsed = try {
+            let id = r.opt_id()?
+            let elapsed_ms = r.f64()?
+            (id, elapsed_ms)
+        } catch {
+            PlErr { msg } => return .Err(msg),
+        }
+        let commit = pl_build_commit()
+        let err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.SessionStopping, "the session's daemon is shutting down; the command did not run")
+        return .Ok(pl_resp_err(commit, parsed.0, err, parsed.1))
+    }
+    if ctrl == ba_bridge.CTRL_AUTH_ERR {
+        let parsed = try {
+            let id = r.opt_id()?
+            let elapsed_ms = r.f64()?
+            (id, elapsed_ms)
+        } catch {
+            PlErr { msg } => return .Err(msg),
+        }
+        let commit = pl_build_commit()
+        let err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.AuthError, "Invalid or missing session token")
+        .with_hint("Pass the token the daemon was started with (--token or BAKU_TOKEN).")
+        return .Ok(pl_resp_err(commit, parsed.0, err, parsed.1))
+    }
+    if ctrl == ba_bridge.CTRL_WATCH_FRAME {
+        let sub = try { r.u8()? } catch { PlErr { msg } => return .Err(msg) }
+        if sub == 0u8 {
+            let o = std.json.object()
+            o.push("idle", std.json.Value.Bool { value: true })
+            return pl_frame_json(o.finish())
+        }
+        if sub == 1u8 {
+            let msg = try { r.lp_str()? } catch { PlErr { msg } => return .Err(msg) }
+            let o = std.json.object()
+            o.push("error", std.json.Value.Str { value: msg })
+            return pl_frame_json(o.finish())
+        }
+        if sub == 2u8 {
+            let sample = try { r.lp()? } catch { PlErr { msg } => return .Err(msg) }
+            return pl_encode_sample_raw(sample)
+        }
+        if sub == 3u8 {
+            let root = try { r.lp_str()? } catch { PlErr { msg } => return .Err(msg) }
+            let val = match pl_logical_list(root) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            return pl_frame_json(val)
+        }
+        return .Err("unknown CTRL_WATCH_FRAME sub ${sub}")
+    }
+    .Err("unknown CTRL kind ${ctrl}")
+}
+
+pub fn proto_legacy_encode_ctrl(payload: [u8]) -> Result<Vec<u8>, str> needs { ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+    pl_encode_ctrl_inner(payload)
+}
+
+pub fn proto_encode_ctrl(ctrl_kind: u32, fields: [u8]) -> Result<Vec<u8>, str> needs { ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+    let w = BinWriter.with_capacity(4u64 + fields.len())
+    w.write_u32(ctrl_kind)
+    w.write_bytes(fields)
+    proto_legacy_encode_ctrl(BinWriter.into_vec(move w))
+}
+
+// --- PROTO 10: legacy job param validation ---
+pub fn proto_legacy_validate_job(payload: [u8]) -> Result<(i32, Vec<u8>), str> {
+    let r = pl_reader(payload)
+    let parsed: (str, Vec<u8>) = try {
+        let items = r.bsl()?
+        let cmd = if items.len() > 0u64 { items[0].clone() } else { "" }
+        let raw_params = r.rest()
+        (cmd, raw_params)
+    } catch {
+        PlErr { msg } => return .Err(msg),
+    }
+    let cmd = parsed.0
+    let raw_params = parsed.1
+    let params: std.json.Value = if raw_params.len() == 0u64 {
+        ba_protocol.json_empty_obj()
+    } else {
+        match pl_json_parse(raw_params) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+    }
+    match pl_validate_job_params(cmd, params) {
+        .Ok(()) => .Ok((0i32, Vec.new<u8>())),
+        .Err(e) => {
+            let b = ba_protocol.CommandError.to_body(e)
+            let hint = match b.fix_hint { .Some(h) => h, .None => "" }
+            let items = Vec.new<str>()
+            items.push(b.code.clone())
+            items.push(b.message.clone())
+            items.push(move hint)
+            .Ok((1i32, ba_bridge.encode_bsl(items)))
+        },
+    }
+}
+
+// --- PROTO 11: patch wake reply ---
+pub fn proto_legacy_patch_wake(payload: [u8]) -> Result<(i32, Vec<u8>), str> {
+    let r = pl_reader(payload)
+    let parsed: (u32, str, Vec<u8>) = try {
+        let flags = r.u32()?
+        let session_id = if (flags & 4u32) != 0u32 { r.lp_str()? } else { "" }
+        let raw_resp = r.rest()
+        (flags, session_id, raw_resp)
+    } catch {
+        PlErr { msg } => return .Err(msg),
+    }
+    let flags = parsed.0
+    let session_id = parsed.1
+    let raw_resp = parsed.2
+    if (flags & 1u32) == 0u32 {
+        return .Ok((0i32, raw_resp))
+    }
+    let resp = match ba_protocol.Response.decode(raw_resp) {
+        .Ok(x) => x,
+        .Err(e) => return .Err(e),
+    }
+    match resp.result.clone() {
+        .Some(res_val) => {
+            if !res_val.is_object() {
+                return .Ok((1i32, raw_resp))
+            }
+            let sid = if session_id.len() > 0u64 {
+                session_id
+            } else {
+                match ba_protocol.json_str(res_val.clone(), "session_id") {
+                    .Some(s) => s,
+                    .None => match ba_protocol.json_str(res_val.clone(), "session") {
+                        .Some(s2) => s2,
+                        .None => "default",
+                    },
+                }
+            }
+            let obj = res_val.clone()
+            ba_protocol.json_obj_set(mut obj, "_recovered", std.json.Value.Bool { value: true })
+            let rec = std.json.object()
+            rec.push("session_id", std.json.Value.Str { value: sid })
+            rec.push("cause", std.json.Value.Str { value: "gpu_downgrade" })
+            rec.push("warning", std.json.Value.Str { value: "This scene was parked on a GPU worker and resumed on CPU. Cycles will use the CPU; GPU-only commands are unavailable." })
+            ba_protocol.json_obj_set(mut obj, "_recovery", rec.finish())
+            let new_resp = ba_protocol.Response {
+                id: resp.id.clone()
+                ok: resp.ok
+                ms: resp.ms
+                result: .Some(obj)
+                error: resp.error.clone()
+                build: resp.build.clone()
+            }
+            .Ok((0i32, pl_to_json_bytes(ba_protocol.Response.to_json_value(new_resp))))
+        },
+        .None => .Ok((1i32, raw_resp)),
+    }
+}
+
+// --- PROTO 12: extract program.run plugin ---
+pub fn proto_legacy_extract_prog(payload: [u8]) -> Result<(i32, Vec<u8>), str> {
+    let req = match ba_protocol.Request.decode(payload) {
+        .Ok(r) => r,
+        .Err(_) => return .Ok((1i32, Vec.new<u8>())),
+    }
+    if req.cmd != "program.run" {
+        return .Ok((1i32, Vec.new<u8>()))
+    }
+    if pl_has_key(req.params.clone(), "code") || pl_has_key(req.params.clone(), "path") {
+        return .Ok((1i32, Vec.new<u8>()))
+    }
+    let plugin = match ba_protocol.json_str(req.params.clone(), "plugin") {
+        .Some(s) => s,
+        .None => return .Ok((1i32, Vec.new<u8>())),
+    }
+    if plugin.trim().len() == 0u64 {
+        return .Ok((1i32, Vec.new<u8>()))
+    }
+    let out = Vec.with_capacity<u8>(16u64 + plugin.len())
+    pl_push_str(mut out, plugin)
+    let items = Vec.new<str>()
+    let empty_bsl = ba_bridge.encode_bsl(items)
+    pl_push_lp(mut out, empty_bsl.clone())
+    pl_push_lp(mut out, empty_bsl)
+    .Ok((0i32, out))
+}

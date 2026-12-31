@@ -6,7 +6,7 @@ use super::remesh::shared::{
 };
 use crate::native_core_ops::support::i64_param;
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde_json::Value;
 
 const CMD: &str = "mesh.decimate";
@@ -129,7 +129,7 @@ mod tests {
     use crate::native_core_ops::testkit::Harness;
     use ba_core::dom::Kind;
     use ba_core::dom::mesh::MeshGeometry;
-    use ba_protocol::ErrorCode;
+    use ba_core::engine_abi::ErrorCode;
     use serde_json::{Value, json};
     use std::f64::consts::PI;
 

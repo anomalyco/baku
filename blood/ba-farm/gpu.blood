@@ -1,7 +1,7 @@
 namespace ba_farm
 
 // GPU probing, cohort identity, device admission policy and slot handles over
-// the stateless host-bridge opcodes RT_GPU_PROBE (43) and RT_GPU_SLOT_OP (47).
+// the stateless host-bridge RT_GPU_PROBE (43) opcode and pure-Blood supervisor slot admission.
 
 @derive(Copy, Eq) pub struct GpuCohort { pub abi: Hash32, pub profile: Hash32,
     pub device: Device, pub known_release: bool }
@@ -29,20 +29,9 @@ pub struct GpuProbeInfo {
 }
 pub struct GpuPolicy { pub device: Option<str>, pub mixed: Option<bool> }
 
-priv const gpu_OP_PROBE: u32 = 43u32
-priv const gpu_OP_SLOT: u32 = 47u32
 priv const gpu_GP_DEVICES: u8 = 1u8
 priv const gpu_GP_COHORT: u8 = 2u8
 priv const gpu_GP_INFO: u8 = 3u8
-priv const gpu_GS_OPEN: u8 = 1u8
-priv const gpu_GS_CLOSE: u8 = 2u8
-priv const gpu_GS_BUSY: u8 = 3u8
-priv const gpu_GS_PRESSURE: u8 = 4u8
-priv const gpu_GS_ACQUIRE: u8 = 5u8
-priv const gpu_GS_RELEASE: u8 = 6u8
-priv const gpu_GS_SLOT_INFO: u8 = 7u8
-priv const gpu_GS_LOCAL_PRIORITY: u8 = 8u8
-priv const gpu_GS_PREFIX: u8 = 9u8
 
 priv fn gpu_bridge_err(what: str, rc: i32) -> FarmError needs { ba_bridge.Bridge } {
     let msg = ba_bridge.take_err_str()
@@ -90,7 +79,7 @@ priv fn gpu_payload_cfg_bool(sub: u8, cfg: u64, gpu: bool) -> Vec<u8> {
 
 pub fn gpu_probe_devices() -> Vec<Device> needs { ba_bridge.Bridge } fails { FarmError } {
     let payload = gpu_payload_sub(gpu_GP_DEVICES)
-    let out = gpu_rt_call(gpu_OP_PROBE, payload, "probe farm GPU devices")?
+    let out = gpu_rt_call(ba_bridge.RT_GPU_PROBE, payload, "probe farm GPU devices")?
     if out.len() < 1u64 {
         fail gpu_perr("GPU device probe reply is empty")
     }
@@ -172,7 +161,7 @@ priv fn gpu_parse_probe_info(out: [u8]) -> GpuProbeInfo fails { CodecError } {
 
 pub fn gpu_probe_info() -> GpuProbeInfo needs { ba_bridge.Bridge } fails { FarmError } {
     let payload = gpu_payload_sub(gpu_GP_INFO)
-    let out = gpu_rt_call(gpu_OP_PROBE, payload, "probe Cycles and GPU runtime info")?
+    let out = gpu_rt_call(ba_bridge.RT_GPU_PROBE, payload, "probe Cycles and GPU runtime info")?
     let info = try {
         gpu_parse_probe_info(out)?
     } catch {
@@ -188,7 +177,7 @@ pub fn gpu_cohort(device: Device, mixed: bool) -> GpuCohort
     w.put_u8(device.to_u8())
     w.put_u8(if mixed { 1u8 } else { 0u8 })
     let payload = BinWriter.into_vec(move w)
-    let out = gpu_rt_call(gpu_OP_PROBE, payload, "compute farm GPU cohort")?
+    let out = gpu_rt_call(ba_bridge.RT_GPU_PROBE, payload, "compute farm GPU cohort")?
     if out.len() != 66u64 {
         fail gpu_perr("GPU cohort reply is ${out.len()} bytes; expected 66")
     }
@@ -214,85 +203,410 @@ pub fn gpu_cohort(device: Device, mixed: bool) -> GpuCohort
     }
 }
 
-pub fn gpu_cfg_open(config_path: str) -> u64 needs { ba_bridge.Bridge } fails { FarmError } {
-    let w = BinWriter.with_cap(5u64 + config_path.len())
-    w.put_u8(gpu_GS_OPEN)
-    w.put_le_str(config_path)
-    let payload = BinWriter.into_vec(move w)
-    let out = gpu_rt_call(gpu_OP_SLOT, payload, "open GPU slot configuration")?
-    if out.len() < 8u64 {
-        fail gpu_perr("GPU configuration open reply is truncated")
+priv fn gpu_cfg_store(cfg: ba_protocol.BaConfig) -> u64 needs { ba_supervisor.SupOs } {
+    let json = ba_protocol.BaConfig.to_json(cfg)
+    ba_supervisor.sos_ht_put(8u32, std.bytes.of_str(json))
+}
+
+priv fn gpu_cfg_load(handle: u64) -> Option<ba_protocol.BaConfig> needs { ba_supervisor.SupOs } {
+    let bytes = match ba_supervisor.sos_ht_get(handle) {
+        .Some(v) => v,
+        .None => return .None,
     }
-    let handle = std.bytes.load_u64_le(out, 0u64)
+    let raw = std.text.from_utf8_lossy(bytes.view_of())
+    match ba_protocol.BaConfig.from_json(raw) {
+        .Ok(c) => .Some(c),
+        .Err(_) => .None,
+    }
+}
+
+pub fn tp_gpu_load_config_file(path: str) -> Result<ba_protocol.BaConfig, str>
+    needs { std.sys.Fs, FarmOs } {
+    let cfg = match ba_protocol.BaConfig.load_file(path) {
+        .Ok(c) => c,
+        .Err(msg) => return .Err(msg),
+    }
+    match tp_env_map() {
+        .Some(env) => match ba_protocol.BaConfig.apply_env_overrides_map(mut cfg, env) {
+            .Ok(_) => .Ok(cfg),
+            .Err(msg) => .Err(msg),
+        },
+        .None => .Ok(cfg),
+    }
+}
+
+pub fn gpu_runtime_root() -> str needs { std.sys.Fs, FarmOs } {
+    let env_opt = tp_env_load()
+    let .Some(e) = env_opt else { return "/".clone() }
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => ".".clone() }
+    tp_env_runtime_dir(e, cwd)
+}
+
+pub fn gpu_cfg_open(config_path: str) -> u64
+    needs { ba_supervisor.SupOs, std.sys.Fs, FarmOs } fails { FarmError } {
+    let path = if config_path.is_empty() {
+        let env_opt = tp_env_load()
+        match env_opt {
+            .Some(e) => tp_env_config_path(e),
+            .None => "config.json".clone(),
+        }
+    } else {
+        config_path.clone()
+    }
+    let loaded = tp_gpu_load_config_file(path)
+    let cfg = match loaded {
+        .Ok(c) => c,
+        .Err(msg) => fail farm_err_at(.Unavailable, msg, "open GPU slot configuration", "check the engine host bridge, GPU driver and farm configuration, then retry"),
+    }
+    let handle = gpu_cfg_store(cfg)
     if handle == 0u64 {
         fail gpu_perr("GPU configuration open returned an invalid zero handle")
     }
     handle
 }
 
-pub fn gpu_cfg_close(cfg_handle: u64) -> () needs { ba_bridge.Bridge } {
-    let payload = gpu_payload_cfg(gpu_GS_CLOSE, cfg_handle)
-    let _ = ba_bridge.Bridge.eng_runtime(gpu_OP_SLOT, payload)
+pub fn gpu_cfg_close(cfg_handle: u64) -> () needs { ba_supervisor.SupOs } {
+    let _ = ba_supervisor.sos_ht_del(cfg_handle)
 }
 
-pub fn gpu_busy(cfg_handle: u64, gpu: bool) -> bool needs { ba_bridge.Bridge } {
-    let payload = gpu_payload_cfg_bool(gpu_GS_BUSY, cfg_handle, gpu)
-    let rc = ba_bridge.Bridge.eng_runtime(gpu_OP_SLOT, payload)
-    if rc != 0i32 {
-        return false
-    }
-    let out = ba_bridge.take_out_bytes()
-    if out.len() < 1u64 {
-        return false
-    }
-    out[0] != 0u8
+priv fn gpu_cpu_bypass(cfg: ba_protocol.BaConfig, gpu: bool) -> bool {
+    !gpu && (cfg.gpu_slots == 0u64 || !cfg.gpu_slots_for_cpu_renders)
 }
 
-pub fn gpu_pressure(cfg_handle: u64, gpu: bool) -> bool needs { ba_bridge.Bridge } {
-    let payload = gpu_payload_cfg_bool(gpu_GS_PRESSURE, cfg_handle, gpu)
-    let rc = ba_bridge.Bridge.eng_runtime(gpu_OP_SLOT, payload)
-    if rc != 0i32 {
-        return false
+priv fn gpu_slot_prefix_of(cfg: ba_protocol.BaConfig, root: str) -> str needs { FarmOs } {
+    match cfg.gpu_slot_prefix {
+        .Some(p) => {
+            let pv = p.clone()
+            let env_opt = tp_env_load()
+            match env_opt {
+                .Some(e) => tp_env_expand_home(e, pv),
+                .None => pv,
+            }
+        },
+        .None => std.path.join(root, "gpu-slot"),
     }
-    let out = ba_bridge.take_out_bytes()
-    if out.len() < 1u64 {
-        return false
+}
+
+priv fn gpu_priority_rank(priority: i64) -> i64 {
+    let clamped = if priority < -100i64 { -100i64 } else if priority > 100i64 { 100i64 } else { priority }
+    100i64 - clamped
+}
+
+priv fn gpu_parse_rank(s: str) -> Option<i64> {
+    let t = std.text.trim(s)
+    if t.len() == 0u64 {
+        return .None
     }
-    out[0] != 0u8
+    let r: Option<i64> = try {
+        let v = std.text.parse_i64(t)?
+        Option.Some(v)
+    } catch {
+        _ => Option.None
+    }
+    r
+}
+
+priv fn gpu_open_lock(path: str, create: bool) -> Result<i64, str> needs { ba_supervisor.SupOs } {
+    if !create {
+        return ba_supervisor.sos_open_lock(path, false, true)
+    }
+    let first = ba_supervisor.sos_open_lock(path.clone(), true, true)
+    match first {
+        .Ok(fd) => .Ok(fd),
+        .Err(e1) => match ba_supervisor.sos_open_lock(path, false, true) {
+            .Ok(fd) => .Ok(fd),
+            .Err(_) => .Err(e1),
+        },
+    }
+}
+
+priv fn gpu_lock_blocking(path: str) -> Result<i64, str> needs { ba_supervisor.SupOs } {
+    let fd = gpu_open_lock(path, true)?
+    match ba_supervisor.sos_flock_ex(fd) {
+        .Ok(_) => .Ok(fd),
+        .Err(e) => {
+            ba_supervisor.sos_close(fd)
+            .Err(e)
+        },
+    }
+}
+
+priv fn gpu_unlock_close(fd: i64) needs { ba_supervisor.SupOs } {
+    if fd >= 0i64 {
+        ba_supervisor.sos_flock_unlock(fd)
+        ba_supervisor.sos_close(fd)
+    }
+}
+
+priv fn gpu_slot_taken(path: str) -> bool needs { ba_supervisor.SupOs } {
+    let opened = gpu_open_lock(path, true)
+    let fd = match opened { .Ok(f) => f, .Err(_) => return false }
+    let locked = ba_supervisor.sos_flock_try_ex(fd)
+    match locked {
+        .Ok(true) => {
+            ba_supervisor.sos_flock_unlock(fd)
+            ba_supervisor.sos_close(fd)
+            false
+        },
+        .Ok(false) => {
+            ba_supervisor.sos_close(fd)
+            true
+        },
+        .Err(_) => {
+            ba_supervisor.sos_close(fd)
+            false
+        },
+    }
+}
+
+priv fn gpu_free_slots(prefix: str, slots: u64) -> u64 needs { ba_supervisor.SupOs } {
+    let free = 0u64
+    let i: u64 = 1u64
+    while i <= slots {
+        let path = "${prefix}-${i}.lock"
+        if !gpu_slot_taken(path) {
+            free = free + 1u64
+        }
+        i = i + 1u64
+    }
+    free
+}
+
+priv fn gpu_any_queued_higher(dir: str, priority: i64) -> Result<bool, str>
+    needs { ba_supervisor.SupOs, std.sys.Fs } {
+    let farm_rank = gpu_priority_rank(priority)
+    let list_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    let entries = match list_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err("${e}"),
+    }
+    for entry in entries {
+        let name = entry.name.clone()
+        if !std.text.ends_with(name.clone(), ".ticket") {
+            continue
+        }
+        let rest = name[0u64..name.len() - 7u64].clone()
+        let dash: i64 = -1i64
+        let i: u64 = 0u64
+        while i < rest.len() {
+            if rest.byte(i) == 45u8 {
+                dash = i.to_i64()
+                break
+            }
+            i = i + 1u64
+        }
+        if dash < 0i64 {
+            continue
+        }
+        let rank_str = rest[0u64..dash.to_u64()].clone()
+        let rank_opt = gpu_parse_rank(rank_str)
+        let .Some(rank) = rank_opt else { continue }
+        if rank >= farm_rank {
+            continue
+        }
+        let path = std.path.join(dir.clone(), name.clone())
+        let opened = gpu_open_lock(path.clone(), false)
+        let .Ok(fd) = opened else { continue }
+        let locked = ba_supervisor.sos_flock_try_ex(fd)
+        match locked {
+            .Err(e) => {
+                ba_supervisor.sos_close(fd)
+                return .Err(e.clone())
+            },
+            .Ok(true) => {
+                let _ = ba_supervisor.sos_unlink(path)
+                ba_supervisor.sos_flock_unlock(fd)
+                ba_supervisor.sos_close(fd)
+            },
+            .Ok(false) => {
+                ba_supervisor.sos_close(fd)
+                return .Ok(true)
+            },
+        }
+    }
+    .Ok(false)
+}
+
+priv fn gpu_higher_priority_waiting(prefix: str, priority: i64) -> Result<bool, str>
+    needs { ba_supervisor.SupOs, std.sys.Fs } {
+    let dir = "${prefix}-queue"
+    if !ba_supervisor.sos_stat(dir.clone()).is_dir {
+        return .Ok(false)
+    }
+    let admit = gpu_lock_blocking(std.path.join(dir.clone(), "admit.lock"))?
+    let res = gpu_any_queued_higher(dir, priority)
+    gpu_unlock_close(admit)
+    res
+}
+
+pub fn gpu_busy(cfg_handle: u64, gpu: bool) -> bool
+    needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Stdio, FarmOs } {
+    let cfg_opt = gpu_cfg_load(cfg_handle)
+    let .Some(cfg) = cfg_opt else { return false }
+    if gpu_cpu_bypass(cfg.clone(), gpu) { return false }
+    if cfg.gpu_slots == 0u64 { return true }
+    let root = gpu_runtime_root()
+    let prefix = gpu_slot_prefix_of(cfg.clone(), root)
+    let priority = ba_supervisor.gs_farm_priority(cfg.clone()).to_i64()
+    let dir = "${prefix}-queue"
+    let is_dir = ba_supervisor.sos_stat(dir.clone()).is_dir
+    if !is_dir {
+        return gpu_free_slots(prefix, cfg.gpu_slots) == 0u64
+    }
+    let admit_res = gpu_lock_blocking(std.path.join(dir.clone(), "admit.lock"))
+    let admit = match admit_res {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[baku] warning: cannot inspect GPU admission for farm: ${e}")
+            return true
+        },
+    }
+    let higher_res = gpu_any_queued_higher(dir, priority)
+    let higher = match higher_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            gpu_unlock_close(admit)
+            std.sys.Stdio.eprintln("[baku] warning: cannot inspect GPU admission for farm: ${e}")
+            return true
+        },
+    }
+    let free = gpu_free_slots(prefix, cfg.gpu_slots)
+    gpu_unlock_close(admit)
+    higher || free == 0u64
+}
+
+pub fn gpu_pressure(cfg_handle: u64, gpu: bool) -> bool
+    needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Stdio, FarmOs } {
+    let cfg_opt = gpu_cfg_load(cfg_handle)
+    let .Some(cfg) = cfg_opt else { return false }
+    if gpu_cpu_bypass(cfg.clone(), gpu) { return false }
+    if cfg.gpu_slots == 0u64 { return true }
+    let root = gpu_runtime_root()
+    let prefix = gpu_slot_prefix_of(cfg.clone(), root)
+    let priority = ba_supervisor.gs_farm_priority(cfg.clone()).to_i64()
+    let higher_res = gpu_higher_priority_waiting(prefix.clone(), priority)
+    match higher_res {
+        .Ok(true) => return true,
+        .Ok(false) => {},
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[baku] warning: cannot inspect GPU waiters for farm: ${e}")
+            return true
+        },
+    }
+    if !gpu { return false }
+    match ba_supervisor.sos_nvml_farm_free_mib() {
+        .Some(free_mib) => ba_supervisor.gs_vram_pressure(prefix, cfg.gpu_min_free_mib, 1u8, free_mib),
+        .None => false,
+    }
+}
+
+priv fn gpu_create_bypass_handle(child_pid: u32) -> u64 needs { ba_supervisor.SupOs } {
+    let o = std.json.object()
+    o.push("k", std.json.Value.from_u64(3u64))
+    o.push("fd", std.json.Value.from_i64(-1i64))
+    o.push("index", std.json.Value.from_u64(0u64))
+    o.push("path", std.json.Value.Str { value: "".clone() })
+    o.push("slots", std.json.Value.from_u64(0u64))
+    o.push("res_handle", std.json.Value.from_u64(0u64))
+    o.push("child_pid", std.json.Value.from_u64(child_pid.to_u64()))
+    o.push("bypass", std.json.Value.Bool { value: true })
+    ba_supervisor.sos_ht_put(3u32, std.bytes.of_str(std.json.Value.encode(o.finish())))
 }
 
 pub fn gpu_try_acquire(cfg_handle: u64, gpu: bool, child_pid: u32) -> Option<u64>
-    needs { ba_bridge.Bridge } fails { FarmError } {
-    let w = BinWriter.with_cap(14u64)
-    w.put_u8(gpu_GS_ACQUIRE)
-    w.put_u64_le(cfg_handle)
-    w.put_u8(if gpu { 1u8 } else { 0u8 })
-    w.put_u32_le(child_pid)
-    let payload = BinWriter.into_vec(move w)
-    let out = gpu_rt_call(gpu_OP_SLOT, payload, "acquire farm GPU slot")?
-    if out.len() < 1u64 {
-        fail gpu_perr("GPU slot acquire reply is empty")
+    needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, FarmOs } fails { FarmError } {
+    let cfg_opt = gpu_cfg_load(cfg_handle)
+    let .Some(cfg) = cfg_opt else {
+        fail farm_err_at(.Unavailable, "unknown GPU config handle ${cfg_handle}", "acquire farm GPU slot", "check the engine host bridge, GPU driver and farm configuration, then retry")
     }
-    let has = out[0]
-    if has == 0u8 {
+    if gpu_cpu_bypass(cfg.clone(), gpu) {
+        return .Some(gpu_create_bypass_handle(child_pid))
+    }
+    if cfg.gpu_slots == 0u64 {
         return .None
     }
-    if has != 1u8 {
-        fail gpu_perr("GPU slot acquire reply has invalid has_slot flag ${has.to_u64()}")
+    let root = gpu_runtime_root()
+    let prefix = gpu_slot_prefix_of(cfg.clone(), root)
+    let priority = ba_supervisor.gs_farm_priority(cfg.clone())
+    let higher_res = gpu_higher_priority_waiting(prefix.clone(), priority.to_i64())
+    match higher_res {
+        .Ok(true) => return .None,
+        .Ok(false) => {},
+        .Err(e) => fail farm_err_at(.Unavailable, "farm GPU slot: cannot inspect waiters: ${e}", "acquire farm GPU slot", "check the engine host bridge, GPU driver and farm configuration, then retry"),
     }
-    if out.len() < 9u64 {
-        fail gpu_perr("GPU slot acquire reply is missing its slot handle")
+    let req = std.json.object()
+    req.push("slots", std.json.Value.from_u64(cfg.gpu_slots))
+    let min_free_req = if gpu { cfg.gpu_min_free_mib } else { 0u64 }
+    req.push("min_free_mib", std.json.Value.from_u64(min_free_req))
+    req.push("prefix", std.json.Value.Str { value: prefix.clone() })
+    req.push("holder", std.json.Value.Str { value: "farm-${child_pid}" })
+    req.push("holder_lock", std.json.Value.Null)
+    req.push("priority", std.json.Value.from_i64(priority.to_i64()))
+    req.push("expected_mib", std.json.Value.from_u64(0u64))
+    req.push("refresh_ms", std.json.Value.from_u64(0u64))
+    let waiter = match ba_supervisor.gs_enqueue(req.finish()) {
+        .Ok(w) => w,
+        .Err(msg) => fail farm_err_at(.Unavailable, msg, "acquire farm GPU slot", "check the engine host bridge, GPU driver and farm configuration, then retry"),
     }
-    let handle = std.bytes.load_u64_le(out, 1u64)
-    if handle == 0u64 {
-        fail gpu_perr("GPU slot acquire returned an invalid zero slot handle")
+    let free_opt = ba_supervisor.sos_nvml_farm_free_mib()
+    let poll_res = match free_opt {
+        .Some(fm) => ba_supervisor.gs_poll(waiter, 1u8, fm),
+        .None => ba_supervisor.gs_poll(waiter, 0u8, 0u64),
     }
-    .Some(handle)
+    let polled = match poll_res {
+        .Ok(v) => v,
+        .Err(msg) => {
+            ba_supervisor.gs_cancel(waiter)
+            fail farm_err_at(.Unavailable, msg, "acquire farm GPU slot", "check the engine host bridge, GPU driver and farm configuration, then retry")
+        },
+    }
+    if !polled.0 {
+        ba_supervisor.gs_cancel(waiter)
+        return .None
+    }
+    let info = polled.1
+    let slot_handle = ba_protocol.json_u64(info.clone(), "slot_handle") ?? 0u64
+    if slot_handle == 0u64 {
+        return .None
+    }
+    // Patch the stored slot record with the real render child pid.
+    match ba_supervisor.sos_ht_get(slot_handle) {
+        .Some(bytes) => {
+            let raw = std.text.from_utf8_lossy(bytes.view_of())
+            let parsed_res: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw)
+            match parsed_res {
+                .Ok(v) => {
+                    let slot_val = v.clone()
+                    ba_protocol.json_obj_set(mut slot_val, "child_pid", std.json.Value.from_u64(child_pid.to_u64()))
+                    ba_protocol.json_obj_set(mut slot_val, "bypass", std.json.Value.Bool { value: false })
+                    let _ = ba_supervisor.sos_ht_set(slot_handle, std.bytes.of_str(std.json.Value.encode(slot_val)))
+                },
+                .Err(_) => {},
+            }
+        },
+        .None => {},
+    }
+    // Rewrite the holder lock record so local-session/foreground probes see the child pid.
+    let slot_path = ba_protocol.json_str(info, "path") ?? ""
+    if slot_path.len() > 0u64 {
+        let holder_path = match gpu_open_lock(slot_path, false) {
+            .Ok(fd) => fd,
+            .Err(_) => -1i64,
+        }
+        if holder_path >= 0i64 {
+            let o = std.json.object()
+            o.push("pid", std.json.Value.from_u64(child_pid.to_u64()))
+            o.push("session", std.json.Value.Str { value: "farm-${child_pid}" })
+            o.push("since", std.json.Value.from_u64(ba_supervisor.now_secs()))
+            let _ = ba_supervisor.sos_fd_write_replace(holder_path, std.bytes.of_str(std.json.Value.encode(o.finish())))
+            ba_supervisor.sos_close(holder_path)
+        }
+    }
+    .Some(slot_handle)
 }
 
-pub fn gpu_slot_release(slot_handle: u64) -> () needs { ba_bridge.Bridge } {
-    let payload = gpu_payload_cfg(gpu_GS_RELEASE, slot_handle)
-    let _ = ba_bridge.Bridge.eng_runtime(gpu_OP_SLOT, payload)
+pub fn gpu_slot_release(slot_handle: u64) -> () needs { ba_supervisor.SupOs } {
+    ba_supervisor.gs_release(slot_handle)
 }
 
 priv fn gpu_empty_slot_info() -> GpuSlotInfo {
@@ -305,56 +619,29 @@ priv fn gpu_empty_slot_info() -> GpuSlotInfo {
     }
 }
 
-pub fn gpu_slot_info(slot_handle: u64) -> GpuSlotInfo needs { ba_bridge.Bridge } {
-    let payload = gpu_payload_cfg(gpu_GS_SLOT_INFO, slot_handle)
-    let rc = ba_bridge.Bridge.eng_runtime(gpu_OP_SLOT, payload)
-    if rc != 0i32 {
-        return gpu_empty_slot_info()
-    }
-    let out = ba_bridge.take_out_bytes()
-    if out.len() < 11u64 {
-        return gpu_empty_slot_info()
-    }
-    GpuSlotInfo {
-        has_slot: out[0] != 0u8,
-        index: std.bytes.load_u32_le(out, 1u64),
-        is_bypass: out[5] != 0u8,
-        holds_vram_reservation: out[6] != 0u8,
-        child_pid: std.bytes.load_u32_le(out, 7u64),
+pub fn gpu_slot_info(slot_handle: u64) -> GpuSlotInfo needs { ba_supervisor.SupOs } {
+    match ba_supervisor.gs_farm_slot_info(slot_handle) {
+        .Some(info) => GpuSlotInfo {
+            has_slot: true,
+            index: info.0,
+            is_bypass: info.1,
+            holds_vram_reservation: info.2,
+            child_pid: info.3,
+        },
+        .None => gpu_empty_slot_info(),
     }
 }
 
-pub fn gpu_local_priority(runtime_root: str) -> bool needs { ba_bridge.Bridge } {
-    let w = BinWriter.with_cap(5u64 + runtime_root.len())
-    w.put_u8(gpu_GS_LOCAL_PRIORITY)
-    w.put_le_str(runtime_root)
-    let payload = BinWriter.into_vec(move w)
-    let rc = ba_bridge.Bridge.eng_runtime(gpu_OP_SLOT, payload)
-    if rc != 0i32 {
-        return false
-    }
-    let out = ba_bridge.take_out_bytes()
-    if out.len() < 1u64 {
-        return false
-    }
-    out[0] == 1u8
+pub fn gpu_local_priority(runtime_root: str) -> bool needs { ba_supervisor.SupOs } {
+    ba_supervisor.farm_local_priority(runtime_root)
 }
 
-pub fn gpu_prefix(cfg_handle: u64) -> str needs { ba_bridge.Bridge } {
-    let payload = gpu_payload_cfg(gpu_GS_PREFIX, cfg_handle)
-    let rc = ba_bridge.Bridge.eng_runtime(gpu_OP_SLOT, payload)
-    if rc != 0i32 {
-        return ""
-    }
-    let out = ba_bridge.take_out_bytes()
-    if out.len() < 4u64 {
-        return ""
-    }
-    let n = std.bytes.load_u32_le(out, 0u64).to_u64()
-    if 4u64 + n > out.len() {
-        return ""
-    }
-    std.text.from_utf8_lossy(out[4u64..4u64 + n])
+pub fn gpu_prefix(cfg_handle: u64) -> str
+    needs { ba_supervisor.SupOs, std.sys.Fs, FarmOs } {
+    let cfg_opt = gpu_cfg_load(cfg_handle)
+    let .Some(cfg) = cfg_opt else { return "" }
+    let root = gpu_runtime_root()
+    gpu_slot_prefix_of(cfg, root)
 }
 
 pub fn gpu_policy_load(path: str) -> Option<GpuPolicy>

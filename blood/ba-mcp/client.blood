@@ -1,0 +1,1091 @@
+namespace ba_mcp
+
+// Daemon transport for the MCP server (crates/ba-mcp/src/client.rs).
+// Every tool call becomes one length-prefixed JSON request on the session's
+// local socket (ba protocol v6, u32 BE frame length). Attaches to an existing
+// session when one is registered and can lazily start one otherwise.
+
+pub const CODE_CONNECTION_ERROR: str = "CONNECTION_ERROR"
+pub const CODE_TIMEOUT: str = "TIMEOUT"
+pub const CODE_DAEMON_ERROR: str = "DAEMON_ERROR"
+pub const CODE_PROTOCOL_ERROR: str = "PROTOCOL_ERROR"
+// The request was written and no answer arrived: it may have run. The one
+// failure a keyed caller keeps its receipt for.
+pub const CODE_OUTCOME_UNKNOWN: str = "OUTCOME_UNKNOWN"
+
+// handle-table kinds for Cancellation (distinct from ba-supervisor 1..9)
+priv const MCL_CANCEL_FLAG_KIND: u32 = 220u32
+priv const MCL_CANCEL_SOCK_KIND: u32 = 221u32
+
+/// A shared "the caller is gone" flag: a server sets it when its input ends or
+/// a request is cancelled, and every copy observes it. A cancelled client sends
+/// nothing more and drops its socket, which makes the daemon cancel the work of
+/// a peer that disconnected.
+@derive(Copy, Eq)
+pub struct Cancellation {
+    pub flag_id: u64,
+    pub sock_id: u64,
+}
+
+pub fn Cancellation.new() -> Cancellation needs { ba_supervisor.SupOs } {
+    let flag = Vec.with_capacity<u8>(1u64)
+    flag.push(0u8)
+    let sock = Vec.with_capacity<u8>(8u64)
+    sock.push_u64_le(0u64)
+    Cancellation {
+        flag_id: ba_supervisor.sos_ht_put(MCL_CANCEL_FLAG_KIND, flag),
+        sock_id: ba_supervisor.sos_ht_put(MCL_CANCEL_SOCK_KIND, sock),
+    }
+}
+
+/// Signal that the caller is gone.
+pub fn Cancellation.cancel(c: Cancellation) needs { ba_supervisor.SupOs } {
+    let on = Vec.with_capacity<u8>(1u64)
+    on.push(1u8)
+    let _ = ba_supervisor.sos_ht_set(c.flag_id, on)
+    if ba_supervisor.sos_ht_take(c.sock_id) is .Some(data) {
+        if data.len() >= 8u64 {
+            let fd = std.bytes.load_u64_le(data, 0u64).to_i64()
+            if fd > 0i64 {
+                ba_supervisor.sos_sock_shutdown(fd)
+            }
+        }
+    }
+}
+
+/// Whether [Cancellation.cancel] has been called.
+pub fn Cancellation.cancelled(c: Cancellation) -> bool needs { ba_supervisor.SupOs } {
+    if ba_supervisor.sos_ht_get(c.flag_id) is .Some(data) {
+        if data.len() > 0u64 && data[0u64] != 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Cancellation.register(c: Cancellation, fd: i64) -> bool needs { ba_supervisor.SupOs } {
+    if c.cancelled() {
+        return false
+    }
+    let b = Vec.with_capacity<u8>(8u64)
+    b.push_u64_le(fd.to_u64())
+    let _ = ba_supervisor.sos_ht_set(c.sock_id, b)
+    if c.cancelled() {
+        if ba_supervisor.sos_ht_take(c.sock_id) is .Some(data) {
+            if data.len() >= 8u64 {
+                let got = std.bytes.load_u64_le(data, 0u64).to_i64()
+                if got > 0i64 {
+                    ba_supervisor.sos_sock_shutdown(got)
+                }
+            }
+        }
+        return false
+    }
+    true
+}
+
+pub fn Cancellation.clear_socket(c: Cancellation) needs { ba_supervisor.SupOs } {
+    let b = Vec.with_capacity<u8>(8u64)
+    b.push_u64_le(0u64)
+    let _ = ba_supervisor.sos_ht_set(c.sock_id, b)
+}
+
+pub fn Cancellation.dispose(c: Cancellation) needs { ba_supervisor.SupOs } {
+    let _ = ba_supervisor.sos_ht_del(c.flag_id)
+    let _ = ba_supervisor.sos_ht_del(c.sock_id)
+}
+
+/// A command execution failure surfaced to the MCP client as a tool error.
+pub struct ClientError {
+    pub code: str,
+    pub message: str
+    pub fix_hint: Option<str>
+    pub details: Option<std.json.Value>
+}
+
+pub fn ClientError.new(code: str, message: str) -> ClientError {
+    ClientError {
+        code: code.clone(),
+        message: message.clone(),
+        fix_hint: .None,
+        details: .None,
+    }
+}
+
+pub fn ClientError.with_hint(move e: ClientError, hint: str) -> ClientError {
+    e.fix_hint = .Some(hint.clone())
+    e
+}
+
+pub fn ClientError.with_details(move e: ClientError, details: std.json.Value) -> ClientError {
+    e.details = .Some(details.clone())
+    e
+}
+
+/// Whether the request may have reached the daemon without an answer, so its
+/// outcome is unknown: a keyed caller must keep its receipt (replay it) instead
+/// of treating the failure as retryable.
+pub fn ClientError.may_have_run(e: ClientError) -> bool {
+    e.code == CODE_OUTCOME_UNKNOWN
+}
+
+pub fn ClientError.connection(message: str) -> ClientError {
+    ClientError.new(CODE_CONNECTION_ERROR, message)
+        .with_hint("Start a session with 'ba daemon start' or pass BAKU_SOCKET.")
+}
+
+pub fn ClientError.format(e: ClientError) -> str {
+    "[${e.code}] ${e.message}"
+}
+
+priv fn mcl_silence_limit() -> u64 {
+    ba_protocol.SILENCE_LIMIT_MS
+}
+
+/// A connection to one daemon socket using the ba-protocol framing.
+pub struct BlenderClient {
+    pub socket: str
+    pub fd: i64
+    pub token: Option<str>
+    pub next_id: u64
+    pub build: Option<str>
+    pub extensions: Option<str>
+}
+
+pub fn BlenderClient.close(c: BlenderClient) needs { ba_supervisor.SupOs } {
+    if c.fd > 0i64 {
+        ba_supervisor.sos_close(c.fd)
+    }
+}
+
+pub fn BlenderClient.connect(socket: str, token: Option<str>) -> Result<BlenderClient, ClientError> needs { ba_supervisor.SupOs } {
+    let fd = match ba_supervisor.sos_unix_connect(socket.clone(), mcl_silence_limit()) {
+        .Ok(f) => f
+        .Err(e) => {
+            return .Err(ClientError.connection("cannot connect to daemon socket ${socket}: ${e}"))
+        }
+    }
+    .Ok(BlenderClient {
+        socket: socket.clone(),
+        fd: fd,
+        token: token.clone(),
+        next_id: 0u64,
+        build: .None,
+        extensions: .None,
+    })
+}
+
+pub fn BlenderClient.set_extensions(mut c: BlenderClient, dir: Option<str>) {
+    c.extensions = dir.clone()
+}
+
+pub fn BlenderClient.socket_path(c: BlenderClient) -> str {
+    c.socket.clone()
+}
+
+pub fn BlenderClient.daemon_build(c: BlenderClient) -> Option<str> {
+    c.build.clone()
+}
+
+/// The id of the session the daemon serves, by session.ping within timeout.
+pub fn BlenderClient.identify(move c: BlenderClient, timeout_ms: u64) -> (Result<str, ClientError>, BlenderClient) needs { ba_supervisor.SupOs, std.sys.Fs } {
+    let ex = mcl_exchange(move c, "session.ping", ba_protocol.json_empty_obj(), timeout_ms, { ev => mcl_noop_progress(ev) })
+    let res = ex.0
+    let c2 = ex.2
+    let answer = match res {
+        .Ok(v) => v
+        .Err(e) => return (.Err(e), c2)
+    }
+    let pong = match ba_protocol.json_obj_get(answer.clone(), "pong") {
+        .Some(p) => p
+        .None => std.json.Value.Null
+    }
+    if pong.as_bool() != .Some(true) {
+        return (.Err(ClientError.new(CODE_PROTOCOL_ERROR,
+            "the socket answered, but not as a ba daemon (session.ping has no pong)")), c2)
+    }
+    match ba_protocol.json_str(answer.clone(), "session_id") {
+        .Some(id) => (.Ok(id), c2)
+        .None => (.Err(ClientError.new(CODE_PROTOCOL_ERROR, "the daemon did not report its session id")), c2)
+    }
+}
+
+priv fn mcl_noop_progress(ev: std.json.Value) {
+    let _ = ev
+}
+
+pub fn BlenderClient.call(move c: BlenderClient, cmd: str, params: std.json.Value) -> (Result<std.json.Value, ClientError>, BlenderClient) needs { ba_supervisor.SupOs, std.sys.Fs } {
+    let ex = mcl_exchange(move c, cmd, params, mcl_silence_limit(), { ev => mcl_noop_progress(ev) })
+    (ex.0, ex.2)
+}
+
+pub fn BlenderClient.call_streaming(move c: BlenderClient, cmd: str, params: std.json.Value, progress: std.json.Value -> ()) -> (Result<std.json.Value, ClientError>, BlenderClient) needs { ba_supervisor.SupOs, std.sys.Fs } {
+    let ex = mcl_exchange(move c, cmd, params, mcl_silence_limit(), progress)
+    (ex.0, ex.2)
+}
+
+priv fn mcl_io_timeout_error(silence_ms: u64) -> ClientError {
+    let secs = silence_ms / 1000u64
+    ClientError.connection("the daemon stopped responding: nothing for ${secs} s, not even a keepalive")
+        .with_hint("It is hung or gone; the command may or may not have run. The next call replaces the daemon; check the scene before repeating a change.")
+        .with_details({
+            let o = std.json.object()
+            o.push("silent_ms", std.json.Value.from_u64(silence_ms))
+            o.finish()
+        })
+}
+
+priv fn mcl_read_frame(fd: i64, timeout_ms: u64) -> Result<Option<Vec<u8>>, str> needs { ba_supervisor.SupOs } {
+    let hdr = match ba_supervisor.sos_sock_read_exact(fd, 4u64, timeout_ms) {
+        .Ok(.Some(h)) => h
+        .Ok(.None) => return .Ok(.None)
+        .Err(e) => return .Err(e)
+    }
+    let len = match ba_protocol.decode_frame_len(hdr, ba_protocol.MAX_FRAME_BYTES) {
+        .Ok(n) => n
+        .Err(e) => return .Err("INVALID:${e}")
+    }
+    match ba_supervisor.sos_sock_read_exact(fd, len, timeout_ms) {
+        .Ok(.Some(b)) => .Ok(.Some(b))
+        .Ok(.None) => .Ok(.None)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// One request, also saying whether its whole frame was written: a failure
+/// after that may have run the command, one before it did not.
+priv fn mcl_exchange(move c: BlenderClient, cmd: str, params: std.json.Value, read_timeout_ms: u64, progress: std.json.Value -> ()) -> (Result<std.json.Value, ClientError>, bool, BlenderClient) needs { ba_supervisor.SupOs, std.sys.Fs } {
+    c.next_id = c.next_id + 1u64
+    let id = "mcp-${c.next_id}"
+    let req = ba_protocol.Request {
+        id: .Some(id),
+        cmd: cmd.clone(),
+        params: params.clone(),
+        token: c.token.clone(),
+        protocol: ba_protocol.PROTOCOL_VERSION,
+        extensions: c.extensions.clone(),
+    }
+    let text = ba_protocol.Request.encode(req)
+    let frame = match ba_protocol.encode_frame(std.bytes.of_str(text)) {
+        .Ok(f) => f
+        .Err(e) => {
+            return (.Err(ClientError.connection("cannot write request to daemon: ${e}")), false, c)
+        }
+    }
+    let write_timeout = mcl_silence_limit()
+    match ba_supervisor.sos_sock_write_all(c.fd, frame, write_timeout) {
+        .Ok(_) => {}
+        .Err(e) => {
+            return (.Err(ClientError.connection("cannot write request to daemon: ${e}")), false, c)
+        }
+    }
+    let heard = false
+    let done = false
+    let result: Result<std.json.Value, ClientError> = .Err(ClientError.new(CODE_PROTOCOL_ERROR, "daemon did not answer"))
+    while !done {
+        match mcl_read_frame(c.fd, read_timeout_ms) {
+            .Err(e) => {
+                done = true
+                if e == "timeout" {
+                    result = .Err(mcl_io_timeout_error(read_timeout_ms))
+                } else if std.text.starts_with(e.clone(), "INVALID:") {
+                    result = .Err(ClientError.new(CODE_PROTOCOL_ERROR,
+                        "invalid daemon response: ${e[8..].clone()}"))
+                } else if std.text.contains(e.clone(), "unexpected end") || std.text.contains(e.clone(), "closed") {
+                    result = .Err(ClientError.connection("daemon closed the socket before responding"))
+                } else {
+                    result = .Err(ClientError.connection("lost connection to daemon: ${e}"))
+                }
+            }
+            .Ok(.None) => {
+                done = true
+                result = .Err(ClientError.connection("daemon closed the socket before responding"))
+            }
+            .Ok(.Some(bytes)) => {
+                let parsed = try { std.json.Value.parse_bytes(bytes.clone())? } catch { _ => {
+                    done = true
+                    result = .Err(ClientError.new(CODE_PROTOCOL_ERROR, "invalid daemon response: invalid json"))
+                    continue
+                } }
+                if ba_protocol.json_obj_get(parsed.clone(), "ok") is .None {
+                    if ba_protocol.json_obj_get(parsed.clone(), "keepalive") is .Some(_) {
+                        heard = true
+                    }
+                    progress(parsed.clone())
+                    continue
+                }
+                match ba_protocol.Response.decode(bytes) {
+                    .Ok(response) => {
+                        c.build = response.build.clone()
+                        done = true
+                        if response.ok {
+                            match response.result {
+                                .Some(r) => result = .Ok(r)
+                                .None => result = .Ok(.Null)
+                            }
+                        } else if response.error is .Some(error) {
+                            let body = match response.error {
+                                .Some(err) => err
+                                .None => ba_protocol.ErrorBody.new("INTERNAL_ERROR", "missing error")
+                            }
+                            result = .Err(mcl_error_body_to_client(body))
+                        } else {
+                            result = .Err(ClientError.new(CODE_PROTOCOL_ERROR,
+                                "daemon returned ok=false without an error body"))
+                        }
+                    }
+                    .Err(e) => {
+                        done = true
+                        result = .Err(ClientError.new(CODE_PROTOCOL_ERROR, "invalid daemon response: ${e}"))
+                    }
+                }
+            }
+        }
+    }
+    let _ = heard
+    (result, true, c)
+}
+
+pub fn mcl_error_body_to_client(error: ba_protocol.ErrorBody) -> ClientError {
+    let code = error.code.clone()
+    let out_code = code.clone()
+    if error.details is .Some(d) {
+        if d.is_object() {
+            if ba_protocol.json_str(d.clone(), "ext_code") == .Some("EXT_DISABLED") {
+                out_code = "EXT_DISABLED".clone()
+            } else if ba_protocol.json_str(d.clone(), "blood_code") == .Some("BLOOD_COMPILE_ERROR") {
+                out_code = "BLOOD_COMPILE_ERROR".clone()
+            }
+        }
+    }
+    let out = ClientError.new(out_code, error.message.clone())
+    out.fix_hint = error.fix_hint.clone()
+    out.details = error.details.clone()
+    out
+}
+
+/// Whether a client-side failure can leave a written request unanswered: the
+/// daemon may have run it and its reply never arrived.
+pub fn mcl_unanswered(error: ClientError) -> bool {
+    error.code == CODE_CONNECTION_ERROR || error.code == CODE_PROTOCOL_ERROR
+}
+
+/// The report of a request that was written but never heard: the command may have run.
+priv fn mcl_outcome_unknown(session: str, error: ClientError) -> ClientError {
+    let details = if error.details is .Some(d) {
+        if d.is_object() {
+            let copy = d.clone()
+            ba_protocol.json_obj_set(mut copy, "session", .Str { value: session.clone() })
+            copy
+        } else {
+            let o = std.json.object()
+            o.push("session", .Str { value: session.clone() })
+            o.finish()
+        }
+    } else {
+        let o = std.json.object()
+        o.push("session", .Str { value: session.clone() })
+        o.finish()
+    }
+    ClientError.new(CODE_OUTCOME_UNKNOWN,
+        "Session '${session}' may have changed: ${error.message}")
+        .with_hint("Check session_info or job_list before repeating a change.")
+        .with_details(details)
+}
+
+/// A marker that could not be written makes the starter's EOF close a session
+/// another caller is using, so an attach that cannot record it fails.
+priv fn mcl_adoption_error(session: str, error: str) -> ClientError {
+    ClientError.new("INVALID_STATE",
+        "cannot record that session '${session}' was adopted: ${error}; until it can, its starter may close it when it exits")
+        .with_hint(ba_protocol.RUNTIME_DIR_HINT)
+}
+
+/// Where a session lives and how to authenticate to it.
+pub struct SessionTarget {
+    pub session_id: str
+    pub socket_path: str
+    pub token: Option<str>
+}
+
+/// Options for the lazy session client.
+pub struct SessionClientOptions {
+    pub session_id: str
+    pub runtime_dir: Option<str>
+    pub socket_path: Option<str>
+    pub token: Option<str>
+    /// Start (or recover) the session through the supervisor when no live socket is found;
+    /// never with an explicit socket.
+    pub autostart: bool
+    /// Read BAKU_SOCKET / BAKU_TOKEN from the environment.
+    pub respect_env: bool
+    pub daemon_bin: Option<str>
+    pub cli_bin: Option<str>
+    pub extensions: Option<str>
+    pub idle_shutdown_secs: Option<u64>
+}
+
+pub fn SessionClientOptions.default() -> SessionClientOptions {
+    SessionClientOptions {
+        session_id: "default",
+        runtime_dir: .None,
+        socket_path: .None,
+        token: .None,
+        autostart: true,
+        respect_env: true,
+        daemon_bin: .None,
+        cli_bin: .None,
+        extensions: .None,
+        idle_shutdown_secs: .None,
+    }
+}
+
+pub fn mcl_is_live(root: str, session: str) -> bool needs { ba_supervisor.SupOs, std.sys.Fs } {
+    if ba_supervisor.session_read_record(root.clone(), session.clone()) is .None {
+        return false
+    }
+    match ba_supervisor.probe_lock(ba_supervisor.life_lock_path(root, session)) {
+        .Alive { .. } => true,
+        _ => false
+    }
+}
+
+/// Lazy, reconnecting daemon client used by the stdio MCP server.
+pub struct SessionClient {
+    pub options: SessionClientOptions
+    pub runtime_root: str
+    pub conn: Option<BlenderClient>
+    pub started_by_us: bool
+    pub started_token: Option<str>
+    pub build: Option<str>
+    pub cancellation: Option<Cancellation>
+    pub unclaimed: bool
+    pub restoring: bool
+    pub can_wake: bool
+}
+
+pub fn SessionClient.new(options: SessionClientOptions) -> SessionClient needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } {
+    let manager = ba_supervisor.SessionManager.new(options.runtime_dir.clone(), ba_protocol.BaConfig.default())
+    SessionClient {
+        options: options.clone(),
+        runtime_root: manager.runtime_root.clone(),
+        conn: .None,
+        started_by_us: false,
+        started_token: .None,
+        build: .None,
+        cancellation: .None,
+        unclaimed: false,
+        restoring: false,
+        can_wake: false,
+    }
+}
+
+priv fn mcl_new_manager(root: str) -> ba_supervisor.SessionManager needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } {
+    ba_supervisor.SessionManager.new(.Some(root.clone()), ba_protocol.BaConfig.default())
+}
+
+pub fn SessionClient.set_cancellation(mut c: SessionClient, cancellation: Cancellation) {
+    c.cancellation = .Some(cancellation)
+}
+
+pub fn SessionClient.allow_wake(mut c: SessionClient, enabled: bool) {
+    c.can_wake = enabled
+}
+
+pub fn SessionClient.require_checkpoint(mut c: SessionClient) {
+    c.restoring = true
+}
+
+pub fn SessionClient.set_unclaimed(mut c: SessionClient, unclaimed: bool) {
+    c.unclaimed = unclaimed
+}
+
+pub fn SessionClient.cancelled(c: SessionClient) -> bool needs { ba_supervisor.SupOs } {
+    if c.cancellation is .Some(cancel) {
+        return cancel.cancelled()
+    }
+    false
+}
+
+pub fn SessionClient.runtime_root(c: SessionClient) -> str {
+    c.runtime_root.clone()
+}
+
+pub fn SessionClient.is_connected(c: SessionClient) -> bool {
+    c.conn is .Some(_)
+}
+
+pub fn SessionClient.prepare_creator(mut c: SessionClient) -> Result<(), ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if c.cancelled() {
+        return .Err(ClientError.new("JOB_CANCELLED", "Cancelled before startup"))
+    }
+    c.forget_gone_daemon()
+    if c.conn is .None {
+        match c.connect(c.options.autostart) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    c.check_protocol()
+}
+
+pub fn SessionClient.forget_gone_daemon(mut c: SessionClient) needs { ba_supervisor.SupOs, std.sys.Fs } {
+    if c.conn is .Some(conn) {
+        let exists = try { std.sys.Fs.exists(conn.socket.clone())? } catch { _ => false }
+        if !exists {
+            let old = c.conn
+            let Some(bl) = old else { return }
+            bl.close()
+            c.conn = .None
+        }
+    }
+}
+
+pub fn SessionClient.detach(mut c: SessionClient) {
+    c.started_by_us = false
+    c.started_token = .None
+}
+
+pub fn SessionClient.started_daemon(c: SessionClient) -> bool {
+    c.started_by_us
+}
+
+/// Refuse a session whose daemon speaks another wire protocol, before anything is sent.
+pub fn SessionClient.check_protocol(c: SessionClient) -> Result<(), ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } {
+    if c.explicit_socket() {
+        return .Ok(())
+    }
+    let manager = mcl_new_manager(c.runtime_root.clone())
+    let ours = ba_protocol.PROTOCOL_VERSION
+    let session = c.options.session_id.clone()
+    match manager.protocol_of(session.clone()) {
+        .Some(theirs) => {
+            if theirs != ours {
+                let restart = if theirs < ours {
+                    "Restart the session's daemon: save, then ba daemon restart --session ${session} (that ends what it runs).".clone()
+                } else {
+                    "Restart this MCP server so it runs the same ba as the daemon.".clone()
+                }
+                let described = if theirs == 0u32 {
+                    "none (ba 0.4.0 or older)".clone()
+                } else {
+                    "${theirs}"
+                }
+                let o = std.json.object()
+                o.push("session", .Str { value: session.clone() })
+                o.push("daemon_protocol", std.json.Value.from_u64(theirs.to_u64()))
+                o.push("client_protocol", std.json.Value.from_u64(ours.to_u64()))
+                return .Err(ClientError.new("INVALID_STATE",
+                    "ba protocol mismatch: session '${session}' runs a daemon on protocol ${described}, this ba speaks protocol ${ours}; nothing was sent. ${restart}")
+                    .with_hint(restart)
+                    .with_details(o.finish()))
+            }
+            .Ok(())
+        }
+        .None => .Ok(())
+    }
+}
+
+/// Connect for one command. With autostart false this only attaches.
+pub fn SessionClient.connect(mut c: SessionClient, autostart_in: bool) -> Result<(), ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let target = match resolve_session_target(c.options.clone(), c.runtime_root.clone()) {
+        .Ok(t) => t
+        .Err(e) => { return .Err(e) }
+    }
+    match check_socket_path(target.socket_path.clone(), c.runtime_root.clone()) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let fixed = c.explicit_socket()
+    let autostart = autostart_in && !fixed
+    if !fixed {
+        let live = mcl_is_live(c.runtime_root.clone(), c.options.session_id.clone())
+        if !live {
+            if autostart {
+                return c.start_daemon()
+            }
+            return .Err(c.not_live(target.clone()))
+        }
+    }
+    let path_exists = try { std.sys.Fs.exists(target.socket_path.clone())? } catch { _ => false }
+    if path_exists {
+        match c.attach(target.clone()) {
+            .Ok(_) => return .Ok(())
+            .Err(error) => {
+                if autostart && error.code == CODE_CONNECTION_ERROR {
+                    // fall through to start
+                } else if error.code == CODE_CONNECTION_ERROR {
+                    let hint = "Socket ${target.socket_path} exists but refused the connection; start 'ba daemon start --session ${c.options.session_id}'."
+                    return .Err(error.with_hint(hint))
+                } else {
+                    return .Err(error)
+                }
+            }
+        }
+    } else if !autostart {
+        return .Err(c.not_live(target.clone()))
+    }
+    c.start_daemon()
+}
+
+pub fn SessionClient.attach(mut c: SessionClient, target: SessionTarget) -> Result<(), ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } {
+    let conn = match BlenderClient.connect(target.socket_path.clone(), target.token.clone()) {
+        .Ok(b) => b
+        .Err(e) => { return .Err(e) }
+    }
+    conn.set_extensions(c.options.extensions.clone())
+    if c.cancellation is .Some(_) {
+        let idres = conn.identify(2000u64)
+        let conn2 = idres.1
+        conn = conn2
+        let serves = match idres.0 {
+            .Ok(s) => s
+            .Err(e) => {
+                conn.close()
+                return .Err(e)
+            }
+        }
+        if serves != c.options.session_id {
+            conn.close()
+            return .Err(ClientError.new("INVALID_STATE",
+                "Socket serves '${serves}', not '${c.options.session_id}'."))
+        }
+    }
+    match c.note_attached(target.clone()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            conn.close()
+            return .Err(e)
+        }
+    }
+    c.conn = .Some(conn)
+    .Ok(())
+}
+
+pub fn SessionClient.note_attached(c: SessionClient, target: SessionTarget) -> Result<(), ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } {
+    if c.explicit_socket() {
+        return .Ok(())
+    }
+    let token = match target.token {
+        .Some(t) => t
+        .None => return .Ok(())
+    }
+    if c.started_token is .Some(own) {
+        if own == token {
+            return .Ok(())
+        }
+    }
+    let manager = mcl_new_manager(c.runtime_root.clone())
+    match manager.mark_adopted(c.options.session_id.clone(), token.clone()) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(mcl_adoption_error(c.options.session_id.clone(), e.message.clone()))
+    }
+}
+
+pub fn SessionClient.not_live(c: SessionClient, target: SessionTarget) -> ClientError needs { std.sys.Env } {
+    if c.explicit_socket() {
+        let o = std.json.object()
+        o.push("session_id", .Str { value: c.options.session_id.clone() })
+        o.push("socket_path", .Str { value: target.socket_path.clone() })
+        return ClientError.connection("no daemon socket at ${target.socket_path}")
+            .with_details(o.finish())
+    }
+    let o = std.json.object()
+    o.push("session", .Str { value: c.options.session_id.clone() })
+    o.push("socket_path", .Str { value: target.socket_path.clone() })
+    ClientError.new("NOT_FOUND",
+        "session '${c.options.session_id}' is not live or parked; no daemon was started")
+        .with_hint("Call session_list; open/reset only to start over.")
+        .with_details(o.finish())
+}
+
+pub fn SessionClient.explicit_socket(c: SessionClient) -> bool needs { std.sys.Env } {
+    is_fixed_socket(c.options.clone())
+}
+
+/// Start or recover the session through the supervisor.
+pub fn SessionClient.start_daemon(mut c: SessionClient) -> Result<(), ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let config = match launch_config(c.options.respect_env) {
+        .Ok(cfg) => cfg
+        .Err(e) => { return .Err(e) }
+    }
+    if c.options.idle_shutdown_secs is .Some(secs) {
+        config.idle_shutdown_secs = secs
+    }
+    let org_cfg = config.clone()
+    let mgr = ba_supervisor.SessionManager.new(.Some(c.runtime_root.clone()), org_cfg)
+    if c.restoring {
+        mgr.daemon.env.push(("BAKU_REQUIRE_CHECKPOINT".clone(), "1".clone()))
+    }
+    if c.unclaimed {
+        mgr.daemon.env.push(("BAKU_UNCLAIMED".clone(), "1".clone()))
+    }
+    if c.options.daemon_bin is .Some(bin) {
+        mgr.daemon.program = .Some(bin.clone())
+    }
+    let was_live = mcl_is_live(c.runtime_root.clone(), c.options.session_id.clone())
+    let started_pair = match ba_supervisor.SessionManager.ensure_running(mut mgr, c.options.session_id.clone()) {
+        .Ok(sc) => sc
+        .Err(msg) => {
+            if c.cancelled() {
+                return .Err(ClientError.new("JOB_CANCELLED", "Cancelled before startup completed"))
+            }
+            if std.text.contains(msg.clone(), "SERVER_BUSY") || std.text.contains(msg.clone(), "WouldBlock") {
+                return .Err(ClientError.new("SERVER_BUSY", msg.clone()))
+            }
+            let o = std.json.object()
+            o.push("session_id", .Str { value: c.options.session_id.clone() })
+            let code = if std.text.contains(msg.clone(), "SESSION_CAPACITY:") {
+                "SESSION_CAPACITY".clone()
+            } else if c.restoring || std.text.contains(msg.clone(), "SESSION_RESTORE_FAILED:") {
+                "SESSION_RESTORE_FAILED".clone()
+            } else {
+                CODE_DAEMON_ERROR
+            }
+            return .Err(ClientError.new(code, msg.clone()).with_details(o.finish()))
+        }
+    }
+    let socket = started_pair.socket_path.clone()
+    let token = started_pair.token.clone()
+    let conn = match BlenderClient.connect(socket, .Some(token.clone())) {
+        .Ok(b) => b
+        .Err(error) => {
+            if !was_live && !c.restoring {
+                let mgr2 = mcl_new_manager(c.runtime_root.clone())
+                if mgr2.close_if_own(c.options.session_id.clone(), token.clone()) is .Err(close) {
+                    std.sys.Stdio.eprintln("[baku-mcp] warning: session '${c.options.session_id}' was not closed after a failed connect: ${close.message}")
+                }
+            }
+            return .Err(error)
+        }
+    }
+    let started = !was_live
+    if !started {
+        let mgr2 = mcl_new_manager(c.runtime_root.clone())
+        match mgr2.mark_adopted(c.options.session_id.clone(), token.clone()) {
+            .Ok(_) => {}
+            .Err(error) => {
+                conn.close()
+                return .Err(mcl_adoption_error(c.options.session_id.clone(), error.message.clone()))
+            }
+        }
+    }
+    conn.set_extensions(c.options.extensions.clone())
+    c.conn = .Some(conn)
+    c.started_by_us = started && !c.restoring
+    c.started_token = if c.started_by_us { .Some(token.clone()) } else { .None }
+    .Ok(())
+}
+
+pub fn SessionClient.call(mut c: SessionClient, cmd: str, params: std.json.Value) -> Result<std.json.Value, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge } {
+    c.call_streaming(cmd, params, { ev => mcl_noop_progress(ev) })
+}
+
+pub fn SessionClient.call_streaming(mut c: SessionClient, cmd: str, params: std.json.Value, progress: std.json.Value -> ()) -> Result<std.json.Value, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge } {
+    let can_wake = c.explicit_socket()
+    let _ = can_wake
+    let can_wake_now = !c.explicit_socket() && (c.can_wake || c.options.autostart)
+    if !can_wake_now {
+        return c.call_once(cmd, params, progress)
+    }
+    let first = c.call_once(cmd.clone(), params.clone(), progress)
+    if first is .Err(e) {
+        if !(e.code == "INVALID_STATE" && ba_supervisor.parking_refused(e.details.clone())) {
+            return first
+        }
+    } else {
+        return first
+    }
+    c.drop_conn()
+    progress({
+        let o = std.json.object()
+        o.push("stage", .Str { value: "parking".clone() })
+        o.finish()
+    })
+    let parked = match ba_supervisor.parking_after_park(c.runtime_root.clone(), c.options.session_id.clone()) {
+        .Ok(p) => p
+        .Err(msg) => return .Err(mss_state(msg))
+    }
+    let options = c.options.clone()
+    options.autostart = parked
+    let retry = SessionClient.new(options)
+    retry.cancellation = c.cancellation
+    retry.restoring = parked
+    let result = retry.call_once(cmd, params, progress)
+    c.build = retry.build.clone()
+    retry.close()
+    result
+}
+
+pub fn SessionClient.drop_conn(mut c: SessionClient) needs { ba_supervisor.SupOs } {
+    if c.conn is .Some(conn) {
+        conn.close()
+    }
+    c.conn = .None
+}
+
+pub fn SessionClient.call_once(mut c: SessionClient, cmd: str, params: std.json.Value, progress: std.json.Value -> ()) -> Result<std.json.Value, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge } {
+    if c.cancelled() {
+        c.drop_conn()
+        return .Err(ClientError.connection("the caller disconnected; the command was not sent"))
+    }
+    c.forget_gone_daemon()
+    let attach_only = cmd == "session.shutdown" || std.text.starts_with(cmd.clone(), "job.")
+    if c.cancellation is .None && !c.explicit_socket() && c.conn is .None {
+        let id = c.options.session_id.clone()
+        let parked_flag = ba_supervisor.parking_is_parked(c.runtime_root.clone(), id.clone())
+        let expiry_some = match ba_supervisor.parking_expiry(c.runtime_root.clone(), id.clone()) {
+            .Ok(o) => o is .Some(_)
+            .Err(msg) => return .Err(mss_state(msg))
+        }
+        let pending_some = match ba_supervisor.logical_pending(c.runtime_root.clone(), id.clone()) {
+            .Ok(o) => o is .Some(_)
+            .Err(msg) => return .Err(mss_state(msg))
+        }
+        if parked_flag || expiry_some || pending_some {
+            c.build = .Some(build_commit())
+            return logical_call(c.options.clone(), cmd, params, .None)
+        }
+        let generated = match ba_supervisor.logical_generated(c.runtime_root.clone(), id.clone()) {
+            .Ok(g) => g
+            .Err(msg) => return .Err(mss_state(msg))
+        }
+        if generated {
+            attach_only = true
+        }
+    }
+    if c.conn is .None {
+        match c.connect(c.options.autostart && !attach_only) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    if !(cmd == "session.ping" || cmd == "session.shutdown") {
+        match c.check_protocol() {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    if c.cancellation is .Some(cancel) {
+        if c.conn is .Some(conn) {
+            if !cancel.register(conn.fd) {
+                return .Err(ClientError.new("JOB_CANCELLED", "Request cancelled before dispatch"))
+            }
+        }
+    }
+    let outcome_res: Result<std.json.Value, ClientError> = .Err(ClientError.connection("daemon connection is not open"))
+    let outcome_sent = false
+    match move c.conn {
+        .Some(conn) => {
+            let ex = mcl_exchange(move conn, cmd.clone(), params.clone(), mcl_silence_limit(), progress)
+            outcome_res = ex.0
+            outcome_sent = ex.1
+            let conn2 = ex.2
+            c.conn = .Some(conn2)
+        }
+        .None => {
+            c.conn = .None
+        }
+    }
+    if c.conn is .Some(conn) {
+        let got_build = conn.build.clone()
+        if got_build is .Some(_) {
+            c.build = got_build
+        }
+    }
+    if c.cancellation is .Some(cancel) {
+        cancel.clear_socket()
+    }
+    let sent = outcome_sent
+    let result2: Result<std.json.Value, ClientError> = match move outcome_res {
+        .Ok(v) => .Ok(v)
+        .Err(error) => {
+            let unanswered = mcl_unanswered(error.clone())
+            if unanswered {
+                c.drop_conn()
+            }
+            if sent && unanswered {
+                .Err(mcl_outcome_unknown(c.options.session_id.clone(), error))
+            } else {
+                .Err(error)
+            }
+        }
+    }
+    if cmd == "session.shutdown" {
+        c.drop_conn()
+        let manager = mcl_new_manager(c.runtime_root.clone())
+        match result2 {
+            .Ok(value) => {
+                let out = manager.await_shutdown_exit(c.options.session_id.clone(), value)
+                return .Ok(out)
+            }
+            .Err(e) => return .Err(e)
+        }
+    }
+    match result2 {
+        .Ok(v) => .Ok(v)
+        .Err(error) => {
+            if error.code == "SESSION_STOPPING" {
+                .Err(error.with_hint("The session was shutting down and the command did not run; call it again."))
+            } else {
+                .Err(error)
+            }
+        }
+    }
+}
+
+pub fn SessionClient.daemon_build(c: SessionClient) -> Option<str> {
+    c.build.clone()
+}
+
+pub fn SessionClient.close(mut c: SessionClient) needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    c.drop_conn()
+    let was_started = c.started_by_us
+    let token = c.started_token.clone()
+    c.started_by_us = false
+    c.started_token = .None
+    if was_started && token is .Some(tok) {
+        let manager = mcl_new_manager(c.runtime_root.clone())
+        if manager.close_if_own(c.options.session_id.clone(), tok.clone()) is .Err(error) {
+            std.sys.Stdio.eprintln("[baku-mcp] warning: session '${c.options.session_id}' was not closed at exit: ${error.message}")
+        }
+    }
+}
+
+pub fn build_commit() -> str needs { ba_bridge.Bridge } {
+    let raw = ba_bridge.decode_bsl(ba_bridge.rt_static_data(6u8))
+    if raw.len() > 1u64 {
+        return raw[1u64].clone()
+    }
+    "unknown"
+}
+
+pub fn build_version() -> str needs { ba_bridge.Bridge } {
+    let raw = ba_bridge.decode_bsl(ba_bridge.rt_static_data(6u8))
+    if raw.len() > 0u64 {
+        return raw[0u64].clone()
+    }
+    "0.7.5"
+}
+
+/// Config for an auto-started daemon: the config file (BAKU_CONFIG, else
+/// ~/.config/baku/config.json), then the BAKU_* overrides when the environment
+/// is respected.
+pub fn launch_config(respect_env: bool) -> Result<ba_protocol.BaConfig, ClientError> needs { std.sys.Env, std.sys.Fs } {
+    let config = match ba_protocol.BaConfig.load_file(ba_protocol.BaConfig.config_path()) {
+        .Ok(c) => c
+        .Err(e) => { return .Err(mcl_config_error(e)) }
+    }
+    if respect_env {
+        match config.apply_env_overrides() {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(mcl_config_error(e)) }
+        }
+    }
+    .Ok(config)
+}
+
+priv fn mcl_config_error(error: str) -> ClientError {
+    ClientError.new(CODE_DAEMON_ERROR, "cannot start a daemon: ${error}")
+        .with_hint("Fix the config file or the BAKU_* value named above, then retry.")
+}
+
+/// Compute the runtime root exactly like ba-supervisor does.
+pub fn runtime_root(runtime_dir: Option<str>) -> str needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } {
+    let manager = ba_supervisor.SessionManager.new(runtime_dir.clone(), ba_protocol.BaConfig.default())
+    manager.runtime_root.clone()
+}
+
+/// Resolve the socket and token for a session.
+pub fn resolve_session_target(options: SessionClientOptions, runtime_root_in: str) -> Result<SessionTarget, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } {
+    match validate_session_id(options.session_id.clone()) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let env_socket: Option<str> = .None
+    let env_token: Option<str> = .None
+    if options.respect_env {
+        env_socket = std.sys.Env.var("BAKU_SOCKET")
+        env_token = std.sys.Env.var("BAKU_TOKEN")
+    }
+    let socket_override: Option<str> = if options.socket_path is .Some(sp) {
+        .Some(sp.clone())
+    } else {
+        env_socket.clone()
+    }
+    if socket_override is .Some(sock) {
+        let tok: Option<str> = if options.token is .Some(t) { .Some(t.clone()) } else { env_token.clone() }
+        return .Ok(SessionTarget {
+            session_id: options.session_id.clone(),
+            socket_path: sock,
+            token: tok,
+        })
+    }
+    let manager = ba_supervisor.SessionManager.new(.Some(runtime_root_in.clone()), ba_protocol.BaConfig.default())
+    if mcl_is_live(runtime_root_in.clone(), options.session_id.clone()) {
+        if manager.read_record(options.session_id.clone()) is .Some(record) {
+            return .Ok(SessionTarget {
+                session_id: options.session_id.clone(),
+                socket_path: record.socket_path.clone(),
+                token: .Some(record.token.clone()),
+            })
+        }
+    }
+    .Ok(SessionTarget {
+        session_id: options.session_id.clone(),
+        socket_path: ba_supervisor.socket_path_for(runtime_root_in.clone(), options.session_id.clone()),
+        token: .None,
+    })
+}
+
+pub fn validate_session_id(session_id: str) -> Result<(), ClientError> {
+    match ba_supervisor.validate_session_id(session_id.clone()) {
+        .Ok(_) => .Ok(())
+        .Err(_) => {
+            .Err(ClientError.new("VALIDATION_ERROR", "invalid session id '${session_id}'")
+                .with_hint("Session ids are 1-64 characters of [A-Za-z0-9._-], starting with a letter or digit."))
+        }
+    }
+}
+
+/// Whether an explicit socket (not a supervised session) is in use.
+pub fn is_fixed_socket(options: SessionClientOptions) -> bool needs { std.sys.Env } {
+    if options.socket_path is .Some(_) {
+        return true
+    }
+    options.respect_env && std.sys.Env.var("BAKU_SOCKET") is .Some(_)
+}
+
+/// The name a fixed socket serves.
+pub fn fixed_identity(options: SessionClientOptions) -> Result<str, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } {
+    if !is_fixed_socket(options.clone()) {
+        return .Err(ClientError.new("INVALID_STATE", "this client is not attached to a fixed socket")
+            .with_hint("Pass socket_path or set BAKU_SOCKET to use the fixed socket's session id."))
+    }
+    let root = runtime_root(options.runtime_dir.clone())
+    let target = match resolve_session_target(options.clone(), root.clone()) {
+        .Ok(t) => t
+        .Err(e) => { return .Err(e) }
+    }
+    match check_socket_path(target.socket_path.clone(), root.clone()) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let conn = match BlenderClient.connect(target.socket_path.clone(), target.token.clone()) {
+        .Ok(b) => b
+        .Err(e) => { return .Err(e) }
+    }
+    let idres = conn.identify(2000u64)
+    let res = idres.0
+    idres.1.close()
+    res
+}
+
+pub fn check_socket_path(path: str, runtime_root_in: str) -> Result<(), ClientError> needs { ba_supervisor.SupOs } {
+    let max = ba_supervisor.max_socket_path_bytes()
+    if path.len() > max {
+        let msg = ba_protocol.socket_path_too_long(path.clone(), max, runtime_root_in)
+        return .Err(ClientError.connection(msg).with_hint(ba_protocol.RUNTIME_DIR_HINT))
+    }
+    .Ok(())
+}

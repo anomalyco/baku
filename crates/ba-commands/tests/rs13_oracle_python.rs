@@ -3,8 +3,8 @@
 //! introspection-only, so no render is required.
 
 use ba_commands::{HandlerRegistry, SessionState};
-use ba_protocol::{BaConfig, CommandError, ErrorCode};
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::{BaConfig, CommandError, ErrorCode};
+use ba_commands::spec_abi::SpecRegistry;
 use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::time::Instant;

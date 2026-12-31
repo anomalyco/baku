@@ -1,12 +1,12 @@
 //! `lifecycle` (GPU-free): M-LIFE-1..4 from tear/PROPERTIES.md, on a supervised session and the
 //! real `ba` CLI pointed at the trial's runtime dir.
 //!
-//! The main session is started through `ba_supervisor::SessionManager` with idle shutdown off.
+//! The main session is started through the session manager with idle shutdown off.
 //! Actions edit its scene (raw socket or `ba`), save snapshots (through the supervisor, which
 //! tracks them, or through `ba`), SIGKILL the daemon by its exact PID and let the supervisor (or
 //! the next `ba` command) bring it back, stop it every documented way (`session.shutdown` over the
-//! socket or `ba`, `ba daemon stop --session`, `SessionManager::stop`, `ba daemon restart`) and
-//! start it again (the next `ba` command, `ba daemon start`, `SessionManager::call`). Idle
+//! socket or `ba`, `ba daemon stop --session`, the session manager stop, `ba daemon restart`) and
+//! start it again (the next `ba` command, `ba daemon start`, the session manager call). Idle
 //! shutdown runs on throwaway supervised daemons started with a short `--idle-shutdown`.
 //!
 //! The model is the scene a freshly booted daemon has (recorded at open through the bpy probe,
@@ -14,7 +14,7 @@
 //! the trial created ([`crate::model::Scene`]), and the last snapshot saved since the session's
 //! last stop.
 //!
-//! - **M-LIFE-1** after SIGKILL and the recovery by the next command (`SessionManager::call` or
+//! - **M-LIFE-1** after SIGKILL and the recovery by the next command (the session manager call or
 //!   `ba`, both report `_recovered` and `_recovery.restored_snapshot`) the scene is the last
 //!   snapshot's (saved through either front door), or the fresh scene when none was saved since
 //!   the last stop. A mutating `ba` command sent right after the SIGKILL either succeeds on the
@@ -34,7 +34,7 @@
 //!   answers, the fresh scene, no snapshots, no file, not dirty, and `ba daemon status/list`
 //!   report it running with the life lock holder's PID.
 //! - **M-LIFE-5** after every step, a daemon of the session runs exactly when the model says it
-//!   is up, and running means its life lock is held (`ba_supervisor::probe`).
+//!   is up, and running means its life lock is held the life-lock probe.
 //! - **M-LIFE-6** nothing is replaced or deleted under a held lock: the daemon the trial knows still
 //!   holds it, and the last snapshot it saved is still there. A daemon whose lock file was removed
 //!   exits without deleting anything, and the next command recovers as after a crash (M-LIFE-1);
@@ -51,7 +51,7 @@ use crate::harness::daemon::{SIGKILL, bin_tool, endpoint_present, process_alive}
 use crate::harness::probe::probe;
 use crate::harness::{AppTest, Choice, Client, Ctx, Daemon, DaemonOpts, test};
 use crate::model::{self, MeshCounts, Obj, Scene, Source};
-use ba_supervisor::probe as probe_lock;
+use crate::harness::sup_shim::probe as probe_lock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -83,7 +83,7 @@ pub enum StopHow {
     CliShutdown,
     /// `ba daemon stop --session <name>`.
     CliStop,
-    /// `SessionManager::stop`.
+    /// the session manager stop.
     Manager,
     /// `ba daemon restart --session <name>` (a stop then a start).
     CliRestart,
@@ -95,7 +95,7 @@ pub enum StartHow {
     CliCommand,
     /// `ba daemon start --session <name>`.
     CliDaemonStart,
-    /// `SessionManager::call` (auto-start through the supervisor).
+    /// the session manager call (auto-start through the supervisor).
     Supervisor,
 }
 
@@ -1466,7 +1466,7 @@ impl AppTest for Lifecycle {
         let m = app.d.manager().expect("supervised");
         m.stop(app.d.session())
             .map_err(|e| Failure::assert("M-ALL-3@stop", format!("SessionManager::stop: {e}")))?;
-        ba_supervisor::wait_gone(app.d.life_lock(), Instant::now() + EXIT_GRACE);
+        crate::harness::sup_shim::wait_gone(app.d.life_lock(), Instant::now() + EXIT_GRACE);
         app.d.check_leaks().map_err(|mut e| {
             // Say who still holds the session: a daemon the trial killed (still exiting) or
             // another one.

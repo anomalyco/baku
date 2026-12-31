@@ -14,8 +14,8 @@
 //! because the GPU ran out of memory (Cycles: "Out of memory in CUDA queue enqueue ...") gets the
 //! same out-of-memory hint and details instead of the generic BLENDER_ERROR hint.
 
-use ba_protocol::platform::OwnerOnly;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::platform::OwnerOnly;
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -99,7 +99,7 @@ fn failed_out_of_memory(error: CommandError, report: &ConsoleReport) -> CommandE
     {
         return error;
     }
-    let memory = ba_supervisor::vram::query_gpu_memory();
+    let memory = crate::engine_os::vram::query_gpu_memory();
     details.insert("gpu_out_of_memory".into(), json!(true));
     details.insert("gpu_messages".into(), json!(report.out_of_memory));
     details.insert("free_vram_mib".into(), json!(memory.map(|m| m.free_mib)));
@@ -511,11 +511,11 @@ struct Capture {
     saved: [libc::c_int; 2],
 }
 
-/// A read-write file in the scratch folder ([`ba_protocol::scratch_dir`]), unlinked as soon as it
+/// A read-write file in the scratch folder ([`ba_core::engine_abi::scratch_dir`]), unlinked as soon as it
 /// is open, so nothing is left behind whatever happens to the daemon.
 fn scratch_file() -> std::io::Result<File> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = ba_protocol::scratch_dir();
+    let dir = ba_core::engine_abi::scratch_dir();
     std::fs::create_dir_all(&dir)?;
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let path = dir.join(format!("render-console-{}-{n}", std::process::id()));

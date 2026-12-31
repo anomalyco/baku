@@ -4,9 +4,9 @@
 //!
 //! 100% zero JSON on the wire or hot path. 100% domain-agnostic.
 
+use crate::wire_min::bku2::{self, ExtStateSyncEntry};
 use ba_ext::native_v2::{NativeExtError, encode_ext_list_v2};
 use ba_ffi::ext::native_ext_registry;
-use ba_ui_rpc::bku2::{self, ExtStateSyncEntry};
 
 #[derive(Debug)]
 pub(crate) enum ExtV2Rpc {
@@ -79,10 +79,9 @@ pub(crate) fn execute_on_actor(
             })
         }
         ExtV2Rpc::StateGet { entity, slot_id } => {
-            let found = ba_commands::handlers::ext_v2::read_engine_state_slot(
-                engine, &entity, &slot_id,
-            )
-            .map_err(|e| (format!("{:?}", e.code), e.message))?;
+            let found =
+                ba_commands::handlers::ext_v2::read_engine_state_slot(engine, &entity, &slot_id)
+                    .map_err(|e| (format!("{:?}", e.code), e.message))?;
             let (present, hash, bytes) = match found {
                 Some(b) => (true, *blake3::hash(&b).as_bytes(), b),
                 None => (false, [0u8; 32], Vec::new()),
@@ -125,8 +124,8 @@ pub(crate) fn execute_on_actor(
                     reg.call_op(&op_name, scene_handle, &req)
                 }))
             });
-            let (call_result, edited) = deferred
-                .map_err(|e| ("INTERNAL_ERROR".to_owned(), e.to_string()))?;
+            let (call_result, edited) =
+                deferred.map_err(|e| ("INTERNAL_ERROR".to_owned(), e.to_string()))?;
             let resp = match call_result {
                 Ok(resp) => resp,
                 Err(e) => {

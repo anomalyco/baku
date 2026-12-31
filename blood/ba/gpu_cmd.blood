@@ -1,0 +1,287 @@
+namespace ba_cli
+
+// Machine-wide GPU slot CLI and admission (port of crates/ba-cli/src/gpu_cmd.rs).
+// Local commands share the same priority queue and lock prefix as daemon renders.
+
+pub struct GpuAdmission {
+    pub slot_handle: u64
+    pub path: str
+    pub index: u64
+    pub waited_ms: f64
+}
+
+priv fn gpc_str_value(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn gpc_str_opt(s: Option<str>) -> std.json.Value {
+    match s {
+        .Some(v) => std.json.Value.Str { value: v.clone() }
+        .None => std.json.Value.Null
+    }
+}
+
+priv fn gpc_io_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory (os error 2)".clone()
+        .Denied => "Permission denied (os error 13)".clone()
+        .Exists => "File exists (os error 17)".clone()
+        .NotDir => "Not a directory (os error 20)".clone()
+        .IsDir => "Is a directory (os error 21)".clone()
+        .Invalid => "Invalid argument (os error 22)".clone()
+        .NotEmpty => "Directory not empty (os error 39)".clone()
+        .TimedOut => "Connection timed out (os error 110)".clone()
+        .BrokenPipe => "Broken pipe (os error 32)".clone()
+        .UnexpectedEof => "unexpected end of file".clone()
+        .WouldBlock => "Resource temporarily unavailable (os error 11)".clone()
+        .NotPermitted => "Operation not permitted (os error 1)".clone()
+        .Other { code } => "I/O error (os error ${code})".clone()
+    }
+}
+
+priv fn gpc_has_explicit_session(g: Globals) -> bool needs { std.sys.Env } {
+    if g.has_session {
+        return true
+    }
+    match std.sys.Env.var("BAKU_SESSION") {
+        .Some(s) => !s.is_empty()
+        .None => false
+    }
+}
+
+priv fn gpc_slot_held_env() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("BA_GPU_SLOT_HELD") {
+        .Some(s) => !s.is_empty()
+        .None => false
+    }
+}
+
+/// Acquire a machine GPU slot for CLI work. Returns None when slots are
+/// unlimited; errors GPU_BUSY with the queue's message.
+pub fn gpc_acquire(g: Globals, workload: str) -> Result<Option<GpuAdmission>, CliError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs } {
+    let cfg = cli_load_config()?
+    if cfg.gpu_slots == 0u64 {
+        return .Ok(.None)
+    }
+    if gpc_slot_held_env() {
+        return .Err(cli_err_validation(
+            "Nested GPU reservation: run Baku directly outside gpu run",
+        ))
+    }
+    let session = if gpc_has_explicit_session(g.clone()) {
+        session_name(g.clone())
+    } else {
+        workload.clone()
+    }
+    let root = cli_runtime_root(g.clone())
+    let prefix = ba_supervisor.gpu_slot_prefix(cfg.clone(), root)
+    let priority = cfg.gpu_priority_of(session.clone())
+    let req = std.json.object()
+    req.push("slots", std.json.Value.from_u64(cfg.gpu_slots))
+    req.push("min_free_mib", std.json.Value.from_u64(cfg.gpu_min_free_mib))
+    req.push("prefix", gpc_str_value(prefix))
+    req.push("holder", gpc_str_value(session.clone()))
+    req.push("holder_lock", std.json.Value.Null)
+    req.push("priority", std.json.Value.from_i64(priority.to_i64()))
+    req.push("expected_mib", std.json.Value.from_u64(0u64))
+    req.push("refresh_ms", std.json.Value.from_u64(0u64))
+    let enq = match ba_supervisor.gs_enqueue(req.finish()) {
+        .Ok(h) => h
+        .Err(e) => return .Err(cli_err("GPU_BUSY", e))
+    }
+    let waiter = enq
+    let start_ms = ba_supervisor.sos_mono_ms()
+    let has_last = false
+    let last_reason = ""
+    let last_pos: u64 = 0u64
+    let last_emit_ms: u64 = 0u64
+    let loop_res: Result<GpuAdmission, str> = loop {
+        match ba_supervisor.gs_poll(waiter, 2u8, 0u64) {
+            .Err(e) => break .Err(e)
+            .Ok(pair) => {
+                if pair.0 {
+                    let admit = pair.1
+                    let slot_handle = ba_protocol.json_u64(admit.clone(), "slot_handle") ?? 0u64
+                    let path = ba_protocol.json_str(admit.clone(), "path") ?? ""
+                    let index = ba_protocol.json_u64(admit.clone(), "index") ?? 0u64
+                    let now = ba_supervisor.sos_mono_ms()
+                    let waited = if now >= start_ms { now - start_ms } else { 0u64 }
+                    break .Ok(GpuAdmission {
+                        slot_handle: slot_handle,
+                        path: path,
+                        index: index,
+                        waited_ms: waited.to_f64(),
+                    })
+                }
+                let wait = pair.1
+                let reason = ba_protocol.json_str(wait.clone(), "reason") ?? "slot"
+                let position = ba_protocol.json_u64(wait.clone(), "position") ?? 1u64
+                let queued = ba_protocol.json_u64(wait.clone(), "queued") ?? 0u64
+                let now = ba_supervisor.sos_mono_ms()
+                let emit = !has_last || reason != last_reason || position != last_pos ||
+                    now >= last_emit_ms + 5000u64
+                if emit {
+                    has_last = true
+                    last_reason = reason.clone()
+                    last_pos = position
+                    last_emit_ms = now
+                    let ev = std.json.object()
+                    ev.push("stage", gpc_str_value("gpu_wait"))
+                    ev.push("session", gpc_str_value(session.clone()))
+                    ev.push("waiting_for", gpc_str_value(reason))
+                    ev.push("position", std.json.Value.from_u64(position))
+                    ev.push("queued", std.json.Value.from_u64(queued))
+                    std.sys.Stdio.eprintln(ba_protocol.json_encode_sorted(ev.finish()))
+                }
+                let sleep_ms = ba_protocol.json_u64(wait.clone(), "sleep_ms") ?? 20u64
+                ba_supervisor.sos_sleep_ms(sleep_ms)
+            }
+        }
+    }
+    match loop_res {
+        .Ok(adm) => .Ok(.Some(adm))
+        .Err(e) => {
+            ba_supervisor.gs_cancel(waiter)
+            .Err(cli_err("GPU_BUSY", e))
+        }
+    }
+}
+
+pub fn gpc_release(adm: GpuAdmission) needs { ba_supervisor.SupOs } {
+    ba_supervisor.gs_release(adm.slot_handle)
+}
+
+priv fn gpc_release_opt(adm: Option<GpuAdmission>) needs { ba_supervisor.SupOs } {
+    match adm {
+        .Some(a) => ba_supervisor.gs_release(a.slot_handle)
+        .None => {}
+    }
+}
+
+priv fn gpc_file_stem(path: str) -> Option<str> {
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    let name = path[start..path.len()].clone()
+    if name.is_empty() {
+        return .None
+    }
+    let dot: Option<u64> = .None
+    let j: u64 = 1u64
+    while j < name.len() {
+        if name.byte(j) == 46u8 {
+            dot = .Some(j)
+        }
+        j = j + 1u64
+    }
+    match dot {
+        .Some(d) => .Some(name[0..d].clone())
+        .None => .Some(name)
+    }
+}
+
+priv fn gpc_spawn_inherit(program: str, args: Vec<str>, held_path: str) -> Result<i32, CliError>
+    needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let cmd = std.sys.command(program.clone())
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    let envs = std.sys.Env.vars()
+    let entries = Vec.with_capacity<str>(envs.len() + 1u64)
+    let found = false
+    for kv in envs {
+        if kv.0 == "BA_GPU_SLOT_HELD" {
+            found = true
+            entries.push("BA_GPU_SLOT_HELD=${held_path}")
+        } else {
+            entries.push("${kv.0}=${kv.1}")
+        }
+    }
+    if !found {
+        entries.push("BA_GPU_SLOT_HELD=${held_path}")
+    }
+    cmd.env = .Some(entries)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let out_res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match out_res {
+        .Ok(out) => {
+            match out.status {
+                .Code { code } => .Ok(code.to_i32())
+                .Signal { .. } => .Ok(1i32)
+                .Unknown => .Ok(1i32)
+            }
+        }
+        .Err(e) => .Err(cli_err_internal("Cannot run ${program}: ${gpc_io_text(e.kind)}"))
+    }
+}
+
+priv fn gpc_execute(g: Globals, args: Vec<str>) -> Result<i32, CliError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs } {
+    if args.len() == 1u64 && args[0] == "status" {
+        let cfg = cli_load_config()?
+        let root = cli_runtime_root(g.clone())
+        let snap = ba_supervisor.gs_status_snapshot(cfg, root)
+        cli_print_json(snap, g.pretty)
+        return .Ok(0)
+    }
+    if args.len() >= 3u64 && args[0] == "run" && args[1] == "--" {
+        let program = args[2].clone()
+        match gpc_file_stem(program.clone()) {
+            .Some(stem) => {
+                if stem == "ba" || stem == "ba-daemon" {
+                    return .Err(cli_err_validation(
+                        "Run Baku directly: renders and fluid solves already take a GPU slot",
+                    ))
+                }
+            }
+            .None => {}
+        }
+        let adm = gpc_acquire(g.clone(), "external".clone())?
+        let held_path = match adm {
+            .Some(a) => a.path.clone()
+            .None => "".clone()
+        }
+        let wait_ms: f64 = match adm {
+            .Some(a) => a.waited_ms
+            .None => 0.0
+        }
+        let slot_val: std.json.Value = match adm {
+            .Some(a) => std.json.Value.from_u64(a.index)
+            .None => std.json.Value.Null
+        }
+        let ev = std.json.object()
+        ev.push("stage", gpc_str_value("running"))
+        ev.push("gpu_wait_ms", std.json.Value.from_f64(wait_ms))
+        ev.push("slot", slot_val)
+        std.sys.Stdio.eprintln(ba_protocol.json_encode_sorted(ev.finish()))
+        let rest = Vec.with_capacity<str>(args.len() - 3u64)
+        let ri: u64 = 3u64
+        while ri < args.len() {
+            rest.push(args[ri].clone())
+            ri = ri + 1u64
+        }
+        let spawn_res = gpc_spawn_inherit(program, rest, held_path)
+        gpc_release_opt(adm)
+        return spawn_res
+    }
+    .Err(cli_err_parse(
+        "Usage: ba gpu status | ba gpu run -- PROGRAM [ARG...]",
+        "".clone(),
+    ))
+}
+
+pub fn exec_gpu(g: Globals, args: Vec<str>) -> i32
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs } {
+    match gpc_execute(g.clone(), args) {
+        .Ok(code) => code
+        .Err(e) => cli_print_err(e, g.pretty)
+    }
+}

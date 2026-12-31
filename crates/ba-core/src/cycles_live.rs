@@ -3353,11 +3353,10 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn broker_shutdown_stops_external_renderer_handles() -> Result<()> {
+    fn session_shutdown_stops_external_renderer_handles() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let worker = script(temp.path(), "import sys\nfor line in sys.stdin: pass\n")?;
-        let broker = crate::CoreBroker::start_stores([("live".into(), store())])?;
-        let session = broker.session("live").unwrap();
+        let session = crate::Session::from_store(store());
         let config = LiveConfig::new(worker, 8, 8, vec![1, 2]);
         let first = session.start_cycles(config.clone())?;
         assert!(Arc::ptr_eq(&first, &session.start_cycles(config.clone())?));
@@ -3367,7 +3366,7 @@ for line in sys.stdin:
         })?;
         assert!(first.is_closed());
         assert!(!second.is_closed());
-        drop(broker);
+        drop(session);
         assert!(second.is_closed());
         assert!(
             second
@@ -3431,7 +3430,7 @@ with open(path, "xb+") as slot:
     }
     #[test]
     fn viewport_publishes_without_stealing_local_frames() -> Result<()> {
-        use ba_ui_rpc::live::Event;
+        use crate::viewport::ViewportFrame;
         let temp = tempfile::tempdir()?;
         let body = format!(
             "{EMIT}\nimport time\nseq = 0\nfor line in sys.stdin:\n    req = json.loads(line)\n    time.sleep(0.2)\n    for spp in req[\"progressive_samples\"]:\n        seq += 1\n        emit(req[\"revision\"], req[\"width\"], req[\"height\"], spp, seq, spp == req[\"progressive_samples\"][-1])\n"
@@ -3445,17 +3444,14 @@ with open(path, "xb+") as slot:
         assert_eq!((second.revision, second.samples_done), (0, 3));
         let (seq, event) = viewport.latest(0).expect("published viewport frame");
         assert!(seq >= 1);
-        let Event::ViewportFrame {
+        let ViewportFrame {
             revision,
             samples,
             width,
             height,
             converged,
             png,
-        } = event.as_ref()
-        else {
-            panic!("expected viewport frame");
-        };
+        } = event.as_ref();
         assert_eq!(*revision, 0);
         assert_eq!((*width, *height), (8, 6));
         assert_eq!(*samples, 3);
@@ -3478,7 +3474,7 @@ with open(path, "xb+") as slot:
         let viewport = renderer.viewport();
         assert!(matches!(
             &*viewport.latest(0).unwrap().1,
-            ba_ui_rpc::live::Event::ViewportFrame {
+            crate::viewport::ViewportFrame {
                 converged: true,
                 ..
             }

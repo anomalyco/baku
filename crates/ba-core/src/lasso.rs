@@ -11,7 +11,7 @@ use crate::dom::geom::math::{
     normalize, scale, sub, transform_point, translation, v3, with_translation,
 };
 use ba_blend::{Blend, Value as BlendValue};
-use ba_protocol::{CommandError, ErrorCode};
+use crate::engine_abi::{CommandError, ErrorCode};
 use ba_scene_graph::{Affine, Entity, Id, NULL, Snapshot};
 use image::{ImageReader, Rgba, RgbaImage};
 use serde_json::{Value, json};

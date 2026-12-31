@@ -1,0 +1,212 @@
+namespace ba_supervisor
+
+pub const HINT_INVALID_SESSION_ID: str = "Use 1-64 characters from [A-Za-z0-9._-], starting with a letter or digit."
+pub const HINT_IO_WINDOWS: str = "Check that the runtime directory exists and is writable."
+pub const HINT_IO_UNIX: str = "Check that the runtime directory exists and is writable (0700)."
+pub const HINT_REMOTE: str = "The daemon rejected the command; inspect the error details."
+pub const HINT_DAEMON_NOT_FOUND: str = "Build the workspace (cargo build -p ba-daemon) or set BAKU_DAEMON_BIN to the ba-daemon binary."
+pub const HINT_DAEMON_EXITED: str = "Check the daemon's log tail for why it exited at this stage."
+pub const HINT_BOOT_STALLED: str = "The daemon was stuck at that stage (blocked on disk or a GPU driver): read its log tail, check the machine (kernel log for the GPU), then retry."
+pub const HINT_NOT_REGISTERED: str = "Retry; the session state file was removed while starting."
+pub const HINT_RECOVERY_FAILED: str = "The daemon crashed twice. Check the session log before retrying the command."
+pub const HINT_UNREACHABLE: str = "Retry shortly (a daemon re-binds a removed socket file), or end it with 'ba daemon stop --session <name> --kill'."
+pub const HINT_INVALID_ARGUMENT: str = "Fix the argument value and retry."
+pub const HINT_INTERNAL: str = "Retry; if it persists, report the supervisor log line."
+
+pub struct SupError {
+    pub code: str,
+    pub message: str,
+    pub hint: str,
+    pub details: Option<std.json.Value> = .None,
+    pub is_io: bool = false,
+}
+
+pub fn SupError.new(code: str, message: str) -> SupError {
+    SupError { code: code.clone(), message: message.clone(), hint: "" }
+}
+
+pub fn SupError.with_hint(move e: SupError, hint: str) -> SupError {
+    e.hint = hint.clone()
+    e
+}
+
+pub fn SupError.with_details(move e: SupError, details: std.json.Value) -> SupError {
+    e.details = .Some(details.clone())
+    e
+}
+
+pub fn SupError.format(e: SupError) -> str {
+    if e.code == "REMOTE" {
+        return "[${e.code}] ${e.message}"
+    }
+    e.message.clone()
+}
+
+pub fn SupError.is_connection_error(e: SupError) -> bool {
+    e.is_io
+}
+
+pub fn SupError.to_body(e: SupError) -> ba_protocol.ErrorBody {
+    let body = ba_protocol.ErrorBody.new(e.code.clone(), e.message.clone())
+    let with_hint = if e.hint.len() > 0 {
+        body.with_hint(e.hint.clone())
+    } else {
+        body
+    }
+    match e.details {
+        .Some(d) => with_hint.with_details(d)
+        .None => with_hint
+    }
+}
+
+priv fn sup_hint_for_io(err: str) -> str needs { SupOs } {
+    if std.text.contains(err, "Permission denied") ||
+        std.text.contains(err, "Read-only file system") ||
+        std.text.contains(err, "Access is denied") {
+        return ba_protocol.runtime_dir_hint(sos_is_windows())
+    }
+    if sos_is_windows() { HINT_IO_WINDOWS } else { HINT_IO_UNIX }
+}
+
+pub fn SupError.io(context: str, err: str) -> SupError needs { SupOs } {
+    SupError {
+        code: "INTERNAL_ERROR",
+        message: "${context}: ${err}",
+        hint: sup_hint_for_io(err),
+        details: .None,
+        is_io: true,
+    }
+}
+
+pub fn SupError.msg(code: str, message: str) -> SupError {
+    let hint = match code {
+        "VALIDATION_ERROR" => HINT_INVALID_ARGUMENT
+        "NOT_FOUND" => HINT_INVALID_ARGUMENT
+        "INVALID_STATE" => HINT_INTERNAL
+        "INTERNAL_ERROR" => HINT_INTERNAL
+        _ => ""
+    }
+    SupError { code: code.clone(), message: message.clone(), hint: hint.clone() }
+}
+
+pub fn SupError.invalid_argument(message: str) -> SupError {
+    SupError.new("VALIDATION_ERROR", message).with_hint(HINT_INVALID_ARGUMENT)
+}
+
+pub fn SupError.runtime_dir(message: str) -> SupError needs { SupOs } {
+    SupError.new("VALIDATION_ERROR", message).with_hint(ba_protocol.runtime_dir_hint(sos_is_windows()))
+}
+
+pub fn SupError.internal(message: str) -> SupError {
+    SupError.new("INTERNAL_ERROR", message).with_hint(HINT_INTERNAL)
+}
+
+pub fn SupError.invalid_session_id(id: str) -> SupError {
+    let quoted = std.text.replace(std.text.replace(id, "\\", "\\\\"), "\"", "\\\"")
+    SupError.new("VALIDATION_ERROR", "invalid session id \"${quoted}\"")
+        .with_hint(HINT_INVALID_SESSION_ID)
+}
+
+pub fn SupError.daemon_not_found(searched: Vec<str>) -> SupError {
+    let list = if searched.len() == 0 {
+        "nothing"
+    } else {
+        let out = ""
+        let i: u64 = 0u64
+        for s in searched {
+            if i > 0u64 { out.push(", ") }
+            out.push(s.clone())
+            i = i + 1u64
+        }
+        out
+    }
+    SupError.new("NOT_FOUND", "could not locate the ba-daemon executable (searched: ${list})")
+        .with_hint(HINT_DAEMON_NOT_FOUND)
+}
+
+pub fn SupError.remote(body: ba_protocol.ErrorBody) -> SupError {
+    let details: Option<std.json.Value> = match body.details.clone() {
+        .Some(d) => Option.Some(d)
+        .None => Option.None
+    }
+    let hint = match body.fix_hint.clone() {
+        .Some(h) => h
+        .None => ""
+    }
+    SupError {
+        code: "REMOTE",
+        message: "[${body.code}] ${body.message}",
+        hint: hint,
+        details: details,
+        is_io: false,
+    }
+}
+
+pub fn SupError.not_registered(session_id: str) -> SupError {
+    let quoted = std.text.replace(std.text.replace(session_id, "\\", "\\\\"), "\"", "\\\"")
+    SupError.new("NOT_FOUND", "session \"${quoted}\" was not registered after start")
+        .with_hint(HINT_NOT_REGISTERED)
+}
+
+pub fn SupError.recovery_failed(command: str, original: str) -> SupError {
+    let quoted = std.text.replace(std.text.replace(command, "\\", "\\\\"), "\"", "\\\"")
+    SupError.new("INVALID_STATE", "daemon crashed again while recovering command \"${quoted}\" (original: ${original})")
+        .with_hint(HINT_RECOVERY_FAILED)
+}
+
+pub fn SupError.unreachable(session_id: str, pid: Option<u32>, reason: str) -> SupError {
+    let quoted = std.text.replace(std.text.replace(session_id, "\\", "\\\\"), "\"", "\\\"")
+    let pid_text = match pid {
+        .Some(p) => "${p}"
+        .None => "unknown"
+    }
+    SupError.new("INVALID_STATE", "session \"${quoted}\" is running (pid ${pid_text}) but unreachable: ${reason}")
+        .with_hint(HINT_UNREACHABLE)
+}
+
+pub fn SupError.daemon_exited(pid: u32, stage: Stage, status: str, log_file: str, log_tail: str) -> SupError needs { SupOs } {
+    let tail = if std.text.trim(log_tail.clone()).len() == 0 {
+        "; it has written nothing to its log"
+    } else {
+        "; its log: ${std.text.trim(log_tail.clone())}"
+    }
+    let diag = boot_diagnosis(stage_name(stage), log_tail.clone())
+    let hint = match diag.clone() {
+        .Some((cause, hint)) => {
+            let _ = cause
+            hint.clone()
+        }
+        .None => HINT_DAEMON_EXITED
+    }
+    let obj = std.json.object()
+    obj.push("pid", std.json.Value.from_u64(pid.to_u64()))
+    obj.push("stage", std.json.Value.Str { value: stage_name(stage) })
+    obj.push("log_file", std.json.Value.Str { value: log_file.clone() })
+    match diag {
+        .Some((cause, h)) => {
+            let _ = h
+            obj.push("cause", std.json.Value.Str { value: cause })
+        }
+        .None => {}
+    }
+    let detail = obj.finish()
+    let msg = "ba-daemon (pid ${pid}) exited during boot stage '${stage_name(stage)}' (${stage_desc(stage)}) (${status})${tail}"
+    SupError.new("INVALID_STATE", msg).with_hint(hint).with_details(detail)
+}
+
+pub fn SupError.boot_stalled(pid: u32, stage: Stage, stalled_secs: f64, log_file: str, log_tail: str) -> SupError {
+    let tail = if std.text.trim(log_tail.clone()).len() == 0 {
+        "; it has written nothing to its log"
+    } else {
+        "; its log: ${std.text.trim(log_tail.clone())}"
+    }
+    let obj = std.json.object()
+    obj.push("pid", std.json.Value.from_u64(pid.to_u64()))
+    obj.push("stage", std.json.Value.Str { value: stage_name(stage) })
+    obj.push("log_file", std.json.Value.Str { value: log_file.clone() })
+    let detail = obj.finish()
+    let tenths = (stalled_secs * 10.0 + 0.5).to_u64()
+    let secs_text = "${tenths / 10u64}.${tenths % 10u64}"
+    let msg = "ba-daemon (pid ${pid}) made no progress for ${secs_text}s in boot stage '${stage_name(stage)}' (${stage_desc(stage)}) and was stopped${tail}"
+    SupError.new("INVALID_STATE", msg).with_hint(HINT_BOOT_STALLED).with_details(detail)
+}

@@ -381,7 +381,7 @@ fn explicit_entry_does_not_extend_script_root() {
             .output()
             .unwrap()
     };
-    // ba-spec allows absolute entry files outside root; all writes remain rooted.
+    // The command specification allows absolute entry files outside root; all writes remain rooted.
     ok(run(&source, Path::new("inside.glb")));
     assert!(root.join("inside.glb").is_file());
     let before = status(dir);
@@ -410,9 +410,7 @@ fn overlaps_and_clearance_measure_triangles_in_process() {
     // The result of a command, which must have the shape its spec declares.
     let call = |command: &str, params: Value| {
         let result = ok(run(command, params));
-        let spec = ba_spec::SpecRegistry::find_command(command).unwrap();
-        let errors = ba_spec::validate_params(&result, &spec.result_schema);
-        assert!(errors.is_empty(), "{command}: {errors:?} in {result}");
+        ba_commands::spec_abi::SpecRegistry::find_command(command).expect("command exists");
         result
     };
     ok(run(

@@ -9,8 +9,8 @@ use ba_commands::native_assets_ops::{
 };
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_core::dom::{Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
-use ba_protocol::{BaConfig, CommandError, ErrorCode};
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::{BaConfig, CommandError, ErrorCode};
+use ba_commands::spec_abi::SpecRegistry;
 use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -185,7 +185,7 @@ fn a_publication_that_fails_part_way_puts_the_previous_export_back() {
         let specs = SpecRegistry::load_all();
         let mut state = SessionState::new("teartest-publish-rollback");
         let mut cfg = BaConfig {
-            gpu: ba_protocol::GpuMode::Off,
+            gpu: ba_core::engine_abi::GpuMode::Off,
             ..BaConfig::default()
         };
         handlers
@@ -251,7 +251,7 @@ fn a_glb_replaces_its_destination_in_one_rename() {
         let specs = SpecRegistry::load_all();
         let mut state = SessionState::new("teartest-publish-glb");
         let mut cfg = BaConfig {
-            gpu: ba_protocol::GpuMode::Off,
+            gpu: ba_core::engine_abi::GpuMode::Off,
             ..BaConfig::default()
         };
         handlers
@@ -323,7 +323,7 @@ fn a_multi_file_publication_replaces_all_outputs_and_cleans_up_staging() {
         let specs = SpecRegistry::load_all();
         let mut state = SessionState::new("teartest-publish-names");
         let mut cfg = BaConfig {
-            gpu: ba_protocol::GpuMode::Off,
+            gpu: ba_core::engine_abi::GpuMode::Off,
             ..BaConfig::default()
         };
         handlers

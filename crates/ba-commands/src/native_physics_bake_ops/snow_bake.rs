@@ -2,7 +2,7 @@
 //! .bsnow frames or from a live overlay snow source.
 use super::{Host, NativeContext};
 use ba_core::dom::NativeEngine;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use ba_snow_gpu::SnowError;
 use ba_snow_gpu::cache;
 use serde_json::{Map, Value};
@@ -543,7 +543,7 @@ fn optional_u32(value: Option<&Value>, key: &str, hint: &str) -> Result<Option<u
 fn expand_path(raw: &str, blend_file: &str) -> Result<String, CommandError> {
     let mut path = raw.to_string();
     if (path == "~" || path.starts_with("~/") || (cfg!(windows) && path.starts_with("~\\")))
-        && let Some(text) = ba_protocol::platform::expand_home(&path).to_str()
+        && let Some(text) = ba_core::engine_abi::platform::expand_home(&path).to_str()
     {
         path = text.to_string();
     }

@@ -4,7 +4,7 @@
 use super::{cycles_device_state, render_console, rna_str};
 use crate::handlers::jobs;
 use ba_core::dom::NativeEngine;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 
 #[path = "denoise_policy.rs"]
 mod policy;

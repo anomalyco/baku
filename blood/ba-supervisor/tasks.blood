@@ -1,0 +1,2909 @@
+namespace ba_supervisor
+
+// Append-only task log, task board, waits, artifacts, and scoped handoff for the
+// control plane. Rust tasks.rs parity: <root>/tasks/log.jsonl under
+// log.lock, seen cursors in seen/, deliveries/, and content-addressed artifacts/.
+
+pub const WAIT_SLICE_MS: u64 = 200
+pub const CARD_NOTES: u64 = 8
+pub const DELIVERED_JOBS: u64 = 64
+pub const STATES: [str; 6] = ["open", "doing", "blocked", "review", "done", "cancelled"]
+
+pub struct CacheEntry {
+    pub key: str
+    pub digest: str
+}
+
+pub struct NewTask {
+    pub task: u64
+    pub handoff: Option<Handoff>
+    pub title: str
+    pub origin: Option<str>
+    pub parent: Option<u64>
+    pub to: Option<str>
+    pub needs: Vec<u64>
+}
+
+pub enum What {
+    Add {
+        task: u64,
+        handoff: Option<Handoff>,
+        title: str,
+        origin: Option<str>,
+        parent: Option<u64>,
+        to: Option<str>,
+        needs: Vec<u64>,
+    },
+    AddBatch {
+        tasks: Vec<NewTask>,
+    },
+    Set {
+        task: u64,
+        handoff: Option<Handoff>,
+        to: Option<str>,
+        state: Option<str>,
+        needs: Option<Vec<u64>>,
+    },
+    Note {
+        task: u64,
+        text: str,
+    },
+    Put {
+        name: str,
+        version: u64,
+        path: str,
+        inputs: Vec<(str, u64)>,
+        cache: Option<CacheEntry>,
+        task: Option<u64>,
+    },
+    Job {
+        session: str,
+        job_id: str,
+        state: str,
+    },
+}
+
+pub struct Event {
+    pub seq: u64
+    pub ts: f64
+    pub by: str
+    pub what: What
+}
+
+pub struct Task {
+    pub handoff: Option<Handoff>
+    pub revision: u64
+    pub id: u64
+    pub title: str
+    pub origin: Option<str>
+    pub by: str
+    pub parent: Option<u64>
+    pub to: Option<str>
+    pub state: str
+    pub needs: Vec<u64>
+    pub notes: Vec<(str, str)>
+}
+
+pub struct Artifact {
+    pub version: u64
+    pub path: str
+    pub inputs: Vec<(str, u64)>
+    pub by: str
+    pub cache: Option<CacheEntry>
+    pub task: Option<u64>
+}
+
+pub struct ArtifactRec {
+    pub name: str
+    pub art: Artifact
+}
+
+pub struct State {
+    pub tasks: Map<u64, Task>
+    pub artifacts: Vec<ArtifactRec>
+}
+
+pub struct TaskStore {
+    pub dir: str
+}
+
+pub fn TaskStore.new(runtime_root: str) -> TaskStore {
+    TaskStore { dir: std.path.join(runtime_root, "tasks") }
+}
+
+pub fn tasks_enabled(cfg: ba_protocol.BaConfig) -> bool {
+    cfg.tasks
+}
+
+pub fn task_id(raw: str) -> Result<u64, ba_protocol.CommandError> {
+    try tsk_parse_task_id(raw)
+}
+
+pub fn valid_job_id(job_id: str) -> bool {
+    let rest = try { std.text.strip_prefix(job_id, "job-")? } catch { _ => "" }
+    if rest == job_id || rest.is_empty() || rest.len() > 64 {
+        return false
+    }
+    tsk_bool_job_rest(rest)
+}
+
+priv fn tsk_bool_job_rest(rest: str) -> bool {
+    let parts = std.text.split(rest, "-")
+    if parts.len() == 0 || parts.len() > 2 {
+        return false
+    }
+    for part in parts {
+        if part.is_empty() || part.len() > 32 {
+            return false
+        }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            if !ok {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn parse_job_ref(raw: str) -> Result<(str, str), ba_protocol.CommandError> {
+    try tsk_parse_job_ref(raw)
+}
+
+priv fn tsk_parse_job_ref(raw: str) -> (str, str) fails { ba_protocol.CommandError } {
+    let trimmed = raw.trim()
+    let pair = try { std.text.split_once(trimmed, ":")? } catch { std.NotFound { .. } => fail tsk_invalid("params.job: '${raw}' is not session:job_id").with_hint("Name a job as <session>:<job_id>, e.g. shots:job-3f9a1c2d5b7e-000003.") }
+    let session = pair.before
+    let job_id = pair.after
+    if session.is_empty() || job_id.contains(":") {
+        fail tsk_invalid("params.job: '${raw}' is not session:job_id").with_hint("Name a job as <session>:<job_id>, e.g. shots:job-3f9a1c2d5b7e-000003.")
+    }
+    if !tsk_valid_session_id(session) {
+        fail tsk_invalid("params.job: '${raw}' is not session:job_id").with_hint("The session part matches [A-Za-z0-9][A-Za-z0-9._-]{0,63}; session_list names the sessions.")
+    }
+    if !valid_job_id(job_id) {
+        fail tsk_invalid("params.job: '${raw}' is not session:job_id").with_hint("The job part is an id from job.list, e.g. job-000001.")
+    }
+    (session.clone(), job_id.clone())
+}
+
+priv fn tsk_valid_session_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 {
+        return false
+    }
+    let first = id.byte(0)
+    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || (first >= '0' && first <= '9')
+    if !first_ok {
+        return false
+    }
+    for i in 1..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tsk_parse_task_id(raw: str) -> u64 fails { ba_protocol.CommandError } {
+    let t = raw.trim()
+    // Rust trim_start_matches('t') removes every leading 't'.
+    let s2 = t
+    loop {
+        let stripped = try { std.text.strip_prefix(s2.clone(), "t")? } catch { std.NotFound { .. } => break }
+        if stripped.len() == s2.len() {
+            break
+        }
+        s2 = stripped
+    }
+    let n = try { std.text.parse_u64(s2)? } catch {
+        std.Malformed { .. } => fail tsk_invalid("'${raw}' is not a task id").with_hint("Task ids look like t3; ba status lists tasks and the ready frontier."),
+        std.Overflow { .. } => fail tsk_invalid("'${raw}' is not a task id").with_hint("Task ids look like t3; ba status lists tasks and the ready frontier."),
+    }
+    n
+}
+
+priv fn tsk_valid_state(s: str) -> bool {
+    for st in STATES {
+        if st == s {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tsk_invalid(msg: str) -> ba_protocol.CommandError {
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.ValidationError, msg)
+}
+
+priv fn tsk_not_found(msg: str) -> ba_protocol.CommandError {
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.NotFound, msg)
+}
+
+priv fn tsk_internal(msg: str) -> ba_protocol.CommandError {
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, msg)
+}
+
+priv fn tsk_io_kind_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory (os error 2)",
+        .Denied => "Permission denied (os error 13)",
+        .Exists => "File exists (os error 17)",
+        .NotDir => "Not a directory (os error 20)",
+        .IsDir => "Is a directory (os error 21)",
+        .Invalid => "Invalid argument (os error 22)",
+        .NotEmpty => "Directory not empty (os error 39)",
+        .TimedOut => "Timed out",
+        .BrokenPipe => "Broken pipe (os error 32)",
+        .UnexpectedEof => "unexpected end of file",
+        .WouldBlock => "Resource temporarily unavailable (os error 11)",
+        .NotPermitted => "Operation not permitted (os error 1)",
+        .Other { code } => "Operation failed (os error ${code})",
+    }
+}
+
+priv fn tsk_io_error(what: str, path: str, kind: std.sys.IoKind) -> ba_protocol.CommandError {
+    tsk_internal("${what} ${path}: ${tsk_io_kind_text(kind)}")
+}
+
+priv fn tsk_now_f64() -> f64 needs { std.sys.Clock } {
+    (std.time.wall_ns().to_f64()) / 1_000_000_000.0
+}
+
+priv fn tsk_jstr(s: str) -> str {
+    let v = std.json.Value.Str { value: s.clone() }
+    v.encode()
+}
+
+priv fn tsk_ju64(n: u64) -> str {
+    "${n}"
+}
+
+priv fn tsk_ji64(n: i64) -> str {
+    "${n}"
+}
+
+priv fn tsk_jf64(v: f64) -> str {
+    let j = std.json.Value.from_f64(v)
+    j.encode()
+}
+
+priv fn tsk_sort_pairs(pairs: Vec<(str, std.json.Value)>) -> Vec<(str, std.json.Value)> {
+    let local = pairs.clone()
+    local.sort_by { a, b => std.text.cmp(a.0.clone(), b.0.clone()) }
+    local
+}
+
+priv fn tsk_encode_sorted(v: std.json.Value) -> str {
+    let out = ""
+    match v {
+        .Null => { out.push("null") },
+        .Bool { value } => { if value { out.push("true") } else { out.push("false") } },
+        .Number { value } => { out.push(value.text.clone()) },
+        .Str { value } => {
+            let s = std.json.Value.Str { value: value.clone() }
+            out.push(s.encode())
+        },
+        .List { items } => {
+            out.push("[")
+            let xs = std.buf.view_of(items)
+            for i in 0..xs.len() {
+                if i > 0 { out.push(",") }
+                out.push(tsk_encode_sorted(xs[i].clone()))
+            }
+            out.push("]")
+        },
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let pairs = Vec.with_capacity(ks.len())
+            for i in 0..ks.len() {
+                pairs.push((ks[i].clone(), vs[i].clone()))
+            }
+            let sorted = tsk_sort_pairs(pairs)
+            out.push("{")
+            for i in 0..sorted.len() {
+                if i > 0 { out.push(",") }
+                out.push(tsk_jstr(sorted[i].0.clone()))
+                out.push(":")
+                out.push(tsk_encode_sorted(sorted[i].1.clone()))
+            }
+            out.push("}")
+        },
+    }
+    out
+}
+
+priv fn tsk_sort_value(v: std.json.Value) -> std.json.Value {
+    let val = v.clone()
+    match val {
+        .List { items } => {
+            let xs = std.buf.view_of(items)
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..xs.len() {
+                std.buf.push(mut out, tsk_sort_value(xs[i].clone()))
+            }
+            std.json.Value.List { items: out }
+        },
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let pairs = Vec.with_capacity(ks.len())
+            for i in 0..ks.len() {
+                pairs.push((ks[i].clone(), tsk_sort_value(vs[i].clone())))
+            }
+            let sorted = tsk_sort_pairs(pairs)
+            let o = std.json.object()
+            for i in 0..sorted.len() {
+                o.push(sorted[i].0.clone(), sorted[i].1.clone())
+            }
+            o.finish()
+        },
+        other => other,
+    }
+}
+
+priv fn tsk_jlist(items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        std.buf.push(mut b, items[i].clone())
+    }
+    std.json.Value.List { items: b }
+}
+
+priv fn tsk_jobj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for i in 0..pairs.len() {
+        o.push(pairs[i].0.clone(), pairs[i].1.clone())
+    }
+    o.finish()
+}
+
+priv fn tsk_jobj_sorted(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let local = pairs.clone()
+    local.sort_by { a, b => std.text.cmp(a.0.clone(), b.0.clone()) }
+    let o = std.json.object()
+    for i in 0..local.len() {
+        o.push(local[i].0.clone(), local[i].1.clone())
+    }
+    o.finish()
+}
+
+priv fn tsk_ju(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+priv fn tsk_ji(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+priv fn tsk_jf(n: f64) -> std.json.Value {
+    std.json.Value.from_f64(n)
+}
+
+priv fn tsk_js(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn tsk_jb(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+priv fn tsk_jnull() -> std.json.Value {
+    std.json.Value.Null
+}
+
+priv fn tsk_opt_str_value(o: Option<str>) -> std.json.Value {
+    match o {
+        .Some(s) => std.json.Value.Str { value: s.clone() },
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn tsk_vget(v: std.json.Value, k: str) -> Option<std.json.Value> {
+    try { .Some(v.get(k)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn tsk_vstr(v: std.json.Value, k: str) -> Option<str> {
+    match tsk_vget(v, k) {
+        .Some(x) => match x {
+            .Str { value } => .Some(value),
+            _ => .None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn tsk_vu64(v: std.json.Value, k: str) -> Option<u64> {
+    match tsk_vget(v, k) {
+        .Some(x) => match x {
+            .Null => .None,
+            other => other.as_u64(),
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn tsk_vf64(v: std.json.Value, k: str) -> Option<f64> {
+    match tsk_vget(v, k) {
+        .Some(x) => match x {
+            .Null => .None,
+            other => other.as_f64(),
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn tsk_vbool(v: std.json.Value, k: str) -> Option<bool> {
+    match tsk_vget(v, k) {
+        .Some(x) => x.as_bool(),
+        .None => Option.None,
+    }
+}
+
+priv fn tsk_vlist(v: std.json.Value, k: str) -> Option<Vec<std.json.Value>> {
+    match tsk_vget(v, k) {
+        .Some(x) => match x {
+            .Null => .None,
+            .List { items } => {
+                let xs = std.buf.view_of(items)
+                let out = Vec.with_capacity(xs.len())
+                for i in 0..xs.len() {
+                    out.push(xs[i].clone())
+                }
+                .Some(out)
+            },
+            _ => .None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn tsk_vhas(v: std.json.Value, k: str) -> bool {
+    try { v.get(k)?; true } catch { std.NotFound { .. } => false }
+}
+
+priv fn tsk_obj_pairs(v: std.json.Value) -> Option<Vec<(str, std.json.Value)>> {
+    match v {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let out = Vec.with_capacity(ks.len())
+            for i in 0..ks.len() {
+                out.push((ks[i].clone(), vs[i].clone()))
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn tsk_obj_remove(v: std.json.Value, key: str) -> std.json.Value {
+    match tsk_obj_pairs(v) {
+        .Some(pairs) => {
+            let out = std.json.object()
+            for p in pairs {
+                if p.0 != key {
+                    out.push(p.0, p.1)
+                }
+            }
+            out.finish()
+        },
+        .None => v,
+    }
+}
+
+priv fn tsk_obj_replace(v: std.json.Value, key: str, value: std.json.Value, append_missing: bool) -> std.json.Value {
+    match tsk_obj_pairs(v) {
+        .Some(pairs) => {
+            let out = std.json.object()
+            let seen = false
+            for p in pairs {
+                if p.0 == key {
+                    out.push(p.0, value.clone())
+                    seen = true
+                } else {
+                    out.push(p.0, p.1)
+                }
+            }
+            if !seen && append_missing {
+                out.push(key, value)
+            }
+            out.finish()
+        },
+        .None => v,
+    }
+}
+
+priv fn tsk_wrap_ids(v: std.json.Value) -> std.json.Value {
+    match tsk_obj_pairs(v) {
+        .None => v,
+        .Some(pairs) => {
+            let out = std.json.object()
+            for p in pairs {
+                if (p.0 == "task" || p.0 == "parent") && p.1.is_number() {
+                    match p.1.as_u64() {
+                        .Some(n) => out.push(p.0, tsk_js("t${n}")),
+                        .None => out.push(p.0, p.1),
+                    }
+                } else if p.0 == "needs" {
+                    match tsk_value_numbers_to_ids(p.1) {
+                        .Some(list) => out.push(p.0, list),
+                        .None => out.push(p.0, p.1),
+                    }
+                } else {
+                    out.push(p.0, p.1)
+                }
+            }
+            out.finish()
+        },
+    }
+}
+
+priv fn tsk_value_numbers_to_ids(v: std.json.Value) -> Option<std.json.Value> {
+    match v {
+        .List { items } => {
+            let xs = std.buf.view_of(items)
+            let out = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() {
+                match xs[i].as_u64() {
+                    .Some(n) => out.push(tsk_js("t${n}")),
+                    .None => {}
+                }
+            }
+            .Some(tsk_jlist(out))
+        },
+        _ => .None,
+    }
+}
+
+priv fn tsk_parse_handoff_opt(v: std.json.Value, key: str) -> Option<Handoff> fails { ba_protocol.CommandError } {
+    match tsk_vget(v, key) {
+        .None => Option.None,
+        .Some(x) => match x {
+            .Null => .None,
+            other => .Some(tskh_handoff_from_value(other)?),
+        },
+    }
+}
+
+priv fn tsk_parse_needs_opt(v: std.json.Value) -> Option<Vec<u64>> fails { ba_protocol.CommandError } {
+    match tsk_vlist(v, "needs") {
+        .None => Option.None,
+        .Some(items) => {
+            let out = Vec.with_capacity(items.len())
+            for item in items {
+                match item.as_u64() {
+                    .Some(n) => out.push(n),
+                    .None => fail tsk_invalid("invalid task event: invalid type: expected u64"),
+                }
+            }
+            .Some(out)
+        },
+    }
+}
+
+priv fn tsk_parse_needs_list(v: std.json.Value) -> Vec<u64> fails { ba_protocol.CommandError } {
+    match tsk_parse_needs_opt(v)? {
+        .Some(x) => x,
+        .None => Vec.new<u64>(),
+    }
+}
+
+priv fn tsk_parse_event(line: str) -> Event fails { ba_protocol.CommandError } {
+    let v = try { std.json.Value.parse(line)? } catch { e => fail tsk_invalid("invalid task event: ${std.json.Bad.format(e)}") }
+    if !v.is_object() {
+        fail tsk_invalid("invalid task event: expected an object")
+    }
+    let seq = match tsk_vu64(v, "seq") { .Some(x) => x, .None => fail tsk_invalid("invalid task event: missing field `seq`") }
+    let ts = match tsk_vf64(v, "ts") { .Some(x) => x, .None => fail tsk_invalid("invalid task event: missing field `ts`") }
+    let by = match tsk_vstr(v, "by") { .Some(x) => x, .None => fail tsk_invalid("invalid task event: missing field `by`") }
+    let kind = match tsk_vstr(v, "kind") { .Some(x) => x, .None => fail tsk_invalid("invalid task event: missing field `kind`") }
+    let what = tsk_parse_what(v, kind)?
+    Event { seq, ts, by, what }
+}
+
+priv fn tsk_parse_what(v: std.json.Value, kind: str) -> What fails { ba_protocol.CommandError } {
+    match kind {
+        "add" => {
+            let task = match tsk_vu64(v, "task") { .Some(x) => x, .None => fail tsk_invalid("invalid task event: missing field `task`") }
+            let title = match tsk_vstr(v, "title") { .Some(x) => x, .None => fail tsk_invalid("invalid task event: missing field `title`") }
+            let handoff = tsk_parse_handoff_opt(v, "handoff")?
+            let origin: Option<str> = match tsk_vget(v, "origin") {
+                .None => Option.None,
+                .Some(x) => match x { .Null => .None, .Str { value } => .Some(value.clone()), _ => fail tsk_invalid("invalid task event: invalid type for `origin`") },
+            }
+            let parent = tsk_vu64(v, "parent")
+            let to: Option<str> = match tsk_vget(v, "to") {
+                .None => Option.None,
+                .Some(x) => match x { .Null => .None, .Str { value } => .Some(value.clone()), _ => fail tsk_invalid("invalid task event: invalid type for `to`") },
+            }
+            let needs = tsk_parse_needs_list(v)?
+            What.Add { task, handoff, title, origin, parent, to, needs }
+        },
+        "add_batch" => {
+            let items = match tsk_vlist(v, "tasks") { .Some(xs) => xs, .None => fail tsk_invalid("invalid task event: missing field `tasks`") }
+            let tasks = Vec.with_capacity(items.len())
+            for item in items {
+                if !item.is_object() {
+                    fail tsk_invalid("invalid task event: invalid type for `tasks`")
+                }
+                let task = match tsk_vu64(item, "task") { .Some(x) => x, .None => fail tsk_invalid("invalid task event: missing field `task`") }
+                let handoff = tsk_parse_handoff_opt(item, "handoff")?
+                let title = match tsk_vstr(item, "title") { .Some(x) => x, .None => fail tsk_invalid("invalid task event: missing field `title`") }
+                let origin: Option<str> = match tsk_vget(item, "origin") {
+                    .None => Option.None,
+                    .Some(x) => match x { .Null => .None, .Str { value } => .Some(value.clone()), _ => fail tsk_invalid("invalid task event: invalid type for `origin`") },
+                }
+                let parent = tsk_vu64(item, "parent")
+                let to: Option<str> = match tsk_vget(item, "to") {
+                    .None => Option.None,
+                    .Some(x) => match x { .Null => .None, .Str { value } => .Some(value.clone()), _ => fail tsk_invalid("invalid task event: invalid type for `to`") },
+                }
+                let needs = tsk_parse_needs_list(item)?
+                tasks.push(NewTask { task, handoff, title, origin, parent, to, needs })
+            }
+            What.AddBatch { tasks }
+        },
+        "set" => {
+            let task = match tsk_vu64(v, "task") { .Some(x) => x, .None => fail tsk_invalid("invalid task event: missing field `task`") }
+            let handoff = tsk_parse_handoff_opt(v, "handoff")?
+            let to: Option<str> = match tsk_vget(v, "to") {
+                .None => Option.None,
+                .Some(x) => match x { .Null => .None, .Str { value } => .Some(value.clone()), _ => fail tsk_invalid("invalid task event: invalid type for `to`") },
+            }
+            let state: Option<str> = match tsk_vget(v, "state") {
+                .None => Option.None,
+                .Some(x) => match x { .Null => .None, .Str { value } => .Some(value.clone()), _ => fail tsk_invalid("invalid task event: invalid type for `state`") },
+            }
+            let needs = tsk_parse_needs_opt(v)?
+            What.Set { task, handoff, to, state, needs }
+        },
+        "note" => {
+            let task = match tsk_vu64(v, "task") { .Some(x) => x, .None => fail tsk_invalid("invalid task event: missing field `task`") }
+            let text = match tsk_vstr(v, "text") { .Some(x) => x, .None => fail tsk_invalid("invalid task event: missing field `text`") }
+            What.Note { task, text }
+        },
+        "put" => {
+            let name = match tsk_vstr(v, "name") { .Some(x) => x, .None => fail tsk_invalid("invalid task event: missing field `name`") }
+            let version = match tsk_vu64(v, "version") { .Some(x) => x, .None => fail tsk_invalid("invalid task event: missing field `version`") }
+            let path = match tsk_vstr(v, "path") { .Some(x) => x, .None => fail tsk_invalid("invalid task event: missing field `path`") }
+            let inputs = Vec.new<(str, u64)>()
+            match tsk_vlist(v, "inputs") {
+                .Some(items) => {
+                    for item in items {
+                        match item {
+                            .List { items: pair } => {
+                                let ps = std.buf.view_of(pair)
+                                if ps.len() != 2 {
+                                    fail tsk_invalid("invalid task event: invalid type for `inputs`")
+                                }
+                                let n = match ps[0].as_str() { .Some(s) => s.clone(), .None => fail tsk_invalid("invalid task event: invalid type for `inputs`") }
+                                let ver = match ps[1].as_u64() { .Some(ver) => ver, .None => fail tsk_invalid("invalid task event: invalid type for `inputs`") }
+                                inputs.push((n, ver))
+                            },
+                            _ => fail tsk_invalid("invalid task event: invalid type for `inputs`"),
+                        }
+                    }
+                },
+                .None => {},
+            }
+            let cache: Option<CacheEntry> = match tsk_vget(v, "cache") {
+                .None => Option.None,
+                .Some(x) => match x {
+                    .Null => .None,
+                    .Object { .. } => {
+                        let key = match tsk_vstr(x, "key") { .Some(s) => s, .None => fail tsk_invalid("invalid task event: missing field `key`") }
+                        let digest = match tsk_vstr(x, "digest") { .Some(s) => s, .None => fail tsk_invalid("invalid task event: missing field `digest`") }
+                        .Some(CacheEntry { key, digest })
+                    },
+                    _ => fail tsk_invalid("invalid task event: invalid type for `cache`"),
+                },
+            }
+            let task = tsk_vu64(v, "task")
+            What.Put { name, version, path, inputs, cache, task }
+        },
+        "job" => {
+            let session = match tsk_vstr(v, "session") { .Some(x) => x, .None => fail tsk_invalid("invalid task event: missing field `session`") }
+            let job_id = match tsk_vstr(v, "job_id") { .Some(x) => x, .None => fail tsk_invalid("invalid task event: missing field `job_id`") }
+            let state = match tsk_vstr(v, "state") { .Some(x) => x, .None => fail tsk_invalid("invalid task event: missing field `state`") }
+            What.Job { session, job_id, state }
+        },
+        _ => fail tsk_invalid("invalid task event: unknown variant `${kind}`"),
+    }
+}
+
+priv fn tsk_new_task_to_value(t: NewTask) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("task", tsk_ju(t.task)))
+    match t.handoff {
+        .Some(h) => pairs.push(("handoff", tskh_handoff_to_value_ordered(h))),
+        .None => {},
+    }
+    pairs.push(("title", tsk_js(t.title)))
+    match t.origin {
+        .Some(o) => pairs.push(("origin", tsk_js(o))),
+        .None => {},
+    }
+    match t.parent {
+        .Some(p) => pairs.push(("parent", tsk_ju(p))),
+        .None => {},
+    }
+    match t.to {
+        .Some(role) => pairs.push(("to", tsk_js(role))),
+        .None => {},
+    }
+    if !t.needs.is_empty() {
+        let items = Vec.with_capacity(t.needs.len())
+        for n in t.needs {
+            items.push(tsk_ju(n))
+        }
+        pairs.push(("needs", tsk_jlist(items)))
+    }
+    tsk_jobj(pairs)
+}
+
+priv fn tsk_event_to_value(ev: Event) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("seq", tsk_ju(ev.seq)))
+    pairs.push(("ts", tsk_jf(ev.ts)))
+    pairs.push(("by", tsk_js(ev.by)))
+    match ev.what {
+        .Add { task, handoff, title, origin, parent, to, needs } => {
+            pairs.push(("kind", tsk_js("add")))
+            pairs.push(("task", tsk_ju(task)))
+            match handoff {
+                .Some(h) => pairs.push(("handoff", tskh_handoff_to_value_ordered(h))),
+                .None => {},
+            }
+            pairs.push(("title", tsk_js(title)))
+            match origin {
+                .Some(o) => pairs.push(("origin", tsk_js(o))),
+                .None => {},
+            }
+            match parent {
+                .Some(p) => pairs.push(("parent", tsk_ju(p))),
+                .None => {},
+            }
+            match to {
+                .Some(role) => pairs.push(("to", tsk_js(role))),
+                .None => {},
+            }
+            if !needs.is_empty() {
+                let items = Vec.with_capacity(needs.len())
+                for n in needs {
+                    items.push(tsk_ju(n))
+                }
+                pairs.push(("needs", tsk_jlist(items)))
+            }
+        },
+        .AddBatch { tasks } => {
+            pairs.push(("kind", tsk_js("add_batch")))
+            let items = Vec.with_capacity(tasks.len())
+            for t in tasks {
+                items.push(tsk_new_task_to_value(t))
+            }
+            pairs.push(("tasks", tsk_jlist(items)))
+        },
+        .Set { task, handoff, to, state, needs } => {
+            pairs.push(("kind", tsk_js("set")))
+            pairs.push(("task", tsk_ju(task)))
+            match handoff {
+                .Some(h) => pairs.push(("handoff", tskh_handoff_to_value_ordered(h))),
+                .None => {},
+            }
+            match to {
+                .Some(role) => pairs.push(("to", tsk_js(role))),
+                .None => {},
+            }
+            match state {
+                .Some(st) => pairs.push(("state", tsk_js(st))),
+                .None => {},
+            }
+            match needs {
+                .Some(ns) => {
+                    let items = Vec.with_capacity(ns.len())
+                    for n in ns {
+                        items.push(tsk_ju(n))
+                    }
+                    pairs.push(("needs", tsk_jlist(items)))
+                },
+                .None => {},
+            }
+        },
+        .Note { task, text } => {
+            pairs.push(("kind", tsk_js("note")))
+            pairs.push(("task", tsk_ju(task)))
+            pairs.push(("text", tsk_js(text)))
+        },
+        .Put { name, version, path, inputs, cache, task } => {
+            pairs.push(("kind", tsk_js("put")))
+            pairs.push(("name", tsk_js(name)))
+            pairs.push(("version", tsk_ju(version)))
+            pairs.push(("path", tsk_js(path)))
+            if !inputs.is_empty() {
+                let items = Vec.with_capacity(inputs.len())
+                for inp in inputs {
+                    items.push(tsk_jlist([tsk_js(inp.0), tsk_ju(inp.1)].to_vec()))
+                }
+                pairs.push(("inputs", tsk_jlist(items)))
+            }
+            match cache {
+                .Some(c) => {
+                    let cp = Vec.new<(str, std.json.Value)>()
+                    cp.push(("key", tsk_js(c.key)))
+                    cp.push(("digest", tsk_js(c.digest)))
+                    pairs.push(("cache", tsk_jobj(cp)))
+                },
+                .None => {},
+            }
+            match task {
+                .Some(t) => pairs.push(("task", tsk_ju(t))),
+                .None => {},
+            }
+        },
+        .Job { session, job_id, state } => {
+            pairs.push(("kind", tsk_js("job")))
+            pairs.push(("session", tsk_js(session)))
+            pairs.push(("job_id", tsk_js(job_id)))
+            pairs.push(("state", tsk_js(state)))
+        },
+    }
+    tsk_jobj(pairs)
+}
+
+priv fn tsk_event_view(ev: Event, role: str) -> std.json.Value {
+    let is_batch = match ev.what { .AddBatch { .. } => true, _ => false }
+    let base = tsk_sort_value(tsk_event_to_value(ev))
+    let out = tsk_obj_remove(base, "ts")
+    out = tsk_wrap_ids(out)
+    match tsk_obj_pairs(out) {
+        .Some(pairs) => {
+            let rebuilt = std.json.object()
+            for p in pairs {
+                if p.0 == "tasks" && is_batch {
+                    match p.1 {
+                        .List { items } => {
+                            let xs = std.buf.view_of(items)
+                            let kept = Vec.new<std.json.Value>()
+                            for i in 0..xs.len() {
+                                let item = xs[i].clone()
+                                let to = tsk_vstr(item, "to")
+                                match to {
+                                    .Some(role_name) if role_name == role => {
+                                        kept.push(tsk_wrap_ids(item))
+                                    },
+                                    _ => {},
+                                }
+                            }
+                            rebuilt.push(p.0, tsk_jlist(kept))
+                        },
+                        _ => rebuilt.push(p.0, p.1),
+                    }
+                } else {
+                    rebuilt.push(p.0, p.1)
+                }
+            }
+            rebuilt.finish()
+        },
+        .None => out,
+    }
+}
+
+priv fn tsk_state_apply(mut state: State, ev: Event) {
+    let evc = ev.clone()
+    let seq = evc.seq
+    let by = evc.by.clone()
+    match move evc.what {
+        .Add { task, handoff, title, origin, parent, to, needs } => {
+            let t = Task {
+                handoff,
+                revision: seq,
+                id: task,
+                title,
+                origin,
+                by,
+                parent,
+                to,
+                state: "open",
+                needs,
+                notes: Vec.new<(str, str)>(),
+            }
+            let _ = state.tasks.put(task, t)
+        },
+        .AddBatch { tasks } => {
+            for i in 0..tasks.len() {
+                let t = tasks[i].clone()
+                let nt = Task {
+                    handoff: t.handoff,
+                    revision: seq,
+                    id: t.task,
+                    title: t.title,
+                    origin: t.origin,
+                    by: by.clone(),
+                    parent: t.parent,
+                    to: t.to,
+                    state: "open",
+                    needs: t.needs,
+                    notes: Vec.new<(str, str)>(),
+                }
+                let _ = state.tasks.put(t.task, nt)
+            }
+        },
+        .Set { task, handoff, to, state: next_state, needs } => {
+            match state.tasks.lookup(task) {
+                .Some(t) => {
+                    let tv = t
+                    tv.revision = seq
+                    match handoff {
+                        .Some(h) => tv.handoff = .Some(h),
+                        .None => {},
+                    }
+                    match to {
+                        .Some(role) => tv.to = .Some(role),
+                        .None => {},
+                    }
+                    match next_state {
+                        .Some(st) => tv.state = st,
+                        .None => {},
+                    }
+                    match needs {
+                        .Some(ns) => tv.needs = ns,
+                        .None => {},
+                    }
+                    let _ = state.tasks.put(task, tv)
+                },
+                .None => {},
+            }
+        },
+        .Note { task, text } => {
+            match state.tasks.lookup(task) {
+                .Some(t) => {
+                    let tv = t
+                    tv.notes.push((by.clone(), text))
+                    let _ = state.tasks.put(task, tv)
+                },
+                .None => {},
+            }
+        },
+        .Put { name, version, path, inputs, cache, task } => {
+            state.artifacts.push(ArtifactRec {
+                name,
+                art: Artifact { version, path, inputs, by, cache, task },
+            })
+        },
+        .Job { .. } => {},
+    }
+}
+
+priv fn tsk_replay(move events: Vec<Event>) -> State {
+    let state = State { tasks: Map.new<u64, Task>(), artifacts: Vec.new<ArtifactRec>() }
+    for ev in move events {
+        tsk_state_apply(mut state, ev)
+    }
+    state
+}
+
+priv fn tsk_next_seq(events: Vec<Event>) -> u64 {
+    if events.is_empty() {
+        return 1
+    }
+    match events.get_view(events.len() - 1) {
+        .Some(last) => last.seq + 1,
+        .None => 1,
+    }
+}
+
+priv fn tsk_state_done(state: State, id: u64) -> bool {
+    match state.tasks.lookup(id) {
+        .Some(t) => t.state == "done",
+        .None => false,
+    }
+}
+
+priv fn tsk_all_needs_done(state: State, needs: Vec<u64>) -> bool {
+    for n in needs {
+        if !tsk_state_done(state, n) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tsk_state_ready(state: State) -> Vec<u64> {
+    let ids = Vec.new<u64>()
+    for k in state.tasks.keys_view() {
+        ids.push(k.clone())
+    }
+    ids.sort()
+    let out = Vec.new<u64>()
+    for id in ids {
+        match state.tasks.lookup(id) {
+            .Some(t) => {
+                if t.state == "open" {
+                    let all_done = tsk_all_needs_done(state, t.needs.clone())
+                    if all_done {
+                        out.push(id)
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn tsk_state_task(state: State, id: u64) -> Task fails { ba_protocol.CommandError } {
+    match state.tasks.lookup(id) {
+        .Some(t) => t,
+        .None => fail tsk_not_found("no task t${id}").with_hint("ba status lists tasks and the ready frontier; ba task show tN reads one card."),
+    }
+}
+
+priv fn tsk_state_check_needs(state: State, needs: Vec<u64>, own: u64) fails { ba_protocol.CommandError } {
+    for need in needs {
+        let _ = tsk_state_task(state, need)?
+        let pending = Vec.new<u64>()
+        pending.push(need)
+        let seen = Vec.new<u64>()
+        loop {
+            if pending.is_empty() {
+                break
+            }
+            let id = pending[pending.len() - 1]
+            pending.truncate(pending.len() - 1)
+            if id == own {
+                fail tsk_invalid("dependency cycle at t${own}").with_hint("A task cannot need itself, directly or through another task; remove one dependency.")
+            }
+            if !seen.contains(id) {
+                seen.push(id)
+                let t = tsk_state_task(state, id)?
+                for n in t.needs {
+                    pending.push(n)
+                }
+            }
+        }
+    }
+}
+
+priv fn tsk_wake_add(mut out: Vec<str>, role: str, by: str) {
+    if role != by && !out.contains(role) {
+        out.push(role.clone())
+    }
+}
+
+priv fn tsk_state_wakes(state: State, ev: Event) -> Vec<str> {
+    let by = ev.by.clone()
+    let out = Vec.new<str>()
+    match ev.what {
+        .Add { to, .. } => {
+            match to {
+                .Some(role) => tsk_wake_add(mut out, role, by),
+                .None => {},
+            }
+        },
+        .AddBatch { tasks } => {
+            for t in tasks {
+                match t.to {
+                    .Some(role) => tsk_wake_add(mut out, role, by),
+                    .None => {},
+                }
+            }
+        },
+        .Set { task, to, state: next_state, .. } => {
+            match state.tasks.lookup(task) {
+                .None => {},
+                .Some(t) => {
+                    match to {
+                        .Some(role) => {
+                            match t.to {
+                                .Some(old) if old == role => {},
+                                _ => tsk_wake_add(mut out, role, by),
+                            }
+                        },
+                        .None => {},
+                    }
+                    match next_state {
+                        .Some(st) => {
+                            if st != t.state {
+                                if t.handoff.is_some() && (st == "open" || st == "done" || st == "cancelled") {
+                                    match t.to {
+                                        .Some(owner) => tsk_wake_add(mut out, owner, by),
+                                        .None => {},
+                                    }
+                                }
+                                if st == "done" || st == "blocked" || st == "review" {
+                                    tsk_wake_add(mut out, t.by.clone(), by)
+                                }
+                                if st == "done" {
+                                    for other in state.tasks.values_view() {
+                                        match other.to {
+                                            .Some(owner) => {
+                                                if other.needs.contains(task) {
+                                                    let all = true
+                                                    for n in other.needs { if !(n == task || tsk_state_done(state, n)) { all = false } }
+                                                    if all {
+                                                        tsk_wake_add(mut out, owner, by)
+                                                    }
+                                                }
+                                            },
+                                            .None => {},
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+            }
+        },
+        .Note { task, .. } => {
+            match state.tasks.lookup(task) {
+                .Some(t) => match t.to {
+                    .Some(role) => tsk_wake_add(mut out, role, by),
+                    .None => {},
+                },
+                .None => {},
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn tsk_state_cancelled(state: State, task: Option<u64>) -> bool {
+    match task {
+        .Some(id) => match state.tasks.lookup(id) {
+            .Some(t) => t.state == "cancelled",
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn tsk_state_latest(state: State, name: str) -> Option<Artifact> {
+    let found: Option<Artifact> = .None
+    for i in 0..state.artifacts.len() {
+        let rec = state.artifacts[i].clone()
+        if rec.name == name {
+            found = .Some(rec.art.clone())
+        }
+    }
+    found
+}
+
+priv fn tsk_state_latest_rec(state: State, name: str) -> Option<ArtifactRec> {
+    let found: Option<ArtifactRec> = .None
+    for i in 0..state.artifacts.len() {
+        let rec = state.artifacts[i].clone()
+        if rec.name == name {
+            found = .Some(rec.clone())
+        }
+    }
+    found
+}
+
+priv fn tsk_state_artifact(state: State, name: str, version: u64) -> Option<Artifact> {
+    let found: Option<Artifact> = .None
+    for i in 0..state.artifacts.len() {
+        let rec = state.artifacts[i].clone()
+        if rec.name == name && rec.art.version == version {
+            found = .Some(rec.art.clone())
+        }
+    }
+    found
+}
+
+priv fn tsk_state_inputs(state: State, from: Vec<str>) -> Vec<(str, u64)> fails { ba_protocol.CommandError } {
+    let out = Vec.new<(str, u64)>()
+    for input in from {
+        match tsk_state_latest(state, input.clone()) {
+            .Some(a) => out.push((input.clone(), a.version)),
+            .None => fail tsk_invalid("params.from: no artifact '${input}'").with_hint("Put an input before what is built from it; ba status lists the artifacts."),
+        }
+    }
+    out
+}
+
+priv fn tsk_state_stale(state: State, name: str, version: u64) -> bool {
+    let seen = Vec.new<(str, u64)>()
+    tsk_state_stale_in(state, name.clone(), version, seen)
+}
+
+priv fn tsk_state_stale_seen(seen: Vec<(str, u64)>, name: str, version: u64) -> bool {
+    for x in seen {
+        if x.0 == name && x.1 == version {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tsk_state_stale_in(state: State, name: str, version: u64, seen_in: Vec<(str, u64)>) -> bool {
+    let seen = seen_in.clone()
+    if tsk_state_stale_seen(seen.clone(), name.clone(), version) {
+        return false
+    }
+    seen.push((name.clone(), version))
+    let art = match tsk_state_artifact(state, name.clone(), version) {
+        .Some(a) => a,
+        .None => return false,
+    }
+    for inp in art.inputs {
+        let input = inp.0
+        let used = inp.1
+        let latest = match tsk_state_latest(state, input.clone()) {
+            .Some(a) => a,
+            .None => continue,
+        }
+        if art.cache.is_some() && tsk_state_cancelled(state, latest.task) {
+            return true
+        }
+        if latest.version > used {
+            if art.cache.is_none() {
+                return true
+            }
+            let prior = tsk_state_artifact(state, input.clone(), used)
+            let cutoff = match prior {
+                .Some(p) => match (p.cache, latest.cache) {
+                    (.Some(a), .Some(b)) => a.digest == b.digest,
+                    _ => false,
+                },
+                .None => false,
+            }
+            if !cutoff {
+                return true
+            }
+        }
+        if tsk_state_stale_in(state, input.clone(), latest.version, seen.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tsk_line(t: Task) -> str {
+    let out = "t${t.id} [${t.state}] ${t.to ?? "unassigned"}: ${t.title}"
+    match t.parent {
+        .Some(parent) => out.push(" (in t${parent})"),
+        .None => {},
+    }
+    out
+}
+
+priv fn tsk_artifact_line(state: State, name: str, a: Artifact) -> str {
+    let stale = if tsk_state_stale(state, name.clone(), a.version) { " STALE" } else { "" }
+    "${name} v${a.version}${stale} ${a.path} (by ${a.by})"
+}
+
+priv fn tsk_artifact_names(state: State) -> Vec<str> {
+    let names = Vec.new<str>()
+    for i in 0..state.artifacts.len() {
+        let n = state.artifacts[i].name.clone()
+        if !names.contains(n) {
+            names.push(n)
+        }
+    }
+    names.sort()
+    names
+}
+
+priv fn tsk_state_card(state: State, id: u64) -> std.json.Value {
+    let t = match state.tasks.lookup(id) {
+        .Some(x) => x,
+        .None => return tsk_jobj_sorted([("id", tsk_js("t${id}"))].to_vec()),
+    }
+    let origins = Vec.new<std.json.Value>()
+    match t.origin {
+        .Some(o) => {
+            let op = Vec.new<(str, std.json.Value)>()
+            op.push(("by", tsk_js(t.by.clone())))
+            op.push(("origin", tsk_js(o)))
+            op.push(("task", tsk_js("t${t.id}")))
+            origins.push(tsk_jobj_sorted(op))
+        },
+        .None => {},
+    }
+    let cur = t.parent
+    loop {
+        match cur {
+            .None => break,
+            .Some(pid) => match state.tasks.lookup(pid) {
+                .Some(c) => {
+                    match c.origin {
+                        .Some(o) => {
+                            let op = Vec.new<(str, std.json.Value)>()
+                            op.push(("by", tsk_js(c.by.clone())))
+                            op.push(("origin", tsk_js(o)))
+                            op.push(("task", tsk_js("t${c.id}")))
+                            origins.push(tsk_jobj_sorted(op))
+                        },
+                        .None => {},
+                    }
+                    cur = c.parent
+                },
+                .None => break,
+            },
+        }
+    }
+    let needs = Vec.new<std.json.Value>()
+    for n in t.needs {
+        let st = match state.tasks.lookup(n) {
+            .Some(x) => x.state,
+            .None => "?",
+        }
+        needs.push(tsk_js("t${n} ${st}"))
+    }
+    let subtasks = Vec.new<std.json.Value>()
+    let ids = Vec.new<u64>()
+    for k in state.tasks.keys_view() { ids.push(k.clone()) }
+    ids.sort()
+    for sid in ids {
+        match state.tasks.lookup(sid) {
+            .Some(s) => {
+                if s.parent == .Some(id) {
+                    subtasks.push(tsk_js(tsk_line(s)))
+                }
+            },
+            .None => {},
+        }
+    }
+    let artifacts = Vec.new<std.json.Value>()
+    for name in tsk_artifact_names(state) {
+        match tsk_state_latest(state, name.clone()) {
+            .Some(a) => {
+                if a.task == .Some(id) {
+                    artifacts.push(tsk_js(tsk_artifact_line(state, name.clone(), a)))
+                }
+            },
+            .None => {},
+        }
+    }
+    let notes = Vec.new<std.json.Value>()
+    let start = t.notes.len().saturating_sub(CARD_NOTES)
+    for i in start..t.notes.len() {
+        notes.push(tsk_js("${t.notes[i].0}: ${t.notes[i].1}"))
+    }
+    let pairs = Vec.new<(str, std.json.Value)>()
+    if !artifacts.is_empty() { pairs.push(("artifacts", tsk_jlist(artifacts))) }
+    pairs.push(("by", tsk_js(t.by.clone())))
+    match t.handoff {
+        .Some(hv) => {
+            pairs.push(("handoff", tskh_handoff_to_value_sorted(hv)))
+            pairs.push(("revision", tsk_ju(t.revision)))
+        },
+        .None => {},
+    }
+    pairs.push(("id", tsk_js("t${id}")))
+    if !needs.is_empty() { pairs.push(("needs", tsk_jlist(needs))) }
+    if !notes.is_empty() { pairs.push(("notes", tsk_jlist(notes))) }
+    pairs.push(("origins", tsk_jlist(origins)))
+    match t.parent {
+        .Some(parent) => pairs.push(("parent", tsk_js("t${parent}"))),
+        .None => {},
+    }
+    pairs.push(("state", tsk_js(t.state.clone())))
+    if !subtasks.is_empty() { pairs.push(("subtasks", tsk_jlist(subtasks))) }
+    pairs.push(("title", tsk_js(t.title.clone())))
+    pairs.push(("to", tsk_opt_str_value(t.to)))
+    tsk_jobj_sorted(pairs)
+}
+
+priv fn tsk_str_param(args: std.json.Value, key: str) -> Option<str> {
+    match tsk_vstr(args, key) {
+        .Some(s) => {
+            if s.trim().is_empty() { .None } else { .Some(s) }
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn tsk_required(args: std.json.Value, key: str) -> str fails { ba_protocol.CommandError } {
+    match tsk_str_param(args, key) {
+        .Some(s) => s,
+        .None => {
+            let error = tsk_invalid("params.${key}: missing required parameter")
+            match key {
+                "as" => fail error.with_hint("Every write names a role: pass --as ROLE on the CLI or as in MCP params."),
+                "title" => fail error.with_hint("Give the task a title: ba task add \"<title>\" --as ROLE, or include title in each add-batch JSON object."),
+                "id" => fail error.with_hint("Give a task id like t3; ba status lists tasks and the ready frontier."),
+                "text" => fail error.with_hint("Pass the note text: ba task note tN \"<text>\" --as ROLE."),
+                "name" => fail error.with_hint("Give the artifact a name: ba put NAME PATH --as ROLE."),
+                "path" => fail error.with_hint("Pass a file or folder path: ba put NAME PATH --as ROLE."),
+                "reason" => fail error.with_hint("reopen needs a reason: ba task reopen tN --as CREATOR --receipt N --reason \"TEXT\"."),
+                "recipe" => fail error.with_hint("Pass the recipe spec, or omit --recipe."),
+                "record" => fail error.with_hint("Pass the record key from hit:false reply, or omit --record."),
+                _ => fail error,
+            }
+        },
+    }
+}
+
+priv fn tsk_task_param(args: std.json.Value, key: str) -> Option<u64> fails { ba_protocol.CommandError } {
+    match tsk_str_param(args, key) {
+        .Some(s) => .Some(tsk_parse_task_id(s)?),
+        .None => Option.None,
+    }
+}
+
+priv fn tsk_list_param(args: std.json.Value, key: str) -> Option<Vec<str>> fails { ba_protocol.CommandError } {
+    match tsk_vget(args, key) {
+        .None => Option.None,
+        .Some(x) => match x {
+            .Null => .None,
+            .Str { value } => {
+                let v = Vec.new<str>()
+                v.push(value.clone())
+                .Some(v)
+            },
+            .List { items } => {
+                let xs = std.buf.view_of(items)
+                let out = Vec.with_capacity(xs.len())
+                for i in 0..xs.len() {
+                    match xs[i].as_str() {
+                        .Some(s) => out.push(s.clone()),
+                        .None => fail tsk_invalid("params.${key}: expected strings"),
+                    }
+                }
+                .Some(out)
+            },
+            _ => fail tsk_invalid("params.${key}: expected a list of strings").with_hint("Pass --${key} NAME... or a JSON array of strings."),
+        },
+    }
+}
+
+priv fn tsk_lock(store_dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    try { std.sys.Fs.make_dir_all(store_dir)? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot create", store_dir, kind) }
+    let path = std.path.join(store_dir, "log.lock")
+    let lp = path.clone()
+    try { std.sys.Fs.lock_path(path, .Exclusive)? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot lock", lp, kind) }
+}
+
+priv fn tsk_log_path(store_dir: str) -> str {
+    std.path.join(store_dir, "log.jsonl")
+}
+
+priv fn tsk_read_log(store_dir: str, repair: bool) -> Vec<Event> needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    let path = tsk_log_path(store_dir)
+    let bytes = try { std.sys.Fs.read(path.clone())? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => Vec.new<u8>(),
+        std.sys.IoError { kind, .. } => fail tsk_io_error("cannot read", path.clone(), kind),
+    }
+    let raw = bytes.view_of()
+    let blen = raw.len()
+    if repair && blen > 0 && raw[blen - 1] != '\n' {
+        let cut: u64 = 0
+        let idx = blen
+        while idx > 0 {
+            idx -= 1
+            if raw[idx] == '\n' {
+                cut = idx + 1
+                break
+            }
+        }
+        try {
+            let fd = std.sys.Fs.open(path.clone(), .WriteOnly)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, cut)?
+        } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("repair", path.clone(), kind) }
+        blen = cut
+    }
+    let events = Vec.new<Event>()
+    let i: u64 = 0
+    while i < blen {
+        let nl = std.bytes.find_byte(raw, i, blen, '\n')
+        if nl >= blen {
+            break
+        }
+        let line = try { std.text.from_utf8_slice(raw[i..nl])? } catch { std.Malformed { .. } => fail tsk_invalid("invalid task event: invalid utf-8") }
+        let ev = tsk_parse_event(line)?
+        events.push(ev)
+        i = nl + 1
+    }
+    events
+}
+
+priv fn tsk_events(store_dir: str) -> Vec<Event> needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    tsk_read_log(store_dir, false)?
+}
+
+priv fn tsk_read_state(store_dir: str) -> (State, Vec<Event>) needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    let events = tsk_events(store_dir)?
+    let state = tsk_replay(events.clone())
+    let evs = events.clone()
+    (state, evs)
+}
+
+priv fn tsk_sync_dir(dir: str) needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot sync", dir, kind) }
+}
+
+priv fn tsk_write_event_locked(store_dir: str, state: State, seq: u64, by: str, what: What) -> (Event, State) needs { std.sys.Fs, std.sys.Clock } fails { ba_protocol.CommandError } {
+    let ev = Event { seq, ts: tsk_now_f64(), by: by.clone(), what: what.clone() }
+    let line = tsk_event_to_value(ev.clone()).encode()
+    line.push("\n")
+    let path = tsk_log_path(store_dir)
+    let created = try { !std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot inspect", path.clone(), kind) }
+    try {
+        let fd = std.sys.Fs.open(path.clone(), .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?
+        std.sys.Fs.sync(fd, .Ordered)?
+    } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot write", path.clone(), kind) }
+    if created {
+        tsk_sync_dir(store_dir)?
+    }
+    let next_state = state.clone()
+    tsk_state_apply(mut next_state, ev.clone())
+    (ev, next_state)
+}
+
+priv fn tsk_hex_bytes(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    std.enc.hex_str(bytes.view_of())
+}
+
+priv fn tsk_seen_path(store_dir: str, role: str) -> str {
+    std.path.join(std.path.join(store_dir, "seen"), tsk_hex_bytes(role))
+}
+
+priv fn tsk_seen_jobs_path(store_dir: str, role: str) -> str {
+    std.path.join(std.path.join(store_dir, "seen"), "${tsk_hex_bytes(role)}.jobs")
+}
+
+priv fn tsk_seen(store_dir: str, role: str) -> u64 needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(tsk_seen_path(store_dir, role.clone()))? } catch { _ => "" }
+    let trimmed = text.trim()
+    try { std.text.parse_u64(trimmed)? } catch { _ => 0 }
+}
+
+priv fn tsk_delivered_jobs(store_dir: str, role: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(tsk_seen_jobs_path(store_dir, role.clone()))? } catch { _ => "" }
+    let out = Vec.new<str>()
+    for line in text.lines() {
+        out.push(line.clone())
+    }
+    out
+}
+
+priv fn tsk_mark_delivered_jobs(store_dir: str, role: str, ended: Vec<str>) needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    if ended.is_empty() {
+        return
+    }
+    let keys = tsk_delivered_jobs(store_dir, role.clone())
+    for key in ended {
+        let k = key.clone()
+        if !keys.contains(k.clone()) {
+            keys.push(k)
+        }
+    }
+    let excess = keys.len().saturating_sub(DELIVERED_JOBS)
+    let trimmed = Vec.new<str>()
+    for i in excess..keys.len() {
+        trimmed.push(keys[i].clone())
+    }
+    let path = tsk_seen_jobs_path(store_dir, role.clone())
+    let dir = std.path.join(store_dir, "seen")
+    try { std.sys.Fs.make_dir_all(dir.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot write", path.clone(), kind) }
+    let body = std.text.join(trimmed, "\n")
+    body.push("\n")
+    try { std.sys.Fs.write(path.clone(), std.bytes.of_str(body))? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot write", path.clone(), kind) }
+}
+
+priv fn tsk_mark_seen(store_dir: str, role: str, seq: u64) needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    let path = tsk_seen_path(store_dir, role.clone())
+    if tsk_seen(store_dir, role.clone()) >= seq {
+        return
+    }
+    let dir = std.path.join(store_dir, "seen")
+    try { std.sys.Fs.make_dir_all(dir.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot write", path.clone(), kind) }
+    try { std.sys.Fs.write(path.clone(), std.bytes.of_str("${seq}"))? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot write", path.clone(), kind) }
+}
+
+priv fn tsk_log_len(store_dir: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(tsk_log_path(store_dir))?.len } catch { _ => 0 }
+}
+
+priv enum TskRef {
+    Absolute(u64),
+    Relative(u64),
+}
+
+priv struct TskPreparedAdd {
+    title: str,
+    origin: Option<str>,
+    parent: Option<TskRef>,
+    to: Option<str>,
+    needs: Vec<TskRef>,
+    handoff: Option<Handoff>,
+}
+
+priv fn tsk_display_path(path: str) -> str {
+    if std.os.windows() {
+        if path.starts_with("\\\\?\\UNC\\") {
+            let rest = path[8..]
+            return "\\\\${rest}"
+        }
+        if path.starts_with("\\\\?\\") {
+            return path[4..].clone()
+        }
+    }
+    path.clone()
+}
+
+priv fn tsk_norm_abs(raw: str) -> str {
+    if std.os.windows() {
+        return std.path.normalize_in(std.path.host_flavor(), raw)
+    }
+    let out = ""
+    let parts = std.text.split(raw.clone(), "/")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part == "." || part.is_empty() {
+            continue
+        }
+        if out.is_empty() {
+            out.push("/")
+            out.push(part)
+        } else {
+            out.push("/")
+            out.push(part)
+        }
+    }
+    if out.is_empty() {
+        return "/"
+    }
+    if raw.ends_with("/") && !out.ends_with("/") {
+        out.push("/")
+    }
+    out
+}
+
+priv fn tsk_absolute(raw: str) -> str needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    if std.path.is_abs_in(std.path.host_flavor(), raw) {
+        return tsk_norm_abs(raw)
+    }
+    let cwd = try { std.path.resolve(".")? } catch { std.sys.IoError { kind, .. } => fail tsk_invalid("params.path: ${raw}: ${tsk_io_kind_text(kind)}") }
+    let joined = std.path.join(cwd, raw)
+    tsk_norm_abs(joined)
+}
+
+priv fn tsk_batch_field(item: std.json.Value, key: str, path: str) -> Option<str> fails { ba_protocol.CommandError } {
+    match tsk_vget(item, key) {
+        .None => Option.None,
+        .Some(x) => match x {
+            .Null => .None,
+            .Str { value } => {
+                if value.trim().is_empty() {
+                    fail tsk_invalid("${path}.${key}: must not be empty")
+                }
+                .Some(value.clone())
+            },
+            _ => fail tsk_invalid("${path}.${key}: expected a string"),
+        },
+    }
+}
+
+priv fn tsk_batch_task_ref(raw: str, path: str, key: str) -> TskRef fails { ba_protocol.CommandError } {
+    let trimmed = raw.trim()
+    let at = try { std.text.strip_prefix(trimmed, "@")? } catch { std.NotFound { .. } => trimmed }
+    if at != trimmed {
+        let idx = try { std.text.parse_u64(at)? } catch {
+            std.Malformed { .. } => fail tsk_invalid("${path}.${key}: '${trimmed}' is not a batch-relative task id").with_hint("Batch-relative ids look like @0 for the first task in this batch, @1 for the second; absolute ids look like t3."),
+            std.Overflow { .. } => fail tsk_invalid("${path}.${key}: '${trimmed}' is not a batch-relative task id").with_hint("Batch-relative ids look like @0 for the first task in this batch, @1 for the second; absolute ids look like t3."),
+        }
+        return TskRef.Relative(idx)
+    }
+    let id = try { tsk_parse_task_id(trimmed)? } catch { e => fail tsk_invalid("${path}.${key}: ${e.message}").with_hint("Use an absolute task id like t3 or a batch-relative id like @0.") }
+    TskRef.Absolute(id)
+}
+
+priv fn tsk_batch_task_ref_field(item: std.json.Value, key: str, path: str) -> Option<TskRef> fails { ba_protocol.CommandError } {
+    match tsk_batch_field(item, key, path)? {
+        .Some(raw) => .Some(tsk_batch_task_ref(raw, path, key)?),
+        .None => Option.None,
+    }
+}
+
+priv fn tsk_parse_add_item(item: std.json.Value, path: str) -> TskPreparedAdd fails { ba_protocol.CommandError } {
+    let pairs = match tsk_obj_pairs(item.clone()) {
+        .Some(ps) => ps,
+        .None => fail tsk_invalid("${path}: expected a task object").with_hint("Each array element is an object with title and optional origin, parent, to, needs, deliver."),
+    }
+    let keys = Vec.with_capacity(pairs.len())
+    for p in pairs {
+        keys.push(p.0.clone())
+    }
+    keys.sort()
+    for key in keys {
+        let allowed = key == "title" || key == "origin" || key == "parent" || key == "to" || key == "needs" || key == "deliver"
+        if !allowed {
+            fail tsk_invalid("${path}: unknown parameter '${key}'").with_hint("Allowed task keys: title, origin, parent, to, needs, deliver.")
+        }
+    }
+    let title = match tsk_batch_field(item.clone(), "title", path)? {
+        .Some(t) => t,
+        .None => fail tsk_invalid("${path}.title: missing required parameter").with_hint("Every add-batch object needs a nonempty title."),
+    }
+    let origin: Option<str> = match tsk_vget(item.clone(), "origin") {
+        .None => Option.None,
+        .Some(x) => match x {
+            .Null => .None,
+            .Str { value } => .Some(value.clone()),
+            _ => fail tsk_invalid("${path}.origin: expected a string"),
+        },
+    }
+    let parent = tsk_batch_task_ref_field(item.clone(), "parent", path)?
+    let to = tsk_batch_field(item.clone(), "to", path)?
+    let needs = Vec.new<TskRef>()
+    match tsk_vget(item.clone(), "needs") {
+        .None => {},
+        .Some(x) => match x {
+            .Null => {},
+            .Str { value } => needs.push(tsk_batch_task_ref(value.clone(), path, "needs")?),
+            .List { items } => {
+                let xs = std.buf.view_of(items)
+                for i in 0..xs.len() {
+                    match xs[i].as_str() {
+                        .Some(raw) => needs.push(tsk_batch_task_ref(raw.clone(), path, "needs")?),
+                        .None => fail tsk_invalid("${path}.needs: expected task ids as strings").with_hint("Pass needs as [\"t1\", \"@0\"] or --needs t1 @0."),
+                    }
+                }
+            },
+            _ => fail tsk_invalid("${path}.needs: expected a list of task ids").with_hint("Pass needs as [\"t1\", \"@0\"]."),
+        },
+    }
+    let handoff: Option<Handoff> = match tsk_vget(item.clone(), "deliver") {
+        .None => Option.None,
+        .Some(x) => match x {
+            .Null => .None,
+            .Str { value } => {
+                if value.trim().is_empty() {
+                    fail tsk_invalid("${path}.deliver: must not be empty")
+                }
+                match tskh_handoff_new(value.clone()) {
+                    .Ok(h) => .Some(h),
+                    .Err(err) => {
+                        let wrapped = tsk_invalid("${path}.deliver: ${err.message}")
+                        match err.fix_hint {
+                            .Some(hint) => fail wrapped.with_hint(hint),
+                            .None => fail wrapped,
+                        }
+                    },
+                }
+            },
+            _ => fail tsk_invalid("${path}.deliver: expected a string"),
+        },
+    }
+    TskPreparedAdd { title, origin, parent, to, needs, handoff }
+}
+
+priv fn tsk_task_impl(store_dir: str, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ba_protocol.CommandError } {
+    let by = tsk_required(args.clone(), "as")?
+    let op = tsk_required(args.clone(), "op")?
+    let needs_opt = tsk_list_param(args.clone(), "needs")?
+    let needs: Option<Vec<u64>> = match needs_opt {
+        .Some(list) => {
+            let out = Vec.with_capacity(list.len())
+            for n in list {
+                out.push(tsk_parse_task_id(n)?)
+            }
+            .Some(out)
+        },
+        .None => Option.None,
+    }
+    if op == "claim" || op == "heartbeat" || op == "submit" || op == "review" || op == "reopen" {
+        return tskh_transition(store_dir, args, by, op)?
+    }
+    match op {
+        "add" => {
+             let handoff: Option<Handoff> = if tsk_vhas(args.clone(), "deliver") {
+                let d = tsk_required(args.clone(), "deliver")?
+                Option.Some(tskh_handoff_new(d)?)
+            } else {
+                Option.None
+            }
+            let title = tsk_required(args.clone(), "title")?
+            let origin = tsk_vstr(args.clone(), "origin")
+            let parent = tsk_task_param(args.clone(), "parent")?
+            let to = tsk_str_param(args.clone(), "to")
+            let lock = tsk_lock(store_dir)?
+            defer std.sys.Fs.Lock.release(move lock)
+            let events = tsk_read_log(store_dir, true)?
+            let seq = tsk_next_seq(events.clone())
+            let state = tsk_replay(events)
+            match parent {
+                .Some(p) => { let _ = tsk_state_task(state.clone(), p)? },
+                .None => {},
+            }
+            let max_id: u64 = 0
+            for k in state.tasks.keys_view() {
+                if k.clone() > max_id { max_id = k.clone() }
+            }
+            let id = if state.tasks.is_empty() { 1 } else { max_id + 1 }
+            let needs_vec = match needs {
+                .Some(ns) => ns,
+                .None => Vec.new<u64>(),
+            }
+            tsk_state_check_needs(state.clone(), needs_vec.clone(), id)?
+            match handoff {
+                .Some(_) => {
+                    match to {
+                        .Some(role) => {
+                            if role == by {
+                                fail tsk_invalid("worker and reviewer must differ").with_hint("Assign scoped work to a --to ROLE different from the creator --as ROLE; the creator reviews independently.")
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            let what = What.Add { task: id, handoff, title, origin, parent, to, needs: needs_vec }
+            let (_ev, next_state) = tsk_write_event_locked(store_dir, state, seq, by, what)?
+            tsk_state_card(next_state, id)
+        },
+        "add-batch" | "add_batch" => {
+            let items = match tsk_vget(args.clone(), "tasks") {
+                .Some(x) => match x {
+                    .List { items } => {
+                        let xs = std.buf.view_of(items)
+                        let out = Vec.with_capacity(xs.len())
+                        for i in 0..xs.len() { out.push(xs[i].clone()) }
+                        out
+                    },
+                    _ => fail tsk_invalid("params.tasks: expected a JSON array of task objects").with_hint("Pipe an array to ba task add-batch --as ROLE, e.g. [{\"title\":\"cut shot 1\",\"to\":\"ink\"}]."),
+                },
+                .None => fail tsk_invalid("params.tasks: expected a JSON array of task objects").with_hint("Pipe an array to ba task add-batch --as ROLE, e.g. [{\"title\":\"cut shot 1\",\"to\":\"ink\"}]."),
+            }
+            if items.is_empty() {
+                fail tsk_invalid("params.tasks: expected at least one task").with_hint("Pipe a nonempty JSON array of task objects to ba task add-batch --as ROLE.")
+            }
+            let parsed = Vec.with_capacity(items.len())
+            let idx: u64 = 0
+            for item in items {
+                let path = "params.tasks[${idx}]"
+                parsed.push((idx, tsk_parse_add_item(item, path)?))
+                idx += 1
+            }
+            let lock = tsk_lock(store_dir)?
+            defer std.sys.Fs.Lock.release(move lock)
+            let events = tsk_read_log(store_dir, true)?
+            let seq = tsk_next_seq(events.clone())
+            let state = tsk_replay(events)
+            let working = state.clone()
+            let max_id: u64 = 0
+            for k in working.tasks.keys_view() {
+                if k.clone() > max_id { max_id = k.clone() }
+            }
+            let base_id = if working.tasks.is_empty() { 1 } else { max_id + 1 }
+            let count = parsed.len()
+            let tasks: Vec<NewTask> = Vec.with_capacity(count)
+            let indexes: Vec<u64> = Vec.with_capacity(count)
+            let offset: u64 = 0
+            for pid in 0..parsed.len() {
+                let index = parsed[pid].0
+                let add = parsed[pid].1.clone()
+                let id = base_id + offset
+                let parent: Option<u64> = match add.parent {
+                    .None => Option.None,
+                    .Some(r) => match r {
+                        TskRef.Absolute(n) => .Some(n),
+                        TskRef.Relative(item) => {
+                            if item >= count {
+                                fail tsk_invalid("params.tasks[${index}].parent: @${item} is out of range for this ${count}-task batch").with_hint("Use @0 for the first task in this batch, @1 for the second, up to @<batch length - 1>.")
+                            }
+                            .Some(base_id + item)
+                        },
+                    },
+                }
+                let needs = Vec.new<u64>()
+                for r in add.needs {
+                    match r {
+                        TskRef.Absolute(n) => needs.push(n),
+                        TskRef.Relative(item) => {
+                            if item >= count {
+                                fail tsk_invalid("params.tasks[${index}].needs: @${item} is out of range for this ${count}-task batch").with_hint("Use @0 for the first task in this batch, @1 for the second, up to @<batch length - 1>.")
+                            }
+                            needs.push(base_id + item)
+                        },
+                    }
+                }
+                tasks.push(NewTask { task: id, handoff: add.handoff, title: add.title, origin: add.origin, parent, to: add.to, needs })
+                indexes.push(index)
+                offset += 1
+            }
+            let provisional: Event = Event { seq, ts: 0.0, by: by.clone(), what: What.AddBatch { tasks: tasks.clone() } }
+            tsk_state_apply(mut working, provisional)
+            for i in 0..tasks.len() {
+                let index = indexes[i]
+                let task = tasks[i].clone()
+                match task.parent {
+                    .Some(parent) => {
+                        if !working.tasks.contains(parent) {
+                            fail tsk_not_found("params.tasks[${index}].parent: no task t${parent}").with_hint("ba status lists tasks and the ready frontier; ba task show tN reads one card.")
+                        }
+                        let cursor: Option<u64> = .Some(parent)
+                        let seen = Vec.new<u64>()
+                        loop {
+                            match cursor {
+                                .None => break,
+                                .Some(cid) => {
+                                    if cid == task.task || seen.contains(cid) {
+                                        fail tsk_invalid("params.tasks[${index}].parent: parent cycle at t${task.task}").with_hint("Parent is provenance; a task cannot descend from itself.")
+                                    }
+                                    seen.push(cid)
+                                    cursor = match working.tasks.lookup(cid) {
+                                        .Some(t) => t.parent,
+                                        .None => Option.None,
+                                    }
+                                },
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+                try { tsk_state_check_needs(working.clone(), task.needs.clone(), task.task)? } catch {
+                    e => {
+                        let ee = e
+                        ee.message = "params.tasks[${index}]: ${ee.message}"
+                        fail ee
+                    },
+                }
+                match task.handoff {
+                    .Some(_) => {
+                        match task.to {
+                            .Some(role) => {
+                                if role == by {
+                                    fail tsk_invalid("params.tasks[${index}]: worker and reviewer must differ").with_hint("Assign scoped work to a to role different from the batch creator --as; the creator reviews independently.")
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            let what = What.AddBatch { tasks }
+            let (ev, next_state) = tsk_write_event_locked(store_dir, state, seq, by, what)?
+            let cards = Vec.new<std.json.Value>()
+            match ev.what {
+                .AddBatch { tasks: out_tasks } => {
+                    for t in out_tasks {
+                        cards.push(tsk_state_card(next_state.clone(), t.task))
+                    }
+                },
+                _ => {},
+            }
+            tsk_jobj_sorted([("tasks", tsk_jlist(cards))].to_vec())
+        },
+        "set" => {
+            let id = tsk_parse_task_id(tsk_required(args.clone(), "id")?)?
+            let to = tsk_str_param(args.clone(), "to")
+            let state_name = tsk_str_param(args.clone(), "state")
+            match state_name {
+                .Some(s) => {
+                    let ok = tsk_valid_state(s.clone())
+                    if !ok {
+                        fail tsk_invalid("params.state: '${s}' is not one of open, doing, blocked, review, done, cancelled").with_hint("Use --state open, doing, blocked, review, done or cancelled.")
+                    }
+                },
+                .None => {},
+            }
+            if to.is_none() && state_name.is_none() && needs.is_none() {
+                fail tsk_invalid("task set needs to, state or needs").with_hint("Pass --to ROLE, --state STATE or --needs tN..., e.g. ba task set t3 --as lead --state doing.")
+            }
+            let lock = tsk_lock(store_dir)?
+            defer std.sys.Fs.Lock.release(move lock)
+            let events = tsk_read_log(store_dir, true)?
+            let seq = tsk_next_seq(events.clone())
+            let state = tsk_replay(events)
+            let task = tsk_state_task(state.clone(), id)?
+            match task.handoff {
+                .Some(_) => {
+                    let is_cancel = by == task.by && to.is_none() && needs.is_none() && task.state != "done"
+                    let st_cancel = match state_name {
+                        .Some(s) => s == "cancelled",
+                        .None => false,
+                    }
+                    if !(is_cancel && st_cancel) {
+                        fail tsk_invalid("use claim, heartbeat, submit, review or reopen for scoped work").with_hint("Use ba task claim/heartbeat/submit/review/reopen for scoped work; the creator may cancel with ba task set tN --as CREATOR --state cancelled.")
+                    }
+                },
+                .None => {},
+            }
+            let empty_needs = Vec.new<u64>()
+            match needs {
+                .Some(ns) => tsk_state_check_needs(state.clone(), ns, id)?,
+                .None => tsk_state_check_needs(state.clone(), empty_needs, id)?,
+            }
+            let what = What.Set { task: id, handoff: .None, to, state: state_name, needs }
+            let (_ev, next_state) = tsk_write_event_locked(store_dir, state, seq, by, what)?
+            tsk_state_card(next_state, id)
+        },
+        "note" => {
+            let id = tsk_parse_task_id(tsk_required(args.clone(), "id")?)?
+            let text = tsk_required(args.clone(), "text")?
+            let lock = tsk_lock(store_dir)?
+            defer std.sys.Fs.Lock.release(move lock)
+            let events = tsk_read_log(store_dir, true)?
+            let seq = tsk_next_seq(events.clone())
+            let state = tsk_replay(events)
+            let _ = tsk_state_task(state.clone(), id)?
+            let what = What.Note { task: id, text }
+            let (_ev, next_state) = tsk_write_event_locked(store_dir, state, seq, by, what)?
+            tsk_state_card(next_state, id)
+        },
+        other => fail tsk_invalid("unknown task operation: ${other}").with_hint("Use add, add-batch, set or note (scoped: claim, heartbeat, submit, review, reopen)."),
+    }
+}
+
+pub fn TaskStore.task(s: TaskStore, args: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try tsk_task_impl(s.dir, args)
+}
+
+pub fn TaskStore.card(s: TaskStore, raw: str) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs } {
+    try tsk_card_impl(s.dir, raw)
+}
+
+priv fn tsk_card_impl(store_dir: str, raw: str) -> std.json.Value needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    let id = tsk_parse_task_id(raw)?
+    let (state, _evs) = tsk_read_state(store_dir)?
+    let _ = tsk_state_task(state.clone(), id)?
+    tsk_state_card(state, id)
+}
+
+pub fn TaskStore.status(s: TaskStore) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs } {
+    try tsk_status_impl(s.dir)
+}
+
+priv fn tsk_status_impl(store_dir: str) -> std.json.Value needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    let (state, _evs) = tsk_read_state(store_dir)?
+    let tasks = Vec.new<std.json.Value>()
+    let ids = Vec.new<u64>()
+    for k in state.tasks.keys_view() { ids.push(k.clone()) }
+    ids.sort()
+    for id in ids {
+        match state.tasks.lookup(id) {
+            .Some(t) => {
+                if t.state != "done" && t.state != "cancelled" {
+                    let l = tsk_line(t.clone())
+                    if !t.needs.is_empty() {
+                        let parts = Vec.with_capacity(t.needs.len())
+                        for n in t.needs {
+                            let st = match state.tasks.lookup(n) {
+                                .Some(x) => x.state,
+                                .None => "?",
+                            }
+                            parts.push("t${n} ${st}")
+                        }
+                        l.push(" needs ")
+                        l.push(std.text.join(parts, ", "))
+                    }
+                    tasks.push(tsk_js(l))
+                }
+            },
+            .None => {},
+        }
+    }
+    let artifacts = Vec.new<std.json.Value>()
+    let stale = Vec.new<std.json.Value>()
+    for name in tsk_artifact_names(state.clone()) {
+        match tsk_state_latest(state.clone(), name.clone()) {
+            .Some(a) => {
+                artifacts.push(tsk_js(tsk_artifact_line(state.clone(), name.clone(), a)))
+                if tsk_state_stale(state.clone(), name.clone(), a.version) {
+                    stale.push(tsk_js(name.clone()))
+                }
+            },
+            .None => {},
+        }
+    }
+    let scoped = Vec.new<std.json.Value>()
+    for id in ids {
+        match state.tasks.lookup(id) {
+            .Some(t) => {
+                if t.handoff.is_some() && t.state != "done" && t.state != "cancelled" {
+                    scoped.push(tsk_state_card(state.clone(), id))
+                }
+            },
+            .None => {},
+        }
+    }
+    let ready = Vec.new<std.json.Value>()
+    for id in tsk_state_ready(state.clone()) {
+        ready.push(tsk_js("t${id}"))
+    }
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("artifacts", tsk_jlist(artifacts)))
+    pairs.push(("ready", tsk_jlist(ready)))
+    if !scoped.is_empty() {
+        pairs.push(("scoped", tsk_jlist(scoped)))
+    }
+    pairs.push(("stale", tsk_jlist(stale)))
+    pairs.push(("tasks", tsk_jlist(tasks)))
+    tsk_jobj_sorted(pairs)
+}
+
+pub fn TaskStore.ready(s: TaskStore) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs } {
+    try tsk_ready_impl(s.dir)
+}
+
+priv fn tsk_ready_impl(store_dir: str) -> std.json.Value needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    let (state, _evs) = tsk_read_state(store_dir)?
+    let ids = Vec.new<std.json.Value>()
+    let cards = Vec.new<std.json.Value>()
+    for id in tsk_state_ready(state.clone()) {
+        ids.push(tsk_js("t${id}"))
+        cards.push(tsk_state_card(state.clone(), id))
+    }
+    tsk_jobj_sorted([("ready", tsk_jlist(ids)), ("tasks", tsk_jlist(cards))].to_vec())
+}
+
+pub fn TaskStore.put(s: TaskStore, args: std.json.Value, producer: Option<Producer>) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    try tsk_put_impl(s.dir, args, producer)
+}
+
+priv fn tsk_put_impl(store_dir: str, args: std.json.Value, producer: Option<Producer>) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } fails { ba_protocol.CommandError } {
+    let by = tsk_required(args.clone(), "as")?
+    let name = tsk_required(args.clone(), "name")?
+    let raw = tsk_required(args.clone(), "path")?
+    let from_opt = tsk_list_param(args.clone(), "from")?
+    let from = from_opt ?? Vec.new<str>()
+    let task = tsk_task_param(args.clone(), "task")?
+    let recipe: Option<str> = if tsk_vhas(args.clone(), "recipe") { Option.Some(tsk_required(args.clone(), "recipe")?) } else { Option.None }
+    let record: Option<str> = if tsk_vhas(args.clone(), "record") { Option.Some(tsk_required(args.clone(), "record")?) } else { Option.None }
+    if recipe.is_none() && record.is_some() {
+        fail tsk_invalid("record needs the recipe used to check for reuse")
+    }
+    let reuse = recipe.is_some() && record.is_none()
+    let path = if reuse {
+        tsk_absolute(raw.clone())?
+    } else {
+        try { std.path.resolve(raw.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_invalid("params.path: ${raw}: ${tsk_io_kind_text(kind)}").with_hint("Put a file or folder that exists.") }
+    }
+    let prepared: Option<TskaPrepared> = match recipe {
+        .Some(rec) => {
+            let prod = match producer {
+                .Some(p) => p,
+                .None => fail tsk_invalid("recipe requires a live producer session"),
+            }
+            let plan = tska_prepare(store_dir, name.clone(), path.clone(), from.clone(), prod, rec, record)?
+            match plan {
+                TskaPlan.Miss(key) => return tsk_jobj_sorted([("hit", tsk_jb(false)), ("record", tsk_js(key))].to_vec()),
+                TskaPlan.Ready(p) => .Some(p),
+            }
+        },
+        .None => Option.None,
+    }
+    let lock = tsk_lock(store_dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let events = tsk_read_log(store_dir, true)?
+    let seq = tsk_next_seq(events.clone())
+    let state = tsk_replay(events)
+    match task {
+        .Some(tid) => {
+            let t = tsk_state_task(state.clone(), tid)?
+            if t.handoff.is_some() {
+                fail tsk_invalid("use task submit for a scoped task")
+            }
+        },
+        .None => {},
+    }
+    let inputs = tsk_state_inputs(state.clone(), from)?
+    let restored: Option<TskaRestored> = .None
+    let cache: Option<CacheEntry> = match prepared {
+        .Some(plan) => {
+            let (entry, made) = tska_prepared_publish(plan, name.clone(), state.clone(), inputs.clone(), task)?
+            restored = made
+            .Some(entry)
+        },
+        .None => Option.None,
+    }
+    let max_ver: u64 = 0
+    for i in 0..state.artifacts.len() {
+        let rec = state.artifacts[i].clone()
+        if rec.name == name && rec.art.version > max_ver {
+            max_ver = rec.art.version
+        }
+    }
+    let version = match tsk_state_latest(state.clone(), name.clone()) {
+        .Some(a) => a.version + 1,
+        .None => 1,
+    }
+    let what = What.Put { name: name.clone(), version, path: tsk_display_path(path), inputs: inputs.clone(), cache, task }
+    let written = try { tsk_write_event_locked(store_dir, state.clone(), seq, by, what)? }
+    let (ev, next_state) = match written {
+        .Ok(x) => x,
+        .Err(e) => {
+            match restored {
+                .Some(r) => {
+                    match tska_restored_undo(r) {
+                        .Ok(_) => fail e,
+                        .Err(undo) => fail ba_protocol.CommandError.new(e.code, "${e.message}; ${undo.message}"),
+                    }
+                },
+                .None => fail e,
+            }
+        },
+    }
+    let final_inputs = Vec.new<std.json.Value>()
+    for inp in inputs {
+        final_inputs.push(tsk_js("${inp.0} v${inp.1}"))
+    }
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("artifact", tsk_js("${name} v${version}")))
+    if reuse {
+        pairs.push(("hit", tsk_jb(true)))
+    }
+    pairs.push(("inputs", tsk_jlist(final_inputs)))
+    pairs.push(("stale", tsk_jb(tsk_state_stale(next_state, name.clone(), version))))
+    tsk_jobj_sorted(pairs)
+}
+
+priv fn tsk_pending(store_dir: str, role: str, job: Option<(str, str)>, after: u64, delivered: Vec<str>) -> (Vec<Event>, State, u64, Vec<str>) needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    let events = tsk_events(store_dir)?
+    let state = State { tasks: Map.new<u64, Task>(), artifacts: Vec.new<ArtifactRec>() }
+    let woke = Vec.new<Event>()
+    for ev in events.clone() {
+        let job_match = false
+        match job {
+            .Some(want) => {
+                match ev.what {
+                    .Job { session, job_id, .. } => {
+                        let ended = "${session}:${job_id}"
+                        if session == want.0 && job_id == want.1 && !delivered.contains(ended) {
+                            job_match = true
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            .None => {},
+        }
+        let wakes_role = false
+        if ev.seq > after {
+            let ws = tsk_state_wakes(state.clone(), ev.clone())
+            for w in ws {
+                if w == role {
+                    wakes_role = true
+                }
+            }
+        }
+        if job_match || wakes_role {
+            woke.push(ev.clone())
+        }
+        tsk_state_apply(mut state, ev)
+    }
+    let last_ev = events.get_view(events.len().saturating_sub(1))
+    let last = match last_ev {
+        .Some(x) if !events.is_empty() => if x.seq > after { x.seq } else { after },
+        _ => after,
+    }
+    (woke, state, last, delivered.clone())
+}
+
+priv fn tsk_wait_try(store_dir: str, role: str, job: Option<(str, str)>) -> Option<std.json.Value> needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    let lock = tsk_lock(store_dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let after = tsk_seen(store_dir, role.clone())
+    let delivered = tsk_delivered_jobs(store_dir, role.clone())
+    let (woke, state, last, _d) = tsk_pending(store_dir, role.clone(), job, after, delivered)?
+    if woke.is_empty() {
+        return .None
+    }
+    let task_ids = Vec.new<u64>()
+    let ended = Vec.new<str>()
+    for ev in woke.clone() {
+        match ev.what {
+            .Add { task, .. } => { if !task_ids.contains(task) { task_ids.push(task) } },
+            .Set { task, .. } => { if !task_ids.contains(task) { task_ids.push(task) } },
+            .Note { task, .. } => { if !task_ids.contains(task) { task_ids.push(task) } },
+            .AddBatch { tasks } => {
+                for t in tasks {
+                    match t.to {
+                        .Some(r) => {
+                            if r == role && !task_ids.contains(t.task) {
+                                task_ids.push(t.task)
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .Job { session, job_id, .. } => ended.push("${session}:${job_id}"),
+            .Put { .. } => {},
+        }
+    }
+    tsk_mark_delivered_jobs(store_dir, role.clone(), ended)?
+    tsk_mark_seen(store_dir, role.clone(), last)?
+    let ev_views = Vec.new<std.json.Value>()
+    for ev in woke {
+        ev_views.push(tsk_event_view(ev, role.clone()))
+    }
+    let cards = Vec.new<std.json.Value>()
+    for id in task_ids {
+        cards.push(tsk_state_card(state.clone(), id))
+    }
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("events", tsk_jlist(ev_views)))
+    pairs.push(("tasks", tsk_jlist(cards)))
+    pairs.push(("timed_out", tsk_jb(false)))
+    .Some(tsk_jobj_sorted(pairs))
+}
+
+pub fn TaskStore.wait(s: TaskStore, args: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock } {
+    try tsk_wait_impl(s.dir, args, { => () }, { => false })
+}
+
+pub fn TaskStore.wait_cancellable(s: TaskStore, args: std.json.Value, tick: () -> (), cancelled: () -> bool) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock } {
+    try tsk_wait_impl(s.dir, args, tick, cancelled)
+}
+
+priv fn tsk_wait_impl(store_dir: str, args: std.json.Value, tick: () -> (), cancelled: () -> bool) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { ba_protocol.CommandError } {
+    let role = tsk_required(args.clone(), "as")?
+    let job: Option<(str, str)> = if tsk_vhas(args.clone(), "job") {
+        let raw = match tsk_vget(args.clone(), "job") {
+            .Some(.Str { value }) => value.clone(),
+            _ => "",
+        }
+        .Some(tsk_parse_job_ref(raw)?)
+    } else {
+        .None
+    }
+    let timeout_ms: Option<u64> = tsk_vu64(args.clone(), "timeout_ms")
+    let deadline_ms: Option<u64> = match timeout_ms {
+        .Some(ms) => if ms > 1_000_000_000_000_000 { .None } else { .Some(ms) },
+        .None => Option.None,
+    }
+    let timer = std.time.Timer.start()
+    let len: u64 = 18446744073709551615
+    loop {
+        if cancelled() {
+            let pairs = Vec.new<(str, std.json.Value)>()
+            pairs.push(("cancelled", tsk_jb(true)))
+            pairs.push(("events", tsk_jlist(Vec.new<std.json.Value>())))
+            pairs.push(("tasks", tsk_jlist(Vec.new<std.json.Value>())))
+            pairs.push(("timed_out", tsk_jb(false)))
+            return tsk_jobj_sorted(pairs)
+        }
+        let now_len = tsk_log_len(store_dir)
+        if now_len != len {
+            len = now_len
+            match tsk_wait_try(store_dir, role.clone(), job.clone())? {
+                .Some(res) => return res,
+                .None => {},
+            }
+        }
+        match deadline_ms {
+            .Some(ms) => {
+                if timer.elapsed_ms() >= ms {
+                    let pairs = Vec.new<(str, std.json.Value)>()
+                    pairs.push(("events", tsk_jlist(Vec.new<std.json.Value>())))
+                    pairs.push(("tasks", tsk_jlist(Vec.new<std.json.Value>())))
+                    pairs.push(("timed_out", tsk_jb(true)))
+                    return tsk_jobj_sorted(pairs)
+                }
+            },
+            .None => {},
+        }
+        tick()
+        std.time.sleep(std.time.millis(200))
+    }
+}
+
+pub fn TaskStore.job_ended(s: TaskStore, session: str, job_id: str, state: str) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock } {
+    try tsk_job_ended_impl(s.dir, session, job_id, state)
+}
+
+pub fn tasks_job_ended(root: str, session: str, job_id: str, state: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let store = TaskStore.new(root)
+    let res = try tsk_job_ended_impl(store.dir, session, job_id, state)
+    match res {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+priv fn tsk_job_ended_impl(store_dir: str, session: str, job_id: str, state: str) needs { std.sys.Fs, std.sys.Clock } fails { ba_protocol.CommandError } {
+    if !tsk_valid_session_id(session) {
+        fail tsk_invalid("'${session}' is not a valid session id")
+    }
+    if !valid_job_id(job_id) {
+        fail tsk_invalid("'${job_id}' is not a job id")
+    }
+    let lock = tsk_lock(store_dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let events = tsk_read_log(store_dir, false)?
+    for ev in events {
+        match ev.what {
+            .Job { session: rs, job_id: rj, .. } => {
+                if rs == session && rj == job_id {
+                    return
+                }
+            },
+            _ => {},
+        }
+    }
+    let events2 = tsk_read_log(store_dir, true)?
+    let seq = tsk_next_seq(events2.clone())
+    let state0 = tsk_replay(events2)
+    let what = What.Job { session: session.clone(), job_id: job_id.clone(), state: state.clone() }
+    let (_ev, _next) = tsk_write_event_locked(store_dir, state0, seq, "session:${session}", what)?
+}
+
+pub fn tasks_producer_capture(context: std.json.Value, gpu: std.json.Value, generation: u64, paths: Vec<str>) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Env } {
+    let res = tska_capture(context, gpu, generation, paths)
+    match res {
+        .Ok(p) => .Ok(tska_producer_to_capture_value(p)),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+priv fn tsk_test_arg2(k1: str, v1: std.json.Value, k2: str, v2: std.json.Value) -> std.json.Value {
+    let ps = Vec.new<(str, std.json.Value)>()
+    ps.push((k1.clone(), v1.clone()))
+    ps.push((k2.clone(), v2.clone()))
+    tsk_jobj(ps)
+}
+
+priv fn tsk_test_arg3(k1: str, v1: std.json.Value, k2: str, v2: std.json.Value, k3: str, v3: std.json.Value) -> std.json.Value {
+    let ps = Vec.new<(str, std.json.Value)>()
+    ps.push((k1.clone(), v1.clone()))
+    ps.push((k2.clone(), v2.clone()))
+    ps.push((k3.clone(), v3.clone()))
+    tsk_jobj(ps)
+}
+
+priv fn tsk_test_task(store: TaskStore, as_role: str, op: str, title: str, to_role: str, needs: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let ps = Vec.new<(str, std.json.Value)>()
+    ps.push(("as", tsk_js(as_role)))
+    ps.push(("op", tsk_js(op)))
+    if op == "note" || op == "set" {
+        ps.push(("id", tsk_js(title)))
+    } else {
+        ps.push(("title", tsk_js(title)))
+    }
+    if to_role.len() > 0 {
+        ps.push(("to", tsk_js(to_role)))
+    }
+    if !needs.is_empty() {
+        ps.push(("needs", tsk_jlist(needs)))
+    }
+    match store.task(tsk_jobj(ps)) {
+        .Ok(v) => v,
+        .Err(_) => tsk_jobj(Vec.new<(str, std.json.Value)>()),
+    }
+}
+
+priv fn tsk_test_woken(store: TaskStore, role: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let args = tsk_test_arg2("as", tsk_js(role), "timeout_ms", tsk_ju(0))
+    let out = match store.wait(args) {
+        .Ok(v) => v,
+        .Err(_) => tsk_jobj(Vec.new<(str, std.json.Value)>()),
+    }
+    let kinds = Vec.new<str>()
+    match tsk_vlist(out, "events") {
+        .Some(items) => {
+            for item in items {
+                match tsk_vstr(item, "kind") {
+                    .Some(k) => kinds.push(k),
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    kinds
+}
+
+priv fn tsk_test_woken_job(store: TaskStore, role: str, job: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let ps = Vec.new<(str, std.json.Value)>()
+    ps.push(("as", tsk_js(role)))
+    ps.push(("timeout_ms", tsk_ju(0)))
+    ps.push(("job", tsk_js(job)))
+    let out = match store.wait(tsk_jobj(ps)) {
+        .Ok(v) => v,
+        .Err(_) => tsk_jobj(Vec.new<(str, std.json.Value)>()),
+    }
+    let kinds = Vec.new<str>()
+    match tsk_vlist(out, "events") {
+        .Some(items) => {
+            for item in items {
+                match tsk_vstr(item, "kind") {
+                    .Some(k) => kinds.push(k),
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    kinds
+}
+
+priv fn tsk_test_reason(r: Result<(), ba_protocol.CommandError>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn tsk_test_reason_v(r: Result<std.json.Value, ba_protocol.CommandError>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn tsk_test_image_args(path: str) -> std.json.Value {
+    tsk_jobj([("as", tsk_js("worker")), ("name", tsk_js("image")), ("path", tsk_js(path)), ("from", tsk_jlist([tsk_js("source")])), ("recipe", tsk_js("eevee/64"))].to_vec())
+}
+
+test "tasks wake rules cards wait and add-batch" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("baku-tasks-rules")?
+        defer std.test.TempDir.close_quiet(move td)
+        let store = TaskStore.new(std.test.TempDir.path(td))
+        let _ = store.task(tsk_jobj([("as", tsk_js("ink")), ("op", tsk_js("add")), ("title", tsk_js("mine")), ("to", tsk_js("ink"))].to_vec()))?
+        assert tsk_test_woken(store, "ink").is_empty()
+        let _ = store.task(tsk_jobj([("as", tsk_js("director")), ("op", tsk_js("add")), ("title", tsk_js("cards")), ("to", tsk_js("ink")), ("origin", tsk_js("title cards"))].to_vec()))?
+        let _ = store.task(tsk_jobj([("as", tsk_js("director")), ("op", tsk_js("add")), ("title", tsk_js("unassigned"))].to_vec()))?
+        let w = tsk_test_woken(store, "ink")
+        assert w.len() == 1 && w[0] == "add"
+        assert tsk_test_woken(store, "clay").is_empty()
+        let _ = store.task(tsk_jobj([("as", tsk_js("director")), ("op", tsk_js("set")), ("id", tsk_js("t3")), ("to", tsk_js("clay"))].to_vec()))?
+        let w2 = tsk_test_woken(store, "clay")
+        assert w2.len() == 1 && w2[0] == "set"
+        let _ = store.task(tsk_jobj([("as", tsk_js("director")), ("op", tsk_js("set")), ("id", tsk_js("t3")), ("to", tsk_js("clay")), ("state", tsk_js("doing"))].to_vec()))?
+        assert tsk_test_woken(store, "clay").is_empty()
+        let _ = store.task(tsk_jobj([("as", tsk_js("director")), ("op", tsk_js("note")), ("id", tsk_js("t2")), ("text", tsk_js("warmer"))].to_vec()))?
+        let w3 = tsk_test_woken(store, "ink")
+        assert w3.len() == 1 && w3[0] == "note"
+        let card = store.card("t2")?
+        assert (tsk_vstr(card.clone(), "title") ?? "") == "cards"
+        assert (tsk_vstr(card.clone(), "to") ?? "") == "ink"
+        match tsk_vlist(card.clone(), "origins") {
+            .Some(os) => {
+                assert os.len() == 1
+                assert (tsk_vstr(os[0].clone(), "origin") ?? "") == "title cards"
+            },
+            .None => assert false,
+        }
+        let card2 = store.card("tt2")?
+        assert (tsk_vstr(card2, "id") ?? "") == "t2"
+        let bad_id = store.card("x2")
+        assert bad_id.is_err()
+        // add-batch with relative references and an atomic cycle rejection
+        let batch = std.json.Value.parse("[{\"title\":\"plan\",\"to\":\"blender\"},{\"title\":\"lantern\",\"to\":\"clay\",\"parent\":\"@0\"},{\"title\":\"S4\",\"to\":\"edit\",\"needs\":[\"@0\",\"@1\"]}]")?
+        let ps = Vec.new<(str, std.json.Value)>()
+        ps.push(("as", tsk_js("director")))
+        ps.push(("op", tsk_js("add-batch")))
+        ps.push(("tasks", batch))
+        let out = store.task(tsk_jobj(ps))?
+        match tsk_vlist(out, "tasks") {
+            .Some(cards) => assert cards.len() == 3,
+            .None => assert false,
+        }
+        let cyc = std.json.Value.parse("[{\"title\":\"a\",\"parent\":\"@1\"},{\"title\":\"b\",\"parent\":\"@0\"}]")?
+        let cps = Vec.new<(str, std.json.Value)>()
+        cps.push(("as", tsk_js("director")))
+        cps.push(("op", tsk_js("add-batch")))
+        cps.push(("tasks", cyc))
+        let err = store.task(tsk_jobj(cps))
+        assert err.is_err()
+        match err {
+            .Err(e) => assert e.message.contains("parent cycle at t"),
+            .Ok(_) => assert false,
+        }
+        // Rule 3: all needs done wakes the owner once.
+        let _ = tsk_test_woken(store, "edit")
+        let _ = store.task(tsk_jobj([("as", tsk_js("blender")), ("op", tsk_js("set")), ("id", tsk_js("t4")), ("state", tsk_js("done"))].to_vec()))?
+        assert tsk_test_woken(store, "edit").is_empty()
+        let _ = store.task(tsk_jobj([("as", tsk_js("clay")), ("op", tsk_js("set")), ("id", tsk_js("t5")), ("state", tsk_js("done"))].to_vec()))?
+        let w4 = tsk_test_woken(store, "edit")
+        assert w4.len() == 1 && w4[0] == "set"
+        let dw = tsk_test_woken(store, "director")
+        assert dw.len() == 2 && dw[0] == "set" && dw[1] == "set"
+        // Rule 5: creator hears done/blocked/review only.
+        let _ = store.task(tsk_jobj([("as", tsk_js("director")), ("op", tsk_js("add")), ("title", tsk_js("mix")), ("to", tsk_js("sound"))].to_vec()))?
+        let _ = tsk_test_woken(store, "sound")
+        let _ = store.task(tsk_jobj([("as", tsk_js("sound")), ("op", tsk_js("set")), ("id", tsk_js("t7")), ("state", tsk_js("doing"))].to_vec()))?
+        assert tsk_test_woken(store, "director").is_empty()
+        let _ = store.task(tsk_jobj([("as", tsk_js("sound")), ("op", tsk_js("set")), ("id", tsk_js("t7")), ("state", tsk_js("blocked"))].to_vec()))?
+        let w5 = tsk_test_woken(store, "director")
+        assert w5.len() == 1 && w5[0] == "set"
+        // Rule 4: only the job named by the waiter.
+        let _ = tsk_test_woken(store, "blender")
+        let _ = store.job_ended("shots", "job-000002", "succeeded")?
+        assert tsk_test_woken(store, "blender").is_empty()
+        assert tsk_test_woken_job(store, "blender", "shots:job-000001").is_empty()
+        let _ = store.job_ended("shots", "job-000001", "failed")?
+        let wj = tsk_test_woken_job(store, "blender", "shots:job-000001")
+        assert wj.len() == 1 && wj[0] == "job"
+        assert tsk_test_woken_job(store, "blender", "shots:job-000001").is_empty()
+        // Idempotent job_ended keeps the first terminal outcome.
+        let _ = store.job_ended("shots", "job-000001", "succeeded")?
+        assert tsk_test_reason(store.job_ended("bad id", "job-000001", "failed")) == "'bad id' is not a valid session id"
+        assert tsk_test_reason(store.job_ended("shots", "bad", "failed")) == "'bad' is not a job id"
+        // ready frontier and status.
+        let rd = store.ready()?
+        match tsk_vlist(rd, "ready") {
+            .Some(items) => assert items.len() >= 2,
+            .None => assert false,
+        }
+        let st = store.status()?
+        assert tsk_vlist(st.clone(), "tasks").is_some()
+        assert tsk_vlist(st.clone(), "artifacts").is_some()
+        // cancelled wait consumes nothing and keeps the cursor
+        let _ = store.task(tsk_jobj([("as", tsk_js("director")), ("op", tsk_js("add")), ("title", tsk_js("cancel-me")), ("to", tsk_js("sound"))].to_vec()))?
+        let cargs = tsk_test_arg2("as", tsk_js("sound"), "timeout_ms", tsk_ju(0))
+        let cout = store.wait_cancellable(cargs, { => () }, { => true })
+        match cout {
+            .Ok(v) => {
+                assert (tsk_vbool(v.clone(), "cancelled") ?? false) == true
+                assert (tsk_vbool(v.clone(), "timed_out") ?? true) == false
+            },
+            .Err(_) => assert false,
+        }
+        let sw = tsk_test_woken(store, "sound")
+        assert sw.len() == 1 && sw[0] == "add"
+    }
+}
+
+test "tasks wait filters batch event to the assignee" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("baku-tasks-batchwake")?
+        defer std.test.TempDir.close_quiet(move td)
+        let store = TaskStore.new(std.test.TempDir.path(td))
+        let batch = std.json.Value.parse("[{\"title\":\"for ink\",\"to\":\"ink\"},{\"title\":\"for edit\",\"to\":\"edit\"},{\"title\":\"unassigned\"},{\"title\":\"for other\",\"to\":\"other\"}]")?
+        let ps = Vec.new<(str, std.json.Value)>()
+        ps.push(("as", tsk_js("director")))
+        ps.push(("op", tsk_js("add-batch")))
+        ps.push(("tasks", batch))
+        let _ = store.task(tsk_jobj(ps))?
+        for pair in [("ink", "t1"), ("edit", "t2"), ("other", "t4")] {
+            let args = tsk_test_arg2("as", tsk_js(pair.0), "timeout_ms", tsk_ju(0))
+            let woke = store.wait(args)?
+            let events = tsk_vlist(woke.clone(), "events") ?? Vec.new<std.json.Value>()
+            assert events.len() == 1
+            assert (tsk_vstr(events[0].clone(), "kind") ?? "") == "add_batch"
+            let etasks = tsk_vlist(events[0].clone(), "tasks") ?? Vec.new<std.json.Value>()
+            assert etasks.len() == 1
+            assert (tsk_vstr(etasks[0].clone(), "task") ?? "") == pair.1
+            let cards = tsk_vlist(woke, "tasks") ?? Vec.new<std.json.Value>()
+            assert cards.len() == 1
+            assert (tsk_vstr(cards[0].clone(), "id") ?? "") == pair.1
+        }
+        let none = store.wait(tsk_test_arg2("as", tsk_js("nobody"), "timeout_ms", tsk_ju(0)))?
+        assert (tsk_vbool(none, "timed_out") ?? false) == true
+    }
+}
+test "tasks scoped handoff fencing receipts and manifest" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("baku-tasks-handoff")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let store = TaskStore.new(base.clone())
+        let bad = tskh_handoff_new("Shell.obj")
+        assert bad.is_err()
+        let bad2 = tskh_handoff_new("bad name.blend")
+        assert bad2.is_err()
+        let add = tsk_jobj([("as", tsk_js("director")), ("op", tsk_js("add")), ("title", tsk_js("shell")), ("to", tsk_js("ink")), ("deliver", tsk_js("Shell.blend"))].to_vec())
+        let _ = store.task(add)?
+        let same = store.task(tsk_jobj([("as", tsk_js("ink")), ("op", tsk_js("add")), ("title", tsk_js("x")), ("to", tsk_js("ink")), ("deliver", tsk_js("X.blend"))].to_vec()))
+        assert same.is_err()
+        // Creator cannot claim.
+        let c_err = store.task(tsk_jobj([("as", tsk_js("director")), ("op", tsk_js("claim")), ("id", tsk_js("t1"))].to_vec()))
+        assert c_err.is_err()
+        let card = store.task(tsk_jobj([("as", tsk_js("ink")), ("op", tsk_js("claim")), ("id", tsk_js("t1"))].to_vec()))?
+        assert (tsk_vstr(card.clone(), "state") ?? "") == "doing"
+        let h = tsk_vget(card.clone(), "handoff")
+        let lease = match h {
+            .Some(hv) => tsk_vu64(hv, "lease") ?? 0,
+            .None => 0,
+        }
+        assert lease == 2
+        // Heartbeat needs the live lease.
+        let hb_bad = store.task(tsk_jobj([("as", tsk_js("ink")), ("op", tsk_js("heartbeat")), ("id", tsk_js("t1")), ("lease", tsk_ju(1))].to_vec()))
+        assert hb_bad.is_err()
+        let _ = store.task(tsk_jobj([("as", tsk_js("ink")), ("op", tsk_js("heartbeat")), ("id", tsk_js("t1")), ("lease", tsk_ju(lease)), ("seconds", tsk_ju(60))].to_vec()))?
+        // Submitting the wrong extension is rejected before publishing.
+        let wrong = std.path.join(base.clone(), "Shell.obj")
+        std.sys.Fs.write(wrong.clone(), std.bytes.of_str("x"))?
+        let w_err = store.task(tsk_jobj([("as", tsk_js("ink")), ("op", tsk_js("submit")), ("id", tsk_js("t1")), ("path", tsk_js(wrong)), ("lease", tsk_ju(lease))].to_vec()))
+        assert w_err.is_err()
+        let file = std.path.join(base.clone(), "Shell.blend")
+        std.sys.Fs.write(file.clone(), std.bytes.of_str("BLENDER-DATA"))?
+        // Wrong role cannot submit.
+        let role_err = store.task(tsk_jobj([("as", tsk_js("clay")), ("op", tsk_js("submit")), ("id", tsk_js("t1")), ("path", tsk_js(file.clone())), ("lease", tsk_ju(lease))].to_vec()))
+        assert role_err.is_err()
+        let review_card = store.task(tsk_jobj([("as", tsk_js("ink")), ("op", tsk_js("submit")), ("id", tsk_js("t1")), ("path", tsk_js(file.clone())), ("lease", tsk_ju(lease))].to_vec()))?
+        assert (tsk_vstr(review_card.clone(), "state") ?? "") == "review"
+        let rec = match tsk_vget(review_card.clone(), "handoff") {
+            .Some(hv) => match tsk_vget(hv, "submission") {
+                .Some(sv) => tsk_vu64(sv.clone(), "receipt") ?? 0,
+                .None => 0,
+            },
+            .None => 0,
+        }
+        assert rec > lease
+        let sub_path = match tsk_vget(review_card.clone(), "handoff") {
+            .Some(hv) => match tsk_vget(hv, "submission") {
+                .Some(sv) => tsk_vstr(sv, "path") ?? "",
+                .None => "",
+            },
+            .None => "",
+        }
+        assert sub_path.contains("${rec}-Shell.blend")
+        assert std.sys.Fs.exists(sub_path.clone())?
+        // Wrong receipt or non-creator cannot review.
+        let rw = store.task(tsk_jobj([("as", tsk_js("ink")), ("op", tsk_js("review")), ("id", tsk_js("t1")), ("receipt", tsk_ju(rec))].to_vec()))
+        assert rw.is_err()
+        let rw2 = store.task(tsk_jobj([("as", tsk_js("director")), ("op", tsk_js("review")), ("id", tsk_js("t1")), ("receipt", tsk_ju(rec + 5))].to_vec()))
+        assert rw2.is_err()
+        // Tampered submission fails verification.
+        std.sys.Fs.write(sub_path.clone(), std.bytes.of_str("TAMPERED"))?
+        let rw3 = store.task(tsk_jobj([("as", tsk_js("director")), ("op", tsk_js("review")), ("id", tsk_js("t1")), ("receipt", tsk_ju(rec))].to_vec()))
+        match rw3 {
+            .Err(e) => assert e.message == "submission changed; reopen and resubmit",
+            .Ok(_) => assert false,
+        }
+        // Reopen, resubmit, and approve.
+        let reopened = store.task(tsk_jobj([("as", tsk_js("director")), ("op", tsk_js("reopen")), ("id", tsk_js("t1")), ("receipt", tsk_ju(rec)), ("reason", tsk_js("fix it"))].to_vec()))?
+        assert (tsk_vstr(reopened.clone(), "state") ?? "") == "open"
+        std.sys.Fs.write(file.clone(), std.bytes.of_str("BLENDER-DATA-2"))?
+        let claimed = store.task(tsk_jobj([("as", tsk_js("ink")), ("op", tsk_js("claim")), ("id", tsk_js("t1"))].to_vec()))?
+        let lease2 = match tsk_vget(claimed, "handoff") {
+            .Some(hv) => tsk_vu64(hv, "lease") ?? 0,
+            .None => 0,
+        }
+        let sub2 = store.task(tsk_jobj([("as", tsk_js("ink")), ("op", tsk_js("submit")), ("id", tsk_js("t1")), ("path", tsk_js(file)), ("lease", tsk_ju(lease2))].to_vec()))?
+        let rec2 = match tsk_vget(sub2, "handoff") {
+            .Some(hv) => match tsk_vget(hv, "submission") {
+                .Some(sv) => tsk_vu64(sv, "receipt") ?? 0,
+                .None => 0,
+            },
+            .None => 0,
+        }
+        let done = store.task(tsk_jobj([("as", tsk_js("director")), ("op", tsk_js("review")), ("id", tsk_js("t1")), ("receipt", tsk_ju(rec2))].to_vec()))?
+        assert (tsk_vstr(done, "state") ?? "") == "done"
+        let man = store.manifest(["t1"].to_vec())?
+        assert man.len() == 1
+        assert (tsk_vstr(man[0].clone(), "name") ?? "") == "Shell"
+        assert (tsk_vbool(man[0].clone(), "glb") ?? true) == false
+        // manifest rejects duplicate stems from two tasks
+        let _ = store.task(tsk_jobj([("as", tsk_js("director")), ("op", tsk_js("add")), ("title", tsk_js("shell2")), ("to", tsk_js("ink")), ("deliver", tsk_js("Shell.glb"))].to_vec()))?
+        let dup_err = store.manifest(["t1", "t2"].to_vec())
+        assert dup_err.is_err()
+    }
+}
+
+test "tasks artifacts plain stale and recipe cache" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("baku-tasks-artifacts")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let store = TaskStore.new(std.path.join(base.clone(), "root"))
+        let pfile = std.path.join(base.clone(), "lantern.txt")
+        std.sys.Fs.write(pfile.clone(), std.bytes.of_str("v1"))?
+        let put1 = store.put(tsk_jobj([("as", tsk_js("x")), ("name", tsk_js("lantern")), ("path", tsk_js(pfile.clone()))].to_vec()), .None)?
+        assert (tsk_vstr(put1, "artifact") ?? "") == "lantern v1"
+        let s2 = store.put(tsk_jobj([("as", tsk_js("x")), ("name", tsk_js("s2")), ("path", tsk_js(pfile.clone())), ("from", tsk_jlist([tsk_js("lantern")]))].to_vec()), .None)?
+        assert (tsk_vbool(s2, "stale") ?? true) == false
+        let master = store.put(tsk_jobj([("as", tsk_js("x")), ("name", tsk_js("master")), ("path", tsk_js(pfile.clone())), ("from", tsk_jlist([tsk_js("s2")]))].to_vec()), .None)?
+        assert (tsk_vbool(master, "stale") ?? true) == false
+        let put2 = store.put(tsk_jobj([("as", tsk_js("x")), ("name", tsk_js("lantern")), ("path", tsk_js(pfile.clone()))].to_vec()), .None)?
+        assert (tsk_vstr(put2, "artifact") ?? "") == "lantern v2"
+        let st = store.status()?
+        let stale = tsk_vlist(st, "stale") ?? Vec.new<std.json.Value>()
+        assert stale.len() == 2
+        let missing = store.put(tsk_jobj([("as", tsk_js("x")), ("name", tsk_js("y")), ("path", tsk_js(pfile.clone())), ("from", tsk_jlist([tsk_js("nothing")]))].to_vec()), .None)
+        assert missing.is_err()
+        // Recipe miss -> record -> hit, with a renderer change missing.
+        let material = std.path.join(base.clone(), "material.json")
+        std.sys.Fs.write(material.clone(), std.bytes.of_str("red"))?
+        let _ = store.put(tsk_jobj([("as", tsk_js("artist")), ("name", tsk_js("source")), ("path", tsk_js(material.clone()))].to_vec()), .None)?
+        let prod = Producer { content: "build", gpu: "cpu session", fence: "same generation", scene: .None }
+        let prod_gpu = Producer { content: "build", gpu: "rtx", fence: "same generation", scene: .None }
+        let out1 = std.path.join(base.clone(), "a.png")
+        let _ = "image_args replaced"
+        let miss = store.put(tsk_test_image_args(out1.clone()), .Some(prod.clone()))?
+        assert (tsk_vbool(miss.clone(), "hit") ?? true) == false
+        assert !std.sys.Fs.exists(out1.clone())?
+        let ticket = tsk_vstr(miss, "record") ?? ""
+        assert ticket.len() == 64
+        // Wrong ticket is rejected.
+        let bad_ticket = store.put(tsk_jobj([("as", tsk_js("worker")), ("name", tsk_js("image")), ("path", tsk_js(out1.clone())), ("from", tsk_jlist([tsk_js("source")])), ("recipe", tsk_js("eevee/64")), ("record", tsk_js("nope"))].to_vec()), .Some(prod.clone()))
+        assert bad_ticket.is_err()
+        std.sys.Fs.write(out1.clone(), std.bytes.of_str("pixels"))?
+        let rec_args = tsk_jobj([("as", tsk_js("worker")), ("name", tsk_js("image")), ("path", tsk_js(out1.clone())), ("from", tsk_jlist([tsk_js("source")])), ("recipe", tsk_js("eevee/64")), ("record", tsk_js(ticket.clone()))].to_vec())
+        let recorded = store.put(rec_args, .Some(prod.clone()))?
+        assert (tsk_vstr(recorded, "artifact") ?? "") == "image v1"
+        let out2 = std.path.join(base.clone(), "b.png")
+        let hit = store.put(tsk_test_image_args(out2.clone()), .Some(prod.clone()))?
+        assert (tsk_vbool(hit, "hit") ?? false) == true
+        assert std.sys.Fs.read(out2.clone())?.to_str()? == "pixels"
+        // reuse never overwrites
+        let overwrite = store.put(tsk_test_image_args(out2.clone()), .Some(prod.clone()))
+        match overwrite {
+            .Err(e) => assert e.message.starts_with("reuse never overwrites "),
+            .Ok(_) => assert false,
+        }
+        let out3 = std.path.join(base.clone(), "c.png")
+        let miss_gpu = store.put(tsk_test_image_args(out3.clone()), .Some(prod_gpu.clone()))?
+        assert (tsk_vbool(miss_gpu, "hit") ?? true) == false
+        // Input change invalidates a pending record ticket.
+        let out4 = std.path.join(base.clone(), "d.png")
+        let miss4 = store.put(tsk_test_image_args(out4.clone()), .Some(prod.clone()))?
+        let ticket4 = tsk_vstr(miss4, "record") ?? ""
+        std.sys.Fs.write(material.clone(), std.bytes.of_str("tan"))?
+        let _ = store.put(tsk_jobj([("as", tsk_js("artist")), ("name", tsk_js("source")), ("path", tsk_js(material.clone()))].to_vec()), .None)?
+        std.sys.Fs.write(out4.clone(), std.bytes.of_str("new"))?
+        let changed = store.put(tsk_jobj([("as", tsk_js("worker")), ("name", tsk_js("image")), ("path", tsk_js(out4.clone())), ("from", tsk_jlist([tsk_js("source")])), ("recipe", tsk_js("eevee/64")), ("record", tsk_js(ticket4))].to_vec()), .Some(prod.clone()))
+        assert changed.is_err()
+    }
+}
+
+test "tasks producer capture from_info and log repair" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("baku-tasks-producer")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let file = std.path.join(base.clone(), "dep.bin")
+        std.sys.Fs.write(file.clone(), std.bytes.of_str("dep"))?
+        let ctx = std.json.Value.parse("[\"d\",\"b\",null,\"5.3\",\"/scene.blend\",{\"a\":1,\"b\":[true,2.5]}]")?
+        assert tska_hash_value(ctx.clone()) == "a3bb35aa1309cb2243307b3a2d0123d4a75ab28f25bc8118cb0674523e280872"
+        let gpu = std.json.Value.parse("{\"device\":\"CPU\",\"vram\":0}")?
+        assert tska_hash_value(gpu.clone()) == "48797f6ea32d688ba4ceea067d93ed1243390c2102590afab00c2ce50ebc1a60"
+        let esc = std.json.Value.parse(r#"{"s":"a\"b\\c\n\t\r\u0008\u001fé/"}"#)?
+        assert tska_hash_value(esc) == "d638d4c1e8a13c91c19e3759efc74ae03d8069cc6ab62a69a9f6405971d30cc9"
+        let p1 = Producer.capture(ctx.clone(), gpu.clone(), 7, [file.clone()].to_vec())?
+        let p2 = Producer.capture(ctx.clone(), gpu.clone(), 7, [file.clone()].to_vec())?
+        assert p1.content == p2.content && p1.gpu == p2.gpu && p1.fence == p2.fence
+        let p3 = Producer.capture(ctx.clone(), gpu.clone(), 8, [file.clone()].to_vec())?
+        assert p3.content == p1.content && p3.fence != p1.fence
+        let gpu2 = std.json.Value.parse("{\"device\":\"CUDA\"}")?
+        let p4 = Producer.capture(ctx.clone(), gpu2, 7, [file.clone()].to_vec())?
+        assert p4.gpu != p1.gpu && p4.content == p1.content
+        let rel_err = Producer.capture(ctx.clone(), gpu.clone(), 1, ["rel/file.bin"].to_vec())
+        match rel_err {
+            .Err(e) => assert e.message == "Cannot resolve an external dependency; use a plain put",
+            .Ok(_) => assert false,
+        }
+        let capv = tska_producer_to_capture_value(p1.clone())
+        let info = tsk_jobj([("producer", capv), ("session_id", tsk_js("shots")), ("filepath", tsk_js(std.path.join(base.clone(), "one.blend")))].to_vec())
+        let from = Producer.from_info(info)?
+        assert from.gpu == p1.gpu
+        assert from.content != p1.content
+        let none_info = tsk_jobj([("session_id", tsk_js("shots"))].to_vec())
+        match Producer.from_info(none_info) {
+            .Err(e) => assert e.message == "The running daemon cannot verify recipes; restart it before using recipe",
+            .Ok(_) => assert false,
+        }
+        let no_session = tsk_jobj([("producer", tska_producer_to_capture_value(p1.clone()))].to_vec())
+        match Producer.from_info(no_session) {
+            .Err(e) => assert e.message == "The producer must identify its running session",
+            .Ok(_) => assert false,
+        }
+        // Torn tail repair and invalid complete line reporting.
+        let store = TaskStore.new(base.clone())
+        let _ = store.task(tsk_jobj([("as", tsk_js("a")), ("op", tsk_js("add")), ("title", tsk_js("one"))].to_vec()))?
+        let logp = std.path.join(store.dir.clone(), "log.jsonl")
+        let existing = std.sys.Fs.read_text(logp.clone())?
+        std.sys.Fs.write(logp.clone(), std.bytes.of_str("${existing}{\"seq\":2,\"ts\":1"))?
+        let _ = store.task(tsk_jobj([("as", tsk_js("a")), ("op", tsk_js("add")), ("title", tsk_js("two"))].to_vec()))?
+        let repaired = std.sys.Fs.read_text(logp.clone())?
+        assert repaired.ends_with("\n")
+        let card = store.card("t2")?
+        assert (tsk_vstr(card, "title") ?? "") == "two"
+        std.sys.Fs.write(logp.clone(), std.bytes.of_str("${repaired}not json\n"))?
+        let bad = store.status()
+        match bad {
+            .Err(e) => assert e.message.starts_with("invalid task event:"),
+            .Ok(_) => assert false,
+        }
+    }
+}

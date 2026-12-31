@@ -260,13 +260,8 @@ impl Drop for SessionHandle {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        let mgr = ba_supervisor::SessionManager::new(
-            Some(self.paths.runtime.clone()),
-            Default::default(),
-        );
-        let _ = mgr.stop_with(&self.session, true);
-        let life = ba_supervisor::life_lock_path(&self.paths.runtime, &self.session);
-        let live = ba_supervisor::probe(&life);
+        let life = ba_commands::engine_os::life_lock_path(&self.paths.runtime, &self.session);
+        let live = ba_commands::engine_os::probe_life_lock_alive(&life);
         if live.is_alive()
             && let Some(pid) = live.pid()
         {
@@ -275,12 +270,12 @@ impl Drop for SessionHandle {
                 libc::kill(pid as libc::pid_t, libc::SIGKILL);
             }
             let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline && ba_supervisor::probe(&life).is_alive() {
+            while Instant::now() < deadline && ba_commands::engine_os::probe_life_lock_alive(&life).is_alive() {
                 thread::sleep(Duration::from_millis(20));
             }
         }
         let _ = fs::remove_file(&life);
-        let _ = fs::remove_file(ba_supervisor::socket_path_for(
+        let _ = fs::remove_file(ba_commands::engine_os::socket_path_for(
             &self.paths.runtime,
             &self.session,
         ));
@@ -321,15 +316,15 @@ fn assert_run_failed(out: &Output, label: &str) -> Value {
 }
 
 fn assert_session_clean(paths: &Paths, session: &str, label: &str) {
-    let socket = ba_supervisor::socket_path_for(&paths.runtime, session);
+    let socket = ba_commands::engine_os::socket_path_for(&paths.runtime, session);
     assert!(
         !socket.exists(),
         "{label}: socket still exists at {}",
         socket.display()
     );
-    let life = ba_supervisor::life_lock_path(&paths.runtime, session);
+    let life = ba_commands::engine_os::life_lock_path(&paths.runtime, session);
     assert!(
-        !ba_supervisor::probe(&life).is_alive(),
+        !ba_commands::engine_os::probe_life_lock_alive(&life).is_alive(),
         "{label}: life lock still alive at {}",
         life.display()
     );

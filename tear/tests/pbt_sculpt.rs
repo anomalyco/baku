@@ -514,7 +514,7 @@ fn refused(s: &mut Scene<'_>, object: &str) {
             }),
         )
         .unwrap_err();
-    assert_eq!(err.code, ba_protocol::ErrorCode::InvalidState, "{err:?}");
+    assert_eq!(err.code, ba_core::engine_abi::ErrorCode::InvalidState, "{err:?}");
     assert!(err.fix_hint.is_some());
     assert_eq!(before, bits(&read(s)));
 }

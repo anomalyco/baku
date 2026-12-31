@@ -14,7 +14,7 @@ use ba_cloth_gpu::garment::{
     measure,
 };
 use ba_core::dom::NativeEngine;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 use std::time::Instant;
 

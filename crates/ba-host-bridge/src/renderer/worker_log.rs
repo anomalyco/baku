@@ -18,7 +18,7 @@ use std::{
     thread,
 };
 
-use ba_protocol::platform::OwnerOnly;
+use ba_core::engine_abi::platform::OwnerOnly;
 
 const CAP: u64 = 2 * 1024 * 1024;
 const KEPT: usize = 8;

@@ -91,7 +91,7 @@ priv fn jnl_open_dir_path(path: str) -> i32 needs { FarmOs } fails { FarmError }
         fail farm_err_at(.Invalid, "journal path is empty", "journal", "Pass a non-empty directory path.")
     }
     let pb = std.bytes.of_str(path)
-    let absolute = path.byte(0u64) == 47u8
+    let absolute = trust_root_len(path) > 0u64
     let fd: i32 = if absolute {
         FarmOs.open_dir_anchored(pb, 0i32, FOS_MODE_PRIVATE_DIR)
     } else {
@@ -132,7 +132,7 @@ priv fn jnl_open_root(root: str) -> i32 needs { FarmOs } fails { FarmError } {
         let e = FosError.from_rc("check the journal root", rc)
         fail farm_err_at(.Io, e.msg, root.clone(), "Create the parent directory and retry.")
     }
-    if root.byte(0u64) != 47u8 {
+    if trust_root_len(root) == 0u64 {
         fail farm_err_at(.NotFound, "journal root does not exist and is not an absolute path: ${root}", root.clone(), "Create the journal root directory first or pass an absolute path with an existing parent.")
     }
     let fd = FarmOs.open_dir_anchored(std.bytes.of_str(root), 1i32, FOS_MODE_PRIVATE_DIR)
@@ -1040,11 +1040,11 @@ pub fn jnl_cleanup(mut j: JnlWriter) -> () needs { FarmOs, std.sys.Fs } fails { 
     let _ = work
     let _ = FarmOs.fd_close(bfd)
     let _ = FarmOs.fd_close(runfd)
-    let parent_opt = std.path.parent_view(j.dir)
+    let parent_opt = std.path.parent_view_in(std.path.host_flavor(), j.dir)
     if parent_opt is .Some(pv) {
         let parent = pv.to_owned()
         let pfd = jnl_open_dir_path(parent)?
-        let base_opt = std.path.file_name_view(j.dir)
+        let base_opt = std.path.file_name_view_in(std.path.host_flavor(), j.dir)
         if base_opt is .Some(bv) {
             let base = bv.to_owned()
             let rrc = FarmOs.unlinkat(pfd, std.bytes.of_str(base), 1i32)
@@ -1134,11 +1134,11 @@ priv fn jnl_reclaim_one(path: str, run: Id16) -> () needs { FarmOs, std.sys.Fs }
     let _ = work
     let _ = FarmOs.fd_close(bfd)
     let _ = FarmOs.fd_close(runfd)
-    let parent_opt = std.path.parent_view(path)
+    let parent_opt = std.path.parent_view_in(std.path.host_flavor(), path)
     if parent_opt is .Some(pv) {
         let parent = pv.to_owned()
         let pfd = jnl_open_dir_path(parent)?
-        let base_opt = std.path.file_name_view(path)
+        let base_opt = std.path.file_name_view_in(std.path.host_flavor(), path)
         if base_opt is .Some(bv) {
             let base = bv.to_owned()
             let rrc = FarmOs.unlinkat(pfd, std.bytes.of_str(base), 1i32)

@@ -1,7 +1,14 @@
 //! Shared engine runtime support moved from the retired daemon crate.
 
+use ba_commands::engine_os;
+use ba_core::engine_abi::cp_hook::{
+    self, CP_GPU_SLOT_IDLE_CHECK, CP_GPU_SLOT_IDLE_DROP, CP_GPU_SLOT_IDLE_REG, CP_MEMORY_INFO,
+    CP_PERMIT_ACQUIRE, CP_PERMIT_OP, CP_SHADER_CACHE,
+};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Daemon startup options (all CLI flags map onto this).
 #[derive(Debug, Clone)]
@@ -19,7 +26,7 @@ pub struct ServerOptions {
     #[allow(dead_code)]
     pub max_jobs_retained: usize,
     /// The runtime folder holding the session's life lock and record
-    /// (`ba_supervisor::resolve_runtime_root`: BAKU_RUNTIME_DIR, else ~/.baku).
+    /// (`engine_os::resolve_runtime_root`: BAKU_RUNTIME_DIR, else ~/.baku).
     pub runtime_root: PathBuf,
     /// Optional log level override applied before the config file is loaded.
     pub log_level: Option<String>,
@@ -28,8 +35,8 @@ pub struct ServerOptions {
 impl Default for ServerOptions {
     fn default() -> Self {
         Self {
-            socket_path: ba_supervisor::socket_path_for(
-                &ba_supervisor::resolve_runtime_root(None),
+            socket_path: engine_os::socket_path_for(
+                &engine_os::resolve_runtime_root(None),
                 "default",
             ),
             session_id: "default".to_string(),
@@ -39,11 +46,10 @@ impl Default for ServerOptions {
             config_path: None,
             max_jobs_retained: 256,
             log_level: None,
-            runtime_root: ba_supervisor::resolve_runtime_root(None),
+            runtime_root: engine_os::resolve_runtime_root(None),
         }
     }
 }
-
 
 /// A runtime-folder operation that failed - the folder isn't writable, as in a sandbox - with the
 /// way out.
@@ -51,10 +57,9 @@ pub(crate) fn runtime_dir_error(op: &str, path: &Path, error: impl std::fmt::Dis
     format!(
         "cannot {op} {}: {error}. {}",
         path.display(),
-        ba_protocol::platform::RUNTIME_DIR_HINT
+        ba_core::engine_abi::platform::RUNTIME_DIR_HINT
     )
 }
-
 
 /// Cache environment installed before Blender starts and inherited by every render worker.
 /// `root` is session scratch when `size` is zero or the persistent cache failed.
@@ -66,12 +71,13 @@ pub(crate) fn runtime_dir_error(op: &str, path: &Path, error: impl std::fmt::Dis
 /// no cache. Without a bound of its own the driver keeps 1 GiB, shared by every program of the
 /// user: once other programs' shaders fill it, ours are evicted and each fresh daemon recompiles
 /// them (one measured example: a 58-material contact sheet went from ~0.3 s to ~9 s per frame).
-pub fn shader_cache_env(
+pub(crate) fn shader_cache_env_info(
     root: &Path,
     size: u64,
     nvidia_present: bool,
-) -> Vec<(&'static str, std::ffi::OsString)> {
-    cache_env(root, size, nvidia_present, |name| {
+    info: &ShaderCacheInfo,
+) -> Vec<(&'static str, OsString)> {
+    cache_env(root, size, nvidia_present, info, |name| {
         std::env::var_os(name).is_some()
     })
 }
@@ -80,12 +86,15 @@ fn cache_env(
     root: &Path,
     size: u64,
     nvidia_present: bool,
+    info: &ShaderCacheInfo,
     supplied: impl Fn(&str) -> bool,
-) -> Vec<(&'static str, std::ffi::OsString)> {
-    use ba_supervisor::ShaderCache;
+) -> Vec<(&'static str, OsString)> {
     let mut env = vec![("XDG_CACHE_HOME", root.as_os_str().to_owned())];
-    env.extend(ShaderCache::driver_paths(root).map(|(k, v)| (k, v.into_os_string())));
-    let graphics = ShaderCache::driver_budget(size).max(1);
+    env.extend(info.driver_paths.iter().map(|(k, v)| {
+        let key: &'static str = String::leak(k.clone());
+        (key, OsString::from(v))
+    }));
+    let graphics = info.graphics_budget.max(1);
     if size == 0 {
         env.push(("MESA_SHADER_CACHE_DISABLE", "true".into()));
     } else if !supplied("MESA_SHADER_CACHE_MAX_SIZE") {
@@ -104,10 +113,7 @@ fn cache_env(
             env.push(("__GL_SHADER_DISK_CACHE_SIZE", graphics.to_string().into()));
             for name in ["OPTIX_CACHE_MAXSIZE", "CUDA_CACHE_MAXSIZE"] {
                 if !supplied(name) {
-                    env.push((
-                        name,
-                        ShaderCache::kernel_budget(size).max(1).to_string().into(),
-                    ));
+                    env.push((name, info.kernel_budget.max(1).to_string().into()));
                 }
             }
         }
@@ -118,7 +124,6 @@ fn cache_env(
     }
     env
 }
-
 
 /// File name of the standalone Cycles worker executable on this platform.
 pub const CYCLES_WORKER_EXE: &str = if cfg!(windows) {
@@ -147,7 +152,6 @@ pub struct CyclesRuntime {
     #[allow(dead_code)]
     pub runtime_dir: PathBuf,
 }
-
 
 fn is_cycles_runtime_dir(dir: &Path) -> bool {
     let worker = dir.join(CYCLES_WORKER_EXE);
@@ -290,8 +294,7 @@ fn resolve_blood_runtime(
         found_worker = sibling_blood_worker(&stock);
     }
     if found_worker.is_none()
-        && let Some(on_path) =
-            find_worker_on_path(var("PATH"), Path::new(BLOOD_CYCLES_WORKER_EXE))
+        && let Some(on_path) = find_worker_on_path(var("PATH"), Path::new(BLOOD_CYCLES_WORKER_EXE))
     {
         found_worker = validate_worker_path(&on_path);
     }
@@ -432,7 +435,6 @@ fn cycles_runtime_with(
     ))
 }
 
-
 /// Locate the Cycles worker executable and OCIO color-management runtime.
 ///
 /// Matches `ba_core::cycles_live` environment precedence (`BA_CORE_CYCLES_WORKER`,
@@ -461,7 +463,6 @@ pub fn cycles_runtime_dir() -> Result<PathBuf, String> {
     cycles_runtime().map(|rt| rt.runtime_dir)
 }
 
-
 /// The author and its render worker run in separate processes;
 /// each must seed the process-local identity used by render receipts.
 pub(crate) fn install_build_identity() {
@@ -472,38 +473,414 @@ pub(crate) fn install_build_identity() {
     ));
 }
 
+// ---------------------------------------------------------------------------
+// Control-plane hook helpers (`cp_hook`)
+// ---------------------------------------------------------------------------
 
-pub(crate) fn daemon_diag_path(runtime_root: &Path, session_id: &str) -> PathBuf {
-    ba_supervisor::logs_dir(runtime_root).join(format!("{session_id}.diag.json"))
+pub(crate) const VRAM_POLL: Duration = Duration::from_secs(1);
+
+pub(crate) fn wall_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-pub(crate) fn write_daemon_diag(
-    path: &Path,
-    pid: u32,
-    last_rss: u64,
-    peak_rss: u64,
-    clean_exit: bool,
-) {
-    if let Some(parent) = path.parent()
-        && std::fs::create_dir_all(parent).is_err()
-    {
-        return;
-    }
-    let record = serde_json::json!({
-        "pid": pid,
-        "last_rss_bytes": last_rss,
-        "peak_rss_bytes": peak_rss,
-        "clean_exit": clean_exit,
-    });
-    if let Ok(bytes) = serde_json::to_vec(&record)
-        && let Err(error) = ba_supervisor::durable::write_atomic(path, &bytes)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!("[baku] could not update {}: {error}", path.display());
+fn idle_stamp_ms() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let mut last = LAST.load(Ordering::Relaxed);
+    loop {
+        let next = wall_now_ms().max(last.saturating_add(1));
+        match LAST.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(current) => last = current,
+        }
     }
 }
 
+pub(crate) fn cp_invoke(op: u32, input: &[u8]) -> Result<(i32, Vec<u8>), String> {
+    cp_hook::call(op, input).ok_or_else(|| "control-plane hook is not installed".to_owned())
+}
+
+pub(crate) fn cp_ok(op: u32, input: &[u8]) -> Result<Vec<u8>, String> {
+    let (rc, out) = cp_invoke(op, input)?;
+    if rc == 0 {
+        return Ok(out);
+    }
+    let message = String::from_utf8_lossy(&out).into_owned();
+    Err(if message.is_empty() {
+        format!("control-plane hook op {op} failed (rc {rc})")
+    } else {
+        message
+    })
+}
+
+/// RAII wrapper over the Blood-owned residency permit (`CP_PERMIT_ACQUIRE` / `CP_PERMIT_OP`).
+pub(crate) struct PermitGuard {
+    handle: u64,
+}
+
+impl PermitGuard {
+    pub(crate) fn acquire(
+        kind: u8,
+        limit: usize,
+        prefix: &Path,
+        author_rss: u64,
+    ) -> Result<Self, String> {
+        let limit = u32::try_from(limit)
+            .map_err(|_| "residency permit limit exceeds u32::MAX".to_owned())?;
+        let mut input = Vec::with_capacity(1 + 4 + prefix.as_os_str().len() + 8);
+        input.push(kind);
+        input.extend_from_slice(&limit.to_le_bytes());
+        cp_hook::push_lp(&mut input, prefix.as_os_str().as_encoded_bytes());
+        input.extend_from_slice(&author_rss.to_le_bytes());
+        let out = cp_ok(CP_PERMIT_ACQUIRE, &input)?;
+        if out.len() != 8 {
+            return Err("truncated CP_PERMIT_ACQUIRE reply".into());
+        }
+        let handle = u64::from_le_bytes(out[..8].try_into().unwrap());
+        if handle == 0 {
+            return Err("residency permit handle is zero".into());
+        }
+        Ok(Self { handle })
+    }
+
+    pub(crate) fn acquire_with_prefix(limit: usize, prefix: &Path) -> Result<Self, String> {
+        Self::acquire(0, limit, prefix, 0)
+    }
+
+    pub(crate) fn acquire_renderer(
+        limit: usize,
+        prefix: &Path,
+        author_rss: u64,
+    ) -> Result<Self, String> {
+        Self::acquire(1, limit, prefix, author_rss)
+    }
+
+    fn op(&self, sub: u8, rest: &[u8]) -> Result<Vec<u8>, String> {
+        let mut input = Vec::with_capacity(8 + 1 + rest.len());
+        input.extend_from_slice(&self.handle.to_le_bytes());
+        input.push(sub);
+        input.extend_from_slice(rest);
+        cp_ok(CP_PERMIT_OP, &input)
+    }
+
+    pub(crate) fn requested(&self) -> bool {
+        match self.op(3, &[]) {
+            Ok(out) => out.first().copied().unwrap_or(0) != 0,
+            Err(error) => {
+                crate::actor_support::log(&format!("residency permit request poll: {error}"));
+                false
+            }
+        }
+    }
+
+    pub(crate) fn idle(&self, eligible: bool) {
+        let mut rest = Vec::with_capacity(9);
+        rest.push(u8::from(eligible));
+        rest.extend_from_slice(&idle_stamp_ms().to_le_bytes());
+        if let Err(error) = self.op(2, &rest) {
+            crate::actor_support::log(&format!("could not publish residency state: {error}"));
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn decline(&self) {
+        if let Err(error) = self.op(4, &[]) {
+            crate::actor_support::log(&format!("residency permit decline: {error}"));
+        }
+    }
+
+    pub(crate) fn oldest_idle(&self, _limit: usize) -> bool {
+        match self.op(5, &[]) {
+            Ok(out) => out.first().copied().unwrap_or(0) != 0,
+            Err(error) => {
+                crate::actor_support::log(&format!("residency oldest idle: {error}"));
+                false
+            }
+        }
+    }
+
+    pub(crate) fn contended(&self) -> bool {
+        match self.op(9, &[]) {
+            Ok(out) => out.first().copied().unwrap_or(0) != 0,
+            Err(_) => false,
+        }
+    }
+}
+
+impl Drop for PermitGuard {
+    fn drop(&mut self) {
+        let mut input = Vec::with_capacity(9);
+        input.extend_from_slice(&self.handle.to_le_bytes());
+        input.push(1);
+        let _ = cp_hook::call(CP_PERMIT_OP, &input);
+    }
+}
+
+/// RAII wrapper over the Blood-owned idle GPU render-data record.
+pub(crate) struct IdleHolderGuard {
+    handle: u64,
+}
+
+impl IdleHolderGuard {
+    pub(crate) fn register(prefix: &Path, last_work_ms: u64) -> Result<Self, String> {
+        let mut input = Vec::with_capacity(4 + prefix.as_os_str().len() + 8);
+        cp_hook::push_lp(&mut input, prefix.as_os_str().as_encoded_bytes());
+        input.extend_from_slice(&last_work_ms.to_le_bytes());
+        let out = cp_ok(CP_GPU_SLOT_IDLE_REG, &input)?;
+        if out.len() != 8 {
+            return Err("truncated CP_GPU_SLOT_IDLE_REG reply".into());
+        }
+        let handle = u64::from_le_bytes(out[..8].try_into().unwrap());
+        if handle == 0 {
+            return Err("GPU idle holder handle is zero".into());
+        }
+        Ok(Self { handle })
+    }
+
+    pub(crate) fn set_last_work(&self, ms: u64) {
+        let mut input = Vec::with_capacity(8 + 1 + 8);
+        input.extend_from_slice(&self.handle.to_le_bytes());
+        input.push(2);
+        input.extend_from_slice(&ms.to_le_bytes());
+        if let Err(error) = cp_ok(CP_GPU_SLOT_IDLE_CHECK, &input) {
+            crate::actor_support::log(&format!("update idle render data stamp: {error}"));
+        }
+    }
+
+    pub(crate) fn longest_idle(&self) -> Result<bool, String> {
+        let mut input = Vec::with_capacity(8 + 1);
+        input.extend_from_slice(&self.handle.to_le_bytes());
+        input.push(1);
+        let out = cp_ok(CP_GPU_SLOT_IDLE_CHECK, &input)?;
+        Ok(out.first().copied().unwrap_or(0) != 0)
+    }
+}
+
+impl Drop for IdleHolderGuard {
+    fn drop(&mut self) {
+        let _ = cp_hook::call(CP_GPU_SLOT_IDLE_DROP, &self.handle.to_le_bytes());
+    }
+}
+
+pub(crate) fn memory_rss() -> Option<u64> {
+    let out = cp_ok(CP_MEMORY_INFO, &[1u8]).ok()?;
+    if out.first().copied().unwrap_or(0) == 1 && out.len() >= 9 {
+        Some(u64::from_le_bytes(out[1..9].try_into().ok()?))
+    } else {
+        None
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn memory_available() -> Option<u64> {
+    let out = cp_ok(CP_MEMORY_INFO, &[2u8]).ok()?;
+    if out.first().copied().unwrap_or(0) == 1 && out.len() >= 9 {
+        Some(u64::from_le_bytes(out[1..9].try_into().ok()?))
+    } else {
+        None
+    }
+}
+
+/// Retire check backed by `CP_MEMORY_INFO` sub 3. `oldest` is only invoked under pressure.
+#[allow(dead_code)]
+pub(crate) fn memory_retire(oldest: impl FnOnce() -> bool) -> bool {
+    let rss = memory_rss().unwrap_or(0);
+    let query = |oldest: bool| -> Option<bool> {
+        let mut input = Vec::with_capacity(1 + 8 + 1 + 8);
+        input.push(3);
+        input.extend_from_slice(&rss.to_le_bytes());
+        input.push(u8::from(oldest));
+        input.extend_from_slice(&0u64.to_le_bytes());
+        let out = cp_ok(CP_MEMORY_INFO, &input).ok()?;
+        Some(out.first().copied().unwrap_or(0) != 0)
+    };
+    // Above the floor, res_mem_retire retires iff rss >= 8 GiB and rss > headroom,
+    // regardless of oldest; with oldest=false it reports exactly that.
+    if query(false).unwrap_or(false) {
+        return true;
+    }
+    // Below the floor, res_mem_retire mirrors the oldest predicate.
+    query(true).unwrap_or(false) && oldest()
+}
+
+#[cfg(feature = "farm")]
+pub(crate) fn farm_publish_recover(root: &Path) -> Result<(), String> {
+    let mut input = Vec::with_capacity(1 + 4 + root.as_os_str().len());
+    input.push(2);
+    cp_hook::push_lp(&mut input, root.as_os_str().as_encoded_bytes());
+    cp_ok(cp_hook::CP_FARM_PUBLISH, &input).map(|_| ())
+}
+
+pub(crate) fn boot_stage(stage: u32) {
+    let _ = cp_hook::call(cp_hook::CP_BOOT_STAGE, &stage.to_le_bytes());
+}
+
+pub(crate) fn runtime_fs_network(root: &Path) -> Option<String> {
+    let mut input = Vec::with_capacity(4 + root.as_os_str().len());
+    cp_hook::push_lp(&mut input, root.as_os_str().as_encoded_bytes());
+    let out = cp_ok(cp_hook::CP_RUNTIME_FS_NET, &input).ok()?;
+    if out.is_empty() {
+        None
+    } else {
+        String::from_utf8(out).ok().filter(|s| !s.is_empty())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ShaderCacheInfo {
+    pub root: PathBuf,
+    pub error: Option<String>,
+    pub driver_paths: Vec<(String, String)>,
+    pub graphics_budget: u64,
+    pub kernel_budget: u64,
+}
+
+impl ShaderCacheInfo {
+    pub(crate) fn from_budgets(
+        root: PathBuf,
+        error: Option<String>,
+        driver_paths: Vec<(String, String)>,
+        size: u64,
+    ) -> Self {
+        let graphics = size / 2;
+        let kernel = size / 8;
+        Self {
+            root,
+            error,
+            driver_paths,
+            graphics_budget: graphics,
+            kernel_budget: kernel,
+        }
+    }
+}
+
+fn default_driver_paths(root: &Path) -> Vec<(String, String)> {
+    [
+        ("OPTIX_CACHE_PATH", "optix"),
+        ("CUDA_CACHE_PATH", "cuda"),
+        ("__GL_SHADER_DISK_CACHE_PATH", "nvidia"),
+        ("MESA_SHADER_CACHE_DIR", "mesa"),
+    ]
+    .into_iter()
+    .map(|(key, sub)| {
+        (
+            key.to_owned(),
+            root.join(sub).to_string_lossy().into_owned(),
+        )
+    })
+    .collect()
+}
+
+fn encode_shader_cache_payload(sub: u8, root: &Path, config_json: &[u8], size: u64) -> Vec<u8> {
+    let mut input = Vec::new();
+    input.push(sub);
+    cp_hook::push_lp(&mut input, root.as_os_str().as_encoded_bytes());
+    cp_hook::push_lp(&mut input, config_json);
+    input.extend_from_slice(&size.to_le_bytes());
+    input
+}
+
+fn parse_driver_paths(value: &serde_json::Value) -> Vec<(String, String)> {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|pair| {
+                    let pair = pair.as_array()?;
+                    let key = pair.first()?.as_str()?;
+                    let val = pair.get(1)?.as_str()?;
+                    Some((key.to_owned(), val.to_owned()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn shader_cache_resolve(
+    runtime_root: &Path,
+    config: &ba_core::engine_abi::BaConfig,
+) -> ShaderCacheInfo {
+    let size = config.shader_cache_size;
+    let config_json = serde_json::to_vec(config).unwrap_or_else(|_| b"{}".to_vec());
+    let input = encode_shader_cache_payload(1, runtime_root, &config_json, size);
+    let parsed = cp_ok(CP_SHADER_CACHE, &input)
+        .ok()
+        .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out).ok());
+    let Some(value) = parsed else {
+        return ShaderCacheInfo::from_budgets(
+            runtime_root.join("shader-cache"),
+            Some("shader cache control-plane hook failed".to_owned()),
+            default_driver_paths(runtime_root),
+            size,
+        );
+    };
+    let root_str = value
+        .get("root")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            value
+                .get("fallback")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+        });
+    let root = root_str
+        .map(PathBuf::from)
+        .unwrap_or_else(|| runtime_root.join("shader-cache"));
+    let error = value
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut driver_paths = value
+        .get("driver_paths")
+        .map(parse_driver_paths)
+        .unwrap_or_default();
+    if driver_paths.is_empty() {
+        driver_paths = default_driver_paths(&root);
+    }
+    let graphics_budget = value
+        .get("graphics_budget")
+        .and_then(serde_json::Value::as_u64);
+    let kernel_budget = value
+        .get("kernel_budget")
+        .and_then(serde_json::Value::as_u64);
+    let spirv_budget = value
+        .get("spirv_budget")
+        .and_then(serde_json::Value::as_u64);
+    match (graphics_budget, kernel_budget, spirv_budget) {
+        (Some(g), Some(k), Some(_)) => ShaderCacheInfo {
+            root,
+            error,
+            driver_paths,
+            graphics_budget: g,
+            kernel_budget: k,
+        },
+        _ => ShaderCacheInfo {
+            error,
+            driver_paths,
+            ..ShaderCacheInfo::from_budgets(root, None, Vec::new(), size)
+        },
+    }
+}
+
+pub(crate) fn shader_cache_trim(root: &Path, size: u64) -> Result<(), String> {
+    let input = encode_shader_cache_payload(2, root, b"", size);
+    cp_ok(CP_SHADER_CACHE, &input).map(|_| ())
+}
+
+pub(crate) fn shader_cache_driver_paths(root: &Path) -> Result<Vec<(String, String)>, String> {
+    let input = encode_shader_cache_payload(3, root, b"", 0);
+    let out = cp_ok(CP_SHADER_CACHE, &input)?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&out).map_err(|e| format!("invalid shader cache reply: {e}"))?;
+    Ok(parse_driver_paths(&value))
+}
 
 /// Per-frame stage labels shared by the farm launcher and renderer stall tracking.
+#[cfg(feature = "farm")]
 pub(crate) const WAIT_STAGE: &str = "farm_wait";
+#[cfg(feature = "farm")]
 pub(crate) const RESUME_STAGE: &str = "farm_resume";

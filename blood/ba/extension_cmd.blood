@@ -1,0 +1,210 @@
+namespace ba_cli
+
+// Pure-Blood port of `crates/ba-cli/src/extension_cmd.rs`: generic native
+// extension host v2 CLI frontend (`ba ext`).
+
+priv const EXTC_USAGE: str = "Usage: ba ext <native-list|call|state-get|state-set> ... (see `ba ext --help`)"
+
+priv fn extc_split_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == sep {
+            return .Some((s[0..i].clone(), s[i + 1..s.len()].clone()))
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn extc_take_flag_value(args: Vec<str>, at: u64, flag: str) -> Result<(str, u64), CliError> {
+    let token = args[at].clone()
+    if extc_split_once_byte(token, 61u8) is .Some(pair) {
+        return .Ok((pair.1, at + 1))
+    }
+    if at + 1 >= args.len() {
+        return .Err(cli_err_parse("${flag} expects a value", EXTC_USAGE))
+    }
+    .Ok((args[at + 1].clone(), at + 2))
+}
+
+priv fn extc_read_binary_flag(args: Vec<str>) -> Result<std.json.Value, CliError>
+    needs { std.sys.Fs }
+{
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--hex" || a.starts_with("--hex=") {
+            let taken = extc_take_flag_value(args, i, "--hex")
+            let v = match taken {
+                .Ok(pair) => pair.0
+                .Err(err) => return .Err(err)
+            }
+            return .Ok(.Str { value: "hex:${v}" })
+        }
+        if a == "--b64" || a.starts_with("--b64=") {
+            let taken = extc_take_flag_value(args, i, "--b64")
+            let v = match taken {
+                .Ok(pair) => pair.0
+                .Err(err) => return .Err(err)
+            }
+            return .Ok(.Str { value: v })
+        }
+        if a == "--file" || a.starts_with("--file=") {
+            let taken = extc_take_flag_value(args, i, "--file")
+            let path = match taken {
+                .Ok(pair) => pair.0
+                .Err(err) => return .Err(err)
+            }
+            let read: Result<std.Vec<u8>, str> = try {
+                let bytes = std.sys.Fs.read(path.clone())?
+                Result.Ok(move bytes)
+            } catch {
+                std.sys.IoError { kind, .. } => Result.Err(std.sys.IoKind.message(kind))
+            }
+            let bytes = match read {
+                .Ok(b) => b
+                .Err(msg) => return .Err(cli_err_internal("reading '${path}': ${msg}"))
+            }
+            let hex = std.text.with_capacity(4u64 + bytes.len() * 2u64)
+            hex.push("hex:")
+            let j: u64 = 0
+            while j < bytes.len() {
+                std.text.push_hex_u64(mut hex, bytes[j].to_u64(), 2u64)
+                j = j + 1
+            }
+            return .Ok(.Str { value: hex })
+        }
+        i = i + 1
+    }
+    .Ok(.Null)
+}
+
+priv fn extc_rpc(
+    g: Globals,
+    cmd: str,
+    params: std.json.Value,
+) -> Result<std.json.Value, CliError>
+    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_supervisor.SupOs }
+{
+    cli_send_session_rpc(g, cmd, params)
+}
+
+priv fn extc_run_native_v2_call(
+    g: Globals,
+    args: Vec<str>,
+) -> Result<std.json.Value, CliError>
+    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_supervisor.SupOs }
+{
+    if args.is_empty() || args[0].starts_with("-") {
+        return .Err(cli_err_parse(
+            "Usage: ba ext call <op> [--hex <HEX> | --b64 <B64> | --file <PATH>]",
+            "",
+        ))
+    }
+    let op = args[0].clone()
+    let rest = Vec.with_capacity<str>(if args.len() > 1u64 { args.len() - 1u64 } else { 0u64 })
+    let i: u64 = 1
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i = i + 1
+    }
+    let bytes = match extc_read_binary_flag(rest) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err)
+    }
+    let o = std.json.object()
+    o.push("op", .Str { value: op })
+    o.push("bytes", bytes)
+    extc_rpc(g, "ext.v2.call", o.finish())
+}
+
+priv fn extc_run_native_v2_state_get(
+    g: Globals,
+    args: Vec<str>,
+) -> Result<std.json.Value, CliError>
+    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_supervisor.SupOs }
+{
+    let entity = ""
+    let slot_id = ""
+    if args.len() == 0u64 {
+        return .Err(cli_err_parse("Usage: ba ext state-get [entity] <slot_id>", ""))
+    } else if args.len() == 1u64 {
+        slot_id = args[0].clone()
+    } else {
+        entity = args[0].clone()
+        slot_id = args[1].clone()
+    }
+    let o = std.json.object()
+    o.push("entity", .Str { value: entity })
+    o.push("slot_id", .Str { value: slot_id })
+    extc_rpc(g, "ext.v2.state_get", o.finish())
+}
+
+priv fn extc_run_native_v2_state_set(
+    g: Globals,
+    args: Vec<str>,
+) -> Result<std.json.Value, CliError>
+    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_supervisor.SupOs }
+{
+    if args.len() < 2u64 {
+        return .Err(cli_err_parse(
+            "Usage: ba ext state-set <entity> <slot_id> [--hex <HEX> | --b64 <B64> | --file <PATH>]",
+            "",
+        ))
+    }
+    let entity = args[0].clone()
+    let slot_id = args[1].clone()
+    let rest = Vec.with_capacity<str>(if args.len() > 2u64 { args.len() - 2u64 } else { 0u64 })
+    let i: u64 = 2
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i = i + 1
+    }
+    let bytes = match extc_read_binary_flag(rest) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err)
+    }
+    let o = std.json.object()
+    o.push("entity", .Str { value: entity })
+    o.push("slot_id", .Str { value: slot_id })
+    o.push("bytes", bytes)
+    extc_rpc(g, "ext.v2.state_set", o.finish())
+}
+
+pub fn exec_extension(g: Globals, args: Vec<str>) -> i32
+    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_supervisor.SupOs }
+{
+    if args.is_empty() {
+        let error = cli_err_parse(
+            "ba ext needs a subcommand: native-list, call, state-get or state-set",
+            EXTC_USAGE,
+        )
+        return cli_print_err(error, g.pretty)
+    }
+    let sub = args[0].clone()
+    let rest = Vec.with_capacity<str>(if args.len() > 1u64 { args.len() - 1u64 } else { 0u64 })
+    let i: u64 = 1
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i = i + 1
+    }
+
+    let result: Result<std.json.Value, CliError> = match sub {
+        "native-list" => {
+            let empty = std.json.object().finish()
+            extc_rpc(g, "ext.v2.list", empty)
+        }
+        "call" => extc_run_native_v2_call(g, rest)
+        "state-get" => extc_run_native_v2_state_get(g, rest)
+        "state-set" => extc_run_native_v2_state_set(g, rest)
+        _ => Result.Err(cli_err_parse("unknown extension subcommand '${sub}'", EXTC_USAGE))
+    }
+
+    match result {
+        .Ok(value) => {
+            cli_print_json(value, g.pretty)
+            0
+        }
+        .Err(error) => cli_print_err(error, g.pretty)
+    }
+}

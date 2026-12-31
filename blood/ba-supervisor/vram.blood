@@ -1,0 +1,95 @@
+namespace ba_supervisor
+
+pub const ENV_GPU_MEMORY_PROBE: str = "BAKU_GPU_MEMORY_PROBE"
+pub const VRAM_HEADROOM_MIB: u64 = 1024u64
+pub const MIN_WORKER_VRAM_MIB: u64 = 512u64
+pub const VRAM_MIB_BYTES: u64 = 1048576u64
+
+pub struct GpuMemory {
+    pub total_mib: u64,
+    pub used_mib: u64,
+    pub free_mib: u64,
+}
+
+pub fn vram_backend() -> str needs { SupOs } {
+    sos_nvml_backend()
+}
+
+pub fn vram_is_known() -> bool needs { SupOs } {
+    SupOs.nvml_backend() != 0
+}
+
+pub fn vram_query() -> Option<(u64, u64, u64)> needs { SupOs } {
+    sos_nvml_query()
+}
+
+pub fn vram_free_mib() -> Option<u64> needs { SupOs } {
+    match sos_nvml_query() {
+        .Some(t) => .Some(t.2)
+        .None => .None
+    }
+}
+
+pub fn vram_farm_free_mib() -> Option<u64> needs { SupOs } {
+    sos_nvml_farm_free_mib()
+}
+
+pub fn vram_process_mib(pid: u32) -> Option<u64> needs { SupOs } {
+    sos_nvml_proc_mib(pid)
+}
+
+pub fn vram_nvidia_driver() -> Option<(Option<str>, Option<i32>)> needs { SupOs } {
+    sos_nvml_driver_parts()
+}
+
+pub fn vram_workers_that_fit(wanted: u64, free_mib: u64, per_worker_mib: u64, headroom_mib: u64) -> u64 {
+    let per = if per_worker_mib < 1u64 { 1u64 } else { per_worker_mib }
+    let usable = if free_mib > headroom_mib { free_mib - headroom_mib } else { 0u64 }
+    let fit = usable / per
+    if wanted < fit { wanted } else { fit }
+}
+
+pub fn vram_host_pressure_mib() -> Option<u64> needs { SupOs, std.sys.Env } {
+    match std.sys.Env.var(ENV_GPU_MEMORY_PROBE) {
+        .Some(v) => {
+            if std.text.trim(v) == "none" {
+                return .None
+            }
+        }
+        .None => {}
+    }
+    let total = match sos_mem_total_bytes() {
+        .Some(t) => t
+        .None => { return .None }
+    }
+    let available = match sos_mem_available_bytes() {
+        .Some(a) => a
+        .None => { return .None }
+    }
+    let mib = VRAM_MIB_BYTES
+    let floor_override: Option<u64> = match std.sys.Env.var("BAKU_RENDERER_MIN_FREE_MIB") {
+        .Some(s) => {
+            let parsed: Option<u64> = try { Option.Some(std.text.parse_u64(std.text.trim(s))?) } catch { _ => Option.None }
+            let out: Option<u64> = match parsed {
+                .Some(n) => if n > 0xffffffffffffffffu64 / mib { Option.None } else { Option.Some(n * mib) }
+                .None => Option.None
+            }
+            out
+        }
+        .None => Option.None
+    }
+    let floor = match floor_override {
+        .Some(f) => f
+        .None => {
+            let giant = 8192u64 * mib
+            let pct = (total / 100u64) * 15u64
+            if giant > pct { giant } else { pct }
+        }
+    }
+    let target = floor + VRAM_HEADROOM_MIB * mib
+    if available >= target {
+        return .None
+    }
+    let shortfall = target - available
+    .Some((shortfall + mib - 1u64) / mib)
+}

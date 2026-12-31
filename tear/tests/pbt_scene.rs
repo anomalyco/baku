@@ -2,7 +2,7 @@
 //! reset session on the shared engine thread, with a private filesystem.
 #[path = "support/scene.rs"]
 mod scene;
-use ba_protocol::{BaConfig, CommandError};
+use ba_core::engine_abi::{BaConfig, CommandError};
 use scene::{Scene, shared_engine};
 use serde_json::{Value, json};
 use std::fs;
@@ -1278,7 +1278,7 @@ fn render_ocean() {
 #[allow(clippy::result_large_err)]
 fn render_metal_retry() {
     use ba_commands::handlers::render::retry_cold_metal;
-    use ba_protocol::ErrorCode;
+    use ba_core::engine_abi::ErrorCode;
     property(r#gen::u32_range(0..=999), |_, id| {
         let message = format!(
             "Error: Metal kernel shader_eval_volume_density_{id} was not compiled for this scene\n"
@@ -1372,7 +1372,7 @@ fn render_metal_texture() {
 
 #[tear_pbt::test(profile = "pr")]
 fn bloom_parameters() {
-    let registry = ba_spec::SpecRegistry::load_all();
+    let registry = ba_commands::spec_abi::SpecRegistry::load_all();
     let handlers = ba_commands::HandlerRegistry::new();
     property(r#gen::i32_range(-10..=110), |_, n| {
         for name in ["render.frame", "render.sequence"] {
@@ -1397,7 +1397,7 @@ fn bloom_parameters() {
                     Ok(_) => assert!(valid, "accepted {p}"),
                     Err(e) => {
                         assert!(!valid, "{p}: {e:?}");
-                        assert_eq!(e.code, ba_protocol::ErrorCode::ValidationError);
+                        assert_eq!(e.code, ba_core::engine_abi::ErrorCode::ValidationError);
                         assert!(e.message.contains("bloom") && e.fix_hint.is_some(), "{e:?}");
                     }
                 }

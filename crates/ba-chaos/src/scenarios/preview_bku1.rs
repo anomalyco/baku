@@ -12,7 +12,7 @@ use crate::{
     workloads,
 };
 use anyhow::{Context, Result, bail, ensure};
-use ba_ui_rpc::binary::{self, Call, Frame, Response};
+use crate::wire::{self as binary, Call, Frame, Response};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},

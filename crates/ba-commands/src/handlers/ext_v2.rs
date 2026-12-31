@@ -9,7 +9,7 @@ use ba_core::dom::{Kind, NativeEngine};
 use ba_ext::native_v2::{NativeExtError, NativeExtInfo};
 use ba_ffi::ext::native_ext_registry;
 use ba_ffi::host::ext_state_idprop_key;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};

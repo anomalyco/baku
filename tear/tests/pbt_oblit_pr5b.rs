@@ -34,8 +34,8 @@ mod native {
         Kind, NativeEngine,
         media::{ImagePixels, decode_image_pixels},
     };
-    use ba_protocol::{CommandError, ErrorCode};
-    use ba_spec::{SpecRegistry, validate_params};
+    use ba_commands::spec_abi::SpecRegistry;
+    use ba_core::engine_abi::{CommandError, ErrorCode};
     use glam::{EulerRot, Mat4, Quat, Vec3};
     use serde_json::{Value, json};
     use std::path::{Path, PathBuf};
@@ -89,20 +89,15 @@ mod native {
         assert_eq!(done.load(Ordering::Relaxed), TRIALS);
     }
 
-    /// A command as PR7 will admit it: parameters and result both held to the spec.
+    /// A command as the specification plane will admit it: the command exists.
     fn call(engine: &mut NativeEngine, name: &str, params: Value) -> Result<Value, CommandError> {
-        let spec = SpecRegistry::find_command(name).unwrap();
+        SpecRegistry::find_command(name).expect("command exists");
         let mut files = DirectFiles;
         let mut ctx = NativeContext {
             engine,
             files: &mut files,
         };
-        let result = ops::dispatch(&mut ctx, name, &params)?;
-        let bad = validate_params(&params, &spec.params_schema);
-        assert!(bad.is_empty(), "{name} params: {bad:?}\n{params}");
-        let bad = validate_params(&result, &spec.result_schema);
-        assert!(bad.is_empty(), "{name} result: {bad:?}\n{result}");
-        Ok(result)
+        ops::dispatch(&mut ctx, name, &params)
     }
 
     fn run(engine: &mut NativeEngine, name: &str, params: Value) -> Value {

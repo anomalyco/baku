@@ -1,0 +1,908 @@
+namespace ba_supervisor
+
+// Farm runtime state: private runtime folder, socket endpoints, session
+// generations, foreground demand lock, and the sanitized status snapshot reader.
+// Port of crates/ba-supervisor/src/farm.rs.
+
+pub const FARM_SNAPSHOT_STALE_MS: u64 = 10_000
+pub const FARM_SNAPSHOT_MAX_BYTES: u64 = 65_536
+
+priv const fp_MAX_ENTRIES: u64 = 64u64
+priv const fp_MAX_KEYS: u64 = 32u64
+priv const fp_MAX_TEXT_CHARS: u64 = 256u64
+priv const fp_MAX_DETAIL_CHARS: u64 = 2048u64
+priv const fp_MAX_DEPTH: u64 = 4u64
+priv const fp_MIN_PREFIX_CHARS: u64 = 8u64
+priv const fp_DENY_KEYS: [str; 10] = [
+    "token", "secret", "ticket", "key", "private_key",
+    "key_ref", "signature", "pin", "socket", "socket_path",
+]
+priv const fp_SNAPSHOT_FILE: str = "status.json"
+priv const fp_FOREGROUND_FILE: str = "foreground"
+priv const fp_KIND_FARM_FOREGROUND: u32 = 7u32
+priv const fp_CLOUD_KEYS: [str; 4] = [
+    "active_pods", "usd_per_hour", "spent_usd", "headroom_micro_hr",
+]
+
+priv fn fp_is_abs(p: str) -> bool {
+    ba_protocol.is_absolute_path(p)
+}
+
+priv fn fp_join(a: str, b: str) -> str {
+    std.path.join(a, b)
+}
+
+priv fn fp_require_local(root: str) -> Result<(), str> needs { SupOs } {
+    match runtime_fs_network(root) {
+        .Some(filesystem) => .Err("the farm runtime must be on a local filesystem, but ${root} is on ${filesystem}"),
+        .None => .Ok(())
+    }
+}
+
+priv fn fp_ensure_private_dir(path: str) -> Result<(), str> needs { SupOs } {
+    match sos_mkdir_0700(path) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let st = sos_lstat(path)
+    if !st.exists || !st.is_dir {
+        return .Err("${path} exists but is not a directory")
+    }
+    if !sos_is_windows() {
+        if st.uid != sos_geteuid() {
+            return .Err("${path} belongs to another user")
+        }
+        if (st.mode & 0o777u32) != 0o700u32 {
+            match sos_chmod(path, 0o700u32) {
+                .Ok(_) => {}
+                .Err(e) => { return .Err(e) }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn fp_private_dir_result(root: str) -> Result<str, str> needs { SupOs } {
+    fp_require_local(root)?
+    let dir = fp_join(root, "farm")
+    fp_ensure_private_dir(dir.clone())?
+    .Ok(dir)
+}
+
+pub fn farm_private_dir(root: str) -> str needs { SupOs } {
+    let dir = fp_join(root, "farm")
+    let _ = fp_private_dir_result(root)
+    dir
+}
+
+priv fn fp_socket_path(root: str, kind: str) -> str needs { SupOs } {
+    let plain = fp_join(fp_join(root, "farm"), "${kind}.sock")
+    if plain.len() <= max_socket_path_bytes() {
+        return plain
+    }
+    let key = Vec.with_capacity<u8>(root.len() + kind.len() + 1u64)
+    key.push_bytes(std.bytes.of_str(root))
+    key.push(0u8)
+    key.push_bytes(std.bytes.of_str(kind))
+    let hashed = "f${ba_protocol.fnv1a64_hex(key)}.sock"
+    fp_join(fp_join(root, "s"), hashed)
+}
+
+pub fn farm_socket_paths(runtime_root: str) -> Vec<str> needs { SupOs } {
+    let _ = fp_private_dir_result(runtime_root)
+    let out = Vec.with_capacity<str>(8u64)
+    out.push(fp_socket_path(runtime_root, "admin"))
+    out.push(fp_socket_path(runtime_root, "home-admin"))
+    out.push(fp_socket_path(runtime_root, "worker-admin"))
+    out.push(fp_socket_path(runtime_root, "s"))
+    out.push(fp_socket_path(runtime_root, "cf"))
+    out.push(fp_socket_path(runtime_root, "watch"))
+    out.push(fp_socket_path(runtime_root, "control"))
+    out.push(fp_join(runtime_root, "farm"))
+    out
+}
+
+// -- paths and scope -------------------------------------------------------------------------
+
+priv fn fp_temp_baku() -> str needs { std.sys.Env } {
+    fp_join(ba_protocol.temp_dir(), "baku")
+}
+
+priv fn fp_validate_state_dir(state_parent: str, farm_state: str) -> Result<(), str> needs { SupOs } {
+    if !fp_is_abs(state_parent) {
+        return .Err("farm state directory ${state_parent} is not absolute")
+    }
+    if sos_lstat(state_parent.clone()).is_symlink || sos_lstat(farm_state.clone()).is_symlink {
+        return .Err("farm state directory ${farm_state} must not be a symbolic link")
+    }
+    match runtime_fs_network(farm_state.clone()) {
+        .Some(fs) => .Err("the farm state directory ${farm_state} must be on a local filesystem, but it is on ${fs}"),
+        .None => .Ok(())
+    }
+}
+
+priv fn fp_validate_trust_base(dir: str) -> Result<(), str> needs { SupOs, std.sys.Env } {
+    if !fp_is_abs(dir) || dir == fp_temp_baku() || sos_lstat(dir.clone()).is_symlink {
+        return .Err("farm configuration base ${dir} must be a private, non-symlink local directory")
+    }
+    .Ok(())
+}
+
+priv fn fp_absolute_config_file() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let path = ba_protocol.BaConfig.config_path()
+    if fp_is_abs(path) {
+        return .Ok(path)
+    }
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "." }
+    .Ok(ba_protocol.absolutize(path, cwd))
+}
+
+priv fn fp_scope_for(root: str) -> Result<Vec<u8>, str> needs { SupOs, std.sys.Env, std.sys.Fs } {
+    if !fp_is_abs(root) {
+        return .Err("farm runtime root ${root} is not absolute")
+    }
+    let state_parent = ba_protocol_state_dir()
+    let state = fp_join(state_parent.clone(), "farm")
+    if !fp_is_abs(state_parent) {
+        return .Err("farm state root ${state_parent} is not absolute")
+    }
+    if sos_lstat(state_parent.clone()).is_symlink || sos_lstat(state.clone()).is_symlink {
+        return .Err("farm state directory ${state} must not be a symbolic link")
+    }
+    let config = ba_protocol.config_dir()
+    if !fp_is_abs(config.clone()) || config == fp_temp_baku() || sos_lstat(config.clone()).is_symlink {
+        return .Err("farm configuration base ${config} must be a private, non-symlink local directory")
+    }
+    let config_path = ba_protocol.BaConfig.config_path()
+    let config_file = if fp_is_abs(config_path.clone()) {
+        config_path
+    } else {
+        let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "." }
+        ba_protocol.absolutize(config_path, cwd)
+    }
+    let domain = Vec.with_capacity<u8>(128u64)
+    domain.push_bytes(std.bytes.of_str("baku/farm/names/1"))
+    let paths = Vec.with_capacity<str>(4u64)
+    paths.push(state)
+    paths.push(root.clone())
+    paths.push(config)
+    paths.push(config_file)
+    for p in paths {
+        let np = if std.os.windows() { std.path.normalize_in(std.path.host_flavor(), p) } else { p.clone() }
+        domain.push(0u8)
+        domain.push_bytes(std.bytes.of_str(np))
+    }
+    let digest = std.crypto.sha256(domain.view_of())
+    .Ok(digest.to_vec())
+}
+
+priv fn ba_protocol_state_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    ba_protocol.state_dir()
+}
+
+pub fn farm_resolve_paths(runtime_root: str) -> Result<(Vec<str>, Vec<u8>), str> needs { SupOs, std.sys.Env, std.sys.Fs } {
+    let root = if runtime_root.len() == 0u64 {
+        resolve_runtime_root(.None)
+    } else {
+        resolve_runtime_root(.Some(runtime_root.clone()))
+    }
+    let state_parent = ba_protocol.state_dir()
+    let farm_state = fp_join(state_parent.clone(), "farm")
+    fp_validate_state_dir(state_parent.clone(), farm_state.clone())?
+    let trust_base = ba_protocol.config_dir()
+    fp_validate_trust_base(trust_base.clone())?
+    let config_file = fp_absolute_config_file()?
+    let scope = fp_scope_for(root.clone())?
+    let names_dir = fp_join(farm_state.clone(), "names-${std.enc.hex_str(scope.view_of())}")
+    let out = Vec.with_capacity<str>(6u64)
+    out.push(root)
+    out.push(state_parent)
+    out.push(farm_state)
+    out.push(trust_base)
+    out.push(config_file)
+    out.push(names_dir)
+    .Ok((out, scope))
+}
+
+// -- session generations ---------------------------------------------------------------------
+
+priv fn fp_generations_dir(root: str) -> str {
+    std.path.join(std.path.join(std.path.join(std.path.join(root, "sessions"), "logical"), ".supervisor"), "generations")
+}
+
+priv fn fp_generation_file(root: str, session: str) -> Result<str, str> {
+    match validate_session_id(session) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    .Ok(fp_join(fp_generations_dir(root), session))
+}
+
+priv fn fp_nibble(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 {
+        return .Some(c - 48u8)
+    }
+    if c >= 97u8 && c <= 102u8 {
+        return .Some(c - 97u8 + 10u8)
+    }
+    if c >= 65u8 && c <= 70u8 {
+        return .Some(c - 65u8 + 10u8)
+    }
+    .None
+}
+
+priv fn fp_parse_generation(bytes: [u8]) -> Option<Vec<u8>> {
+    let text = try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => { return .None } }
+    let t = std.text.trim(text)
+    let raw: str = if t.len() > 0u64 && t.byte(0u64) == 43u8 { t[1..].clone() } else { t.clone() }
+    if raw.len() != 32u64 {
+        return .None
+    }
+    let out = Vec.with_capacity<u8>(16u64)
+    let i: u64 = 0
+    while i < 16u64 {
+        let hi = match fp_nibble(raw.byte(i * 2u64)) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        let lo = match fp_nibble(raw.byte(i * 2u64 + 1u64)) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        out.push((hi << 4u8) | lo)
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+priv fn fp_read_generation(path: str) -> Result<Option<Vec<u8>>, str> needs { std.sys.Fs } {
+    let got: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path.clone())
+    match got {
+        .Ok(bytes) => {
+            match fp_parse_generation(bytes) {
+                .Some(g) => .Ok(.Some(g)),
+                .None => .Err("${path} is not a session generation")
+            }
+        }
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .Ok(.None)
+            }
+            .Err("${e}")
+        }
+    }
+}
+
+pub fn farm_generation_get(root: str, session: str) -> Result<Option<Vec<u8>>, str> needs { SupOs, std.sys.Fs } {
+    fp_require_local(root)?
+    let path = fp_generation_file(root, session)?
+    fp_read_generation(path)
+}
+
+priv fn fp_liveness_alive(l: Liveness) -> bool {
+    match l {
+        .Gone => false,
+        .Alive { .. } => true
+    }
+}
+
+pub fn farm_generation_grant(root: str, session: str) -> Result<Vec<u8>, str> needs { SupOs, std.sys.Fs } {
+    fp_require_local(root)?
+    let path = fp_generation_file(root, session)?
+    let dir = fp_generations_dir(root)
+    fp_ensure_private_dir(dir.clone())?
+    let lock_path = fp_join(dir, "${session}.lock")
+    let guard = file_lock_acquire(lock_path)?
+    defer file_lock_release(move guard)
+    let existing: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path.clone())
+    if existing is .Ok(bytes) {
+        if fp_parse_generation(bytes) is .Some(g) {
+            return .Ok(g)
+        }
+    }
+    let generation = sos_random_bytes(16u64)
+    if generation.len() != 16u64 {
+        return .Err("cannot generate a session generation: random source failed")
+    }
+    let active = fp_liveness_alive(probe_lock(life_lock_path(root.clone(), session.clone()))) || parking_is_parked(root.clone(), session.clone())
+    let hexed = std.enc.hex_str(generation.view_of())
+    let encoded = if !active { "+${hexed}" } else { hexed }
+    write_atomic(path, std.bytes.of_str(encoded))?
+    .Ok(generation)
+}
+
+pub fn farm_generation_rotate(root: str, session: str) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    let path = fp_generation_file(root.clone(), session.clone())?
+    if !sos_lstat(path.clone()).exists {
+        return .Ok(())
+    }
+    let dir = fp_generations_dir(root)
+    let lock_path = fp_join(dir.clone(), "${session}.lock")
+    let guard = file_lock_acquire(lock_path)?
+    defer file_lock_release(move guard)
+    let removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+    match removed {
+        .Ok(_) => {}
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                return .Err("${e}")
+            }
+        }
+    }
+    let _ = sync_dir(dir)
+    .Ok(())
+}
+
+// -- foreground demand -----------------------------------------------------------------------
+
+priv fn fp_i64_to_le(v: i64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64)
+    let u = v.to_u64()
+    let shift: u64 = 0u64
+    while shift < 64u64 {
+        out.push(((u >> shift) & 255u64).to_u8())
+        shift = shift + 8u64
+    }
+    out
+}
+
+priv fn fp_le_to_i64(bytes: [u8]) -> i64 {
+    if bytes.len() < 8u64 {
+        return 0i64
+    }
+    let u: u64 = 0u64
+    let shift: u64 = 0u64
+    while shift < 64u64 {
+        u = u | (bytes[shift / 8u64].to_u64() << shift)
+        shift = shift + 8u64
+    }
+    u.to_i64()
+}
+
+pub fn farm_foreground_acquire(root: str) -> Result<u64, str> needs { SupOs } {
+    let dir = fp_private_dir_result(root)?
+    let path = fp_join(dir, fp_FOREGROUND_FILE)
+    let fd = sos_open_file_nofollow(path.clone(), SOS_OPEN_RW_CREATE, 0o600u32)?
+    match sos_flock_sh(fd) {
+        .Ok(_) => {}
+        .Err(e) => {
+            sos_close(fd)
+            return .Err(e)
+        }
+    }
+    let handle = sos_ht_put(fp_KIND_FARM_FOREGROUND, fp_i64_to_le(fd))
+    if handle == 0u64 {
+        sos_flock_unlock(fd)
+        sos_close(fd)
+        return .Err("cannot allocate farm foreground handle")
+    }
+    .Ok(handle)
+}
+
+pub fn farm_foreground_release(handle: u64) needs { SupOs } {
+    if sos_ht_take(handle) is .Some(bytes) {
+        let fd = fp_le_to_i64(bytes)
+        sos_flock_unlock(fd)
+        sos_close(fd)
+    }
+}
+
+pub fn farm_local_priority(root: str) -> bool needs { SupOs } {
+    let dir = match fp_private_dir_result(root) {
+        .Ok(d) => d,
+        .Err(_) => { return false }
+    }
+    let path = fp_join(dir, fp_FOREGROUND_FILE)
+    let fd = match sos_open_file_nofollow(path, SOS_OPEN_RW_CREATE, 0o600u32) {
+        .Ok(v) => v,
+        .Err(_) => { return false }
+    }
+    let trial = sos_flock_try_ex(fd)
+    match trial {
+        .Ok(acquired) => {
+            if acquired {
+                sos_flock_unlock(fd)
+                sos_close(fd)
+                false
+            } else {
+                sos_close(fd)
+                true
+            }
+        }
+        .Err(_) => {
+            sos_close(fd)
+            true
+        }
+    }
+}
+
+// -- status snapshot -------------------------------------------------------------------------
+
+priv fn fp_get_value(v: std.json.Value, k: str) -> Option<std.json.Value> {
+    if v.get_view(k) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+priv fn fp_get_str(v: std.json.Value, k: str) -> Option<str> {
+    if fp_get_value(v, k) is .Some(found) {
+        return found.as_str()
+    }
+    .None
+}
+
+priv fn fp_get_u64(v: std.json.Value, k: str) -> Option<u64> {
+    if fp_get_value(v, k) is .Some(found) {
+        return found.as_u64()
+    }
+    .None
+}
+
+priv fn fp_is_control_code(c: u32) -> bool {
+    c < 0x20u32 || (c >= 0x7fu32 && c <= 0x9fu32)
+}
+
+priv fn fp_text(value: str, max: u64) -> str {
+    let out = ""
+    let kept: u64 = 0u64
+    for c in std.text.chars(value) {
+        if kept >= max { break }
+        if fp_is_control_code(c) { continue }
+        out.push_char(c)
+        kept = kept + 1u64
+    }
+    out
+}
+
+priv fn fp_prefix_chars(value: str, width: u64) -> str {
+    let out = ""
+    let kept: u64 = 0u64
+    for c in std.text.chars(value) {
+        if kept >= width { break }
+        out.push_char(c)
+        kept = kept + 1u64
+    }
+    out
+}
+
+priv fn fp_sorted_keys(keys: [str]) -> Vec<str> {
+    let out = keys.to_vec()
+    let n = out.len()
+    let k: u64 = 1u64
+    while k < n {
+        let key: str = out[k].clone()
+        let j: u64 = k
+        let go: bool = true
+        while j > 0u64 && go {
+            if std.text.cmp(out[j - 1u64].clone(), key.clone()) == .Greater {
+                out[j] = out[j - 1u64].clone()
+                j = j - 1u64
+            } else {
+                go = false
+            }
+        }
+        out[j] = key
+        k = k + 1u64
+    }
+    out
+}
+
+priv fn fp_find_key(keys: [str], want: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i] == want {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn fp_denied(key: str) -> bool {
+    let lower = std.text.ascii_lower_str(key)
+    let i: u64 = 0u64
+    while i < fp_DENY_KEYS.len() {
+        if lower == fp_DENY_KEYS[i] {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn fp_capped(value: std.json.Value, depth: u64) -> Option<std.json.Value> {
+    let owned = value.clone()
+    match owned {
+        .Null => .Some(.Null),
+        .Bool { value } => .Some(.Bool { value: value }),
+        .Number { value } => .Some(.Number { value: value }),
+        .Str { value } => .Some(.Str { value: fp_text(value, fp_MAX_TEXT_CHARS) }),
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            if depth >= fp_MAX_DEPTH {
+                return .Some(.List { items: out })
+            }
+            let n = if items.len() < fp_MAX_ENTRIES { items.len() } else { fp_MAX_ENTRIES }
+            let i: u64 = 0u64
+            while i < n {
+                if fp_capped(items[i].clone(), depth + 1u64) is .Some(item) {
+                    std.buf.push(mut out, item)
+                }
+                i = i + 1u64
+            }
+            .Some(.List { items: out })
+        }
+        .Object { keys, values } => {
+            if depth >= fp_MAX_DEPTH {
+                return .None
+            }
+            let out = std.json.object()
+            let klist = Vec.with_capacity<str>(keys.len())
+            let ki: u64 = 0u64
+            while ki < keys.len() {
+                klist.push(keys[ki].clone())
+                ki = ki + 1u64
+            }
+            let sorted = fp_sorted_keys(klist.clone())
+            let i: u64 = 0u64
+            let kept: u64 = 0u64
+            while i < sorted.len() {
+                if kept >= fp_MAX_KEYS { break }
+                let key: str = sorted[i].clone()
+                i = i + 1u64
+                if fp_denied(key.clone()) { continue }
+                let idx = match fp_find_key(klist.clone(), key.clone()) {
+                    .Some(v) => v,
+                    .None => 0u64
+                }
+                let raw = values[idx].clone()
+                let next: Option<std.json.Value> = if key == "detail" && raw.is_str() {
+                    match raw.as_str() {
+                        .Some(s) => .Some(.Str { value: fp_text(s, fp_MAX_DETAIL_CHARS) }),
+                        .None => .None
+                    }
+                } else {
+                    fp_capped(raw.clone(), depth + 1u64)
+                }
+                if next is .Some(made) {
+                    out.push(key, made)
+                    kept = kept + 1u64
+                }
+            }
+            .Some(out.finish())
+        }
+    }
+}
+
+priv fn fp_sanitize(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() {
+        return .None
+    }
+    let role = match fp_get_str(value.clone(), "role") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let out = std.json.object()
+    out.push("role", std.json.Value.Str { value: fp_text(role, 64u64) })
+    if fp_get_u64(value.clone(), "epoch") is .Some(epoch) {
+        out.push("epoch", std.json.Value.from_u64(epoch))
+    }
+    if fp_get_str(value.clone(), "reason") is .Some(reason) {
+        out.push("reason", std.json.Value.Str { value: fp_text(reason, fp_MAX_TEXT_CHARS) })
+    }
+    if fp_get_value(value.clone(), "cloud_summary") is .Some(cloud) {
+        if cloud.is_object() {
+            let summary = std.json.object()
+            let i: u64 = 0u64
+            while i < fp_CLOUD_KEYS.len() {
+                let key: str = fp_CLOUD_KEYS[i].clone()
+                if fp_get_value(cloud.clone(), key.clone()) is .Some(num) {
+                    if num.is_number() {
+                        summary.push(key, num.clone())
+                    }
+                }
+                i = i + 1u64
+            }
+            out.push("cloud_summary", summary.finish())
+        }
+    }
+    if fp_get_value(value.clone(), "workers") is .Some(workers) {
+        if !workers.is_array() {
+            return .None
+        }
+        let kept = std.buf.new<std.json.Value>()
+        let n = if workers.len() < fp_MAX_ENTRIES { workers.len() } else { fp_MAX_ENTRIES }
+        let i: u64 = 0u64
+        while i < n {
+            let item = match workers.at_view(i) {
+                .Some(found) => found.to_owned(),
+                .None => { return .None }
+            }
+            if !item.is_object() {
+                return .None
+            }
+            if fp_get_str(item.clone(), "id") is .None {
+                return .None
+            }
+            let capped = match fp_capped(item, 1u64) {
+                .Some(v) => v,
+                .None => { return .None }
+            }
+            std.buf.push(mut kept, capped)
+            i = i + 1u64
+        }
+        out.push("workers", .List { items: kept })
+    }
+    if fp_get_value(value.clone(), "jobs") is .Some(jobs) {
+        if !jobs.is_array() {
+            return .None
+        }
+        let kept = std.buf.new<std.json.Value>()
+        let n = if jobs.len() < fp_MAX_ENTRIES { jobs.len() } else { fp_MAX_ENTRIES }
+        let i: u64 = 0u64
+        while i < n {
+            let item = match jobs.at_view(i) {
+                .Some(found) => found.to_owned(),
+                .None => { return .None }
+            }
+            if !item.is_object() {
+                return .None
+            }
+            if fp_get_str(item.clone(), "session") is .None {
+                return .None
+            }
+            let capped = match fp_capped(item, 1u64) {
+                .Some(v) => v,
+                .None => { return .None }
+            }
+            std.buf.push(mut kept, capped)
+            i = i + 1u64
+        }
+        out.push("jobs", .List { items: kept })
+    }
+    .Some(out.finish())
+}
+
+priv fn fp_ids_push(mut out: Vec<str>, id: str) {
+    let i: u64 = 0u64
+    while i < out.len() {
+        if out[i] == id {
+            return
+        }
+        i = i + 1u64
+    }
+    out.push(id.clone())
+}
+
+priv fn fp_shorten_worker(v: std.json.Value, width: u64) -> std.json.Value {
+    if v.is_object() {
+        let out = std.json.object()
+        let keys = ba_protocol.json_obj_keys(v.clone())
+        let i: u64 = 0u64
+        while i < keys.len() {
+            let key: str = keys[i].clone()
+            let val = fp_get_value(v.clone(), key.clone()) ?? .Null
+            if key == "id" || key == "relay_peer_id" {
+                if val.as_str() is .Some(s) {
+                    out.push(key, .Str { value: fp_prefix_chars(s, width) })
+                } else {
+                    out.push(key, val)
+                }
+            } else {
+                out.push(key, val)
+            }
+            i = i + 1u64
+        }
+        return out.finish()
+    }
+    v.clone()
+}
+
+priv fn fp_shorten_inelig(v: std.json.Value, width: u64) -> std.json.Value {
+    if v.is_object() {
+        let out = std.json.object()
+        let keys = ba_protocol.json_obj_keys(v.clone())
+        let i: u64 = 0u64
+        while i < keys.len() {
+            let key: str = keys[i].clone()
+            let val = fp_get_value(v.clone(), key.clone()) ?? .Null
+            if key == "worker" && val.is_str() {
+                let s = val.as_str() ?? ""
+                out.push(key, .Str { value: fp_prefix_chars(s, width) })
+            } else {
+                out.push(key, val)
+            }
+            i = i + 1u64
+        }
+        return out.finish()
+    }
+    v.clone()
+}
+
+priv fn fp_shorten_job(v: std.json.Value, width: u64) -> std.json.Value {
+    if v.is_object() {
+        let out = std.json.object()
+        let keys = ba_protocol.json_obj_keys(v.clone())
+        let i: u64 = 0u64
+        while i < keys.len() {
+            let key: str = keys[i].clone()
+            let val = fp_get_value(v.clone(), key.clone()) ?? .Null
+            if key == "ineligibility" {
+                out.push(key, fp_shorten_inelig(val, width))
+            } else if key == "lanes" && val.is_array() {
+                let lanes = std.buf.new<std.json.Value>()
+                let n = val.len()
+                let j: u64 = 0u64
+                while j < n {
+                    if val.at_view(j) is .Some(lane) {
+                        std.buf.push(mut lanes, fp_shorten_worker(lane.to_owned(), width))
+                    }
+                    j = j + 1u64
+                }
+                out.push(key, .List { items: lanes })
+            } else {
+                out.push(key, val)
+            }
+            i = i + 1u64
+        }
+        return out.finish()
+    }
+    v.clone()
+}
+
+priv fn fp_shorten_worker_ids(content: std.json.Value) -> std.json.Value {
+    let ids = Vec.new<str>()
+    if fp_get_value(content.clone(), "workers") is .Some(workers) {
+        if workers.is_array() {
+            let i: u64 = 0u64
+            while i < workers.len() {
+                if workers.at_view(i) is .Some(item_ro) {
+                    let item = item_ro.to_owned()
+                    if fp_get_str(item.clone(), "id") is .Some(id) {
+                        fp_ids_push(mut ids, id)
+                    }
+                    if fp_get_str(item.clone(), "relay_peer_id") is .Some(relay) {
+                        fp_ids_push(mut ids, relay)
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    if fp_get_value(content.clone(), "jobs") is .Some(jobs) {
+        if jobs.is_array() {
+            let i: u64 = 0u64
+            while i < jobs.len() {
+                if jobs.at_view(i) is .Some(job_ro) {
+                    let job = job_ro.to_owned()
+                    if fp_get_value(job.clone(), "lanes") is .Some(lanes) {
+                        if lanes.is_array() {
+                            let j: u64 = 0u64
+                            while j < lanes.len() {
+                                if lanes.at_view(j) is .Some(lane_ro) {
+                                    let lane = lane_ro.to_owned()
+                                    if fp_get_str(lane.clone(), "id") is .Some(id) {
+                                        fp_ids_push(mut ids, id)
+                                    }
+                                    if fp_get_str(lane.clone(), "relay_peer_id") is .Some(relay) {
+                                        fp_ids_push(mut ids, relay)
+                                    }
+                                }
+                                j = j + 1u64
+                            }
+                        }
+                    }
+                    if fp_get_value(job.clone(), "ineligibility") is .Some(inel) {
+                        if fp_get_str(inel, "worker") is .Some(worker) {
+                            fp_ids_push(mut ids, worker)
+                        }
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    if ids.len() == 0u64 {
+        return content.clone()
+    }
+    let longest: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let n = std.text.char_count(ids[i].clone())
+        if n > longest { longest = n }
+        i = i + 1u64
+    }
+    let width: u64 = fp_MIN_PREFIX_CHARS
+    while width < longest {
+        let seen = Map.new<str, u64>()
+        let dup = false
+        let j: u64 = 0u64
+        while j < ids.len() {
+            let pfx = fp_prefix_chars(ids[j].clone(), width)
+            if seen.lookup(pfx.clone()) is .Some(_) {
+                dup = true
+            } else {
+                seen.insert(pfx, 1u64)
+            }
+            j = j + 1u64
+        }
+        if !dup { break }
+        width = width + 1u64
+    }
+    if !content.is_object() {
+        return content.clone()
+    }
+    let out = std.json.object()
+    let keys = ba_protocol.json_obj_keys(content.clone())
+    let k: u64 = 0u64
+    while k < keys.len() {
+        let key: str = keys[k].clone()
+        let val = fp_get_value(content.clone(), key.clone()) ?? .Null
+        if key == "workers" && val.is_array() {
+            let arr = std.buf.new<std.json.Value>()
+            let n = val.len()
+            let j: u64 = 0u64
+            while j < n {
+                if val.at_view(j) is .Some(item) {
+                    std.buf.push(mut arr, fp_shorten_worker(item.to_owned(), width))
+                }
+                j = j + 1u64
+            }
+            out.push(key, .List { items: arr })
+        } else if key == "jobs" && val.is_array() {
+            let arr = std.buf.new<std.json.Value>()
+            let n = val.len()
+            let j: u64 = 0u64
+            while j < n {
+                if val.at_view(j) is .Some(item) {
+                    std.buf.push(mut arr, fp_shorten_job(item.to_owned(), width))
+                }
+                j = j + 1u64
+            }
+            out.push(key, .List { items: arr })
+        } else {
+            out.push(key, val)
+        }
+        k = k + 1u64
+    }
+    out.finish()
+}
+
+pub fn farm_snapshot_read(root: str, allow_stale: bool) -> Option<std.json.Value> needs { SupOs, std.sys.Fs } {
+    let path = fp_join(fp_join(root, "farm"), fp_SNAPSHOT_FILE)
+    let st = sos_stat(path.clone())
+    if !st.exists || !st.is_file || st.size > FARM_SNAPSHOT_MAX_BYTES {
+        return .None
+    }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path.clone())? } catch { std.sys.IoError { .. } => { return .None } }
+    if bytes.len() > FARM_SNAPSHOT_MAX_BYTES {
+        return .None
+    }
+    let envelope = try { std.json.Value.parse_bytes(bytes)? } catch { std.json.Bad { .. } => { return .None } }
+    if fp_get_u64(envelope.clone(), "v") != .Some(1u64) {
+        return .None
+    }
+    let published_at = match fp_get_u64(envelope.clone(), "published_at_ms") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let snapshot = match fp_get_value(envelope.clone(), "snapshot") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let content = match fp_sanitize(snapshot) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let now = sos_now_ms()
+    let age_ms = if now >= published_at { now - published_at } else { 0u64 }
+    let stale = age_ms > FARM_SNAPSHOT_STALE_MS
+    let full = content.clone()
+    ba_protocol.json_obj_set(mut full, "age_ms", std.json.Value.from_u64(age_ms))
+    ba_protocol.json_obj_set(mut full, "stale", std.json.Value.Bool { value: stale })
+    if !allow_stale {
+        return .Some(fp_shorten_worker_ids(full))
+    }
+    .Some(full)
+}

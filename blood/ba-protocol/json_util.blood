@@ -1,0 +1,332 @@
+namespace ba_protocol
+
+// JSON helpers: canonical lexicographically sorted encoding (matching
+// serde_json's BTreeMap object order), pretty encoding, and small object/array
+// accessors built on std.json.Value. std.json.Value preserves insertion order,
+// so canonical output always sorts object keys itself.
+
+pub fn json_empty_obj() -> std.json.Value {
+    std.json.object().finish()
+}
+
+pub fn json_empty_arr() -> std.json.Value {
+    .List { items: std.buf.new<std.json.Value>() }
+}
+
+pub fn json_obj_get(v: std.json.Value, k: str) -> Option<std.json.Value> {
+    if v.get_view(k) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+pub fn json_obj_keys(v: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    if v is .Object { keys, .. } {
+        let i: u64 = 0
+        while i < keys.len() {
+            out.push(keys[i].clone())
+            i = i + 1
+        }
+    }
+    out
+}
+
+pub fn json_obj_set(mut v: std.json.Value, k: str, move val: std.json.Value) {
+    if v is .Object { keys, values } {
+        let nk = std.buf.new<str>()
+        let nv = std.buf.new<std.json.Value>()
+        let found: bool = false
+        let i: u64 = 0
+        while i < keys.len() {
+            let ok: str = keys[i].clone()
+            std.buf.push(mut nk, ok)
+            if keys[i] == k {
+                std.buf.push(mut nv, val.clone())
+                found = true
+            } else {
+                std.buf.push(mut nv, values[i].clone())
+            }
+            i = i + 1
+        }
+        if !found {
+            std.buf.push(mut nk, k.clone())
+            std.buf.push(mut nv, val)
+        }
+        v = .Object { keys: nk, values: nv }
+        return
+    }
+    let nk = std.buf.new<str>()
+    let nv = std.buf.new<std.json.Value>()
+    std.buf.push(mut nk, k.clone())
+    std.buf.push(mut nv, val)
+    v = .Object { keys: nk, values: nv }
+}
+
+pub fn json_obj_remove(mut v: std.json.Value, k: str) {
+    if v is .Object { keys, values } {
+        let nk = std.buf.new<str>()
+        let nv = std.buf.new<std.json.Value>()
+        let i: u64 = 0
+        while i < keys.len() {
+            if keys[i] != k {
+                std.buf.push(mut nk, keys[i].clone())
+                std.buf.push(mut nv, values[i].clone())
+            }
+            i = i + 1
+        }
+        v = .Object { keys: nk, values: nv }
+    }
+}
+
+pub fn json_arr_push(mut v: std.json.Value, move item: std.json.Value) {
+    if v is .List { items } {
+        let ni = std.buf.new<std.json.Value>()
+        let i: u64 = 0
+        while i < items.len() {
+            std.buf.push(mut ni, items[i].clone())
+            i = i + 1
+        }
+        std.buf.push(mut ni, item)
+        v = .List { items: ni }
+    }
+}
+
+pub fn json_str(v: std.json.Value, k: str) -> Option<str> {
+    if v.get_view(k) is .Some(x) {
+        if x.as_str() is .Some(s) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+pub fn json_bool(v: std.json.Value, k: str) -> Option<bool> {
+    if v.get_view(k) is .Some(x) {
+        return x.as_bool()
+    }
+    .None
+}
+
+pub fn json_u64(v: std.json.Value, k: str) -> Option<u64> {
+    if v.get_view(k) is .Some(x) {
+        return x.as_u64()
+    }
+    .None
+}
+
+pub fn json_i64(v: std.json.Value, k: str) -> Option<i64> {
+    if v.get_view(k) is .Some(x) {
+        return x.as_i64()
+    }
+    .None
+}
+
+pub fn json_f64(v: std.json.Value, k: str) -> Option<f64> {
+    if v.get_view(k) is .Some(x) {
+        return x.as_f64()
+    }
+    .None
+}
+
+priv fn json_cmp_keys(a: str, b: str) -> std.Ordering {
+    std.text.cmp(a, b)
+}
+
+priv fn json_keys_sorted(keys: buf<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < keys.len() {
+        out.push(keys[i].clone())
+        i = i + 1
+    }
+    let n = out.len()
+    let k: u64 = 1
+    while k < n {
+        let key: str = out[k].clone()
+        let j: u64 = k
+        let go: bool = true
+        while j > 0 && go {
+            if json_cmp_keys(out[j - 1], key) == .Greater {
+                out[j] = out[j - 1].clone()
+                j = j - 1
+            } else {
+                go = false
+            }
+        }
+        out[j] = key
+        k = k + 1
+    }
+    out
+}
+
+priv fn json_find_key(keys: buf<str>, k: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < keys.len() {
+        if keys[i] == k {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn json_encode_scalar(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => { if value { "true" } else { "false" } }
+        .Str { value } => std.json.encode(std.json.Value.Str { value: value.clone() }),
+        .Number { value } => {
+            if value.text.len() > 0 {
+                value.text.clone()
+            } else {
+                std.json.encode(std.json.Value.Number { value: value.clone() })
+            }
+        }
+        _ => ""
+    }
+}
+
+priv fn json_encode_compact_into(v: std.json.Value, mut out: str) {
+    match v {
+        .Null => out.push("null"),
+        .Bool { value } => { if value { out.push("true") } else { out.push("false") } }
+        .Str { value } => {
+            out.push(std.json.encode(std.json.Value.Str { value: value.clone() }))
+        }
+        .Number { value } => {
+            if value.text.len() > 0 {
+                out.push(value.text.clone())
+            } else {
+                out.push(std.json.encode(std.json.Value.Number { value: value.clone() }))
+            }
+        }
+        .List { items } => {
+            out.push("[")
+            let i: u64 = 0
+            while i < items.len() {
+                if i > 0 { out.push(",") }
+                json_encode_compact_into(items[i].clone(), mut out)
+                i = i + 1
+            }
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            out.push("{")
+            let sorted = json_keys_sorted(keys)
+            let i: u64 = 0
+            while i < sorted.len() {
+                if i > 0 { out.push(",") }
+                let key: str = sorted[i].clone()
+                out.push(std.json.encode(std.json.Value.Str { value: key.clone() }))
+                out.push(":")
+                let idx = json_find_key(keys, key) ?? 0
+                json_encode_compact_into(values[idx].clone(), mut out)
+                i = i + 1
+            }
+            out.push("}")
+        }
+    }
+}
+
+pub fn json_encode_sorted(v: std.json.Value) -> str {
+    let out = std.text.with_capacity(64)
+    json_encode_compact_into(v, mut out)
+    out
+}
+
+priv fn json_indent(mut out: str, level: u64) {
+    let i: u64 = 0
+    while i < level {
+        out.push("  ")
+        i = i + 1
+    }
+}
+
+priv fn json_encode_pretty_into(v: std.json.Value, mut out: str, level: u64) {
+    match v {
+        .Null => out.push("null"),
+        .Bool { value } => { if value { out.push("true") } else { out.push("false") } }
+        .Str { value } => {
+            out.push(std.json.encode(std.json.Value.Str { value: value.clone() }))
+        }
+        .Number { value } => {
+            if value.text.len() > 0 {
+                out.push(value.text.clone())
+            } else {
+                out.push(std.json.encode(std.json.Value.Number { value: value.clone() }))
+            }
+        }
+        .List { items } => {
+            if items.len() == 0 {
+                out.push("[]")
+                return
+            }
+            out.push("[\n")
+            let i: u64 = 0
+            while i < items.len() {
+                if i > 0 { out.push(",\n") }
+                json_indent(mut out, level + 1)
+                json_encode_pretty_into(items[i].clone(), mut out, level + 1)
+                i = i + 1
+            }
+            out.push("\n")
+            json_indent(mut out, level)
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            if keys.len() == 0 {
+                out.push("{}")
+                return
+            }
+            out.push("{\n")
+            let sorted = json_keys_sorted(keys)
+            let i: u64 = 0
+            while i < sorted.len() {
+                if i > 0 { out.push(",\n") }
+                json_indent(mut out, level + 1)
+                let key: str = sorted[i].clone()
+                out.push(std.json.encode(std.json.Value.Str { value: key.clone() }))
+                out.push(": ")
+                let idx = json_find_key(keys, key) ?? 0
+                json_encode_pretty_into(values[idx].clone(), mut out, level + 1)
+                i = i + 1
+            }
+            out.push("\n")
+            json_indent(mut out, level)
+            out.push("}")
+        }
+    }
+}
+
+pub fn json_encode_pretty_sorted(v: std.json.Value) -> str {
+    let out = std.text.with_capacity(64)
+    json_encode_pretty_into(v, mut out, 0)
+    out
+}
+
+pub fn json_encode_pretty(v: std.json.Value) -> str {
+    std.json.encode_pretty(v)
+}
+
+pub fn json_deep_merge(mut dst: std.json.Value, src: std.json.Value) {
+    if dst.is_object() && src.is_object() {
+        let keys = json_obj_keys(src.clone())
+        let i: u64 = 0
+        while i < keys.len() {
+            let key: str = keys[i].clone()
+            let sv = json_obj_get(src.clone(), key.clone()) ?? .Null
+            let existing = json_obj_get(dst.clone(), key.clone())
+            let ev: std.json.Value = match existing { .Some(v) => v, .None => .Null }
+            if ev.is_object() && sv.is_object() {
+                json_deep_merge(mut ev, sv)
+                json_obj_set(mut dst, key, ev)
+            } else {
+                json_obj_set(mut dst, key, sv)
+            }
+            i = i + 1
+        }
+        return
+    }
+    dst = src.clone()
+}

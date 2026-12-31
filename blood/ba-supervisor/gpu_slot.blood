@@ -1,0 +1,1916 @@
+namespace ba_supervisor
+
+// Machine-wide GPU admission: the slot lock files, FIFO priority ticket queue,
+// VRAM headroom reservations, idle holders, farm admission and gate helpers.
+// Port of crates/ba-supervisor/src/gpu_slot.rs and gpu_slot/farm.rs.
+
+priv const gs_PRIORITY_MAX: i64 = 100
+priv const gs_PRIORITY_MIN: i64 = -100
+priv const gs_SLOT_POLL_MS: u64 = 20
+priv const gs_VRAM_POLL_MS: u64 = 1000
+priv const gs_TICKET_SUFFIX: str = ".ticket"
+priv const gs_NEED_SUFFIX: str = ".vram"
+priv const gs_RESERVE_SUFFIX: str = ".reserve"
+priv const gs_ADMIT_LOCK: str = "admit.lock"
+priv const gs_FARM_PRIORITY: i32 = -50
+priv const gs_FARM_SESSION_PREFIX: str = "farm-"
+priv const gs_FARM_SESSION: str = "farm"
+
+priv const gs_KIND_WAITER: u32 = 2
+priv const gs_KIND_SLOT: u32 = 3
+priv const gs_KIND_RES: u32 = 4
+priv const gs_KIND_IDLE: u32 = 5
+
+priv struct GsHolder {
+    session: Option<str>
+    pid: u32
+    held_s: Option<u64>
+}
+
+priv struct GsAcquired {
+    index: u64
+    path: str
+    fd: i64
+}
+
+priv struct GsReserved {
+    total: u64
+    count: u64
+}
+
+priv enum GsPollResult {
+    Wait { json: std.json.Value, reason: str }
+    Admit { json: std.json.Value }
+}
+
+priv fn gs_io_err(msg: str) -> str {
+    "GPU slot lock failed: ${msg}"
+}
+
+priv fn gs_pad_u64(v: u64, width: u64) -> str {
+    let digits = ""
+    digits.push_u64(v)
+    let out = std.text.with_capacity(width)
+    if digits.len() < width {
+        for _ in digits.len()..width {
+            out.push_byte('0')
+        }
+    }
+    out.push(digits)
+    out
+}
+
+priv fn gs_u64_str(v: u64) -> str {
+    let s = ""
+    s.push_u64(v)
+    s
+}
+
+priv fn gs_parse_u64_trim(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.len() == 0u64 { return .None }
+    try {
+        .Some(std.text.parse_u64(t)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn gs_parse_u32_name(name: str) -> Option<u32> {
+    if name.len() == 0u64 { return .None }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if b < '0' || b > '9' { return .None }
+        i = i + 1
+    }
+    let v = gs_parse_u64_trim(name)
+    if v is .Some(n) {
+        if n <= 4294967295u64 { return .Some(n.to_u32()) }
+    }
+    .None
+}
+
+priv fn gs_vec_to_str(raw: Vec<u8>) -> Option<str> {
+    let r: Result<str, std.Malformed> = try std.text.from_utf8(raw)
+    match r {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn gs_str_value(s: Option<str>) -> std.json.Value {
+    if s is .Some(v) {
+        .Str { value: v.clone() }
+    } else {
+        .Null
+    }
+}
+
+priv fn gs_u64_value(o: Option<u64>) -> std.json.Value {
+    if o is .Some(v) {
+        .from_u64(v)
+    } else {
+        .Null
+    }
+}
+
+priv fn gs_ht_load(handle: u64, kind: u64) -> Option<std.json.Value> needs { SupOs } {
+    let got = sos_ht_get(handle)
+    let .Some(raw) = got else { return .None }
+    let text = gs_vec_to_str(raw)
+    let .Some(t) = text else { return .None }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(t)
+    match parsed {
+        .Ok(v) => {
+            if ba_protocol.json_u64(v, "k") == .Some(kind) { .Some(v) } else { .None }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn gs_ht_put_json(kind: u32, v: std.json.Value) -> u64 needs { SupOs } {
+    let text = std.json.Value.encode(v)
+    sos_ht_put(kind, text)
+}
+
+priv fn gs_ht_set_json(handle: u64, v: std.json.Value) -> bool needs { SupOs } {
+    let text = std.json.Value.encode(v)
+    sos_ht_set(handle, text)
+}
+
+priv fn gs_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+}
+
+priv fn gs_make_dir_all(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(path)
+    match r {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err("${e}"),
+    }
+}
+
+priv fn gs_parent(path: str) -> Option<str> {
+    if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(p) {
+        if p.len() > 0u64 { return .Some(p.to_owned()) }
+    }
+    .None
+}
+
+priv fn gs_lock_path(prefix: str, index: u64) -> str {
+    "${prefix}-${index}.lock"
+}
+
+priv fn gs_queue_dir(prefix: str) -> str {
+    "${prefix}-queue"
+}
+
+priv fn gs_idle_dir(prefix: str) -> str {
+    "${prefix}-idle"
+}
+
+priv fn gs_need_path(ticket_path: str) -> str {
+    let p = ""
+    p.push(ticket_path)
+    p.push(".vram")
+    p
+}
+
+priv fn gs_write_number(fd: i64, mib: u64) needs { SupOs } {
+    let text = gs_pad_u64(mib, 20u64)
+    text.push("\n")
+    let _ = sos_fd_write_replace(fd, text)
+}
+
+priv fn gs_system_free_mib() -> Option<u64> needs { SupOs } {
+    if sos_nvml_query() is .Some(t) { .Some(t.2) } else { .None }
+}
+
+priv fn gs_probe_lock_pid(path: str) -> Option<u32> needs { SupOs } {
+    match probe_lock(path) {
+        .Gone => .None,
+        .Alive { holder } => match holder {
+            .Some(h) => .Some(h.pid),
+            .None => .None,
+        }
+    }
+}
+
+priv fn gs_read_holder(path: str) -> Option<GsHolder> needs { SupOs, std.sys.Fs } {
+    let text = gs_read_text_opt(path)
+    let .Some(raw) = text else { return .None }
+    let trimmed = raw.trim()
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(trimmed)
+    let v = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let pid_raw = ba_protocol.json_u64(v, "pid")
+    let .Some(pid_u64) = pid_raw else { return .None }
+    if pid_u64 > 4294967295u64 { return .None }
+    let pid = pid_u64.to_u32()
+    if ba_protocol.json_str(v, "lock") is .Some(lock_path) {
+        if gs_probe_lock_pid(lock_path) != .Some(pid) {
+            return .None
+        }
+    }
+    let now = now_secs()
+    let held_s: Option<u64> = match ba_protocol.json_u64(v, "since") {
+        .Some(since) => .Some(now.saturating_sub(since)),
+        .None => .None,
+    }
+    .Some(GsHolder {
+        session: ba_protocol.json_str(v, "session")
+        pid: pid
+        held_s: held_s
+    })
+}
+
+priv fn gs_holder_value(h: GsHolder) -> std.json.Value {
+    let o = std.json.object()
+    if h.held_s is .Some(v) {
+        o.push("held_s", std.json.Value.from_u64(v))
+    } else {
+        o.push("held_s", std.json.Value.Null)
+    }
+    o.push("pid", std.json.Value.from_u64(h.pid.to_u64()))
+    o.push("session", gs_str_value(h.session))
+    o.finish()
+}
+
+priv fn gs_holder_status_value(h: GsHolder) -> std.json.Value {
+    let o = std.json.object()
+    if h.held_s is .Some(v) {
+        o.push("elapsed_s", std.json.Value.from_u64(v))
+    } else {
+        o.push("elapsed_s", std.json.Value.Null)
+    }
+    o.push("pid", std.json.Value.from_u64(h.pid.to_u64()))
+    o.push("session", gs_str_value(h.session))
+    o.finish()
+}
+
+priv fn gs_write_holder(fd: i64, session: Option<str>, lock: Option<str>, pid: u32) needs { SupOs } {
+    let since = now_secs()
+    let o = std.json.object()
+    if lock is .Some(l) {
+        o.push("lock", std.json.Value.Str { value: l.clone() })
+    }
+    o.push("pid", std.json.Value.from_u64(pid.to_u64()))
+    o.push("session", gs_str_value(session))
+    o.push("since", std.json.Value.from_u64(since))
+    let text = std.json.Value.encode(o.finish())
+    let _ = sos_fd_write_replace(fd, text)
+}
+
+priv fn gs_try_lock(fd: i64) -> Result<bool, str> needs { SupOs } {
+    sos_flock_try_ex(fd)
+}
+
+priv fn gs_unlock_close(fd: i64) needs { SupOs } {
+    if fd >= 0i64 {
+        sos_flock_unlock(fd)
+        sos_close(fd)
+    }
+}
+
+priv fn gs_open_lock(path: str, create: bool) -> Result<i64, str> needs { SupOs } {
+    if create {
+        let first = sos_open_lock(path.clone(), true, true)
+        match first {
+            .Ok(fd) => .Ok(fd)
+            .Err(e1) => match sos_open_lock(path, false, true) {
+                .Ok(fd) => .Ok(fd)
+                .Err(_) => .Err(e1),
+            }
+        }
+    } else {
+        sos_open_lock(path, false, true)
+    }
+}
+
+priv fn gs_lock_slot(path: str) -> Result<Option<i64>, str> needs { SupOs } {
+    loop {
+        let opened = gs_open_lock(path.clone(), true)
+        let fd: i64 = match opened {
+            .Ok(f) => f
+            .Err(e) => return .Err(e),
+        }
+        let locked = gs_try_lock(fd)
+        match locked {
+            .Ok(false) => {
+                sos_close(fd)
+                return .Ok(.None)
+            }
+            .Err(e) => {
+                sos_close(fd)
+                return .Err(e.clone())
+            }
+            .Ok(true) => {
+                if sos_same_file(fd, path) {
+                    return .Ok(.Some(fd))
+                }
+                sos_flock_unlock(fd)
+                sos_close(fd)
+            }
+        }
+    }
+}
+
+priv fn gs_lock_blocking(path: str) -> Result<i64, str> needs { SupOs } {
+    let opened = gs_open_lock(path, true)
+    let fd: i64 = match opened {
+        .Ok(f) => f
+        .Err(e) => return .Err(e),
+    }
+    let locked = sos_flock_ex(fd)
+    match locked {
+        .Ok(_) => .Ok(fd)
+        .Err(e) => {
+            sos_close(fd)
+            .Err(e)
+        }
+    }
+}
+
+priv fn gs_slot_taken(path: str, create: bool) -> bool needs { SupOs } {
+    let opened = gs_open_lock(path, create)
+    let fd: i64 = match opened {
+        .Ok(f) => f
+        .Err(_) => return false,
+    }
+    let locked = gs_try_lock(fd)
+    match locked {
+        .Ok(true) => {
+            sos_flock_unlock(fd)
+            sos_close(fd)
+            false
+        }
+        .Ok(false) => {
+            sos_close(fd)
+            true
+        }
+        .Err(_) => {
+            sos_close(fd)
+            false
+        }
+    }
+}
+
+priv fn gs_free_slots(prefix: str, slots: u64) -> u64 needs { SupOs } {
+    let free = 0u64
+    for i in 1..=slots {
+        let path = gs_lock_path(prefix, i)
+        if !gs_slot_taken(path, true) {
+            free = free + 1u64
+        }
+    }
+    free
+}
+
+priv fn gs_take_slot(prefix: str, slots: u64, session: Option<str>, lock: Option<str>, pid: u32)
+    -> Result<Option<GsAcquired>, str> needs { SupOs, std.sys.Fs } {
+    if gs_parent(prefix) is .Some(parent) {
+        gs_make_dir_all(parent)?
+    }
+    for index in 1..=slots {
+        let path = gs_lock_path(prefix, index)
+        let got = gs_lock_slot(path.clone())
+        match got {
+            .Err(e) => return .Err(e.clone()),
+            .Ok(.None) => {}
+            .Ok(.Some(fd)) => {
+                gs_write_holder(fd, session, lock, pid)
+                return .Ok(.Some(GsAcquired { index: index, path: path, fd: fd }))
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn gs_probe_slot(path: str, create: bool) -> bool needs { SupOs } {
+    gs_slot_taken(path, create)
+}
+
+pub fn gs_slot_states(prefix: str, slots: u32) -> std.json.Value needs { SupOs, std.sys.Fs, std.sys.Clock } {
+    let items = std.buf.new<std.json.Value>()
+    let n = slots.to_u64()
+    let now = now_secs_f64()
+    for index in 1..=n {
+        let path = gs_lock_path(prefix, index)
+        let taken = gs_probe_slot(path.clone(), true)
+        let holder_opt: Option<GsHolder> = if taken { gs_read_holder(path.clone()) } else { .None }
+        let o = std.json.object()
+        o.push("index", std.json.Value.from_u64(index))
+        o.push("path", std.json.Value.Str { value: path.clone() })
+        o.push("held", std.json.Value.Bool { value: taken })
+        if holder_opt is .Some(h) {
+            let pid = h.pid
+            let session = h.session.clone()
+            let started: std.json.Value = if h.held_s is .Some(secs) {
+                std.json.Value.from_f64(now - secs.to_f64())
+            } else {
+                std.json.Value.Null
+            }
+            o.push("holder", gs_holder_value(h))
+            o.push("pid", std.json.Value.from_u64(pid.to_u64()))
+            o.push("session", gs_str_value(session))
+            o.push("started_at", started)
+        } else {
+            o.push("holder", std.json.Value.Null)
+            o.push("pid", std.json.Value.Null)
+            o.push("session", std.json.Value.Null)
+            o.push("started_at", std.json.Value.Null)
+        }
+        o.push("label", std.json.Value.Null)
+        std.buf.push(mut items, o.finish())
+    }
+    .List { items: items }
+}
+
+pub fn gs_status_snapshot(cfg: ba_protocol.BaConfig, root: str) -> std.json.Value
+    needs { SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let prefix = gpu_slot_prefix(cfg, root)
+    let slots_arr = std.buf.new<std.json.Value>()
+    for index in 1..=cfg.gpu_slots {
+        let path = gs_lock_path(prefix.clone(), index)
+        let taken = gs_probe_slot(path.clone(), false)
+        let holder_opt: Option<GsHolder> = if taken { gs_read_holder(path) } else { .None }
+        let o = std.json.object()
+        if holder_opt is .Some(h) {
+            o.push("holder", gs_holder_status_value(h))
+        } else {
+            o.push("holder", std.json.Value.Null)
+        }
+        o.push("slot", std.json.Value.from_u64(index))
+        o.push("taken", std.json.Value.Bool { value: taken })
+        std.buf.push(mut slots_arr, o.finish())
+    }
+    let queue_arr = std.buf.new<std.json.Value>()
+    let dir = gs_queue_dir(prefix)
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    if listed is .Ok(entries) {
+        let names = Vec.new<str>()
+        for entry in entries {
+            if entry.name.ends_with(gs_TICKET_SUFFIX) {
+                names.push(entry.name.clone())
+            }
+        }
+        names.sort()
+        for name in names {
+            let path = std.path.join(gs_queue_dir(prefix.clone()), name)
+            let opened = sos_open_lock(path.clone(), false, true)
+            let live: bool = if opened is .Ok(fd) {
+                let locked = gs_try_lock(fd)
+                if locked is .Ok(false) {
+                    sos_close(fd)
+                    true
+                } else if locked is .Ok(true) {
+                    sos_flock_unlock(fd)
+                    sos_close(fd)
+                    false
+                } else {
+                    sos_close(fd)
+                    false
+                }
+            } else {
+                false
+            }
+            if live {
+                if gs_read_holder(path) is .Some(h) {
+                    std.buf.push(mut queue_arr, gs_holder_status_value(h))
+                } else {
+                    std.buf.push(mut queue_arr, std.json.Value.Null)
+                }
+            }
+        }
+    }
+    let out = std.json.object()
+    out.push("queue", std.json.Value.List { items: queue_arr })
+    out.push("slots", std.json.Value.List { items: slots_arr })
+    out.finish()
+}
+
+priv fn gs_next_seq(dir: str) -> Result<u64, str> needs { SupOs, std.sys.Fs } {
+    let seq_path = std.path.join(dir, "seq")
+    let opened = gs_lock_blocking(seq_path)
+    let fd: i64 = match opened {
+        .Ok(f) => f
+        .Err(e) => return .Err(e),
+    }
+    let raw = sos_fd_read_all(fd)
+    let bytes: Vec<u8> = match raw {
+        .Ok(b) => b
+        .Err(e) => {
+            sos_flock_unlock(fd)
+            sos_close(fd)
+            return .Err(e.clone())
+        }
+    }
+    let text0 = gs_vec_to_str(bytes)
+    let text: str = match text0 {
+        .Some(t) => t
+        .None => {
+            sos_flock_unlock(fd)
+            sos_close(fd)
+            return .Err("sequence file is not UTF-8")
+        }
+    }
+    let seq = (gs_parse_u64_trim(text) ?? 0u64) + 1u64
+    let written = sos_fd_write_replace(fd, gs_u64_str(seq))
+    sos_flock_unlock(fd)
+    sos_close(fd)
+    match written {
+        .Ok(_) => .Ok(seq)
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn gs_clamp_priority(p: i64) -> i64 {
+    if p < gs_PRIORITY_MIN { gs_PRIORITY_MIN }
+    else if p > gs_PRIORITY_MAX { gs_PRIORITY_MAX }
+    else { p }
+}
+
+priv fn gs_priority_rank(priority: i64) -> i64 {
+    gs_PRIORITY_MAX - gs_clamp_priority(priority)
+}
+
+priv fn gs_json_priority(req: std.json.Value) -> i64 {
+    if ba_protocol.json_i64(req, "priority") is .Some(p) {
+        return p
+    }
+    if ba_protocol.json_u64(req, "priority") is .Some(u) {
+        if u > 9223372036854775807u64 { return 9223372036854775807i64 }
+        return u.to_i64()
+    }
+    0i64
+}
+
+priv fn gs_waiter_json(prefix: str, slots: u64, min_free: u64,
+    holder: Option<str>, holder_lock: Option<str>, priority: i64, expected: u64,
+    ticket_name: str, ticket_path: str, ticket_fd: i64, started_ms: u64, refresh_ms: u64)
+    -> std.json.Value {
+    let o = std.json.object()
+    o.push("k", std.json.Value.from_u64(gs_KIND_WAITER.to_u64()))
+    o.push("prefix", std.json.Value.Str { value: prefix.clone() })
+    o.push("slots", std.json.Value.from_u64(slots))
+    o.push("min_free_mib", std.json.Value.from_u64(min_free))
+    o.push("holder", gs_str_value(holder))
+    o.push("holder_lock", gs_str_value(holder_lock))
+    o.push("priority", std.json.Value.from_i64(priority))
+    o.push("expected_mib", std.json.Value.from_u64(expected))
+    o.push("ticket_name", std.json.Value.Str { value: ticket_name.clone() })
+    o.push("ticket_path", std.json.Value.Str { value: ticket_path.clone() })
+    o.push("ticket_fd", std.json.Value.from_i64(ticket_fd))
+    o.push("started_ms", std.json.Value.from_u64(started_ms))
+    o.push("refresh_ms", std.json.Value.from_u64(refresh_ms))
+    o.push("waiting_for", std.json.Value.Null)
+    o.finish()
+}
+
+pub fn gs_enqueue(req_json: std.json.Value) -> Result<u64, str>
+    needs { SupOs, std.sys.Fs, std.sys.Clock } {
+    let slots = ba_protocol.json_u64(req_json, "slots") ?? 0u64
+    let min_free_mib = ba_protocol.json_u64(req_json, "min_free_mib") ?? 0u64
+    let prefix = ba_protocol.json_str(req_json, "prefix") ?? ""
+    let holder = ba_protocol.json_str(req_json, "holder")
+    let holder_lock = ba_protocol.json_str(req_json, "holder_lock")
+    let priority = gs_json_priority(req_json)
+    let expected_mib = ba_protocol.json_u64(req_json, "expected_mib") ?? 0u64
+    let refresh_ms = ba_protocol.json_u64(req_json, "refresh_ms") ?? 0u64
+    if gs_parent(prefix) is .Some(parent) {
+        match gs_make_dir_all(parent) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(gs_io_err(e)),
+        }
+    }
+    let dir = gs_queue_dir(prefix.clone())
+    match gs_make_dir_all(dir.clone()) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(gs_io_err(e)),
+    }
+    let seq = match gs_next_seq(dir.clone()) {
+        .Ok(s) => s
+        .Err(e) => return .Err(gs_io_err(e)),
+    }
+    let rank = gs_priority_rank(priority).to_u64()
+    let name = "${gs_pad_u64(rank, 3u64)}-${gs_pad_u64(seq, 20u64)}${gs_TICKET_SUFFIX}"
+    let path = std.path.join(dir.clone(), name.clone())
+    let admit = match gs_lock_blocking(std.path.join(dir.clone(), gs_ADMIT_LOCK)) {
+        .Ok(fd) => fd
+        .Err(e) => return .Err(gs_io_err(e)),
+    }
+    let opened = gs_open_lock(path.clone(), true)
+    let ticket_fd: i64 = match opened {
+        .Ok(fd) => fd
+        .Err(e) => {
+            gs_unlock_close(admit)
+            return .Err(gs_io_err(e))
+        }
+    }
+    let locked = gs_try_lock(ticket_fd)
+    match locked {
+        .Err(e) => {
+            sos_close(ticket_fd)
+            gs_unlock_close(admit)
+            return .Err(gs_io_err(e))
+        }
+        .Ok(false) => {
+            sos_close(ticket_fd)
+            gs_unlock_close(admit)
+            return .Err(gs_io_err("a new queue ticket was already locked"))
+        }
+        .Ok(true) => {}
+    }
+    gs_unlock_close(admit)
+    gs_write_holder(ticket_fd, holder.clone(), holder_lock.clone(), sos_getpid())
+    let started_ms = sos_mono_ms()
+    let blob = gs_waiter_json(prefix, slots, min_free_mib, holder, holder_lock,
+        priority, expected_mib, name, path, ticket_fd, started_ms, refresh_ms)
+    .Ok(gs_ht_put_json(gs_KIND_WAITER, blob))
+}
+
+priv fn gs_list_entries(dir: str) -> Result<Vec<std.sys.DirEntry>, str> needs { std.sys.Fs } {
+    let r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    match r {
+        .Ok(entries) => .Ok(entries)
+        .Err(e) => .Err("${e}"),
+    }
+}
+
+priv fn gs_parse_i64_trim(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.len() == 0u64 { return .None }
+    try {
+        .Some(std.text.parse_i64(t)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn gs_scan(dir: str, ticket_name: str) -> Result<(u64, u64), str>
+    needs { SupOs, std.sys.Fs } {
+    let entries = gs_list_entries(dir)?
+    let names = Vec.new<str>()
+    for entry in entries {
+        if entry.name.ends_with(gs_TICKET_SUFFIX) {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    let ahead = 0u64
+    let queued = 0u64
+    for name in names {
+        if name == ticket_name {
+            queued = queued + 1u64
+            continue
+        }
+        let path = std.path.join(dir, name)
+        let opened = sos_open_lock(path.clone(), false, true)
+        let .Ok(fd) = opened else { continue }
+        let locked = gs_try_lock(fd)
+        match locked {
+            .Err(e) => {
+                sos_close(fd)
+                return .Err(e.clone())
+            }
+            .Ok(true) => {
+                let _ = sos_unlink(path)
+                sos_flock_unlock(fd)
+                sos_close(fd)
+            }
+            .Ok(false) => {
+                sos_close(fd)
+                queued = queued + 1u64
+                if std.text.cmp(name, ticket_name) == .Less {
+                    ahead = ahead + 1u64
+                }
+            }
+        }
+    }
+    .Ok((ahead, queued))
+}
+
+priv fn gs_any_queued_higher(dir: str, priority: i64) -> Result<bool, str>
+    needs { SupOs, std.sys.Fs } {
+    let farm_rank = gs_priority_rank(priority)
+    let entries = gs_list_entries(dir)?
+    for entry in entries {
+        let name = entry.name.clone()
+        if !name.ends_with(gs_TICKET_SUFFIX) { continue }
+        let rest = name[0..name.len() - 7u64].clone()
+        let dash: i64 = -1i64
+        let i: u64 = 0
+        while i < rest.len() {
+            if rest.byte(i) == '-' {
+                dash = i.to_i64()
+                break
+            }
+            i = i + 1u64
+        }
+        if dash < 0i64 { continue }
+        let rank_str = rest[0..dash.to_u64()].clone()
+        let rank_opt = gs_parse_i64_trim(rank_str)
+        let .Some(rank) = rank_opt else { continue }
+        if rank < -2147483648i64 || rank > 2147483647i64 { continue }
+        if rank >= farm_rank { continue }
+        let path = std.path.join(dir, name)
+        let opened = sos_open_lock(path.clone(), false, true)
+        let .Ok(fd) = opened else { continue }
+        let locked = gs_try_lock(fd)
+        match locked {
+            .Err(e) => {
+                sos_close(fd)
+                return .Err(e.clone())
+            }
+            .Ok(true) => {
+                let _ = sos_unlink(path)
+                sos_flock_unlock(fd)
+                sos_close(fd)
+            }
+            .Ok(false) => {
+                sos_close(fd)
+                return .Ok(true)
+            }
+        }
+    }
+    .Ok(false)
+}
+
+priv fn gs_reserved(dir: str) -> Result<GsReserved, str> needs { SupOs, std.sys.Fs } {
+    let entries = gs_list_entries(dir)?
+    let total = 0u64
+    let count = 0u64
+    for entry in entries {
+        let name = entry.name.clone()
+        if !name.ends_with(gs_RESERVE_SUFFIX) { continue }
+        if name.len() <= gs_RESERVE_SUFFIX.len() { continue }
+        let path = std.path.join(dir, name)
+        let opened = gs_open_lock(path.clone(), true)
+        let .Ok(fd) = opened else { continue }
+        let locked = gs_try_lock(fd)
+        match locked {
+            .Err(e) => {
+                sos_close(fd)
+                return .Err(e.clone())
+            }
+            .Ok(true) => {
+                let _ = sos_unlink(path)
+                sos_flock_unlock(fd)
+                sos_close(fd)
+                continue
+            }
+            .Ok(false) => {
+                sos_close(fd)
+            }
+        }
+        let mib = if gs_read_text_opt(path) is .Some(text) {
+            gs_parse_u64_trim(text) ?? 0u64
+        } else {
+            0u64
+        }
+        total = total.saturating_add(mib)
+        count = count + 1u64
+    }
+    .Ok(GsReserved { total: total, count: count })
+}
+
+priv fn gs_publish_need(ticket_path: str, need: u64, min_free: u64)
+    needs { SupOs, std.sys.Fs } {
+    let need_path = gs_need_path(ticket_path)
+    let tmp = "${need_path}.tmp"
+    let text = "${need} ${min_free}"
+    let w: Result<(), std.sys.IoError> = try std.sys.Fs.write(tmp.clone(), std.bytes.of_str(text))
+    if w is .Ok(_) {
+        let _ = sos_rename(tmp, need_path)
+    }
+}
+
+priv fn gs_withdraw_need(ticket_path: str) needs { SupOs } {
+    let _ = sos_unlink(gs_need_path(ticket_path))
+}
+
+priv fn gs_write_number_file(fd: i64, mib: u64) needs { SupOs } {
+    gs_write_number(fd, mib)
+}
+
+priv fn gs_reserve_stem(dir: str, stem: str, mib: u64) -> Result<(i64, str), str>
+    needs { SupOs } {
+    let path = std.path.join(dir, "${stem}${gs_RESERVE_SUFFIX}")
+    let opened = gs_open_lock(path.clone(), true)
+    let fd: i64 = match opened {
+        .Ok(f) => f
+        .Err(e) => return .Err(e),
+    }
+    let locked = gs_try_lock(fd)
+    match locked {
+        .Err(e) => {
+            sos_close(fd)
+            return .Err(e.clone())
+        }
+        .Ok(false) => {
+            sos_close(fd)
+            return .Err("a new reservation was already locked")
+        }
+        .Ok(true) => {}
+    }
+    gs_write_number(fd, mib)
+    .Ok((fd, path))
+}
+
+priv fn gs_reserve_ticket(dir: str, ticket_name: str, mib: u64) -> Result<(i64, str), str>
+    needs { SupOs } {
+    let stem = ticket_name[0..ticket_name.len() - 7u64].clone()
+    gs_reserve_stem(dir, stem, mib)
+}
+
+pub fn gs_vram_shortfall(free: u64, others_reserved: u64, need: u64, min_free: u64) -> u64 {
+    min_free
+        .saturating_add(others_reserved)
+        .saturating_add(need)
+        .saturating_sub(free)
+}
+
+priv fn gs_vp_locked(dir: str, probe_free: Option<u64>) -> Result<Option<u64>, str>
+    needs { SupOs, std.sys.Fs } {
+    let entries = gs_list_entries(dir)?
+    let needs = Vec.new<(u64, u64)>()
+    for entry in entries {
+        let name = entry.name.clone()
+        if !name.ends_with(gs_NEED_SUFFIX) { continue }
+        let ticket_name = name[0..name.len() - gs_NEED_SUFFIX.len()].clone()
+        let ticket_path = std.path.join(dir, ticket_name)
+        let opened = sos_open_lock(ticket_path.clone(), false, true)
+        let .Ok(fd) = opened else {
+            let _ = sos_unlink(std.path.join(dir, name))
+            continue
+        }
+        let locked = gs_try_lock(fd)
+        match locked {
+            .Err(e) => {
+                sos_close(fd)
+                return .Err(e.clone())
+            }
+            .Ok(true) => {
+                sos_flock_unlock(fd)
+                sos_close(fd)
+                let _ = sos_unlink(std.path.join(dir, name))
+                continue
+            }
+            .Ok(false) => {
+                sos_close(fd)
+            }
+        }
+        let text = gs_read_text_opt(std.path.join(dir, name)) ?? ""
+        let nums = gs_parse_two_u64(text)
+        if nums is .Some(pair) {
+            needs.push(pair)
+        }
+    }
+    if needs.len() == 0u64 { return .Ok(.None) }
+    let .Some(free) = probe_free else { return .Ok(.None) }
+    let resv = gs_reserved(dir)?
+    let missing = 0u64
+    for pair in needs {
+        let sf = gs_vram_shortfall(free, resv.total, pair.0, pair.1)
+        if sf > missing { missing = sf }
+    }
+    if missing > 0u64 { .Ok(.Some(missing)) } else { .Ok(.None) }
+}
+
+priv fn gs_parse_two_u64(text: str) -> Option<(u64, u64)> {
+    let t = text.trim()
+    if t.len() == 0u64 { return .None }
+    let first_end: i64 = -1i64
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            first_end = i.to_i64()
+            break
+        }
+        i = i + 1u64
+    }
+    if first_end <= 0i64 { return .None }
+    let a = gs_parse_u64_trim(t[0..first_end.to_u64()])
+    let .Some(need) = a else { return .None }
+    let rest = t[first_end.to_u64()..].trim()
+    if rest.len() == 0u64 { return .None }
+    let second_end: i64 = -1i64
+    let j: u64 = 0
+    while j < rest.len() {
+        let b = rest.byte(j)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            second_end = j.to_i64()
+            break
+        }
+        j = j + 1u64
+    }
+    let min_str = if second_end >= 0i64 {
+        rest[0..second_end.to_u64()].clone()
+    } else {
+        rest.clone()
+    }
+    let b2 = gs_parse_u64_trim(min_str)
+    let .Some(min_free) = b2 else { return .None }
+    .Some((need, min_free))
+}
+
+priv fn gs_vram_pressure_result(prefix: str, probe_free: Option<u64>) -> Result<Option<u64>, str>
+    needs { SupOs, std.sys.Fs } {
+    let dir = gs_queue_dir(prefix)
+    let st = sos_stat(dir.clone())
+    if !st.is_dir { return .Ok(.None) }
+    let admit = gs_lock_blocking(std.path.join(dir.clone(), gs_ADMIT_LOCK))?
+    let res = gs_vp_locked(dir, probe_free)
+    gs_unlock_close(admit)
+    res
+}
+
+pub fn gs_vram_pressure(prefix: str, min_free: u64, free_mode: u8, free_mib: u64) -> bool
+    needs { SupOs, std.sys.Fs } {
+    let probe: Option<u64> = if free_mode == 0u8 {
+        .None
+    } else if free_mode == 1u8 {
+        .Some(free_mib)
+    } else {
+        gs_system_free_mib()
+    }
+    match gs_vram_pressure_result(prefix, probe) {
+        .Ok(Some(_)) => true
+        .Ok(.None) => false
+        .Err(_) => false,
+    }
+}
+
+priv fn gs_store_slot(index: u64, path: str, fd: i64, slots: u64, res_handle: u64,
+    child_pid: u32, bypass: bool) -> u64 needs { SupOs } {
+    let o = std.json.object()
+    o.push("k", std.json.Value.from_u64(gs_KIND_SLOT.to_u64()))
+    o.push("fd", std.json.Value.from_i64(fd))
+    o.push("index", std.json.Value.from_u64(index))
+    o.push("path", std.json.Value.Str { value: path.clone() })
+    o.push("slots", std.json.Value.from_u64(slots))
+    o.push("res_handle", std.json.Value.from_u64(res_handle))
+    o.push("child_pid", std.json.Value.from_u64(child_pid.to_u64()))
+    o.push("bypass", std.json.Value.Bool { value: bypass })
+    gs_ht_put_json(gs_KIND_SLOT, o.finish())
+}
+
+priv fn gs_store_res(fd: i64, path: str) -> u64 needs { SupOs } {
+    let o = std.json.object()
+    o.push("k", std.json.Value.from_u64(gs_KIND_RES.to_u64()))
+    o.push("fd", std.json.Value.from_i64(fd))
+    o.push("path", std.json.Value.Str { value: path.clone() })
+    gs_ht_put_json(gs_KIND_RES, o.finish())
+}
+
+priv fn gs_poll_locked(dir: str, prefix: str, ticket_name: str, ticket_path: str, ticket_fd: i64,
+    slots: u64, min_free: u64, holder: Option<str>, holder_lock: Option<str>, expected: u64,
+    waiting_for: Option<str>, free_mode: u8, free_mib: u64) -> Result<GsPollResult, str>
+    needs { SupOs, std.sys.Fs, std.sys.Clock } {
+    let scanned = gs_scan(dir, ticket_name)?
+    let ahead = scanned.0
+    let queued = scanned.1
+    let free_slots = gs_free_slots(prefix, slots)
+    let proceed = false
+    let wait_reason = "slot"
+    let vram_check = "off"
+    let free_opt: Option<u64> = .None
+    let others = 0u64
+    let needed = expected
+    if ahead == 0u64 || ahead < free_slots {
+        if min_free == 0u64 {
+            vram_check = "off"
+            proceed = true
+        } else {
+            let probe: Option<u64> = if free_mode == 0u8 {
+                .None
+            } else if free_mode == 1u8 {
+                .Some(free_mib)
+            } else {
+                gs_system_free_mib()
+            }
+            if probe is .None {
+                vram_check = "unknown"
+                proceed = true
+            } else {
+                let .Some(free) = probe else { return .Err("unreachable") }
+                let resv = gs_reserved(dir)?
+                let alone = resv.count == 0u64 && free_slots == slots
+                let need = if alone { 0u64 } else { expected }
+                if gs_vram_shortfall(free, resv.total, need, min_free) == 0u64 {
+                    vram_check = "ok"
+                    free_opt = .Some(free)
+                    others = resv.total
+                    proceed = true
+                } else {
+                    gs_publish_need(ticket_path, need, min_free)
+                    wait_reason = "vram"
+                    free_opt = .Some(free)
+                    others = resv.total
+                    needed = need
+                }
+            }
+        }
+    }
+    if proceed {
+        let acq = gs_take_slot(prefix, slots, holder.clone(), holder_lock.clone(), sos_getpid())?
+        match acq {
+            .Some(slot) => {
+                let res_handle = 0u64
+                let has_res = vram_check == "ok"
+                if has_res {
+                    let reserved = gs_reserve_ticket(dir, ticket_name, expected)
+                    let res_pair: (i64, str) = match reserved {
+                        .Ok(p) => p
+                        .Err(e) => {
+                            let _ = sos_fd_truncate(slot.fd, 0u64)
+                            sos_flock_unlock(slot.fd)
+                            sos_close(slot.fd)
+                            return .Err(e.clone())
+                        }
+                    }
+                    res_handle = gs_store_res(res_pair.0, res_pair.1)
+                }
+                gs_withdraw_need(ticket_path)
+                let _ = sos_unlink(ticket_path)
+                sos_flock_unlock(ticket_fd)
+                sos_close(ticket_fd)
+                let slot_handle = gs_store_slot(slot.index, slot.path.clone(), slot.fd, slots,
+                    res_handle, 0u32, false)
+                let o = std.json.object()
+                o.push("slot_handle", std.json.Value.from_u64(slot_handle))
+                o.push("res_handle", std.json.Value.from_u64(res_handle))
+                o.push("index", std.json.Value.from_u64(slot.index))
+                o.push("path", std.json.Value.Str { value: slot.path })
+                o.push("slots", std.json.Value.from_u64(slots))
+                o.push("waited", std.json.Value.Bool { value: waiting_for is .Some(_) })
+                o.push("waited_for", gs_str_value(waiting_for))
+                o.push("free_mib", gs_u64_value(free_opt))
+                o.push("vram_check", std.json.Value.Str { value: vram_check })
+                o.push("others_reserved_mib", std.json.Value.from_u64(others))
+                o.push("has_reservation", std.json.Value.Bool { value: has_res })
+                return .Ok(GsPollResult.Admit { json: o.finish() })
+            }
+            .None => {
+                wait_reason = "slot"
+                free_opt = .None
+                others = 0u64
+                needed = expected
+            }
+        }
+    }
+    if wait_reason != "vram" {
+        gs_withdraw_need(ticket_path)
+    }
+    let sleep_ms = if wait_reason == "vram" { gs_VRAM_POLL_MS } else { gs_SLOT_POLL_MS }
+    let o = std.json.object()
+    o.push("reason", std.json.Value.Str { value: wait_reason.clone() })
+    o.push("position", std.json.Value.from_u64(ahead + 1u64))
+    o.push("queued", std.json.Value.from_u64(queued))
+    o.push("free_mib", gs_u64_value(free_opt))
+    o.push("min_free_mib", std.json.Value.from_u64(min_free))
+    o.push("needed_mib", std.json.Value.from_u64(needed))
+    o.push("others_reserved_mib", std.json.Value.from_u64(others))
+    o.push("sleep_ms", std.json.Value.from_u64(sleep_ms))
+    .Ok(GsPollResult.Wait { json: o.finish(), reason: wait_reason })
+}
+
+pub fn gs_poll(waiter_handle: u64, free_mode: u8, free_mib: u64) -> Result<(bool, std.json.Value), str>
+    needs { SupOs, std.sys.Fs, std.sys.Clock } {
+    let loaded = gs_ht_load(waiter_handle, gs_KIND_WAITER.to_u64())
+    let .Some(waiter) = loaded else {
+        return .Err("GPU slot lock failed: unknown GPU slot waiter handle ${waiter_handle}")
+    }
+    let prefix = ba_protocol.json_str(waiter, "prefix") ?? ""
+    let slots = ba_protocol.json_u64(waiter, "slots") ?? 0u64
+    let min_free = ba_protocol.json_u64(waiter, "min_free_mib") ?? 0u64
+    let holder = ba_protocol.json_str(waiter, "holder")
+    let holder_lock = ba_protocol.json_str(waiter, "holder_lock")
+    let expected = ba_protocol.json_u64(waiter, "expected_mib") ?? 0u64
+    let ticket_name = ba_protocol.json_str(waiter, "ticket_name") ?? ""
+    let ticket_path = ba_protocol.json_str(waiter, "ticket_path") ?? ""
+    let ticket_fd = ba_protocol.json_i64(waiter, "ticket_fd") ?? -1i64
+    let waiting_for = ba_protocol.json_str(waiter, "waiting_for")
+    let dir = gs_queue_dir(prefix.clone())
+    let admit = match gs_lock_blocking(std.path.join(dir.clone(), gs_ADMIT_LOCK)) {
+        .Ok(fd) => fd
+        .Err(e) => return .Err(gs_io_err(e)),
+    }
+    let decision = gs_poll_locked(dir, prefix, ticket_name, ticket_path, ticket_fd, slots,
+        min_free, holder, holder_lock, expected, waiting_for, free_mode, free_mib)
+    gs_unlock_close(admit)
+    match decision {
+        .Err(e) => .Err(gs_io_err(e))
+        .Ok(GsPollResult.Admit { json }) => {
+            let _ = sos_ht_del(waiter_handle)
+            .Ok((true, json))
+        }
+        .Ok(GsPollResult.Wait { json, reason }) => {
+            let updated = waiter
+            ba_protocol.json_obj_set(mut updated, "waiting_for", std.json.Value.Str { value: reason })
+            let _ = gs_ht_set_json(waiter_handle, updated)
+            .Ok((false, json))
+        }
+    }
+}
+
+pub fn gs_cancel(waiter_handle: u64) needs { SupOs } {
+    let loaded = gs_ht_load(waiter_handle, gs_KIND_WAITER.to_u64())
+    let .Some(waiter) = loaded else { return }
+    let ticket_path = ba_protocol.json_str(waiter, "ticket_path") ?? ""
+    let ticket_fd = ba_protocol.json_i64(waiter, "ticket_fd") ?? -1i64
+    if ticket_path.len() > 0u64 {
+        gs_withdraw_need(ticket_path.clone())
+        let _ = sos_unlink(ticket_path)
+    }
+    gs_unlock_close(ticket_fd)
+    let _ = sos_ht_del(waiter_handle)
+}
+
+priv fn gs_release_res_handle(res_handle: u64) needs { SupOs } {
+    let loaded = gs_ht_load(res_handle, gs_KIND_RES.to_u64())
+    let .Some(res) = loaded else { return }
+    let path = ba_protocol.json_str(res, "path") ?? ""
+    let fd = ba_protocol.json_i64(res, "fd") ?? -1i64
+    if path.len() > 0u64 {
+        let _ = sos_unlink(path)
+    }
+    gs_unlock_close(fd)
+    let _ = sos_ht_del(res_handle)
+}
+
+pub fn gs_release(slot_handle: u64) needs { SupOs } {
+    let loaded = gs_ht_load(slot_handle, gs_KIND_SLOT.to_u64())
+    let .Some(slot) = loaded else { return }
+    let fd = ba_protocol.json_i64(slot, "fd") ?? -1i64
+    let res_handle = ba_protocol.json_u64(slot, "res_handle") ?? 0u64
+    if fd >= 0i64 {
+        let _ = sos_fd_truncate(fd, 0u64)
+        sos_flock_unlock(fd)
+        sos_close(fd)
+    }
+    if res_handle != 0u64 {
+        gs_release_res_handle(res_handle)
+    }
+    let _ = sos_ht_del(slot_handle)
+}
+
+pub fn gs_reserve_update(res_handle: u64, used_mib: u64) needs { SupOs } {
+    let loaded = gs_ht_load(res_handle, gs_KIND_RES.to_u64())
+    let .Some(res) = loaded else { return }
+    let fd = ba_protocol.json_i64(res, "fd") ?? -1i64
+    if fd >= 0i64 {
+        gs_write_number(fd, used_mib)
+    }
+}
+
+pub fn gs_idle_register(prefix: str, last_work_ms: u64) -> Result<u64, str>
+    needs { SupOs, std.sys.Fs } {
+    let dir = gs_idle_dir(prefix)
+    match gs_make_dir_all(dir.clone()) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let pid = sos_getpid()
+    let path = std.path.join(dir, gs_u64_str(pid.to_u64()))
+    let opened = gs_open_lock(path.clone(), true)
+    let fd: i64 = match opened {
+        .Ok(f) => f
+        .Err(e) => return .Err(e),
+    }
+    let locked = gs_try_lock(fd)
+    match locked {
+        .Ok(true) => {}
+        .Ok(false) => {
+            sos_close(fd)
+            return .Err("this process's idle record is already locked")
+        }
+        .Err(e) => {
+            sos_close(fd)
+            return .Err(e.clone())
+        }
+    }
+    if last_work_ms != std.u64.MAX {
+        gs_write_number(fd, last_work_ms)
+    }
+    let o = std.json.object()
+    o.push("k", std.json.Value.from_u64(gs_KIND_IDLE.to_u64()))
+    o.push("fd", std.json.Value.from_i64(fd))
+    o.push("path", std.json.Value.Str { value: path })
+    o.push("last_work_ms", std.json.Value.from_u64(last_work_ms))
+    .Ok(gs_ht_put_json(gs_KIND_IDLE, o.finish()))
+}
+
+pub fn gs_idle_drop(handle: u64) needs { SupOs } {
+    let loaded = gs_ht_load(handle, gs_KIND_IDLE.to_u64())
+    let .Some(idle) = loaded else { return }
+    let path = ba_protocol.json_str(idle, "path") ?? ""
+    let fd = ba_protocol.json_i64(idle, "fd") ?? -1i64
+    if path.len() > 0u64 {
+        let _ = sos_unlink(path)
+    }
+    gs_unlock_close(fd)
+    let _ = sos_ht_del(handle)
+}
+
+pub fn gs_idle_check(handle: u64, sub: u8, val: u64) -> bool
+    needs { SupOs, std.sys.Fs, std.sys.Clock } {
+    let loaded = gs_ht_load(handle, gs_KIND_IDLE.to_u64())
+    let .Some(idle) = loaded else { return false }
+    let path = ba_protocol.json_str(idle, "path") ?? ""
+    let fd = ba_protocol.json_i64(idle, "fd") ?? -1i64
+    let last_work_ms = ba_protocol.json_u64(idle, "last_work_ms") ?? 0u64
+    if sub == 2u8 {
+        if last_work_ms != val {
+            gs_write_number(fd, val)
+            let updated = idle
+            ba_protocol.json_obj_set(mut updated, "last_work_ms", std.json.Value.from_u64(val))
+            let _ = gs_ht_set_json(handle, updated)
+        }
+        return true
+    }
+    if sub != 1u8 { return false }
+    let self_path = path.clone()
+    let dir = gs_parent(self_path.clone()) ?? "."
+    let entries = match gs_list_entries(dir.clone()) {
+        .Ok(e) => e
+        .Err(_) => return false,
+    }
+    let me_pid = sos_getpid()
+    for entry in entries {
+        let name = entry.name.clone()
+        let epath = std.path.join(dir.clone(), name.clone())
+        if epath == self_path { continue }
+        let pid_opt = gs_parse_u32_name(name)
+        let .Some(pid) = pid_opt else { continue }
+        let opened = sos_open_lock(epath.clone(), false, true)
+        let .Ok(ofd) = opened else { continue }
+        let locked = gs_try_lock(ofd)
+        match locked {
+            .Err(_) => {
+                sos_close(ofd)
+                return false
+            }
+            .Ok(true) => {
+                let _ = sos_unlink(epath)
+                sos_flock_unlock(ofd)
+                sos_close(ofd)
+                continue
+            }
+            .Ok(false) => {
+                sos_close(ofd)
+            }
+        }
+        let text = gs_read_text_opt(epath) ?? ""
+        let parsed = gs_parse_u64_trim(text)
+        if parsed is .Some(ms) {
+            if ms < last_work_ms {
+                return false
+            }
+            if ms == last_work_ms && pid < me_pid {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn gs_try_acquire(prefix: str, slots: u32, holder: str) -> Result<Option<u64>, str>
+    needs { SupOs, std.sys.Fs } {
+    let got = gs_take_slot_wrap(prefix, slots.to_u64(), holder)?
+    match got {
+        .Some(acq) => {
+            let h = gs_store_slot(acq.index, acq.path, acq.fd, slots.to_u64(), 0u64, 0u32, false)
+            .Ok(.Some(h))
+        }
+        .None => .Ok(.None),
+    }
+}
+
+priv fn gs_take_slot_wrap(prefix: str, slots: u64, holder: str) -> Result<Option<GsAcquired>, str>
+    needs { SupOs, std.sys.Fs } {
+    gs_take_slot(prefix, slots, .Some(holder.clone()), .None, sos_getpid())
+}
+
+pub fn gs_farm_priority(cfg: ba_protocol.BaConfig) -> i32 {
+    let base = cfg.gpu_priority_of(gs_FARM_SESSION)
+    let synthetic = cfg.gpu_priority_of(gs_FARM_SESSION_PREFIX)
+    let configured = if base == 0i32 {
+        synthetic
+    } else if synthetic == 0i32 {
+        base
+    } else if base < synthetic {
+        base
+    } else {
+        synthetic
+    }
+    if configured < gs_FARM_PRIORITY { configured } else { gs_FARM_PRIORITY }
+}
+
+priv fn gs_cpu_bypass(cfg: ba_protocol.BaConfig, gpu: bool) -> bool {
+    !gpu && (cfg.gpu_slots == 0u64 || !cfg.gpu_slots_for_cpu_renders)
+}
+
+priv fn gs_farm_busy_locked(dir: str, prefix: str, slots: u64, priority: i64) -> Result<bool, str>
+    needs { SupOs, std.sys.Fs } {
+    if gs_any_queued_higher(dir, priority)? {
+        return .Ok(true)
+    }
+    .Ok(gs_free_slots(prefix, slots) == 0u64)
+}
+
+pub fn gs_farm_busy(cfg: ba_protocol.BaConfig, root: str, gpu: bool) -> bool
+    needs { SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    if gs_cpu_bypass(cfg, gpu) { return false }
+    if cfg.gpu_slots == 0u64 { return true }
+    let prefix = gpu_slot_prefix(cfg, root)
+    let priority = gs_farm_priority(cfg).to_i64()
+    let dir = gs_queue_dir(prefix.clone())
+    let is_dir = sos_stat(dir.clone()).is_dir
+    if !is_dir {
+        return gs_free_slots(prefix, cfg.gpu_slots) == 0u64
+    }
+    let admit = match gs_lock_blocking(std.path.join(dir.clone(), gs_ADMIT_LOCK)) {
+        .Ok(fd) => fd
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[baku] warning: cannot inspect GPU admission for farm: ${e}")
+            return true
+        }
+    }
+    let result = gs_farm_busy_locked(dir, prefix, cfg.gpu_slots, priority)
+    gs_unlock_close(admit)
+    match result {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[baku] warning: cannot inspect GPU admission for farm: ${e}")
+            true
+        }
+    }
+}
+
+priv fn gs_higher_priority_waiting(prefix: str, priority: i64) -> Result<bool, str>
+    needs { SupOs, std.sys.Fs } {
+    let dir = gs_queue_dir(prefix)
+    if !sos_stat(dir.clone()).is_dir { return .Ok(false) }
+    let admit = gs_lock_blocking(std.path.join(dir.clone(), gs_ADMIT_LOCK))?
+    let res = gs_any_queued_higher(dir, priority)
+    gs_unlock_close(admit)
+    res
+}
+
+pub fn gs_farm_pressure(cfg: ba_protocol.BaConfig, root: str, gpu: bool) -> bool
+    needs { SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    if gs_cpu_bypass(cfg, gpu) { return false }
+    if cfg.gpu_slots == 0u64 { return true }
+    let prefix = gpu_slot_prefix(cfg, root)
+    let priority = gs_farm_priority(cfg).to_i64()
+    match gs_higher_priority_waiting(prefix.clone(), priority) {
+        .Ok(true) => return true
+        .Ok(false) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[baku] warning: cannot inspect GPU waiters for farm: ${e}")
+            return true
+        }
+    }
+    if !gpu { return false }
+    let probe = gs_farm_free_mib()
+    match gs_vram_pressure_result(prefix, probe) {
+        .Ok(.Some(_)) => true
+        .Ok(.None) => false
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[baku] warning: cannot inspect VRAM pressure for farm: ${e}")
+            true
+        }
+    }
+}
+
+priv fn gs_random_u64() -> u64 needs { SupOs } {
+    let bytes = sos_random_bytes(8u64)
+    if bytes.len() < 8u64 { return 0u64 }
+    let v = 0u64
+    let i: u64 = 0
+    while i < 8u64 {
+        let b = bytes[i].to_u64()
+        v = v | (b << (8u64 * i))
+        i = i + 1u64
+    }
+    v
+}
+
+priv fn gs_farm_free_mib() -> Option<u64> needs { SupOs } {
+    sos_nvml_farm_free_mib()
+}
+
+priv fn gs_farm_try_locked(dir: str, prefix: str, cfg: ba_protocol.BaConfig, gpu: bool,
+    child_pid: u32, priority: i64) -> Result<Option<u64>, str>
+    needs { SupOs, std.sys.Fs } {
+    match gs_any_queued_higher(dir, priority) {
+        .Ok(true) => return .Ok(.None)
+        .Ok(false) => {}
+        .Err(e) => return .Err("farm GPU slot: cannot inspect waiters: ${e}"),
+    }
+    let free = gs_free_slots(prefix, cfg.gpu_slots)
+    if free == 0u64 { return .Ok(.None) }
+    let res_handle = 0u64
+    if cfg.gpu_min_free_mib > 0u64 && gpu {
+        if gs_farm_free_mib() is .Some(free_mib) {
+            let resv = match gs_reserved(dir) {
+                .Ok(r) => r
+                .Err(e) => return .Err("farm GPU slot: cannot read reservations: ${e}"),
+            }
+            if gs_vram_shortfall(free_mib, resv.total, 0u64, cfg.gpu_min_free_mib) > 0u64 {
+                return .Ok(.None)
+            }
+            let seq = gs_random_u64()
+            let stem = "${gs_FARM_SESSION_PREFIX}${child_pid}-${sos_getpid()}-${seq}"
+            let reserved = gs_reserve_stem(dir, stem, 0u64)
+            match reserved {
+                .Ok(pair) => {
+                    res_handle = gs_store_res(pair.0, pair.1)
+                }
+                .Err(e) => return .Err("farm GPU slot: cannot reserve VRAM: ${e}"),
+            }
+        }
+    }
+    let session = "${gs_FARM_SESSION_PREFIX}${child_pid}"
+    let slot_res = gs_take_slot(prefix, cfg.gpu_slots, .Some(session), .None, child_pid)
+    let acq = match slot_res {
+        .Ok(a) => a
+        .Err(e) => {
+            if res_handle != 0u64 { gs_release_res_handle(res_handle) }
+            return .Err("farm GPU slot: cannot take a slot: ${e}")
+        }
+    }
+    match acq {
+        .Some(slot) => {
+            let h = gs_store_slot(slot.index, slot.path, slot.fd, cfg.gpu_slots, res_handle,
+                child_pid, false)
+            .Ok(.Some(h))
+        }
+        .None => {
+            if res_handle != 0u64 { gs_release_res_handle(res_handle) }
+            .Ok(.None)
+        }
+    }
+}
+
+pub fn gs_farm_try_acquire(cfg: ba_protocol.BaConfig, root: str, gpu: bool, child_pid: u32)
+    -> Result<Option<u64>, str> needs { SupOs, std.sys.Fs, std.sys.Env } {
+    if gs_cpu_bypass(cfg, gpu) {
+        let h = gs_store_slot(0u64, "", -1i64, 0u64, 0u64, child_pid, true)
+        return .Ok(.Some(h))
+    }
+    if cfg.gpu_slots == 0u64 { return .Ok(.None) }
+    let prefix = gpu_slot_prefix(cfg, root)
+    if gs_parent(prefix) is .Some(parent) {
+        match gs_make_dir_all(parent.clone()) {
+            .Ok(_) => {}
+            .Err(e) => return .Err("farm GPU slot: cannot create ${parent}: ${e}"),
+        }
+    }
+    let dir = gs_queue_dir(prefix.clone())
+    match gs_make_dir_all(dir.clone()) {
+        .Ok(_) => {}
+        .Err(e) => return .Err("farm GPU slot: cannot create ${dir}: ${e}"),
+    }
+    let admit = match gs_lock_blocking(std.path.join(dir.clone(), gs_ADMIT_LOCK)) {
+        .Ok(fd) => fd
+        .Err(e) => return .Err("farm GPU slot: cannot lock admission: ${e}"),
+    }
+    let priority = gs_farm_priority(cfg).to_i64()
+    let result = gs_farm_try_locked(dir, prefix, cfg, gpu, child_pid, priority)
+    gs_unlock_close(admit)
+    result
+}
+
+pub fn gs_farm_slot_info(slot_handle: u64) -> Option<(u32, bool, bool, u32)>
+    needs { SupOs } {
+    let loaded = gs_ht_load(slot_handle, gs_KIND_SLOT.to_u64())
+    let .Some(slot) = loaded else { return .None }
+    let idx = ba_protocol.json_u64(slot, "index") ?? 0u64
+    let bypass = ba_protocol.json_bool(slot, "bypass") ?? false
+    let res_handle = ba_protocol.json_u64(slot, "res_handle") ?? 0u64
+    let child = ba_protocol.json_u64(slot, "child_pid") ?? 0u64
+    let idx32: u32 = if idx > 4294967295u64 { 4294967295u32 } else { idx.to_u32() }
+    let child32: u32 = if child > 4294967295u64 { 4294967295u32 } else { child.to_u32() }
+    .Some((idx32, bypass, res_handle != 0u64, child32))
+}
+
+pub fn gs_gate_enter(workload: str) -> Result<u64, str>
+    needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if std.sys.Env.var("BA_GPU_SLOT_HELD") is .Some(v) {
+        if v.len() > 0u64 { return .Ok(0u64) }
+    }
+    let cfg_res: Result<ba_protocol.BaConfig, str> = ba_protocol.BaConfig.load()
+    let cfg = match cfg_res {
+        .Ok(c) => c
+        .Err(e) => return .Err(e),
+    }
+    if cfg.gpu_slots == 0u64 { return .Ok(0u64) }
+    let root = resolve_runtime_root(.None)
+    let prefix = gpu_slot_prefix(cfg, root)
+    for index in 1..=cfg.gpu_slots {
+        let path = gs_lock_path(prefix.clone(), index)
+        if gs_slot_taken(path.clone(), false) {
+            if gs_read_holder(path) is .Some(h) {
+                if h.pid == sos_getpid() {
+                    return .Ok(0u64)
+                }
+            }
+        }
+    }
+    let priority = cfg.gpu_priority_of(workload).to_i64()
+    let req = std.json.object()
+    req.push("slots", std.json.Value.from_u64(cfg.gpu_slots))
+    req.push("min_free_mib", std.json.Value.from_u64(cfg.gpu_min_free_mib))
+    req.push("prefix", std.json.Value.Str { value: prefix })
+    req.push("holder", std.json.Value.Str { value: workload.clone() })
+    req.push("holder_lock", std.json.Value.Null)
+    req.push("priority", std.json.Value.from_i64(priority))
+    req.push("expected_mib", std.json.Value.from_u64(0u64))
+    req.push("refresh_ms", std.json.Value.from_u64(0u64))
+    let waiter = match gs_enqueue(req.finish()) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e),
+    }
+    let result: Result<u64, str> = loop {
+        let polled = gs_poll(waiter, 2u8, 0u64)
+        match polled {
+            .Err(e) => break .Err(e),
+            .Ok((true, json)) => {
+                let h = ba_protocol.json_u64(json, "slot_handle") ?? 0u64
+                break .Ok(h)
+            }
+            .Ok((false, json)) => {
+                let sleep_ms = ba_protocol.json_u64(json, "sleep_ms") ?? gs_SLOT_POLL_MS
+                sos_sleep_ms(sleep_ms)
+            }
+        }
+    }
+    if result is .Err(e) {
+        gs_cancel(waiter)
+        return .Err(e.clone())
+    }
+    result
+}
+
+pub fn gs_acquire(req_json: std.json.Value) -> Result<std.json.Value, str>
+    needs { SupOs, std.sys.Fs, std.sys.Clock } {
+    let free_mode: u8 = if ba_protocol.json_u64(req_json, "free_mode") is .Some(m) {
+        m.to_u8()
+    } else {
+        2u8
+    }
+    let free_mib = ba_protocol.json_u64(req_json, "free_mib") ?? 0u64
+    let waiter = gs_enqueue(req_json)?
+    let result: Result<std.json.Value, str> = loop {
+        let polled = gs_poll(waiter, free_mode, free_mib)
+        match polled {
+            .Err(e) => break .Err(e),
+            .Ok((true, json)) => break .Ok(json),
+            .Ok((false, json)) => {
+                let sleep_ms = ba_protocol.json_u64(json, "sleep_ms") ?? gs_SLOT_POLL_MS
+                sos_sleep_ms(sleep_ms)
+            }
+        }
+    }
+    if result is .Err(e) {
+        gs_cancel(waiter)
+        return .Err(e.clone())
+    }
+    result
+}
+
+priv fn gs_test_req(prefix: str, slots: u64, min_free: u64, holder: str, priority: i64, expected: u64)
+    -> std.json.Value {
+    let o = std.json.object()
+    o.push("slots", std.json.Value.from_u64(slots))
+    o.push("min_free_mib", std.json.Value.from_u64(min_free))
+    o.push("prefix", std.json.Value.Str { value: prefix.clone() })
+    o.push("holder", std.json.Value.Str { value: holder.clone() })
+    o.push("holder_lock", std.json.Value.Null)
+    o.push("priority", std.json.Value.from_i64(priority))
+    o.push("expected_mib", std.json.Value.from_u64(expected))
+    o.push("refresh_ms", std.json.Value.from_u64(0u64))
+    o.finish()
+}
+
+
+priv fn gs_test_u64(r: Result<u64, str>) -> u64 needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v
+        .Err(e) => {
+            std.test.fail_msg(e)
+            0u64
+        }
+    }
+}
+
+priv fn gs_test_opt_u64(r: Result<Option<u64>, str>) -> Option<u64> needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v
+        .Err(e) => {
+            std.test.fail_msg(e)
+            .None
+        }
+    }
+}
+
+priv fn gs_test_poll(move r: Result<(bool, std.json.Value), str>) -> (bool, std.json.Value) needs { std.test.Asserts } {
+    let .Ok(v) = r else {
+        std.test.fail_msg("gpu slot poll failed")
+        return (false, std.json.Value.Null)
+    }
+    v
+}
+
+priv fn gs_test_value(move r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    let .Ok(v) = r else {
+        std.test.fail_msg("gpu slot acquire failed")
+        return std.json.Value.Null
+    }
+    v
+}
+test "gpu slot queue priority fifo holder and persistent files" {
+    provide { std.sys.Host, SupOs } {
+        let root = ".a07-gsq-${sos_getpid()}"
+        std.sys.Fs.make_dir_all(root.clone())?
+        defer { let _ = sos_remove_tree(root.clone()) }
+        let prefix = std.path.join(root, "slot")
+        let w1 = gs_test_u64(gs_enqueue(gs_test_req(prefix.clone(), 1u64, 0u64, "a", 0i64, 0u64)))
+        let w2 = gs_test_u64(gs_enqueue(gs_test_req(prefix.clone(), 1u64, 0u64, "b", 10i64, 0u64)))
+        let w3 = gs_test_u64(gs_enqueue(gs_test_req(prefix.clone(), 1u64, 0u64, "c", 0i64, 0u64)))
+        assert w1 != 0u64 && w2 != 0u64 && w3 != 0u64
+        let dir = gs_queue_dir(prefix.clone())
+        let entries = std.sys.Fs.list(dir.clone())?
+        let tickets = Vec.new<str>()
+        for e in entries {
+            if e.name.ends_with(".ticket") { tickets.push(e.name.clone()) }
+        }
+        tickets.sort()
+        assert tickets.len() == 3u64
+        assert tickets[0][0..3u64] == "090"
+        assert tickets[1][0..3u64] == "100"
+        assert tickets[2][0..3u64] == "100"
+        let p2 = gs_test_poll(gs_poll(w2, 0u8, 0u64))
+        assert p2.0
+        let j2 = p2.1
+        assert (ba_protocol.json_u64(j2, "index") ?? 0u64) == 1u64
+        assert (ba_protocol.json_str(j2, "vram_check") ?? "") == "off"
+        assert (ba_protocol.json_bool(j2, "has_reservation") ?? true) == false
+        let slot_handle = ba_protocol.json_u64(j2, "slot_handle") ?? 0u64
+        assert slot_handle != 0u64
+        let lock_path = gs_lock_path(prefix.clone(), 1u64)
+        let holder_opt = gs_read_holder(lock_path.clone())
+        assert holder_opt is .Some(h0) && h0.pid == sos_getpid()
+        let states = gs_slot_states(prefix.clone(), 1u32)
+        let first = (states.at(0u64) ?? std.json.Value.Null)
+        assert (ba_protocol.json_bool(first, "held") ?? false) == true
+        let p1 = gs_test_poll(gs_poll(w1, 0u8, 0u64))
+        assert !p1.0
+        let j1 = p1.1
+        assert (ba_protocol.json_str(j1, "reason") ?? "") == "slot"
+        assert (ba_protocol.json_u64(j1, "position") ?? 0u64) == 1u64
+        assert (ba_protocol.json_u64(j1, "queued") ?? 0u64) == 2u64
+        assert (ba_protocol.json_u64(j1, "sleep_ms") ?? 0u64) == 20u64
+        gs_release(slot_handle)
+        let p1b = gs_test_poll(gs_poll(w1, 0u8, 0u64))
+        assert p1b.0
+        let j1b = p1b.1
+        assert (ba_protocol.json_bool(j1b, "waited") ?? false) == true
+        assert (ba_protocol.json_str(j1b, "waited_for") ?? "") == "slot"
+        gs_release(ba_protocol.json_u64(j1b, "slot_handle") ?? 0u64)
+        let p3 = gs_test_poll(gs_poll(w3, 0u8, 0u64))
+        assert p3.0
+        gs_release(ba_protocol.json_u64(p3.1, "slot_handle") ?? 0u64)
+        let after = std.sys.Fs.list(dir.clone())?
+        for e in after {
+            assert !e.name.ends_with(".ticket")
+        }
+        assert std.sys.Fs.read_text(std.path.join(dir.clone(), "seq"))? == "3"
+        assert sos_stat(std.path.join(dir, "admit.lock")).exists
+        assert sos_stat(lock_path.clone()).exists
+        let acqu = gs_test_value(gs_acquire(gs_test_req(prefix.clone(), 1u64, 0u64, "d", 5i64, 0u64)))
+        assert (ba_protocol.json_u64(acqu, "index") ?? 0u64) == 1u64
+        gs_release(ba_protocol.json_u64(acqu, "slot_handle") ?? 0u64)
+    }
+}
+
+test "gpu slot dead tickets cleaned during scan" {
+    provide { std.sys.Host, SupOs } {
+        let root = ".a07-gsd-${sos_getpid()}"
+        std.sys.Fs.make_dir_all(root.clone())?
+        defer { let _ = sos_remove_tree(root.clone()) }
+        let prefix = std.path.join(root, "slot")
+        let waiter = gs_test_u64(gs_enqueue(gs_test_req(prefix.clone(), 1u64, 0u64, "live", 0i64, 0u64)))
+        let dir = gs_queue_dir(prefix.clone())
+        let dead = std.path.join(dir.clone(), "050-00000000000000000001.ticket")
+        std.sys.Fs.write(dead.clone(), std.bytes.of_str("stale"))?
+        let p = gs_test_poll(gs_poll(waiter, 0u8, 0u64))
+        assert p.0
+        assert !sos_stat(dead.clone()).exists
+        gs_release(ba_protocol.json_u64(p.1, "slot_handle") ?? 0u64)
+    }
+}
+
+test "gpu slot vram admission reservation update alone and pressure" {
+    provide { std.sys.Host, SupOs } {
+        let root = ".a07-gsv-${sos_getpid()}"
+        std.sys.Fs.make_dir_all(root.clone())?
+        defer { let _ = sos_remove_tree(root.clone()) }
+        let prefix = std.path.join(root, "slot")
+        let wa = gs_test_u64(gs_enqueue(gs_test_req(prefix.clone(), 1u64, 200u64, "alone", 0i64, 99999u64)))
+        let pa = gs_test_poll(gs_poll(wa, 1u8, 250u64))
+        assert pa.0
+        let ja = pa.1
+        assert (ba_protocol.json_str(ja, "vram_check") ?? "") == "ok"
+        assert (ba_protocol.json_u64(ja, "free_mib") ?? 0u64) == 250u64
+        assert (ba_protocol.json_bool(ja, "has_reservation") ?? false) == true
+        let res_a = ba_protocol.json_u64(ja, "res_handle") ?? 0u64
+        let slot_a = ba_protocol.json_u64(ja, "slot_handle") ?? 0u64
+        let dir = gs_queue_dir(prefix.clone())
+        let entries = std.sys.Fs.list(dir.clone())?
+        let reserve_paths = Vec.new<str>()
+        for e in entries {
+            if e.name.ends_with(".reserve") { reserve_paths.push(std.path.join(dir.clone(), e.name.clone())) }
+        }
+        assert reserve_paths.len() == 1u64
+        assert std.sys.Fs.read_text(reserve_paths[0].clone())? == "00000000000000099999\n"
+        gs_reserve_update(res_a, 42u64)
+        assert std.sys.Fs.read_text(reserve_paths[0].clone())? == "00000000000000000042\n"
+        gs_release(slot_a)
+        assert !sos_stat(reserve_paths[0].clone()).exists
+        let wu = gs_test_u64(gs_enqueue(gs_test_req(prefix.clone(), 1u64, 200u64, "unknown", 0i64, 500u64)))
+        let pu = gs_test_poll(gs_poll(wu, 0u8, 0u64))
+        assert pu.0
+        let ju = pu.1
+        assert (ba_protocol.json_str(ju, "vram_check") ?? "") == "unknown"
+        assert (ba_protocol.json_bool(ju, "has_reservation") ?? true) == false
+        gs_release(ba_protocol.json_u64(ju, "slot_handle") ?? 0u64)
+        let held: Option<u64> = gs_test_opt_u64(gs_try_acquire(prefix.clone(), 2u32, "holder"))
+        let .Some(held_h) = held else { return }
+        let wv = gs_test_u64(gs_enqueue(gs_test_req(prefix.clone(), 2u64, 200u64, "vram", 0i64, 100u64)))
+        let pv = gs_test_poll(gs_poll(wv, 1u8, 250u64))
+        assert !pv.0
+        let jv = pv.1
+        assert (ba_protocol.json_str(jv, "reason") ?? "") == "vram"
+        assert (ba_protocol.json_u64(jv, "needed_mib") ?? 0u64) == 100u64
+        assert (ba_protocol.json_u64(jv, "others_reserved_mib") ?? 1u64) == 0u64
+        assert (ba_protocol.json_u64(jv, "sleep_ms") ?? 0u64) == 1000u64
+        let needs = Vec.new<str>()
+        let entries2 = std.sys.Fs.list(dir.clone())?
+        for e in entries2 {
+            if e.name.ends_with(".vram") { needs.push(std.path.join(dir.clone(), e.name.clone())) }
+        }
+        assert needs.len() == 1u64
+        assert std.sys.Fs.read_text(needs[0].clone())? == "100 200"
+        assert gs_vram_pressure(prefix.clone(), 200u64, 1u8, 280u64)
+        assert !gs_vram_pressure(prefix.clone(), 200u64, 1u8, 400u64)
+        assert !gs_vram_pressure(prefix.clone(), 200u64, 0u8, 0u64)
+        gs_release(held_h)
+        let pv2 = gs_test_poll(gs_poll(wv, 1u8, 300u64))
+        assert pv2.0
+        let jv2 = pv2.1
+        assert !sos_stat(needs[0].clone()).exists
+        assert (ba_protocol.json_bool(jv2, "has_reservation") ?? false) == true
+        gs_release(ba_protocol.json_u64(jv2, "slot_handle") ?? 0u64)
+    }
+}
+
+test "gpu slot idle holders stale cleanup and update" {
+    provide { std.sys.Host, SupOs } {
+        let root = ".a07-gsi-${sos_getpid()}"
+        std.sys.Fs.make_dir_all(root.clone())?
+        defer { let _ = sos_remove_tree(root.clone()) }
+        let prefix = std.path.join(root, "slot")
+        let h = gs_test_u64(gs_idle_register(prefix.clone(), 1000u64))
+        let path = std.path.join(gs_idle_dir(prefix.clone()), gs_u64_str(sos_getpid().to_u64()))
+        assert std.sys.Fs.read_text(path.clone())? == "00000000000000001000\n"
+        assert gs_idle_check(h, 1u8, 0u64)
+        assert gs_idle_check(h, 2u8, 2000u64)
+        assert std.sys.Fs.read_text(path.clone())? == "00000000000000002000\n"
+        let again = gs_idle_register(prefix.clone(), 3000u64)
+        assert again is .Err(msg) && msg == "this process's idle record is already locked"
+        let other = std.path.join(gs_idle_dir(prefix.clone()), "424242")
+        std.sys.Fs.write(other.clone(), std.bytes.of_str("00000000000000000500\n"))?
+        let ofd = match sos_open_lock(other.clone(), true, true) { .Ok(f) => f, .Err(_) => 0i64 }
+        match sos_flock_ex(ofd) { .Ok(_) => {}, .Err(_) => {} }
+        assert !gs_idle_check(h, 1u8, 0u64)
+        sos_flock_unlock(ofd)
+        sos_close(ofd)
+        assert sos_stat(other.clone()).exists
+        assert gs_idle_check(h, 1u8, 0u64)
+        assert !sos_stat(other.clone()).exists
+        gs_idle_drop(h)
+        assert !sos_stat(path).exists
+    }
+}
+
+test "gpu slot farm admission priority bypass and higher waiter blocking" {
+    provide { std.sys.Host, SupOs } {
+        let root = ".a07-gsf-${sos_getpid()}"
+        std.sys.Fs.make_dir_all(root.clone())?
+        defer { let _ = sos_remove_tree(root.clone()) }
+        let prefix = std.path.join(root, "slot")
+        let cfg = ba_protocol.BaConfig.default()
+        cfg.gpu_slots = 1u64
+        cfg.gpu_slot_prefix = .Some(prefix.clone())
+        cfg.gpu_min_free_mib = 0u64
+        assert !gs_farm_busy(cfg, root.clone(), false)
+        assert !gs_farm_pressure(cfg, root.clone(), false)
+        let bypass: Option<u64> = gs_test_opt_u64(gs_farm_try_acquire(cfg, root.clone(), false, 42u32))
+        let .Some(bh) = bypass else { return }
+        assert gs_farm_slot_info(bh) is .Some((0u32, true, false, 42u32))
+        gs_release(bh)
+        assert !gs_farm_busy(cfg, root.clone(), true)
+        let slot: Option<u64> = gs_test_opt_u64(gs_farm_try_acquire(cfg, root.clone(), true, 43u32))
+        let .Some(sh) = slot else { return }
+        assert gs_farm_slot_info(sh) is .Some((1u32, false, false, 43u32))
+        let rec = gs_read_holder(gs_lock_path(prefix.clone(), 1u64))
+        assert rec is .Some(r0) && r0.pid == 43u32 && r0.session is .Some(s0) && s0 == "farm-43"
+        gs_release(sh)
+        cfg.gpu_slots = 0u64
+        assert !gs_farm_busy(cfg, root.clone(), false)
+        assert !gs_farm_pressure(cfg, root.clone(), false)
+        let b2: Option<u64> = gs_test_opt_u64(gs_farm_try_acquire(cfg, root.clone(), false, 44u32))
+        let .Some(bh2) = b2 else { return }
+        assert gs_farm_slot_info(bh2) is .Some((0u32, true, false, 44u32))
+        gs_release(bh2)
+        assert gs_farm_busy(cfg, root.clone(), true)
+        assert gs_farm_pressure(cfg, root.clone(), true)
+        let none: Option<u64> = gs_test_opt_u64(gs_farm_try_acquire(cfg, root.clone(), true, 45u32))
+        assert none is .None
+        cfg.gpu_slots_for_cpu_renders = true
+        assert !gs_farm_busy(cfg, root.clone(), false)
+        let b3: Option<u64> = gs_test_opt_u64(gs_farm_try_acquire(cfg, root.clone(), false, 46u32))
+        assert b3 is .Some
+        if b3 is .Some(h3) { gs_release(h3) }
+        let cp = ba_protocol.BaConfig.default()
+        cp.gpu_slot_prefix = .Some(prefix.clone())
+        cp.gpu_priority.insert("farm".clone(), -80i32)
+        assert gs_farm_priority(cp) == -80i32
+        let cp2 = ba_protocol.BaConfig.default()
+        cp2.gpu_priority.insert("farm-*".clone(), -60i32)
+        assert gs_farm_priority(cp2) == -60i32
+        let cp3 = ba_protocol.BaConfig.default()
+        cp3.gpu_priority.insert("farm".clone(), -20i32)
+        cp3.gpu_priority.insert("farm-*".clone(), -30i32)
+        assert gs_farm_priority(cp3) == -50i32
+        let cfg2 = ba_protocol.BaConfig.default()
+        cfg2.gpu_slots = 1u64
+        cfg2.gpu_slot_prefix = .Some(prefix.clone())
+        let waiter = gs_test_u64(gs_enqueue(gs_test_req(prefix.clone(), 1u64, 0u64, "user", 0i64, 0u64)))
+        assert gs_farm_busy(cfg2, root.clone(), true)
+        assert gs_farm_pressure(cfg2, root.clone(), true)
+        let blocked: Option<u64> = gs_test_opt_u64(gs_farm_try_acquire(cfg2, root.clone(), true, 47u32))
+        assert blocked is .None
+        gs_cancel(waiter)
+        assert !gs_farm_busy(cfg2, root.clone(), true)
+        let low = gs_test_u64(gs_enqueue(gs_test_req(prefix.clone(), 1u64, 0u64, "low", -100i64, 0u64)))
+        let got_low: Option<u64> = gs_test_opt_u64(gs_farm_try_acquire(cfg2, root.clone(), true, 48u32))
+        let .Some(low_h) = got_low else { return }
+        gs_release(low_h)
+        gs_cancel(low)
+    }
+}
+
+test "gpu slot status snapshot is read only and reports holders and queue" {
+    provide { std.sys.Host, SupOs } {
+        let root = ".a07-gss-${sos_getpid()}"
+        std.sys.Fs.make_dir_all(root.clone())?
+        defer { let _ = sos_remove_tree(root.clone()) }
+        let prefix = std.path.join(root, "slot")
+        let cfg = ba_protocol.BaConfig.default()
+        cfg.gpu_slots = 2u64
+        cfg.gpu_slot_prefix = .Some(prefix.clone())
+        let snap = gs_status_snapshot(cfg, root.clone())
+        assert !sos_stat(gs_lock_path(prefix.clone(), 1u64)).exists
+        assert !sos_stat(gs_queue_dir(prefix.clone())).exists
+        let slots = snap.get("slots") ?? std.json.Value.Null
+        assert slots.len() == 2u64
+        assert (ba_protocol.json_bool((slots.at(0u64) ?? std.json.Value.Null), "taken") ?? true) == false
+        assert (snap.get("queue") ?? std.json.Value.Null).len() == 0u64
+        let h: Option<u64> = gs_test_opt_u64(gs_try_acquire(prefix.clone(), 2u32, "snap"))
+        let .Some(handle) = h else { return }
+        let w = gs_test_u64(gs_enqueue(gs_test_req(prefix.clone(), 2u64, 0u64, "queued", 0i64, 0u64)))
+        let snap2 = gs_status_snapshot(cfg, root.clone())
+        let slots2 = snap2.get("slots") ?? std.json.Value.Null
+        assert (ba_protocol.json_bool((slots2.at(0u64) ?? std.json.Value.Null), "taken") ?? false) == true
+        let first2 = slots2.at(0u64) ?? std.json.Value.Null
+        let holder = first2.get("holder") ?? std.json.Value.Null
+        assert (ba_protocol.json_str(holder, "session") ?? "") == "snap"
+        let queue = snap2.get("queue") ?? std.json.Value.Null
+        assert queue.len() == 1u64
+        assert (ba_protocol.json_str((queue.at(0u64) ?? std.json.Value.Null), "session") ?? "") == "queued"
+        gs_cancel(w)
+        gs_release(handle)
+    }
+}

@@ -5,7 +5,7 @@ use super::{
     uv_layout,
 };
 use ba_core::dom::{Kind, NativeEngine};
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde_json::{Value, json};
 use std::path::Path;
 

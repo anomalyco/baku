@@ -218,6 +218,8 @@ pub fn decode_os_arch_bsl(raw: [u8]) -> str {
 pub fn dll_ext_for_os_arch(os_arch: str) -> str {
     if os_arch.contains("macos") || os_arch.contains("darwin") {
         "dylib"
+    } else if os_arch.contains("windows") {
+        "dll"
     } else {
         "so"
     }
@@ -849,14 +851,21 @@ fn mkdir_all_checked(path: str) needs { std.sys.Fs } fails { CompileFailure } {
     }
 }
 
+fn strip_win_verbatim(p: str) -> str {
+    if std.os.windows() && p.len() >= 7u64 && p.starts_with("\\\\?\\") && p.byte(5u64) == 58u8 {
+        return p[4u64..p.len()].clone()
+    }
+    p.clone()
+}
+
 fn canonicalize_or(path: str) -> str needs { ba_bridge.Bridge } {
     if rt_canonicalize(std.bytes.of_str(path)) == 0 {
         let c = ba_bridge.take_out_str()
         if !c.is_empty() {
-            return c
+            return strip_win_verbatim(c)
         }
     }
-    path.clone()
+    strip_win_verbatim(path)
 }
 
 fn is_exec_file(path: str) -> bool needs { ba_bridge.Bridge } {
@@ -888,7 +897,7 @@ fn blake3_hex_of(data: [u8]) -> str {
 
 fn parent_dir_opt(path: str) -> Option<str> {
     try {
-        let p = std.path.parent(path)?
+        let p = std.path.parent_in(std.path.host_flavor(), path)?
         if p.is_empty() { Option.None } else { Option.Some(move p) }
     } catch {
         std.NotFound { .. } => Option.None

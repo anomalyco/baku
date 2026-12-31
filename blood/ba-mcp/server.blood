@@ -1,0 +1,1822 @@
+namespace ba_mcp
+
+// Pure-Blood stdio MCP JSON-RPC 2.0 server (crates/ba-mcp/src/server.rs).
+
+pub const SERVER_NAME: str = "baku"
+pub const DEFAULT_PROTOCOL_VERSION: str = "2025-11-25"
+pub const STATELESS_VERSION: str = "2026-07-28"
+pub const SUPPORTED_PROTOCOL_VERSIONS: [str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]
+pub const PROGRESS_EVERY_MS: u64 = 30000u64
+
+priv const MSS_PROGRESS_KIND: u32 = 222u32
+priv const ERA_UNSELECTED: u8 = 0u8
+priv const ERA_LEGACY: u8 = 1u8
+priv const ERA_MODERN: u8 = 2u8
+
+pub fn server_version() -> str needs { ba_bridge.Bridge } {
+    build_version()
+}
+
+pub fn supported_versions() -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    std.buf.push(mut items, .Str { value: STATELESS_VERSION.clone() })
+    let i: u64 = 0u64
+    while i < 4u64 {
+        std.buf.push(mut items, .Str { value: SUPPORTED_PROTOCOL_VERSIONS[3u64 - i].clone() })
+        i = i + 1u64
+    }
+    .List { items: items }
+}
+
+pub fn progress_notification(token: std.json.Value, sequence: u64, event: std.json.Value) -> std.json.Value {
+    let message = if ba_protocol.json_obj_get(event.clone(), "keepalive") is .Some(_) {
+        "still running".clone()
+    } else {
+        ba_protocol.json_encode_sorted(event.clone())
+    }
+    let params = std.json.object()
+    params.push("message", .Str { value: message.clone() })
+    params.push("progress", std.json.Value.from_u64(sequence))
+    params.push("progressToken", token.clone())
+    let o = std.json.object()
+    o.push("jsonrpc", .Str { value: JSONRPC_VERSION.clone() })
+    o.push("method", .Str { value: "notifications/progress".clone() })
+    o.push("params", params.finish())
+    o.finish()
+}
+
+pub fn mss_progress_begin() -> u64 needs { ba_supervisor.SupOs } {
+    let b = Vec.with_capacity<u8>(16u64)
+    b.push_u64_le(0u64)
+    b.push_u64_le(0u64)
+    ba_supervisor.sos_ht_put(MSS_PROGRESS_KIND, b)
+}
+
+pub fn mss_progress_end(id: u64) needs { ba_supervisor.SupOs } {
+    let _ = ba_supervisor.sos_ht_del(id)
+}
+
+pub fn mss_progress_emit_state(sink: std.json.Value -> (), token: Option<std.json.Value>, state_id: u64, event: std.json.Value) needs { ba_supervisor.SupOs } {
+    if token is .None {
+        return
+    }
+    let .Some(tok) = token else { return }
+    let is_keepalive = ba_protocol.json_obj_get(event.clone(), "keepalive") is .Some(_)
+    let now = ba_supervisor.sos_mono_ms()
+    let seq_old = 0u64
+    let last_raw = 0u64
+    if ba_supervisor.sos_ht_get(state_id) is .Some(b) {
+        if b.len() >= 16u64 {
+            seq_old = std.bytes.load_u64_le(b, 0u64)
+            last_raw = std.bytes.load_u64_le(b, 8u64)
+        }
+    }
+    if is_keepalive && last_raw != 0u64 {
+        let last = last_raw - 1u64
+        if now >= last && now - last < PROGRESS_EVERY_MS {
+            return
+        }
+    }
+    let seq = seq_old + 1u64
+    let nb = Vec.with_capacity<u8>(16u64)
+    nb.push_u64_le(seq)
+    nb.push_u64_le(now + 1u64)
+    let _ = ba_supervisor.sos_ht_set(state_id, nb)
+    sink(progress_notification(tok, seq, event.clone()))
+}
+
+/// Options for one MCP stdio server process.
+pub struct McpOptions {
+    pub session: Option<str>
+    pub socket: Option<str>
+    pub token: Option<str>
+    pub runtime_dir: Option<str>
+    pub idle_shutdown_secs: Option<u64>
+    pub no_start: bool
+    pub compact: bool
+    pub edit_project: Option<str>
+    pub edit_enabled: bool
+    pub extensions: Option<str>
+    pub strict: bool
+    pub tasks_override: Option<bool>
+    pub output_schema: bool
+}
+
+pub fn McpOptions.default() -> McpOptions {
+    McpOptions {
+        session: .None,
+        socket: .None,
+        token: .None,
+        runtime_dir: .None,
+        idle_shutdown_secs: .None,
+        no_start: false,
+        compact: true,
+        edit_project: .None,
+        edit_enabled: false,
+        extensions: .None,
+        strict: false,
+        tasks_override: .None,
+        output_schema: true,
+    }
+}
+
+pub struct McpServer {
+    pub registry_full: ToolIndex
+    pub tools: ToolIndex
+    pub era: u8
+    pub protocol_version: str
+    pub instructions: str
+    pub guide_md: str
+    pub output_schema: bool
+    pub compact: bool
+    pub edit_project: Option<str>
+    pub tasks_on: bool
+    pub tasks_root: str
+    pub tasks_cfg: ba_protocol.BaConfig
+    pub routing: Option<SessionClientOptions>
+    pub legacy_client: Option<SessionClient>
+    pub sessions_current: str
+    pub sessions_enabled: bool
+    pub parked: Vec<(str, SessionClient)>
+    pub queue_wait_ms: f64
+    pub cancel: Cancellation
+}
+
+pub fn mss_new_server(move legacy_client: SessionClient, opts: McpOptions, routing: SessionClientOptions, tasks_on: bool, tasks_cfg: ba_protocol.BaConfig, guide_md: str, session_name: str, tasks_root_in: str) -> Result<McpServer, str> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, ba_bridge.Bridge } {
+    let registry = ba_spec.SpecRegistry.load_all()
+    let full = match ToolIndex.from_registry(registry) {
+        .Ok(t) => t
+        .Err(e) => { return .Err(e) }
+    }
+    let tools = full.clone()
+    let instr = instructions(guide_md.clone())
+    let edit_opt: Option<str> = if opts.edit_enabled {
+        opts.edit_project
+    } else {
+        .None
+    }
+    let cancel = Cancellation.new()
+    .Ok(McpServer {
+        registry_full: full,
+        tools: tools,
+        era: ERA_UNSELECTED,
+        protocol_version: DEFAULT_PROTOCOL_VERSION.clone(),
+        instructions: instr,
+        guide_md: guide_md.clone(),
+        output_schema: opts.output_schema,
+        compact: opts.compact,
+        edit_project: edit_opt,
+        tasks_on: tasks_on,
+        tasks_root: tasks_root_in.clone(),
+        tasks_cfg: tasks_cfg.clone(),
+        routing: .Some(routing.clone()),
+        legacy_client: .Some(legacy_client),
+        sessions_current: session_name.clone(),
+        sessions_enabled: true,
+        parked: Vec.new<(str, SessionClient)>(),
+        queue_wait_ms: 0.0,
+        cancel: cancel,
+    })
+}
+
+pub fn McpServer.set_output_schema(mut s: McpServer, enabled: bool) {
+    s.output_schema = enabled
+}
+
+pub fn McpServer.set_compact_runtime_dir(s: McpServer, dir: Option<str>) {
+    let _ = s
+    let _ = dir
+}
+
+pub fn McpServer.close(mut s: McpServer) needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge } {
+    let old_client: Option<SessionClient> = match move s.legacy_client { .Some(c) => Option.Some(c), .None => Option.None }
+    s.legacy_client = .None
+    if old_client is .Some(_) {
+        let .Some(c) = old_client else { return }
+        c.close()
+    }
+    let old_parked = s.parked
+    s.parked = Vec.new<(str, SessionClient)>()
+    while old_parked.len() > 0u64 {
+        let pair: (str, SessionClient) = try { old_parked.pop()? } catch { _ => break }
+        let c = pair.1.clone()
+        c.close()
+    }
+}
+
+pub fn McpServer.stateless(s: McpServer) -> bool {
+    s.era == ERA_MODERN
+}
+
+pub fn McpServer.tool_index(s: McpServer) -> ToolIndex {
+    s.tools.clone()
+}
+
+pub fn McpServer.session_is_live(s: McpServer, session: str) -> bool needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } {
+    if s.routing is .None {
+        return false
+    }
+    let .Some(options) = s.routing else { return false }
+    if is_fixed_socket(options.clone()) {
+        return true
+    }
+    let root = ba_supervisor.resolve_runtime_root(options.runtime_dir.clone())
+    ba_supervisor.logical_is_running(root, session.clone())
+}
+
+pub fn McpServer.current_session(s: McpServer) -> str {
+    if s.sessions_enabled {
+        return s.sessions_current.clone()
+    }
+    "<unknown>".clone()
+}
+
+/// Select the wire era on the reader, before any request can be admitted.
+pub fn McpServer.prepare(mut s: McpServer, message: std.json.Value) -> Result<bool, std.json.Value> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } {
+    if !message.is_object() {
+        let modern_like = if s.stateless() {
+            true
+        } else if message is .List { items } {
+            let found = false
+            let i: u64 = 0u64
+            while i < items.len() {
+                if mss_batch_item_modern(items[i].clone()) {
+                    found = true
+                }
+                i = i + 1u64
+            }
+            found
+        } else {
+            false
+        }
+        if modern_like {
+            return .Err(error_response(.Null, ProtocolError.new(INVALID_REQUEST, "Expected a single JSON-RPC request")))
+        }
+        return .Ok(false)
+    }
+    let id_opt = ba_protocol.json_obj_get(message.clone(), "id")
+    if id_opt is .None {
+        return .Ok(s.stateless())
+    }
+    let .Some(id_val) = id_opt else { return .Ok(s.stateless()) }
+    if !valid_request_id(id_val.clone()) {
+        return .Err(error_response(.Null, ProtocolError.new(INVALID_REQUEST, "Expected a string or integer request ID")))
+    }
+    let method = ba_protocol.json_str(message.clone(), "method") ?? "".clone()
+    let params_val = ba_protocol.json_obj_get(message.clone(), "params") ?? .Null
+    let meta_val = ba_protocol.json_obj_get(params_val.clone(), "_meta") ?? .Null
+    let has_version = ba_protocol.json_obj_get(meta_val.clone(), "io.modelcontextprotocol/protocolVersion") is .Some(_)
+    let modern = s.stateless() || method == "server/discover" || has_version
+    let has_jsonrpc = ba_protocol.json_obj_get(message.clone(), "jsonrpc") is .Some(_)
+    let jr_str = ba_protocol.json_str(message.clone(), "jsonrpc") ?? ""
+    if (modern || has_jsonrpc) && jr_str != "2.0" || method.len() == 0u64 {
+        return .Err(error_response(id_val.clone(), ProtocolError.new(INVALID_REQUEST, "Expected jsonrpc: '2.0' and a nonempty method")))
+    }
+    if ba_protocol.json_obj_get(meta_val.clone(), "progressToken") is .Some(tok) {
+        if !valid_request_id(tok.clone()) {
+            return .Err(error_response(id_val.clone(), ProtocolError.invalid_params("Expected a string or integer progressToken")))
+        }
+    }
+    if method == "initialize" {
+        if s.stateless() || has_version {
+            return .Err(error_response(id_val.clone(), ProtocolError.new(INVALID_REQUEST, "initialize is only for legacy MCP")))
+        }
+        return .Ok(false)
+    }
+    if !s.stateless() && !has_version && method != "server/discover" {
+        if s.era == ERA_LEGACY || method == "ping" || method == "tools/list" {
+            return .Ok(false)
+        }
+        return .Err(error_response(id_val.clone(), ProtocolError.invalid_params("Supply protocolVersion and clientCapabilities in _meta on every stateless request, or initialize legacy MCP first")))
+    }
+    if s.era == ERA_LEGACY {
+        return .Err(error_response(id_val.clone(), ProtocolError.new(INVALID_REQUEST, "Already initialized for legacy MCP")))
+    }
+    let version_val = ba_protocol.json_obj_get(meta_val.clone(), "io.modelcontextprotocol/protocolVersion")
+    if version_val is .None {
+        return .Err(error_response(id_val.clone(), ProtocolError.invalid_params("Expected _meta['io.modelcontextprotocol/protocolVersion'] string")))
+    }
+    let .Some(vv) = version_val else { return .Err(error_response(id_val.clone(), ProtocolError.invalid_params("Expected _meta['io.modelcontextprotocol/protocolVersion'] string"))) }
+    if !vv.is_str() {
+        return .Err(error_response(id_val.clone(), ProtocolError.invalid_params("Expected _meta['io.modelcontextprotocol/protocolVersion'] string")))
+    }
+    let version = vv.as_str() ?? "".clone()
+    if version != STATELESS_VERSION {
+        let data = std.json.object()
+        data.push("requested", .Str { value: version.clone() })
+        data.push("supported", supported_versions())
+        return .Err(error_response(id_val.clone(), ProtocolError.new(MODERN_META_ERROR, "Unsupported protocol version").with_data(data.finish())))
+    }
+    let caps_ok = match ba_protocol.json_obj_get(meta_val.clone(), "io.modelcontextprotocol/clientCapabilities") {
+        .Some(cv) => cv.is_object()
+        .None => false
+    }
+    let info_ok = true
+    if ba_protocol.json_obj_get(meta_val.clone(), "io.modelcontextprotocol/clientInfo") is .Some(iv) {
+        let has_name = match ba_protocol.json_obj_get(iv.clone(), "name") {
+            .Some(nv) => nv.is_str()
+            .None => false
+        }
+        let has_ver = match ba_protocol.json_obj_get(iv.clone(), "version") {
+            .Some(nv) => nv.is_str()
+            .None => false
+        }
+        info_ok = has_name && has_ver
+    }
+    if !caps_ok || !info_ok {
+        return .Err(error_response(id_val.clone(), ProtocolError.invalid_params("Expected _meta clientCapabilities object and optional clientInfo with name and version")))
+    }
+    if method == "tools/call" {
+        let name_ok = match ba_protocol.json_str(params_val.clone(), "name") {
+            .Some(n) => n.len() > 0u64 && n.len() <= MAX_TOOL_NAME_LEN
+            .None => false
+        }
+        let args_bad = match ba_protocol.json_obj_get(params_val.clone(), "arguments") {
+            .Some(av) => !av.is_object()
+            .None => false
+        }
+        if !name_ok || args_bad {
+            return .Err(error_response(id_val.clone(), ProtocolError.invalid_params("Expected a tool name and optional arguments object")))
+        }
+    }
+    if s.era == ERA_UNSELECTED {
+        if s.routing is .None {
+            return .Err(error_response(id_val.clone(), ProtocolError.new(INVALID_REQUEST, "Stateless MCP requires a session router")))
+        }
+        let .Some(options) = s.routing else { return .Err(error_response(id_val.clone(), ProtocolError.new(INVALID_REQUEST, "Stateless MCP requires a session router"))) }
+        let strict = !options.autostart || is_fixed_socket(options.clone())
+        let addressed = ToolIndex.addressed(s.registry_full.clone(), strict)
+        s.tools = addressed
+        let guide = if strict { ATTACH_GUIDE.clone() } else { GUIDE.clone() }
+        s.instructions = "${guide}\n\n${s.instructions}"
+        s.era = ERA_MODERN
+        s.protocol_version = STATELESS_VERSION.clone()
+    }
+    .Ok(true)
+}
+
+priv fn mss_batch_item_modern(item: std.json.Value) -> bool {
+    if !item.is_object() {
+        return false
+    }
+    if ba_protocol.json_str(item.clone(), "method") == .Some("server/discover") {
+        return true
+    }
+    let params = ba_protocol.json_obj_get(item.clone(), "params") ?? .Null
+    let meta = ba_protocol.json_obj_get(params, "_meta") ?? .Null
+    ba_protocol.json_obj_get(meta, "io.modelcontextprotocol/protocolVersion") is .Some(_)
+}
+
+pub fn McpServer.handle_message(mut s: McpServer, message: std.json.Value, progress: std.json.Value -> ()) -> Option<std.json.Value> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_bridge.Bridge } {
+    match s.prepare(message.clone()) {
+        .Err(response) => return .Some(response)
+        .Ok(_) => {}
+    }
+    if message is .List { items } {
+        if items.len() == 0u64 {
+            return .Some(error_response(.Null, ProtocolError.new(INVALID_REQUEST, "empty JSON-RPC batch")))
+        }
+        let responses = std.buf.new<std.json.Value>()
+        let i: u64 = 0u64
+        while i < items.len() {
+            let r_opt = mss_handle_single(mut s, items[i].clone(), progress)
+            if r_opt is .Some(r) {
+                std.buf.push(mut responses, r.clone())
+            }
+            i = i + 1u64
+        }
+        if responses.len() == 0u64 {
+            return .None
+        }
+        return .Some(.List { items: responses })
+    }
+    mss_handle_single(mut s, message, progress)
+}
+
+priv fn mss_handle_single(mut s: McpServer, message: std.json.Value, progress: std.json.Value -> ()) -> Option<std.json.Value> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_bridge.Bridge } {
+    if message.is_object() {
+        return mss_handle_object(mut s, message, progress)
+    }
+    .Some(error_response(.Null, ProtocolError.new(INVALID_REQUEST, "JSON-RPC message must be an object")))
+}
+
+priv fn mss_handle_object(mut s: McpServer, object: std.json.Value, progress: std.json.Value -> ()) -> Option<std.json.Value> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_bridge.Bridge } {
+    let id_opt = ba_protocol.json_obj_get(object.clone(), "id")
+    let id_val: Option<std.json.Value> = .None
+    if id_opt is .Some(iv) {
+        if !valid_request_id(iv.clone()) {
+            return .Some(error_response(.Null, ProtocolError.new(INVALID_REQUEST, "JSON-RPC 'id' must be a string or number")))
+        }
+        id_val = .Some(iv.clone())
+    }
+    let error_id = response_id(object.clone())
+    let jr_present = ba_protocol.json_obj_get(object.clone(), "jsonrpc") is .Some(_)
+    let jr_ok = ba_protocol.json_str(object.clone(), "jsonrpc") == .Some("2.0")
+    if jr_present && !jr_ok || (s.stateless() && !jr_present) {
+        return .Some(error_response(error_id, ProtocolError.new(INVALID_REQUEST, "Unsupported JSON-RPC version")))
+    }
+    let method_opt = ba_protocol.json_str(object.clone(), "method")
+    let method = match method_opt {
+        .Some(m) => {
+            if m.len() == 0u64 {
+                return .Some(error_response(error_id, ProtocolError.new(INVALID_REQUEST, "Missing or invalid 'method'")))
+            }
+            m
+        }
+        .None => return .Some(error_response(error_id, ProtocolError.new(INVALID_REQUEST, "Missing or invalid 'method'")))
+    }
+    let params = ba_protocol.json_obj_get(object.clone(), "params") ?? .Null
+    if id_val is .None {
+        return .None
+    }
+    let .Some(id) = id_val else { return .None }
+    match mss_dispatch(mut s, method.clone(), params, progress) {
+        .Ok(result) => .Some(result_response(id, result)),
+        .Err(e) => .Some(error_response(id, e))
+    }
+}
+
+priv fn mss_dispatch(mut s: McpServer, method: str, params: std.json.Value, progress: std.json.Value -> ()) -> Result<std.json.Value, ProtocolError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_bridge.Bridge } {
+    if !s.stateless() {
+        if s.era == ERA_UNSELECTED && !(method == "initialize" || method == "ping" || method == "tools/list") {
+            return .Err(ProtocolError.invalid_params("Initialize legacy MCP first"))
+        }
+        return mss_dispatch_method(mut s, method.clone(), params, progress)
+    }
+    let result = if method == "server/discover" {
+        let info = std.json.object()
+        info.push("name", .Str { value: SERVER_NAME.clone() })
+        info.push("version", .Str { value: server_version() })
+        let meta = std.json.object()
+        meta.push("io.modelcontextprotocol/serverInfo", info.finish())
+        let caps = std.json.object()
+        caps.push("tools", std.json.object().finish())
+        let instructions_val = if s.compact { COMPACT_INSTRUCTIONS.clone() } else { s.instructions.clone() }
+        let o = std.json.object()
+        o.push("_meta", meta.finish())
+        o.push("capabilities", caps.finish())
+        o.push("instructions", .Str { value: instructions_val })
+        o.push("supportedVersions", supported_versions())
+        o.finish()
+    } else if method == "initialize" {
+        return .Err(ProtocolError.new(INVALID_REQUEST, "Already serving stateless MCP"))
+    } else {
+        match mss_dispatch_method(mut s, method.clone(), params, progress) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    }
+    if result.is_object() {
+        ba_protocol.json_obj_set(mut result, "resultType", .Str { value: "complete".clone() })
+        if method == "server/discover" || method == "tools/list" {
+            ba_protocol.json_obj_set(mut result, "cacheScope", .Str { value: "private".clone() })
+            ba_protocol.json_obj_set(mut result, "ttlMs", .Number { value: std.json.Number { text: "0".clone() } })
+        }
+    }
+    .Ok(result)
+}
+
+priv fn mss_dispatch_method(mut s: McpServer, method: str, params: std.json.Value, progress: std.json.Value -> ()) -> Result<std.json.Value, ProtocolError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_bridge.Bridge } {
+    if method == "initialize" {
+        return mss_initialize(mut s, params)
+    }
+    if method == "ping" {
+        return .Ok(std.json.object().finish())
+    }
+    if method == "tools/list" {
+        return mss_list_tools(mut s, params)
+    }
+    if method == "tools/call" {
+        return mss_call_tool(mut s, params, progress)
+    }
+    .Err(ProtocolError.new(METHOD_NOT_FOUND, "Method not found: ${method}"))
+}
+
+priv fn mss_optional_object(params: std.json.Value, label: str) -> Result<std.json.Value, ProtocolError> {
+    if params.is_null() {
+        return .Ok(std.json.object().finish())
+    }
+    if params.is_object() {
+        return .Ok(params.clone())
+    }
+    .Err(ProtocolError.invalid_params("${label} must be an object"))
+}
+
+priv fn mss_initialize(mut s: McpServer, params: std.json.Value) -> Result<std.json.Value, ProtocolError> needs { ba_bridge.Bridge } {
+    let object = mss_optional_object(params, "initialize params")?
+    let pv_opt = ba_protocol.json_obj_get(object.clone(), "protocolVersion")
+    let requested: Option<str> = .None
+    if pv_opt is .Some(pv) {
+        if pv.is_null() {
+            requested = .None
+        } else if pv.is_str() {
+            requested = pv.as_str()
+        } else {
+            return .Err(ProtocolError.invalid_params("'protocolVersion' must be a string"))
+        }
+    }
+    let supported = false
+    if requested is .Some(rv) {
+        let i: u64 = 0u64
+        while i < 4u64 {
+            if SUPPORTED_PROTOCOL_VERSIONS[i] == rv {
+                supported = true
+            }
+            i = i + 1u64
+        }
+    }
+    let version = if supported {
+        match requested { .Some(rv) => rv, .None => DEFAULT_PROTOCOL_VERSION.clone() }
+    } else {
+        DEFAULT_PROTOCOL_VERSION.clone()
+    }
+    s.protocol_version = version.clone()
+    s.era = ERA_LEGACY
+    let tools_caps = std.json.object()
+    tools_caps.push("listChanged", .Bool { value: false })
+    let caps = std.json.object()
+    caps.push("tools", tools_caps.finish())
+    let info = std.json.object()
+    info.push("name", .Str { value: SERVER_NAME.clone() })
+    info.push("version", .Str { value: server_version() })
+    let instr = if s.compact { COMPACT_INSTRUCTIONS.clone() } else { s.instructions.clone() }
+    let o = std.json.object()
+    o.push("capabilities", caps.finish())
+    o.push("instructions", .Str { value: instr })
+    o.push("protocolVersion", .Str { value: version.clone() })
+    o.push("serverInfo", info.finish())
+    .Ok(o.finish())
+}
+
+priv fn mss_list_tools(mut s: McpServer, params: std.json.Value) -> Result<std.json.Value, ProtocolError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, ba_bridge.Bridge } {
+    let object = mss_optional_object(params, "tools/list params")?
+    if ba_protocol.json_obj_get(object.clone(), "cursor") is .Some(cur) {
+        if !cur.is_null() && !cur.is_str() {
+            return .Err(ProtocolError.invalid_params("'cursor' must be a string"))
+        }
+    }
+    let tools = Vec.new<std.json.Value>()
+    if s.compact {
+        for t in definitions() {
+            tools.push(t.clone())
+        }
+    } else {
+        let base = s.tools.definitions_for(s.guide_md.clone())
+        for t in base {
+            tools.push(t.clone())
+        }
+        if !s.stateless() && s.sessions_enabled {
+            tools.push(session_tool_definition())
+        }
+        if s.routing is .Some(_) {
+            tools.push(list_definition(s.stateless()))
+        }
+    }
+    if s.tasks_on {
+        for t in task_tool_definitions() {
+            tools.push(t.clone())
+        }
+    }
+    if s.edit_project is .Some(_) {
+        tools.push(definition())
+    }
+    let arr = std.buf.new<std.json.Value>()
+    for t in tools {
+        if !s.output_schema {
+            let copy = t.clone()
+            if copy.is_object() {
+                ba_protocol.json_obj_remove(mut copy, "outputSchema")
+                std.buf.push(mut arr, copy.clone())
+            } else {
+                std.buf.push(mut arr, t.clone())
+            }
+        } else {
+            std.buf.push(mut arr, t.clone())
+        }
+    }
+    let o = std.json.object()
+    o.push("tools", .List { items: arr })
+    .Ok(o.finish())
+}
+
+priv fn mss_local_definition(s: McpServer, name: str) -> Option<std.json.Value> needs { ba_bridge.Bridge } {
+    if name == TOOL && s.edit_project is .Some(_) {
+        return .Some(edit_describe_definition())
+    }
+    if name == SESSION_TOOL {
+        if s.stateless() || !s.sessions_enabled {
+            return .None
+        }
+    }
+    if name == LIST && s.routing is .None {
+        return .None
+    }
+    if s.tasks_on && task_tools_has(name.clone()) {
+        return task_tool_describe(name)
+    }
+    server_tool_describe(name, s.stateless())
+}
+
+priv fn task_tools_has(name: str) -> bool {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if TASK_TOOLS[i] == name {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn mss_call_tool(mut s: McpServer, params: std.json.Value, progress: std.json.Value -> ()) -> Result<std.json.Value, ProtocolError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_bridge.Bridge } {
+    if !params.is_object() {
+        return .Err(ProtocolError.invalid_params("'params' must be an object with 'name' and optional 'arguments'"))
+    }
+    let name_opt = ba_protocol.json_obj_get(params.clone(), "name")
+    let name = "".clone()
+    if name_opt is .Some(nv) {
+        if nv.is_str() {
+            let ns = nv.as_str() ?? ""
+            if ns.len() == 0u64 {
+                return .Err(ProtocolError.invalid_params("'name' must not be empty"))
+            }
+            name = ns.clone()
+        } else {
+            return .Err(ProtocolError.invalid_params("'name' must be a non-empty string"))
+        }
+    } else {
+        return .Err(ProtocolError.invalid_params("'name' must be a non-empty string"))
+    }
+    if name.len() > MAX_TOOL_NAME_LEN {
+        return .Err(ProtocolError.invalid_params("tool name is longer than ${MAX_TOOL_NAME_LEN} bytes"))
+    }
+    let args_opt = ba_protocol.json_obj_get(params.clone(), "arguments")
+    if args_opt is .Some(av) {
+        if !av.is_object() {
+            return .Err(ProtocolError.invalid_params("Expected arguments object"))
+        }
+    }
+    let local_def = mss_local_definition(s, name.clone())
+    if local_def is .Some(definition) {
+        let schema = ba_protocol.json_obj_get(definition.clone(), "params_schema") ?? std.json.object().finish()
+        ba_protocol.json_obj_set(mut schema, "additionalProperties", .Bool { value: false })
+        if args_opt is .Some(args) {
+            if ba_protocol.json_obj_get(args.clone(), "session") is .Some(_) {
+                let hint = if name == "wait" {
+                    "Use job:\"shot04:<job_id>\" for an event, or job_wait for the result."
+                } else {
+                    "Omit session."
+                }
+                return .Ok(tool_error_result(ClientError.new("VALIDATION_ERROR",
+                    "${name} has no session parameter. ${hint}"), .Some(name.clone())))
+            }
+        }
+        let check_args = match args_opt {
+            .Some(a) => a.clone()
+            .None => std.json.object().finish()
+        }
+        match ba_spec.check(name.clone(), check_args.clone(), schema.clone()) {
+            .Ok(_) => {}
+            .Err(e) => {
+                return .Ok(tool_error_result(ClientError.new("VALIDATION_ERROR", e.message.clone())
+                    .with_hint(e.hint.clone()).with_details(e.details.clone()), .Some(name.clone())))
+            }
+        }
+    }
+    if is_compact_tool(name.clone()) {
+        let rt_opt: Option<str> = match s.routing {
+            .Some(r) => r.runtime_dir.clone()
+            .None => .None
+        }
+        let cur: Option<str> = if s.sessions_enabled { .Some(s.sessions_current.clone()) } else { .None }
+        return .Ok(call(name.clone(), args_opt.clone(), rt_opt, cur))
+    }
+    if name == LIST && s.routing is .Some(_) {
+        let .Some(options) = s.routing else { return .Err(ProtocolError.invalid_params("no routing")) }
+        return .Ok(match list(options.clone()) {
+            .Ok(value) => tool_text(value),
+            .Err(error) => tool_error_result(error, .Some(name.clone()))
+        })
+    }
+    if name == DESCRIBE_TOOL {
+        return .Ok(mss_describe(s, args_opt.clone()))
+    }
+    if name == SESSION_TOOL && !s.stateless() && s.sessions_enabled {
+        return .Ok(mss_use_session(mut s, args_opt.clone()))
+    }
+    if s.tasks_on && task_tools_has(name.clone()) {
+        let token: Option<std.json.Value> = .None
+        if ba_protocol.json_obj_get(params.clone(), "_meta") is .Some(meta) {
+            if ba_protocol.json_obj_get(meta, "progressToken") is .Some(tv) {
+                if valid_request_id(tv.clone()) {
+                    token = .Some(tv.clone())
+                }
+            }
+        }
+        return .Ok(mss_call_task(mut s, name.clone(), args_opt.clone(), token, progress))
+    }
+    if name == TOOL && s.edit_project is .Some(_) {
+        let .Some(project) = s.edit_project else { return .Err(ProtocolError.invalid_params("no edit project")) }
+        let arguments = match args_opt {
+            .Some(a) => a.clone()
+            .None => std.json.object().finish()
+        }
+        return .Ok(edit_call(project.clone(), arguments))
+    }
+    let spec_holder: Option<ba_spec.CommandSpec> = .None
+    let arguments: std.json.Value = .Null
+    if name == EXEC_TOOL {
+        if args_opt is .None {
+            return .Err(ProtocolError.invalid_params("Expected {command, params}"))
+        }
+        let .Some(envelope) = args_opt else { return .Err(ProtocolError.invalid_params("Expected {command, params}")) }
+        if !envelope.is_object() {
+            return .Err(ProtocolError.invalid_params("Expected {command, params}"))
+        }
+        let keys = ba_protocol.json_obj_keys(envelope.clone())
+        let bad_key = false
+        for k in keys {
+            if !(k == "command" || k == "params" || k == "session") {
+                bad_key = true
+            }
+        }
+        if bad_key {
+            return .Err(ProtocolError.invalid_params("Expected command, params and optional session"))
+        }
+        let command_arg = ba_protocol.json_str(envelope.clone(), "command") ?? "".clone()
+        let spec_opt = unlisted_spec(command_arg.clone())
+        if spec_opt is .None {
+            return .Err(ProtocolError.invalid_params("Expected mesh.sculpt_strokes, texture.project, texture.extract, texture.delight, image.stats, image.diff, export.glb, scene.lint, spatial.clearance or spatial.section"))
+        }
+        let .Some(spec0) = spec_opt else { return .Err(ProtocolError.invalid_params("tool")) }
+        let params_obj = ba_protocol.json_obj_get(envelope.clone(), "params")
+        if params_obj is .None {
+            return .Err(ProtocolError.invalid_params("ba_exec requires a params object"))
+        }
+        let .Some(params_v) = params_obj else { return .Err(ProtocolError.invalid_params("ba_exec requires a params object")) }
+        if !params_v.is_object() {
+            return .Err(ProtocolError.invalid_params("ba_exec requires a params object"))
+        }
+        if ba_protocol.json_obj_get(params_v.clone(), "session") is .Some(_) {
+            return .Err(ProtocolError.invalid_params("Pass session beside command and params"))
+        }
+        if !s.stateless() && ba_protocol.json_obj_get(envelope.clone(), "session") is .Some(_) {
+            return .Err(ProtocolError.invalid_params("Legacy ba_exec uses the selected session; omit session"))
+        }
+        let pv2 = params_v.clone()
+        if ba_protocol.json_obj_get(envelope.clone(), "session") is .Some(sess_v) {
+            ba_protocol.json_obj_set(mut pv2, "session", sess_v.clone())
+        }
+        spec_holder = .Some(spec0)
+        arguments = pv2
+    } else {
+        let entry_opt = s.registry_full.resolve(name.clone())
+        if entry_opt is .None {
+            let unknown = mss_unknown_command(s, name.clone())
+            return .Err(ProtocolError.invalid_params("Unknown tool: ${name}")
+                .with_data(error_value(unknown, .None)))
+        }
+        let .Some(entry) = entry_opt else { return .Err(ProtocolError.invalid_params("tool")) }
+        spec_holder = .Some(entry.spec.clone())
+        arguments = match args_opt {
+            .Some(a) => a.clone()
+            .None => std.json.object().finish()
+        }
+    }
+    let .Some(spec) = spec_holder else { return .Err(ProtocolError.invalid_params("tool")) }
+    let command = spec.name.clone()
+    let arguments2 = arguments.clone()
+    if command == "session.open" && s.edit_project is .Some(_) && arguments2.is_object() {
+        if ba_protocol.json_str(arguments2.clone(), "path") is .Some(id) {
+            let bare = id.len() > 0u64 && id != "." && id != ".."
+                && !std.text.contains(id.clone(), "/")
+                && !std.text.contains(id.clone(), "\\")
+                && !std.text.contains(id.clone(), ":")
+            if bare {
+                let .Some(root) = s.edit_project else { return .Err(ProtocolError.invalid_params("no edit")) }
+                ba_protocol.json_obj_set(mut arguments2, "path", .Str { value: std.path.join(root, id.clone()) })
+            }
+        }
+    }
+    let plugin_present = ba_protocol.json_obj_get(arguments2.clone(), "plugin") is .Some(_)
+    let code_present = ba_protocol.json_obj_get(arguments2.clone(), "code") is .Some(_)
+    let path_present = ba_protocol.json_obj_get(arguments2.clone(), "path") is .Some(_)
+    let blood_cli = command == "program.run" && !(plugin_present && !code_present && !path_present)
+    if blood_cli {
+        return .Ok(mss_call_program_run_via_cli(s, spec.clone(), arguments2.clone()))
+    }
+    let blood_base: Option<str> = if command == "program.run" { .Some(mss_blood_preview_base(arguments2.clone())) } else { .None }
+    if s.stateless() {
+        let .Some(options) = s.routing else { return .Err(ProtocolError.invalid_params("Stateless MCP requires a session router")) }
+        let token: Option<std.json.Value> = .None
+        let meta: std.json.Value = .Null
+        if ba_protocol.json_obj_get(params.clone(), "_meta") is .Some(m) {
+            meta = m.clone()
+            if ba_protocol.json_obj_get(m, "progressToken") is .Some(tv) {
+                token = .Some(tv.clone())
+            }
+        }
+        let target = ba_protocol.json_str(arguments2.clone(), "session")
+        let pid = mss_progress_begin()
+        let outcome = mss_call(options.clone(), spec.clone(), arguments2.clone(), meta.clone(), s.cancel, { ev => mss_progress_emit_state(progress, token.clone(), pid, ev) })
+        mss_progress_end(pid)
+        return .Ok(match outcome {
+            .Ok(reply) => {
+                let value = reply.value.clone()
+                if mss_is_phase_command(command.clone()) {
+                    if ba_protocol.json_f64(value.clone(), "queue_wait_ms") is .Some(ms) {
+                        let folded = ((ms * 1000.0 + s.queue_wait_ms * 1000.0) / 1000.0 * 1000.0).round() / 1000.0
+                        ba_protocol.json_obj_set(mut value, "queue_wait_ms", std.json.Value.from_f64(folded))
+                    }
+                }
+                if command == "program.run" {
+                    let base = blood_base ?? ".".clone()
+                    mss_populate_blood_previews(mut value, base.clone())
+                }
+                let tool = modern_result(spec.clone(), value, reply.session.clone())
+                attach_daemon_stale_notice(mut tool, reply.build.clone(), build_commit(), reply.session.clone())
+                tool
+            }
+            .Err(error) => match target {
+                .Some(session) => modern_error(error, command.clone(), session.clone())
+                .None => tool_error_result(error, .Some(command.clone()))
+            }
+        })
+    }
+    let job_id = ba_protocol.json_str(arguments2.clone(), "job_id")
+    let token: Option<std.json.Value> = .None
+    if ba_protocol.json_obj_get(params.clone(), "_meta") is .Some(m) {
+        if ba_protocol.json_obj_get(m, "progressToken") is .Some(tv) {
+            token = .Some(tv.clone())
+        }
+    }
+    let pid = mss_progress_begin()
+    let taken: Option<SessionClient> = match move s.legacy_client { .Some(c) => Option.Some(c), .None => Option.None }
+    s.legacy_client = .None
+    if taken is .None {
+        mss_progress_end(pid)
+        return .Err(ProtocolError.new(INTERNAL_ERROR, "legacy client missing"))
+    }
+    let .Some(client) = taken else {
+        mss_progress_end(pid)
+        return .Err(ProtocolError.new(INTERNAL_ERROR, "legacy client missing"))
+    }
+    let outcome = client.call_streaming(command.clone(), arguments2.clone(), { ev => mss_progress_emit_state(progress, token.clone(), pid, ev) })
+    mss_progress_end(pid)
+    let build = client.daemon_build()
+    s.legacy_client = .Some(client)
+    match outcome {
+        .Ok(result_in) => {
+            let result = result_in.clone()
+            let session = s.current_session()
+            if command == "program.run" {
+                let base = blood_base ?? ".".clone()
+                mss_populate_blood_previews(mut result, base.clone())
+            }
+            let tool = format_tool_result(spec.clone(), result, !s.stateless())
+            attach_daemon_stale_notice(mut tool, build, build_commit(), session)
+            .Ok(tool)
+        }
+        .Err(error) => {
+            let err2 = mss_job_elsewhere(mut s, command.clone(), job_id, error)
+            .Ok(tool_error_result(err2, .Some(command.clone())))
+        }
+    }
+}
+
+priv fn mss_is_phase_command(command: str) -> bool {
+    command == "spatial.clearance" || command == "render.frame" || command == "render.contact_sheet" || command == "render.sequence"
+}
+
+priv fn mss_use_session(mut s: McpServer, arguments: Option<std.json.Value>) -> std.json.Value needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    if !s.sessions_enabled {
+        let unknown = mss_unknown_command(s, SESSION_TOOL.clone())
+        return tool_error_result(unknown, .None)
+    }
+    let selected: Option<str> = .None
+    if arguments is .Some(args) {
+        selected = ba_protocol.json_str(args, "name")
+    }
+    if s.routing is .Some(options) {
+        if is_fixed_socket(options.clone()) {
+            return match fixed_identity(options.clone()) {
+                .Ok(actual) => {
+                    let ok = match selected {
+                        .Some(n) => n == actual
+                        .None => true
+                    }
+                    if ok {
+                        let o = std.json.object()
+                        o.push("session", .Str { value: actual.clone() })
+                        tool_text(o.finish())
+                    } else {
+                        tool_error_result(ClientError.new("INVALID_STATE",
+                            "Fixed socket serves '${actual}', not '${selected ?? ""}'."), .None)
+                    }
+                }
+                .Err(e) => tool_error_result(e, .None)
+            }
+        }
+    }
+    if selected is .None {
+        let o = std.json.object()
+        o.push("session", .Str { value: s.sessions_current.clone() })
+        return tool_text(o.finish())
+    }
+    let .Some(name) = selected else {
+        let o = std.json.object()
+        o.push("session", .Str { value: s.sessions_current.clone() })
+        return tool_text(o.finish())
+    }
+    match check_session_name(name.clone()) {
+        .Ok(_) => {}
+        .Err(e) => return tool_error_result(e, .None)
+    }
+    let previous = s.sessions_current.clone()
+    if name != previous {
+        let .Some(options) = s.routing else {
+            return tool_error_result(ClientError.new("INVALID_STATE", "no session router"), .None)
+        }
+        let next_opt: Option<SessionClient> = .None
+        let old_parked = s.parked
+        s.parked = Vec.new<(str, SessionClient)>()
+        while old_parked.len() > 0u64 {
+            let p: (str, SessionClient) = try { old_parked.pop()? } catch { _ => break }
+            if p.0 == name {
+                next_opt = .Some(p.1)
+            } else {
+                s.parked.push(move p)
+            }
+        }
+        let next_client = match next_opt {
+            .Some(c) => c
+            .None => {
+                let o2 = options.clone()
+                o2.session_id = name.clone()
+                SessionClient.new(o2)
+            }
+        }
+        let old_client_opt: Option<SessionClient> = match move s.legacy_client { .Some(c) => Option.Some(c), .None => Option.None }
+        s.legacy_client = .None
+        if old_client_opt is .Some(_) {
+            let .Some(oc) = old_client_opt else { return tool_error_result(ClientError.new("INVALID_STATE", "no client"), .None) }
+            s.parked.push((previous.clone(), oc))
+        }
+        s.legacy_client = .Some(next_client)
+        s.sessions_current = name.clone()
+    }
+    let o = std.json.object()
+    o.push("previous", .Str { value: previous.clone() })
+    o.push("session", .Str { value: name.clone() })
+    tool_text(o.finish())
+}
+
+priv fn mss_job_elsewhere(mut s: McpServer, command: str, job_id: Option<str>, move error: ClientError) -> ClientError needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_bridge.Bridge } {
+    if job_id is .None || !s.sessions_enabled {
+        return error
+    }
+    let .Some(jid) = job_id else { return error }
+    if error.code != "NOT_FOUND" || !std.text.starts_with(command.clone(), "job.") {
+        return error
+    }
+    let owners = Vec.new<str>()
+    let old_parked = s.parked
+    s.parked = Vec.new<(str, SessionClient)>()
+    while old_parked.len() > 0u64 {
+        let p: (str, SessionClient) = try { old_parked.pop()? } catch { _ => break }
+        let nm = p.0.clone()
+        let client = p.1.clone()
+        if client.is_connected() {
+            let params = std.json.object()
+            params.push("job_id", .Str { value: jid.clone() })
+            match client.call("job.status".clone(), params.finish()) {
+                .Ok(_) => owners.push(nm.clone()),
+                .Err(_) => {}
+            }
+        }
+        s.parked.push(move p)
+    }
+    if owners.len() == 0u64 {
+        return error
+    }
+    owners.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+    let details = match error.details.clone() {
+        .Some(d) => d.clone()
+        .None => std.json.object().finish()
+    }
+    if !details.is_object() {
+        details = std.json.object().finish()
+    }
+    let owners_arr = std.buf.new<std.json.Value>()
+    let joined = "".clone()
+    let first = "".clone()
+    let j: u64 = 0u64
+    while j < owners.len() {
+        if j > 0u64 {
+            joined.push(", ")
+        }
+        joined.push("'${owners[j]}'")
+        if j == 0u64 {
+            first = owners[j].clone()
+        }
+        std.buf.push(mut owners_arr, .Str { value: owners[j].clone() })
+        j = j + 1u64
+    }
+    ba_protocol.json_obj_set(mut details, "session", .Str { value: s.sessions_current.clone() })
+    ba_protocol.json_obj_set(mut details, "sessions", .List { items: owners_arr })
+    let underscored = std.text.replace(command.clone(), ".", "_")
+    ClientError.new(error.code.clone(),
+        "${error.message} in session '${s.sessions_current}'; ${jid} belongs to session ${joined}")
+        .with_hint("Switch with ba_session_use {\"name\": \"${first}\"}, then call ${underscored} again.")
+        .with_details(details)
+}
+
+// --- describe -----------------------------------------------------------------------------
+
+priv fn mss_describe(s: McpServer, arguments: Option<std.json.Value>) -> std.json.Value needs { ba_bridge.Bridge } {
+    if arguments is .Some(args) {
+        if ba_protocol.json_obj_get(args.clone(), "topic") is .Some(topic_v) {
+            let topic = topic_v.as_str() ?? ""
+            for sec in guide_sections(s.guide_md.clone()) {
+                if sec.name == topic {
+                    let o = std.json.object()
+                    o.push("guide", .Str { value: sec.guide.clone() })
+                    o.push("topic", .Str { value: sec.name.clone() })
+                    return tool_text(o.finish())
+                }
+            }
+            let error = ClientError.new("VALIDATION_ERROR", "Unknown guide topic")
+                .with_hint("Choose a topic from ba_describe's input schema.")
+            return tool_error_result(error, .None)
+        }
+    }
+    let command = "".clone()
+    let full = false
+    if arguments is .Some(args2) {
+        if ba_protocol.json_str(args2.clone(), "command") is .Some(c) {
+            command = c.clone()
+        }
+        if ba_protocol.json_bool(args2.clone(), "full") == .Some(true) {
+            full = true
+        }
+    }
+    if s.edit_project is .Some(_) {
+        let stripped = if std.text.starts_with(command.clone(), "ba_") { command[3u64..].clone() } else { command.clone() }
+        if stripped == TOOL {
+            let .Some(project) = s.edit_project else { return tool_error_result(mss_unknown_command(s, command.clone()), .None) }
+            return match describe(project.clone(), full) {
+                .Ok(value) => tool_text(value),
+                .Err(message) => tool_error_result(failure(message.clone()), .Some(TOOL.clone()))
+            }
+        }
+    }
+    let found = mss_describe_lookup(s, command.clone(), full)
+    if found is .Some(v) {
+        return tool_text(v)
+    }
+    if std.text.starts_with(command.clone(), "ba_") {
+        let stripped = command[3u64..].clone()
+        let found2 = mss_describe_lookup(s, stripped.clone(), full)
+        if found2 is .Some(v) {
+            return tool_text(v)
+        }
+    }
+    let unknown = mss_unknown_command(s, command.clone())
+    tool_error_result(unknown, .None)
+}
+
+priv fn mss_describe_lookup(s: McpServer, name: str, full: bool) -> Option<std.json.Value> needs { ba_bridge.Bridge } {
+    let more = "More: ba_describe {\"command\": \"${name}\", \"full\": true}"
+    let unlisted = unlisted_spec(name.clone())
+    if unlisted is .Some(spec0) {
+        let spec = spec0.clone()
+        let ex_new = Vec.new<ba_spec.CommandExample>()
+        for ex in spec.examples.clone() {
+            let p = std.json.object()
+            p.push("command", .Str { value: name.clone() })
+            p.push("params", ex.params.clone())
+            ex_new.push(ba_spec.CommandExample { params: p.finish(), note: ex.note.clone() })
+        }
+        spec.examples = ex_new
+        let inner = spec.params_schema.clone()
+        let cmd_enum_items = std.buf.new<std.json.Value>()
+        std.buf.push(mut cmd_enum_items, .Str { value: name.clone() })
+        let cmd_schema = std.json.object()
+        cmd_schema.push("enum", .List { items: cmd_enum_items })
+        cmd_schema.push("type", .Str { value: "string".clone() })
+        let props = std.json.object()
+        props.push("command", cmd_schema.finish())
+        props.push("params", inner.clone())
+        let req = std.buf.new<std.json.Value>()
+        std.buf.push(mut req, .Str { value: "command".clone() })
+        std.buf.push(mut req, .Str { value: "params".clone() })
+        let env_schema = std.json.object()
+        env_schema.push("additionalProperties", .Bool { value: false })
+        env_schema.push("properties", props.finish())
+        env_schema.push("required", .List { items: req })
+        env_schema.push("type", .Str { value: "object".clone() })
+        spec.params_schema = env_schema.finish()
+        if s.stateless() {
+            address(mut spec, false)
+        }
+        let value = if full {
+            describe_value(spec.clone())
+        } else {
+            ba_spec.short_value(spec.clone(), more.clone())
+        }
+        if value.is_object() {
+            ba_protocol.json_obj_set(mut value, "mcp_name", .Str { value: "ba_exec".clone() })
+            ba_protocol.json_obj_set(mut value, "via_exec", .Bool { value: true })
+            if !full {
+                if ba_protocol.json_str(value.clone(), "signature") is .Some(sig) {
+                    let replaced = std.text.replace(sig.clone(), name.clone(), "ba_exec")
+                    ba_protocol.json_obj_set(mut value, "signature", .Str { value: replaced })
+                }
+            }
+        }
+        return .Some(value)
+    }
+    let resolved = s.tools.resolve(name.clone())
+    if resolved is .Some(entry) {
+        if full {
+            return .Some(describe_value(entry.spec.clone()))
+        }
+        return .Some(ba_spec.short_value(entry.spec.clone(), more.clone()))
+    }
+    let underscored = std.text.replace(name.clone(), ".", "_")
+    let local_def = mss_local_definition(s, underscored.clone())
+    if local_def is .Some(def) {
+        return .Some(def.clone())
+    }
+    let script = ba_spec.SpecRegistry.find_script_function(name.clone())
+    if script is .Some(sf) {
+        if full {
+            return .Some(sf.to_json_value())
+        }
+        return .Some(ba_spec.short_value(sf.clone(), more.clone()))
+    }
+    .None
+}
+
+pub fn mss_unknown_command(s: McpServer, command: str) -> ClientError {
+    let dot_opt = try { std.text.find(command.clone(), ".")? } catch { _ => command.len() }
+    let under_opt = try { std.text.find(command.clone(), "_")? } catch { _ => command.len() }
+    let cut = if dot_opt < under_opt { dot_opt } else { under_opt }
+    let prefix = command[0u64..cut].clone()
+    let suggestions = std.buf.new<std.json.Value>()
+    for entry in s.tools.entries() {
+        if prefix.len() > 0u64 && std.text.starts_with(entry.spec.name.clone(), prefix.clone()) {
+            std.buf.push(mut suggestions, .Str { value: entry.spec.name.clone() })
+        }
+    }
+    let details = std.json.object()
+    details.push("command", .Str { value: command.clone() })
+    details.push("suggestions", .List { items: suggestions })
+    ClientError.new("UNKNOWN_COMMAND", "Unknown command '${command}'")
+        .with_hint("Pass a command or tool name from tools/list, e.g. {\"command\": \"render.frame\"}.")
+        .with_details(details.finish())
+}
+
+// --- tasks --------------------------------------------------------------------------------
+
+priv fn mss_cmd_err(e: ba_protocol.CommandError) -> ClientError {
+    let c = ClientError.new(e.code.as_str(), e.message.clone())
+    c.fix_hint = e.fix_hint.clone()
+    c.details = e.details.clone()
+    c
+}
+
+priv fn mss_call_task(mut s: McpServer, name: str, arguments: Option<std.json.Value>, token: Option<std.json.Value>, progress: std.json.Value -> ()) -> std.json.Value needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_bridge.Bridge } {
+    if !s.tasks_on {
+        let unknown = mss_unknown_command(s, name.clone())
+        return tool_error_result(unknown, .None)
+    }
+    let args = match arguments {
+        .Some(a) => a.clone()
+        .None => std.json.object().finish()
+    }
+    let store = ba_supervisor.TaskStore.new(s.tasks_root.clone())
+    let outcome: Result<std.json.Value, ba_protocol.CommandError> = if name == "task" {
+        store.task(args.clone())
+    } else if name == "put" && ba_protocol.json_obj_get(args.clone(), "recipe") is .Some(_) {
+        let params = std.json.object()
+        params.push("producer", .Bool { value: true })
+        let info_res: Result<std.json.Value, ClientError> = if s.stateless() {
+            if ba_protocol.json_str(args.clone(), "producer") is .None {
+                return tool_error_result(ClientError.new("VALIDATION_ERROR",
+                    "put with recipe requires the producer session id"), .Some(name.clone()))
+            }
+            let .Some(options0) = s.routing else { return tool_error_result(ClientError.new("INVALID_STATE", "no router"), .Some(name.clone())) }
+            let options = options0.clone()
+            options.session_id = ba_protocol.json_str(args.clone(), "producer") ?? "".clone()
+            options.autostart = false
+            logical_call(options, "session.info".clone(), params.finish(), .None)
+        } else {
+            let taken: Option<SessionClient> = match move s.legacy_client { .Some(c) => Option.Some(c), .None => Option.None }
+            s.legacy_client = .None
+            if taken is .None {
+                return tool_error_result(ClientError.new("INVALID_STATE", "no legacy client"), .Some(name.clone()))
+            }
+            let .Some(client) = taken else { return tool_error_result(ClientError.new("INVALID_STATE", "no legacy client"), .Some(name.clone())) }
+            let r = client.call("session.info".clone(), params.finish())
+            s.legacy_client = .Some(client)
+            r
+        }
+        match info_res {
+            .Err(e) => return tool_error_result(e, .Some(name.clone())),
+            .Ok(info) => {
+                if ba_protocol.json_obj_get(args.clone(), "producer") is .Some(expected) {
+                    let want = expected.as_str() ?? ""
+                    let got = ba_protocol.json_str(info.clone(), "session_id") ?? ""
+                    if want != got {
+                        return tool_error_result(ClientError.new("VALIDATION_ERROR",
+                            "Select the producer session before using its recipe"), .Some(name.clone()))
+                    }
+                }
+                match ba_supervisor.Producer.from_info(info.clone()) {
+                    .Err(e) => .Err(e),
+                    .Ok(producer) => store.put(args.clone(), .Some(producer))
+                }
+            }
+        }
+    } else if name == "put" {
+        store.put(args.clone(), .None)
+    } else if name == "wait" {
+        let pid = mss_progress_begin()
+        let cancel = s.cancel
+        let outcome_wait = store.wait_cancellable(args.clone(), { => mss_progress_emit_state(progress, token.clone(), pid, mss_keepalive_value()) }, { => cancel.cancelled() })
+        mss_progress_end(pid)
+        outcome_wait
+    } else {
+        mss_tasks_status(s.tasks_root.clone(), s.tasks_cfg.clone())
+    }
+    match outcome {
+        .Ok(value) => {
+            let text = ba_protocol.json_encode_sorted(value.clone())
+            let content = std.buf.new<std.json.Value>()
+            let block = std.json.object()
+            block.push("text", .Str { value: text.clone() })
+            block.push("type", .Str { value: "text".clone() })
+            std.buf.push(mut content, block.finish())
+            let o = std.json.object()
+            o.push("content", .List { items: content })
+            o.push("isError", .Bool { value: false })
+            o.push("structuredContent", value)
+            o.finish()
+        }
+        .Err(error) => tool_error_result(mss_cmd_err(error), .Some(name.clone()))
+    }
+}
+
+priv fn mss_keepalive_value() -> std.json.Value {
+    let o = std.json.object()
+    o.push("keepalive", .Bool { value: true })
+    o.finish()
+}
+
+priv fn mss_tasks_status(root: str, cfg: ba_protocol.BaConfig) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let store = ba_supervisor.TaskStore.new(root.clone())
+    let base = store.status()?
+    let out = base.clone()
+    let manager = ba_supervisor.SessionManager.new(.Some(root.clone()), cfg.clone())
+    let sessions = manager.list_sessions()
+    let jobs = std.buf.new<std.json.Value>()
+    for s in sessions {
+        if s.work is .Some(work) {
+            let command = ba_protocol.json_str(work.clone(), "command") ?? "?".clone()
+            let text = if ba_protocol.json_str(work.clone(), "job_id") is .Some(job) {
+                let stage = ba_protocol.json_str(work.clone(), "stage") ?? "running".clone()
+                "${s.session_id}:${job} ${command} (${stage})"
+            } else {
+                let ms = ba_protocol.json_u64(work.clone(), "ms") ?? 0u64
+                "${s.session_id} ${command} (${ms / 1000u64} s)"
+            }
+            std.buf.push(mut jobs, .Str { value: text.clone() })
+        }
+    }
+    let snap = ba_supervisor.gs_status_snapshot(cfg.clone(), root.clone())
+    let slot_rows = match ba_protocol.json_obj_get(snap.clone(), "slots") {
+        .Some(v) => v
+        .None => std.json.Value.Null
+    }
+    let slot_strings = std.buf.new<std.json.Value>()
+    if slot_rows is .List { items } {
+        let i: u64 = 0u64
+        while i < items.len() {
+            let row = items[i].clone()
+            let idx = ba_protocol.json_u64(row.clone(), "slot") ?? 0u64
+            let taken = ba_protocol.json_bool(row.clone(), "taken") == .Some(true)
+            if !taken {
+                std.buf.push(mut slot_strings, .Str { value: "slot ${idx}: free".clone() })
+            } else if ba_protocol.json_obj_get(row.clone(), "holder") is .Some(holder_v) {
+                if holder_v.is_object() {
+                    let who = match ba_protocol.json_str(holder_v.clone(), "session") {
+                        .Some(sess) => sess.clone()
+                        .None => "pid ${ba_protocol.json_u64(holder_v.clone(), "pid") ?? 0u64}"
+                    }
+                    let held = ba_protocol.json_u64(holder_v.clone(), "elapsed_s") ?? 0u64
+                    std.buf.push(mut slot_strings, .Str { value: "slot ${idx}: ${who} (held ${held} s)".clone() })
+                } else {
+                    std.buf.push(mut slot_strings, .Str { value: "slot ${idx}: taken".clone() })
+                }
+            } else {
+                std.buf.push(mut slot_strings, .Str { value: "slot ${idx}: taken".clone() })
+            }
+            i = i + 1u64
+        }
+    }
+    let queued = match ba_protocol.json_obj_get(snap.clone(), "queue") {
+        .Some(q) => q.len()
+        .None => 0u64
+    }
+    let gpu = std.json.object()
+    gpu.push("queued", std.json.Value.from_u64(queued))
+    gpu.push("slots", .List { items: slot_strings })
+    ba_protocol.json_obj_set(mut out, "gpu", gpu.finish())
+    ba_protocol.json_obj_set(mut out, "jobs", .List { items: jobs })
+    if cfg.farm {
+        if ba_supervisor.farm_snapshot_read(root.clone(), false) is .Some(farm_v) {
+            ba_protocol.json_obj_set(mut out, "farm", farm_v)
+        }
+    }
+    .Ok(out)
+}
+
+// --- program.run CLI shim -----------------------------------------------------------------
+
+priv fn mss_blood_params(arguments: std.json.Value) -> std.json.Value {
+    if arguments.is_object() {
+        let copy = arguments.clone()
+        ba_protocol.json_obj_remove(mut copy, "session")
+        return copy
+    }
+    std.json.object().finish()
+}
+
+priv fn mss_blood_preview_base(arguments: std.json.Value) -> str needs { std.sys.Fs } {
+    let server_cwd = try { std.sys.Fs.resolve(".")? } catch { _ => ".".clone() }
+    let cwd = server_cwd.clone()
+    if ba_protocol.json_str(arguments.clone(), "cwd") is .Some(raw) {
+        if raw.len() > 0u64 {
+            if std.path.is_abs_in(std.path.host_flavor(), raw.clone()) {
+                cwd = raw.clone()
+            } else {
+                cwd = std.path.join(server_cwd.clone(), raw.clone())
+            }
+        }
+    }
+    let base = cwd.clone()
+    if ba_protocol.json_str(arguments.clone(), "root") is .Some(root_raw) {
+        if root_raw.len() > 0u64 {
+            if std.path.is_abs_in(std.path.host_flavor(), root_raw.clone()) {
+                base = root_raw.clone()
+            } else {
+                base = std.path.join(cwd.clone(), root_raw.clone())
+            }
+        }
+    }
+    base
+}
+
+priv fn mss_resolve_preview_path(raw: str, base: str) -> str needs { std.sys.Env } {
+    if std.text.starts_with(raw.clone(), "//") {
+        return raw.clone()
+    }
+    let expanded = ba_protocol.expand_home(raw.clone())
+    if std.path.is_abs_in(std.path.host_flavor(), expanded.clone()) {
+        return expanded.clone()
+    }
+    std.path.join(base.clone(), expanded.clone())
+}
+
+pub fn mss_populate_blood_previews(mut value: std.json.Value, base: str) needs { std.sys.Env } {
+    if !value.is_object() {
+        return
+    }
+    let paths = Vec.new<str>()
+    if ba_protocol.json_obj_get(value.clone(), "previews") is .Some(pv) {
+        if pv is .List { items } {
+            let i: u64 = 0u64
+            while i < items.len() {
+                if items[i].is_str() {
+                    let raw = items[i].as_str() ?? ""
+                    let resolved = mss_resolve_preview_path(raw.clone(), base.clone())
+                    let present = false
+                    for p in paths.clone() {
+                        if p == resolved {
+                            present = true
+                        }
+                    }
+                    if !present {
+                        paths.push(resolved.clone())
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    let candidates = Vec.new<str>()
+    if ba_protocol.json_obj_get(value.clone(), "artifacts") is .Some(artifacts) {
+        if ba_protocol.json_obj_get(artifacts.clone(), "render") is .Some(render) {
+            if ba_protocol.json_str(render, "path") is .Some(p) {
+                candidates.push(p.clone())
+            }
+        }
+        if ba_protocol.json_obj_get(artifacts.clone(), "contact_sheet") is .Some(cs) {
+            if ba_protocol.json_str(cs, "path") is .Some(p) {
+                candidates.push(p.clone())
+            }
+        }
+        if ba_protocol.json_obj_get(artifacts.clone(), "sequence") is .Some(seq) {
+            if ba_protocol.json_obj_get(seq, "files") is .Some(files) {
+                if files is .List { items } {
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        if items[i].is_str() {
+                            candidates.push(items[i].as_str() ?? "")
+                        }
+                        i = i + 1u64
+                    }
+                }
+            }
+        }
+    }
+    for raw in candidates {
+        let resolved = mss_resolve_preview_path(raw.clone(), base.clone())
+        let present = false
+        for p in paths.clone() {
+            if p == resolved {
+                present = true
+            }
+        }
+        if !present {
+            paths.push(resolved.clone())
+        }
+    }
+    if paths.len() > 0u64 {
+        let arr = std.buf.new<std.json.Value>()
+        for p in paths {
+            std.buf.push(mut arr, .Str { value: p.clone() })
+        }
+        ba_protocol.json_obj_set(mut value, "previews", .List { items: arr })
+    }
+}
+
+priv fn mss_num_field(v: std.json.Value, key: str) -> Option<f64> {
+    ba_protocol.json_f64(v.clone(), key)
+}
+
+priv fn mss_normalize_blood_result(raw: std.json.Value) -> std.json.Value {
+    let out = if raw.is_object() {
+        raw.clone()
+    } else {
+        let o = std.json.object()
+        o.push("ok", .Bool { value: true })
+        o.push("result", raw.clone())
+        o.finish()
+    }
+    if !out.is_object() {
+        return out
+    }
+    let top = out.clone()
+    let blood = ba_protocol.json_obj_get(top.clone(), "blood") ?? .Null
+    let elapsed = ba_protocol.json_obj_get(top.clone(), "elapsed_ms") ?? .Null
+    let dlopen: Option<f64> = ba_protocol.json_f64(top.clone(), "dlopen_exec_ms")
+    if dlopen is .None { dlopen = mss_num_field(blood.clone(), "dlopen_exec_ms") }
+    if dlopen is .None { dlopen = mss_num_field(elapsed.clone(), "script") }
+    let syncv: Option<f64> = ba_protocol.json_f64(top.clone(), "sync_ms")
+    if syncv is .None { syncv = mss_num_field(blood.clone(), "sync_ms") }
+    if syncv is .None { syncv = mss_num_field(elapsed.clone(), "sync") }
+    let flush: Option<f64> = ba_protocol.json_f64(top.clone(), "flush_ms")
+    if flush is .None { flush = syncv }
+    let render: Option<f64> = ba_protocol.json_f64(top.clone(), "render_ms")
+    if render is .None { render = mss_num_field(elapsed.clone(), "render") }
+    let worker_render: Option<f64> = ba_protocol.json_f64(top.clone(), "worker_render_ms")
+    let compile: Option<f64> = ba_protocol.json_f64(top.clone(), "compile_ms")
+    if compile is .None { compile = mss_num_field(blood.clone(), "compile_ms") }
+    if compile is .None { compile = mss_num_field(elapsed.clone(), "compile") }
+    let cache_hit: Option<bool> = ba_protocol.json_bool(top.clone(), "cache_hit")
+    if cache_hit is .None { cache_hit = ba_protocol.json_bool(blood.clone(), "cache_hit") }
+    let worker_pid: Option<std.json.Value> = ba_protocol.json_obj_get(top.clone(), "worker_pid")
+    if worker_pid is .None { worker_pid = ba_protocol.json_obj_get(blood.clone(), "worker_pid") }
+    let backend: Option<str> = ba_protocol.json_str(top.clone(), "backend")
+    if backend is .None { backend = ba_protocol.json_str(blood.clone(), "backend") }
+    let ok = true
+    if ba_protocol.json_bool(top.clone(), "ok") is .Some(bv) {
+        ok = bv
+    }
+    ba_protocol.json_obj_set(mut out, "ok", .Bool { value: ok })
+    if backend is .Some(b) {
+        ba_protocol.json_obj_set(mut out, "backend", .Str { value: b.clone() })
+    }
+    if dlopen is .Some(v) { ba_protocol.json_obj_set(mut out, "dlopen_exec_ms", .Number { value: std.json.Number { text: "${v}" } }) }
+    if syncv is .Some(v) { ba_protocol.json_obj_set(mut out, "sync_ms", .Number { value: std.json.Number { text: "${v}" } }) }
+    if flush is .Some(v) { ba_protocol.json_obj_set(mut out, "flush_ms", .Number { value: std.json.Number { text: "${v}" } }) }
+    if render is .Some(v) { ba_protocol.json_obj_set(mut out, "render_ms", .Number { value: std.json.Number { text: "${v}" } }) }
+    if worker_render is .Some(v) { ba_protocol.json_obj_set(mut out, "worker_render_ms", .Number { value: std.json.Number { text: "${v}" } }) }
+    if worker_pid is .Some(v) { ba_protocol.json_obj_set(mut out, "worker_pid", v.clone()) }
+    if compile is .Some(v) { ba_protocol.json_obj_set(mut out, "compile_ms", .Number { value: std.json.Number { text: "${v}" } }) }
+    if cache_hit is .Some(v) { ba_protocol.json_obj_set(mut out, "cache_hit", .Bool { value: v }) }
+    if ba_protocol.json_obj_get(out.clone(), "artifacts") is .None {
+        ba_protocol.json_obj_set(mut out, "artifacts", std.json.object().finish())
+    } else {
+        if ba_protocol.json_obj_get(out.clone(), "artifacts") is .Some(a) {
+            if !a.is_object() {
+                ba_protocol.json_obj_set(mut out, "artifacts", std.json.object().finish())
+            }
+        }
+    }
+    out
+}
+
+priv fn mss_blood_cli_error(out: CliOutput) -> ClientError {
+    let raw = std.text.trim(out.stderr.clone()).clone()
+    if raw.len() == 0u64 {
+        raw = std.text.trim(out.stdout.clone()).clone()
+    }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw.clone())?) } catch { _ => .None }
+    if parsed is .Some(value) {
+        if ba_protocol.json_obj_get(value.clone(), "error") is .Some(error) {
+            let code = ba_protocol.json_str(error.clone(), "code") ?? "EXEC_ERROR".clone()
+            let msg = ba_protocol.json_str(error.clone(), "message") ?? raw.clone()
+            let client = ClientError.new(code.clone(), msg.clone())
+            if ba_protocol.json_str(error.clone(), "fix_hint") is .Some(hint) {
+                client = client.with_hint(hint.clone())
+            }
+            if ba_protocol.json_obj_get(error.clone(), "details") is .Some(details) {
+                client = client.with_details(details.clone())
+            }
+            return client
+        }
+    }
+    let message = if raw.len() == 0u64 {
+        "ba run --blood exited with status ${out.exit}".clone()
+    } else {
+        raw.clone()
+    }
+    ClientError.new("EXEC_ERROR", message)
+}
+
+priv fn mss_prog_error(stateless: bool, spec_name: str, session_arg: Option<str>, error: ClientError) -> std.json.Value {
+    if stateless {
+        modern_error(error, spec_name.clone(), session_arg ?? "".clone())
+    } else {
+        tool_error_result(error, .Some(spec_name.clone()))
+    }
+}
+
+priv fn mss_dims(obj: Option<std.json.Value>) -> Option<str> {
+    if obj is .None {
+        return Option.None
+    }
+    let .Some(o) = obj else { return Option.None }
+    let w = ba_protocol.json_u64(o.clone(), "width")
+    let h = ba_protocol.json_u64(o.clone(), "height")
+    if w is .Some(wv) && h is .Some(hv) {
+        .Some("${wv}x${hv}")
+    } else {
+        .None
+    }
+}
+
+priv fn mss_call_program_run_via_cli(s: McpServer, spec: ba_spec.CommandSpec, arguments: std.json.Value) -> std.json.Value needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_bridge.Bridge } {
+    let stateless = s.stateless()
+    let session_arg = ba_protocol.json_str(arguments.clone(), "session")
+    let session = "".clone()
+    if stateless {
+        if session_arg is .None || ba_protocol.json_str(arguments.clone(), "session") == .Some("") {
+            let error = ClientError.new("VALIDATION_ERROR",
+                "program_run needs session. Pass the id from session_open/session_reset or call session_list.")
+                .with_hint("Call session_list to reconnect. Use session_open or session_reset only to start over.")
+            return modern_error(error, spec.name.clone(), "");
+        }
+        session = session_arg ?? "".clone()
+    } else {
+        match session_arg {
+            .Some(sv) => {
+                if sv.len() > 0u64 {
+                    session = sv.clone()
+                }
+            }
+            .None => {}
+        }
+        if session.len() == 0u64 && s.sessions_enabled {
+            session = s.sessions_current.clone()
+        }
+    }
+    if session.len() > 0u64 {
+        if check_session_name(session.clone()) is .Err(error) {
+            return if stateless {
+                modern_error(error, spec.name.clone(), session_arg ?? "")
+            } else {
+                tool_error_result(error, .Some(spec.name.clone()))
+            }
+        }
+    }
+    let params = mss_blood_params(arguments.clone())
+    let has_code = ba_protocol.json_obj_get(params.clone(), "code") is .Some(_)
+    let has_path = ba_protocol.json_obj_get(params.clone(), "path") is .Some(_)
+    let has_plugin = ba_protocol.json_obj_get(params.clone(), "plugin") is .Some(_)
+    if has_code && has_path {
+        return mss_prog_error(stateless, spec.name.clone(), session_arg.clone(), ClientError.new("VALIDATION_ERROR", "program.run accepts either code or path, not both.")
+            .with_hint("Pass code (source) or path (a .blood file), not both."))
+    }
+    if has_plugin && (has_code || has_path) {
+        return mss_prog_error(stateless, spec.name.clone(), session_arg.clone(), ClientError.new("VALIDATION_ERROR", "program.run accepts plugin or code/path, not both.")
+            .with_hint("Supply either plugin (pre-compiled cache path) or code/path (compiled by MCP)."))
+    }
+    if !has_code && !has_path && !has_plugin {
+        return mss_prog_error(stateless, spec.name.clone(), session_arg.clone(), ClientError.new("VALIDATION_ERROR", "program.run requires one of code, path or plugin.")
+            .with_hint("Pass Blood source in code, a .blood file in path, or a pre-compiled cache path in plugin."))
+    }
+    match ba_spec.check(spec.name.clone(), params.clone(), spec.params_schema.clone()) {
+        .Ok(_) => {}
+        .Err(invalid) => {
+            let error = ClientError.new("VALIDATION_ERROR", invalid.message.clone())
+                .with_hint(invalid.hint.clone()).with_details(invalid.details.clone())
+            return mss_prog_error(stateless, spec.name.clone(), session_arg.clone(), error)
+        }
+    }
+    let code = ba_protocol.json_str(params.clone(), "code")
+    let path = ba_protocol.json_str(params.clone(), "path")
+    let cli = Vec.new<str>()
+    if s.routing is .Some(r) {
+        if r.runtime_dir is .Some(rt) {
+            cli.push("--runtime-dir".clone())
+            cli.push(rt.clone())
+        }
+    }
+    if session.len() > 0u64 {
+        cli.push("--session".clone())
+        cli.push(session.clone())
+    }
+    cli.push("run".clone())
+    cli.push("--blood".clone())
+    if path is .Some(p) {
+        cli.push(p.clone())
+    } else {
+        cli.push("-".clone())
+    }
+    if ba_protocol.json_obj_get(params.clone(), "inputs") is .Some(inputs) {
+        if inputs is .List { items } {
+            let i: u64 = 0u64
+            while i < items.len() {
+                if items[i].is_str() {
+                    cli.push("--in".clone())
+                    cli.push(items[i].as_str() ?? "")
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    if ba_protocol.json_str(params.clone(), "root") is .Some(root) {
+        if root.len() > 0u64 {
+            cli.push("--root".clone())
+            cli.push(root.clone())
+        }
+    }
+    let post: Option<std.json.Value> = ba_protocol.json_obj_get(params.clone(), "post_render")
+    let post_views: Option<std.json.Value> = match post {
+        .Some(p) => ba_protocol.json_obj_get(p.clone(), "views")
+        .None => .None
+    }
+    let post_still: Option<std.json.Value> = match post {
+        .Some(p) => ba_protocol.json_obj_get(p.clone(), "still")
+        .None => .None
+    }
+    let post_seq: Option<std.json.Value> = match post {
+        .Some(p) => ba_protocol.json_obj_get(p.clone(), "sequence")
+        .None => .None
+    }
+    let render_opt: Option<str> = .None
+    if ba_protocol.json_str(params.clone(), "render") is .Some(rv) {
+        if rv.len() > 0u64 { render_opt = .Some(rv.clone()) }
+    }
+    if render_opt is .None {
+        if post_views is .Some(v) {
+            if ba_protocol.json_str(v, "path") is .Some(p) { render_opt = .Some(p.clone()) }
+        }
+    }
+    if render_opt is .None {
+        if post_still is .Some(st) {
+            if ba_protocol.json_str(st, "path") is .Some(p) { render_opt = .Some(p.clone()) }
+        }
+    }
+    if render_opt is .Some(render) {
+        cli.push("--render".clone())
+        cli.push(render.clone())
+    }
+    let views_opt: Option<str> = .None
+    if ba_protocol.json_str(params.clone(), "views") is .Some(vv) {
+        if vv.len() > 0u64 { views_opt = .Some(vv.clone()) }
+    }
+    if views_opt is .None {
+        if post_views is .Some(v) {
+            if ba_protocol.json_str(v, "preset") is .Some(p) { views_opt = .Some(p.clone()) }
+        }
+    }
+    if views_opt is .Some(views) {
+        cli.push("--views".clone())
+        cli.push(views.clone())
+    }
+    let size_opt: Option<str> = .None
+    if ba_protocol.json_str(params.clone(), "size") is .Some(sz) {
+        if sz.len() > 0u64 { size_opt = .Some(sz.clone()) }
+    }
+    if size_opt is .None { size_opt = mss_dims(post_views.clone()) }
+    if size_opt is .None { size_opt = mss_dims(post_still.clone()) }
+    if size_opt is .Some(sz) {
+        cli.push("--size".clone())
+        cli.push(sz.clone())
+    }
+    let spp: Option<u64> = ba_protocol.json_u64(params.clone(), "spp")
+    if spp is .None {
+        if post_views is .Some(v) { spp = ba_protocol.json_u64(v, "samples") }
+    }
+    if spp is .None {
+        if post_still is .Some(st) { spp = ba_protocol.json_u64(st, "samples") }
+    }
+    if spp is .Some(n) {
+        cli.push("--spp".clone())
+        cli.push("${n}".clone())
+    }
+    let device_opt: Option<str> = .None
+    if ba_protocol.json_str(params.clone(), "device") is .Some(dv) {
+        if dv.len() > 0u64 { device_opt = .Some(dv.clone()) }
+    }
+    if device_opt is .None {
+        if post is .Some(p) {
+            if ba_protocol.json_str(p, "device") is .Some(d) { device_opt = .Some(d.clone()) }
+        }
+    }
+    if device_opt is .Some(dev) {
+        cli.push("--device".clone())
+        cli.push(dev.clone())
+    }
+    if ba_protocol.json_bool(params.clone(), "denoise") == .Some(false) {
+        cli.push("--no-denoise".clone())
+    }
+    if ba_protocol.json_bool(params.clone(), "include_qa") == .Some(false) {
+        cli.push("--no-qa".clone())
+    }
+    if post_seq is .Some(seq) {
+        if ba_protocol.json_str(seq.clone(), "out_dir") is .Some(out_dir) {
+            if out_dir.len() > 0u64 {
+                cli.push("--out-dir".clone())
+                cli.push(out_dir.clone())
+            }
+        }
+        if ba_protocol.json_u64(seq.clone(), "frames") is .Some(frames) {
+            cli.push("--frames".clone())
+            cli.push("${frames}".clone())
+        }
+        let w = ba_protocol.json_u64(seq.clone(), "width")
+        let h = ba_protocol.json_u64(seq.clone(), "height")
+        if w is .Some(wv) && h is .Some(hv) {
+            cli.push("--frame-size".clone())
+            cli.push("${wv}x${hv}".clone())
+        }
+        if ba_protocol.json_u64(seq.clone(), "samples") is .Some(samples) {
+            cli.push("--frame-spp".clone())
+            cli.push("${samples}".clone())
+        }
+    }
+    let exec_cwd: Option<str> = .None
+    if ba_protocol.json_str(params.clone(), "cwd") is .Some(cv) {
+        if cv.len() > 0u64 { exec_cwd = .Some(cv.clone()) }
+    }
+    if exec_cwd is .None {
+        if ba_protocol.json_str(params.clone(), "root") is .Some(rv) {
+            if rv.len() > 0u64 { exec_cwd = .Some(rv.clone()) }
+        }
+    }
+    let base = mss_blood_preview_base(params.clone())
+    let out_res = default_exec(cli, code.clone(), exec_cwd.clone())
+    let out = match out_res {
+        .Ok(o) => o
+        .Err(error) => return mss_prog_error(stateless, spec.name.clone(), session_arg.clone(), ClientError.new("EXEC_ERROR", error))
+    }
+    if out.exit != 0i32 {
+        return mss_prog_error(stateless, spec.name.clone(), session_arg.clone(), mss_blood_cli_error(out))
+    }
+    let stdout = std.text.trim(out.stdout.clone()).clone()
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(stdout.clone())?) } catch { _ => .None }
+    let value = match parsed {
+        .Some(v) => mss_normalize_blood_result(v),
+        .None => {
+            let message = if stdout.len() == 0u64 {
+                "ba run --blood produced no JSON output".clone()
+            } else {
+                let clipped = if stdout.len() > 512u64 { stdout[0u64..512u64].clone() } else { stdout.clone() }
+                "ba run --blood produced invalid JSON output: ${clipped}"
+            }
+            return mss_prog_error(stateless, spec.name.clone(), session_arg.clone(), ClientError.new("EXEC_ERROR", message))
+        }
+    }
+    mss_populate_blood_previews(mut value, base.clone())
+    if stateless {
+        modern_result(spec.clone(), value, session.clone())
+    } else {
+        format_tool_result(spec.clone(), value, !stateless)
+    }
+}

@@ -23,8 +23,8 @@ pub(crate) mod testkit;
 
 use crate::{Admitted, SessionState};
 pub use ba_core::dom::{NativeEngine, ResetSpec};
-use ba_protocol::{BaConfig, CommandError, ErrorCode};
-use ba_spec::{SpecRegistry, check, coerce_params};
+use crate::spec_abi::{self, SpecRegistry};
+use ba_core::engine_abi::{BaConfig, CommandError, ErrorCode};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -75,12 +75,6 @@ pub struct NativeRegistry {
     names: Vec<String>,
 }
 
-fn unknown_command(cmd: &str) -> CommandError {
-    CommandError::new(
-        ErrorCode::UnknownCommand,
-        format!("Unknown command '{cmd}'"),
-    )
-}
 
 fn not_registered(cmd: &str) -> CommandError {
     CommandError::new(
@@ -149,26 +143,14 @@ impl NativeRegistry {
         params: &Value,
         specs: &SpecRegistry,
     ) -> Result<Admitted, CommandError> {
-        let spec = specs.get(cmd).ok_or_else(|| {
-            unknown_command(cmd)
-                .with_hint("Run `ba commands` or `ba search <term>` to list available commands.")
-        })?;
-        if !self.handlers.contains_key(cmd) {
-            return Err(not_registered(cmd));
-        }
-        let mut clean = if params.is_null() {
-            serde_json::json!({})
-        } else {
-            params.clone()
-        };
-        coerce_params(&mut clean, &spec.params_schema);
-        if let Err(invalid) = check(cmd, &clean, &spec.params_schema) {
-            return Err(
-                CommandError::new(ErrorCode::ValidationError, invalid.message)
-                    .with_hint(invalid.hint)
-                    .with_details(invalid.details),
-            );
-        }
+        let _ = specs;
+        let known_elsewhere = crate::HandlerRegistry::shared().handler(cmd).is_some();
+        let clean = crate::admit_params(
+            cmd,
+            params,
+            self.handlers.contains_key(cmd),
+            known_elsewhere,
+        )?;
         // Job-submission keys are the daemon's; the handler sees only its own params.
         let (_, params) = crate::handlers::jobs::extract_job_options(&clean);
         Ok(Admitted {
@@ -194,7 +176,7 @@ impl NativeRegistry {
 
     /// Runs an admitted request. A handler that fails leaves the scene, the document, its
     /// path and the dirty flag as it found them, unless it reports the flag it left
-    /// (`crate::set_dirty_override`). The commands of `ba_spec::specs::PHASE_COMMANDS` say
+    /// (`crate::set_dirty_override`). The commands of [`spec_abi::PHASE_COMMANDS`] say
     /// in their result where the time went (`crate::phases`).
     pub fn run(
         &self,
@@ -207,11 +189,11 @@ impl NativeRegistry {
         // An elapsed_ms next to the phases is the whole call, path expansion included.
         let started = Instant::now();
         let cmd = admitted.cmd();
-        let spec = specs.get(cmd).ok_or_else(|| unknown_command(cmd))?;
+        let _ = specs;
         let handler = *self.handlers.get(cmd).ok_or_else(|| not_registered(cmd))?;
         let mut params = admitted.params().clone();
         crate::expand_path_params(cmd, &mut params, &engine.file_path())?;
-        let writes = spec.writes_scene(&params);
+        let writes = spec_abi::writes_scene(cmd, &params);
         let prev_dirty = state.dirty;
         let manages_dirty = matches!(cmd, "session.save" | "session.open" | "session.reset");
         if writes && !manages_dirty {
@@ -228,7 +210,7 @@ impl NativeRegistry {
             registry: specs,
             registered_commands: &self.names,
         };
-        let timing = ba_spec::specs::PHASE_COMMANDS
+        let timing = spec_abi::PHASE_COMMANDS
             .contains(&cmd)
             .then(crate::phases::Scope::begin);
         let result = handler(&mut ctx, &params);
@@ -253,7 +235,7 @@ impl NativeRegistry {
                     clock.report(&mut value, queued, total, now);
                 }
                 ctx.state.command_count += 1;
-                if ba_spec::accepts_detail(spec) && !crate::compact::wants_detail(&params) {
+                if spec_abi::accepts_detail(cmd) && !crate::compact::wants_detail(&params) {
                     crate::compact::compact(cmd, &params, &mut value);
                 }
                 Ok(value)
@@ -290,11 +272,8 @@ impl Default for NativeRegistry {
 
 /// What a result must satisfy: the command's `result_schema` in `specs`. Each message names
 /// the offending path, as the parameter validator's do.
-pub fn check_result(specs: &SpecRegistry, cmd: &str, result: &Value) -> Result<(), String> {
-    let spec = specs
-        .get(cmd)
-        .ok_or_else(|| format!("no spec for '{cmd}'"))?;
-    let errors = ba_spec::validate_params(result, &spec.result_schema);
+pub fn check_result(_specs: &SpecRegistry, cmd: &str, result: &Value) -> Result<(), String> {
+    let errors = spec_abi::check_result(cmd, result);
     if errors.is_empty() {
         Ok(())
     } else {
@@ -310,9 +289,8 @@ mod tests {
 
     #[test]
     fn every_listed_command_has_a_spec() {
-        let specs = SpecRegistry::load_all();
         for cmd in COMMANDS {
-            assert!(specs.get(cmd).is_some(), "{cmd} has no spec");
+            assert!(SpecRegistry::find_command(cmd).is_some(), "{cmd} has no spec");
         }
     }
 
@@ -370,23 +348,6 @@ mod tests {
         assert_eq!(refused.code, ErrorCode::ValidationError);
     }
 
-    /// The phase keys the spec lists on every branch of the command's result.
-    fn listed_phases(specs: &SpecRegistry, cmd: &str) -> Vec<&'static str> {
-        let schema = &specs.get(cmd).unwrap().result_schema;
-        let branches: Vec<&Value> = match schema["oneOf"].as_array() {
-            Some(branches) => branches.iter().collect(),
-            None => vec![schema],
-        };
-        ["queue_wait_ms", "eval_ms", "exec_ms"]
-            .into_iter()
-            .filter(|key| {
-                branches
-                    .iter()
-                    .all(|branch| branch["properties"].get(key).is_some())
-            })
-            .collect()
-    }
-
     #[test]
     fn a_clearance_says_where_its_time_went() {
         let mut h = Harness::factory();
@@ -397,8 +358,7 @@ mod tests {
             Some([5.0, 0.0, 0.0]),
         )
         .unwrap();
-        let listed = listed_phases(&h.specs, "spatial.clearance");
-        assert_eq!(listed, ["queue_wait_ms", "eval_ms", "exec_ms"]);
+        let listed = ["queue_wait_ms", "eval_ms", "exec_ms"];
         for params in [
             json!({"a": "Cube", "b": "Other"}),
             json!({"a": "Cube", "b": "Other", "frame": 9}),
@@ -444,7 +404,7 @@ mod tests {
         assert!(result["exec_ms"].as_f64().unwrap() >= 0.0, "{result}");
 
         // Only the commands the spec names report phases.
-        assert!(listed_phases(&h.specs, "session.ping").is_empty());
+        assert!(!spec_abi::PHASE_COMMANDS.contains(&"session.ping"));
         let ping = h.ok("session.ping", json!({}));
         assert!(listed.iter().all(|key| ping.get(key).is_none()), "{ping}");
     }

@@ -11,8 +11,8 @@
 //! from verified commits. The local lane renders through the farm primitive, whose frame
 //! callback keeps frame timing and cancellation but never publishes a 1-of-1 partial slice.
 
-use ba_protocol::farm::{Device, FarmClient, Outcome, Product, Recipe, RenderLane, RunSpec};
-use ba_protocol::{CommandError, ErrorCode};
+use crate::farm_abi::{Device, FarmClient, Outcome, Product, Recipe, RenderLane, RunSpec};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -116,7 +116,7 @@ pub fn skip_home() -> bool {
 /// The activation bit is the first check, before even accessing the
 /// thread-local client, cloning the session name or preparing a scene.
 #[inline]
-pub fn active(config: &ba_protocol::BaConfig, session: &str) -> bool {
+pub fn active(config: &ba_core::engine_abi::BaConfig, session: &str) -> bool {
     config.farm && available(session)
 }
 
@@ -163,9 +163,9 @@ pub fn run_as_waiter(
 pub fn run_remote_program(
     session: &str,
     worker: Option<&str>,
-    spec: &ba_protocol::farm::remote_run::RemoteRunSpec,
+    spec: &crate::farm_abi::remote_run::RemoteRunSpec,
     bundle_path: &std::path::Path,
-) -> Result<ba_protocol::farm::remote_run::RemoteRunResult, CommandError> {
+) -> Result<crate::farm_abi::remote_run::RemoteRunResult, CommandError> {
     let Some(client) = client() else {
         return Err(CommandError::new(
             ErrorCode::InvalidState,
@@ -179,7 +179,7 @@ pub fn run_remote_program(
 /// Dispatch a render run against an already-pinned remote CAS manifest.
 pub fn run_pinned(
     spec: &RunSpec,
-    pin: &ba_protocol::farm::remote_run::RemoteScenePin,
+    pin: &crate::farm_abi::remote_run::RemoteScenePin,
     lane: &mut dyn RenderLane,
     waiter: Option<[u8; 16]>,
 ) -> Result<Outcome, CommandError> {
@@ -202,7 +202,7 @@ pub fn run_pinned(
 /// Explicitly stream a pinned remote scene back to Home (`--pull-scene`).
 pub fn pull_remote_scene(
     session: &str,
-    pin: &ba_protocol::farm::remote_run::RemoteScenePin,
+    pin: &crate::farm_abi::remote_run::RemoteScenePin,
     dest_path: &std::path::Path,
 ) -> Result<(u64, [u8; 32]), CommandError> {
     let Some(client) = client() else {

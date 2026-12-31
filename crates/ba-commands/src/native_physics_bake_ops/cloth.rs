@@ -14,7 +14,7 @@ pub(crate) mod sim;
 use super::{NativeContext, bake::PhysicsRequest, scene, state};
 use ba_cloth_gpu::{Fabric, PRESETS, Point, Settings, Solver, Topology};
 use ba_core::dom::NativeEngine;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use colliders::Colliders;
 use glam::Vec3;
 use serde_json::{Value, json};

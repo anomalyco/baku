@@ -40,7 +40,7 @@ use ba_fluid_gpu::sequence::{Binding, Layer, MANIFEST, Output, Sequence, Sidecar
 use ba_fluid_gpu::session::FluidSession;
 use ba_fluid_gpu::transform::DomainTransform;
 use ba_fluid_gpu::{FluidError, LiquidRecipe, MAX_GRID_RES, MIN_GRID_RES};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -380,7 +380,7 @@ fn settle<T>(
 fn expand_path(raw: &str, blend_file: &str) -> Result<String, CommandError> {
     let mut path = raw.to_string();
     if (path == "~" || path.starts_with("~/") || (cfg!(windows) && path.starts_with("~\\")))
-        && let Some(text) = ba_protocol::platform::expand_home(&path).to_str()
+        && let Some(text) = ba_core::engine_abi::platform::expand_home(&path).to_str()
     {
         path = text.to_string();
     }

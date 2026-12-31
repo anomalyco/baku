@@ -1,0 +1,831 @@
+namespace ba_remote_edit
+
+// Broker-owned edit capabilities. No scene actor, JSON bridge or peer paths.
+// Content is resolved at registration; a changed head invalidates the entire
+// index. An in-flight read owns one immutable revision for its lifetime.
+
+pub const REGISTRY_MAX_ROOTS: u64 = 64u64
+pub const REGISTRY_CACHE_BUDGET: u64 = 268435456u64
+pub const REGISTRY_DECODE_LIMIT: u64 = 4u64
+pub const REGISTRY_OUTPUT_LIMIT: u64 = 1u64
+pub const REGISTRY_POSTER_BUDGET: u64 = 196608u64
+pub const REGISTRY_POSTER_CAP: u64 = 16384u64
+
+pub struct Cut {
+    pub stamp_ns: i64,
+    pub head: str,
+    pub discovery: Discovery,
+    pub same_rev_update: bool,
+    pub generation: u64,
+    pub files: Map<str, str>,
+    pub view: EditView,
+    pub timeline: Timeline,
+    pub poster: Vec<u8>,
+}
+
+pub struct Binding {
+    pub dir: str,
+    pub cut: Cut,
+    pub dirty: bool,
+    pub builds: Builds,
+}
+
+pub struct AddSource {
+    pub available_start: i32,
+    pub available_end: i32,
+    pub source_json: str,
+}
+
+pub fn token_reply(token: str) -> EditReply {
+    EditReply.Error { code: token.clone(), message: token.clone(), fix_hint: "".clone() }
+}
+
+pub fn encode_token_reply(id: u32, token: str) -> Result<Vec<u8>, str> {
+    encode_edit_reply(id, token_reply(token))
+}
+
+pub fn Binding.stamp(project: Binding) -> i64 needs { std.sys.Fs } fails { RemoteEditError } {
+    stamp_of(project.dir.clone())?
+}
+
+pub fn Binding.head(project: Binding) -> str needs { ba_bridge.Bridge } fails { RemoteEditError } {
+    head_hash(project.dir.clone())?
+}
+
+pub fn Binding.load(
+    dir: str,
+    project_id: str,
+    builds: Builds,
+    stamp_ns: i64,
+    previous: Option<Cut>,
+) -> Cut needs { std.sys.Fs, ba_bridge.Bridge }  fails { RemoteEditError } {
+    let info = project_open_inspect(dir.clone())?
+    let head = head_hash(dir.clone())?
+    let timeline = parse_timeline(info.inspect.clone(), info.name.clone(), info.revision)
+    if info.fps_num > 0u32 && info.fps_den > 0u32 && json_get(info.inspect.clone(), "rate") is .None {
+        timeline.rate_num = info.fps_num
+        timeline.rate_den = info.fps_den
+    }
+    if info.width > 0u32 && info.height > 0u32 && json_get(info.inspect.clone(), "canvas") is .None {
+        timeline.canvas_w = info.width
+        timeline.canvas_h = info.height
+    }
+    let index = build_index(dir.clone(), timeline.clone())?
+    let clips = Vec.new<EditClip>()
+    let clip_list = timeline.clips.clone()
+    for c in clip_list {
+        let ramp = Vec.new<EditKnot>()
+        for pair in c.ramp {
+            ramp.push(EditKnot { record: pair[0], source: pair[1] })
+        }
+        clips.push(EditClip {
+            id: c.id.clone(),
+            shot: c.shot.clone(),
+            start: c.at[0],
+            end: c.at[1],
+            source_in: c.source_in,
+            ramp: ramp,
+        })
+    }
+    let label = match file_name_label(dir.clone()) {
+        .Some(v) => v,
+        .None => fail edit_error("missing label"),
+    }
+    let stems = stems(dir.clone(), timeline.clone())?
+    let view = EditView {
+        revision: timeline.revision,
+        label: label,
+        timeline: timeline.name.clone(),
+        editable: false,
+        fps_num: timeline.rate_num,
+        fps_den: timeline.rate_den,
+        total_frames: timeline_end(timeline.clone()),
+        width: timeline.canvas_w,
+        height: timeline.canvas_h,
+        clips: clips,
+        shots: index.shots.clone(),
+        stems: stems,
+        job: builds.status(),
+    }
+    // Prove the full view fits the wire budget before publishing the card.
+    match encode_edit_reply(0u32, EditReply.Snapshot { has_view: true, view: view.clone() }) {
+        .Ok(_) => {},
+        .Err(e) => fail edit_error(e),
+    }
+    let poster = Vec.new<u8>()
+    if view.clips.len() > 0u64 {
+        let c0 = view.clips[0u64].clone()
+        match timeline.shots.get_cloned(c0.shot.clone()) {
+            .Some(shot) => {
+                match shot.takes.get_cloned(shot.pick.clone()) {
+                    .Some(take) => {
+                        let key = frame_key(c0.shot.clone(), shot.pick.clone(), c0.source_in)
+                        match index.files.get_cloned(key) {
+                            .Some(path) => {
+                                let input_opt: Option<Vec<u8>> = try {
+                                    Option<Vec<u8>>.Some(read_scoped(dir.clone(), path, 67108864u64)?)
+                                } catch {
+                                    _ => Option<Vec<u8>>.None
+                                }
+                                match input_opt {
+                                    .Some(input) => {
+                                        let frame_opt: Option<FrameData> = try {
+                                            Option<FrameData>.Some(transcode_still(input.view_of(), 192u32, 108u32, 2u8)?)
+                                        } catch {
+                                            _ => Option<FrameData>.None
+                                        }
+                                        match frame_opt {
+                                            .Some(frame) => {
+                                                if frame.data.len() <= REGISTRY_POSTER_CAP {
+                                                    poster = frame.data
+                                                }
+                                            },
+                                            .None => {},
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    let same_rev_update = false
+    let generation: u64 = 0u64
+    match previous.clone() {
+        .Some(old) => {
+            same_rev_update = old.view.revision == view.revision
+                && (old.same_rev_update || old.head != head || !discovery_equal(old.discovery.clone(), index.discovery.clone()))
+            generation = old.generation + 1u64
+        },
+        .None => {},
+    }
+    let _ = project_id
+    (Cut {
+        stamp_ns: stamp_ns,
+        head: head,
+        discovery: index.discovery,
+        same_rev_update: same_rev_update,
+        generation: generation,
+        files: index.files,
+        view: view,
+        timeline: timeline,
+        poster: poster,
+    })
+}
+
+pub fn Binding.refresh(mut b: Binding, project_id: str, metadata: bool) needs { std.sys.Fs, ba_bridge.Bridge } fails { RemoteEditError } {
+    let stamp = stamp_of(b.dir.clone())?
+    let need = b.dirty || stamp != b.cut.stamp_ns
+    if !need && metadata {
+        let head = head_hash(b.dir.clone())?
+        if head != b.cut.head || discovery_changed(b.cut.discovery.clone(), b.dir.clone()) {
+            need = true
+        }
+    }
+    if need {
+        let cut = Binding.load(b.dir.clone(), project_id, b.builds.clone(), stamp, Option<Cut>.Some(b.cut.clone()))?
+        b.cut = cut
+        b.dirty = false
+    }
+    ()
+}
+
+pub fn Binding.source(b: Binding, shot: str, from: str) -> AddSource needs { std.sys.Fs, ba_bridge.Bridge }  fails { RemoteEditError } {
+    let cut = b.cut.clone()
+    // Re-inspect is represented by the immutable current timeline captured by load.
+    match cut.timeline.shots.get_cloned(shot.clone()) {
+        .Some(rec) => {
+            match rec.takes.get_cloned(from.clone()) {
+                .Some(take) => {
+                    let src_text = std.json.Value.encode(take.source_json.clone())
+                    return (AddSource {
+                        available_start: take.avail_start,
+                        available_end: take.avail_end,
+                        source_json: src_text,
+                    })
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let target: Option<EditTake> = Option<EditTake>.None
+    for sel in cut.view.shots {
+        if sel.id == shot {
+            for t in sel.takes {
+                if t.id == from && !t.registered {
+                    target = Option<EditTake>.Some(t.clone())
+                    break
+                }
+            }
+        }
+    }
+    let take = match target {
+        .Some(t) => t,
+        .None => fail edit_error("unknown source take"),
+    }
+    let diff = take.end.to_i64() - take.start.to_i64()
+    if take.ranges.len() != 1u64 || diff > 512i64 {
+        fail edit_error("expected contiguous take")
+    }
+    let images_json = ""
+    let n = take.start
+    let first = true
+    while n < take.end {
+        let key = frame_key(shot.clone(), from.clone(), n)
+        let path = match cut.files.get_cloned(key) {
+            .Some(p) => p,
+            .None => fail edit_error("missing frame"),
+        }
+        if !std.text.ends_with(path.clone(), ".png") {
+            fail edit_error("expected PNG")
+        }
+        if !first {
+            images_json.push(",")
+        }
+        first = false
+        images_json.push(json_quote(path.clone()))
+        n = n + 1i32
+    }
+    let source_text = "{\"kind\":\"png\",\"images\":[${images_json}]}"
+    (AddSource {
+        available_start: take.start,
+        available_end: take.end,
+        source_json: source_text,
+    })
+}
+
+pub struct Registry {
+    pub projects: std.BTreeMap<str, Binding>,
+    pub host: str,
+    pub read_only: bool,
+    pub cache: Cache,
+    pub decode_in_use: u64,
+    pub output_in_use: u64,
+}
+
+pub fn Registry.open(roots: Vec<str>, read_only: bool, host: str) -> Registry needs { std.sys.Fs, ba_bridge.Bridge } fails { RemoteEditError } {
+    if roots.len() > REGISTRY_MAX_ROOTS {
+        fail edit_error("too many projects")
+    }
+    let projects = std.BTreeMap.new<str, Binding>()
+    for root in roots {
+        let dir = try { std.sys.Fs.resolve(root)? } catch { _ => fail edit_error("cannot open project") }
+        let id = project_id(host.clone(), dir.clone())
+        let stamp = stamp_of(dir.clone())?
+        let builds = Builds.new()
+        let cut = Binding.load(dir.clone(), id.clone(), builds.clone(), stamp, Option<Cut>.None)?
+        if projects.contains(id.clone()) {
+            fail edit_error("duplicate project")
+        }
+        projects.insert(id, Binding { dir: dir, cut: cut, dirty: false, builds: builds })
+    }
+    Registry {
+        projects: projects,
+        host: host.clone(),
+        read_only: read_only,
+        cache: Cache.new(REGISTRY_CACHE_BUDGET),
+        decode_in_use: 0u64,
+        output_in_use: 0u64,
+    }
+}
+
+pub fn Registry.session(reg: Registry) -> std.BTreeMap<str, Slots> {
+    let out = std.BTreeMap.new<str, Slots>()
+    let keys = reg.projects.keys_cloned()
+    for k in keys {
+        out.insert(k.clone(), Slots.new())
+    }
+    out
+}
+
+pub fn Registry.slots_current(mut clients: ClientSlots, frame: [u8]) -> u8 fails { RemoteEditError } {
+    let call = match parse_bku1_request(frame) {
+        .Ok(c) => c,
+        .Err(s) => fail edit_error(s),
+    }
+    if call.op == OP_EDIT_FRAME && !call.prefetch {
+        let idx_opt = ClientSlots.touch(mut clients, call.project_id.clone(), call.client_id)
+        match idx_opt {
+            .Some(idx) => {
+                if ClientSlots.current(clients.clone(), idx, call.slot, call.generation) {
+                    return 1u8
+                }
+                return 0u8
+            },
+            .None => return 0u8,
+        }
+    }
+    2u8
+}
+
+pub fn Registry.handle(
+    mut reg: Registry,
+    mut clients: ClientSlots,
+    control: bool,
+    allowed: bool,
+    frame: [u8],
+) -> Vec<u8> needs { std.sys.Fs, ba_bridge.Bridge } fails { RemoteEditError } {
+    let call = match parse_bku1_request(frame) {
+        .Ok(c) => c,
+        .Err(s) => fail edit_error(s),
+    }
+    let id = call.id
+    if !allowed {
+        return match encode_token_reply(id, "PermissionDenied") {
+            .Ok(out) => out,
+            .Err(e) => fail edit_error("encoding BKU1 response failed: ${e}"),
+        }
+    }
+    let editable = control && !reg.read_only
+    if call.requires_control() && !editable {
+        return match encode_token_reply(id, "ReadOnly") {
+            .Ok(out) => out,
+            .Err(e) => fail edit_error("encoding BKU1 response failed: ${e}"),
+        }
+    }
+    match call.edit_project() {
+        .Some(pid) => {
+            if !reg.projects.contains(pid) {
+                return match encode_token_reply(id, "UnknownProject") {
+                    .Ok(out) => out,
+                    .Err(e) => fail edit_error("encoding BKU1 response failed: ${e}"),
+                }
+            }
+        },
+        .None => {},
+    }
+    let client_idx: Option<u64> = Option<u64>.None
+    if call.op == OP_EDIT_FRAME && !call.prefetch {
+        match ClientSlots.touch(mut clients, call.project_id.clone(), call.client_id) {
+            .Some(idx) => {
+                client_idx = Option<u64>.Some(idx)
+                if !ClientSlots.accept(mut clients, idx, call.slot, call.generation) {
+                    return match encode_token_reply(id, "Superseded") {
+                        .Ok(out) => out,
+                        .Err(e) => fail edit_error("encoding BKU1 response failed: ${e}"),
+                    }
+                }
+            },
+            .None => fail edit_error("remote edit client limit reached"),
+        }
+    }
+    if !allowed {
+        return match encode_token_reply(id, "PermissionDenied") {
+            .Ok(out) => out,
+            .Err(e) => fail edit_error("encoding BKU1 response failed: ${e}"),
+        }
+    }
+    let reply_opt: Option<EditReply> = try {
+        Option<EditReply>.Some(dispatch(mut reg, call.clone(), mut clients, client_idx, editable, allowed)?)
+    } catch {
+        e => Option<EditReply>.Some(token_reply(error_token(e.message))),
+    }
+    let reply = match reply_opt { .Some(r) => r, .None => token_reply("EditUnavailable") }
+    match encode_edit_reply(id, reply) {
+        .Ok(out) => out,
+        .Err(e) => fail edit_error("encoding BKU1 response failed: ${e}"),
+    }
+}
+
+priv fn frame_valid(allowed: bool, call: EditCall, clients: ClientSlots, idx: Option<u64>) -> u8 {
+    if !allowed {
+        return 0u8
+    }
+    if call.prefetch {
+        return 1u8
+    }
+    match idx {
+        .Some(i) => if ClientSlots.current(clients, i, call.slot, call.generation) { 1u8 } else { 2u8 },
+        .None => 2u8,
+    }
+}
+
+priv fn op_json(call: EditCall) -> str  fails { RemoteEditError } {
+    if call.edit_op_tag == 0u8 {
+        return ("{\"take.pick\":{\"shot\":${json_quote(call.op_shot)},\"take\":${json_quote(call.op_take)}}}")
+    }
+    if call.edit_op_tag == 1u8 || call.edit_op_tag == 2u8 {
+        let flag = if call.edit_op_tag == 1u8 { "true" } else { "false" }
+        return ("{\"retake\":{\"shot\":${json_quote(call.op_shot)},\"flagged\":${flag}}}")
+    }
+    ("")
+}
+
+priv fn dispatch(
+    mut reg: Registry,
+    call: EditCall,
+    mut clients: ClientSlots,
+    client_idx: Option<u64>,
+    editable: bool,
+    allowed: bool,
+) -> EditReply needs { std.sys.Fs, ba_bridge.Bridge }  fails { RemoteEditError } {
+    if call.op == OP_EDIT_LIST_PROJECTS {
+        let projects = Vec.new<EditCard>()
+        let left: u64 = REGISTRY_POSTER_BUDGET
+        let keys = reg.projects.keys_cloned()
+        for pid0 in keys {
+            let pid = pid0.clone()
+            let b0_opt = reg.projects.get_cloned(pid.clone())
+            let b = match b0_opt { .Some(v) => v, .None => continue }
+            let b2 = b.clone()
+            b2.refresh(pid.clone(), true)?
+            reg.projects.insert(pid.clone(), b2.clone())
+            let cut = b2.cut.clone()
+            let v = cut.view.clone()
+            let poster = Vec.new<u8>()
+            if cut.poster.len() <= left {
+                left = left - cut.poster.len()
+                poster = cut.poster.clone()
+            }
+            let upgraded = v.shots.count({ s => s.takes.len() > 1u64 })
+            let stamp_secs = if cut.stamp_ns < 0i64 { 0u64 } else { (cut.stamp_ns / 1000000000i64).to_u64() }
+            projects.push(EditCard {
+                project_id: pid.clone(),
+                display_name: v.label,
+                host_label: reg.host.clone(),
+                revision: v.revision,
+                fps_num: v.fps_num,
+                fps_den: v.fps_den,
+                total_frames: v.total_frames,
+                shot_count: v.shots.len().to_u32(),
+                upgraded_count: upgraded.to_u32(),
+                editable: editable,
+                last_modified_unix: stamp_secs,
+                poster: poster,
+            })
+        }
+        return (EditReply.ListProjects { projects: projects })
+    }
+    let pid_opt = call.edit_project()
+    let pid = match pid_opt {
+        .Some(p) => p,
+        .None => return (token_reply("PermissionDenied")),
+    }
+    let b0_opt = reg.projects.get_cloned(pid.clone())
+    let b0 = match b0_opt {
+        .Some(v) => v,
+        .None => return (token_reply("UnknownProject")),
+    }
+    if call.op == OP_EDIT_SNAPSHOT {
+        let b = b0.clone()
+        b.refresh(pid.clone(), true)?
+        let builds = b.builds.clone()
+        let job = if builds.status().state == 1u8 { Builds.poll(mut builds)? } else { builds.status() }
+        let b2 = b.clone()
+        b2.builds = builds
+        reg.projects.insert(pid.clone(), b2.clone())
+        let cut = b2.cut.clone()
+        let v = cut.view.clone()
+        v.editable = editable
+        v.job = job
+        let show = cut.same_rev_update || call.since_rev != Option<u64>.Some(v.revision)
+        return (EditReply.Snapshot { has_view: show, view: v })
+    }
+    if call.op == OP_EDIT_APPLY {
+        let b = b0.clone()
+        b.refresh(pid.clone(), true)?
+        reg.projects.insert(pid.clone(), b.clone())
+        let req_bytes = edit_apply_request_bytes(call.clone())?
+        let req_hash = blake3_hex(req_bytes.view_of())
+        let op_text = if call.edit_op_tag == 3u8 {
+            let src = Binding.source(b.clone(), call.op_shot.clone(), call.op_from_take.clone())?
+            let media = "{\"available\":[${src.available_start},${src.available_end}],\"source\":${src.source_json},\"events\":[]}"
+            "{\"take.add\":{\"shot\":${json_quote(call.op_shot)},\"take\":${json_quote(call.op_take)},\"media\":${media}}}"
+        } else {
+            op_json(call.clone())?
+        }
+        if !allowed {
+            return (token_reply("PermissionDenied"))
+        }
+        let arr = ""
+        let idx: u64 = 0u64
+        while idx < req_bytes.len() {
+            if idx > 0u64 {
+                arr.push(",")
+            }
+            arr.push("${req_bytes[idx]}")
+            idx = idx + 1u64
+        }
+        let req_json = "{\"base_revision\":${call.expected_rev},\"request_id\":${json_quote(call.client_op_id)},\"request_hash_hex\":${json_quote(req_hash)},\"action\":\"apply\",\"params\":{\"ops\":[${op_text}],\"op\":${op_text}},\"request\":[${arr}]}"
+        let payload = Vec.new<u8>()
+        push_lp_text(mut payload, b.dir.clone())
+        push_lp_text(mut payload, req_json)
+        let out = engine_media(2u8, payload)?
+        let parsed: Option<std.json.Value> = try {
+            Option<std.json.Value>.Some(std.json.Value.parse_bytes(out)?)
+        } catch {
+            _ => Option<std.json.Value>.None
+        }
+        let root = match parsed {
+            .Some(v) => v,
+            .None => fail edit_error("invalid project apply response"),
+        }
+        let new_rev = match json_get_u64(root.clone(), "revision") {
+            .Some(v) => v,
+            .None => match json_get_u64(root, "new_rev") { .Some(v) => v, .None => fail edit_error("invalid project apply response") },
+        }
+        let b2 = b.clone()
+        b2.dirty = true
+        reg.projects.insert(pid.clone(), b2)
+        let resp_op = EditOpRec {
+            tag: call.edit_op_tag,
+            shot: call.op_shot.clone(),
+            take: call.op_take.clone(),
+            from_take: call.op_from_take.clone(),
+        }
+        return (EditReply.Apply { new_rev: new_rev, op: resp_op })
+    }
+    if call.op == OP_EDIT_BUILD {
+        let b = b0.clone()
+        b.refresh(pid.clone(), true)?
+        if b.cut.view.revision != call.expected_rev {
+            reg.projects.insert(pid.clone(), b)
+            return (token_reply("RevisionConflict"))
+        }
+        let builds = b.builds.clone()
+        let job = Builds.start(mut builds, b.dir.clone(), b.cut.timeline.clone(), call.expected_rev, allowed)?
+        let b2 = b.clone()
+        b2.builds = builds
+        reg.projects.insert(pid.clone(), b2)
+        return (EditReply.Build { job: job })
+    }
+    if call.op == OP_EDIT_BUILD_STATUS {
+        let b = b0.clone()
+        b.refresh(pid.clone(), true)?
+        let builds = b.builds.clone()
+        let job = if builds.status().state == 1u8 {
+            Builds.poll(mut builds)?
+        } else {
+            builds.status()
+        }
+        let b2 = b.clone()
+        b2.builds = builds
+        reg.projects.insert(pid.clone(), b2)
+        return (EditReply.BuildStatus { job: job })
+    }
+    if call.op == OP_EDIT_FRAME {
+        let valid0 = frame_valid(allowed, call.clone(), clients.clone(), client_idx)
+        if valid0 == 0u8 {
+            return (token_reply("PermissionDenied"))
+        }
+        if valid0 == 2u8 {
+            return (token_reply("Superseded"))
+        }
+        let b = b0.clone()
+        b.refresh(pid.clone(), false)?
+        reg.projects.insert(pid.clone(), b.clone())
+        let cut = b.cut.clone()
+        let key_frame = frame_key(call.shot.clone(), call.take.clone(), call.source_frame)
+        let path = match cut.files.get_cloned(key_frame) {
+            .Some(p) => p,
+            .None => return (token_reply("FrameUnavailable")),
+        }
+        let key = Key {
+            project_id: call.project_id.clone(),
+            revision: cut.generation,
+            path: path.clone(),
+            width: call.max_width,
+            height: call.max_height,
+            format: call.format,
+        }
+        let loose = loose_path(path.clone())
+        let sealed_hit = if loose {
+            Option<(u32, u32, Vec<u8>)>.None
+        } else {
+            Cache.get(mut reg.cache, key.clone())
+        }
+        let frame_w: u32 = 0u32
+        let frame_h: u32 = 0u32
+        let frame_data = Vec.new<u8>()
+        let got = match sealed_hit {
+            .Some(tuple) => {
+                frame_w = tuple.0
+                frame_h = tuple.1
+                frame_data = tuple.2
+                true
+            },
+            .None => false,
+        }
+        if !got {
+            let acquired = false
+            if call.prefetch {
+                if reg.output_in_use < REGISTRY_OUTPUT_LIMIT {
+                    reg.output_in_use = reg.output_in_use + 1u64
+                    acquired = true
+                }
+            } else {
+                if reg.decode_in_use < REGISTRY_DECODE_LIMIT {
+                    reg.decode_in_use = reg.decode_in_use + 1u64
+                    acquired = true
+                }
+            }
+            if !acquired {
+                if !call.prefetch {
+                    match client_idx {
+                        .Some(idx) => ClientSlots.retry(mut clients, idx, call.slot, call.generation),
+                        .None => {},
+                    }
+                }
+                return (token_reply("Busy"))
+            }
+            let src_opt: Option<Vec<u8>> = try {
+                Option<Vec<u8>>.Some(read_scoped(b.dir.clone(), path.clone(), 67108864u64)?)
+            } catch {
+                _ => Option<Vec<u8>>.None
+            }
+            let src = match src_opt {
+                .Some(v) => v,
+                .None => {
+                    if call.prefetch { reg.output_in_use = reg.output_in_use - 1u64 } else { reg.decode_in_use = reg.decode_in_use - 1u64 }
+                    fail edit_error("EditUnavailable")
+                },
+            }
+            let v1 = frame_valid(allowed, call.clone(), clients.clone(), client_idx)
+            if v1 != 1u8 {
+                if call.prefetch { reg.output_in_use = reg.output_in_use - 1u64 } else { reg.decode_in_use = reg.decode_in_use - 1u64 }
+                return (token_reply(if v1 == 0u8 { "PermissionDenied" } else { "Superseded" }))
+            }
+            let digest = if loose_path(path.clone()) {
+                Option<[u8; 32]>.Some(std.hash.blake3(src.view_of()))
+            } else {
+                Option<[u8; 32]>.None
+            }
+            let hit = Cache.get_verified(mut reg.cache, key.clone(), digest)
+            match hit {
+                .Some(tuple) => {
+                    frame_w = tuple.0
+                    frame_h = tuple.1
+                    frame_data = tuple.2
+                },
+                .None => {
+                    let trans_opt: Option<FrameData> = try {
+                        Option<FrameData>.Some(transcode_still(src.view_of(), call.max_width, call.max_height, call.format)?)
+                    } catch {
+                        _ => Option<FrameData>.None
+                    }
+                    let frame = match trans_opt {
+                        .Some(f) => f,
+                        .None => {
+                            if call.prefetch { reg.output_in_use = reg.output_in_use - 1u64 } else { reg.decode_in_use = reg.decode_in_use - 1u64 }
+                            fail edit_error("EditUnavailable")
+                        },
+                    }
+                    let v2 = frame_valid(allowed, call.clone(), clients.clone(), client_idx)
+                    if v2 != 1u8 {
+                        if call.prefetch { reg.output_in_use = reg.output_in_use - 1u64 } else { reg.decode_in_use = reg.decode_in_use - 1u64 }
+                        return (token_reply(if v2 == 0u8 { "PermissionDenied" } else { "Superseded" }))
+                    }
+                    frame_w = frame.width
+                    frame_h = frame.height
+                    frame_data = frame.data.clone()
+                    Cache.insert_verified(mut reg.cache, key, (frame.width, frame.height, frame.data), digest)
+                },
+            }
+            if call.prefetch { reg.output_in_use = reg.output_in_use - 1u64 } else { reg.decode_in_use = reg.decode_in_use - 1u64 }
+        }
+        let v3 = frame_valid(allowed, call.clone(), clients.clone(), client_idx)
+        if v3 != 1u8 {
+            return (token_reply(if v3 == 0u8 { "PermissionDenied" } else { "Superseded" }))
+        }
+        return (EditReply.Frame {
+            width: frame_w,
+            height: frame_h,
+            format: call.format,
+            source_frame: call.source_frame,
+            slot: call.slot,
+            generation: call.generation,
+            data: frame_data,
+        })
+    }
+    (token_reply("PermissionDenied"))
+}
+
+// ---- handle table for watch.blood / bridge subops ----
+
+pub struct EditHub {
+    pub registries: Map<u64, Registry>,
+    pub slots: Map<u64, ClientSlots>,
+    pub next_registry: u64,
+    pub next_slots: u64,
+}
+
+pub fn EditHub.new() -> EditHub {
+    EditHub {
+        registries: Map.new<u64, Registry>(),
+        slots: Map.new<u64, ClientSlots>(),
+        next_registry: 1u64,
+        next_slots: 1u64,
+    }
+}
+
+pub fn EditHub.open(mut h: EditHub, roots: Vec<str>, read_only: bool, host: str) -> u64 needs { std.sys.Fs, ba_bridge.Bridge } fails { RemoteEditError } {
+    let registry = Registry.open(roots, read_only, host)?
+    let handle = h.next_registry
+    h.next_registry = handle + 1u64
+    if handle == 0u64 {
+        h.registries.insert(1u64, registry)
+        return 1u64
+    }
+    h.registries.insert(handle, registry)
+    handle
+}
+
+pub fn EditHub.conn_open(mut h: EditHub, handle: u64) -> u64 fails { RemoteEditError } {
+    if !h.registries.contains(handle) {
+        fail edit_error("unknown remote edit registry handle ${handle}")
+    }
+    let conn = h.next_slots
+    h.next_slots = conn + 1u64
+    if conn == 0u64 {
+        h.slots.insert(1u64, ClientSlots.new())
+        return 1u64
+    }
+    h.slots.insert(conn, ClientSlots.new())
+    conn
+}
+
+pub fn EditHub.conn_close(mut h: EditHub, conn: u64) -> () fails { RemoteEditError } {
+    match h.slots.remove(conn) {
+        .Some(_) => {
+            return ()
+        },
+        .None => fail edit_error("unknown remote edit connection handle ${conn}"),
+    }
+}
+
+pub fn EditHub.handle_call(
+    mut h: EditHub,
+    handle: u64,
+    conn: u64,
+    control: bool,
+    allowed: bool,
+    frame: [u8],
+) -> Vec<u8> needs { std.sys.Fs, ba_bridge.Bridge } fails { RemoteEditError } {
+    if !h.registries.contains(handle) {
+        fail edit_error("unknown remote edit registry handle ${handle}")
+    }
+    if !h.slots.contains(conn) {
+        fail edit_error("unknown remote edit connection handle ${conn}")
+    }
+    let reg = match h.registries.remove(handle) { .Some(v) => v, .None => fail edit_error("unknown remote edit registry handle ${handle}") }
+    let cs = match h.slots.remove(conn) { .Some(v) => v, .None => { h.registries.insert(handle, reg); fail edit_error("unknown remote edit connection handle ${conn}") } }
+    let out_opt: Option<Vec<u8>> = try {
+        Option<Vec<u8>>.Some(Registry.handle(mut reg, mut cs, control, allowed, frame)?)
+    } catch {
+        e => {
+            h.registries.insert(handle, reg)
+            h.slots.insert(conn, cs)
+            fail e
+        },
+    }
+    let out = match out_opt {
+        .Some(v) => v,
+        .None => {
+            h.registries.insert(handle, reg)
+            h.slots.insert(conn, cs)
+            fail edit_error("remote edit handle failed")
+        },
+    }
+    h.registries.insert(handle, reg)
+    h.slots.insert(conn, cs)
+    out
+}
+
+pub fn EditHub.slots_current(mut h: EditHub, handle: u64, conn: u64, frame: [u8]) -> u8 fails { RemoteEditError } {
+    if !h.registries.contains(handle) {
+        fail edit_error("unknown remote edit registry handle ${handle}")
+    }
+    if !h.slots.contains(conn) {
+        fail edit_error("unknown remote edit connection handle ${conn}")
+    }
+    let cs = match h.slots.remove(conn) { .Some(v) => v, .None => fail edit_error("unknown remote edit connection handle ${conn}") }
+    let out_opt: Option<u8> = try {
+        Option<u8>.Some(Registry.slots_current(mut cs, frame)?)
+    } catch {
+        e => {
+            h.slots.insert(conn, cs)
+            fail e
+        },
+    }
+    h.slots.insert(conn, cs)
+    match out_opt {
+        .Some(v) => v,
+        .None => fail edit_error("remote edit slots_current failed"),
+    }
+}
+
+pub fn EditHub.close(mut h: EditHub, handle: u64) -> () fails { RemoteEditError } {
+    match h.registries.remove(handle) {
+        .Some(_) => {
+            return ()
+        },
+        .None => fail edit_error("unknown remote edit registry handle ${handle}"),
+    }
+}

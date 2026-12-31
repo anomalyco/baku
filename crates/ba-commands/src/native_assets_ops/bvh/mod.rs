@@ -1,7 +1,7 @@
 //! Native Blender 5.3 `import_anim.bvh` and `export_anim.bvh` over `NativeEngine`.
 
 use ba_core::dom::{Handle, Kind, NativeEngine, ShimError};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use glam::{DMat3, DMat4, DQuat, DVec3, EulerRot, Mat4, Vec3};
 use serde_json::json;
 use std::collections::HashMap;

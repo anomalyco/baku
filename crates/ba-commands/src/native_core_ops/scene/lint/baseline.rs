@@ -1,7 +1,7 @@
 //! Serialize each finding before peak suppression. Keep a bounded byte buffer,
 //! never an additional owned key (and its strings) per triangle per frame.
 use crate::native_core_ops::support::validation;
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,

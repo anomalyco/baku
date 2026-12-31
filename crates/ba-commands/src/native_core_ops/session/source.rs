@@ -8,7 +8,7 @@ use crate::state::{LoadedSource, SceneAccess};
 use ba_blend::{Blend, Value as Record};
 use ba_core::dom::{Handle, Kind, NativeEngine};
 use ba_edit::lineage::{CheckedOut, Fluid, Inputs, Save, Scene};
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -96,7 +96,7 @@ pub(super) fn open(
             .map(PathBuf::from),
     };
     Ok((
-        ba_supervisor::paths::display_path(&scene.path()),
+        crate::engine_os::display_path(&scene.path()),
         report,
         access,
     ))
@@ -356,7 +356,7 @@ pub(super) fn saved(
 mod tests {
     use super::super::super::testkit::Harness;
     use super::*;
-    use ba_protocol::ErrorCode;
+    use ba_core::engine_abi::ErrorCode;
 
     /// Frame ranges no scene of Blender's holds.
     const CRAFTED_RANGES: [(i32, i32); 4] = [

@@ -1491,7 +1491,7 @@ static int win_open_w(const wchar_t *w, uint32_t flags, uint32_t mode) {
     if (exists && (attrs & FILE_ATTRIBUTE_DIRECTORY) && !(flags & 64u)) { g_err = EISDIR; return -1; }
     if (!exists && (flags & 64u)) { g_err = ENOENT; return -1; }
     if (flags & 64u) {
-        HANDLE h = CreateFileW(w, FILE_LIST_DIRECTORY,
+        HANDLE h = CreateFileW(w, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                NULL, OPEN_EXISTING,
                                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
@@ -1842,7 +1842,7 @@ int32_t ba_fos_open_dir_anchored(const uint8_t *abs_path, size_t n, int32_t crea
         p = next;
     }
     free(w);
-    HANDLE h = CreateFileW(cur, FILE_LIST_DIRECTORY,
+    HANDLE h = CreateFileW(cur, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING,
                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
@@ -1933,6 +1933,11 @@ int32_t ba_fos_fsync(int32_t fd, int32_t allow_unsup) {
     if (h == INVALID_HANDLE_VALUE) return inv_ret();
     if (FlushFileBuffers(h)) return 0;
     DWORD e = GetLastError();
+    if (e == ERROR_ACCESS_DENIED || e == ERROR_INVALID_HANDLE || e == ERROR_NOT_SUPPORTED) {
+        BY_HANDLE_FILE_INFORMATION fi;
+        if (GetFileInformationByHandle(h, &fi) && (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            return 0;
+    }
     if (allow_unsup && (e == ERROR_INVALID_HANDLE || e == ERROR_NOT_SUPPORTED ||
                         e == ERROR_WRITE_PROTECT || e == ERROR_ACCESS_DENIED))
         return 0;
@@ -2056,6 +2061,7 @@ int32_t ba_fos_dpapi(int32_t protect, const uint8_t *in, size_t in_len,
 typedef struct win_job_slot {
     DWORD pid;
     HANDLE job;
+    HANDLE proc;
 } win_job_slot;
 
 static win_job_slot g_win_jobs[128];
@@ -2242,20 +2248,23 @@ int32_t ba_fos_spawn(const uint8_t *argv_bsl, size_t argv_len,
         fd_err = win_fd_from_handle(h);
         if (fd_err < 0) { fail_err = EINVAL; goto wcleanup; }
     }
-    if (job) {
+    HANDLE keep_proc = (flags & 4u) ? NULL : pi.hProcess;
+    if (job || keep_proc) {
         int stored = 0;
         AcquireSRWLockExclusive(&g_win_jobs_lock);
         for (int i = 0; i < 128; i++) {
-            if (g_win_jobs[i].job == NULL) {
+            if (g_win_jobs[i].job == NULL && g_win_jobs[i].proc == NULL) {
                 g_win_jobs[i].pid = pi.dwProcessId;
                 g_win_jobs[i].job = job;
+                g_win_jobs[i].proc = keep_proc;
                 job = NULL;
+                keep_proc = NULL;
                 stored = 1;
                 break;
             }
         }
         ReleaseSRWLockExclusive(&g_win_jobs_lock);
-        if (!stored) { fail_err = ENOSPC; goto wcleanup; }
+        if (!stored && job) { fail_err = ENOSPC; goto wcleanup; }
     }
     *out_pid = (uint64_t)pi.dwProcessId;
     *out_in = fd_in;
@@ -2263,7 +2272,7 @@ int32_t ba_fos_spawn(const uint8_t *argv_bsl, size_t argv_len,
     *out_err = fd_err;
     fd_in = -1; fd_out = -1; fd_err = -1;
     CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
+    if ((flags & 4u) || keep_proc != NULL) CloseHandle(pi.hProcess);
     free(cmd);
     free(app);
     free(cwdw);
@@ -2321,37 +2330,51 @@ int32_t ba_fos_kill_pg(uint64_t pid, int32_t sig) {
 int32_t ba_fos_wait_pid(uint64_t pid, int32_t timeout_ms, int32_t *out_code, int32_t *out_sig) {
     if (pid == 0 || pid > 0xffffffffULL) return inv_ret();
     DWORD target = (DWORD)pid;
-    HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, target);
-    if (!h) return err_ret((int)GetLastError());
-    DWORD wait = timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms;
-    DWORD wr = WaitForSingleObject(h, wait);
-    if (wr == WAIT_TIMEOUT) { CloseHandle(h); return -2; }
-    if (wr != WAIT_OBJECT_0) {
-        int e = (int)GetLastError();
-        CloseHandle(h);
-        return err_ret(e);
-    }
-    DWORD code = 0;
-    if (!GetExitCodeProcess(h, &code)) {
-        int e = (int)GetLastError();
-        CloseHandle(h);
-        return err_ret(e);
-    }
-    CloseHandle(h);
+    HANDLE h = NULL;
+    int owned_open = 0;
     AcquireSRWLockExclusive(&g_win_jobs_lock);
     for (int i = 0; i < 128; i++) {
-        if (g_win_jobs[i].job != NULL && g_win_jobs[i].pid == target) {
-            HANDLE job = g_win_jobs[i].job;
-            g_win_jobs[i].job = NULL;
-            g_win_jobs[i].pid = 0;
-            ReleaseSRWLockExclusive(&g_win_jobs_lock);
-            CloseHandle(job);
-            if (out_code) *out_code = (int32_t)code;
-            if (out_sig) *out_sig = 0;
-            return 0;
+        if (g_win_jobs[i].proc != NULL && g_win_jobs[i].pid == target) {
+            h = g_win_jobs[i].proc;
+            break;
         }
     }
     ReleaseSRWLockExclusive(&g_win_jobs_lock);
+    if (!h) {
+        h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, target);
+        if (!h) return err_ret((int)GetLastError());
+        owned_open = 1;
+    }
+    DWORD wait = timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms;
+    DWORD wr = WaitForSingleObject(h, wait);
+    if (wr == WAIT_TIMEOUT) {
+        if (owned_open) CloseHandle(h);
+        return -2;
+    }
+    DWORD code = 0;
+    int err = 0;
+    if (wr != WAIT_OBJECT_0) {
+        err = (int)GetLastError();
+    } else if (!GetExitCodeProcess(h, &code)) {
+        err = (int)GetLastError();
+    }
+    if (owned_open) CloseHandle(h);
+    HANDLE rel_job = NULL, rel_proc = NULL;
+    AcquireSRWLockExclusive(&g_win_jobs_lock);
+    for (int i = 0; i < 128; i++) {
+        if ((g_win_jobs[i].job != NULL || g_win_jobs[i].proc != NULL) && g_win_jobs[i].pid == target) {
+            rel_job = g_win_jobs[i].job;
+            rel_proc = g_win_jobs[i].proc;
+            g_win_jobs[i].job = NULL;
+            g_win_jobs[i].proc = NULL;
+            g_win_jobs[i].pid = 0;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_win_jobs_lock);
+    if (rel_proc) CloseHandle(rel_proc);
+    if (rel_job) CloseHandle(rel_job);
+    if (err != 0) return err_ret(err);
     if (out_code) *out_code = (int32_t)code;
     if (out_sig) *out_sig = 0;
     return 0;

@@ -2,8 +2,8 @@
 use crate::support::NativeEngine;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_core::dom::{Handle, Kind};
-use ba_protocol::{BaConfig, GpuMode};
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::{BaConfig, GpuMode};
+use ba_commands::spec_abi::SpecRegistry;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -62,8 +62,7 @@ impl Harness {
                 &self.specs,
             )
             .unwrap_or_else(|e| panic!("{cmd} {params}: {e:?}"));
-        let schema = &self.specs.get(cmd).unwrap().result_schema;
-        let errors = ba_spec::validate_params(&result, schema);
+        let errors = ba_commands::spec_abi::check_result(cmd, &result);
         assert!(errors.is_empty(), "{cmd}: {errors:?}\n{result}");
         result
     }

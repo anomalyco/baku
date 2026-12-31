@@ -1,7 +1,7 @@
 //! Bridge between the upstream test drivers and the native command implementation.
 use ba_commands::{HandlerRegistry, NativeEngine, SessionState};
-use ba_protocol::BaConfig;
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::BaConfig;
+use ba_commands::spec_abi::SpecRegistry;
 use serde_json::{Value, json};
 use std::io::{self, BufRead};
 

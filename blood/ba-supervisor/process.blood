@@ -1,0 +1,37 @@
+namespace ba_supervisor
+
+pub const JOB_CANCELLED_MSG: str = "JOB_CANCELLED: cancelled before dispatch"
+pub const SERVER_BUSY_MSG: str = "SERVER_BUSY: pooled startup wait limit reached"
+
+pub fn process_cancelled_check(cancelled: bool) -> Result<(), str> {
+    if cancelled {
+        return .Err(JOB_CANCELLED_MSG)
+    }
+    .Ok(())
+}
+
+pub fn process_budget_take(available: u64) -> Result<u64, str> {
+    if available == 0u64 {
+        return .Err(SERVER_BUSY_MSG)
+    }
+    .Ok(available - 1u64)
+}
+
+pub fn process_open_no_follow(path: str, create: bool) -> Result<i64, str> needs { SupOs } {
+    let kind = if create { SOS_OPEN_RW_CREATE } else { SOS_OPEN_RO }
+    sos_open_file_nofollow(path, kind, 0o600u32)
+}
+
+pub fn process_open_path(path: str) -> Result<i64, str> needs { SupOs, std.sys.Fs } {
+    match std.path.parent_view_in(std.path.host_flavor(), path.clone()) {
+        .Some(p) => {
+            if p.len() > 0u64 {
+                let _ = try { std.sys.Fs.make_dir_all(p.to_owned())? } catch { std.sys.IoError { .. } => {
+                    return .Err("create parent directory for ${path}: io error")
+                } }
+            }
+        }
+        .None => {}
+    }
+    process_open_no_follow(path, true)
+}

@@ -1,6 +1,6 @@
-//! Shared helpers for the ba-spec and ba-mcp properties (see tear/PROPERTIES.md, P-SPEC, P-MCP).
+//! Shared helpers for the command specification and MCP properties (see tear/PROPERTIES.md).
 //!
-//! - [valid] turns a command's params schema (the JSON Schema subset ba-spec uses) into a
+//! - [valid] turns a command's params schema (the JSON Schema subset the command specification uses) into a
 //!   tear-pbt generator of params that conform to it, composed recursively so values shrink.
 //! - [conforms] is an independent conformance check with standard JSON Schema semantics: keywords
 //!   next to `anyOf`/`oneOf` apply as well as the chosen branch.
@@ -372,7 +372,7 @@ fn types_match(value: &Value, expected: &Value) -> bool {
     }
 }
 
-/// Whether value conforms to schema (standard JSON Schema semantics for the ba-spec subset).
+/// Whether value conforms to schema (standard JSON Schema semantics for the command specification subset).
 pub fn conforms(value: &Value, schema: &Value) -> bool {
     let Some(s) = schema.as_object() else {
         return schema != &Value::Bool(false);

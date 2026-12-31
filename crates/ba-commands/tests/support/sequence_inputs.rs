@@ -2,8 +2,8 @@
 //! after a mutation to an empty-store render, not just the cache statistics.
 use ba_commands::{HandlerRegistry, NativeEngine, SessionState};
 use ba_core::dom::{Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
-use ba_protocol::{BaConfig, GpuMode};
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::{BaConfig, GpuMode};
+use ba_commands::spec_abi::SpecRegistry;
 use serde_json::json;
 use std::{fs, path::PathBuf, process::Command};
 

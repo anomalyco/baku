@@ -1,0 +1,1220 @@
+namespace ba_ui_rpc
+
+// Real runtime / roundtrip / invariant tests for the pure-Blood UI-RPC
+// (BKU2 framing, flow control, scheduler, assembler, pool ring, ext codecs,
+// BKU1 codecs, QOI and live mux).
+
+priv fn b2t_one_str(s: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(s.clone())
+    v
+}
+
+priv fn b2t_strs2(a: str, b: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v
+}
+
+priv fn b2t_u8s(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn b2t_u32s(a: u32, b: u32) -> Vec<u32> {
+    let v = Vec.new<u32>()
+    v.push(a)
+    v.push(b)
+    v
+}
+
+priv fn b2t_mat16() -> [f32; 16] {
+    [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+priv fn b2t_hash(byte: u8) -> [u8; 32] {
+    [byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte]
+}
+
+priv fn b2t_roundtrip_one(f: Bku2Frame) -> Result<Bku2Frame, str> {
+    let sched = PriorityScheduler.new()
+    match sched.enqueue(f) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let asm = ChunkAssembler.new()
+    let got: Option<Bku2Frame> = .None
+    loop {
+        let chunk = match sched.pop_next_chunk() {
+            .Ok(.Some(c)) => c,
+            .Ok(.None) => break,
+            .Err(e) => return .Err(e),
+        }
+        let wire = match chunk.to_wire() {
+            .Ok(w) => w,
+            .Err(e) => return .Err(e),
+        }
+        let rd = PlainChunkReader.new(wire)
+        let pair = match rd.read_chunk() {
+            .Ok(.Some(p)) => p,
+            .Ok(.None) => return .Err("unexpected chunk eof"),
+            .Err(e) => return .Err(e),
+        }
+        let (hdr, payload) = pair
+        match asm.push_chunk(hdr, payload, .None) {
+            .Ok(.Some(inb)) => got = .Some(inb.frame),
+            .Ok(.None) => (),
+            .Err(e) => return .Err(e),
+        }
+    }
+    match got {
+        .Some(fr) => .Ok(fr),
+        .None => .Err("frame did not reassemble"),
+    }
+}
+
+test "t_b2_eight_frames_and_all_actions_roundtrip" {
+    let cap = b2t_u8s("secret-session-token")
+    let hello = Bku2Frame.Hello { hello: Hello.new(ALL_LOCAL_CAPS, cap) }
+    std.test.assert_eq("hello rt", b2t_roundtrip_one(hello), .Ok(hello.clone()))
+    match hello {
+        .Hello { hello: h } => {
+            std.test.assert_eq("hello valid", h.validate_version_and_schema(), .Ok(()))
+        }
+        _ => (),
+    }
+
+    let ctrls: Vec<Bku2Control> = Vec.new<Bku2Control>()
+    ctrls.push(.Subscribe { topic: .Scene, subject: "default", max_hz: 120u16, base_rev: 7u64 })
+    ctrls.push(.Unsubscribe { topic: .StudioOverlay, subject: "baku.humanoid" })
+    ctrls.push(.Cancel { req_id: 42u64 })
+    ctrls.push(.Release { pool: 9u32, slot: 2u16, generation: 17u32 })
+    ctrls.push(.Credit { bytes: 8388608u64 })
+    let ci: u64 = 0u64
+    while ci < ctrls.len() {
+        let f = Bku2Frame.Control { ctrl: ctrls[ci].clone() }
+        std.test.assert_eq("control rt", b2t_roundtrip_one(f), .Ok(f.clone()))
+        ci = ci + 1u64
+    }
+
+    let refs: Vec<BlobRef> = Vec.new<BlobRef>()
+    refs.push(BlobRef { hash: b2t_hash(17u8), kind: .BsgPositions, len: 1620000u64, prio: PRIO_BULK })
+    let inl: Vec<InlineBlob> = Vec.new<InlineBlob>()
+    inl.push(InlineBlob { hash: b2t_hash(153u8), kind: .BmotChunk96, data: b2t_u8s("abcd") })
+    let state = Bku2Frame.State { state: StateFrame {
+        topic: .Scene,
+        rev: 11u64,
+        base_rev: 10u64,
+        acked_seq: 5u64,
+        trace_id: 123456789u64,
+        actor_role: .Animator,
+        superseded: 0u8,
+        body: b2t_u8s("scene-body"),
+        refs: refs,
+        inline: inl,
+    } }
+    std.test.assert_eq("state rt", b2t_roundtrip_one(state), .Ok(state.clone()))
+
+    let items: Vec<BlobSliceReq> = Vec.new<BlobSliceReq>()
+    items.push(BlobSliceReq { hash: b2t_hash(17u8), offset: 0u64, len: 0u64 })
+    let gb = Bku2Frame.GetBlobs { get: GetBlobs { req_id: 99u64, prio: PRIO_BULK, items: items } }
+    std.test.assert_eq("getblobs rt", b2t_roundtrip_one(gb), .Ok(gb.clone()))
+
+    let payloads: Vec<BlobPayload> = Vec.new<BlobPayload>()
+    payloads.push(.Inline { data: Vec.filled(1024u64, 7u8) })
+    payloads.push(.RegionFd { map_len: 262144u64, slice_offset: 0u64, slice_len: 195328u64 })
+    payloads.push(.Missing)
+    let pi: u64 = 0u64
+    while pi < payloads.len() {
+        let bd = Bku2Frame.BlobData { data: BlobData {
+            req_id: 99u64,
+            hash: b2t_hash(17u8),
+            offset: 0u64,
+            total_len: 195328u64,
+            encoding: 0u8,
+            payload: payloads[pi].clone(),
+        } }
+        std.test.assert_eq("blobdata rt", b2t_roundtrip_one(bd), .Ok(bd.clone()))
+        pi = pi + 1u64
+    }
+
+    let meta_cp = CyclesProgressiveMeta { spp: 16u16, max_spp: 64u16, width: 320u32, height: 180u32, format: RASTER_FMT_QOI }
+    let meta_lb = LiveBonePoseMeta { frame: 12i32, bone_count: 2u16, solve_us: 94u32 }
+    let eph_kinds: Vec<EphemeralKind> = Vec.new<EphemeralKind>()
+    eph_kinds.push(.LiveBonePose)
+    eph_kinds.push(.CyclesProgressive)
+    eph_kinds.push(.FarmWatchDelta)
+    eph_kinds.push(.LogTail)
+    eph_kinds.push(.ExtState)
+    eph_kinds.push(.ExtOverlay)
+    let ei: u64 = 0u64
+    while ei < eph_kinds.len() {
+        let k = eph_kinds[ei]
+        let meta = if k == .LiveBonePose {
+            meta_lb.to_bytes()
+        } else if k == .CyclesProgressive {
+            meta_cp.to_bytes()
+        } else if k == .ExtState {
+            encode_ephem_ext_state_meta("BoxA", "slot")
+        } else if k == .ExtOverlay {
+            encode_ephem_ext_overlay_meta("overlay", "BoxA")
+        } else {
+            b2t_u8s("meta")
+        }
+        let eph = Bku2Frame.Ephemeral { eph: Ephemeral {
+            topic: .StudioOverlay,
+            key: 1u32,
+            seq: 88u64,
+            acked_seq: 87u64,
+            trace_id: 4660u64,
+            kind: k,
+            meta: meta.clone(),
+            payload: .Inline { data: b2t_u8s("pose") },
+        } }
+        std.test.assert_eq("ephemeral inline rt", b2t_roundtrip_one(eph), .Ok(eph.clone()))
+        let eph2 = Bku2Frame.Ephemeral { eph: Ephemeral {
+            topic: .CyclesLive,
+            key: 0u32,
+            seq: 1u64,
+            acked_seq: 0u64,
+            trace_id: 0u64,
+            kind: k,
+            meta: meta.clone(),
+            payload: .PoolSlot { pool: 1u32, slot: 0u16, generation: 3u32, byte_len: 1048576u32 },
+        } }
+        std.test.assert_eq("ephemeral pool rt", b2t_roundtrip_one(eph2), .Ok(eph2.clone()))
+        ei = ei + 1u64
+    }
+
+    let calls: Vec<ActionCall> = Vec.new<ActionCall>()
+    calls.push(.SetFrame { frame: 48i32 })
+    calls.push(.ExtList)
+    calls.push(.ExtPanel { ext_id: "baku.humanoid", selection: b2t_one_str("Hero.Rig") })
+    calls.push(.ExtOverlay { ext_id: "baku.humanoid", selection: b2t_one_str("l_wrist") })
+    let bv = Bku2BinVal.map_empty().map_put("mode", .Str { value: "pull" })
+    calls.push(.ExtInvoke { ext_id: "baku.humanoid", operation: "set_mode", input: bv })
+    calls.push(.DragHandle { ext_id: "baku.humanoid", handle_id: "l_wrist", phase: 1u8, mode: 0u8, pos: [0.32, -0.22, 1.34], rot: [0.0, 0.0, 0.0, 1.0] })
+    calls.push(.ClipSelect { ext_id: "baku.humanoid", actor: "Hero", clip: "wave" })
+    calls.push(.AnimKeysList { ext_id: "baku.humanoid" })
+    let bv2 = Bku2BinVal.map_empty().map_put("frame", .I64 { value: 12i64 })
+    calls.push(.AnimKeysEdit { operation: "anim.keys.set", input: bv2 })
+    calls.push(.SceneLint { include_static: true, top: 25u32, rig: true })
+    calls.push(.CyclesPreview { width: 640u32, height: 360u32, max_spp: 16u16, camera: .Some("Camera") })
+    calls.push(.PerfDump)
+    calls.push(.SessionList)
+    calls.push(.ExtStateGet { entity: "BoxA", slot_id: "slot" })
+    calls.push(.ExtStateSet { entity: "BoxA", slot_id: "slot", bytes: b2t_u8s("raw") })
+    calls.push(.ExtOpCall { op_name: "op", req: b2t_u8s("req") })
+    calls.push(.ExtPanelV2 { panel_id: "panel", entity: "BoxA" })
+    calls.push(.ExtOverlayV2 { overlay_id: "overlay", entity: "BoxA", frame: 1.5, event: b2t_u8s("ev") })
+    calls.push(.ExtV2List)
+    let ai: u64 = 0u64
+    while ai < calls.len() {
+        let call = calls[ai]
+        let idem: Option<[u8; 16]> = if ai % 2u64 == 0u64 {
+            .Some([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+        } else {
+            .None
+        }
+        let act = match call.into_action(ai + 1u64, 4275896320u64 + ai, .Scene, ai.to_u32(), idem) {
+            .Ok(a) => a,
+            .Err(_) => {
+                std.test.assert_msg(false, "into_action failed")
+                return
+            }
+        }
+        let fr = Bku2Frame.Action { action: act.clone() }
+        let rt = match b2t_roundtrip_one(fr) {
+            .Ok(x) => x,
+            .Err(e) => {
+                std.test.assert_eq_str("action rt err", e, "")
+                return
+            }
+        }
+        std.test.assert_eq("action rt", rt, fr)
+        match ActionCall.decode(act.op, act.args) {
+            .Ok(dec) => std.test.assert_eq("action decode", dec, call),
+            .Err(_) => std.test.assert_msg(false, "action decode failed"),
+        }
+        ai = ai + 1u64
+    }
+
+    let replies: Vec<Reply> = Vec.new<Reply>()
+    replies.push(Reply.ok(1u64, 100u64, 5u64, .Some(b2t_u8s("extlist"))))
+    replies.push(Reply.err(4u64, 103u64, 5u64, "PERMISSION_DENIED", "read-only capability"))
+    replies.push(Reply.cancelled(5u64, 104u64, 5u64))
+    replies.push(Reply.superseded(6u64, 105u64, 5u64))
+    let ri: u64 = 0u64
+    while ri < replies.len() {
+        let fr = Bku2Frame.Reply { reply: replies[ri].clone() }
+        std.test.assert_eq("reply rt", b2t_roundtrip_one(fr), .Ok(fr.clone()))
+        ri = ri + 1u64
+    }
+
+    let bad_proto = Hello.new(ALL_LOCAL_CAPS, Vec.new<u8>())
+    bad_proto.proto = 3u32
+    std.test.assert_eq("bad proto", bad_proto.validate_version_and_schema(), .Err("unsupported BKU2 proto version"))
+    let bad_hash = Hello.new(ALL_LOCAL_CAPS, Vec.new<u8>())
+    bad_hash.schema_hash[0] = 0u8
+    std.test.assert_eq("bad hash", bad_hash.validate_version_and_schema(), .Err("BKU2 schema_hash mismatch"))
+}
+
+test "t_b2_bulk_preemption_four_lanes_and_credit" {
+    let sched = PriorityScheduler.new()
+    let two_mb = Vec.filled(2097152u64, 90u8)
+    let bulk = Bku2Frame.BlobData { data: BlobData {
+        req_id: 500u64,
+        hash: b2t_hash(34u8),
+        offset: 0u64,
+        total_len: 2097152u64,
+        encoding: 0u8,
+        payload: .Inline { data: two_mb },
+    } }
+    let bulk_id = match sched.enqueue_with_prio(bulk, PRIO_BULK, .Some(500u64)) {
+        .Ok(id) => id,
+        .Err(_) => {
+            std.test.assert_msg(false, "bulk enqueue failed")
+            return
+        }
+    }
+    let c0 = match sched.pop_next_chunk() {
+        .Ok(.Some(c)) => c,
+        _ => {
+            std.test.assert_msg(false, "expected c0")
+            return
+        }
+    }
+    std.test.assert_eq("c0 lane", c0.header.lane, .Bulk)
+    std.test.assert_eq("c0 first", c0.header.is_first(), true)
+    std.test.assert_eq("c0 last", c0.header.is_last(), false)
+    std.test.assert_eq("c0 len", c0.header.chunk_len, 65536u32)
+    let c1 = match sched.pop_next_chunk() {
+        .Ok(.Some(c)) => c,
+        _ => {
+            std.test.assert_msg(false, "expected c1")
+            return
+        }
+    }
+    std.test.assert_eq("c1 len", c1.header.chunk_len, 65536u32)
+    std.test.assert_eq("c1 first", c1.header.is_first(), false)
+
+    let reply = Bku2Frame.Reply { reply: Reply.ok(77u64, 39321u64, 14u64, .Some(b2t_u8s("abc"))) }
+    let reply_id = match sched.enqueue_with_prio(reply, PRIO_INTERACTIVE, .None) { .Ok(id) => id, .Err(_) => 0u32 }
+    let control = Bku2Frame.Control { ctrl: .Credit { bytes: REFILL_CREDIT } }
+    let ctrl_id = match sched.enqueue_with_prio(control, PRIO_CONTROL, .None) { .Ok(id) => id, .Err(_) => 0u32 }
+    let out_state = Bku2Frame.State { state: StateFrame { topic: .CyclesLive, rev: 2u64, base_rev: 1u64, acked_seq: 0u64, trace_id: 0u64, actor_role: .System, superseded: 0u8, body: Vec.new<u8>(), refs: Vec.new<BlobRef>(), inline: Vec.new<InlineBlob>() } }
+    let out_id = match sched.enqueue_with_prio(out_state, PRIO_OUTPUT, .None) { .Ok(id) => id, .Err(_) => 0u32 }
+
+    let p1 = match sched.pop_next_chunk() { .Ok(.Some(c)) => c, _ => return }
+    std.test.assert_eq("p1 id", p1.header.stream_id, ctrl_id)
+    std.test.assert_eq("p1 lane", p1.header.lane, .Control)
+    std.test.assert_eq("p1 prio", p1.header.prio, PRIO_CONTROL)
+    let p2 = match sched.pop_next_chunk() { .Ok(.Some(c)) => c, _ => return }
+    std.test.assert_eq("p2 id", p2.header.stream_id, reply_id)
+    std.test.assert_eq("p2 lane", p2.header.lane, .Interactive)
+    let p3 = match sched.pop_next_chunk() { .Ok(.Some(c)) => c, _ => return }
+    std.test.assert_eq("p3 id", p3.header.stream_id, out_id)
+    std.test.assert_eq("p3 lane", p3.header.lane, .Output)
+
+    let asm = ChunkAssembler.new()
+    let delivered: Vec<Bku2Frame> = Vec.new<Bku2Frame>()
+    let pushc = b2t_feed_chunk(mut asm, mut delivered, p1, .None)
+    let pushc = b2t_feed_chunk(mut asm, mut delivered, p2, .None)
+    let pushc = b2t_feed_chunk(mut asm, mut delivered, p3, .None)
+    let _ = b2t_feed_chunk(mut asm, mut delivered, c0, .None)
+    let _ = b2t_feed_chunk(mut asm, mut delivered, c1, .None)
+    loop {
+        let ch = match sched.pop_next_chunk() {
+            .Ok(.Some(c)) => c,
+            _ => break,
+        }
+        std.test.assert_eq("bulk id preserved", ch.header.stream_id, bulk_id)
+        std.test.assert_eq("bulk chunk bound", ch.header.chunk_len <= 65536u32, true)
+        let _ = b2t_feed_chunk(mut asm, mut delivered, ch, .None)
+    }
+    std.test.assert_eq("delivered count", delivered.len(), 4u64)
+    std.test.assert_eq("delivered 0 control", delivered[0], control)
+    std.test.assert_eq("delivered 1 reply", delivered[1], reply)
+    std.test.assert_eq("delivered 2 output", delivered[2], out_state)
+    std.test.assert_eq("delivered 3 bulk", delivered[3], bulk)
+}
+
+priv fn b2t_feed_chunk(
+    mut asm: ChunkAssembler,
+    mut delivered: Vec<Bku2Frame>,
+    chunk: OutboundChunk,
+    fd: Option<i32>,
+) -> bool {
+    let wire = match chunk.to_wire() {
+        .Ok(w) => w,
+        .Err(_) => return false,
+    }
+    let rd = PlainChunkReader.new(wire)
+    let pair = match rd.read_chunk() {
+        .Ok(.Some(p)) => p,
+        _ => return false,
+    }
+    let (hdr, payload) = pair
+    match asm.push_chunk(hdr, payload, fd) {
+        .Ok(.Some(inb)) => {
+            delivered.push(inb.frame)
+            true
+        }
+        .Ok(.None) => true,
+        .Err(_) => false,
+    }
+}
+
+test "t_b2_credit_tracker_16m_and_4m_refill" {
+    let c = CreditTracker.new()
+    std.test.assert_eq("initial credit", c.initial_bytes(), 16777216u64)
+    std.test.assert_eq("initial const", INITIAL_CREDIT, 16777216u64)
+    std.test.assert_eq("refill const", REFILL_CREDIT, 4194304u64)
+    std.test.assert_eq("default credit", DEFAULT_CREDIT_BYTES, 16777216u64)
+    std.test.assert_eq("under threshold", c.consume_wire(4194303u64), .None)
+    std.test.assert_eq("not due yet", c.refill_due(), false)
+    std.test.assert_eq("at threshold", c.consume_wire(1u64), .Some(4194304u64))
+    std.test.assert_eq("consumed reset", c.consumed, 0u64)
+    std.test.assert_eq("total consumed", c.total_consumed, 4194304u64)
+    std.test.assert_eq("chunk counts header", c.consume_chunk(100u32), .None)
+    std.test.assert_eq("consumed chunk wire", c.consumed, 112u64)
+    std.test.assert_eq("large consume refills", c.consume_wire(9000000u64), .Some(9000112u64))
+    std.test.assert_eq("take refill none", c.take_refill(), .None)
+    std.test.assert_eq("consume_chunk crossing", c.consume_chunk(4194292u32), .Some(4194304u64))
+}
+
+test "t_b2_pool_slot_ring_three_slots_and_stale_generation" {
+    let ring = PoolSlotRing.new(42u32)
+    let s0 = match ring.try_acquire(1024u32) { .Some(s) => s, .None => return }
+    std.test.assert_eq("s0 pool", s0.pool, 42u32)
+    std.test.assert_eq("s0 slot", s0.slot, 0u16)
+    std.test.assert_eq("s0 gen", s0.generation, 1u32)
+    std.test.assert_eq("s0 first_bind", s0.first_bind, true)
+    let s1 = match ring.try_acquire(1024u32) { .Some(s) => s, .None => return }
+    std.test.assert_eq("s1 slot", s1.slot, 1u16)
+    let s2 = match ring.try_acquire(1024u32) { .Some(s) => s, .None => return }
+    std.test.assert_eq("s2 slot", s2.slot, 2u16)
+    std.test.assert_eq("in flight", ring.in_flight_count(), 3u64)
+    std.test.assert_eq("fourth blocked", ring.try_acquire(1024u32), .None)
+    std.test.assert_eq("wrong pool", ring.release(99u32, 0u16, 1u32), .Err(.WrongPool))
+    std.test.assert_eq("invalid slot", ring.release(42u32, 3u16, 1u32), .Err(.InvalidSlot))
+    std.test.assert_eq("stale gen", ring.release(42u32, 1u16, 99u32), .Err(.StaleGeneration { expected: 1u32, got: 99u32 }))
+    std.test.assert_eq("release ok", ring.release(42u32, 1u16, 1u32), .Ok(()))
+    std.test.assert_eq("not in flight", ring.release(42u32, 1u16, 1u32), .Err(.NotInFlight))
+    let s1b = match ring.try_acquire(2048u32) { .Some(s) => s, .None => return }
+    std.test.assert_eq("s1 reused slot", s1b.slot, 1u16)
+    std.test.assert_eq("s1 reused gen", s1b.generation, 2u32)
+    std.test.assert_eq("s1 reused first_bind", s1b.first_bind, false)
+    std.test.assert_eq("old gen rejected", ring.release(42u32, 1u16, 1u32), .Err(.StaleGeneration { expected: 2u32, got: 1u32 }))
+    std.test.assert_eq("new gen release", ring.release(42u32, 1u16, 2u32), .Ok(()))
+    std.test.assert_eq("pool id", ring.pool_id(), 42u32)
+}
+
+test "t_b2_chunk_validation_and_inflight_limits" {
+    let bad_hdr = ChunkHeader {
+        frame_kind: .BlobData,
+        prio: PRIO_BULK,
+        chunk_flags: CHUNK_FLAG_FIRST | CHUNK_FLAG_LAST,
+        lane: .Bulk,
+        stream_id: 1u32,
+        chunk_len: 65537u32,
+    }
+    std.test.assert_eq("oversize bulk encode", bad_hdr.to_bytes(), .Err("Bulk chunk exceeds 65536 bytes"))
+    let raw_hdr = Vec.filled(12u64, 0u8)
+    raw_hdr[0] = 5u8
+    raw_hdr[1] = PRIO_BULK
+    raw_hdr[2] = CHUNK_FLAG_FIRST | CHUNK_FLAG_LAST
+    raw_hdr[3] = 3u8
+    raw_hdr.put_u32_le(4u64, 1u32)
+    raw_hdr.put_u32_le(8u64, 65537u32)
+    std.test.assert_eq("oversize bulk decode", ChunkHeader.from_bytes(raw_hdr), .Err("Bulk chunk exceeds 65536 bytes"))
+    raw_hdr[2] = 8u8
+    raw_hdr.put_u32_le(8u64, 10u32)
+    std.test.assert_eq("unknown flags", ChunkHeader.from_bytes(raw_hdr), .Err("unknown BKU2 chunk_flags"))
+    raw_hdr[2] = 3u8
+    raw_hdr[3] = 4u8
+    std.test.assert_eq("unknown lane", ChunkHeader.from_bytes(raw_hdr), .Err("unknown BKU2 lane"))
+
+    let bad_drag = ActionCall.DragHandle {
+        ext_id: "baku.humanoid",
+        handle_id: "l_wrist",
+        phase: 1u8,
+        mode: 0u8,
+        pos: [std.f32.NAN, 0.0, 1.0],
+        rot: [0.0, 0.0, 0.0, 1.0],
+    }
+    std.test.assert_eq("nonfinite drag", bad_drag.encode_args(), .Err("non-finite f32 in BKU2"))
+
+    let hb = Bku2Frame.Hello { hello: Hello.new(ALL_LOCAL_CAPS, Vec.new<u8>()) }
+    let mut_bytes = match hb.encode_payload() { .Ok(v) => v, .Err(_) => return }
+    mut_bytes.push_byte(0u8)
+    std.test.assert_eq("trailing hello", Bku2Frame.decode_payload(.Hello, mut_bytes), .Err("trailing bytes in BKU2 frame"))
+
+    let asm = ChunkAssembler.new()
+    let h1 = ChunkHeader { frame_kind: .Action, prio: PRIO_BULK, chunk_flags: CHUNK_FLAG_FIRST, lane: .Bulk, stream_id: 7u32, chunk_len: 2u32 }
+    std.test.assert_eq("payload mismatch", asm.push_chunk(h1, b2t_u8s("abc"), .None), .Err("chunk payload length mismatch"))
+    let h_fd = ChunkHeader { frame_kind: .Action, prio: PRIO_INTERACTIVE, chunk_flags: CHUNK_FLAG_FIRST | CHUNK_FLAG_HAS_SCM_FD, lane: .Interactive, stream_id: 8u32, chunk_len: 2u32 }
+    std.test.assert_eq("fd flag mismatch", asm.push_chunk(h_fd, b2t_u8s("ab"), .None), .Err("HAS_SCM_FD flag does not match received SCM_RIGHTS FD"))
+    std.test.assert_eq("first accepted", asm.push_chunk(h1, b2t_u8s("ab"), .None), .Ok(.None))
+    std.test.assert_eq("dup first", asm.push_chunk(h1, b2t_u8s("ab"), .None), .Err("duplicate FIRST chunk on active BKU2 stream_id"))
+    let hcont_unknown = ChunkHeader { frame_kind: .Action, prio: PRIO_BULK, chunk_flags: 0u8, lane: .Bulk, stream_id: 99u32, chunk_len: 1u32 }
+    std.test.assert_eq("unknown continuation", asm.push_chunk(hcont_unknown, b2t_u8s("x"), .None), .Err("continuation chunk for unknown BKU2 stream_id"))
+    let hmismatch = ChunkHeader { frame_kind: .Reply, prio: PRIO_BULK, chunk_flags: 0u8, lane: .Bulk, stream_id: 7u32, chunk_len: 1u32 }
+    std.test.assert_eq("mismatch kind", asm.push_chunk(hmismatch, b2t_u8s("x"), .None), .Err("mismatched frame_kind or lane on continuation chunk"))
+    let hcont_fd = ChunkHeader { frame_kind: .Action, prio: PRIO_BULK, chunk_flags: CHUNK_FLAG_HAS_SCM_FD, lane: .Bulk, stream_id: 7u32, chunk_len: 1u32 }
+    std.test.assert_eq("fd continuation", asm.push_chunk(hcont_fd, b2t_u8s("x"), .Some(5)), .Err("SCM_RIGHTS FD only permitted on FIRST chunk"))
+
+    let asm2 = ChunkAssembler.new()
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let hh = ChunkHeader { frame_kind: .Action, prio: PRIO_BULK, chunk_flags: CHUNK_FLAG_FIRST, lane: .Bulk, stream_id: (i + 1u64).to_u32(), chunk_len: 1u32 }
+        match asm2.push_chunk(hh, b2t_u8s("a"), .None) {
+            .Ok(.None) => (),
+            _ => std.test.assert_msg(false, "expected partial"),
+        }
+        i = i + 1u64
+    }
+    let h65 = ChunkHeader { frame_kind: .Action, prio: PRIO_BULK, chunk_flags: CHUNK_FLAG_FIRST, lane: .Bulk, stream_id: 65u32, chunk_len: 1u32 }
+    std.test.assert_eq("too many streams", asm2.push_chunk(h65, b2t_u8s("a"), .None), .Err("too many concurrent BKU2 chunked streams"))
+
+    let sched = PriorityScheduler.new()
+    let big = Bku2Frame.BlobData { data: BlobData { req_id: 1u64, hash: b2t_hash(1u8), offset: 0u64, total_len: 70000u64, encoding: 0u8, payload: .Inline { data: Vec.filled(70000u64, 1u8) } } }
+    std.test.assert_eq("fd frame bulk too big", sched.enqueue_with_fd(big, PRIO_BULK, .Some(1u64), 9), .Err("SCM_RIGHTS FD frame must fit in a single chunk"))
+}
+
+test "t_b2_scene_timeline_binval_and_ext_codecs" {
+    let cams: Vec<Bku2Camera> = Vec.new<Bku2Camera>()
+    cams.push(Bku2Camera { name: 0u32, matrix_world: b2t_mat16(), lens_mm: 50.0, sensor_width_mm: 36.0, ortho_scale: 6.0, clip_start: 0.1, clip_end: 100.0, flags: 2u8 })
+    let objs: Vec<Bku2Object> = Vec.new<Bku2Object>()
+    let obj = Bku2Object {
+        name: 1u32,
+        matrix: .Some(b2t_mat16()),
+        hash: .Some(b2t_hash(170u8)),
+        color: .Some([0.8, 0.8, 0.8, 1.0]),
+        visible: true,
+        polygons: .Some(270000u32),
+    }
+    objs.push(obj)
+    let ents: Vec<Bku2Entity> = Vec.new<Bku2Entity>()
+    ents.push(Bku2Entity { name: 2u32, kind: 3u8, parent: 4294967295u32, collections: b2t_u32s(3u32, 4u32) })
+    ents.push(Bku2Entity { name: 1u32, kind: 0u8, parent: 2u32, collections: b2t_u32s(3u32, 4u32) })
+    let strings = Vec.new<str>()
+    strings.push("Camera")
+    strings.push("Hero.Body")
+    strings.push("Hero.Rig")
+    strings.push("Collection")
+    let delta = Bku2Delta {
+        revision: 11u64,
+        frame: 1i32,
+        start: 1i32,
+        end: 120i32,
+        fps: 60.0,
+        sections: 127u32,
+        strings: strings,
+        camera: .Some(cams[0].clone()),
+        cameras: cams.clone(),
+        objects: objs,
+        removed: Vec.new<u32>(),
+        entities: ents,
+        blend_path: .None,
+        subscription: .None,
+        meshes: 0u32,
+    }
+    let meshes: Vec<BsgMeshRef> = Vec.new<BsgMeshRef>()
+    meshes.push(BsgMeshRef {
+        mesh_hash: b2t_hash(170u8), vertices: 135000u32, triangles: 270000u32,
+        pos_hash: b2t_hash(17u8), pos_len: 1620000u32,
+        norm_hash: b2t_hash(34u8), norm_len: 1620000u32,
+        idx_hash: b2t_hash(51u8), idx_len: 3240000u32,
+        uv_hash: b2t_hash(68u8), uv_len: 1080000u32,
+        edge_hash: b2t_hash(85u8), edge_len: 270000u32,
+    })
+    let skins: Vec<BsgSkinRef> = Vec.new<BsgSkinRef>()
+    skins.push(BsgSkinRef {
+        object_name: "Hero.Body", rig_name: "Hero.Rig", mesh_hash: b2t_hash(170u8),
+        bone_names: b2t_strs2("root", "l_wrist"), vertices: 135000u32,
+        bind: b2t_mat16(), mesh_to_rig: b2t_mat16(), preserve_volume: true,
+        skin_hash: b2t_hash(102u8), skin_len: 6480000u32,
+    })
+    let chunks: Vec<ClipChunkRef> = Vec.new<ClipChunkRef>()
+    chunks.push(ClipChunkRef { clip: "fight-stance", first_frame: 1i32, frame_count: 96u16, bmot_hash: b2t_hash(119u8), byte_len: 195328u32 })
+    let scene = SceneStateBody { delta: delta, mesh_records: meshes, skin_records: skins, active_clip: "fight-stance", clip_chunks: chunks.clone() }
+    let scene_bytes = match scene.encode() { .Ok(b) => b, .Err(_) => return }
+    std.test.assert_eq("scene body rt", SceneStateBody.decode(scene_bytes), .Ok(scene))
+
+    let keys: Vec<Bku2AnimKey> = Vec.new<Bku2AnimKey>()
+    keys.push(Bku2AnimKey { frame: 1i32, author: 0u8, ease_in: 1u8, ease_out: 1u8 })
+    let tracks: Vec<Bku2AnimTrack> = Vec.new<Bku2AnimTrack>()
+    let spark = Vec.new<f32>()
+    spark.push(0.1); spark.push(0.9)
+    tracks.push(Bku2AnimTrack { actor: "Hero", clip: "wave", length: 120i32, fps: 60.0, looping: true, keys: keys, sparkline: spark })
+    let chunks2: Vec<ClipChunkRef> = Vec.new<ClipChunkRef>()
+    chunks2.push(ClipChunkRef { clip: "wave", first_frame: 1i32, frame_count: 96u16, bmot_hash: b2t_hash(171u8), byte_len: 195000u32 })
+    chunks2.push(ClipChunkRef { clip: "wave", first_frame: 97i32, frame_count: 24u16, bmot_hash: b2t_hash(205u8), byte_len: 50000u32 })
+    let timeline = AnimTimelineBody { active_clip: "wave", tracks: tracks, clip_chunks: chunks2 }
+    let tl_bytes = match timeline.encode() { .Ok(b) => b, .Err(_) => return }
+    std.test.assert_eq("timeline body rt", AnimTimelineBody.decode(tl_bytes), .Ok(timeline))
+
+    let bv = Bku2BinVal.map_empty()
+    bv = bv.map_put("mode", .Str { value: "pull" })
+    bv = bv.map_put("frame", .I64 { value: 12i64 })
+    let bvb = match b2_encode_binval(bv.clone()) { .Ok(b) => b, .Err(_) => return }
+    let dec = match b2_decode_binval_prefix(bvb) { .Ok(p) => p, .Err(_) => return }
+    std.test.assert_eq("binval used", dec.1, bvb.len())
+    std.test.assert_eq("binval rt", dec.0, bv)
+    std.test.assert_eq_str("binval sorted json", bv.to_input_json().encode(), "{\"frame\":12,\"mode\":\"pull\"}")
+
+    let h = b2t_hash(66u8)
+    let entries: Vec<ExtStateSyncEntry> = Vec.new<ExtStateSyncEntry>()
+    entries.push(ExtStateSyncEntry { entity: "BoxA", slot_id: "baku.test_ext.box.v1", blake3: h, bytes: b2t_u8s("state") })
+    let sync = encode_ext_state_sync(entries.clone())
+    std.test.assert_eq("ext sync rt", decode_ext_state_sync(sync), .Ok(entries))
+    std.test.assert_eq("ext get args", decode_ext_state_get_args(encode_ext_state_get_args("BoxA", "slot")), .Ok(("BoxA", "slot")))
+    std.test.assert_eq("ext get reply", decode_ext_state_get_reply(encode_ext_state_get_reply(true, h, b2t_u8s("xy"))), .Ok((true, h, b2t_u8s("xy"))))
+    std.test.assert_eq("ext set args", decode_ext_state_set_args(encode_ext_state_set_args("BoxA", "slot", b2t_u8s("raw"))), .Ok(("BoxA", "slot", b2t_u8s("raw"))))
+    std.test.assert_eq("ext set reply", decode_ext_state_set_reply(encode_ext_state_set_reply(h, 8u32)), .Ok((h, 8u32)))
+    std.test.assert_eq("ext op args", decode_ext_op_call_args(encode_ext_op_call_args("op", b2t_u8s("req"))), .Ok(("op", b2t_u8s("req"))))
+    std.test.assert_eq("ext op reply", decode_ext_op_call_reply(encode_ext_op_call_reply(b2t_u8s("resp"))), .Ok(b2t_u8s("resp")))
+    std.test.assert_eq("ext panel args", decode_ext_panel_v2_args(encode_ext_panel_v2_args("panel", "BoxA")), .Ok(("panel", "BoxA")))
+    std.test.assert_eq("ext overlay args", decode_ext_overlay_v2_args(encode_ext_overlay_v2_args("ov", "BoxA", 1.25, b2t_u8s("ev"))), .Ok(("ov", "BoxA", 1.25, b2t_u8s("ev"))))
+    std.test.assert_eq("ext overlay reply", decode_ext_overlay_v2_reply(encode_ext_overlay_v2_reply(b2t_u8s("bov1"), b2t_u8s("upd"))), .Ok((b2t_u8s("bov1"), b2t_u8s("upd"))))
+    std.test.assert_eq("ephem state meta", decode_ephem_ext_state_meta(encode_ephem_ext_state_meta("BoxA", "slot")), .Ok(("BoxA", "slot")))
+    std.test.assert_eq("ephem overlay meta", decode_ephem_ext_overlay_meta(encode_ephem_ext_overlay_meta("ov", "BoxA")), .Ok(("ov", "BoxA")))
+
+    let cp = CyclesProgressiveMeta { spp: 16u16, max_spp: 64u16, width: 320u32, height: 180u32, format: RASTER_FMT_QOI }
+    std.test.assert_eq("cp meta rt", CyclesProgressiveMeta.from_bytes(cp.to_bytes()), .Ok(cp.clone()))
+    std.test.assert_eq("cp meta len", CyclesProgressiveMeta.from_bytes(Vec.filled(12u64, 0u8)), .Err("CyclesProgressiveMeta must be 13 bytes"))
+    let badcp = cp.to_bytes()
+    badcp[12] = 2u8
+    std.test.assert_eq("cp meta fmt", CyclesProgressiveMeta.from_bytes(badcp), .Err("unsupported CyclesProgressive format"))
+    let lbm = LiveBonePoseMeta { frame: 12i32, bone_count: 2u16, solve_us: 94u32 }
+    std.test.assert_eq("lb meta rt", LiveBonePoseMeta.from_bytes(lbm.to_bytes()), .Ok(lbm))
+    std.test.assert_eq("lb meta len", LiveBonePoseMeta.from_bytes(Vec.filled(9u64, 0u8)), .Err("LiveBonePoseMeta must be 10 bytes"))
+    let pal: Vec<[f32; 16]> = Vec.new<[f32; 16]>()
+    pal.push(b2t_mat16()); pal.push(b2t_mat16()); pal.push(b2t_mat16())
+    let pose = LiveBonePoseData { rig_world: b2t_mat16(), bone_palette: pal, overlay_bytes: b2t_u8s("overlay") }
+    let poseb = match pose.encode(2u16) { .Ok(b) => b, .Err(_) => return }
+    std.test.assert_eq("pose rt", LiveBonePoseData.decode(poseb, 2u16), .Ok(pose.clone()))
+    std.test.assert_eq("pose wrong count", pose.encode(3u16), .Err("LiveBonePoseData bone_palette length must equal bone_count + 1"))
+}
+
+test "t_b2_header_offsets_enum_tags_and_default_prio" {
+    let hello = Hello.new(ALL_LOCAL_CAPS, b2t_u8s("tok"))
+    let payload = match (Bku2Frame.Hello { hello: hello }).encode_payload() { .Ok(b) => b, .Err(_) => return }
+    std.test.assert_eq("hello proto offset", std.bytes.load_u32_le(payload, 0u64), 2u32)
+    std.test.assert_eq_str("hello schema", std.text.from_utf8_slice(payload[4..36]) ?? "", SCHEMA_HASH_STR)
+    std.test.assert_eq("hello caps offset", std.bytes.load_u32_le(payload, 36u64), 15u32)
+    std.test.assert_eq("hello inline offset", std.bytes.load_u32_le(payload, 40u64), 32768u32)
+    std.test.assert_eq("hello credit offset", std.bytes.load_u64_le(payload, 44u64), 16777216u64)
+    std.test.assert_eq("hello auth len", std.bytes.load_u32_le(payload, 52u64), 3u32)
+    std.test.assert_eq_str("hello auth", std.text.from_utf8_slice(payload[56..59]) ?? "", "tok")
+
+    let hdr = ChunkHeader { frame_kind: .BlobData, prio: PRIO_BULK, chunk_flags: CHUNK_FLAG_FIRST | CHUNK_FLAG_LAST, lane: .Bulk, stream_id: 1000u32, chunk_len: 65536u32 }
+    let raw = match hdr.to_bytes() { .Ok(b) => b, .Err(_) => return }
+    std.test.assert_eq("hdr len", raw.len(), 12u64)
+    std.test.assert_eq("hdr kind", raw[0], 5u8)
+    std.test.assert_eq("hdr prio", raw[1], 10u8)
+    std.test.assert_eq("hdr flags", raw[2], 3u8)
+    std.test.assert_eq("hdr lane", raw[3], 3u8)
+    std.test.assert_eq("hdr stream", std.bytes.load_u32_le(raw, 4u64), 1000u32)
+    std.test.assert_eq("hdr chunk", std.bytes.load_u32_le(raw, 8u64), 65536u32)
+    std.test.assert_eq("hdr rt", ChunkHeader.from_bytes(raw), .Ok(hdr))
+
+    let ki: u64 = 1u64
+    while ki <= 8u64 {
+        let k = match FrameKind.from_u8(ki.to_u8()) { .Some(v) => v, .None => return }
+        std.test.assert_eq("kind roundtrip", k.as_u8(), ki.to_u8())
+        ki = ki + 1u64
+    }
+    std.test.assert_eq("kind zero", FrameKind.from_u8(0u8), .None)
+    std.test.assert_eq("lane mapping control", lane_for_prio(100u8), .Control)
+    std.test.assert_eq("lane mapping interactive", lane_for_prio(80u8), .Interactive)
+    std.test.assert_eq("lane mapping output", lane_for_prio(40u8), .Output)
+    std.test.assert_eq("lane mapping bulk", lane_for_prio(10u8), .Bulk)
+    std.test.assert_eq("prio lane", prio_for_lane(.Interactive), 80u8)
+    let op: u16 = 1u16
+    while op <= 19u16 {
+        let aop = match ActionOp.from_u16(op) { .Some(v) => v, .None => return }
+        std.test.assert_eq("action op roundtrip", aop.as_u16(), op)
+        op = op + 1u16
+    }
+    std.test.assert_eq("action op zero", ActionOp.from_u16(0u16), .None)
+    std.test.assert_eq("requires control setframe", ActionOp.SetFrame.requires_control(), true)
+    std.test.assert_eq("requires control extlist", ActionOp.ExtList.requires_control(), false)
+    std.test.assert_eq("requires control extstate set", ActionOp.ExtStateSet.requires_control(), true)
+
+    let empty_state = Bku2Frame.State { state: StateFrame { topic: .Logs, rev: 0u64, base_rev: 0u64, acked_seq: 0u64, trace_id: 0u64, actor_role: .System, superseded: 0u8, body: Vec.new<u8>(), refs: Vec.new<BlobRef>(), inline: Vec.new<InlineBlob>() } }
+    std.test.assert_eq("scene prio 80", (Bku2Frame.State { state: StateFrame { topic: .Scene, rev: 0u64, base_rev: 0u64, acked_seq: 0u64, trace_id: 0u64, actor_role: .System, superseded: 0u8, body: Vec.new<u8>(), refs: Vec.new<BlobRef>(), inline: Vec.new<InlineBlob>() } }).default_prio(), PRIO_INTERACTIVE)
+    std.test.assert_eq("logs prio 40", empty_state.default_prio(), PRIO_OUTPUT)
+    std.test.assert_eq("hello prio", (Bku2Frame.Hello { hello: Hello.new(0u32, Vec.new<u8>()) }).default_prio(), PRIO_CONTROL)
+    let inline_blob = Bku2Frame.BlobData { data: BlobData { req_id: 0u64, hash: b2t_hash(0u8), offset: 0u64, total_len: 1u64, encoding: 0u8, payload: .Inline { data: b2t_u8s("a") } } }
+    std.test.assert_eq("inline blob prio", inline_blob.default_prio(), PRIO_BULK)
+    let fd_blob = Bku2Frame.BlobData { data: BlobData { req_id: 0u64, hash: b2t_hash(0u8), offset: 0u64, total_len: 1u64, encoding: 0u8, payload: .RegionFd { map_len: 4096u64, slice_offset: 0u64, slice_len: 1u64 } } }
+    std.test.assert_eq("region blob prio", fd_blob.default_prio(), PRIO_INTERACTIVE)
+}
+
+test "t_b2_live_handshake_mux_and_credit_refill" {
+    let sched = PriorityScheduler.new()
+    let asm = ChunkAssembler.new()
+    let delivered: Vec<Bku2Frame> = Vec.new<Bku2Frame>()
+    let hello = Bku2Frame.Hello { hello: Hello.new(ALL_LOCAL_CAPS, b2t_u8s("auth")) }
+    let _ = sched.enqueue(hello)
+    let blob = Bku2Frame.BlobData { data: BlobData { req_id: 9u64, hash: b2t_hash(9u8), offset: 0u64, total_len: 4300000u64, encoding: 0u8, payload: .Inline { data: Vec.filled(4300000u64, 9u8) } } }
+    let _ = sched.enqueue(blob)
+    let state = Bku2Frame.State { state: StateFrame { topic: .ExtState, rev: 3u64, base_rev: 2u64, acked_seq: 0u64, trace_id: 0u64, actor_role: .Agent, superseded: 0u8, body: encode_ext_state_sync({
+        let es: Vec<ExtStateSyncEntry> = Vec.new<ExtStateSyncEntry>()
+        es.push(ExtStateSyncEntry { entity: "BoxA", slot_id: "slot", blake3: b2t_hash(66u8), bytes: b2t_u8s("state") })
+        es
+    }), refs: Vec.new<BlobRef>(), inline: Vec.new<InlineBlob>() } }
+    let _ = sched.enqueue(state)
+    let tracker = CreditTracker.new()
+    let refills: Vec<u64> = Vec.new<u64>()
+    loop {
+        let ch = match sched.pop_next_chunk() {
+            .Ok(.Some(c)) => c,
+            _ => break,
+        }
+        match tracker.consume_chunk(ch.header.chunk_len) {
+            .Some(n) => refills.push(n),
+            .None => (),
+        }
+        let _ = b2t_feed_chunk(mut asm, mut delivered, ch, .None)
+    }
+    std.test.assert_eq("live delivered count", delivered.len(), 3u64)
+    std.test.assert_eq("hello first", delivered[0].kind(), .Hello)
+    std.test.assert_eq("state preempts bulk", delivered[1].kind(), .State)
+    std.test.assert_eq("blob last", delivered[2].kind(), .BlobData)
+    std.test.assert_eq("credit consumed total", tracker.total_consumed > 0u64, true)
+    std.test.assert_eq("credit refilled once", refills.len(), 1u64)
+}
+
+
+
+priv fn t_bku1_payload(call: Call, id: u32) -> Vec<u8> {
+    let req = match Call.encode_request(call, id, .None, .None) {
+        .Ok(v) => v,
+        .Err(_) => return Vec.new<u8>(),
+    }
+    let out = Vec.with_capacity<u8>(5u64 + req.len())
+    out.push_byte(req[4])
+    out.push_u32_le(id)
+    out.push_bytes(req[16..])
+    out
+}
+
+test "t_bku1_error_heartbeat_and_roundtrip" {
+    let hb = match proto_bku1_encode_hb([42u8, 0u8, 0u8, 0u8]) {
+        .Ok(v) => v,
+        .Err(_) => {
+            std.test.assert_msg(false, "hb failed")
+            return
+        },
+    }
+    std.test.assert_eq("hb len", hb.len(), 12u64)
+    std.test.assert_eq("hb op", hb[0], 0x81u8)
+    std.test.assert_eq("hb flags", hb[1], 0u8)
+    std.test.assert_eq("hb reserved", hb[2], 0u8)
+    std.test.assert_eq("hb reserved3", hb[3], 0u8)
+    std.test.assert_eq("hb id", std.bytes.load_u32_le(hb, 4u64), 42u32)
+    std.test.assert_eq("hb body", std.bytes.load_u32_le(hb, 8u64), 0u32)
+    std.test.assert_eq("hb equals helper", hb, encode_heartbeat_frame(42u32))
+
+    let bsl = Vec.with_capacity<u8>(64u64)
+    bsl.push_u32_le(3u32)
+    bsl.push_u32_le(17u32)
+    bsl.push_str("PERMISSION_DENIED")
+    bsl.push_u32_le(17u32)
+    bsl.push_str("read-only desired")
+    bsl.push_u32_le(5u32)
+    bsl.push_str("hint!")
+    let err_pl = Vec.with_capacity<u8>(4u64 + bsl.len())
+    err_pl.push_u32_le(77u32)
+    err_pl.push_bytes(bsl.view_of())
+    let ef = match proto_bku1_encode_err(err_pl) {
+        .Ok(v) => v,
+        .Err(_) => {
+            std.test.assert_msg(false, "err failed")
+            return
+        },
+    }
+    std.test.assert_eq("err op", ef[0], 0x80u8)
+    std.test.assert_eq("err id", std.bytes.load_u32_le(ef, 4u64), 77u32)
+    std.test.assert_eq("err equals helper", ef, encode_error_frame(77u32, "PERMISSION_DENIED", "read-only desired", "hint!"))
+    let ef2 = match proto_bku1_encode_err([5u8, 0u8, 0u8, 0u8]) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    std.test.assert_eq("err fallback", ef2, encode_error_frame(5u32, "SESSION_ERROR", "", ""))
+
+    let snap_pl = t_bku1_payload(.Snapshot { session: "default" }, 9u32)
+    let vrc = match proto_bku1_validate(snap_pl) {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.test.assert_msg(false, "validate failed")
+            return
+        },
+    }
+    std.test.assert_eq("validate rc", vrc.0, 0i32)
+    std.test.assert_eq("validate empty", vrc.1.len(), 0u64)
+    let dec = match proto_bku1_decode_call(snap_pl) {
+        .Ok(p) => p,
+        .Err(_) => return,
+    }
+    std.test.assert_eq("snapshot rc", dec.0, 0i32)
+    let out = dec.1
+    std.test.assert_eq("snapshot route", out[0], 2u8)
+    std.test.assert_eq("snapshot is_render", out[1], 0u8)
+    std.test.assert_eq("snapshot has_session", out[2], 1u8)
+    let slen = std.bytes.load_u32_le(out, 3u64).to_u64()
+    std.test.assert_eq("snapshot session", std.text.from_utf8_slice(out[7..7 + slen]) ?? "", "default")
+    let off = 7u64 + slen
+    std.test.assert_eq("snapshot obs kind", out[off], 0u8)
+    let olen = std.bytes.load_u32_le(out, off + 1u64).to_u64()
+    std.test.assert_eq("snapshot obs len", olen, 0u64)
+    std.test.assert_eq("snapshot req control", out[off + 5u64], 0u8)
+    std.test.assert_eq("snapshot claims", out[off + 6u64], 0u8)
+
+    let set_pl = t_bku1_payload(.SetFrame { session: "default", frame: 3i32 }, 10u32)
+    let dec2 = match proto_bku1_decode_call(set_pl) {
+        .Ok(p) => p.1,
+        .Err(_) => return,
+    }
+    std.test.assert_eq("setframe route", dec2[0], 1u8)
+    std.test.assert_eq("setframe is_render", dec2[1], 0u8)
+    let n = dec2.len()
+    std.test.assert_eq("setframe requires control", dec2[n - 2u64], 1u8)
+    std.test.assert_eq("setframe claims", dec2[n - 1u64], 0u8)
+
+    let host_pl = Vec.with_capacity<u8>(5u64)
+    host_pl.push_byte(0x1fu8)
+    host_pl.push_u32_le(11u32)
+    let hc = match proto_bku1_decode_call(host_pl) {
+        .Ok(p) => p,
+        .Err(_) => return,
+    }
+    std.test.assert_eq("hostcaps rc", hc.0, 0i32)
+    std.test.assert_eq("hostcaps len", hc.1.len(), 14u64)
+    std.test.assert_eq("hostcaps route", hc.1[0], 3u8)
+    std.test.assert_eq("hostcaps obs", hc.1[7], 5u8)
+
+    let bad_pl = Vec.with_capacity<u8>(5u64)
+    bad_pl.push_byte(0x05u8)
+    bad_pl.push_u32_le(12u32)
+    let bad = match proto_bku1_validate(bad_pl) {
+        .Ok(p) => p,
+        .Err(_) => return,
+    }
+    std.test.assert_eq("bad validate rc", bad.0, 1i32)
+    std.test.assert_eq("bad err frame", bad.1, encode_error_frame(0u32, "SESSION_ERROR", "invalid baku.bin-rpc/1 frame", ""))
+    let bad2 = match proto_bku1_decode_call(bad_pl) {
+        .Ok(p) => p,
+        .Err(_) => return,
+    }
+    std.test.assert_eq("bad decode rc", bad2.0, 1i32)
+    std.test.assert_eq("bad decode frame", bad2.1, bad.1)
+
+    // SessionRpc sub 1 (ExtList) with no session_list_json.
+    let ext_pl = Vec.with_capacity<u8>(16u64)
+    ext_pl.push_u32_le(1u32)
+    ext_pl.push_u32_le(13u32)
+    ext_pl.push_u32_le(0u32)
+    let ext_frame = match proto_bku1_session_rpc(ext_pl, .None) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    match Frame.decode(ext_frame, 13u32) {
+        .Ok(fr) => match fr.response {
+            .ExtList { extensions } => std.test.assert_eq("ext list empty", extensions.len(), 0u64),
+            _ => std.test.assert_msg(false, "expected extlist"),
+        },
+        .Err(_) => std.test.assert_msg(false, "ext frame decode failed"),
+    }
+}
+
+test "t_qoi_roundtrip_zero_png_and_bku2_qoi_frames" {
+    let w = 64u32
+    let h = 36u32
+    let rgba = Vec.with_capacity<u8>((w * h * 4u32).to_u64())
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let r = ((x * 255u32) / w).to_u8()
+            let g = ((y * 255u32) / h).to_u8()
+            let b = ((x ^ y) & 255u32).to_u8()
+            let a = if (x + y) % 17u32 == 0u32 { 180u8 } else { 255u8 }
+            rgba.push_byte(r)
+            rgba.push_byte(g)
+            rgba.push_byte(b)
+            rgba.push_byte(a)
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    let qoi = match qoi_encode_rgba8(w, h, rgba, 0u8) {
+        .Ok(b) => b,
+        .Err(_) => {
+            std.test.assert_msg(false, "qoi encode failed")
+            return
+        },
+    }
+    std.test.assert_eq("qoi magic0", qoi[0], 113u8)
+    std.test.assert_eq("qoi magic1", qoi[1], 111u8)
+    std.test.assert_eq("qoi magic2", qoi[2], 105u8)
+    std.test.assert_eq("qoi magic3", qoi[3], 102u8)
+    std.test.assert_eq("qoi not png", qoi[0] == 137u8 && qoi[1] == 80u8 && qoi[2] == 78u8 && qoi[3] == 71u8, false)
+    let img = match qoi_decode_rgba8(qoi) {
+        .Ok(v) => v,
+        .Err(_) => {
+            std.test.assert_msg(false, "qoi decode failed")
+            return
+        },
+    }
+    std.test.assert_eq("qoi width", img.width, w)
+    std.test.assert_eq("qoi height", img.height, h)
+    std.test.assert_eq("qoi pixels", img.pixels, rgba)
+
+    let meta = CyclesProgressiveMeta { spp: 16u16, max_spp: 64u16, width: w, height: h, format: RASTER_FMT_QOI }
+    let eph = Bku2Frame.Ephemeral { eph: Ephemeral {
+        topic: .CyclesLive,
+        key: 0u32,
+        seq: 4u64,
+        acked_seq: 9u64,
+        trace_id: 2886758964u64,
+        kind: .CyclesProgressive,
+        meta: meta.to_bytes(),
+        payload: .Inline { data: qoi },
+    } }
+    let raw = match eph.encode_payload() { .Ok(v) => v, .Err(_) => return }
+    let dec = match Bku2Frame.decode_payload(.Ephemeral, raw) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    match dec {
+        .Ephemeral { eph } => {
+            let dm = match CyclesProgressiveMeta.from_bytes(eph.meta) { .Ok(m) => m, .Err(_) => return }
+            std.test.assert_eq("qoi meta rt", dm, meta)
+            match eph.payload {
+                .Inline { data } => {
+                    let img2 = match qoi_decode_rgba8(data) { .Ok(v) => v, .Err(_) => return }
+                    std.test.assert_eq("qoi eph pixels", img2.pixels, rgba)
+                }
+                _ => std.test.assert_msg(false, "expected inline qoi"),
+            }
+        }
+        _ => std.test.assert_msg(false, "expected ephemeral"),
+    }
+    let qbytes = match qoi_encode_rgba8(w, h, rgba, 0u8) { .Ok(b) => b, .Err(_) => return }
+    let blob = Bku2Frame.BlobData { data: BlobData {
+        req_id: 77u64,
+        hash: b2t_hash(85u8),
+        offset: 0u64,
+        total_len: qbytes.len(),
+        encoding: ENCODING_QOI,
+        payload: .Inline { data: qbytes },
+    } }
+    let rawb = match blob.encode_payload() { .Ok(v) => v, .Err(_) => return }
+    let decb = match Bku2Frame.decode_payload(.BlobData, rawb) { .Ok(v) => v, .Err(_) => return }
+    std.test.assert_eq("qoi blob rt", decb, blob)
+}
+
+test "t_daemon_codec_bku2_normalize_and_encode_chunks" {
+    // Hello raw -> normalized valid=1
+    let hello = Bku2Frame.Hello { hello: Hello.new(ALL_LOCAL_CAPS, b2t_u8s("tok")) }
+    let hp = match hello.encode_payload() { .Ok(v) => v, .Err(_) => return }
+    let hin = Vec.with_capacity<u8>(1u64 + hp.len())
+    hin.push_byte(1u8)
+    hin.push_bytes(hp.view_of())
+    let hnorm = match proto_bku2_decode_frame(hin) { .Ok(v) => v, .Err(_) => return }
+    std.test.assert_eq("norm hello kind", hnorm[0], 1u8)
+    std.test.assert_eq("norm hello valid", hnorm[1], 1u8)
+    std.test.assert_eq("norm hello proto", std.bytes.load_u32_le(hnorm, 2u64), 2u32)
+    std.test.assert_eq("norm hello caps", std.bytes.load_u32_le(hnorm, 6u64), 15u32)
+    std.test.assert_eq("norm hello inline", std.bytes.load_u32_le(hnorm, 10u64), 32768u32)
+    std.test.assert_eq("norm hello credit", std.bytes.load_u64_le(hnorm, 14u64), 16777216u64)
+    std.test.assert_eq("norm hello auth len", std.bytes.load_u32_le(hnorm, 22u64), 3u32)
+    std.test.assert_eq_str("norm hello auth", std.text.from_utf8_slice(hnorm[26..29]) ?? "", "tok")
+
+    // Control Subscribe normalized order: op, topic, max_hz, base_rev, lp subject
+    let sub = Bku2Frame.Control { ctrl: .Subscribe { topic: .Scene, subject: "default", max_hz: 120u16, base_rev: 7u64 } }
+    let sp = match sub.encode_payload() { .Ok(v) => v, .Err(_) => return }
+    let sin = Vec.with_capacity<u8>(1u64 + sp.len())
+    sin.push_byte(2u8)
+    sin.push_bytes(sp.view_of())
+    let snorm = match proto_bku2_decode_frame(sin) { .Ok(v) => v, .Err(_) => return }
+    std.test.assert_eq("sub kind", snorm[0], 2u8)
+    std.test.assert_eq("sub op", snorm[1], 0u8)
+    std.test.assert_eq("sub topic", snorm[2], 1u8)
+    std.test.assert_eq("sub max_hz", std.bytes.load_u16_le(snorm, 3u64), 120u16)
+    std.test.assert_eq("sub base_rev", std.bytes.load_u64_le(snorm, 5u64), 7u64)
+    let sublen = std.bytes.load_u32_le(snorm, 13u64).to_u64()
+    std.test.assert_eq("sub subject len", sublen, 7u64)
+    std.test.assert_eq_str("sub subject", std.text.from_utf8_slice(snorm[17..17 + sublen]) ?? "", "default")
+
+    // Action ClipSelect normalized (idem None -> 16 zero bytes, packed tag 7)
+    let call = ActionCall.ClipSelect { ext_id: "baku.humanoid", actor: "Hero", clip: "wave" }
+    let act = match call.into_action(42u64, 1001u64, .Scene, 5u32, .None) { .Ok(a) => a, .Err(_) => return }
+    let af = Bku2Frame.Action { action: act }
+    let ap = match af.encode_payload() { .Ok(v) => v, .Err(_) => return }
+    let ain = Vec.with_capacity<u8>(1u64 + ap.len())
+    ain.push_byte(7u8)
+    ain.push_bytes(ap.view_of())
+    let anorm = match proto_bku2_decode_frame(ain) { .Ok(v) => v, .Err(_) => return }
+    std.test.assert_eq("act norm kind", anorm[0], 7u8)
+    std.test.assert_eq("act norm seq", std.bytes.load_u64_le(anorm, 1u64), 42u64)
+    std.test.assert_eq("act norm trace", std.bytes.load_u64_le(anorm, 9u64), 1001u64)
+    std.test.assert_eq("act norm topic", anorm[17], 1u8)
+    std.test.assert_eq("act norm coalesce", std.bytes.load_u32_le(anorm, 18u64), 5u32)
+    std.test.assert_eq("act norm has_idem", anorm[22], 0u8)
+    let z: u64 = 0u64
+    while z < 16u64 { std.test.assert_eq("act idem zero", anorm[23u64 + z], 0u8); z = z + 1u64 }
+    std.test.assert_eq("act norm op", std.bytes.load_u16_le(anorm, 39u64), 7u16)
+    let packed_len = std.bytes.load_u32_le(anorm, 41u64).to_u64()
+    let packed = anorm[45..45 + packed_len]
+    std.test.assert_eq("packed tag", packed[0], 7u8)
+    let e1len = std.bytes.load_u32_le(packed, 1u64).to_u64()
+    std.test.assert_eq_str("packed ext", std.text.from_utf8_slice(packed[5..5 + e1len]) ?? "", "baku.humanoid")
+
+    // ExtInvoke clip_select synthetic tag 254
+    let inv = Bku2BinVal.map_empty()
+    inv = inv.map_put("clip", .Str { value: "wave" })
+    inv = inv.map_put("actor", .Str { value: "Hero" })
+    let inv_call = ActionCall.ExtInvoke { ext_id: "baku.humanoid", operation: "baku.clip_select", input: inv }
+    let inv_act = match inv_call.into_action(7u64, 8u64, .Scene, 0u32, .None) { .Ok(a) => a, .Err(_) => return }
+    let invf = Bku2Frame.Action { action: inv_act }
+    let invp = match invf.encode_payload() { .Ok(v) => v, .Err(_) => return }
+    let invin = Vec.with_capacity<u8>(1u64 + invp.len())
+    invin.push_byte(7u8)
+    invin.push_bytes(invp.view_of())
+    let invnorm = match proto_bku2_decode_frame(invin) { .Ok(v) => v, .Err(_) => return }
+    let ipl = std.bytes.load_u32_le(invnorm, 41u64).to_u64()
+    let ipacked = invnorm[45..45 + ipl]
+    std.test.assert_eq("inv synthetic tag", ipacked[0], 254u8)
+
+    // Encode server Hello wire chunk (sub 0)
+    let wh = Vec.with_capacity<u8>(12u64)
+    wh.push_u32_le(0u32)
+    wh.push_u32_le(9u32)
+    wh.push_u32_le(ALL_LOCAL_CAPS)
+    let hello_wire = match proto_bku2_encode_frame(wh, true, Vec.new<u8>(), .None) { .Ok(v) => v, .Err(_) => return }
+    std.test.assert_eq("hello wire len", hello_wire.len(), 12u64 + 56u64)
+    let whdr = match ChunkHeader.from_bytes(hello_wire[0..12]) { .Ok(h) => h, .Err(_) => return }
+    std.test.assert_eq("hello wire kind", whdr.frame_kind, .Hello)
+    std.test.assert_eq("hello wire prio", whdr.prio, PRIO_CONTROL)
+    std.test.assert_eq("hello wire flags", whdr.chunk_flags, 3u8)
+    std.test.assert_eq("hello wire lane", whdr.lane, .Control)
+    std.test.assert_eq("hello wire stream", whdr.stream_id, 9u32)
+    std.test.assert_eq("hello wire chunk", whdr.chunk_len, 56u32)
+    std.test.assert_eq("hello wire proto", std.bytes.load_u32_le(hello_wire, 12u64), 2u32)
+    std.test.assert_eq("hello wire caps", std.bytes.load_u32_le(hello_wire, 48u64), ALL_LOCAL_CAPS)
+    let hello_remote = match proto_bku2_encode_frame(wh, false, Vec.new<u8>(), .None) { .Ok(v) => v, .Err(_) => return }
+    std.test.assert_eq("hello wire remote caps", std.bytes.load_u32_le(hello_remote, 48u64), ALL_REMOTE_CAPS)
+
+    // Encode Reply wire chunk (sub 1) and decode payload back
+    let rp = Vec.with_capacity<u8>(64u64)
+    rp.push_u32_le(1u32)
+    rp.push_u32_le(4u32)
+    rp.push_u64_le(42u64)
+    rp.push_u64_le(1001u64)
+    rp.push_u64_le(8u64)
+    rp.push_byte(0u8)
+    rp.push_u32_le(0u32)
+    rp.push_u32_le(0u32)
+    rp.push_byte(1u8)
+    rp.push_u32_le(2u32)
+    rp.push_bytes(b2t_u8s("ok").view_of())
+    let rwire = match proto_bku2_encode_frame(rp, true, Vec.new<u8>(), .None) { .Ok(v) => v, .Err(_) => return }
+    let rhdr = match ChunkHeader.from_bytes(rwire[0..12]) { .Ok(h) => h, .Err(_) => return }
+    std.test.assert_eq("reply wire kind", rhdr.frame_kind, .Reply)
+    std.test.assert_eq("reply wire prio", rhdr.prio, PRIO_INTERACTIVE)
+    std.test.assert_eq("reply wire len", rhdr.chunk_len.to_u64(), rwire.len() - 12u64)
+    match Bku2Frame.decode_payload(.Reply, rwire[12..]) {
+        .Ok(.Reply { reply }) => {
+            std.test.assert_eq("reply wire seq", reply.seq, 42u64)
+            std.test.assert_eq("reply wire status", reply.status, .Ok)
+            match reply.value {
+                .Some(v) => std.test.assert_eq_str("reply wire val", std.text.from_utf8_slice(v) ?? "", "ok"),
+                .None => std.test.assert_msg(false, "expected reply value"),
+            }
+        }
+        _ => std.test.assert_msg(false, "reply wire decode failed"),
+    }
+
+    // sub 4 ext list bytes passthrough
+    let ep = Vec.with_capacity<u8>(12u64)
+    ep.push_u32_le(4u32)
+    ep.push_u32_le(1u32)
+    let extraw = b2t_u8s("ext-list-body")
+    match proto_bku2_encode_frame(ep, true, extraw, .None) {
+        .Ok(v) => std.test.assert_eq_str("ext passthrough", std.text.from_utf8_slice(v) ?? "", "ext-list-body"),
+        .Err(_) => std.test.assert_msg(false, "ext encode failed"),
+    }
+
+    // sub 5 session list body through a03 Response
+    let sp2 = Vec.with_capacity<u8>(24u64)
+    sp2.push_u32_le(5u32)
+    sp2.push_u32_le(2u32)
+    sp2.push_u32_le(1u32)
+    sp2.push_byte(46u8)
+    let entries: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let se = std.json.object()
+    se.push("session", std.json.Value.Str { value: "default" })
+    se.push("peer", std.json.Value.Str { value: "" })
+    se.push("blend_path", std.json.Value.Str { value: "hero.blend" })
+    se.push("dirty", std.json.Value.Bool { value: false })
+    se.push("frame", std.json.Value.from_i64(1i64))
+    se.push("state", std.json.Value.Str { value: "running" })
+    se.push("readonly", std.json.Value.Bool { value: false })
+    std.buf.push(mut entries, se.finish())
+    let lo = std.json.object()
+    lo.push("entries", std.json.Value.List { items: entries })
+    let slist = match proto_bku2_encode_frame(sp2, true, Vec.new<u8>(), .Some(lo.finish())) { .Ok(v) => v, .Err(_) => return }
+    match Response.decode_body_prefix(0x82u8, slist) {
+        .Ok(pair) => match pair.0 {
+            .List { sessions } => {
+                std.test.assert_eq("session list len", sessions.len(), 1u64)
+                std.test.assert_eq_str("session list name", sessions[0].name, "default")
+            }
+            _ => std.test.assert_msg(false, "expected list response"),
+        },
+        .Err(_) => std.test.assert_msg(false, "session list decode failed"),
+    }
+
+    // wrap envelope (sub 3)
+    let st = Bku2Frame.State { state: StateFrame { topic: .Logs, rev: 1u64, base_rev: 0u64, acked_seq: 0u64, trace_id: 0u64, actor_role: .System, superseded: 0u8, body: b2t_u8s("x"), refs: Vec.new<BlobRef>(), inline: Vec.new<InlineBlob>() } }
+    let stp = match st.encode_payload() { .Ok(v) => v, .Err(_) => return }
+    let wp = Vec.with_capacity<u8>(16u64 + stp.len())
+    wp.push_u32_le(3u32)
+    wp.push_u32_le(6u32)
+    wp.push_byte(3u8)
+    wp.push_byte(PRIO_OUTPUT)
+    wp.push_u32_le(stp.len().to_u32())
+    wp.push_bytes(stp.view_of())
+    let wwire = match proto_bku2_encode_frame(wp, true, Vec.new<u8>(), .None) { .Ok(v) => v, .Err(_) => return }
+    let wchdr = match ChunkHeader.from_bytes(wwire[0..12]) { .Ok(h) => h, .Err(_) => return }
+    std.test.assert_eq("wrap kind", wchdr.frame_kind, .State)
+    std.test.assert_eq("wrap prio", wchdr.prio, PRIO_OUTPUT)
+    std.test.assert_eq("wrap lane", wchdr.lane, .Output)
+    std.test.assert_eq("wrap stream", wchdr.stream_id, 6u32)
+}
+
+
+
+test "t_daemon_codec_bku1_sample_and_session_list" {
+    // Preview sample (kind=1): encode header {"png_bytes":3} + payload abc.
+    let hobj = std.json.object()
+    hobj.push("png_bytes", std.json.Value.from_u64(3u64))
+    let hval = hobj.finish()
+    let htext = json_encode_sorted(hval.clone())
+    let hbytes = std.bytes.of_str(htext)
+    let body = b2t_u8s("abc")
+    let sample = Vec.with_capacity<u8>(1u64 + 8u64 + 4u64 + hbytes.len() + 4u64 + body.len())
+    sample.push_byte(1u8)
+    sample.push_u64_le(5u64)
+    sample.push_u32_le(hbytes.len().to_u32())
+    sample.push_bytes(hbytes.view_of())
+    sample.push_u32_le(body.len().to_u32())
+    sample.push_bytes(body.view_of())
+    let input = Vec.with_capacity<u8>(4u64 + sample.len())
+    input.push_u32_le(21u32)
+    input.push_bytes(sample.view_of())
+    let got = match proto_bku1_encode_sample(input) { .Ok(v) => v, .Err(_) => {
+        std.test.assert_msg(false, "sample encode failed")
+        return
+    } }
+    let resp = match from_header(hval) { .Ok(r) => r, .Err(_) => return }
+    let expected = match Response.encode_prefix(resp, 21u32, 3u64) { .Ok(v) => v, .Err(_) => return }
+    expected.push_bytes(body.view_of())
+    std.test.assert_eq("preview sample exact", got, expected)
+    std.test.assert_eq("preview sample op", got[0], 0x84u8)
+    std.test.assert_eq("preview sample id", std.bytes.load_u32_le(got, 4u64), 21u32)
+    std.test.assert_eq_str("preview sample payload", std.text.from_utf8_slice(got[got.len() - 3u64..got.len()]) ?? "", "abc")
+
+    // Empty header returns empty sample bytes.
+    let empty_sample = Vec.with_capacity<u8>(21u64)
+    empty_sample.push_byte(0u8)
+    empty_sample.push_u64_le(0u64)
+    empty_sample.push_u32_le(0u32)
+    empty_sample.push_u32_le(0u32)
+    let empty_in = Vec.with_capacity<u8>(4u64 + empty_sample.len())
+    empty_in.push_u32_le(22u32)
+    empty_in.push_bytes(empty_sample.view_of())
+    match proto_bku1_encode_sample(empty_in) {
+        .Ok(v) => std.test.assert_eq("empty sample", v.len(), 0u64),
+        .Err(_) => std.test.assert_msg(false, "empty sample failed"),
+    }
+
+    // Scene mesh sample (kind=0) with one 4-byte mesh and _bku1_cameras removed.
+    let nobj = std.json.object()
+    nobj.push("schema", std.json.Value.Str { value: "baku.scene-delta/1" })
+    nobj.push("scene_revision", std.json.Value.from_u64(1u64))
+    let empty_objs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    nobj.push("objects", std.json.Value.List { items: empty_objs })
+    let empty_rem: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    nobj.push("removed", std.json.Value.List { items: empty_rem })
+    let meshes_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let mobj = std.json.object()
+    mobj.push("bytes", std.json.Value.from_u64(4u64))
+    std.buf.push(mut meshes_arr, mobj.finish())
+    nobj.push("meshes", std.json.Value.List { items: meshes_arr })
+    let cams_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    nobj.push("_bku1_cameras", std.json.Value.List { items: cams_arr })
+    let nhval = nobj.finish()
+    let nhtext = json_encode_sorted(nhval.clone())
+    let nhbytes = std.bytes.of_str(nhtext)
+    let mbytes = b2t_u8s("MESH")
+    let mesh_body = Vec.with_capacity<u8>(4u64 + 32u64 + 4u64 + 4u64)
+    mesh_body.push_u32_le(1u32)
+    let hh: u64 = 0u64
+    while hh < 32u64 { mesh_body.push_byte(170u8); hh = hh + 1u64 }
+    mesh_body.push_u32_le(4u32)
+    mesh_body.push_bytes(mbytes.view_of())
+    let nsample = Vec.with_capacity<u8>(1u64 + 8u64 + 4u64 + nhbytes.len() + 4u64 + mesh_body.len())
+    nsample.push_byte(0u8)
+    nsample.push_u64_le(2u64)
+    nsample.push_u32_le(nhbytes.len().to_u32())
+    nsample.push_bytes(nhbytes.view_of())
+    nsample.push_u32_le(mesh_body.len().to_u32())
+    nsample.push_bytes(mesh_body.view_of())
+    let ninput = Vec.with_capacity<u8>(4u64 + nsample.len())
+    ninput.push_u32_le(23u32)
+    ninput.push_bytes(nsample.view_of())
+    let ngot = match proto_bku1_encode_sample(ninput) { .Ok(v) => v, .Err(e) => {
+        std.test.assert_msg(false, "scene sample failed: ${e}")
+        return
+    } }
+    // Reply op 0x83 (Scene), id 23, with one 36-byte descriptor + 4-byte mesh payload.
+    std.test.assert_eq("scene sample op", ngot[0], 0x83u8)
+    std.test.assert_eq("scene sample id", std.bytes.load_u32_le(ngot, 4u64), 23u32)
+    let nlen = ngot.len()
+    std.test.assert_eq_str("scene sample mesh payload", std.text.from_utf8_slice(ngot[nlen - 4u64..nlen]) ?? "", "MESH")
+    std.test.assert_eq("scene sample mesh hash", ngot[nlen - 40u64], 170u8)
+    std.test.assert_eq("scene sample mesh len", std.bytes.load_u32_le(ngot, nlen - 8u64), 4u32)
+
+    // SessionRpc sub 0 (List) with supplied session_list_json.
+    let entries: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let se = std.json.object()
+    se.push("session", std.json.Value.Str { value: "default" })
+    se.push("peer", std.json.Value.Str { value: "" })
+    se.push("blend_path", std.json.Value.Str { value: "hero.blend" })
+    se.push("dirty", std.json.Value.Bool { value: false })
+    se.push("frame", std.json.Value.from_i64(1i64))
+    se.push("state", std.json.Value.Str { value: "running" })
+    se.push("readonly", std.json.Value.Bool { value: false })
+    std.buf.push(mut entries, se.finish())
+    let lo = std.json.object()
+    lo.push("entries", std.json.Value.List { items: entries })
+    let lval = lo.finish()
+    let rpc_pl = Vec.with_capacity<u8>(16u64)
+    rpc_pl.push_u32_le(0u32)
+    rpc_pl.push_u32_le(31u32)
+    rpc_pl.push_u32_le(1u32)
+    rpc_pl.push_byte(46u8)
+    let lframe = match proto_bku1_session_rpc(rpc_pl, .Some(lval.clone())) { .Ok(v) => v, .Err(_) => return }
+    let lresp = match from_header(lval) { .Ok(r) => r, .Err(_) => return }
+    let lexp = match Response.encode_prefix(lresp, 31u32, 0u64) { .Ok(v) => v, .Err(_) => return }
+    std.test.assert_eq("session rpc exact", lframe, lexp)
+    std.test.assert_eq("session rpc op", lframe[0], 0x82u8)
+    std.test.assert_eq("session rpc id", std.bytes.load_u32_le(lframe, 4u64), 31u32)
+}
+

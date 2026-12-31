@@ -14,8 +14,8 @@
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_core::dom::{Handle, Kind, NativeEngine};
-use ba_protocol::BaConfig;
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::BaConfig;
+use ba_commands::spec_abi::SpecRegistry;
 use serde_json::json;
 
 /// Reference Blender/Psyop Cryptomatte MurmurHash3_x86_32 (seed = 0) -> float32 conversion.

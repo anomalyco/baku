@@ -1654,7 +1654,15 @@ priv fn cb_acquire_lease(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex
     let secret = secret_opt ?? ""
     let session = cb_peer_session(peer)
     let exe_raw = if b.backend.self_exe.len() > 0u64 { b.backend.self_exe.clone() } else { "ba" }
-    let exe = exe_raw
+    let exe = if std.text.ends_with(exe_raw.clone(), "ba-daemon.exe") {
+        let base = try { std.path.parent_in(std.path.host_flavor(), exe_raw.clone())? } catch { std.NotFound { .. } => "" }
+        if base.len() > 0u64 { std.path.join(base, "ba.exe") } else { "ba.exe".clone() }
+    } else if std.text.ends_with(exe_raw.clone(), "ba-daemon") {
+        let base = try { std.path.parent_in(std.path.host_flavor(), exe_raw.clone())? } catch { std.NotFound { .. } => "" }
+        if base.len() > 0u64 { std.path.join(base, "ba") } else { "ba".clone() }
+    } else {
+        exe_raw.clone()
+    }
     let argv = Vec.new<str>()
     argv.push(exe.clone())
     argv.push("--session")

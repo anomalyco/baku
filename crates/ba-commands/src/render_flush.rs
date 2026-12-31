@@ -4,7 +4,7 @@
 //! separate unsaved Edit Mode geometry buffer; this check rejects any object
 //! left in an unsupported interactive paint/sculpt mode before staging.
 use ba_core::dom::{Kind, NativeEngine};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::json;
 
 /// Blender `eObjectMode` bitmask values (`DNA_object_enums.h`).

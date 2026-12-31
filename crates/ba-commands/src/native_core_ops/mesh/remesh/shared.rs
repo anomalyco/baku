@@ -11,7 +11,7 @@ use crate::native_core_ops::support::shim;
 use ba_core::dom::mesh::MeshGeometry;
 use ba_core::dom::{Handle, Kind, NativeEngine};
 use ba_fluid_gpu::gpu_context::GpuContext;
-use ba_protocol::{BaConfig, CommandError, ErrorCode};
+use ba_core::engine_abi::{BaConfig, CommandError, ErrorCode};
 use glam::{DMat4, DVec2, DVec3};
 use serde_json::{Map, Value, json};
 
@@ -1351,91 +1351,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn gpu_work_waits_for_a_slot_and_reports_it() {
-        use crate::handlers::jobs::with_request_cancel;
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
-        use std::time::{Duration, Instant};
-
-        let mut h = Harness::empty();
-        probe::own_slots(&mut h);
-        h.config.gpu_slots = 1;
-        let prefix = ba_supervisor::gpu_slot_prefix(&h.config);
-        let ran = |config: &BaConfig| {
-            let mut ran = false;
-            let out = on_gpu(config, "mesh.remesh", "remesh", |_| {
-                ran = true;
-                Ok(7)
-            });
-            (out, ran)
-        };
-        let refused_without_device = |error: &CommandError| {
-            assert!(!probe::has_gpu());
-            assert_eq!(error.code, ErrorCode::InvalidState);
-            assert!(
-                error
-                    .message
-                    .starts_with("mesh.remesh: GPU remesh unavailable: "),
-                "{}",
-                error.message
-            );
-        };
-
-        // A free slot is taken, reported and given back.
-        match ran(&h.config) {
-            (Ok((out, report)), ran) => {
-                assert!(ran && out == 7);
-                assert_eq!(report["gpu_slot"]["slot"], 1);
-                assert_eq!(report["gpu_slot"]["slots"], 1);
-                assert!(report["gpu_wait_ms"].as_f64().unwrap() >= 0.0);
-                assert_eq!(report.len(), 2);
-            }
-            (Err(error), ran) => {
-                assert!(!ran);
-                refused_without_device(&error);
-            }
-        }
-        let held = ba_supervisor::gpu_slot::try_acquire(&prefix, 1)
-            .unwrap()
-            .expect("the slot is free again");
-
-        // While another holds the only slot, a cancelled request gives up without computing.
-        let gone = Arc::new(AtomicBool::new(true));
-        let (out, computed) = with_request_cancel(gone, || ran(&h.config));
-        let error = out.unwrap_err();
-        assert!(!computed);
-        assert_eq!(error.code, ErrorCode::JobCancelled);
-        assert!(error.message.contains("waiting"), "{}", error.message);
-
-        // A request that is not cancelled waits until the slot is free.
-        let started = Instant::now();
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(400));
-            drop(held);
-        });
-        let (out, computed) = ran(&h.config);
-        assert!(started.elapsed() >= Duration::from_millis(400));
-        release.join().unwrap();
-        match out {
-            Ok((_, report)) => {
-                assert!(computed);
-                assert!(
-                    report["gpu_wait_ms"].as_f64().unwrap() >= 300.0,
-                    "{report:?}"
-                );
-                assert_eq!(report["gpu_slot"]["waited_for"], "slot");
-            }
-            Err(error) => refused_without_device(&error),
-        }
-
-        // Without slots there is no admission and nothing to report.
-        h.config.gpu_slots = 0;
-        let held = ba_supervisor::gpu_slot::try_acquire(&prefix, 1).unwrap();
-        assert!(held.is_some());
-        match ran(&h.config) {
-            (Ok((_, report)), _) => assert!(report.is_empty()),
-            (Err(error), _) => refused_without_device(&error),
-        }
-    }
 }

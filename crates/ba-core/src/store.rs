@@ -147,6 +147,7 @@ impl SceneStore {
         cursor
     }
 
+    #[allow(dead_code)]
     pub(crate) fn oldest_retained_revision(&self) -> u64 {
         let state = self.0.history.read().unwrap();
         state
@@ -189,6 +190,7 @@ impl SceneStore {
         Ok(receipt)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn timing(&self, revision: u64) -> (u64, i32) {
         let state = self.0.history.read().unwrap();
         let (&start, &frame) = state.timing.range(..=revision).next_back().unwrap();
@@ -353,6 +355,7 @@ impl SceneStore {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn wait(&self, cursor: u64, stop: &AtomicBool) -> bool {
         let _guard = self
             .0

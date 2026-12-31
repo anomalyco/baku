@@ -23,7 +23,7 @@ use ba_core::{
         MeshNote, SamplerNote, TextureNote, TextureTransform,
     },
 };
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};

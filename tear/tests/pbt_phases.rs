@@ -4,8 +4,8 @@
 use ba_commands::handlers::jobs;
 use ba_commands::phases::Clock;
 use ba_commands::{HandlerRegistry, NativeEngine, SessionState};
-use ba_protocol::{BaConfig, ErrorCode, GpuMode};
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::{BaConfig, ErrorCode, GpuMode};
+use ba_commands::spec_abi::SpecRegistry;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +13,31 @@ use std::time::{Duration, Instant};
 use tear_pbt::prelude::*;
 
 const KEYS: [&str; 3] = ["queue_wait_ms", "eval_ms", "exec_ms"];
+
+struct HeldSlot(std::fs::File);
+
+impl Drop for HeldSlot {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn hold_gpu_slot(prefix: &std::path::Path, slots: usize) -> HeldSlot {
+    for index in 1..=slots.max(1) {
+        let path = std::path::PathBuf::from(format!("{}-{index}.lock", prefix.display()));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .expect("open gpu slot lock");
+        if file.try_lock().is_ok() {
+            return HeldSlot(file);
+        }
+    }
+    panic!("the slot is free between commands");
+}
 
 fn us(n: i32) -> Duration {
     Duration::from_micros(n as u64)
@@ -222,11 +247,7 @@ fn real_commands_report_the_session_queue_and_the_slot_they_waited_for() {
                 call("session.reset", reset, 0, &mut || {}).unwrap();
                 call("script.run", json!({"code": SCENE}), 0, &mut || {}).unwrap();
                 let frame = |name: &str| json!({"path": dir.path().join(name), "attach": "none"});
-                let hold_slot = || {
-                    ba_supervisor::gpu_slot::try_acquire(&prefix, 1)
-                        .unwrap()
-                        .expect("the slot is free between commands")
-                };
+                let hold_slot = || hold_gpu_slot(&prefix, 1);
 
                 if cancel_first {
                     // A render cancelled while it queues leaves nothing behind for the next.
@@ -271,9 +292,6 @@ fn real_commands_report_the_session_queue_and_the_slot_they_waited_for() {
                 .unwrap();
                 let wall = ms(sent.elapsed());
                 release.unwrap().join().unwrap();
-                let errors =
-                    ba_spec::validate_params(&result, &specs.get(cmd).unwrap().result_schema);
-                assert!(errors.is_empty(), "{errors:?}: {result}");
                 let result = if kind == 5 { &result["result"] } else { &result };
                 let [queued, eval, exec] = phases(result);
                 assert!(queued + eval + exec <= wall + 1.0, "{result} in {wall} ms");

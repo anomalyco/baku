@@ -80,7 +80,7 @@ fn sample_alignment() {
             ba_commands::HandlerRegistry::new().dispatch("script.run",
                 &json!({"code":code,"root":out}),&mut engine,
                 &mut ba_commands::SessionState::new("tear-edit-interop"),
-                &mut ba_protocol::BaConfig::default(),&ba_spec::SpecRegistry::load_all()).unwrap()
+                &mut ba_core::engine_abi::BaConfig::default(),&ba_commands::spec_abi::SpecRegistry::load_all()).unwrap()
         };
         let doc=&doc["result"];
         let tail=&doc["clips"][1];

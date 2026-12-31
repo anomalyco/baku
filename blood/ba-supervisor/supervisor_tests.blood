@@ -1,0 +1,853 @@
+namespace ba_supervisor
+
+// Real unit tests for farm paths, generations, snapshot reader, journaled
+// publication, service definitions, upgrade readiness and cp_hook wire helpers.
+
+priv fn a09_setenv(name: str, value: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set(name, value)
+}
+
+priv fn a09_unsetenv(name: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.unset(name)
+}
+
+priv fn a09_rep(ch: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < n {
+        out.push(ch.clone())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn a09_id_at(seed: str, pos: u64) -> str {
+    let out = "f81300000000"
+    let i: u64 = 12u64
+    while i < 64u64 {
+        if i == pos {
+            out.push(seed.clone())
+        } else {
+            out.push("0")
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn a09_sorted_entries(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let got: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    match got {
+        .Ok(list) => {
+            for e in list {
+                out.push(e.name.clone())
+            }
+        }
+        .Err(_) => {}
+    }
+    out
+}
+
+priv fn a09_json_str(v: std.json.Value, key: str) -> Option<str> {
+    ba_protocol.json_str(v, key)
+}
+
+test "a09 farm generation files are private and rotate" {
+    provide { std.sys.Host, SupOs } {
+        let td = std.test.TempDir.with_prefix("a09-gen")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let root = std.path.join(base.clone(), "root")
+        assert sos_mkdir_0700(root.clone()) is .Ok(_)
+        assert farm_generation_get(root.clone(), "film") is .Ok(.None)
+        assert !sos_lstat(std.path.join(root.clone(), "sessions")).exists
+        assert farm_generation_get(root.clone(), "../x") is .Err(_)
+        assert farm_generation_grant(root.clone(), "") is .Err(_)
+        assert farm_generation_rotate(root.clone(), "a/b") is .Err(_)
+        let g1 = match farm_generation_grant(root.clone(), "film") {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert g1.len() == 16u64
+        let hex1 = std.enc.hex_str(g1.view_of())
+        let gen_dir = std.path.join(std.path.join(std.path.join(std.path.join(root.clone(), "sessions"), "logical"), ".supervisor"), "generations")
+        let gpath = std.path.join(gen_dir.clone(), "film")
+        let stf = sos_lstat(gpath.clone())
+        assert stf.is_file
+        assert (stf.mode & 0o777u32) == 0o600u32
+        let stdir = sos_lstat(gen_dir)
+        assert stdir.is_dir
+        assert (stdir.mode & 0o777u32) == 0o700u32
+        let raw = std.sys.Fs.read_text(gpath.clone())?
+        assert raw.byte(0u64) == 43u8
+        assert std.text.trim(raw) == "+${hex1}"
+        let g1b = match farm_generation_grant(root.clone(), "film") {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert std.enc.hex_str(g1b.view_of()) == hex1
+        assert farm_generation_rotate(root.clone(), "film") is .Ok(_)
+        assert farm_generation_get(root.clone(), "film") is .Ok(.None)
+        let g2 = match farm_generation_grant(root.clone(), "film") {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert std.enc.hex_str(g2.view_of()) != hex1
+        assert farm_generation_rotate(root.clone(), "film") is .Ok(_)
+        assert farm_generation_rotate(root.clone(), "film") is .Ok(_)
+        assert farm_generation_get(root.clone(), "film") is .Ok(.None)
+        assert farm_generation_rotate(root.clone(), "never-granted") is .Ok(_)
+    }
+}
+
+test "a09 farm foreground shared lock drives local priority" {
+    provide { std.sys.Host, SupOs } {
+        let td = std.test.TempDir.with_prefix("a09-fg")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.path.join(std.test.TempDir.path(td), "root")
+        assert sos_mkdir_0700(root.clone()) is .Ok(_)
+        let h1 = match farm_foreground_acquire(root.clone()) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert h1 != 0u64
+        assert farm_local_priority(root.clone())
+        let h2 = match farm_foreground_acquire(root.clone()) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert h2 != 0u64 && h2 != h1
+        assert farm_local_priority(root.clone())
+        farm_foreground_release(h1)
+        assert farm_local_priority(root.clone())
+        farm_foreground_release(h2)
+        assert !farm_local_priority(root.clone())
+        farm_foreground_release(999999u64)
+        let fpath = std.path.join(std.path.join(root.clone(), "farm"), "foreground")
+        let fst = sos_lstat(fpath)
+        assert fst.is_file
+        assert (fst.mode & 0o777u32) == 0o600u32
+    }
+}
+
+test "a09 farm scope and endpoints resolve deterministically" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, SupOs } {
+        let td = std.test.TempDir.with_prefix("a09-paths")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let home = std.path.join(base.clone(), "home")
+        assert sos_mkdir_0700(home.clone()) is .Ok(_)
+        a09_unsetenv("BAKU_RUNTIME_DIR")
+        a09_unsetenv("BAKU_STATE_DIR")
+        a09_unsetenv("BAKU_CONFIG")
+        a09_unsetenv("XDG_CONFIG_HOME")
+        a09_unsetenv("XDG_STATE_HOME")
+        a09_setenv("HOME", home.clone())
+        let root = std.path.join(base.clone(), "runtime")
+        let pair = match farm_resolve_paths(root.clone()) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        let paths = pair.0
+        let scope = pair.1
+        assert paths.len() == 6u64
+        assert scope.len() == 32u64
+        let state_parent = std.path.join(std.path.join(std.path.join(home.clone(), ".local"), "state"), "baku")
+        let farm_state = std.path.join(state_parent.clone(), "farm")
+        let trust_base = std.path.join(std.path.join(home.clone(), ".config"), "baku")
+        let config_file = std.path.join(trust_base.clone(), "config.json")
+        assert paths[0] == root
+        assert paths[1] == state_parent
+        assert paths[2] == farm_state
+        assert paths[3] == trust_base
+        assert paths[4] == config_file
+        assert paths[5] == std.path.join(farm_state.clone(), "names-${std.enc.hex_str(scope.view_of())}")
+        let pair2 = match farm_resolve_paths(root.clone()) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert std.enc.hex_str(pair2.1.view_of()) == std.enc.hex_str(scope.view_of())
+        let other = std.path.join(base.clone(), "runtime2")
+        let pair3 = match farm_resolve_paths(other) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert std.enc.hex_str(pair3.1.view_of()) != std.enc.hex_str(scope.view_of())
+        let socks = farm_socket_paths(root.clone())
+        assert socks.len() == 8u64
+        let farm_dir = std.path.join(root.clone(), "farm")
+        assert socks[0] == std.path.join(farm_dir.clone(), "admin.sock")
+        assert socks[1] == std.path.join(farm_dir.clone(), "home-admin.sock")
+        assert socks[2] == std.path.join(farm_dir.clone(), "worker-admin.sock")
+        assert socks[3] == std.path.join(farm_dir.clone(), "s.sock")
+        assert socks[4] == std.path.join(farm_dir.clone(), "cf.sock")
+        assert socks[5] == std.path.join(farm_dir.clone(), "watch.sock")
+        assert socks[6] == std.path.join(farm_dir.clone(), "control.sock")
+        assert socks[7] == farm_dir
+        let pd = farm_private_dir(root.clone())
+        assert pd == farm_dir
+        let st = sos_lstat(pd)
+        assert st.is_dir
+        assert (st.mode & 0o777u32) == 0o700u32
+        let long_root = std.path.join(base.clone(), a09_rep("z", 90u64))
+        let long_socks = farm_socket_paths(long_root.clone())
+        assert long_socks.len() == 8u64
+        let sdir = std.path.join(long_root.clone(), "s")
+        assert long_socks[0] != long_socks[1]
+        assert long_socks[0] != long_socks[3]
+        let li: u64 = 0u64
+        while li < 7u64 {
+            assert long_socks[li].starts_with(sdir.clone())
+            assert long_socks[li].ends_with(".sock")
+            li = li + 1u64
+        }
+        assert long_socks[7] == std.path.join(long_root, "farm")
+    }
+}
+
+test "a09 farm snapshot reader sanitizes shortens and reports stale" {
+    provide { std.sys.Host, SupOs } {
+        let td = std.test.TempDir.with_prefix("a09-snap")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.test.TempDir.path(td)
+        let dir = farm_private_dir(root.clone())
+        let path = std.path.join(dir, "status.json")
+        let id1 = a09_id_at("a", 13u64)
+        let id2 = a09_id_at("b", 13u64)
+        let reason = a09_rep("x", 300u64)
+        let detail = a09_rep("d", 2500u64)
+        let note = a09_rep("y", 300u64)
+        let w1 = std.json.object()
+        w1.push("id", .Str { value: id1.clone() })
+        w1.push("state", .Str { value: "rendering" })
+        w1.push("token", .Str { value: "leaked" })
+        let nested = std.json.object()
+        nested.push("ticket", .Str { value: "leaked" })
+        nested.push("note", .Str { value: note.clone() })
+        w1.push("nested", nested.finish())
+        let w2 = std.json.object()
+        w2.push("id", .Str { value: id2.clone() })
+        w2.push("relay_peer_id", .Str { value: id1.clone() })
+        let workers = ba_protocol.json_empty_arr()
+        ba_protocol.json_arr_push(mut workers, w1.finish())
+        ba_protocol.json_arr_push(mut workers, w2.finish())
+        let inelig = std.json.object()
+        inelig.push("worker", .Str { value: id1.clone() })
+        inelig.push("detail", .Str { value: detail.clone() })
+        inelig.push("reason", .Str { value: "worker_render_failed" })
+        let lane = std.json.object()
+        lane.push("id", .Str { value: id2.clone() })
+        lane.push("relay_peer_id", .Str { value: id1.clone() })
+        let lanes = ba_protocol.json_empty_arr()
+        ba_protocol.json_arr_push(mut lanes, lane.finish())
+        let job = std.json.object()
+        job.push("session", .Str { value: "film" })
+        job.push("ineligibility", inelig.finish())
+        job.push("lanes", lanes)
+        let jobs = ba_protocol.json_empty_arr()
+        ba_protocol.json_arr_push(mut jobs, job.finish())
+        let cloud = std.json.object()
+        cloud.push("active_pods", std.json.Value.from_u64(2u64))
+        cloud.push("usd_per_hour", std.json.Value.from_f64(1.5))
+        cloud.push("spent_usd", std.json.Value.from_u64(3u64))
+        cloud.push("headroom_micro_hr", std.json.Value.from_u64(100u64))
+        cloud.push("junk", .Str { value: "drop" })
+        let snap = std.json.object()
+        snap.push("role", .Str { value: "home" })
+        snap.push("epoch", std.json.Value.from_u64(7u64))
+        snap.push("reason", .Str { value: reason.clone() })
+        snap.push("unknown", .Str { value: "drop" })
+        snap.push("cloud_summary", cloud.finish())
+        snap.push("workers", workers)
+        snap.push("jobs", jobs)
+        let env = std.json.object()
+        env.push("v", std.json.Value.from_u64(1u64))
+        env.push("published_at_ms", std.json.Value.from_u64(sos_now_ms().saturating_sub(15000u64)))
+        env.push("snapshot", snap.finish())
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(ba_protocol.json_encode_sorted(env.finish())))?
+        let read = match farm_snapshot_read(root.clone(), true) {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        assert a09_json_str(read.clone(), "role") == .Some("home")
+        assert ba_protocol.json_u64(read.clone(), "epoch") == .Some(7u64)
+        assert std.text.char_count(a09_json_str(read.clone(), "reason") ?? "") == 256u64
+        assert ba_protocol.json_bool(read.clone(), "stale") == .Some(true)
+        let age = ba_protocol.json_u64(read.clone(), "age_ms") ?? 0u64
+        assert age >= 15000u64
+        assert read.get_view("unknown") is .None
+        let cloud_r = ba_protocol.json_obj_get(read.clone(), "cloud_summary") ?? .Null
+        assert cloud_r.get_view("junk") is .None
+        assert ba_protocol.json_u64(cloud_r.clone(), "active_pods") == .Some(2u64)
+        let workers_r = match ba_protocol.json_obj_get(read.clone(), "workers") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        assert workers_r.len() == 2u64
+        let wr0 = match workers_r.at_view(0u64) {
+            .Some(v) => v.to_owned(),
+            .None => { assert false; return }
+        }
+        assert wr0.get_view("token") is .None
+        let nr = ba_protocol.json_obj_get(wr0.clone(), "nested") ?? .Null
+        assert nr.get_view("ticket") is .None
+        assert std.text.char_count(a09_json_str(nr, "note") ?? "") == 256u64
+        let jobs_r = match ba_protocol.json_obj_get(read.clone(), "jobs") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let jr0 = match jobs_r.at_view(0u64) {
+            .Some(v) => v.to_owned(),
+            .None => { assert false; return }
+        }
+        let inel_r = ba_protocol.json_obj_get(jr0.clone(), "ineligibility") ?? .Null
+        assert std.text.char_count(a09_json_str(inel_r, "detail") ?? "") == 2048u64
+        assert a09_json_str(wr0, "id") == .Some(id1.clone())
+        let short = match farm_snapshot_read(root.clone(), false) {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let ws = match ba_protocol.json_obj_get(short.clone(), "workers") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let s0 = match ws.at_view(0u64) { .Some(v) => v.to_owned(), .None => { assert false; return } }
+        let s1 = match ws.at_view(1u64) { .Some(v) => v.to_owned(), .None => { assert false; return } }
+        let want_short = "f813000000000a"
+        assert a09_json_str(s0, "id") == .Some(want_short.clone())
+        assert a09_json_str(s1.clone(), "id") == .Some("f813000000000b")
+        assert a09_json_str(s1, "relay_peer_id") == .Some(want_short.clone())
+        let js = match ba_protocol.json_obj_get(short, "jobs") { .Some(v) => v, .None => { assert false; return } }
+        let js0 = match js.at_view(0u64) { .Some(v) => v.to_owned(), .None => { assert false; return } }
+        let inel_s = ba_protocol.json_obj_get(js0.clone(), "ineligibility") ?? .Null
+        assert a09_json_str(inel_s, "worker") == .Some(want_short.clone())
+        let lanes_s = ba_protocol.json_obj_get(js0, "lanes") ?? .Null
+        let lane_s = match lanes_s.at_view(0u64) { .Some(v) => v.to_owned(), .None => { assert false; return } }
+        assert a09_json_str(lane_s, "id") == .Some("f813000000000b")
+        let env2 = std.json.object()
+        env2.push("v", std.json.Value.from_u64(1u64))
+        env2.push("published_at_ms", std.json.Value.from_u64(sos_now_ms()))
+        let snap2 = std.json.object()
+        snap2.push("role", .Str { value: "home" })
+        env2.push("snapshot", snap2.finish())
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(ba_protocol.json_encode_sorted(env2.finish())))?
+        let fresh = match farm_snapshot_read(root.clone(), true) {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        assert ba_protocol.json_bool(fresh, "stale") == .Some(false)
+        std.sys.Fs.write(path.clone(), std.bytes.of_str("not json"))?
+        assert farm_snapshot_read(root.clone(), true) is .None
+        let badv = std.json.object()
+        badv.push("v", std.json.Value.from_u64(2u64))
+        badv.push("published_at_ms", std.json.Value.from_u64(1u64))
+        badv.push("snapshot", std.json.object().finish())
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(ba_protocol.json_encode_sorted(badv.finish())))?
+        assert farm_snapshot_read(root.clone(), true) is .None
+        let badshape = std.json.object()
+        badshape.push("role", .Str { value: "home" })
+        badshape.push("workers", .Str { value: "none" })
+        let env3 = std.json.object()
+        env3.push("v", std.json.Value.from_u64(1u64))
+        env3.push("published_at_ms", std.json.Value.from_u64(1u64))
+        env3.push("snapshot", badshape.finish())
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(ba_protocol.json_encode_sorted(env3.finish())))?
+        assert farm_snapshot_read(root.clone(), true) is .None
+        std.sys.Fs.write(path, Vec.filled(66000u64, 120u8))?
+        assert farm_snapshot_read(root, true) is .None
+    }
+}
+
+test "a09 farm publication commits retires and recovers journals" {
+    provide { std.sys.Host, SupOs } {
+        let td = std.test.TempDir.with_prefix("a09-pub")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let root = std.path.join(base.clone(), "root")
+        let out = std.path.join(base.clone(), "out")
+        let src = std.path.join(base.clone(), "src")
+        std.sys.Fs.make_dir_all(out.clone())?
+        std.sys.Fs.make_dir_all(src.clone())?
+        let s1 = std.path.join(src.clone(), "s1")
+        let s2 = std.path.join(src.clone(), "s2")
+        std.sys.Fs.write(s1.clone(), std.bytes.of_str("new-one"))?
+        std.sys.Fs.write(s2.clone(), std.bytes.of_str("new-two"))?
+        let d1 = std.path.join(out.clone(), "frame1.png")
+        let d2 = std.path.join(out.clone(), "frame2.png")
+        let side = std.path.join(out.clone(), "frames.json")
+        std.sys.Fs.write(d1.clone(), std.bytes.of_str("old-one"))?
+        std.sys.Fs.write(side.clone(), std.bytes.of_str("valid"))?
+        let pairs = Vec.with_capacity<(str, str)>(2u64)
+        pairs.push((s1.clone(), d1.clone()))
+        pairs.push((s2.clone(), d2.clone()))
+        let retire = Vec.with_capacity<str>(1u64)
+        retire.push(side.clone())
+        match farm_publish_with_retirement(root.clone(), pairs, retire) {
+            .Ok(_) => {}
+            .Err(_) => { assert false; return }
+        }
+        assert std.sys.Fs.read_text(d1.clone())? == "new-one"
+        assert std.sys.Fs.read_text(d2.clone())? == "new-two"
+        assert !sos_lstat(side).exists
+        let farm_dir = std.path.join(root.clone(), "farm")
+        assert !sos_lstat(std.path.join(farm_dir.clone(), "finish.journal")).exists
+        assert sos_lstat(std.path.join(farm_dir.clone(), "finish.lock")).is_file
+        assert a09_sorted_entries(out.clone()).len() == 2u64
+        let area = std.path.join(out.clone(), ".baku-publish-rollback")
+        assert sos_mkdir_0700(area.clone()) is .Ok(_)
+        let backup = std.path.join(area.clone(), "backup")
+        std.sys.Fs.write(backup.clone(), std.bytes.of_str("old-three"))?
+        let d3 = std.path.join(out.clone(), "frame3.png")
+        std.sys.Fs.write(d3.clone(), std.bytes.of_str("new-three"))?
+        let digest3 = std.hash.blake3(std.bytes.of_str("new-three"))
+        let f3 = FpubFile { target: d3.clone(), staged: std.path.join(area.clone(), "missing-staged"), backup: .Some(backup), digest: digest3.to_vec() }
+        let files = Vec.with_capacity<FpubFile>(1u64)
+        files.push(f3)
+        let areas = Vec.with_capacity<str>(1u64)
+        areas.push(area.clone())
+        let retired_empty = Vec.new<(str, str)>()
+        let journal = std.path.join(farm_dir.clone(), "finish.journal")
+        match fpub_intent_persist(FpubIntent { committed: false, areas: areas, retired: retired_empty, files: files }, journal.clone()) {
+            .Ok(_) => {}
+            .Err(_) => { assert false; return }
+        }
+        assert farm_publish_recover(root.clone()) is .Ok(_)
+        assert std.sys.Fs.read_text(d3)? == "old-three"
+        assert !sos_lstat(area.clone()).exists
+        assert !sos_lstat(journal.clone()).exists
+        let area2 = std.path.join(out.clone(), ".baku-publish-retired")
+        assert sos_mkdir_0700(area2.clone()) is .Ok(_)
+        let b2 = std.path.join(area2.clone(), "retired-0")
+        std.sys.Fs.write(b2.clone(), std.bytes.of_str("old-four"))?
+        let d4 = std.path.join(out.clone(), "frame4.png")
+        let ret2 = Vec.with_capacity<(str, str)>(1u64)
+        ret2.push((d4.clone(), b2))
+        let ar2 = Vec.with_capacity<str>(1u64)
+        ar2.push(area2)
+        let files_empty = Vec.new<FpubFile>()
+        match fpub_intent_persist(FpubIntent { committed: false, areas: ar2, retired: ret2, files: files_empty }, journal.clone()) {
+            .Ok(_) => {}
+            .Err(_) => { assert false; return }
+        }
+        assert farm_publish_recover(root.clone()) is .Ok(_)
+        assert std.sys.Fs.read_text(d4)? == "old-four"
+        assert !sos_lstat(journal.clone()).exists
+        std.sys.Fs.write(journal.clone(), Vec.filled(40u64, 7u8))?
+        match farm_publish_recover(root.clone()) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e == "invalid farm publication journal" }
+        }
+        std.sys.Fs.remove(journal)?
+        let link = std.path.join(out.clone(), "link.png")
+        assert sos_symlink(d1.clone(), link.clone()) is .Ok(_)
+        let spairs = Vec.with_capacity<(str, str)>(1u64)
+        spairs.push((s1, link))
+        let empty_ret = Vec.new<str>()
+        match farm_publish_with_retirement_check(root.clone(), spairs, empty_ret) {
+            .Ok(_) => {}
+            .Err(_) => { assert false; return }
+        }
+        assert std.sys.Fs.read_text(d1)? == "new-one"
+    }
+}
+
+priv fn farm_publish_with_retirement_check(root: str, pairs: Vec<(str, str)>, retire: Vec<str>) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    match farm_publish_with_retirement(root.clone(), pairs, retire) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => {
+            if e != "unsafe or conflicting render target" {
+                return .Err(e)
+            }
+            let _ = farm_publish_recover(root)
+            .Ok(())
+        }
+    }
+}
+
+test "a09 farm service renders exact definitions and checks trusted exe" {
+    provide { std.sys.Host, SupOs } {
+        let td = std.test.TempDir.with_prefix("a09-svc")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let exe = std.path.join(base.clone(), "ba-daemon")
+        std.sys.Fs.write(exe.clone(), std.bytes.of_str("#!/bin/sh\n"))?
+        assert sos_chmod(exe.clone(), 0o700u32) is .Ok(_)
+        let trusted = match fsvc_trusted_exe(exe.clone()) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert std.path.normalize_in(std.path.host_flavor(), trusted) == std.path.normalize_in(std.path.host_flavor(), exe.clone())
+        assert fsvc_trusted_exe("") is .Err(m0) && m0.starts_with("the daemon executable path is empty")
+        assert fsvc_trusted_exe("ba-daemon") is .Err(_)
+        let other = std.path.join(base.clone(), "other")
+        std.sys.Fs.write(other.clone(), std.bytes.of_str("x"))?
+        assert sos_chmod(other.clone(), 0o700u32) is .Ok(_)
+        assert fsvc_trusted_exe(other) is .Err(_)
+        if !sos_is_windows() {
+            assert sos_chmod(exe.clone(), 0o770u32) is .Ok(_)
+            assert fsvc_trusted_exe(exe.clone()) is .Err(_)
+            assert sos_chmod(exe.clone(), 0o700u32) is .Ok(_)
+        }
+        let sys_exp = ""
+        sys_exp.push("[Unit]\n")
+        sys_exp.push("Description=Baku render farm Home service (persistent supervisor)\n")
+        sys_exp.push("\n")
+        sys_exp.push("[Service]\n")
+        sys_exp.push("Type=simple\n")
+        sys_exp.push("ExecStart=\"/home/u/bin/ba-daemon\" --farm-home --resume\n")
+        sys_exp.push("Restart=on-failure\n")
+        sys_exp.push("RestartSec=5s\n")
+        sys_exp.push("TimeoutStopSec=20s\n")
+        sys_exp.push("UMask=0077\n")
+        sys_exp.push("NoNewPrivileges=yes\n")
+        sys_exp.push("UnsetEnvironment=BAKU_RUNTIME_DIR BAKU_STATE_DIR BAKU_CONFIG BAKU_CACHE_DIR BAKU_GPU_SLOT_PREFIX XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME BAKU_TOKEN\n")
+        sys_exp.push("# Exit 0 means the role is revoked, disabled or its state is invalid:\n")
+        sys_exp.push("# Restart=on-failure leaves it stopped. The broker does its own jittered reconnect.\n")
+        sys_exp.push("\n")
+        sys_exp.push("[Install]\n")
+        sys_exp.push("WantedBy=default.target\n")
+        let sys_got = match fsvc_render_systemd("/home/u/bin/ba-daemon", .Home) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert sys_got == sys_exp
+        let ld_exp = ""
+        ld_exp.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+        ld_exp.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+        ld_exp.push("<plist version=\"1.0\">\n")
+        ld_exp.push("<dict>\n")
+        ld_exp.push("<key>Label</key>\n")
+        ld_exp.push("<string>dev.baku.farm.home</string>\n")
+        ld_exp.push("<key>ProgramArguments</key>\n")
+        ld_exp.push("<array>\n")
+        ld_exp.push("<string>/home/u/bin/ba-daemon</string>\n")
+        ld_exp.push("<string>--farm-home</string>\n")
+        ld_exp.push("<string>--resume</string>\n")
+        ld_exp.push("</array>\n")
+        ld_exp.push("<key>RunAtLoad</key>\n")
+        ld_exp.push("<true/>\n")
+        ld_exp.push("<key>KeepAlive</key>\n")
+        ld_exp.push("<dict>\n")
+        ld_exp.push("<key>SuccessfulExit</key>\n")
+        ld_exp.push("<false/>\n")
+        ld_exp.push("</dict>\n")
+        ld_exp.push("<key>ThrottleInterval</key>\n")
+        ld_exp.push("<integer>5</integer>\n")
+        ld_exp.push("<key>ExitTimeOut</key>\n")
+        ld_exp.push("<integer>20</integer>\n")
+        ld_exp.push("<key>Umask</key>\n")
+        ld_exp.push("<integer>63</integer>\n")
+        ld_exp.push("<key>EnvironmentVariables</key>\n")
+        ld_exp.push("<dict>\n")
+        for name in fsvc_cleared_env() {
+            ld_exp.push("        <key>${name}</key>\n        <string></string>\n")
+        }
+        ld_exp.push("    </dict>\n")
+        ld_exp.push("</dict>\n")
+        ld_exp.push("</plist>\n")
+        let ld_got = match fsvc_render_launchd("/home/u/bin/ba-daemon", .Home) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert ld_got == ld_exp
+        assert fsvc_xml_escape("a&b<c>\"d\"'e'") is .Ok(xe) && xe == "a&amp;b&lt;c&gt;&quot;d&quot;&apos;e&apos;"
+        assert fsvc_xml_escape("bad\u{1}") is .Err(_)
+        assert fsvc_systemd_quote(r#"a\b"c%d$e"#) is .Ok(q) && q == r#""a\\b\"c%%d$$e""#
+        assert fsvc_systemd_quote("") is .Err(_)
+        let units = fsvc_utf16le("AB\r\n")
+        assert units.len() == 10u64
+        assert units[0] == 0xffu8 && units[1] == 0xfeu8
+        assert units[2] == 65u8 && units[3] == 0u8
+        assert units[8] == 10u8 && units[9] == 0u8
+        let task = match fsvc_render_windows_task("C:\\bin\\ba-daemon.exe", .Home, "DOM\\user") {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert task.ends_with("</Task>\r\n")
+        assert task.starts_with("<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n")
+        assert fsvc_render_windows_task("C:\\a&b.exe", .Worker, "U") is .Ok(t2) && t2.contains("<Command>C:\\a&amp;b.exe</Command>")
+        let unknown = farm_service_status("bogus")
+        match unknown {
+            .Err(e) => assert e == "unknown farm role \"bogus\": the role must be exactly \"home\" or \"worker\""
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "a09 farm service refuses install with root overrides" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, SupOs } {
+        a09_setenv("BAKU_RUNTIME_DIR", "/some/where")
+        let got = farm_service_install("/bin/ba-daemon", "home")
+        a09_unsetenv("BAKU_RUNTIME_DIR")
+        match got {
+            .Err(e) => {
+                assert e == "cannot install a Baku farm service while BAKU_RUNTIME_DIR is set: the service starts with the account's default folders, not this shell's. Unset BAKU_RUNTIME_DIR and run the command again from the account that runs local Baku."
+            }
+            .Ok(_) => assert false
+        }
+        let sup = farm_service_supervise({ first => .Ok(if first { .Some(75i32) } else { .Some(4i32) }) })
+        assert sup is .Ok(c) && c == 4i32
+        let sup2 = farm_service_supervise({ first => .Ok(.None) })
+        assert sup2 is .Ok(c2) && c2 == 1i32
+        let sup3 = farm_service_supervise({ first => .Err("boom") })
+        assert sup3 is .Err(e) && e == "boom"
+    }
+}
+
+test "a09 farm upgrade publish watch and wait readiness" {
+    provide { std.sys.Host, SupOs } {
+        let td = std.test.TempDir.with_prefix("a09-upg")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let root = std.path.join(base.clone(), "rt")
+        assert sos_mkdir_0700(root.clone()) is .Ok(_)
+        let farm_dir = farm_private_dir(root.clone())
+        let watch0 = farm_upgrade_watch(root.clone())
+        assert watch0 is .Ok(.None)
+        let publish = farm_upgrade_publish(root.clone(), true)
+        assert publish is .Ok(_)
+        let ready_path = std.path.join(farm_dir.clone(), "broker-ready.json")
+        let ready_text = std.sys.Fs.read_text(ready_path.clone())?
+        let parsed_ready: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(ready_text)
+        let ready_json = match parsed_ready { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let self_path = std.sys.Process.self_path()?
+        let self_real = std.sys.Fs.resolve(self_path)?
+        assert a09_json_str(ready_json.clone(), "exe") == .Some(self_real.clone())
+        assert ba_protocol.json_bool(ready_json, "draining") == .Some(true)
+        let lock_path = std.path.join(farm_dir.clone(), "broker.lock")
+        let guard = match file_lock_acquire(lock_path) { .Ok(g)=>g, .Err(_)=>{ assert false; return } }
+        let watched = farm_upgrade_watch(root.clone())
+        file_lock_release(move guard)
+        match watched {
+            .Ok(.Some(pair)) => {
+                assert pair.0 == self_real
+                assert pair.1
+            }
+            _ => assert false
+        }
+        assert farm_upgrade_watch(root.clone()) is .Ok(.None)
+        let waited = farm_upgrade_wait(root.clone(), base.clone())
+        assert waited is .Ok(code) && code == 1u8
+        let check = farm_upgrade_check()
+        match check {
+            .Ok(opt) => assert opt is .None,
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "a09 cp hook wire helpers and wire roundtrips" {
+    provide { std.sys.Host, SupOs, std.os.Libc } {
+        let lp = cph_lp("hello ├")
+        let decoded = match cph_rd_str(lp.view_of(), 0u64, "text") {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert decoded.0 == "hello ├"
+        assert decoded.1 == lp.len()
+        assert cph_rd_str(std.bytes.of_str("ab").view_of(), 0u64, "text") is .Err(_)
+        let items = Vec.with_capacity<str>(2u64)
+        items.push("alpha")
+        items.push("beta")
+        let bsl = sos_bsl1_strs(items)
+        let back = match cph_bsl1_decode(bsl.view_of()) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert back.len() == 2u64
+        assert back[0] == "alpha" && back[1] == "beta"
+        assert cph_bsl1_decode(Vec.new<u8>().view_of()) is .Ok(v0) && v0.len() == 0u64
+        assert cph_bsl1_decode(std.bytes.of_str("\x01").view_of()) is .Err(_)
+        let le = cph_le64(0x0102030405060708u64)
+        assert le.len() == 8u64
+        assert le[0] == 8u8 && le[7] == 1u8
+        assert cph_le32(0xdeadbeefu32).len() == 4u64
+        let rc0 = ba_sup_cp_cb(0u64, 0u32)
+        assert rc0 == 0i32
+    }
+}
+
+test "a10 nonblocking unix socket write enforces timeout on stalled peer" {
+    provide { std.sys.Host, SupOs, std.os.Libc } {
+        let td = std.test.TempDir.with_prefix("s")?
+        defer std.test.TempDir.close_quiet(move td)
+        let sock = std.path.join(std.test.TempDir.path(td), "r.sock")
+        let lfd = match sos_unix_listen(sock.clone()) {
+            .Ok(fd) => fd,
+            .Err(_) => { assert false; return }
+        }
+        let cfd = match sos_unix_connect(sock.clone(), 2000u64) {
+            .Ok(fd) => fd,
+            .Err(_) => { sos_close(lfd); assert false; return }
+        }
+        let sfd = match sos_unix_accept(lfd, 2000u64) {
+            .Ok(fd) => fd,
+            .Err(_) => { sos_close(cfd); sos_close(lfd); assert false; return }
+        }
+        // Small round-trip still works on non-blocking connected & accepted sockets.
+        let ping = std.bytes.of_str("hello-rpc")
+        assert sos_sock_write_all(cfd, ping, 2000u64) is .Ok(_)
+        match sos_sock_read_exact(sfd, 9u64, 2000u64) {
+            .Ok(.Some(got)) => assert std.text.from_utf8_lossy(got) == "hello-rpc",
+            _ => assert false
+        }
+        // Large write to a peer that never reads must time out instead of hanging.
+        let big = Vec.filled(16u64 * 1024u64 * 1024u64, 0x41u8)
+        let t0 = sos_mono_ms()
+        let wres = sos_sock_write_all(cfd, big.view_of(), 100u64)
+        let elapsed = sos_mono_ms() - t0
+        match wres {
+            .Err(e) => assert e == "timeout",
+            .Ok(_) => assert false
+        }
+        assert elapsed < 5000u64
+        // Accepted socket also stays non-blocking and enforces the write deadline.
+        let t1 = sos_mono_ms()
+        let wres2 = sos_sock_write_all(sfd, big.view_of(), 100u64)
+        let elapsed2 = sos_mono_ms() - t1
+        match wres2 {
+            .Err(e) => assert e == "timeout",
+            .Ok(_) => assert false
+        }
+        assert elapsed2 < 5000u64
+        sos_close(cfd)
+        sos_close(sfd)
+        sos_close(lfd)
+        let _ = sos_unlink(sock)
+    }
+}
+
+priv fn a10_exit_cmd(code: u32) -> (str, Vec<str>) needs { SupOs } {
+    let argv = Vec.new<str>()
+    if sos_is_windows() {
+        argv.push("/c".clone())
+        argv.push("exit".clone())
+        argv.push("${code}")
+        return ("C:\\Windows\\System32\\cmd.exe".clone(), argv)
+    }
+    argv.push("-c".clone())
+    argv.push("exit ${code}")
+    ("/bin/sh".clone(), argv)
+}
+
+test "a10 async child reaper prevents zombies and writes exit record" {
+    provide { std.sys.Host, SupOs, std.os.Libc } {
+        let td = std.test.TempDir.with_prefix("a10-reap")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let log = std.path.join(base.clone(), "child.log")
+        let exit_path = std.path.join(base.clone(), "child.exit.json")
+        let (exe, argv) = a10_exit_cmd(7u32)
+        let (pid, created) = match sos_spawn_detached(exe, argv, Vec.new<str>(), Vec.new<str>(), log, "".clone()) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return }
+        }
+        assert sos_reap_child_async(pid, exit_path.clone()) is .Ok(_)
+        let deadline = sos_mono_ms() + 5000u64
+        let raw = "".clone()
+        while sos_mono_ms() < deadline {
+            let r: Option<str> = try { .Some(std.sys.Fs.read_text(exit_path.clone())?) } catch { _ => .None }
+            if r is .Some(txt) {
+                raw = txt
+                break
+            }
+            sos_sleep_ms(10u64)
+        }
+        assert raw.len() > 0u64
+        let parsed = try { std.json.Value.parse(raw)? } catch { _ => std.json.Value.Null }
+        let rec_pid = (ba_protocol.json_obj_get(parsed.clone(), "pid") ?? .Null).as_u64() ?? 0u64
+        let rec_code = (ba_protocol.json_obj_get(parsed.clone(), "code") ?? .Null).as_i64() ?? -999i64
+        let rec_sig = ba_protocol.json_obj_get(parsed.clone(), "signal") ?? .Null
+        let rec_oom = (ba_protocol.json_obj_get(parsed.clone(), "oom_hint") ?? .Null).as_bool() ?? true
+        assert rec_pid == pid.to_u64()
+        assert rec_code == 7i64
+        assert rec_sig is .Null
+        assert !rec_oom
+        assert !sos_proc_alive(pid, created)
+        if !sos_is_windows() {
+            // Already reaped by the detached reaper thread -> waitpid fails (ECHILD), not a zombie.
+            let (wk, _) = sos_waitpid_nb(pid)
+            assert wk == -1i32
+            if SupOs.os_kind() == SOS_KIND_LINUX {
+                let proc_stat = "/proc/${pid}/stat"
+                let still = try { std.sys.Fs.exists(proc_stat)? } catch { _ => false }
+                assert !still
+            }
+        }
+    }
+}
+
+test "a10 boot_wait_ready fails fast on early daemon exit with exit code" {
+    provide { std.sys.Host, SupOs, std.os.Libc } {
+        let td = std.test.TempDir.with_prefix("a10-boot")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let log = std.path.join(base.clone(), "early.log")
+        let (exe, argv) = a10_exit_cmd(42u32)
+        let (pid, _) = match sos_spawn_detached(exe, argv, Vec.new<str>(), Vec.new<str>(), log.clone(), "".clone()) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return }
+        }
+        // Let the child exit before boot_wait_ready polls (exercises retained Windows HANDLE).
+        sos_sleep_ms(200u64)
+        let t0 = sos_mono_ms()
+        let res = boot_wait_ready(pid, log, 0u64, 30000u64) { false }
+        let elapsed = sos_mono_ms() - t0
+        assert elapsed < 5000u64
+        match res {
+            .Err(e) => {
+                assert std.text.contains(e.message.clone(), "exit code: 42")
+                assert !std.text.contains(e.message, "made no progress")
+            }
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "a10 windows junction create get and retarget roundtrip" {
+    provide { std.sys.Host, SupOs, std.os.Libc } {
+        let td = std.test.TempDir.with_prefix("a10-junc")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let dir_a = std.path.join(base.clone(), "v1")
+        let dir_b = std.path.join(base.clone(), "v2")
+        let link = std.path.join(base.clone(), "current")
+        assert sos_mkdir_0700(dir_a.clone()) is .Ok(_)
+        assert sos_mkdir_0700(dir_b.clone()) is .Ok(_)
+        if !sos_is_windows() {
+            assert sos_junction_create(dir_a, link) is .Err(_)
+            return
+        }
+        std.sys.write_text(std.path.join(dir_a.clone(), "marker.txt"), "alpha")?
+        std.sys.write_text(std.path.join(dir_b.clone(), "marker.txt"), "beta")?
+        assert sos_junction_create(dir_a.clone(), link.clone()) is .Ok(_)
+        let got_a = std.sys.Fs.read_text(std.path.join(link.clone(), "marker.txt"))?
+        assert got_a == "alpha"
+        match sos_junction_get(link.clone()) {
+            .Ok(t) => assert std.text.ends_with(std.text.ascii_lower_str(t), "\\v1"),
+            .Err(_) => assert false
+        }
+        assert sos_junction_retarget(link.clone(), dir_b.clone()) is .Ok(_)
+        let got_b = std.sys.Fs.read_text(std.path.join(link.clone(), "marker.txt"))?
+        assert got_b == "beta"
+        match sos_junction_get(link.clone()) {
+            .Ok(t) => assert std.text.ends_with(std.text.ascii_lower_str(t), "\\v2"),
+            .Err(_) => assert false
+        }
+        let _ = sos_rmdir(link)
+    }
+}
+
+test "a10 repeated mem_available queries succeed" {
+    provide { std.sys.Host, SupOs, std.os.Libc } {
+        let i: u64 = 0u64
+        while i < 200u64 {
+            match sos_mem_available_bytes() {
+                .Some(b) => assert b > 0u64,
+                .None => assert false
+            }
+            i = i + 1u64
+        }
+    }
+}

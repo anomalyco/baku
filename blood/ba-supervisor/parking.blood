@@ -1,0 +1,2270 @@
+namespace ba_supervisor
+
+// Parked session checkpoints (port of crates/ba-supervisor/src/parking.rs).
+// Manifest v1 with FNV-1a-64 checksums under sessions/logical/<id>/.
+// Only commits collect old payloads: TTL applies to all documents, while
+// quota pressure alone cannot discard protected edits.
+
+pub const PARK_MANIFEST_FORMAT: u32 = 1
+pub const PARK_MANIFEST_FILE: str = "manifest.json"
+pub const PARK_GENERATION_FILE: str = ".generation"
+pub const PARK_STATE_PARKED: str = "parked"
+pub const PARK_MANIFEST_MAX_BYTES: u64 = 1048576
+pub const PARK_MAX_FILES: u64 = 4096
+pub const PARK_MAX_DEPTH: u64 = 8
+
+pub struct Usage {
+    pub bytes: u64
+    pub max_bytes: u64
+    pub parked: u64
+}
+
+pub struct ParkedSummary {
+    pub checkpoint_dir: str
+    pub scene_path: str
+    pub file: Option<str>
+    pub dirty: bool
+    pub gpu_capable: Option<bool>
+    pub build_commit: Option<str>
+    pub upgrade_to: Option<str>
+}
+
+pub struct ParkingInventory {
+    pub parked: Vec<str>
+    pub quarantined: Vec<(str, str)>
+}
+
+priv struct ParkFileEntry {
+    pub path: str
+    pub size: u64
+    pub checksum: str
+}
+
+priv struct ParkManifest {
+    pub format: u32
+    pub id: str
+    pub generation: u64
+    pub created_at: u64
+    pub updated_at: u64
+    pub state: str
+    pub protected: bool
+    pub checkpoint: str
+    pub files: Vec<ParkFileEntry>
+    pub total_bytes: u64
+    pub metadata: std.json.Value
+}
+
+priv struct ParkLimits {
+    pub max_bytes: u64
+    pub ttl_secs: u64
+}
+
+priv struct ParkEntry {
+    pub id: str
+    pub manifest: ParkManifest
+}
+
+priv struct ParkTx {
+    pub root: str
+    pub session: str
+    pub max_bytes: u64
+    pub ttl_secs: u64
+    pub protected: bool
+    pub generation: u64
+    pub staging: str
+    pub target: str
+    pub dir: str
+    pub has_created: bool
+    pub created_at: u64
+    pub lock_fd: i64
+    pub lock_path: str
+}
+
+priv struct ParkScan {
+    pub entries: Vec<ParkEntry>
+    pub quarantined: Vec<(str, str)>
+}
+
+// --- small helpers --------------------------------------------------------------------------
+
+priv fn park_root_path(root: str) -> str {
+    if ba_protocol.is_absolute_path(root) {
+        return std.path.normalize_in(std.path.host_flavor(), root)
+    }
+    root.clone()
+}
+
+priv fn park_has_prefix(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    s[0..prefix.len()] == prefix
+}
+
+priv fn park_sort_strs(mut xs: Vec<str>) {
+    let n = xs.len()
+    let k: u64 = 1
+    while k < n {
+        let key: str = xs[k].clone()
+        let j: u64 = k
+        let go: bool = true
+        while j > 0 && go {
+            if std.text.cmp(xs[j - 1], key) == .Greater {
+                xs[j] = xs[j - 1].clone()
+                j = j - 1
+            } else {
+                go = false
+            }
+        }
+        xs[j] = key
+        k = k + 1
+    }
+}
+
+priv fn park_contains_str(xs: Vec<str>, want: str) -> bool {
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i] == want {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn park_parent(path: str) -> Option<str> {
+    if path.len() == 0 {
+        return .None
+    }
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end = end - 1
+    }
+    let i = end
+    while i > 0 {
+        if path.byte(i - 1) == '/' {
+            if i == 1 {
+                return .Some("/".clone())
+            }
+            return .Some(path[0..i - 1].clone())
+        }
+        i = i - 1
+    }
+    .Some("".clone())
+}
+
+priv fn park_basename(path: str) -> Option<str> {
+    if path.len() == 0 {
+        return .None
+    }
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end = end - 1
+    }
+    let i = end
+    while i > 0 {
+        if path.byte(i - 1) == '/' {
+            if i == end {
+                return .None
+            }
+            return .Some(path[i..end].clone())
+        }
+        i = i - 1
+    }
+    .Some(path[0..end].clone())
+}
+
+priv fn park_fnv_hex(value: u64) -> str {
+    let out = std.text.with_capacity(16)
+    let shift: i64 = 60
+    while shift >= 0 {
+        let nibble: u64 = (value >> shift.to_u64()) & 15u64
+        if nibble < 10u64 {
+            out.push(std.text.show(nibble))
+        } else if nibble == 10u64 { out.push("a") }
+        else if nibble == 11u64 { out.push("b") }
+        else if nibble == 12u64 { out.push("c") }
+        else if nibble == 13u64 { out.push("d") }
+        else if nibble == 14u64 { out.push("e") }
+        else { out.push("f") }
+        shift = shift - 4
+    }
+    out
+}
+
+priv fn park_is_hex_digit(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn park_exists(path: str) -> bool needs { SupOs } {
+    let st = sos_lstat(path)
+    st.exists
+}
+
+priv fn park_private_dir(path: str) -> Result<(), str> needs { SupOs } {
+    let r = sos_mkdir_0700(path)
+    if r is .Err(e) {
+        return .Err("cannot create private directory ${path}: ${e}")
+    }
+    let st = sos_lstat(path)
+    if !st.exists || !st.is_dir {
+        return .Err("cannot create private directory ${path}: ${path} exists but is not a directory")
+    }
+    if st.uid != sos_geteuid() {
+        return .Err("cannot create private directory ${path}: ${path} belongs to another user")
+    }
+    if !sos_is_windows() && (st.mode & 0o777u32) != 0o700u32 {
+        match sos_chmod(path, 0o700u32) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err("cannot create private directory ${path}: ${e}") }
+        }
+    }
+    .Ok(())
+}
+
+priv fn park_sync(path: str) -> Result<(), str> needs { SupOs } {
+    match sync_dir(path) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err("sync ${path}: ${e}")
+    }
+}
+
+priv fn park_remove_tree(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(path)
+    match r {
+        .Ok(_) => .Ok(()),
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .Ok(())
+            }
+            .Err("remove ${path}: ${e}")
+        }
+    }
+}
+
+priv fn park_remove_file(path: str) -> Result<(), str> needs { SupOs } {
+    remove_file(path)
+}
+
+priv fn park_list_dir(dir: str) -> Result<Vec<std.sys.DirEntry>, str> needs { std.sys.Fs } {
+    let r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    match r {
+        .Ok(list) => .Ok(list),
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .Ok(Vec.new<std.sys.DirEntry>())
+            }
+            .Err("cannot read ${dir}: ${e}")
+        }
+    }
+}
+
+// Write a new owner-only file via a .ba-write-<pid>-<seq> temp and rename, with no
+// fallible operation after the rename (durable::publish semantics).
+priv fn park_publish_file(path: str, bytes: [u8]) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    let parent = park_parent(path) ?? ".".clone()
+    let pid = sos_getpid()
+    let attempt: u64 = 0
+    let opened = false
+    let tmp = ""
+    let fd0: i64 = -1i64
+    while attempt < 1024u64 && !opened {
+        let seq = sos_next_seq()
+        let cand = std.path.join(parent.clone(), ".ba-write-${pid}-${seq}")
+        match sos_open_file_nofollow(cand.clone(), SOS_OPEN_CREATE_NEW, 0o600u32) {
+            .Ok(f) => {
+                tmp = cand.clone()
+                fd0 = f
+                opened = true
+            }
+            .Err(e) => {
+                if SupOs.last_errno() == 17i32 {
+                    attempt = attempt + 1u64
+                } else {
+                    return .Err(e)
+                }
+            }
+        }
+    }
+    if !opened {
+        return .Err("could not create a temporary file beside ${path}")
+    }
+    match sos_fd_write_replace(fd0, bytes) {
+        .Err(e) => {
+            sos_close(fd0)
+            match sos_unlink(tmp.clone()) {
+                .Ok(_) => {}
+                .Err(c) => { return .Err("${e}; removing ${tmp}: ${c}") }
+            }
+            return .Err(e)
+        }
+        .Ok(_) => {}
+    }
+    sos_close(fd0)
+    match sos_rename(tmp.clone(), path.clone()) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => {
+            match sos_unlink(tmp.clone()) {
+                .Ok(_) => .Err(e)
+                .Err(c) => .Err("${e}; removing ${tmp}: ${c}")
+            }
+        }
+    }
+}
+
+priv fn park_open_nofollow(path: str) -> Result<std.os.Fd, str> needs { std.sys.Fs } {
+    let r: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
+    match r {
+        .Ok(fd) => .Ok(fd),
+        .Err(e) => .Err("${e}")
+    }
+}
+
+// --- paths / layout / locks -----------------------------------------------------------------
+
+priv fn park_session_dir(root: str, id: str) -> Result<str, str> {
+    match validate_session_id(id) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    .Ok(std.path.join(logical_dir(park_root_path(root)), id))
+}
+
+priv fn park_ensure_layout(root: str) -> Result<str, str> needs { SupOs } {
+    let sessions = std.path.join(root, "sessions")
+    park_private_dir(sessions)?
+    let logical = std.path.join(sessions, "logical")
+    park_private_dir(logical.clone())?
+    .Ok(logical)
+}
+
+priv fn park_locks_dir(root: str) -> Result<str, str> needs { SupOs } {
+    let dir = std.path.join(std.path.join(root, "locks"), "parking")
+    park_private_dir(dir.clone())?
+    .Ok(dir)
+}
+
+priv fn park_session_lock(root: str, id: str) -> Result<FileLock, str> needs { SupOs, std.sys.Fs } {
+    let locks = park_locks_dir(root)?
+    let path = std.path.join(locks, "${id}.lock")
+    match file_lock_acquire(path.clone()) {
+        .Ok(l) => .Ok(l),
+        .Err(e) => .Err("${e} (acquiring parking lock ${path})")
+    }
+}
+
+priv fn park_try_session_lock(root: str, id: str) -> Result<Option<FileLock>, str> needs { SupOs, std.sys.Fs } {
+    let locks = park_locks_dir(root)?
+    let path = std.path.join(locks, "${id}.lock")
+    file_lock_try(path)
+}
+
+priv fn park_budget_lock(root: str) -> Result<FileLock, str> needs { SupOs, std.sys.Fs } {
+    let locks = park_locks_dir(root)?
+    let path = std.path.join(locks, ".budget.lock")
+    match file_lock_acquire(path.clone()) {
+        .Ok(l) => .Ok(l),
+        .Err(e) => .Err("${e} (acquiring parking budget lock ${path})")
+    }
+}
+
+priv fn park_release(fd: i64, path: str) needs { SupOs } {
+    let l = FileLock { fd: fd, path: path.clone() }
+    file_lock_release(move l)
+}
+
+// --- manifest / bounded reads ---------------------------------------------------------------
+
+priv fn park_read_bounded(path: str) -> Result<Option<Vec<u8>>, str> needs { SupOs, std.sys.Fs } {
+    let open_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
+    let fd = match open_res {
+        .Ok(f) => f,
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .Ok(.None)
+            }
+            return .Err("cannot open ${path}: ${e}")
+        }
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let meta_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+    let meta = match meta_res {
+        .Ok(m) => m,
+        .Err(e) => { return .Err("cannot inspect ${path}: ${e}") }
+    }
+    if !(meta.kind is .File) {
+        return .Err("INVALID_STATE: ${path} is not a regular file")
+    }
+    let owned_ok = if sos_is_windows() {
+        true
+    } else {
+        let st = sos_lstat(path)
+        st.exists && st.uid == sos_geteuid()
+    }
+    let private_ok = if sos_is_windows() {
+        true
+    } else {
+        (meta.mode & 0o077u16) == 0u16
+    }
+    if !owned_ok || !private_ok {
+        return .Err("INVALID_STATE: ${path} is not owner-private")
+    }
+    if meta.len > PARK_MANIFEST_MAX_BYTES {
+        return .Err("INVALID_STATE: ${path} is larger than the metadata limit")
+    }
+    let out = Vec.new<u8>()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let go = true
+    while go {
+        chunk.clear()
+        let read_res: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some(fd, mut chunk)
+        let n = match read_res {
+            .Ok(v) => v,
+            .Err(e) => { return .Err("cannot read ${path}: ${e}") }
+        }
+        if n == 0u64 {
+            go = false
+        } else {
+            let view = chunk.view_of()
+            let i: u64 = 0
+            while i < view.len() {
+                out.push(view[i])
+                i = i + 1
+            }
+            if out.len() > PARK_MANIFEST_MAX_BYTES {
+                return .Err("INVALID_STATE: ${path} grew past the metadata limit while reading")
+            }
+        }
+    }
+    .Ok(.Some(out))
+}
+
+priv fn park_req_u64(v: std.json.Value, key: str) -> Result<u64, str> {
+    match ba_protocol.json_obj_get(v.clone(), key) {
+        .None => .Err("missing field `${key}`")
+        .Some(x) => match x.as_u64() {
+            .Some(n) => .Ok(n),
+            .None => .Err("invalid type for `${key}`: expected an integer")
+        }
+    }
+}
+
+priv fn park_req_str(v: std.json.Value, key: str) -> Result<str, str> {
+    match ba_protocol.json_obj_get(v.clone(), key) {
+        .None => .Err("missing field `${key}`")
+        .Some(x) => match x.as_str() {
+            .Some(s) => .Ok(s),
+            .None => .Err("invalid type for `${key}`: expected a string")
+        }
+    }
+}
+
+priv fn park_req_bool(v: std.json.Value, key: str) -> Result<bool, str> {
+    match ba_protocol.json_obj_get(v.clone(), key) {
+        .None => .Err("missing field `${key}`")
+        .Some(x) => match x.as_bool() {
+            .Some(b) => .Ok(b),
+            .None => .Err("invalid type for `${key}`: expected a boolean")
+        }
+    }
+}
+
+priv fn park_manifest_from_value(v: std.json.Value) -> Result<ParkManifest, str> {
+    if !v.is_object() {
+        return .Err("invalid type: expected a manifest object")
+    }
+    let format_u = park_req_u64(v.clone(), "format")?
+    if format_u > 4294967295u64 {
+        return .Err("invalid value for `format`: out of range for u32")
+    }
+    let format: u32 = format_u.to_u32()
+    let id = park_req_str(v.clone(), "id")?
+    let generation = park_req_u64(v.clone(), "generation")?
+    let created_at = park_req_u64(v.clone(), "created_at")?
+    let updated_at = park_req_u64(v.clone(), "updated_at")?
+    let state = park_req_str(v.clone(), "state")?
+    let protected = park_req_bool(v.clone(), "protected")?
+    let checkpoint = park_req_str(v.clone(), "checkpoint")?
+    let total_bytes = park_req_u64(v.clone(), "total_bytes")?
+    let metadata = match ba_protocol.json_obj_get(v.clone(), "metadata") {
+        .Some(m) => m,
+        .None => { return .Err("missing field `metadata`") }
+    }
+    let files = Vec.new<ParkFileEntry>()
+    match ba_protocol.json_obj_get(v, "files") {
+        .None => { return .Err("missing field `files`") }
+        .Some(fv) => {
+            if fv is .List { items } {
+                let i: u64 = 0
+                while i < items.len() {
+                    let item = items[i].clone()
+                    if !item.is_object() {
+                        return .Err("invalid type: expected a file entry object")
+                    }
+                    let path = park_req_str(item.clone(), "path")?
+                    let size = park_req_u64(item.clone(), "size")?
+                    let checksum = park_req_str(item, "checksum")?
+                    files.push(ParkFileEntry { path: path, size: size, checksum: checksum })
+                    i = i + 1
+                }
+            } else {
+                return .Err("invalid type for `files`: expected an array")
+            }
+        }
+    }
+    .Ok(ParkManifest {
+        format: format,
+        id: id,
+        generation: generation,
+        created_at: created_at,
+        updated_at: updated_at,
+        state: state,
+        protected: protected,
+        checkpoint: checkpoint,
+        files: files,
+        total_bytes: total_bytes,
+        metadata: metadata,
+    })
+}
+
+priv fn park_manifest_to_value(m: ParkManifest) -> std.json.Value {
+    let arr = ba_protocol.json_empty_arr()
+    let arr_mut = arr
+    let i: u64 = 0
+    while i < m.files.len() {
+        let fo = std.json.object()
+        fo.push("path", std.json.Value.Str { value: m.files[i].path.clone() })
+        fo.push("size", std.json.Value.from_u64(m.files[i].size))
+        fo.push("checksum", std.json.Value.Str { value: m.files[i].checksum.clone() })
+        ba_protocol.json_arr_push(mut arr_mut, fo.finish())
+        i = i + 1
+    }
+    let o = std.json.object()
+    o.push("format", std.json.Value.from_u64(m.format.to_u64()))
+    o.push("id", std.json.Value.Str { value: m.id.clone() })
+    o.push("generation", std.json.Value.from_u64(m.generation))
+    o.push("created_at", std.json.Value.from_u64(m.created_at))
+    o.push("updated_at", std.json.Value.from_u64(m.updated_at))
+    o.push("state", std.json.Value.Str { value: m.state.clone() })
+    o.push("protected", std.json.Value.Bool { value: m.protected })
+    o.push("checkpoint", std.json.Value.Str { value: m.checkpoint.clone() })
+    o.push("files", arr_mut)
+    o.push("total_bytes", std.json.Value.from_u64(m.total_bytes))
+    o.push("metadata", m.metadata)
+    o.finish()
+}
+
+priv fn park_read_manifest_opt(dir: str) -> Result<Option<ParkManifest>, str> needs { SupOs, std.sys.Fs } {
+    let path = std.path.join(dir, PARK_MANIFEST_FILE)
+    let bytes_opt = park_read_bounded(path.clone())?
+    if bytes_opt is .None {
+        return .Ok(.None)
+    }
+    let .Some(bytes) = bytes_opt else { return .Ok(.None) }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(bytes)
+    let v = match parsed {
+        .Ok(v) => v,
+        .Err(e) => { return .Err("INVALID_STATE: parked manifest ${path} is corrupt: ${e}") }
+    }
+    let converted = park_manifest_from_value(v)
+    match converted {
+        .Ok(m) => .Ok(.Some(m)),
+        .Err(e) => .Err("INVALID_STATE: parked manifest ${path} is corrupt: ${e}")
+    }
+}
+
+priv fn park_read_generation(dir: str) -> Result<u64, str> needs { SupOs, std.sys.Fs } {
+    let path = std.path.join(dir, PARK_GENERATION_FILE)
+    let bytes_opt = park_read_bounded(path.clone())?
+    if bytes_opt is .None {
+        return .Ok(0u64)
+    }
+    let .Some(bytes) = bytes_opt else { return .Ok(0u64) }
+    let text = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => {
+        return .Err("INVALID_STATE: ${path} is not UTF-8: invalid utf-8 sequence")
+    } }
+    let trimmed = std.text.trim(text)
+    if trimmed.len() == 0 {
+        return .Err("INVALID_STATE: ${path} is corrupt: cannot parse integer from empty string")
+    }
+    let parsed_opt: Option<u64> = try { .Some(std.num.parse_u64(trimmed)?) } catch { _ => .None }
+    match parsed_opt {
+        .Some(n) => .Ok(n),
+        .None => .Err("INVALID_STATE: ${path} is corrupt: invalid digit found in string")
+    }
+}
+
+priv fn park_check_manifest(dir: str, id: str, m: ParkManifest) -> Result<(), str> {
+    if m.format != PARK_MANIFEST_FORMAT {
+        return .Err("INVALID_STATE: parked session '${id}' uses manifest format ${m.format} (supported: ${PARK_MANIFEST_FORMAT})")
+    }
+    if m.id != id {
+        return .Err("INVALID_STATE: parked manifest of '${id}' names '${m.id}'")
+    }
+    let invalid_index = m.files.is_empty() || m.files.len() > PARK_MAX_FILES
+    let bad_sum = invalid_index
+    if !bad_sum {
+        let sum: u64 = 0u64
+        let i: u64 = 0
+        while i < m.files.len() {
+            let sz = m.files[i].size
+            if 18446744073709551615u64 - sum < sz {
+                bad_sum = true
+                break
+            }
+            sum = sum + sz
+            i = i + 1
+        }
+        if sum != m.total_bytes {
+            bad_sum = true
+        }
+    }
+    if bad_sum {
+        return .Err("INVALID_STATE: parked session '${id}' has an invalid file index")
+    }
+    if m.checkpoint != "checkpoints/${m.generation}" {
+        return .Err("INVALID_STATE: parked session '${id}' has an unexpected checkpoint reference")
+    }
+    if m.state != PARK_STATE_PARKED {
+        return .Err("INVALID_STATE: parked session '${id}' is in state '${m.state}'")
+    }
+    if !park_has_prefix(std.path.join(dir, m.checkpoint), dir) {
+        return .Err("INVALID_STATE: parked session '${id}' checkpoint escapes its directory")
+    }
+    .Ok(())
+}
+
+priv fn park_read_entry(dir: str, id: str) -> Result<Option<ParkManifest>, str> needs { SupOs, std.sys.Fs } {
+    let manifest_opt = park_read_manifest_opt(dir)?
+    if manifest_opt is .None {
+        return .Ok(.None)
+    }
+    let .Some(m) = manifest_opt else { return .Ok(.None) }
+    park_check_manifest(dir, id, park_clone_manifest(m))?
+    .Ok(.Some(m))
+}
+
+// --- file hashing / tree scanning -----------------------------------------------------------
+
+priv fn park_set_mode(path: str, mode: u32) -> Result<(), str> needs { SupOs } {
+    if sos_is_windows() {
+        return .Ok(())
+    }
+    match sos_chmod(path, mode) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err("cannot make ${path} owner-private: ${e}")
+    }
+}
+
+priv fn park_hash_file(path: str, do_sync: bool) -> Result<(u64, str), str> needs { SupOs, std.sys.Fs } {
+    let open_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
+    let fd = match open_res {
+        .Ok(f) => f,
+        .Err(e) => { return .Err("cannot open ${path}: ${e}") }
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let hash: u64 = 0xcbf29ce484222325u64
+    let size: u64 = 0u64
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let go = true
+    while go {
+        chunk.clear()
+        let read_res: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some(fd, mut chunk)
+        let n = match read_res {
+            .Ok(v) => v,
+            .Err(e) => { return .Err("cannot read ${path}: ${e}") }
+        }
+        if n == 0u64 {
+            go = false
+        } else {
+            let view = chunk.view_of()
+            let i: u64 = 0
+            while i < view.len() {
+                hash = hash ^ view[i].to_u64()
+                hash = hash.wrapping_mul(0x00000100000001b3u64)
+                i = i + 1
+            }
+            size = size + n
+        }
+    }
+    if do_sync {
+        let sr: Result<(), std.sys.IoError> = try std.sys.Fs.sync(fd, .Stable)
+        if sr is .Err(e) {
+            return .Err("cannot fsync ${path}: ${e}")
+        }
+    }
+    .Ok((size, park_fnv_hex(hash)))
+}
+
+priv fn park_check_component(name: str) -> Result<(), str> {
+    if name.len() == 0 || name == "." || name == ".." || name.contains("/") || name.byte(0) == 0u8 {
+        return .Err("INVALID_STATE: checkpoint has an unsafe file name \"${name}\"")
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == 0u8 {
+            return .Err("INVALID_STATE: checkpoint has an unsafe file name \"${name}\"")
+        }
+        i = i + 1
+    }
+    .Ok(())
+}
+
+priv fn park_walk_tree(dir: str, prefix: str, depth: u64, fix: bool, mut out: Vec<ParkFileEntry>) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    if depth > PARK_MAX_DEPTH {
+        return .Err("INVALID_STATE: checkpoint ${dir} nests deeper than ${PARK_MAX_DEPTH} directories")
+    }
+    let entries = park_list_dir(dir)?
+    let names = Vec.new<str>()
+    for entry in entries {
+        names.push(entry.name.clone())
+    }
+    park_sort_strs(mut names)
+    for name in names {
+        park_check_component(name)?
+        let rel = if prefix.is_empty() { name.clone() } else { "${prefix}/${name}" }
+        let path = std.path.join(dir, name)
+        let meta = sos_lstat(path.clone())
+        if meta.is_symlink {
+            return .Err("INVALID_STATE: checkpoint ${dir} contains the symlink ${rel}")
+        } else if meta.is_dir {
+            if fix {
+                park_set_mode(path.clone(), 0o700u32)?
+            }
+            park_walk_tree(path.clone(), rel.clone(), depth + 1, fix, mut out)?
+            if fix {
+                park_sync(path)?
+            }
+        } else if meta.is_file {
+            if !sos_is_windows() && meta.uid != sos_geteuid() {
+                return .Err("INVALID_STATE: checkpoint file ${path} is not owned by this user")
+            }
+            if fix {
+                park_set_mode(path.clone(), 0o600u32)?
+            }
+            let hashed = park_hash_file(path.clone(), fix)?
+            out.push(ParkFileEntry { path: rel, size: hashed.0, checksum: hashed.1 })
+            if out.len() > PARK_MAX_FILES {
+                return .Err("INVALID_STATE: checkpoint has more than ${PARK_MAX_FILES} files")
+            }
+        } else {
+            return .Err("INVALID_STATE: checkpoint ${dir} contains the special file ${rel}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn park_scan_tree(dir: str, fix: bool) -> Result<Vec<ParkFileEntry>, str> needs { SupOs, std.sys.Fs } {
+    let files = Vec.new<ParkFileEntry>()
+    park_walk_tree(dir, "", 0u64, fix, mut files)?
+    // Sort by path.
+    let n = files.len()
+    let k: u64 = 1
+    while k < n {
+        let key_path: str = files[k].path.clone()
+        let key_size = files[k].size
+        let key_sum: str = files[k].checksum.clone()
+        let j: u64 = k
+        let go: bool = true
+        while j > 0 && go {
+            if std.text.cmp(files[j - 1].path, key_path) == .Greater {
+                let p = files[j - 1].path.clone()
+                let s = files[j - 1].size
+                let c = files[j - 1].checksum.clone()
+                files[j].path = p
+                files[j].size = s
+                files[j].checksum = c
+                j = j - 1
+            } else {
+                go = false
+            }
+        }
+        files[j].path = key_path
+        files[j].size = key_size
+        files[j].checksum = key_sum
+        k = k + 1
+    }
+    .Ok(files)
+}
+
+// --- metadata protection / limits -----------------------------------------------------------
+
+priv fn park_clone_manifest(m: ParkManifest) -> ParkManifest {
+    let files = Vec.new<ParkFileEntry>()
+    let i: u64 = 0
+    while i < m.files.len() {
+        files.push(ParkFileEntry {
+            path: m.files[i].path.clone(),
+            size: m.files[i].size,
+            checksum: m.files[i].checksum.clone(),
+        })
+        i = i + 1
+    }
+    ParkManifest {
+        format: m.format,
+        id: m.id.clone(),
+        generation: m.generation,
+        created_at: m.created_at,
+        updated_at: m.updated_at,
+        state: m.state.clone(),
+        protected: m.protected,
+        checkpoint: m.checkpoint.clone(),
+        files: files,
+        total_bytes: m.total_bytes,
+        metadata: m.metadata.clone(),
+    }
+}
+
+priv fn park_limits(cfg: ba_protocol.BaConfig) -> ParkLimits {
+    ParkLimits { max_bytes: cfg.max_parked_bytes, ttl_secs: cfg.parked_ttl_secs }
+}
+
+priv fn park_metadata_protected(metadata: std.json.Value) -> bool {
+    let dirty = ba_protocol.json_bool(metadata.clone(), "dirty") == .Some(true)
+    let unsaved = ba_protocol.json_bool(metadata.clone(), "unsaved") == .Some(true)
+    let pinned = ba_protocol.json_bool(metadata.clone(), "pinned") == .Some(true)
+    let pins_nonempty = false
+    match ba_protocol.json_obj_get(metadata.clone(), "pins") {
+        .Some(pins) => {
+            if pins is .List { items } {
+                pins_nonempty = items.len() > 0
+            } else if pins is .Str { value } {
+                pins_nonempty = value.len() > 0
+            }
+        }
+        .None => {}
+    }
+    let unsaved_file = false
+    match ba_protocol.json_obj_get(metadata.clone(), "file") {
+        .Some(file) => {
+            if file is .Null {
+                unsaved_file = true
+            } else if file is .Str { value } {
+                unsaved_file = value.len() == 0
+            }
+        }
+        .None => {}
+    }
+    let state = ba_protocol.json_str(metadata, "state") ?? ""
+    let unsaved_state = state == "unsaved" || state == "recovery_required"
+    dirty || unsaved || pinned || pins_nonempty || unsaved_file || unsaved_state
+}
+
+// --- committing: begin / finish / abort -----------------------------------------------------
+
+priv fn park_tx_to_json(t: ParkTx) -> std.json.Value {
+    let o = std.json.object()
+    o.push("root", std.json.Value.Str { value: t.root.clone() })
+    o.push("session", std.json.Value.Str { value: t.session.clone() })
+    o.push("max_bytes", std.json.Value.from_u64(t.max_bytes))
+    o.push("ttl_secs", std.json.Value.from_u64(t.ttl_secs))
+    o.push("protected", std.json.Value.Bool { value: t.protected })
+    o.push("generation", std.json.Value.from_u64(t.generation))
+    o.push("staging", std.json.Value.Str { value: t.staging.clone() })
+    o.push("target", std.json.Value.Str { value: t.target.clone() })
+    o.push("dir", std.json.Value.Str { value: t.dir.clone() })
+    o.push("has_created", std.json.Value.Bool { value: t.has_created })
+    o.push("created_at", std.json.Value.from_u64(t.created_at))
+    o.push("lock_fd", std.json.Value.from_i64(t.lock_fd))
+    o.push("lock_path", std.json.Value.Str { value: t.lock_path.clone() })
+    o.finish()
+}
+
+priv fn park_tx_from_json(v: std.json.Value) -> Result<ParkTx, str> {
+    let root = park_req_str(v.clone(), "root")?
+    let session = park_req_str(v.clone(), "session")?
+    let max_bytes = park_req_u64(v.clone(), "max_bytes")?
+    let ttl_secs = park_req_u64(v.clone(), "ttl_secs")?
+    let protected = park_req_bool(v.clone(), "protected")?
+    let generation = park_req_u64(v.clone(), "generation")?
+    let staging = park_req_str(v.clone(), "staging")?
+    let target = park_req_str(v.clone(), "target")?
+    let dir = park_req_str(v.clone(), "dir")?
+    let has_created = park_req_bool(v.clone(), "has_created")?
+    let created_at = park_req_u64(v.clone(), "created_at")?
+    let lock_fd_val = match ba_protocol.json_obj_get(v.clone(), "lock_fd") {
+        .Some(x) => match x.as_i64() {
+            .Some(n) => n,
+            .None => { return .Err("invalid lock_fd") }
+        },
+        .None => { return .Err("missing lock_fd") }
+    }
+    let lock_path = park_req_str(v, "lock_path")?
+    .Ok(ParkTx {
+        root: root,
+        session: session.clone(),
+        max_bytes: max_bytes,
+        ttl_secs: ttl_secs,
+        protected: protected,
+        generation: generation,
+        staging: staging,
+        target: target,
+        dir: dir.clone(),
+        has_created: has_created,
+        created_at: created_at,
+        lock_fd: lock_fd_val,
+        lock_path: lock_path,
+    })
+}
+
+pub fn parking_begin(root: str, session: str, cfg: ba_protocol.BaConfig, protected: bool) -> Result<(u64, str), str> needs { SupOs, std.sys.Fs, std.sys.Stdio } {
+    let abs = park_root_path(root)
+    match runtime_fs_network(abs.clone()) {
+        .Some(_) => { return .Err("SESSION_CAPACITY: checkpoints require local storage") }
+        .None => {}
+    }
+    match validate_session_id(session) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let logical = park_ensure_layout(abs.clone())?
+    let dir = std.path.join(logical, session)
+    park_private_dir(dir.clone())?
+    let lock = park_session_lock(abs.clone(), session)?
+    let lock_fd = lock.fd
+    let lock_path = lock.path.clone()
+    match park_cleanup_staging(dir.clone()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            park_release(lock_fd, lock_path)
+            return .Err(e)
+        }
+    }
+    if cfg.max_parked_bytes == 0u64 {
+        park_release(lock_fd, lock_path)
+        return .Err("SESSION_CAPACITY: parking is disabled (max_parked_bytes = 0); nothing was written for '${session}'")
+    }
+    let current_res = park_read_manifest_opt(dir.clone())
+    let current = match current_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            park_release(lock_fd, lock_path)
+            return .Err(e)
+        }
+    }
+    let counter_res = park_read_generation(dir.clone())
+    let counter = match counter_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            park_release(lock_fd, lock_path)
+            return .Err(e)
+        }
+    }
+    let cur_gen: u64 = 0u64
+    let has_created = false
+    let created_at: u64 = 0u64
+    if current is .Some(m) {
+        cur_gen = m.generation
+        has_created = true
+        created_at = m.created_at
+    }
+    let high = if cur_gen > counter { cur_gen } else { counter }
+    let generation = high.saturating_add(1)
+    let pid = sos_getpid()
+    let nonce = sos_mono_ms()
+    let staging = ""
+    let tries: u64 = 0
+    while tries < 100000u64 {
+        tries = tries + 1
+        let cand = std.path.join(dir.clone(), ".staging-${pid}-${nonce}")
+        if !park_exists(cand.clone()) {
+            staging = cand
+            break
+        }
+        nonce = nonce + 1
+    }
+    if staging.len() == 0 {
+        park_release(lock_fd, lock_path)
+        return .Err("cannot create staging directory under ${dir}")
+    }
+    match park_private_dir(staging.clone()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            park_release(lock_fd, lock_path)
+            return .Err(e)
+        }
+    }
+    let target = std.path.join(std.path.join(dir.clone(), "checkpoints"), "${generation}")
+    let tx = ParkTx {
+        root: abs,
+        session: session.clone(),
+        max_bytes: cfg.max_parked_bytes,
+        ttl_secs: cfg.parked_ttl_secs,
+        protected: protected,
+        generation: generation,
+        staging: staging.clone(),
+        target: target,
+        dir: dir.clone(),
+        has_created: has_created,
+        created_at: created_at,
+        lock_fd: lock_fd,
+        lock_path: lock_path,
+    }
+    let encoded = ba_protocol.json_encode_sorted(park_tx_to_json(tx))
+    let handle = sos_ht_put(1u32, std.bytes.of_str(encoded))
+    .Ok((handle, staging))
+}
+
+priv fn park_publish_inner(tx: ParkTx, meta: std.json.Value) -> Result<(), str> needs { SupOs, std.sys.Fs, std.sys.Stdio } {
+    let id = tx.session.clone()
+    let staging = tx.staging.clone()
+    let target = tx.target.clone()
+    let dir = tx.dir.clone()
+    let generation = tx.generation
+    let files = park_scan_tree(staging.clone(), true)?
+    if files.is_empty() {
+        return .Err("INVALID_STATE: park of '${id}' produced no checkpoint files")
+    }
+    let total_bytes: u64 = 0u64
+    let fi: u64 = 0
+    while fi < files.len() {
+        total_bytes = total_bytes.saturating_add(files[fi].size)
+        fi = fi + 1
+    }
+    park_sync(staging.clone())?
+    let now = now_secs()
+    let created_at = if tx.has_created { tx.created_at } else { now }
+    let protected = tx.protected || park_metadata_protected(meta.clone())
+    let m = ParkManifest {
+        format: PARK_MANIFEST_FORMAT,
+        id: id.clone(),
+        generation: generation,
+        created_at: created_at,
+        updated_at: now,
+        state: PARK_STATE_PARKED.clone(),
+        protected: protected,
+        checkpoint: "checkpoints/${generation}",
+        files: files,
+        total_bytes: total_bytes,
+        metadata: meta.clone(),
+    }
+    let bytes = ba_protocol.json_encode_sorted(park_manifest_to_value(m))
+    if bytes.len() > PARK_MANIFEST_MAX_BYTES {
+        return .Err("SESSION_CAPACITY: parked manifest is too large")
+    }
+    let budget = park_budget_lock(tx.root.clone())?
+    defer { file_lock_release(move budget) }
+    let limits = ParkLimits { max_bytes: tx.max_bytes, ttl_secs: tx.ttl_secs }
+    park_gc_locked(tx.root.clone(), limits, id.clone(), total_bytes)?
+    let checkpoints = std.path.join(dir.clone(), "checkpoints")
+    park_private_dir(checkpoints.clone())?
+    park_remove_tree(target.clone())?
+    match sos_rename(staging.clone(), target.clone()) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err("publish ${target}: ${e}") }
+    }
+    park_sync(checkpoints)?
+    match write_atomic(std.path.join(dir.clone(), PARK_GENERATION_FILE), std.bytes.of_str("${generation}")) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    // No fallible operation may reopen admission after the rename.
+    park_publish_file(std.path.join(dir.clone(), PARK_MANIFEST_FILE), std.bytes.of_str(bytes))?
+    park_report_cleanup(id.clone(), park_sync(dir.clone()))
+    park_report_cleanup(id.clone(), park_cleanup_other_checkpoints(dir.clone(), generation))
+    .Ok(())
+}
+
+priv fn park_publish_commit(tx: ParkTx, meta: std.json.Value) -> Result<(), str> needs { SupOs, std.sys.Fs, std.sys.Stdio } {
+    let staging = tx.staging.clone()
+    let target = tx.target.clone()
+    let res = park_publish_inner(tx, meta)
+    if res is .Err(error) {
+        let r1 = park_remove_tree(staging.clone())
+        if r1 is .Err(e1) {
+            return .Err("${error}; ${e1}")
+        }
+        let r2 = park_remove_tree(target.clone())
+        if r2 is .Err(e2) {
+            return .Err("${error}; ${e2}")
+        }
+        return .Err(error)
+    }
+    .Ok(())
+}
+
+pub fn parking_finish(handle: u64, meta: std.json.Value) -> Result<(), str> needs { SupOs, std.sys.Fs, std.sys.Stdio } {
+    let state_opt = sos_ht_take(handle)
+    if state_opt is .None {
+        return .Err("INVALID_STATE: parking transaction ${handle} is not active")
+    }
+    let .Some(raw) = state_opt else { return .Err("INVALID_STATE: parking transaction ${handle} is not active") }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(raw)
+    let v = match parsed {
+        .Ok(v) => v,
+        .Err(e) => {
+            return .Err("INVALID_STATE: corrupt parking transaction ${handle}: ${e}")
+        }
+    }
+    let tx_res = park_tx_from_json(v)
+    let tx = match tx_res {
+        .Ok(t) => t,
+        .Err(e) => {
+            return .Err("INVALID_STATE: corrupt parking transaction ${handle}: ${e}")
+        }
+    }
+    let lock = FileLock { fd: tx.lock_fd, path: tx.lock_path.clone() }
+    defer { file_lock_release(move lock) }
+    park_publish_commit(tx, meta)
+}
+
+pub fn parking_abort(handle: u64) needs { SupOs, std.sys.Fs } {
+    let state_opt = sos_ht_take(handle)
+    if state_opt is .None {
+        return
+    }
+    let .Some(raw) = state_opt else { return }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(raw)
+    if parsed is .Err(_) {
+        return
+    }
+    let .Ok(v) = parsed else { return }
+    let tx_res = park_tx_from_json(v)
+    if tx_res is .Err(_) {
+        return
+    }
+    let .Ok(tx) = tx_res else { return }
+    let _ = park_remove_tree(tx.staging.clone())
+    let _ = park_remove_tree(tx.target.clone())
+    park_release(tx.lock_fd, tx.lock_path)
+}
+
+// --- reading / verifying / expiry -----------------------------------------------------------
+
+priv fn park_integrity(id: str, detail: str) -> str {
+    "SESSION_RESTORE_FAILED: parked session '${id}' failed integrity check: ${detail}"
+}
+
+priv fn park_checkpoint_dir(dir: str, id: str, m: ParkManifest) -> Result<str, str> needs { SupOs } {
+    let checkpoint = std.path.join(std.path.join(dir, "checkpoints"), "${m.generation}")
+    let st = sos_lstat(checkpoint.clone())
+    if !st.exists {
+        return .Err(park_integrity(id, "checkpoint ${checkpoint} is unavailable: No such file or directory"))
+    }
+    if !st.is_dir {
+        return .Err(park_integrity(id, "checkpoint ${checkpoint} is not a directory"))
+    }
+    .Ok(checkpoint)
+}
+
+priv fn park_verify_checkpoint(dir: str, id: str, m: ParkManifest) -> Result<str, str> needs { SupOs, std.sys.Fs } {
+    let checkpoint = park_checkpoint_dir(dir, id.clone(), park_clone_manifest(m))?
+    let files_res = park_scan_tree(checkpoint.clone(), false)
+    let files = match files_res {
+        .Ok(f) => f,
+        .Err(e) => { return .Err(park_integrity(id, "checkpoint ${checkpoint} cannot be read: ${e}")) }
+    }
+    let want_len = m.files.len()
+    if files.len() != want_len {
+        return .Err(park_integrity(id, "checkpoint has ${files.len()} files, manifest lists ${want_len}"))
+    }
+    let total: u64 = 0u64
+    let i: u64 = 0
+    while i < files.len() {
+        let got = files[i]
+        let want = m.files[i]
+        total = total.saturating_add(got.size)
+        if got.path != want.path || got.size != want.size || got.checksum != want.checksum {
+            return .Err(park_integrity(id, "checkpoint file '${want.path}' does not match its manifest"))
+        }
+        i = i + 1
+    }
+    if total != m.total_bytes {
+        return .Err(park_integrity(id, "checkpoint holds ${total} bytes, manifest records ${m.total_bytes}"))
+    }
+    .Ok(checkpoint)
+}
+
+pub fn parking_is_parked_result(root: str, session: str) -> Result<bool, str> needs { SupOs, std.sys.Fs } {
+    let dir = park_session_dir(root, session)?
+    let manifest_opt = park_read_manifest_opt(dir.clone())?
+    if manifest_opt is .None {
+        return .Ok(false)
+    }
+    let .Some(m) = manifest_opt else { return .Ok(false) }
+    park_check_manifest(dir, session, park_clone_manifest(m))?
+    .Ok(m.state == PARK_STATE_PARKED)
+}
+
+pub fn parking_is_parked(root: str, session: str) -> bool needs { SupOs, std.sys.Fs } {
+    match parking_is_parked_result(root, session) {
+        .Ok(v) => v,
+        .Err(_) => false
+    }
+}
+
+pub fn parking_expiry(root: str, session: str) -> Result<Option<str>, str> needs { SupOs, std.sys.Fs } {
+    let dir = park_session_dir(root, session)?
+    let bytes_opt = park_read_bounded(std.path.join(dir.clone(), "expired.json"))?
+    if bytes_opt is .None {
+        return .Ok(.None)
+    }
+    if park_read_entry(dir, session)?.is_some() {
+        return .Ok(.None)
+    }
+    let .Some(bytes) = bytes_opt else { return .Ok(.None) }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(bytes)
+    let record = match parsed {
+        .Ok(v) => v,
+        .Err(e) => { return .Err("INVALID_STATE: corrupt expiry record for '${session}': ${e}") }
+    }
+    let reason = ba_protocol.json_str(record, "reason")
+    if reason is .None {
+        return .Err("INVALID_STATE: missing expiry reason")
+    }
+    let .Some(r) = reason else { return .Err("INVALID_STATE: missing expiry reason") }
+    .Ok(.Some("Session '${session}' was evicted (${r}). Use session_open or session_reset to start a new scene."))
+}
+
+pub fn parking_acknowledge_expiry(root: str, session: str) -> Result<(), str> needs { SupOs } {
+    let dir = park_session_dir(root, session)?
+    park_remove_file(std.path.join(dir, "expired.json"))
+}
+
+pub fn parking_tombstone(root: str, session: str, reason: str, generation: u64) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    let dir = park_session_dir(root, session)?
+    park_private_dir(dir.clone())?
+    let o = std.json.object()
+    o.push("reason", std.json.Value.Str { value: reason.clone() })
+    o.push("generation", std.json.Value.from_u64(generation))
+    o.push("at", std.json.Value.from_u64(now_secs()))
+    match write_atomic(std.path.join(dir, "expired.json"), std.bytes.of_str(ba_protocol.json_encode_sorted(o.finish()))) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn parking_worker_gpu(root: str, session: str) -> Result<Option<bool>, str> needs { SupOs, std.sys.Fs } {
+    let dir = park_session_dir(root, session)?
+    let manifest_opt = park_read_manifest_opt(dir.clone())?
+    if manifest_opt is .None {
+        match parking_expiry(root, session)? {
+            .Some(reason) => { return .Err("NOT_FOUND: ${reason}") }
+            .None => { return .Ok(.None) }
+        }
+    }
+    let .Some(m) = manifest_opt else { return .Ok(.None) }
+    park_check_manifest(dir, session, park_clone_manifest(m))?
+    match ba_protocol.json_obj_get(m.metadata.clone(), "gpu_capable") {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => .Ok(.Some(b)),
+            .None => .Err("SESSION_RESTORE_FAILED: '${session}' has no recorded worker class")
+        },
+        .None => .Err("SESSION_RESTORE_FAILED: '${session}' has no recorded worker class")
+    }
+}
+
+pub fn parking_parked(root: str, session: str) -> Result<Option<(str, std.json.Value)>, str> needs { SupOs, std.sys.Fs } {
+    let dir = park_session_dir(root, session)?
+    let st = sos_lstat(dir.clone())
+    if !st.exists {
+        return .Ok(.None)
+    }
+    if !st.is_dir {
+        return .Err("INVALID_STATE: ${dir} is not a parked session directory")
+    }
+    let abs = park_root_path(root)
+    let lock = park_session_lock(abs, session)?
+    defer { file_lock_release(move lock) }
+    let manifest_opt = park_read_manifest_opt(dir.clone())?
+    if manifest_opt is .None {
+        return .Ok(.None)
+    }
+    let .Some(m) = manifest_opt else { return .Ok(.None) }
+    park_check_manifest(dir.clone(), session, park_clone_manifest(m))?
+    let m2 = m
+    let checkpoint = park_verify_checkpoint(dir, session, park_clone_manifest(m2))?
+    .Ok(.Some((checkpoint, m2.metadata)))
+}
+
+pub fn parking_document(root: str, session: str) -> Result<Option<(str, std.json.Value)>, str> needs { SupOs, std.sys.Fs } {
+    let parked_opt = parking_parked(root, session)?
+    if parked_opt is .None {
+        return .Ok(.None)
+    }
+    let .Some(pair) = parked_opt else { return .Ok(.None) }
+    let dir = pair.0
+    let path = std.path.join(dir.clone(), "state.json")
+    let open_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path.clone(), .ReadNonBlockNoFollow)
+    let fd = match open_res {
+        .Ok(f) => f,
+        .Err(e) => { return .Err("SESSION_RESTORE_FAILED: ${e}") }
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let bytes = std.bytes.Bytes.with_capacity(65536u64)
+    let go = true
+    while go {
+        let read_res: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some(fd, mut bytes)
+        let n = match read_res {
+            .Ok(v) => v,
+            .Err(e) => { return .Err("SESSION_RESTORE_FAILED: ${e}") }
+        }
+        if n == 0u64 {
+            go = false
+        } else {
+            // keep reading into the growing buffer; ensure spare capacity exists
+            bytes.reserve(65536u64)
+        }
+    }
+    let text_res: Result<str, std.Malformed> = try bytes.to_str()
+    let text = match text_res {
+        .Ok(t) => t,
+        .Err(e) => { return .Err("SESSION_RESTORE_FAILED: ${e}") }
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(text)
+    match parsed {
+        .Ok(meta) => .Ok(.Some((dir, meta))),
+        .Err(e) => .Err("SESSION_RESTORE_FAILED: ${e}")
+    }
+}
+
+priv fn park_job_document(root: str, session: str) -> Result<(str, std.json.Value), str> needs { SupOs, std.sys.Fs } {
+    let dir = park_session_dir(root, session)?
+    let abs = park_root_path(root)
+    let lock = park_session_lock(abs, session)?
+    defer { file_lock_release(move lock) }
+    let entry_opt = park_read_entry(dir.clone(), session)?
+    if entry_opt is .None {
+        return .Err("NOT_FOUND: session is no longer parked")
+    }
+    let .Some(m) = entry_opt else { return .Err("NOT_FOUND: session is no longer parked") }
+    let expected_idx: u64 = 999999999999u64
+    let ei: u64 = 0
+    while ei < m.files.len() {
+        if m.files[ei].path == "state.json" {
+            expected_idx = ei
+            break
+        }
+        ei = ei + 1
+    }
+    if expected_idx == 999999999999u64 {
+        return .Err(park_integrity(session, "missing state.json"))
+    }
+    let expected = m.files[expected_idx]
+    let checkpoint = park_checkpoint_dir(dir.clone(), session, park_clone_manifest(m))?
+    let state_path = std.path.join(checkpoint.clone(), "state.json")
+    let open_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(state_path, .ReadNonBlockNoFollow)
+    let fd = match open_res {
+        .Ok(f) => f,
+        .Err(e) => { return .Err(park_integrity(session, "${e}")) }
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let bytes = std.bytes.Bytes.with_capacity(65536u64)
+    let go = true
+    while go {
+        let read_res: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some(fd, mut bytes)
+        let n = match read_res {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(park_integrity(session, "${e}")) }
+        }
+        if n == 0u64 {
+            go = false
+        } else {
+            bytes.reserve(65536u64)
+        }
+    }
+    let sum_hex = ba_protocol.fnv1a64_hex(bytes.view_of())
+    if bytes.len() != expected.size || sum_hex != expected.checksum {
+        return .Err(park_integrity(session, "state.json does not match its manifest"))
+    }
+    let text_res: Result<str, std.Malformed> = try bytes.to_str()
+    let text = match text_res {
+        .Ok(t) => t,
+        .Err(e) => { return .Err(park_integrity(session, "${e}")) }
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(text)
+    match parsed {
+        .Ok(meta) => .Ok((checkpoint, meta)),
+        .Err(e) => .Err(park_integrity(session, "${e}"))
+    }
+}
+
+pub fn parking_build_compatible(meta: std.json.Value, current_commit: str) -> bool {
+    let commit = ""
+    match ba_protocol.json_obj_get(meta.clone(), "build") {
+        .Some(b) => {
+            commit = ba_protocol.json_str(b, "commit") ?? ""
+        }
+        .None => {}
+    }
+    if commit == current_commit && commit.len() > 0 {
+        // note: an empty/absent commit never matches unless current_commit is also empty
+    }
+    let build_match = false
+    match ba_protocol.json_obj_get(meta.clone(), "build") {
+        .Some(b) => {
+            match ba_protocol.json_str(b, "commit") {
+                .Some(c) => { build_match = c == current_commit }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let dirty_false = ba_protocol.json_bool(meta.clone(), "dirty") == .Some(false)
+    let upgrade_match = match ba_protocol.json_str(meta, "upgrade_to") {
+        .Some(u) => u == current_commit,
+        .None => false
+    }
+    build_match || (dirty_false && upgrade_match)
+}
+
+pub fn ParkedSummary.compatible_with(s: ParkedSummary, current_commit: str) -> bool {
+    let build_match = false
+    if s.build_commit is .Some(c) && c == current_commit {
+        build_match = true
+    }
+    let upgrade_match = false
+    if s.upgrade_to is .Some(u) && u == current_commit {
+        upgrade_match = true
+    }
+    build_match || (!s.dirty && upgrade_match)
+}
+
+pub fn parking_inspect(root: str, session: str) -> Result<Option<ParkedSummary>, str> needs { SupOs, std.sys.Fs } {
+    if !parking_is_parked_result(root, session)? {
+        return .Ok(.None)
+    }
+    let doc = park_job_document(root, session)
+    if doc is .Err(err) {
+        if err.starts_with("NOT_FOUND:") {
+            return .Ok(.None)
+        }
+        return .Err(err.clone())
+    }
+    let .Ok((checkpoint_dir, meta)) = doc else { return .Ok(.None) }
+    let scene_path = std.path.join(checkpoint_dir.clone(), "scene.blend")
+    let file = ba_protocol.json_str(meta.clone(), "file")
+    let dirty = match ba_protocol.json_bool(meta.clone(), "dirty") {
+        .Some(b) => b,
+        .None => true
+    }
+    let gpu_capable: Option<bool> = match ba_protocol.json_obj_get(meta.clone(), "gpu_capable") {
+        .Some(v) => v.as_bool(),
+        .None => Option.None
+    }
+    let build_commit: Option<str> = match ba_protocol.json_obj_get(meta.clone(), "build") {
+        .Some(b) => ba_protocol.json_str(b, "commit"),
+        .None => Option.None
+    }
+    let upgrade_to = ba_protocol.json_str(meta, "upgrade_to")
+    .Ok(.Some(ParkedSummary {
+        checkpoint_dir: checkpoint_dir,
+        scene_path: scene_path,
+        file: file,
+        dirty: dirty,
+        gpu_capable: gpu_capable,
+        build_commit: build_commit,
+        upgrade_to: upgrade_to,
+    }))
+}
+
+// --- previews -------------------------------------------------------------------------------
+
+pub fn parking_is_preview_cache(name: str) -> bool {
+    let dot: i64 = -1i64
+    let i: i64 = name.len().to_i64() - 1
+    while i >= 0 {
+        if name.byte(i.to_u64()) == '.' {
+            dot = i
+            break
+        }
+        i = i - 1
+    }
+    if dot < 0 {
+        return false
+    }
+    let at = dot.to_u64()
+    let stem: str = name[0..at].clone()
+    let ext: str = name[at + 1..].clone()
+    if ext != "png" && ext != "jpg" && ext != "jpeg" && ext != "webp" {
+        return false
+    }
+    if !stem.starts_with("preview-") {
+        return false
+    }
+    let tail: str = stem[8..].clone()
+    let dash: i64 = -1i64
+    let j: u64 = 0
+    while j < tail.len() {
+        if tail.byte(j) == '-' {
+            dash = j.to_i64()
+            break
+        }
+        j = j + 1
+    }
+    if dash < 0 {
+        return false
+    }
+    let d = dash.to_u64()
+    let a: str = tail[0..d].clone()
+    let b: str = tail[d + 1..].clone()
+    if a.len() != 16 || b.len() != 16 {
+        return false
+    }
+    let k: u64 = 0
+    while k < 16 {
+        if !park_is_hex_digit(a.byte(k)) || !park_is_hex_digit(b.byte(k)) {
+            return false
+        }
+        k = k + 1
+    }
+    true
+}
+
+priv fn park_copy_file(src: str, target: str) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    let r: Result<u64, std.sys.IoError> = try std.sys.Fs.copy_file(src, target)
+    match r {
+        .Ok(_) => {}
+        .Err(e) => { return .Err("${e}") }
+    }
+    if !sos_is_windows() {
+        match sos_chmod(target, 0o600u32) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    .Ok(())
+}
+
+// mode 1 = stage (copy scratch -> parked previews), mode 2 = resolve (parked -> scratch or park dir)
+priv fn park_transform_path(path: str, mode: u8, scratch: str, park_dir: str, previews: str) -> Result<(str, bool), str> needs { SupOs, std.sys.Fs } {
+    let name_opt = park_basename(path)
+    if name_opt is .None {
+        return .Ok((path.clone(), false))
+    }
+    let .Some(name) = name_opt else { return .Ok((path.clone(), false)) }
+    let parent = park_parent(path) ?? "".clone()
+    if mode == 1u8 {
+        if parent != scratch || !parking_is_preview_cache(name) {
+            return .Ok((path.clone(), false))
+        }
+        let st = sos_lstat(path.clone())
+        if !st.exists {
+            return .Ok((path.clone(), false))
+        }
+        if !st.is_file {
+            return .Err("invalid preview ${path}")
+        }
+        let target = std.path.join(previews.clone(), name.clone())
+        if !sos_lstat(target.clone()).exists {
+            park_private_dir(previews)?
+            match park_copy_file(path.clone(), target) {
+                .Ok(_) => {}
+                .Err(e) => { return .Err("stage preview ${path}: ${e}") }
+            }
+        }
+        return .Ok(("previews/${name}", true))
+    }
+    if parent != "previews" || !parking_is_preview_cache(name) {
+        return .Ok((path.clone(), false))
+    }
+    let src = std.path.join(park_dir.clone(), path.clone())
+    if scratch.len() > 0 {
+        let target = std.path.join(scratch.clone(), name.clone())
+        match park_copy_file(src.clone(), target.clone()) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err("restore preview ${src}: ${e}") }
+        }
+        return .Ok((target, true))
+    }
+    .Ok((src, true))
+}
+
+priv fn park_preview_row(row: std.json.Value, mode: u8, scratch: str, park_dir: str, previews: str) -> Result<std.json.Value, str> needs { SupOs, std.sys.Fs } {
+    let out_row = row.clone()
+    let res_opt = ba_protocol.json_obj_get(out_row.clone(), "result")
+    if res_opt is .None {
+        return .Ok(out_row)
+    }
+    let .Some(res) = res_opt else { return .Ok(out_row) }
+    if !res.is_object() {
+        return .Ok(out_row)
+    }
+    let new_res = res
+    // /result/preview/path
+    let prev_opt = ba_protocol.json_obj_get(new_res.clone(), "preview")
+    if prev_opt is .Some(prev) {
+        if prev.is_object() {
+            let np = prev
+            if ba_protocol.json_obj_get(np.clone(), "path") is .Some(pv) {
+                if pv.as_str() is .Some(pstr) {
+                    let tp = park_transform_path(pstr, mode, scratch.clone(), park_dir.clone(), previews.clone())?
+                    if tp.1 {
+                        ba_protocol.json_obj_set(mut np, "path", std.json.Value.Str { value: tp.0 })
+                    }
+                }
+            }
+            ba_protocol.json_obj_set(mut new_res, "preview", np)
+        }
+    }
+    // /result/previews[]
+    let prevs_opt = ba_protocol.json_obj_get(new_res.clone(), "previews")
+    if prevs_opt is .Some(prevs) {
+        if prevs is .List { items } {
+            let new_arr = ba_protocol.json_empty_arr()
+            let new_arr_mut = new_arr
+            let i: u64 = 0
+            while i < items.len() {
+                let item = items[i].clone()
+                let replaced = false
+                let new_item = item.clone()
+                if item.as_str() is .Some(pstr) {
+                    let tp = park_transform_path(pstr, mode, scratch.clone(), park_dir.clone(), previews.clone())?
+                    if tp.1 {
+                        new_item = std.json.Value.Str { value: tp.0 }
+                        replaced = true
+                    }
+                }
+                let _ = replaced
+                ba_protocol.json_arr_push(mut new_arr_mut, new_item)
+                i = i + 1
+            }
+            ba_protocol.json_obj_set(mut new_res, "previews", new_arr_mut)
+        }
+    }
+    ba_protocol.json_obj_set(mut out_row, "result", new_res)
+    .Ok(out_row)
+}
+
+priv fn park_preview_json(input: std.json.Value, mode: u8, scratch: str, park_dir: str) -> Result<std.json.Value, str> needs { SupOs, std.sys.Fs } {
+    let previews = std.path.join(park_dir.clone(), "previews")
+    if !input.is_object() {
+        return .Ok(input.clone())
+    }
+    let has_jobs = ba_protocol.json_obj_get(input.clone(), "jobs").is_some()
+    let has_views = ba_protocol.json_obj_get(input.clone(), "views").is_some()
+    if mode != 1u8 && !has_jobs && !has_views {
+        // single job row
+        return park_preview_row(input.clone(), mode, scratch, park_dir, previews)
+    }
+    let out = input.clone()
+    let keys = ["jobs", "views"]
+    let ki: u64 = 0
+    while ki < 2u64 {
+        let key = keys[ki]
+        let arr_opt = ba_protocol.json_obj_get(out.clone(), key)
+        if arr_opt is .None {
+            return .Err("missing job history")
+        }
+        let .Some(arr) = arr_opt else { return .Err("missing job history") }
+        if !(arr is .List { .. }) {
+            return .Err("missing job history")
+        }
+        let new_arr = ba_protocol.json_empty_arr()
+        let new_arr_mut = new_arr
+        if arr is .List { items } {
+            let i: u64 = 0
+            while i < items.len() {
+                let row = items[i].clone()
+                if row.is_object() {
+                    let updated = park_preview_row(row, mode, scratch.clone(), park_dir.clone(), previews.clone())?
+                    ba_protocol.json_arr_push(mut new_arr_mut, updated)
+                } else {
+                    ba_protocol.json_arr_push(mut new_arr_mut, row)
+                }
+                i = i + 1
+            }
+        }
+        ba_protocol.json_obj_set(mut out, key, new_arr_mut)
+        ki = ki + 1
+    }
+    .Ok(out)
+}
+
+pub fn parking_stage_previews(scratch_dir: str, park_dir: str, job_json: std.json.Value) -> Result<std.json.Value, str> needs { SupOs, std.sys.Fs } {
+    park_preview_json(job_json, 1u8, scratch_dir, park_dir)
+}
+
+pub fn parking_resolve_previews(scratch_dir: str, park_dir: str, job_json: std.json.Value) -> Result<std.json.Value, str> needs { SupOs, std.sys.Fs } {
+    park_preview_json(job_json, 2u8, scratch_dir, park_dir)
+}
+
+// --- job streaming --------------------------------------------------------------------------
+
+pub fn parking_job_streaming(root: str, session: str, command: str, args: std.json.Value, progress: std.json.Value -> ()) -> Result<std.json.Value, str> needs { SupOs, std.sys.Fs } {
+    let doc = park_job_document(root, session)?
+    let checkpoint = doc.0
+    let meta = doc.1
+    if command == "job.wait" && ba_protocol.json_bool(args.clone(), "stream_progress") == .Some(true) {
+        let args_job = ba_protocol.json_str(args.clone(), "job_id") ?? ""
+        let hist_opt = ba_protocol.json_obj_get(meta.clone(), "job_history")
+        if hist_opt is .Some(hist) {
+            if ba_protocol.json_obj_get(hist.clone(), "jobs") is .Some(jobs_val) {
+                if jobs_val is .List { items } {
+                    let i: u64 = 0
+                    while i < items.len() {
+                        let row = items[i].clone()
+                        if (ba_protocol.json_str(row.clone(), "id") ?? "") == args_job {
+                            if ba_protocol.json_obj_get(row.clone(), "events") is .Some(ev_val) {
+                                if ev_val is .List { items: ev_items } {
+                                    let j: u64 = 0
+                                    while j < ev_items.len() {
+                                        let typed = ba_protocol.ProgressEvent.from_value(ev_items[j].clone())
+                                        match typed {
+                                            .Ok(ev) => {
+                                                progress(ba_protocol.ProgressEvent.to_json_value(ev))
+                                            }
+                                            .Err(e) => {
+                                                return .Err("SESSION_RESTORE_FAILED: invalid job history: ${e}")
+                                            }
+                                        }
+                                        j = j + 1
+                                    }
+                                }
+                            }
+                        }
+                        i = i + 1
+                    }
+                }
+            }
+        }
+    }
+    let views_opt = ba_protocol.json_obj_get(meta.clone(), "job_history")
+    if views_opt is .None {
+        return .Err("SESSION_RESTORE_FAILED: missing job views")
+    }
+    let .Some(hist) = views_opt else { return .Err("SESSION_RESTORE_FAILED: missing job views") }
+    let rows_opt = ba_protocol.json_obj_get(hist.clone(), "views")
+    if rows_opt is .None {
+        return .Err("SESSION_RESTORE_FAILED: missing job views")
+    }
+    let .Some(rows_val) = rows_opt else { return .Err("SESSION_RESTORE_FAILED: missing job views") }
+    if !(rows_val is .List { .. }) {
+        return .Err("SESSION_RESTORE_FAILED: missing job views")
+    }
+    let rows = Vec.new<std.json.Value>()
+    if rows_val is .List { items } {
+        let i: u64 = 0
+        while i < items.len() {
+            rows.push(items[i].clone())
+            i = i + 1
+        }
+    }
+    if command == "job.list" {
+        let jobs = ba_protocol.json_empty_arr()
+        let jobs_mut = jobs
+        let job_count: u64 = 0u64
+        let matched: u64 = 0u64
+        let limit = ba_protocol.json_u64(args.clone(), "limit") ?? 50u64
+        let args_cmd_opt = ba_protocol.json_str(args.clone(), "cmd")
+        let filter = ba_protocol.json_obj_get(args.clone(), "state") ?? std.json.Value.Null
+        let filter_is_null = filter.is_null()
+        let filter_is_str = filter.as_str()
+        let filter_is_array = filter is .List { .. }
+        let r_i: i64 = rows.len().to_i64() - 1
+        while r_i >= 0 {
+            let row = rows[r_i.to_u64()].clone()
+            let take = true
+            if args_cmd_opt is .Some(ac) {
+                if (ba_protocol.json_str(row.clone(), "cmd") ?? "") != ac {
+                    take = false
+                }
+            }
+            if take && !filter_is_null {
+                let row_state = ba_protocol.json_str(row.clone(), "state") ?? ""
+                let wanted = false
+                if filter_is_str is .Some(fs) {
+                    if fs == "all" || fs == "any" {
+                        wanted = true
+                    } else if fs == row_state {
+                        wanted = true
+                    }
+                } else if filter_is_array {
+                    if filter is .List { items } {
+                        if items.len() == 0 {
+                            wanted = true
+                        } else {
+                            let k: u64 = 0
+                            while k < items.len() {
+                                if items[k].as_str() is .Some(s) && s == row_state {
+                                    wanted = true
+                                }
+                                k = k + 1
+                            }
+                        }
+                    }
+                } else {
+                    if filter.as_bool() is .Some(false) || filter.as_u64() is .Some(_) {
+                        wanted = false
+                    }
+                }
+                if !wanted {
+                    take = false
+                }
+            }
+            if take {
+                matched = matched + 1
+                if job_count < limit {
+                    let job = row
+                    ba_protocol.json_obj_remove(mut job, "params")
+                    ba_protocol.json_obj_remove(mut job, "result")
+                    ba_protocol.json_obj_remove(mut job, "error")
+                    ba_protocol.json_arr_push(mut jobs_mut, job)
+                    job_count = job_count + 1
+                }
+            }
+            r_i = r_i - 1
+        }
+        let o = std.json.object()
+        o.push("jobs", jobs_mut)
+        o.push("count", std.json.Value.from_u64(job_count))
+        o.push("matched", std.json.Value.from_u64(matched))
+        o.push("total", std.json.Value.from_u64(rows.len()))
+        o.push("queued", std.json.Value.from_u64(0u64))
+        o.push("running", std.json.Value.from_u64(0u64))
+        o.push("backend", std.json.Value.Str { value: "ba-daemon" })
+        return .Ok(o.finish())
+    }
+    let args_job_id = ba_protocol.json_str(args, "job_id") ?? ""
+    let found: i64 = -1i64
+    let i: u64 = 0
+    while i < rows.len() {
+        if (ba_protocol.json_str(rows[i].clone(), "job_id") ?? "") == args_job_id {
+            found = i.to_i64()
+            break
+        }
+        i = i + 1
+    }
+    if found < 0 {
+        return .Err("NOT_FOUND: job not retained in session '${session}'. Use job_list.")
+    }
+    let row = rows[found.to_u64()].clone()
+    if command == "job.wait" {
+        ba_protocol.json_obj_set(mut row, "timed_out", std.json.Value.Bool { value: false })
+    }
+    let previews = std.path.join(checkpoint.clone(), "previews")
+    park_preview_row(row, 2u8, "".clone(), checkpoint, previews)
+}
+
+// --- transition / after_park / wake ---------------------------------------------------------
+
+pub fn parking_transition_path(root: str, session: str) -> Result<str, str> needs { SupOs } {
+    match validate_session_id(session) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let locks = park_locks_dir(park_root_path(root))?
+    .Ok(std.path.join(locks, "${session}.handoff"))
+}
+
+pub fn parking_transition_lock(root: str, session: str) -> Result<FileLock, str> needs { SupOs, std.sys.Fs } {
+    let path = parking_transition_path(root, session)?
+    match file_lock_acquire(path) {
+        .Ok(l) => .Ok(l),
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn parking_transition(root: str, session: str) -> Result<FileLock, str> needs { SupOs, std.sys.Fs } {
+    parking_transition_lock(root, session)
+}
+
+pub fn parking_refused(details: Option<std.json.Value>) -> bool {
+    if details is .None {
+        return false
+    }
+    let .Some(d) = details else { return false }
+    let reason = ba_protocol.json_str(d.clone(), "reason") ?? ""
+    let retry = ba_protocol.json_bool(d, "retryable") == .Some(true)
+    reason == "PARKING" && retry
+}
+
+pub fn parking_after_park(root: str, session: str) -> Result<bool, str> needs { SupOs, std.sys.Fs } {
+    let guard = parking_transition_lock(root.clone(), session)?
+    defer { file_lock_release(move guard) }
+    let parked = parking_is_parked_result(root.clone(), session)?
+    if !parked {
+        let abs = park_root_path(root)
+        let live = probe_lock(life_lock_path(abs, session))
+        let alive = match live {
+            .Gone => false,
+            .Alive { .. } => true
+        }
+        if !alive {
+            return .Err("NOT_FOUND: '${session}' closed during parking")
+        }
+    }
+    .Ok(parked)
+}
+
+pub fn parking_should_cancel_wake(root: str, session: str) -> bool needs { SupOs, std.sys.Fs } {
+    let root_abs = park_root_path(root)
+    let lock_opt = park_try_session_lock(root_abs.clone(), session)
+    if lock_opt is .Err(_) {
+        return false
+    }
+    let .Ok(opt) = lock_opt else { return false }
+    if opt is .None {
+        return false
+    }
+    let .Some(guard) = opt else { return false }
+    defer { file_lock_release(move guard) }
+    match parking_is_parked_result(root_abs, session) {
+        .Ok(v) => v,
+        .Err(_) => false
+    }
+}
+
+pub fn parking_resumed(root: str, session: str) -> Result<(), str> needs { SupOs, std.sys.Fs, std.sys.Stdio } {
+    parking_close(root, session)
+}
+
+pub fn parking_close(root: str, session: str) -> Result<(), str> needs { SupOs, std.sys.Fs, std.sys.Stdio } {
+    let dir = park_session_dir(root, session)?
+    let st = sos_lstat(dir.clone())
+    if !st.exists {
+        return .Ok(())
+    }
+    if !st.is_dir {
+        return .Err("INVALID_STATE: ${dir} is not a session directory")
+    }
+    let abs = park_root_path(root)
+    let lock = park_session_lock(abs.clone(), session)?
+    defer { file_lock_release(move lock) }
+    let owner = probe_lock(life_lock_path(abs, session))
+    match owner {
+        .Alive { holder } => {
+            let busy = true
+            match holder {
+                .Some(h) => { if h.pid == sos_getpid() { busy = false } }
+                .None => {}
+            }
+            if busy {
+                return .Err("SESSION_BUSY: '${session}' is changing workers; retry close after the transition")
+            }
+        }
+        .Gone => {}
+    }
+    let manifest_path = std.path.join(dir.clone(), PARK_MANIFEST_FILE)
+    let rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove(manifest_path)
+    match rm {
+        .Ok(_) => {}
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                return .Err("cannot close parked session '${session}': ${e}")
+            }
+        }
+    }
+    park_report_cleanup(session.clone(), park_sync(dir.clone()))
+    park_report_cleanup(session.clone(), park_cleanup_staging(dir.clone()))
+    park_report_cleanup(session, park_remove_tree(std.path.join(dir, "checkpoints")))
+    .Ok(())
+}
+
+// --- accounting / collection ----------------------------------------------------------------
+
+priv fn park_scan_entries(root: str) -> Result<ParkScan, str> needs { SupOs, std.sys.Fs } {
+    let logical = logical_dir(park_root_path(root))
+    let lr: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(logical.clone())
+    let entries: Vec<std.sys.DirEntry> = match lr {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .Ok(ParkScan { entries: Vec.new<ParkEntry>(), quarantined: Vec.new<(str, str)>() })
+            }
+            return .Err("cannot scan ${logical}: ${e}")
+        }
+    }
+    let out = Vec.new<ParkEntry>()
+    let quarantined = Vec.new<(str, str)>()
+    for entry in entries {
+        let id = entry.name
+        if validate_session_id(id).is_err() {
+            continue
+        }
+        let dir = std.path.join(logical.clone(), id.clone())
+        if !sos_lstat(dir.clone()).is_dir {
+            continue
+        }
+        match park_read_entry(dir, id.clone()) {
+            .Ok(Some(m)) => out.push(ParkEntry { id: id.clone(), manifest: m }),
+            .Ok(.None) => {}
+            .Err(e) => quarantined.push((id.clone(), e))
+        }
+    }
+    .Ok(ParkScan { entries: out, quarantined: quarantined })
+}
+
+pub fn parking_inventory(root: str) -> Result<ParkingInventory, str> needs { SupOs, std.sys.Fs } {
+    let scan = park_scan_entries(root)?
+    let parked = Vec.new<str>()
+    let fi: u64 = 0
+    while fi < scan.entries.len() {
+        parked.push(scan.entries[fi].id.clone())
+        fi = fi + 1
+    }
+    park_sort_strs(mut parked)
+    // sort quarantined by (id, reason)
+    let q = scan.quarantined
+    let n = q.len()
+    let k: u64 = 1
+    while k < n {
+        let key_id: str = q[k].0.clone()
+        let key_reason: str = q[k].1.clone()
+        let j: u64 = k
+        let go: bool = true
+        while j > 0 && go {
+            let cmp = std.text.cmp(q[j - 1].0, key_id)
+            let greater = cmp == .Greater || (cmp == .Equal && std.text.cmp(q[j - 1].1, key_reason) == .Greater)
+            if greater {
+                let pid2 = q[j - 1].0.clone()
+                let pr2 = q[j - 1].1.clone()
+                q[j].0 = pid2
+                q[j].1 = pr2
+                j = j - 1
+            } else {
+                go = false
+            }
+        }
+        q[j].0 = key_id
+        q[j].1 = key_reason
+        k = k + 1
+    }
+    .Ok(ParkingInventory { parked: parked, quarantined: q })
+}
+
+pub fn parking_usage(root: str, cfg: ba_protocol.BaConfig) -> Result<Usage, str> needs { SupOs, std.sys.Fs } {
+    let limits = park_limits(cfg)
+    let scan = park_scan_entries(root)?
+    let bytes: u64 = 0u64
+    let parked: u64 = 0u64
+    let i: u64 = 0
+    while i < scan.entries.len() {
+        bytes = bytes.saturating_add(scan.entries[i].manifest.total_bytes)
+        if scan.entries[i].manifest.state == PARK_STATE_PARKED {
+            parked = parked + 1u64
+        }
+        i = i + 1
+    }
+    .Ok(Usage { bytes: bytes, max_bytes: limits.max_bytes, parked: parked })
+}
+
+priv fn park_cleanup_staging(dir: str) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    let r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir.clone())
+    let entries = match r {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .Ok(())
+            }
+            return .Err("${e}")
+        }
+    }
+    for entry in entries {
+        let name = entry.name
+        let path = std.path.join(dir.clone(), name)
+        if name.starts_with(".staging-") {
+            park_remove_tree(path)?
+        } else if name.starts_with(".ba-write-") {
+            park_remove_file(path)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn park_cleanup_other_checkpoints(dir: str, keep_generation: u64) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    let checkpoints = std.path.join(dir.clone(), "checkpoints")
+    let r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(checkpoints)
+    let entries = match r {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .Ok(())
+            }
+            return .Err("${e}")
+        }
+    }
+    let keep = "${keep_generation}"
+    for entry in entries {
+        if entry.name != keep {
+            park_remove_tree(std.path.join(dir.clone(), entry.name))?
+        }
+    }
+    .Ok(())
+}
+
+priv fn park_report_cleanup(id: str, result: Result<(), str>) needs { std.sys.Stdio } {
+    if result is .Err(e) {
+        std.sys.Stdio.eprintln("[baku] warning: checkpoint transition for '${id}' committed; cleanup: ${e}")
+    }
+}
+
+priv fn park_evict(root: str, id: str, generation: u64, reason: str) -> Result<bool, str> needs { SupOs, std.sys.Fs, std.sys.Stdio } {
+    let lpath = logical_lock_path(root, id)?
+    let logical_opt = file_lock_try(lpath)?
+    if logical_opt is .None {
+        return .Ok(false)
+    }
+    let .Some(logical_guard) = logical_opt else { return .Ok(false) }
+    defer { file_lock_release(move logical_guard) }
+    let session_opt = park_try_session_lock(root, id)?
+    if session_opt is .None {
+        return .Ok(false)
+    }
+    let .Some(session_guard) = session_opt else { return .Ok(false) }
+    defer { file_lock_release(move session_guard) }
+    let dir = park_session_dir(root, id)?
+    let manifest_opt_res = park_read_manifest_opt(dir.clone())
+    if manifest_opt_res is .Err(_) {
+        return .Ok(false)
+    }
+    let .Ok(manifest_opt) = manifest_opt_res else { return .Ok(false) }
+    if manifest_opt is .None {
+        return .Ok(false)
+    }
+    let .Some(manifest) = manifest_opt else { return .Ok(false) }
+    if manifest.generation != generation || park_check_manifest(dir.clone(), id.clone(), park_clone_manifest(manifest)).is_err() {
+        return .Ok(false)
+    }
+    let abs = park_root_path(root)
+    let live = probe_lock(life_lock_path(abs, id.clone()))
+    let alive = match live {
+        .Gone => false,
+        .Alive { .. } => true
+    }
+    if alive {
+        return .Ok(false)
+    }
+    let o = std.json.object()
+    o.push("reason", std.json.Value.Str { value: reason.clone() })
+    o.push("generation", std.json.Value.from_u64(manifest.generation))
+    o.push("at", std.json.Value.from_u64(now_secs()))
+    match write_atomic(std.path.join(dir.clone(), "expired.json"), std.bytes.of_str(ba_protocol.json_encode_sorted(o.finish()))) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    receipt_close_locked(root, id)?
+    log_farm_rotate(root, id)?
+    match park_remove_file(std.path.join(dir.clone(), PARK_MANIFEST_FILE)) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err("evict ${id}: ${e}") }
+    }
+    park_remove_tree(std.path.join(dir.clone(), "checkpoints"))?
+    park_sync(dir)?
+    .Ok(true)
+}
+
+priv fn park_cleanup_orphans(root: str) -> Result<(), str> needs { SupOs, std.sys.Fs, std.sys.Stdio } {
+    let logical = logical_dir(park_root_path(root))
+    let r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(logical.clone())
+    let entries = match r {
+        .Ok(v) => v,
+        .Err(e) => { return .Err("${e}") }
+    }
+    for entry in entries {
+        let id = entry.name
+        if validate_session_id(id).is_err() {
+            continue
+        }
+        let dir = std.path.join(logical.clone(), id.clone())
+        if !sos_lstat(dir.clone()).is_dir {
+            continue
+        }
+        let lock_opt = park_try_session_lock(root, id.clone())?
+        if lock_opt is .None {
+            continue
+        }
+        let .Some(_lock) = lock_opt else { continue }
+        defer { file_lock_release(move _lock) }
+        let re = park_read_entry(dir.clone(), id.clone())
+        if re is .Err(_) {
+            continue
+        }
+        let .Ok(manifest_opt) = re else { continue }
+        park_report_cleanup(id.clone(), park_cleanup_staging(dir.clone()))
+        if manifest_opt is .Some(m) {
+            park_report_cleanup(id.clone(), park_cleanup_other_checkpoints(dir.clone(), m.generation))
+        } else {
+            park_report_cleanup(id.clone(), park_remove_tree(std.path.join(dir.clone(), "checkpoints")))
+        }
+    }
+    .Ok(())
+}
+
+priv fn park_gc_locked(root: str, limits: ParkLimits, incoming: str, need: u64) -> Result<(), str> needs { SupOs, std.sys.Fs, std.sys.Stdio } {
+    park_cleanup_orphans(root.clone())?
+    let scan = park_scan_entries(root.clone())?
+    let entries = Vec.new<ParkEntry>()
+    let i0: u64 = 0
+    while i0 < scan.entries.len() {
+        if scan.entries[i0].id != incoming {
+            // move entry by cloning fields
+            let e = scan.entries[i0]
+            entries.push(ParkEntry { id: e.id.clone(), manifest: park_clone_manifest(e.manifest) })
+        }
+        i0 = i0 + 1
+    }
+    // sort by (updated_at, id)
+    let n = entries.len()
+    let k: u64 = 1
+    while k < n {
+        let key_u = entries[k].manifest.updated_at
+        let key_id: str = entries[k].id.clone()
+        let key_m = park_clone_manifest(entries[k].manifest)
+        let j: u64 = k
+        let go: bool = true
+        while j > 0 && go {
+            let prev_u = entries[j - 1].manifest.updated_at
+            let prev_id = entries[j - 1].id.clone()
+            let greater = prev_u > key_u || (prev_u == key_u && std.text.cmp(prev_id, key_id) == .Greater)
+            if greater {
+                let p_id = entries[j - 1].id.clone()
+                let p_m = park_clone_manifest(entries[j - 1].manifest)
+                entries[j].id = p_id
+                entries[j].manifest = p_m
+                j = j - 1
+            } else {
+                go = false
+            }
+        }
+        entries[j].id = key_id
+        entries[j].manifest = key_m
+        k = k + 1
+    }
+    let now = now_secs()
+    if limits.max_bytes > 0u64 && need > limits.max_bytes {
+        return .Err("SESSION_CAPACITY: checkpoint needs ${need} bytes, larger than the entire parking budget of ${limits.max_bytes}")
+    }
+    let used: u64 = 0u64
+    let ui: u64 = 0
+    while ui < entries.len() {
+        used = used.saturating_add(entries[ui].manifest.total_bytes)
+        ui = ui + 1
+    }
+    let evicted = Vec.new<str>()
+    let reasons = ["retention expired", "storage limit"]
+    let ri: u64 = 0
+    while ri < 2u64 {
+        let reason = reasons[ri]
+        let ei: u64 = 0
+        while ei < entries.len() {
+            let m = park_clone_manifest(entries[ei].manifest)
+            let id = entries[ei].id.clone()
+            let skip = false
+            if reason == "retention expired" {
+                if limits.ttl_secs == 0u64 || now < m.updated_at.saturating_add(limits.ttl_secs) {
+                    skip = true
+                }
+            } else {
+                if limits.max_bytes == 0u64 || used.saturating_add(need) <= limits.max_bytes {
+                    break
+                }
+                if m.protected || park_contains_str(evicted, id.clone()) {
+                    skip = true
+                }
+            }
+            if !skip {
+                if park_evict(root.clone(), id.clone(), m.generation, reason)? {
+                    used = used.saturating_sub(m.total_bytes)
+                    evicted.push(id)
+                }
+            }
+            ei = ei + 1
+        }
+        ri = ri + 1
+    }
+    if limits.max_bytes > 0u64 && used.saturating_add(need) > limits.max_bytes {
+        return .Err("SESSION_CAPACITY: parking budget ${limits.max_bytes} bytes, ${used} used, ${need} needed. Save and close a protected session or increase max_parked_bytes.")
+    }
+    .Ok(())
+}

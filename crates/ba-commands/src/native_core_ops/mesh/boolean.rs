@@ -11,7 +11,7 @@ use super::remesh::shared::{
 };
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
 use ba_core::dom::Handle;
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use ba_remesh_gpu::Op;
 use serde_json::{Map, Value};
 
@@ -235,7 +235,7 @@ mod tests {
     use crate::native_core_ops::testkit::Harness;
     use ba_core::dom::Kind;
     use ba_core::dom::mesh::MeshGeometry;
-    use ba_protocol::ErrorCode;
+    use ba_core::engine_abi::ErrorCode;
     use serde_json::json;
     use std::f64::consts::PI;
 

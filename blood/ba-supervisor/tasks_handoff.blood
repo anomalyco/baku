@@ -1,0 +1,442 @@
+namespace ba_supervisor
+
+// Scoped tasks use the same log and wake rules as ordinary tasks. Sequence numbers
+// fence workers and reviewers, including two successive incarnations of one role.
+
+pub struct Submission {
+    pub receipt: u64
+    pub path: str
+    pub blake3: str
+}
+
+pub struct Handoff {
+    pub deliver: str
+    pub lease: Option<u64>
+    pub expires: Option<f64>
+    pub submission: Option<Submission>
+    pub reason: Option<str>
+}
+
+pub fn tskh_handoff_new(name: str) -> Result<Handoff, ba_protocol.CommandError> {
+    try tskh_new_impl(name)
+}
+
+priv fn tskh_new_impl(name: str) -> Handoff fails { ba_protocol.CommandError } {
+    let stem = try { std.text.strip_suffix(name, ".blend")? } catch {
+        std.NotFound { .. } => try { std.text.strip_suffix(name, ".glb")? } catch {
+            std.NotFound { .. } => fail tsk_invalid("deliver a named collection NAME.blend or model NAME.glb"),
+        },
+    }
+    if !tsk_valid_session_id(stem) {
+        fail tsk_invalid("use a simple asset name, e.g. Shell.blend")
+    }
+    Handoff { deliver: name.clone(), lease: .None, expires: .None, submission: .None, reason: .None }
+}
+
+pub fn Handoff.new(name: str) -> Result<Handoff, ba_protocol.CommandError> {
+    try tskh_new_impl(name)
+}
+
+priv fn tskh_handoff_to_value_ordered(h: Handoff) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("deliver", tsk_js(h.deliver)))
+    match h.lease {
+        .Some(l) => pairs.push(("lease", tsk_ju(l))),
+        .None => {},
+    }
+    match h.expires {
+        .Some(e) => pairs.push(("expires", tsk_jf(e))),
+        .None => {},
+    }
+    match h.submission {
+        .Some(s) => {
+            let sp = Vec.new<(str, std.json.Value)>()
+            sp.push(("receipt", tsk_ju(s.receipt)))
+            sp.push(("path", tsk_js(s.path)))
+            sp.push(("blake3", tsk_js(s.blake3)))
+            pairs.push(("submission", tsk_jobj(sp)))
+        },
+        .None => {},
+    }
+    match h.reason {
+        .Some(r) => pairs.push(("reason", tsk_js(r))),
+        .None => {},
+    }
+    tsk_jobj(pairs)
+}
+
+priv fn tskh_handoff_to_value_sorted(h: Handoff) -> std.json.Value {
+    tsk_sort_value(tskh_handoff_to_value_ordered(h))
+}
+
+pub fn tskh_handoff_from_value(v: std.json.Value) -> Result<Handoff, ba_protocol.CommandError> {
+    try tskh_from_value_impl(v)
+}
+
+priv fn tskh_from_value_impl(v: std.json.Value) -> Handoff fails { ba_protocol.CommandError } {
+    if !v.is_object() {
+        fail tsk_invalid("invalid task event: invalid type for `handoff`")
+    }
+    let deliver = match tsk_vstr(v.clone(), "deliver") {
+        .Some(s) => s,
+        .None => fail tsk_invalid("invalid task event: missing field `deliver`"),
+    }
+    let lease: Option<u64> = match tsk_vget(v.clone(), "lease") {
+        .None => Option.None,
+        .Some(x) => match x {
+            .Null => .None,
+            other => match other.as_u64() {
+                .Some(n) => .Some(n),
+                .None => fail tsk_invalid("invalid task event: invalid type for `lease`"),
+            },
+        },
+    }
+    let expires: Option<f64> = match tsk_vget(v.clone(), "expires") {
+        .None => Option.None,
+        .Some(x) => match x {
+            .Null => .None,
+            other => match other.as_f64() {
+                .Some(n) => .Some(n),
+                .None => fail tsk_invalid("invalid task event: invalid type for `expires`"),
+            },
+        },
+    }
+    let submission: Option<Submission> = match tsk_vget(v.clone(), "submission") {
+        .None => Option.None,
+        .Some(x) => match x {
+            .Null => .None,
+            .Object { .. } => {
+                let receipt = match tsk_vu64(x.clone(), "receipt") {
+                    .Some(n) => n,
+                    .None => fail tsk_invalid("invalid task event: missing field `receipt`"),
+                }
+                let path = match tsk_vstr(x.clone(), "path") {
+                    .Some(s) => s,
+                    .None => fail tsk_invalid("invalid task event: missing field `path`"),
+                }
+                let blake3 = match tsk_vstr(x.clone(), "blake3") {
+                    .Some(s) => s,
+                    .None => fail tsk_invalid("invalid task event: missing field `blake3`"),
+                }
+                .Some(Submission { receipt, path, blake3 })
+            },
+            _ => fail tsk_invalid("invalid task event: invalid type for `submission`"),
+        },
+    }
+    let reason: Option<str> = match tsk_vget(v.clone(), "reason") {
+        .None => Option.None,
+        .Some(x) => match x {
+            .Null => .None,
+            .Str { value } => .Some(value.clone()),
+            _ => fail tsk_invalid("invalid task event: invalid type for `reason`"),
+        },
+    }
+    Handoff { deliver, lease, expires, submission, reason }
+}
+
+priv fn tskh_hash_file(path: str) -> str needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    let fd = try { std.sys.Fs.open(path.clone(), .Read)? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("open", path.clone(), kind) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let h = std.hash.Blake3.new()
+    loop {
+        buf.clear()
+        let n = try { std.sys.Fs.read_some(fd, mut buf)? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("hash", path.clone(), kind) }
+        if n == 0 {
+            break
+        }
+        h.update(buf.view_of())
+    }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn tskh_verify(h: Handoff) -> Submission needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    let sub_opt = h.submission.clone()
+    let sub = match sub_opt {
+        .Some(s) => s,
+        .None => fail tsk_invalid("no submission"),
+    }
+    let actual = tskh_hash_file(sub.path.clone())?
+    if actual != sub.blake3 {
+        fail tsk_invalid("submission changed; reopen and resubmit")
+    }
+    sub
+}
+
+priv fn tskh_stage_core(src_path: str, temp_path: str, stage_dir: str) -> (u64, str) needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    let src = try { std.sys.Fs.open(src_path.clone(), .Read)? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("open", src_path.clone(), kind) }
+    defer std.sys.Fs.close_quiet(move src)
+    let meta: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(src_path.clone())?) } catch { _ => .None }
+    match meta {
+        .Some(st) => {
+            if !(st.kind is .File) || st.len == 0 {
+                fail tsk_invalid("submit a nonempty regular file")
+            }
+        },
+        .None => fail tsk_invalid("submit a nonempty regular file"),
+    }
+    let out = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp_path.clone()), .ReadWriteCreateNew, 0o600)? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("stage", stage_dir.clone(), kind) }
+    defer std.sys.Fs.close_quiet(move out)
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let h = std.hash.Blake3.new()
+    let total: u64 = 0
+    try {
+        loop {
+            buf.clear()
+            let n = std.sys.Fs.read_some(src, mut buf)?
+            if n == 0 {
+                break
+            }
+            total += n
+            h.update(buf.view_of())
+            std.sys.Fs.write_all(out, buf.view_of())?
+        }
+        std.sys.Fs.sync(out, .Stable)?
+    } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("snapshot", src_path.clone(), kind) }
+    (total, std.enc.hex_32(h.finish()))
+}
+
+priv fn tskh_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+}
+
+priv fn tskh_stage(store_dir: str, path: str) -> (str, str) needs { std.sys.Fs, std.sys.Random } fails { ba_protocol.CommandError } {
+    let dir = std.path.join(store_dir, "deliveries")
+    try { std.sys.Fs.make_dir_all(dir.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("create", dir.clone(), kind) }
+    let rnd = try { std.sys.Random.bytes(16)? } catch { std.os.Errno { .. } => fail tsk_internal("stage ${dir}: cannot generate temp name") }
+    let hex = std.enc.hex_str(rnd.view_of())
+    let temp_path = std.path.join(dir.clone(), ".tmp-${hex}")
+    let staged = try { tskh_stage_core(path.clone(), temp_path.clone(), dir.clone())? }
+    let (n, _digest_staged) = match staged {
+        .Ok(pair) => pair,
+        .Err(e) => { tskh_remove_quiet(temp_path.clone()); fail e },
+    }
+    if n == 0 {
+        tskh_remove_quiet(temp_path.clone())
+        fail tsk_invalid("submit a nonempty regular file")
+    }
+    let digest = tskh_hash_file(temp_path.clone())?
+    let source_digest = try { tskh_hash_file(path.clone())? } catch { e => { tskh_remove_quiet(temp_path.clone()); fail e } }
+    if digest != source_digest {
+        tskh_remove_quiet(temp_path.clone())
+        fail tsk_invalid("file changed during submission")
+    }
+    (temp_path, digest)
+}
+
+priv fn tskh_abs(raw: str) -> str needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    if std.path.is_abs_in(std.path.host_flavor(), raw) {
+        return tsk_norm_abs(raw)
+    }
+    let cwd = try { std.path.resolve(".")? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("resolve", raw.clone(), kind) }
+    let joined = std.path.join(cwd, raw)
+    tsk_norm_abs(joined)
+}
+
+priv fn tskh_transition_locked(store_dir: str, args: std.json.Value, by: str, op: str, id: u64, source: Option<str>, staged_path: Option<str>, staged_digest: Option<str>) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { ba_protocol.CommandError } {
+    let lock = tsk_lock(store_dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let events = tsk_read_log(store_dir, true)?
+    let seq = tsk_next_seq(events.clone())
+    let state = tsk_replay(events)
+    let task = tsk_state_task(state.clone(), id)?
+    let h = match task.handoff {
+        .Some(h) => h,
+        .None => fail tsk_invalid("create scoped work with task add --deliver NAME.blend"),
+    }
+    let worker = match task.to {
+        .Some(r) => r == by,
+        .None => false,
+    }
+    let live = match h.expires {
+        .Some(e) => e > tsk_now_f64(),
+        .None => false,
+    }
+    let to_out: Option<str> = .None
+    let next = if op == "claim" || op == "heartbeat" || op == "submit" {
+        let all_done = tsk_all_needs_done(state.clone(), task.needs.clone())
+        if task.by == by || !all_done {
+            fail tsk_invalid("needs must be done; the creator reviews independently").with_hint("Finish the task's dependencies first (ba status lists the ready frontier); the creator cannot claim work.")
+        }
+        if op == "claim" {
+            let open_ok = task.state == "open" && (task.to.is_none() || worker)
+            let doing_ok = task.state == "doing" && !live
+            if !(open_ok || doing_ok) {
+                fail tsk_invalid("task is assigned, already claimed or closed").with_hint("ba task show tN prints the current state and handoff; a creator can reopen or cancel closed work.")
+            }
+            h.lease = .Some(seq)
+            to_out = .Some(by.clone())
+        } else {
+            let lease_ok = tsk_vu64(args.clone(), "lease") == h.lease
+            if task.state != "doing" || !worker || !live || !lease_ok {
+                fail tsk_invalid("no matching live lease").with_hint("Claim first (or heartbeat) as the assigned worker and pass the current handoff.lease with --lease N.")
+            }
+        }
+        if op == "submit" {
+            match (source, staged_path, staged_digest) {
+                (.Some(path), .Some(temp), .Some(digest)) => {
+                    let dig = digest.clone()
+                    let se = std.path.extension_view_in(std.path.host_flavor(), path.clone())
+                    let de = std.path.extension_view_in(std.path.host_flavor(), h.deliver.clone())
+                    let same = match (se, de) {
+                        (.Some(a), .Some(b)) => a == b,
+                        (.None, .None) => true,
+                        _ => false,
+                    }
+                    if !same {
+                        fail tsk_invalid("wrong deliverable format")
+                    }
+                    let dir = std.path.join(store_dir, "deliveries")
+                    let dest = std.path.join(dir.clone(), "${seq}-${h.deliver}")
+                    try { std.sys.Fs.rename(temp.clone(), dest.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("publish", dest.clone(), kind) }
+                    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir.clone()))? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("sync", dir.clone(), kind) }
+                    let abs = tskh_abs(dest.clone())?
+                    h.submission = .Some(Submission { receipt: seq, path: abs, blake3: dig })
+                    h.expires = .None
+                    h.lease = .None
+                    h.reason = .None
+                    "review"
+                },
+                _ => "doing",
+            }
+        } else {
+            let ttl_raw: Option<u64> = if tsk_vhas(args.clone(), "seconds") {
+                tsk_vu64(args.clone(), "seconds")
+            } else {
+                .Some(900)
+            }
+            let ttl_ok = match ttl_raw {
+                .Some(n) => n >= 1 && n <= 86400,
+                .None => false,
+            }
+            if !ttl_ok {
+                fail tsk_invalid("seconds must be 1..86400")
+            }
+            let ttl = match ttl_raw { .Some(n) => n, .None => 900 }
+            h.expires = .Some(tsk_now_f64() + ttl.to_f64())
+            "doing"
+        }
+    } else if op == "review" || op == "reopen" {
+        let receipt_ok = match h.submission {
+            .Some(s) => match tsk_vu64(args.clone(), "receipt") {
+                .Some(r) => r == s.receipt,
+                .None => false,
+            },
+            .None => match tsk_vu64(args.clone(), "receipt") {
+                .None => true,
+                .Some(_) => false,
+            },
+        }
+        if task.state != "review" || by != task.by || !receipt_ok {
+            fail tsk_invalid("only the creator can review the current receipt").with_hint("Use --as the creator role and the current handoff.submission.receipt; ba task show tN prints it.")
+        }
+        if op == "review" {
+            let all_done = tsk_all_needs_done(state.clone(), task.needs.clone())
+            if !all_done {
+                fail tsk_invalid("a dependency is no longer done").with_hint("Finish the dependency before reviewing; ba status lists the ready frontier.")
+            }
+            let _ = tskh_verify(h.clone())?
+            "done"
+        } else {
+            let reason = tsk_required(args.clone(), "reason")?
+            h.reason = .Some(reason)
+            h.submission = .None
+            "open"
+        }
+    } else {
+        "doing"
+    }
+    let what = What.Set { task: id, handoff: .Some(h), to: to_out, state: .Some(next), needs: .None }
+    let (_ev, next_state) = tsk_write_event_locked(store_dir, state, seq, by, what)?
+    tsk_state_card(next_state, id)
+}
+
+pub fn tskh_transition(store_dir: str, args: std.json.Value, by: str, op: str) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try tskh_transition_impl(store_dir, args, by, op)
+}
+
+priv fn tskh_transition_impl(store_dir: str, args: std.json.Value, by: str, op: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ba_protocol.CommandError } {
+    let id = tsk_parse_task_id(tsk_required(args.clone(), "id")?)?
+    let source: Option<str> = if op == "submit" {
+        .Some(tsk_required(args.clone(), "path")?)
+    } else {
+        .None
+    }
+    let temp_path: Option<str> = .None
+    let digest: Option<str> = .None
+    match source {
+        .Some(p) => {
+            let (tp, d) = tskh_stage(store_dir, p)?
+            temp_path = .Some(tp)
+            digest = .Some(d)
+        },
+        .None => {},
+    }
+    let res = try { tskh_transition_locked(store_dir, args, by, op, id, source, temp_path.clone(), digest)? }
+    match res {
+        .Ok(v) => v,
+        .Err(e) => {
+            match temp_path {
+                .Some(tp) => tskh_remove_quiet(tp),
+                .None => {},
+            }
+            fail e
+        },
+    }
+}
+
+priv fn tskh_file_stem(deliver: str) -> str {
+    let s = try { std.text.strip_suffix(deliver.clone(), ".blend")? } catch { std.NotFound { .. } => deliver.clone() }
+    let s2 = try { std.text.strip_suffix(deliver.clone(), ".glb")? } catch { std.NotFound { .. } => deliver.clone() }
+    if s != deliver {
+        return s.clone()
+    }
+    if s2 != deliver {
+        return s2.clone()
+    }
+    deliver.clone()
+}
+
+pub fn tskh_manifest(store_dir: str, ids: Vec<str>) -> Result<Vec<std.json.Value>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    try tskh_manifest_impl(store_dir, ids)
+}
+
+priv fn tskh_manifest_impl(store_dir: str, ids: Vec<str>) -> Vec<std.json.Value> needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    let (state, _evs) = tsk_read_state(store_dir)?
+    let names = Vec.new<str>()
+    let out = Vec.new<std.json.Value>()
+    for raw in ids {
+        let id = tsk_parse_task_id(raw.clone())?
+        let t = tsk_state_task(state.clone(), id)?
+        let h = match t.handoff {
+            .Some(h) => {
+                if t.state != "done" {
+                    fail tsk_invalid("${raw} needs approval")
+                }
+                h
+            },
+            .None => fail tsk_invalid("${raw} needs approval"),
+        }
+        let stem = tskh_file_stem(h.deliver.clone())
+        if names.contains(stem.clone()) {
+            fail tsk_invalid("duplicate assembly name")
+        }
+        names.push(stem.clone())
+        let sub = tskh_verify(h.clone())?
+        let sp = Vec.new<(str, std.json.Value)>()
+        sp.push(("blake3", tsk_js(sub.blake3)))
+        sp.push(("path", tsk_js(sub.path)))
+        sp.push(("receipt", tsk_ju(sub.receipt)))
+        let glb = h.deliver.ends_with(".glb")
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("glb", tsk_jb(glb)))
+        pairs.push(("name", tsk_js(stem)))
+        pairs.push(("submission", tsk_jobj_sorted(sp)))
+        pairs.push(("task", tsk_js(raw)))
+        out.push(tsk_jobj_sorted(pairs))
+    }
+    out
+}
+pub fn TaskStore.manifest(s: TaskStore, ids: Vec<str>) -> Result<Vec<std.json.Value>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    try tskh_manifest_impl(s.dir, ids)
+}

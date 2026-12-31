@@ -1,0 +1,191 @@
+namespace ba_spec
+
+// The single reference page `ba guide` (crates/ba-spec/src/guide.rs).
+// Takes the guide.md text so ba_spec stays pure with no filesystem dependency.
+
+pub const SIGNATURE_BYTES: u64 = 230u64
+const PRIMER_LF: str = "\nMCP primer\n"
+const PRIMER_CRLF: str = "\r\nMCP primer\r\n"
+const CLI_SECTION: str = "\nCLI\n"
+
+pub fn key_commands() -> Vec<str> {
+    let out = Vec.with_capacity<str>(10u64)
+    out.push("program.run")
+    out.push("session.open")
+    out.push("scene.validate")
+    out.push("scene.object_inspect")
+    out.push("camera.fit")
+    out.push("camera.project")
+    out.push("render.frame")
+    out.push("render.contact_sheet")
+    out.push("render.sequence")
+    out.push("session.save")
+    out
+}
+
+priv fn guide_sections(guide_md: str) -> (str, str) {
+    match spec_s_find(guide_md, PRIMER_LF) {
+        .Some(i) => return (guide_md[0..i].clone(), guide_md[i + PRIMER_LF.len()..guide_md.len()].clone()),
+        .None => {}
+    }
+    match spec_s_find(guide_md, PRIMER_CRLF) {
+        .Some(i) => (guide_md[0..i].clone(), guide_md[i + PRIMER_CRLF.len()..guide_md.len()].clone()),
+        .None => (guide_md.clone(), ""),
+    }
+}
+
+pub fn guide_mcp_primer(guide_md: str) -> str {
+    let (_, after) = guide_sections(guide_md)
+    after.trim_end()
+}
+
+pub fn guide_core(guide_md: str) -> str {
+    let (reference, _) = guide_sections(guide_md)
+    match spec_s_find(reference, CLI_SECTION) {
+        .Some(i) => reference[0..i].clone(),
+        .None => reference,
+    }
+}
+
+pub fn guide_signatures(registry: SpecRegistry) -> str {
+    let out = std.text.with_capacity(4096u64)
+    let keys = key_commands()
+    for i in 0..keys.len() {
+        if registry.get(keys[i]) is .Some(spec) {
+            out.push("  ")
+            out.push(signature(spec, SIGNATURE_BYTES))
+            out.push("\n")
+        }
+    }
+    out
+}
+
+pub fn guide_commands(registry: SpecRegistry) -> str {
+    let out = std.text.with_capacity(4096u64)
+    let cats = registry.categories()
+    for ci in 0..cats.len() {
+        let cat = cats[ci].clone()
+        let specs = registry.by_category(cat.clone())
+        out.push("  ")
+        out.push(cat)
+        out.push(": ")
+        for i in 0..specs.len() {
+            if i > 0u64 {
+                out.push(" ")
+            }
+            out.push(specs[i].name)
+        }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn guide_config_keys(registry: SpecRegistry) -> Vec<str> {
+    let out = Vec.new<str>()
+    let spec = match registry.get("config.get") {
+        .Some(s) => s,
+        .None => return out,
+    }
+    let props = match spec_j_get(spec.result_schema, "properties") {
+        .Some(p) => p,
+        .None => return out,
+    }
+    let config = match spec_j_get(props, "config") {
+        .Some(c) => c,
+        .None => return out,
+    }
+    let keys = match spec_j_get(config, "properties") {
+        .Some(k) => k,
+        .None => return out,
+    }
+    if !keys.is_object() {
+        return out
+    }
+    let sorted = spec_j_keys_sorted(keys)
+    for i in 0..sorted.len() {
+        out.push(sorted[i].clone())
+    }
+    out
+}
+
+pub fn guide_full(guide_md: str, registry: SpecRegistry) -> str {
+    let (reference, _) = guide_sections(guide_md)
+    let keys = guide_config_keys(registry)
+    let joined = std.text.with_capacity(1024u64)
+    for i in 0..keys.len() {
+        if i > 0u64 {
+            joined.push(", ")
+        }
+        joined.push(keys[i])
+    }
+    let s = std.text.replace(reference, "{signatures}", guide_signatures(registry))
+    let s2 = std.text.replace(s, "{commands}", guide_commands(registry))
+    std.text.replace(s2, "{config_keys}", joined)
+}
+
+pub fn guide_search_help(guide_md: str, query: str) -> Option<str> {
+    let q = std.text.ascii_lower_str(query.trim())
+    if q == "fluid" || q == "fluid solve" || q == "fluid.solve" || q == "ba.fluid.solve"
+        || q == "shallow_water" || q == "thin_film" || q == "capillary" || q == "rain"
+        || q == "precipitation" || q == "sleet" || q == "receiver_presets" || q == "show_streaks"
+        || q == "puddle" || q == "puddles" || q == "asphalt_puddle" || q == "surface_drops"
+        || q == "surface drops" || q == "surface rain" || q == "glass_rain" || q == "glass rain"
+        || q == "glass droplets" || q == "glass beads" || q == "rain on glass"
+        || q == "wet glass" || q == "droplets" || q == "beads" || q == "condensation"
+        || q == "windshield"
+    {
+        return .Some("fluid.solve\tphysics\tGPU liquid, shallow_water and rain: pinned puddles and glass beads (surface_drops). See ba describe fluid.solve for examples.")
+    }
+    if q == "rigid" || q == "rigid solve" || q == "rigid.solve" || q == "ba rigid"
+        || q == "rigid presets" || q == "rigid.presets"
+    {
+        return .Some("rigid.solve\trigid\tRigid-body solve with AUTO, BULLET or GPU; see ba rigid presets and ba describe rigid.solve.")
+    }
+    if q == "softbody" || q == "soft body" || q == "softbody solve" || q == "softbody.solve"
+        || q == "ba softbody" || q == "ba soft body" || q == "softbody presets"
+        || q == "softbody.presets"
+    {
+        return .Some("softbody.solve\tsoftbody\tSoft-body solve with AUTO, GPU or BLENDER; see ba softbody presets and ba describe softbody.solve.")
+    }
+    let title: str = if std.text.contains(q, "render base differs")
+        || std.text.contains(q, "reload_digest_mismatch")
+    {
+        "  render base differs after load:"
+    } else {
+        let words = std.text.split_whitespace(q)
+        let has_comp = false
+        for i in 0..words.len() {
+            if words[i] == "compositor" {
+                has_comp = true
+            }
+        }
+        if has_comp {
+            "  Compositor ("
+        } else {
+            return .None
+        }
+    }
+    let core = guide_core(guide_md)
+    let lines = core.lines()
+    let started = false
+    let out = std.text.with_capacity(256u64)
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if !started {
+            if line.starts_with(title) {
+                out.push(line.trim_start())
+                started = true
+            }
+        } else {
+            if !line.starts_with("    ") {
+                break
+            }
+            out.push("\n")
+            out.push(line[2..line.len()].clone())
+        }
+    }
+    if !started {
+        return .None
+    }
+    .Some(out)
+}

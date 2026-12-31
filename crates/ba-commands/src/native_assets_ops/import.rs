@@ -7,7 +7,7 @@ use super::{
     stl, usd,
 };
 use ba_core::dom::{Kind, NativeEngine};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use glam::{Mat4, Quat};
 use serde_json::{Value, json};
 use std::collections::HashMap;

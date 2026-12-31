@@ -21,7 +21,7 @@ use ba_core::{
     dom::NativeEngine,
 };
 use ba_ffi::{BA_HOST_API, BaBloodEntryFn, BaStatus};
-use ba_protocol::{CommandError, ErrorCode, GpuMode};
+use ba_core::engine_abi::{CommandError, ErrorCode, GpuMode};
 use serde_json::{Map, Value, json};
 use std::{
     ffi::{CStr, CString, c_char},
@@ -291,7 +291,7 @@ impl BloodRenderer {
 }
 
 pub fn trusted_cache_dir(explicit_runtime: Option<&Path>) -> PathBuf {
-    ba_supervisor::resolve_runtime_root(explicit_runtime).join(BLOOD_CACHE_SUBDIR)
+    crate::engine_os::resolve_runtime_root(explicit_runtime).join(BLOOD_CACHE_SUBDIR)
 }
 
 fn is_valid_blake3_plugin_name(file_name: &str) -> bool {
@@ -458,7 +458,7 @@ fn resolve_program_plugin(
             } else {
                 raw.to_owned()
             };
-            let runtime_root = ba_supervisor::resolve_runtime_root(explicit_runtime);
+            let runtime_root = crate::engine_os::resolve_runtime_root(explicit_runtime);
             let compiled = crate::blood_compile::compile_or_cached_with_modules_in(
                 &runtime_root,
                 &text,
@@ -482,7 +482,7 @@ fn resolve_program_plugin(
             })
         }
         ProgramSource::Code(code) => {
-            let runtime_root = ba_supervisor::resolve_runtime_root(explicit_runtime);
+            let runtime_root = crate::engine_os::resolve_runtime_root(explicit_runtime);
             let compiled = crate::blood_compile::compile_or_cached_with_modules_in(
                 &runtime_root,
                 code,
@@ -1932,15 +1932,40 @@ fn run_inner(
                                 format!("creating '{}': {e}", out_dir.display()),
                             )
                         })?;
-                        let count = seq.get("frames").and_then(Value::as_u64).unwrap_or(1) as u32;
+                        let frame_nums: Vec<u32> = if let Some(raw_list) = seq.get("frame_list") {
+                            let Some(items) = raw_list.as_array() else {
+                                return Err(CommandError::new(
+                                    ErrorCode::ValidationError,
+                                    "post_render.sequence.frame_list must be an array of non-negative frame numbers",
+                                ));
+                            };
+                            let mut out = Vec::with_capacity(items.len());
+                            for item in items {
+                                let Some(n) = item.as_u64().and_then(|v| u32::try_from(v).ok())
+                                else {
+                                    return Err(CommandError::new(
+                                        ErrorCode::ValidationError,
+                                        format!(
+                                            "post_render.sequence.frame_list entry {item} is not a non-negative u32 frame number"
+                                        ),
+                                    ));
+                                };
+                                out.push(n);
+                            }
+                            out
+                        } else {
+                            let count =
+                                seq.get("frames").and_then(Value::as_u64).unwrap_or(1) as u32;
+                            (1..=count).collect()
+                        };
                         let width = seq.get("width").and_then(Value::as_u64).unwrap_or(960) as u32;
                         let height =
                             seq.get("height").and_then(Value::as_u64).unwrap_or(960) as u32;
                         let samples =
                             seq.get("samples").and_then(Value::as_u64).unwrap_or(32) as u32;
-                        let mut files = Vec::with_capacity(count as usize);
+                        let mut files = Vec::with_capacity(frame_nums.len());
                         // A file is named after the scene frame it shows.
-                        for f in 1..=count {
+                        for &f in &frame_nums {
                             let fp = out_dir.join(format!("frame_{f:04}.png"));
                             ba_ffi::engine_render_still(
                                 engine,
@@ -1959,7 +1984,7 @@ fn run_inner(
                             "sequence".into(),
                             json!({
                                 "out_dir": out_dir,
-                                "frames": count,
+                                "frames": frame_nums.len(),
                                 "files": files,
                             }),
                         );
@@ -2025,8 +2050,8 @@ fn run_inner(
 mod tests {
     use super::*;
     use crate::{HandlerRegistry, SessionState};
-    use ba_protocol::BaConfig;
-    use ba_spec::SpecRegistry;
+    use ba_core::engine_abi::BaConfig;
+    use crate::spec_abi::SpecRegistry;
 
     fn run_with(runtime: &Path, params: &Value) -> Result<Value, CommandError> {
         let mut engine = NativeEngine::new().expect("engine");

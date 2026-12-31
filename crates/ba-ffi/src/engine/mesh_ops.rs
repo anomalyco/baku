@@ -835,12 +835,7 @@ fn from_gn_mesh(
     })
 }
 
-fn replace_with_gn(
-    ctx: &mut EngineCtx<'_>,
-    mesh_h: Handle,
-    old: &MeshGeometry,
-    mut new: MeshGeometry,
-) -> Result<()> {
+fn prepare_gn_geometry(old: &MeshGeometry, mut new: MeshGeometry) -> MeshGeometry {
     let faces = new.face_offsets.len().saturating_sub(1);
     if new.material_indices.is_empty()
         && let Some(&material) = old.material_indices.first()
@@ -854,6 +849,16 @@ fn replace_with_gn(
     {
         new.sharp_face = vec![old.sharp_face[0]; faces];
     }
+    new
+}
+
+fn replace_with_gn(
+    ctx: &mut EngineCtx<'_>,
+    mesh_h: Handle,
+    old: &MeshGeometry,
+    new: MeshGeometry,
+) -> Result<()> {
+    let new = prepare_gn_geometry(old, new);
     dom(ctx.engine.mesh_replace_dropping_attrs(mesh_h, &new))?;
     clear_custom_normal(ctx, mesh_h)?;
     Ok(())
@@ -876,9 +881,48 @@ pub(crate) fn solidify(ctx: &mut EngineCtx<'_>, id: u32, thickness: f32, offset:
         rim: true,
     };
     let output = engine_result(op.apply(&engine, &input))?;
-    let corner_uvs = remap_corner_uvs(&GnModifier::Solidify(op), &input, &output, &old, has_uvs)?;
+    let corner_uvs =
+        remap_corner_uvs(&GnModifier::Solidify(op.clone()), &input, &output, &old, has_uvs)?;
     let next = from_gn_mesh(&engine, &output, corner_uvs.as_deref(), had_materials)?;
-    replace_with_gn(ctx, mesh_h, &old, next)?;
+    if let Some(key_h) = dom(ctx.engine.ptr(mesh_h, "shape_keys"))? {
+        let blocks = shape_key_blocks(ctx.engine, mesh_h)?;
+        let mut rewritten = Vec::with_capacity(blocks.len());
+        for block_h in blocks {
+            let pts = dom(ctx.engine.key_block_points(block_h))?;
+            if pts.len() != old.positions.len() {
+                return Err(invalid(
+                    "solidify shape key vertex count does not match the mesh",
+                ));
+            }
+            let mut key_geom = old.clone();
+            key_geom.positions = pts;
+            let (key_in, _) = to_gn_mesh(&engine, &key_geom)?;
+            let key_out = engine_result(op.apply(&engine, &key_in))?;
+            let key_pos: Vec<[f32; 3]> = engine_result(engine.download(&key_out.positions))?
+                .into_iter()
+                .map(|p| [p.x, p.y, p.z])
+                .collect();
+            if key_pos.len() != next.positions.len() {
+                return Err(invalid(
+                    "solidified shape key vertex count does not match the output mesh",
+                ));
+            }
+            rewritten.push((block_h, key_pos));
+        }
+        let next = prepare_gn_geometry(&old, next);
+        dom(ctx.engine.transaction(|eng| {
+            eng.mesh_detach_shape_keys(mesh_h)?;
+            eng.mesh_replace_dropping_attrs(mesh_h, &next)?;
+            eng.mesh_attach_shape_keys(mesh_h, key_h)?;
+            for (block_h, pts) in &rewritten {
+                eng.key_block_rewrite(*block_h, pts, None, None)?;
+            }
+            Ok(())
+        }))?;
+        clear_custom_normal(ctx, mesh_h)?;
+    } else {
+        replace_with_gn(ctx, mesh_h, &old, next)?;
+    }
     ctx.mark_edited();
     Ok(())
 }

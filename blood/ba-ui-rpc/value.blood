@@ -1,0 +1,1430 @@
+namespace ba_ui_rpc
+
+priv fn bv_bad<T>() -> T fails { B1Error } {
+    fail B1Error { message: "invalid baku.bin-rpc/1 frame" }
+}
+
+priv fn bv_invalid() -> B1Error {
+    B1Error { message: "invalid baku.bin-rpc/1 frame" }
+}
+
+// --- JSON helpers ---
+
+pub fn bv_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+                i += 1u64
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn bv_idx(v: std.json.Value, key: str) -> std.json.Value {
+    match bv_get(v, key) {
+        .Some(x) => x,
+        .None => .Null,
+    }
+}
+
+pub fn bv_is_true(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => value,
+        _ => false,
+    }
+}
+
+pub fn bv_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+pub fn bv_as_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn bv_as_u64(v: std.json.Value) -> Option<u64> {
+    v.as_u64()
+}
+
+pub fn bv_as_i64(v: std.json.Value) -> Option<i64> {
+    v.as_i64()
+}
+
+pub fn bv_as_f64(v: std.json.Value) -> Option<f64> {
+    v.as_f64()
+}
+
+pub fn bv_text(v: std.json.Value) -> str fails { B1Error } {
+    match v {
+        .Str { value } => value.clone(),
+        _ => bv_bad()?,
+    }
+}
+
+pub fn bv_string(v: std.json.Value) -> str fails { B1Error } {
+    bv_text(v)?
+}
+
+pub fn bv_array(v: std.json.Value) -> Vec<std.json.Value> fails { B1Error } {
+    match v {
+        .List { items } => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1u64
+            }
+            out
+        },
+        _ => bv_bad()?,
+    }
+}
+
+pub fn bv_uint(v: std.json.Value) -> u32 fails { B1Error } {
+    match v.as_u64() {
+        .Some(n) => {
+            if n > 4294967295u64 {
+                return bv_bad()?
+            }
+            n.to_u32()
+        },
+        .None => bv_bad()?,
+    }
+}
+
+pub fn bv_int(v: std.json.Value) -> i32 fails { B1Error } {
+    match v.as_i64() {
+        .Some(n) => {
+            if n < -2147483648i64 || n > 2147483647i64 {
+                return bv_bad()?
+            }
+            n.to_i32()
+        },
+        .None => bv_bad()?,
+    }
+}
+
+pub fn bv_float(v: std.json.Value) -> f32 fails { B1Error } {
+    match v.as_f64() {
+        .Some(x) => x.to_f32(),
+        .None => bv_bad()?,
+    }
+}
+
+pub fn bv_floats2(v: std.json.Value) -> [f32; 2] fails { B1Error } {
+    let xs = bv_array(v)?
+    if xs.len() != 2u64 {
+        return bv_bad()?
+    }
+    let out: [f32; 2] = [0.0f32, 0.0f32]
+    let i: u64 = 0
+    while i < 2u64 {
+        out[i] = bv_float(xs[i])?
+        i += 1u64
+    }
+    out
+}
+
+pub fn bv_floats3(v: std.json.Value) -> [f32; 3] fails { B1Error } {
+    let xs = bv_array(v)?
+    if xs.len() != 3u64 {
+        return bv_bad()?
+    }
+    let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let i: u64 = 0
+    while i < 3u64 {
+        out[i] = bv_float(xs[i])?
+        i += 1u64
+    }
+    out
+}
+
+pub fn bv_floats4(v: std.json.Value) -> [f32; 4] fails { B1Error } {
+    let xs = bv_array(v)?
+    if xs.len() != 4u64 {
+        return bv_bad()?
+    }
+    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let i: u64 = 0
+    while i < 4u64 {
+        out[i] = bv_float(xs[i])?
+        i += 1u64
+    }
+    out
+}
+
+pub fn bv_floats16(v: std.json.Value) -> [f32; 16] fails { B1Error } {
+    let xs = bv_array(v)?
+    if xs.len() != 16u64 {
+        return bv_bad()?
+    }
+    let out: [f32; 16] = [0.0f32; 16]
+    let i: u64 = 0
+    while i < 16u64 {
+        out[i] = bv_float(xs[i])?
+        i += 1u64
+    }
+    out
+}
+
+pub fn bv_color(v: std.json.Value) -> u32 fails { B1Error } {
+    match v {
+        .Number { .. } => {
+            let n = match v.as_u64() {
+                .Some(x) => x,
+                .None => return bv_bad()?,
+            }
+            if n > 16777215u64 {
+                return bv_bad()?
+            }
+            n.to_u32()
+        },
+        .Str { value } => {
+            let s = value.clone()
+            if !s.starts_with("#") {
+                return bv_bad()?
+            }
+            let hex = s[1u64..s.len()]
+            if hex.len() != 6u64 {
+                return bv_bad()?
+            }
+            let out = 0u32
+            let i: u64 = 0
+            while i < 6u64 {
+                let b = hex.byte(i)
+                let d: u32 = if b >= 48u8 && b <= 57u8 {
+                    (b - 48u8).to_u32()
+                } else if b >= 97u8 && b <= 102u8 {
+                    (b - 97u8).to_u32() + 10u32
+                } else if b >= 65u8 && b <= 70u8 {
+                    (b - 65u8).to_u32() + 10u32
+                } else {
+                    return bv_bad()?
+                }
+                out = out * 16u32 + d
+                i += 1u64
+            }
+            out
+        },
+        _ => bv_bad()?,
+    }
+}
+
+pub fn bv_hash(v: std.json.Value) -> [u8; 32] fails { B1Error } {
+    let s = bv_text(v)?
+    if s.len() != 64u64 {
+        return bv_bad()?
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32u64 {
+        let hi = hex_low(s.byte(i * 2u64))?
+        let lo = hex_low(s.byte(i * 2u64 + 1u64))?
+        out[i] = (hi << 4u8) | lo
+        i += 1u64
+    }
+    out
+}
+
+priv fn hex_low(b: u8) -> u8 fails { B1Error } {
+    if b >= 48u8 && b <= 57u8 {
+        return b - 48u8
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return b - 97u8 + 10u8
+    }
+    bv_bad()?
+}
+
+pub fn hash(v: std.json.Value) -> Result<[u8; 32], B1Error> {
+    try {
+        .Ok(bv_hash(v)?)
+    } catch {
+        B1Error { .. } => .Err(bv_invalid()),
+    }
+}
+
+// --- BinVal codec ---
+
+pub fn bv_enc_binval(mut e: B1Enc, b: BinVal, depth: u64) {
+    if depth > MAX_DEPTH {
+        e.ok = false
+        return
+    }
+    if !e.ok { return }
+    match b {
+        .Null => e.put_u8(0u8),
+        .Bool { value } => {
+            e.put_u8(1u8)
+            e.put_bool(value)
+        },
+        .I64 { value } => {
+            e.put_u8(2u8)
+            e.put_i64(value)
+        },
+        .F64 { value } => {
+            e.put_u8(3u8)
+            e.put_f64(value)
+        },
+        .Str { value } => {
+            e.put_u8(4u8)
+            e.put_str(value)
+        },
+        .Bytes { value } => {
+            e.put_u8(5u8)
+            e.blob(value)
+        },
+        .Array { items } => {
+            e.put_u8(6u8)
+            e.count(items.len())
+            let i: u64 = 0
+            while i < items.len() && e.ok {
+                bv_enc_binval(mut e, items[i], depth + 1u64)
+                i += 1u64
+            }
+        },
+        .Map { entries } => {
+            e.put_u8(7u8)
+            e.count(entries.len())
+            let i: u64 = 0
+            while i < entries.len() && e.ok {
+                e.put_str(entries[i].0)
+                bv_enc_binval(mut e, entries[i].1, depth + 1u64)
+                i += 1u64
+            }
+        },
+    }
+}
+
+pub fn bv_dec_binval(mut d: B1Dec, depth: u64) -> BinVal fails { B1Error } {
+    if depth > MAX_DEPTH {
+        return b1_bad()?
+    }
+    let tag = d.u8()?
+    match tag {
+        0u8 => .Null,
+        1u8 => .Bool { value: d.boolv()? },
+        2u8 => .I64 { value: d.i64()? },
+        3u8 => .F64 { value: d.f64()? },
+        4u8 => .Str { value: d.str()? },
+        5u8 => .Bytes { value: d.bytes_lp()? },
+        6u8 => {
+            let n = d.count()?
+            let items = Vec.with_capacity<BinVal>(n)
+            let i: u64 = 0
+            while i < n {
+                items.push(bv_dec_binval(mut d, depth + 1u64)?)
+                i += 1u64
+            }
+            .Array { items: items }
+        },
+        7u8 => {
+            let n = d.count()?
+            let seen = std.Map.new<str, u8>()
+            let entries = Vec.with_capacity<(str, BinVal)>(n)
+            let i: u64 = 0
+            while i < n {
+                let key = d.str()?
+                let val = bv_dec_binval(mut d, depth + 1u64)?
+                if seen.contains(key.clone()) {
+                    return b1_bad()?
+                }
+                seen.insert(key.clone(), 1u8)
+                entries.push((key, val))
+                i += 1u64
+            }
+            entries.sort_by(bv_cmp_entry)
+            .Map { entries: entries }
+        },
+        _ => return b1_bad()?,
+    }
+}
+
+priv fn bv_cmp_entry(a: (str, BinVal), b: (str, BinVal)) -> std.Ordering {
+    std.text.cmp(a.0, b.0)
+}
+
+pub fn encode_binval(b: BinVal) -> Result<Vec<u8>, B1Error> {
+    let e = B1Enc.new()
+    bv_enc_binval(mut e, b, 1u64)
+    e.finish()
+}
+
+pub fn decode_binval_prefix(bytes: [u8]) -> Result<(BinVal, u64), B1Error> {
+    try {
+        let limit = if bytes.len() < HEADER { bytes.len() } else { HEADER }
+        let d = B1Dec.new(bytes[0u64..limit], limit)
+        let val = bv_dec_binval(mut d, 1u64)?
+        .Ok((val, limit - d.left))
+    } catch {
+        B1Error { .. } => .Err(bv_invalid()),
+    }
+}
+
+// --- BinVal <-> std.json.Value ---
+
+pub fn bv_convert(v: std.json.Value, depth: u64) -> BinVal fails { B1Error } {
+    if depth > MAX_DEPTH {
+        return bv_bad()?
+    }
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool { value: value },
+        .Number { value } => {
+            let text = value.text
+            let is_float = text.contains(".") || text.contains("e") || text.contains("E")
+            if is_float {
+                match v.as_f64() {
+                    .Some(x) => .F64 { value: x },
+                    .None => return bv_bad()?,
+                }
+            } else {
+                match v.as_i64() {
+                    .Some(x) => .I64 { value: x },
+                    .None => return bv_bad()?,
+                }
+            }
+        },
+        .Str { value } => .Str { value: value.clone() },
+        .List { items } => {
+            let out = Vec.with_capacity<BinVal>(items.len())
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(bv_convert(items[i].clone(), depth + 1u64)?)
+                i += 1u64
+            }
+            .Array { items: out }
+        },
+        .Object { keys, values } => {
+            let entries = Vec.with_capacity<(str, BinVal)>(keys.len())
+            let i: u64 = 0
+            while i < keys.len() {
+                let k = keys[i].clone()
+                let val = bv_convert(values[i].clone(), depth + 1u64)?
+                entries.push((k, val))
+                i += 1u64
+            }
+            entries.sort_by(bv_cmp_entry)
+            .Map { entries: entries }
+        },
+    }
+}
+
+pub fn BinVal.from_json(v: std.json.Value) -> Result<BinVal, B1Error> {
+    try {
+        .Ok(bv_convert(v, 1u64)?)
+    } catch {
+        B1Error { .. } => .Err(bv_invalid()),
+    }
+}
+
+pub fn bv_binval_to_json(b: BinVal) -> std.json.Value {
+    match b {
+        .Null => .Null,
+        .Bool { value } => .Bool { value: value },
+        .I64 { value } => std.json.Value.from_i64(value),
+        .F64 { value } => if std.f64.is_finite(value) { std.json.Value.from_f64(value) } else { .Null },
+        .Str { value } => .Str { value: value.clone() },
+        .Bytes { value } => {
+            let items = std.buf.new<std.json.Value>()
+            let i: u64 = 0
+            while i < value.len() {
+                items.push(std.json.Value.from_u64(value[i].to_u64()))
+                i += 1u64
+            }
+            .List { items: items }
+        },
+        .Array { items } => {
+            let out = std.buf.new<std.json.Value>()
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(bv_binval_to_json(items[i].clone()))
+                i += 1u64
+            }
+            .List { items: out }
+        },
+        .Map { entries } => {
+            let o = std.json.object()
+            let i: u64 = 0
+            while i < entries.len() {
+                o.push(entries[i].0.clone(), bv_binval_to_json(entries[i].1.clone()))
+                i += 1u64
+            }
+            o.finish()
+        },
+    }
+}
+
+pub fn BinVal.to_json(b: BinVal) -> std.json.Value {
+    bv_binval_to_json(b)
+}
+
+pub fn bv_sort_value(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let entries = Vec.with_capacity<(str, std.json.Value)>(keys.len())
+            let i: u64 = 0
+            while i < keys.len() {
+                entries.push((keys[i].clone(), bv_sort_value(values[i].clone())))
+                i += 1u64
+            }
+            entries.sort_by(bv_cmp_json_entry)
+            let o = std.json.object()
+            let j: u64 = 0
+            while j < entries.len() {
+                o.push(entries[j].0.clone(), entries[j].1.clone())
+                j += 1u64
+            }
+            o.finish()
+        },
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(bv_sort_value(items[i].clone()))
+                i += 1u64
+            }
+            .List { items: out }
+        },
+        _ => v,
+    }
+}
+
+priv fn bv_cmp_json_entry(a: (str, std.json.Value), b: (str, std.json.Value)) -> std.Ordering {
+    std.text.cmp(a.0, b.0)
+}
+
+pub fn json_encode_sorted(v: std.json.Value) -> str {
+    bv_sort_value(v).encode()
+}
+
+// --- JSON header table + records ---
+
+pub struct B1Table {
+    pub ids: std.Map<str, u32>,
+    pub strings: Vec<str>,
+}
+
+pub fn B1Table.new() -> B1Table {
+    B1Table { ids: std.Map.new<str, u32>(), strings: Vec.new<str>() }
+}
+
+pub fn B1Table.sid(mut t: B1Table, x: std.json.Value) -> u32 fails { B1Error } {
+    let name = bv_text(x)?
+    match t.ids.lookup(name.clone()) {
+        .Some(id) => id,
+        .None => {
+            let id = t.strings.len().to_u32()
+            t.strings.push(name.clone())
+            t.ids.insert(name, id)
+            id
+        },
+    }
+}
+
+pub fn B1Table.ids(mut t: B1Table, v: std.json.Value) -> Vec<u32> fails { B1Error } {
+    let xs = bv_array(v)?
+    let out = Vec.with_capacity<u32>(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        out.push(t.sid(xs[i].clone())?)
+        i += 1u64
+    }
+    out
+}
+
+pub fn B1Table.camera(mut t: B1Table, x: std.json.Value) -> Camera fails { B1Error } {
+    let name = t.sid(bv_idx(x.clone(), "name"))?
+    let matrix_world = bv_floats16(bv_idx(x.clone(), "matrix_world"))?
+    let lens_mm = bv_float(bv_idx(x.clone(), "lens_mm"))?
+    let sensor_width_mm = bv_float(bv_idx(x.clone(), "sensor_width_mm"))?
+    let ortho_scale = bv_float(bv_idx(x.clone(), "ortho_scale"))?
+    let clip_start = bv_float(bv_idx(x.clone(), "clip_start"))?
+    let clip_end = bv_float(bv_idx(x.clone(), "clip_end"))?
+    let is_ortho = bv_is_true(bv_idx(x.clone(), "is_ortho"))
+    let is_active = bv_is_true(bv_idx(x.clone(), "is_active"))
+    let flags = if is_ortho { 1u8 } else { 0u8 } | (if is_active { 2u8 } else { 0u8 })
+    Camera {
+        name: name,
+        matrix_world: matrix_world,
+        lens_mm: lens_mm,
+        sensor_width_mm: sensor_width_mm,
+        ortho_scale: ortho_scale,
+        clip_start: clip_start,
+        clip_end: clip_end,
+        flags: flags,
+    }
+}
+
+pub fn bv_delta(h: std.json.Value) -> Delta fails { B1Error } {
+    let t = B1Table.new()
+    let mut_sections = 0u32
+    let keys = ["outliner", "frame", "frame_start", "frame_end", "fps", "camera", "cameras", "blend_path", "revision"]
+    let ki: u64 = 0
+    while ki < 9u64 {
+        if bv_get(h.clone(), keys[ki]).is_some() {
+            mut_sections = mut_sections | (1u32 << ki.to_u32())
+        }
+        ki += 1u64
+    }
+    let cameras_val = match bv_get(h.clone(), "cameras") {
+        .Some(v) => bv_array(v)?,
+        .None => Vec.new<std.json.Value>(),
+    }
+    let camera_opt: Option<Camera> = if bv_idx(h.clone(), "camera") is .Null {
+        .None
+    } else {
+        let active = bv_idx(h.clone(), "camera")
+        let aname = bv_idx(active.clone(), "name")
+        let found: Option<std.json.Value> = find_camera(cameras_val.clone(), aname)
+        match found {
+            .Some(x) => .Some(t.camera(x)?),
+            .None => return bv_bad()?,
+        }
+    }
+    let cameras = Vec.with_capacity<Camera>(cameras_val.len())
+    let ci: u64 = 0
+    while ci < cameras_val.len() {
+        cameras.push(t.camera(cameras_val[ci].clone())?)
+        ci += 1u64
+    }
+    let obj_vals = bv_array(bv_idx(h.clone(), "objects"))?
+    let objects = Vec.with_capacity<Object>(obj_vals.len())
+    let oi: u64 = 0
+    while oi < obj_vals.len() {
+        let x = obj_vals[oi].clone()
+        let name = t.sid(bv_idx(x.clone(), "name"))?
+        let matrix: Option<[f32; 16]> = match bv_get(x.clone(), "matrix_world") {
+            .Some(v) => .Some(bv_floats16(v)?),
+            .None => .None,
+        }
+        let hash_opt: Option<[u8; 32]> = match bv_get(x.clone(), "mesh_hash") {
+            .Some(v) => .Some(bv_hash(v)?),
+            .None => .None,
+        }
+        let color_opt: Option<[f32; 4]> = match bv_get(x.clone(), "material_rgba") {
+            .Some(v) => .Some(bv_floats4(v)?),
+            .None => .None,
+        }
+        let vis = match bv_get(x.clone(), "visible") {
+            .Some(.Bool { value }) => value,
+            _ => true,
+        }
+        let polygons: Option<u32> = match bv_get(x.clone(), "poly_count") {
+            .Some(v) => .Some(bv_uint(v)?),
+            .None => .None,
+        }
+        objects.push(Object {
+            name: name, matrix: matrix, hash: hash_opt, color: color_opt,
+            visible: vis, polygons: polygons,
+        })
+        oi += 1u64
+    }
+    let removed = t.ids(bv_idx(h.clone(), "removed"))?
+    let outliner_val = match bv_get(h.clone(), "outliner") {
+        .Some(v) => bv_array(v)?,
+        .None => Vec.new<std.json.Value>(),
+    }
+    let entities = Vec.with_capacity<Entity>(outliner_val.len())
+    let ei: u64 = 0
+    while ei < outliner_val.len() {
+        let x = outliner_val[ei].clone()
+        let kind = match bv_as_str(bv_idx(x.clone(), "object_type")) {
+            .Some(s) => kind_of_type(s),
+            .None => 9u8,
+        }
+        let name = t.sid(bv_idx(x.clone(), "name"))?
+        let parent = if bv_idx(x.clone(), "parent") is .Null {
+            4294967295u32
+        } else {
+            t.sid(bv_idx(x.clone(), "parent"))?
+        }
+        let collections = t.ids(bv_idx(x.clone(), "collections"))?
+        entities.push(Entity { name: name, kind: kind, parent: parent, collections: collections })
+        ei += 1u64
+    }
+    let blend_path: Option<u32> = match bv_get(h.clone(), "blend_path") {
+        .Some(v) => .Some(t.sid(v)?),
+        .None => .None,
+    }
+    let revision = match bv_as_u64(bv_idx(h.clone(), "scene_revision")) {
+        .Some(v) => v,
+        .None => return bv_bad()?,
+    }
+    let frame = match bv_get(h.clone(), "frame") {
+        .Some(v) => bv_int(v)?,
+        .None => 0i32,
+    }
+    let start = match bv_get(h.clone(), "frame_start") {
+        .Some(v) => bv_int(v)?,
+        .None => 0i32,
+    }
+    let end = match bv_get(h.clone(), "frame_end") {
+        .Some(v) => bv_int(v)?,
+        .None => 0i32,
+    }
+    let fps = match bv_get(h.clone(), "fps") {
+        .Some(v) => bv_float(v)?,
+        .None => 0.0f32,
+    }
+    let meshes_arr = bv_array(bv_idx(h.clone(), "meshes"))?
+    if meshes_arr.len() > 4294967295u64 {
+        return bv_bad()?
+    }
+    let subscription = bv_as_u64(bv_idx(h.clone(), "revision"))
+    Delta {
+        revision: revision,
+        frame: frame,
+        start: start,
+        end: end,
+        fps: fps,
+        sections: mut_sections,
+        strings: t.strings.clone(),
+        camera: camera_opt,
+        cameras: cameras,
+        objects: objects,
+        removed: removed,
+        entities: entities,
+        blend_path: blend_path,
+        subscription: subscription,
+        meshes: meshes_arr.len().to_u32(),
+    }
+}
+
+priv fn find_camera(cameras: Vec<std.json.Value>, name: std.json.Value) -> Option<std.json.Value> {
+    let i: u64 = 0
+    while i < cameras.len() {
+        let x = cameras[i].clone()
+        let xn = bv_idx(x, "name")
+        if value_eq(xn, name) {
+            return .Some(cameras[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn value_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: av }, .Bool { value: bv }) => av == bv,
+        (.Str { value: av }, .Str { value: bv }) => av == bv,
+        (.Number { .. }, .Number { .. }) => {
+            match (a.as_f64(), b.as_f64()) {
+                (.Some(x), .Some(y)) => x == y,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn kind_of_type(s: str) -> u8 {
+    if s == "MESH" { return 0u8 }
+    if s == "CAMERA" { return 1u8 }
+    if s == "LIGHT" { return 2u8 }
+    if s == "ARMATURE" { return 3u8 }
+    if s == "CURVE" { return 4u8 }
+    if s == "CURVES" { return 5u8 }
+    if s == "EMPTY" { return 6u8 }
+    if s == "FONT" { return 7u8 }
+    if s == "VOLUME" { return 8u8 }
+    9u8
+}
+
+pub fn bv_pack(h: std.json.Value) -> Pack fails { B1Error } {
+    let t = B1Table.new()
+    let ao = bv_array(bv_idx(h.clone(), "animated_objects"))?
+    let objects = Vec.with_capacity<u32>(ao.len())
+    let i: u64 = 0
+    while i < ao.len() {
+        let x = ao[i].clone()
+        let idx = bv_uint(bv_idx(x.clone(), "index"))?
+        if idx.to_u64() != objects.len() {
+            return bv_bad()?
+        }
+        objects.push(t.sid(bv_idx(x.clone(), "name"))?)
+        i += 1u64
+    }
+    let ac = bv_array(bv_idx(h.clone(), "animated_cameras"))?
+    let cameras = Vec.with_capacity<u32>(ac.len())
+    i = 0u64
+    while i < ac.len() {
+        cameras.push(bv_uint(bv_idx(ac[i].clone(), "index"))?)
+        i += 1u64
+    }
+    let arms = bv_array(bv_idx(h.clone(), "armatures"))?
+    let rigs = Vec.with_capacity<Rig>(arms.len())
+    i = 0u64
+    while i < arms.len() {
+        let x = arms[i].clone()
+        rigs.push(Rig {
+            name: t.sid(bv_idx(x.clone(), "name"))?,
+            bones: t.ids(bv_idx(x.clone(), "bone_names"))?,
+        })
+        i += 1u64
+    }
+    let sk = bv_array(bv_idx(h.clone(), "skinned_meshes"))?
+    let skins = Vec.with_capacity<Skin>(sk.len())
+    i = 0u64
+    while i < sk.len() {
+        let x = sk[i].clone()
+        let preserve = bv_is_true(bv_idx(x.clone(), "preserve_volume"))
+        skins.push(Skin {
+            object: t.sid(bv_idx(x.clone(), "object_name"))?,
+            hash: bv_hash(bv_idx(x.clone(), "mesh_hash"))?,
+            rig: bv_uint(bv_idx(x.clone(), "armature_index"))?,
+            vertices: bv_uint(bv_idx(x.clone(), "vertex_count"))?,
+            bind: bv_floats16(bv_idx(x.clone(), "bind_world_matrix"))?,
+            mesh_to_rig: bv_floats16(bv_idx(x.clone(), "mesh_to_armature"))?,
+            preserve_volume: preserve,
+        })
+        i += 1u64
+    }
+    let revision = match bv_as_u64(bv_idx(h.clone(), "scene_revision")) {
+        .Some(v) => v,
+        .None => return bv_bad()?,
+    }
+    let start = bv_int(bv_idx(h.clone(), "frame_start"))?
+    let end = bv_int(bv_idx(h.clone(), "frame_end"))?
+    let fps = bv_float(bv_idx(h.clone(), "fps"))?
+    let frames = bv_uint(bv_idx(h.clone(), "frame_count"))?
+    let include_skin = bv_is_true(bv_idx(h.clone(), "include_skin"))
+    Pack {
+        revision: revision, start: start, end: end, fps: fps, frames: frames,
+        strings: t.strings.clone(), objects: objects, cameras: cameras,
+        rigs: rigs, skins: skins, include_skin: include_skin,
+    }
+}
+
+pub fn bv_opt_string(v: std.json.Value) -> Option<str> fails { B1Error } {
+    match v {
+        .Null => .None,
+        .Str { value } => .Some(value.clone()),
+        _ => bv_bad()?,
+    }
+}
+
+pub fn bv_input(v: std.json.Value) -> BinVal fails { B1Error } {
+    match v {
+        .Null => .Map { entries: Vec.new<(str, BinVal)>() },
+        _ => match bv_convert(v, 1u64)? {
+            .Map { entries } => .Map { entries: entries },
+            _ => bv_bad()?,
+        },
+    }
+}
+
+pub fn bv_choice(v: std.json.Value) -> Choice fails { B1Error } {
+    Choice {
+        value: bv_string(bv_idx(v.clone(), "value"))?,
+        label: bv_string(bv_idx(v.clone(), "label"))?,
+    }
+}
+
+pub fn bv_section(x: std.json.Value) -> Section fails { B1Error } {
+    let collapsible = bv_is_true(bv_idx(x.clone(), "collapsible"))
+    let cvals = bv_array(bv_idx(x.clone(), "controls"))?
+    let controls = Vec.with_capacity<Control>(cvals.len())
+    let i: u64 = 0
+    while i < cvals.len() {
+        controls.push(bv_control(cvals[i].clone())?)
+        i += 1u64
+    }
+    Section {
+        id: bv_string(bv_idx(x.clone(), "id"))?,
+        title: bv_string(bv_idx(x.clone(), "title"))?,
+        collapsible: collapsible,
+        controls: controls,
+    }
+}
+
+pub fn bv_control(x: std.json.Value) -> Control fails { B1Error } {
+    let id = bv_string(bv_idx(x.clone(), "id"))?
+    let label = bv_string(bv_idx(x.clone(), "label"))?
+    let ty = bv_text(bv_idx(x.clone(), "type"))?
+    if ty == "slider" {
+        let op = bv_string(bv_idx(x.clone(), "op"))?
+        let param = bv_string(bv_idx(x.clone(), "param"))?
+        let value = bv_float(bv_idx(x.clone(), "value"))?
+        let min = bv_float(bv_idx(x.clone(), "min"))?
+        let max = bv_float(bv_idx(x.clone(), "max"))?
+        let step = bv_float(bv_idx(x.clone(), "step"))?
+        let unit = bv_as_str(bv_idx(x.clone(), "unit"))
+        return .Slider { id: id, label: label, op: op, param: param, value: value, min: min, max: max, step: step, unit: unit }
+    }
+    if ty == "toggle" {
+        let op = bv_string(bv_idx(x.clone(), "op"))?
+        let param = bv_string(bv_idx(x.clone(), "param"))?
+        let value = match bv_as_bool(bv_idx(x.clone(), "value")) {
+            .Some(v) => v,
+            .None => return bv_bad()?,
+        }
+        return .Toggle { id: id, label: label, op: op, param: param, value: value }
+    }
+    if ty == "select" {
+        let op = bv_string(bv_idx(x.clone(), "op"))?
+        let param = bv_string(bv_idx(x.clone(), "param"))?
+        let value = bv_string(bv_idx(x.clone(), "value"))?
+        let ovals = bv_array(bv_idx(x.clone(), "options"))?
+        let options = Vec.with_capacity<Choice>(ovals.len())
+        let i: u64 = 0
+        while i < ovals.len() {
+            options.push(bv_choice(ovals[i].clone())?)
+            i += 1u64
+        }
+        return .Select { id: id, label: label, op: op, param: param, value: value, options: options }
+    }
+    if ty == "color" {
+        let op = bv_string(bv_idx(x.clone(), "op"))?
+        let param = bv_string(bv_idx(x.clone(), "param"))?
+        let value = bv_floats3(bv_idx(x.clone(), "value"))?
+        return .Color { id: id, label: label, op: op, param: param, value: value }
+    }
+    if ty == "button" {
+        let op = bv_string(bv_idx(x.clone(), "op"))?
+        let input = bv_input(bv_idx(x.clone(), "input"))?
+        return .Button { id: id, label: label, op: op, input: input }
+    }
+    if ty == "readonly" {
+        let value = bv_convert(bv_idx(x.clone(), "value"), 1u64)?
+        return .Readonly { id: id, label: label, value: value }
+    }
+    if ty == "segmented" {
+        let op = bv_string(bv_idx(x.clone(), "op"))?
+        let param = bv_string(bv_idx(x.clone(), "param"))?
+        let value = bv_string(bv_idx(x.clone(), "value"))?
+        let input = bv_input(bv_idx(x.clone(), "input"))?
+        let ovals = bv_array(bv_idx(x.clone(), "options"))?
+        let options = Vec.with_capacity<SegmentedChoice>(ovals.len())
+        let i: u64 = 0
+        while i < ovals.len() {
+            let o = ovals[i].clone()
+            options.push(SegmentedChoice {
+                value: bv_string(bv_idx(o.clone(), "value"))?,
+                label: bv_string(bv_idx(o.clone(), "label"))?,
+                shortcut: bv_as_str(bv_idx(o.clone(), "shortcut")),
+            })
+            i += 1u64
+        }
+        return .Segmented { id: id, label: label, op: op, param: param, value: value, input: input, options: options }
+    }
+    if ty == "number" {
+        let op = bv_string(bv_idx(x.clone(), "op"))?
+        let param = bv_string(bv_idx(x.clone(), "param"))?
+        let value = bv_float(bv_idx(x.clone(), "value"))?
+        let min = bv_float(bv_idx(x.clone(), "min"))?
+        let max = bv_float(bv_idx(x.clone(), "max"))?
+        let step = bv_float(bv_idx(x.clone(), "step"))?
+        let unit = bv_as_str(bv_idx(x.clone(), "unit"))
+        return .Number { id: id, label: label, op: op, param: param, value: value, min: min, max: max, step: step, unit: unit }
+    }
+    if ty == "vec2" {
+        let op = bv_string(bv_idx(x.clone(), "op"))?
+        let param_x = bv_string(bv_idx(x.clone(), "param_x"))?
+        let param_y = bv_string(bv_idx(x.clone(), "param_y"))?
+        let axis_x = match bv_as_str(bv_idx(x.clone(), "axis_x")) {
+            .Some(s) => s,
+            .None => "X",
+        }
+        let axis_y = match bv_as_str(bv_idx(x.clone(), "axis_y")) {
+            .Some(s) => s,
+            .None => "Z",
+        }
+        let value = bv_floats2(bv_idx(x.clone(), "value"))?
+        let min = bv_float(bv_idx(x.clone(), "min"))?
+        let max = bv_float(bv_idx(x.clone(), "max"))?
+        let step = bv_float(bv_idx(x.clone(), "step"))?
+        return .Vec2 {
+            id: id, label: label, op: op, param_x: param_x, param_y: param_y,
+            axis_x: axis_x, axis_y: axis_y, value: value, min: min, max: max, step: step,
+        }
+    }
+    if ty == "badge" {
+        let text = bv_string(bv_idx(x.clone(), "text"))?
+        let tone = bv_string(bv_idx(x.clone(), "tone"))?
+        return .Badge { id: id, label: label, text: text, tone: tone }
+    }
+    if ty == "clip_row" {
+        let selected = match bv_as_bool(bv_idx(x.clone(), "selected")) {
+            .Some(v) => v,
+            .None => return bv_bad()?,
+        }
+        let looping = match bv_as_bool(bv_idx(x.clone(), "looping")) {
+            .Some(v) => v,
+            .None => return bv_bad()?,
+        }
+        let tag = bv_as_str(bv_idx(x.clone(), "tag"))
+        let select_op = bv_string(bv_idx(x.clone(), "select_op"))?
+        let input = bv_input(bv_idx(x.clone(), "input"))?
+        let rename_op = bv_as_str(bv_idx(x.clone(), "rename_op"))
+        let duplicate_op = bv_as_str(bv_idx(x.clone(), "duplicate_op"))
+        let delete_op = bv_as_str(bv_idx(x.clone(), "delete_op"))
+        return .ClipRow {
+            id: id, label: label, selected: selected, looping: looping, tag: tag,
+            select_op: select_op, input: input, rename_op: rename_op,
+            duplicate_op: duplicate_op, delete_op: delete_op,
+        }
+    }
+    bv_bad()?
+}
+
+pub fn bv_extension(x: std.json.Value) -> Extension fails { B1Error } {
+    let panel_opt: Option<PanelSpec> = match bv_get(x.clone(), "panel") {
+        .Some(p) => {
+            let actions_val = bv_array(bv_idx(p.clone(), "actions"))?
+            let actions = Vec.with_capacity<str>(actions_val.len())
+            let ai: u64 = 0
+            while ai < actions_val.len() {
+                actions.push(bv_string(actions_val[ai].clone())?)
+                ai += 1u64
+            }
+            .Some(PanelSpec {
+                title: bv_string(bv_idx(p.clone(), "title"))?,
+                icon: bv_as_str(bv_idx(p.clone(), "icon")),
+                state_op: bv_string(bv_idx(p.clone(), "state_op"))?,
+                overlay_op: bv_as_str(bv_idx(p.clone(), "overlay_op")),
+                drag_op: bv_as_str(bv_idx(p.clone(), "drag_op")),
+                select_op: bv_as_str(bv_idx(p.clone(), "select_op")),
+                actions: actions,
+            })
+        },
+        .None => .None,
+    }
+    let ops_val = bv_array(bv_idx(x.clone(), "operations"))?
+    let operations = Vec.with_capacity<str>(ops_val.len())
+    let oi: u64 = 0
+    while oi < ops_val.len() {
+        operations.push(bv_string(ops_val[oi].clone())?)
+        oi += 1u64
+    }
+    Extension {
+        id: bv_string(bv_idx(x.clone(), "id"))?,
+        version: bv_string(bv_idx(x.clone(), "version"))?,
+        summary: bv_string(bv_idx(x.clone(), "summary"))?,
+        operations: operations,
+        panel: panel_opt,
+    }
+}
+
+pub fn bv_lint(h: std.json.Value) -> Response fails { B1Error } {
+    let t = B1Table.new()
+    let fvals = bv_array(bv_idx(h.clone(), "findings"))?
+    let findings = Vec.with_capacity<Finding>(fvals.len())
+    let i: u64 = 0
+    while i < fvals.len() {
+        let x = fvals[i].clone()
+        let sev_s = bv_text(bv_idx(x.clone(), "severity"))?
+        let severity: u8 = if sev_s == "error" { 0u8 } else if sev_s == "warning" { 1u8 } else if sev_s == "info" { 2u8 } else { return bv_bad()? }
+        let kind = bv_idx(x.clone(), "kind")
+        let code = t.sid(kind.clone())?
+        let msg_val = match bv_get(x.clone(), "message") {
+            .Some(v) => v,
+            .None => kind.clone(),
+        }
+        let message = t.sid(msg_val)?
+        let triangle = match bv_get(x.clone(), "triangle") {
+            .Some(v) => bv_int(v)?,
+            .None => -1i32,
+        }
+        let objects = t.ids(bv_idx(x.clone(), "objects"))?
+        findings.push(Finding {
+            severity: severity, code: code, message: message,
+            triangle: triangle, objects: objects,
+        })
+        i += 1u64
+    }
+    Response.Lint {
+        errors: bv_uint(bv_idx(h.clone(), "errors"))?,
+        warnings: bv_uint(bv_idx(h.clone(), "warnings"))?,
+        strings: t.strings.clone(),
+        findings: findings,
+    }
+}
+
+pub fn bv_from_header(h: std.json.Value) -> Response fails { B1Error } {
+    if bv_get(h.clone(), "error") is .Some(err) {
+        let msg = match bv_as_str(err.clone()) {
+            .Some(s) => s,
+            .None => match bv_as_str(bv_idx(err.clone(), "message")) {
+                .Some(s) => s,
+                .None => "session error",
+            },
+        }
+        let code = match bv_as_str(bv_idx(err.clone(), "code")) {
+            .Some(s) => s,
+            .None => if msg == "PERMISSION_DENIED" || msg == "AUTH_ERROR" { msg.clone() } else { "SESSION_ERROR" },
+        }
+        let fix_hint = match bv_as_str(bv_idx(err.clone(), "fix_hint")) {
+            .Some(s) => s,
+            .None => "",
+        }
+        return Response.Error { code: code, message: msg, fix_hint: fix_hint }
+    }
+    if bv_is_true(bv_idx(h.clone(), "idle")) {
+        return Response.Heartbeat {}
+    }
+    let schema = bv_as_str(bv_idx(h.clone(), "schema"))
+    if schema is .Some(sc) {
+        if sc == SCHEMA_SCENE {
+            return Response.Scene { delta: bv_delta(h.clone())? }
+        }
+        if sc == SCHEMA_PLAYBACK {
+            return Response.PlaybackPack { pack: bv_pack(h.clone())? }
+        }
+    }
+    if bv_get(h.clone(), "png_bytes").is_some() {
+        return Response.Preview { mime: 0u8 }
+    }
+    if bv_get(h.clone(), "entries") is .Some(entries) {
+        let vals = bv_array(entries)?
+        let sessions = Vec.with_capacity<Session>(vals.len())
+        let i: u64 = 0
+        while i < vals.len() {
+            let x = vals[i].clone()
+            let peer = match bv_as_str(bv_idx(x.clone(), "peer")) { .Some(s) => s, .None => "" }
+            let blend_path = match bv_as_str(bv_idx(x.clone(), "blend_path")) { .Some(s) => s, .None => "" }
+            let frame = match bv_get(x.clone(), "frame") { .Some(v) => bv_int(v)?, .None => 0i32 }
+            let dirty = bv_is_true(bv_idx(x.clone(), "dirty"))
+            let state_running = match bv_as_str(bv_idx(x.clone(), "state")) { .Some(s) => s == "running", .None => false }
+            let readonly = bv_is_true(bv_idx(x.clone(), "readonly")) || !state_running
+            sessions.push(Session {
+                name: bv_string(bv_idx(x.clone(), "session"))?,
+                peer: peer,
+                blend_path: blend_path,
+                dirty: dirty,
+                frame: frame,
+                readonly: readonly,
+            })
+            i += 1u64
+        }
+        return Response.List { sessions: sessions }
+    }
+    if bv_get(h.clone(), "extensions") is .Some(ext) {
+        let vals = bv_array(ext)?
+        let extensions = Vec.with_capacity<Extension>(vals.len())
+        let i: u64 = 0
+        while i < vals.len() {
+            extensions.push(bv_extension(vals[i].clone())?)
+            i += 1u64
+        }
+        return Response.ExtList { extensions: extensions }
+    }
+    if schema is .Some(sc) && sc == "baku.panel/1" {
+        let sections: Vec<Section> = match bv_get(h.clone(), "sections") {
+            .None => Vec.new<Section>(),
+            .Some(.Null) => Vec.new<Section>(),
+            .Some(v) => {
+                let vals = bv_array(v)?
+                let out = Vec.with_capacity<Section>(vals.len())
+                let i: u64 = 0
+                while i < vals.len() {
+                    out.push(bv_section(vals[i].clone())?)
+                    i += 1u64
+                }
+                out
+            },
+        }
+        let toolbar: Vec<ToolbarItem> = match bv_get(h.clone(), "toolbar") {
+            .None => Vec.new<ToolbarItem>(),
+            .Some(.Null) => Vec.new<ToolbarItem>(),
+            .Some(v) => {
+                let vals = bv_array(v)?
+                let out = Vec.with_capacity<ToolbarItem>(vals.len())
+                let i: u64 = 0
+                while i < vals.len() {
+                    let x = vals[i].clone()
+                    let active = match bv_as_bool(bv_idx(x.clone(), "active")) {
+                        .Some(b) => b,
+                        .None => return bv_bad()?,
+                    }
+                    let group = bv_uint(bv_idx(x.clone(), "group"))?
+                    if group > 255u32 {
+                        return bv_bad()?
+                    }
+                    out.push(ToolbarItem {
+                        id: bv_string(bv_idx(x.clone(), "id"))?,
+                        label: bv_string(bv_idx(x.clone(), "label"))?,
+                        shortcut: bv_opt_string(bv_idx(x.clone(), "shortcut"))?,
+                        icon: bv_opt_string(bv_idx(x.clone(), "icon"))?,
+                        active: active,
+                        tone: bv_string(bv_idx(x.clone(), "tone"))?,
+                        group: group.to_u8(),
+                        op: bv_string(bv_idx(x.clone(), "op"))?,
+                        input: bv_input(bv_idx(x.clone(), "input"))?,
+                    })
+                    i += 1u64
+                }
+                out
+            },
+        }
+        let drawer: Option<Drawer> = match bv_get(h.clone(), "drawer") {
+            .None | .Some(.Null) => .None,
+            .Some(d) => {
+                let tabs_val = bv_array(bv_idx(d.clone(), "tabs"))?
+                let tabs = Vec.with_capacity<Choice>(tabs_val.len())
+                let ti: u64 = 0
+                while ti < tabs_val.len() {
+                    tabs.push(bv_choice(tabs_val[ti].clone())?)
+                    ti += 1u64
+                }
+                let groups_val = bv_array(bv_idx(d.clone(), "groups"))?
+                let groups = Vec.with_capacity<DrawerGroup>(groups_val.len())
+                let gi: u64 = 0
+                while gi < groups_val.len() {
+                    let g = groups_val[gi].clone()
+                    let cvals = bv_array(bv_idx(g.clone(), "controls"))?
+                    let controls = Vec.with_capacity<Control>(cvals.len())
+                    let ci: u64 = 0
+                    while ci < cvals.len() {
+                        controls.push(bv_control(cvals[ci].clone())?)
+                        ci += 1u64
+                    }
+                    groups.push(DrawerGroup {
+                        id: bv_string(bv_idx(g.clone(), "id"))?,
+                        title: bv_string(bv_idx(g.clone(), "title"))?,
+                        action_label: bv_opt_string(bv_idx(g.clone(), "action_label"))?,
+                        action_op: bv_opt_string(bv_idx(g.clone(), "action_op"))?,
+                        action_input: bv_input(bv_idx(g.clone(), "action_input"))?,
+                        controls: controls,
+                    })
+                    gi += 1u64
+                }
+                .Some(Drawer {
+                    tab: bv_string(bv_idx(d.clone(), "tab"))?,
+                    tab_op: bv_string(bv_idx(d.clone(), "tab_op"))?,
+                    tabs: tabs,
+                    groups: groups,
+                })
+            },
+        }
+        let inspector: Option<InspectorCard> = match bv_get(h.clone(), "inspector") {
+            .None | .Some(.Null) => .None,
+            .Some(ic) => {
+                let secs: Vec<Section> = match bv_get(ic.clone(), "sections") {
+                    .None => Vec.new<Section>(),
+                    .Some(.Null) => Vec.new<Section>(),
+                    .Some(v) => {
+                        let vals = bv_array(v)?
+                        let out = Vec.with_capacity<Section>(vals.len())
+                        let i: u64 = 0
+                        while i < vals.len() {
+                            out.push(bv_section(vals[i].clone())?)
+                            i += 1u64
+                        }
+                        out
+                    },
+                }
+                .Some(InspectorCard {
+                    title: bv_string(bv_idx(ic.clone(), "title"))?,
+                    subtitle: bv_opt_string(bv_idx(ic.clone(), "subtitle"))?,
+                    badge: bv_opt_string(bv_idx(ic.clone(), "badge"))?,
+                    badge_tone: bv_opt_string(bv_idx(ic.clone(), "badge_tone"))?,
+                    sections: secs,
+                })
+            },
+        }
+        return Response.ExtPanel { sections: sections, toolbar: toolbar, drawer: drawer, inspector: inspector }
+    }
+    if schema is .Some(sc) && sc == "baku.overlay/1" {
+        let bones: Vec<OverlayBone> = match bv_get(h.clone(), "bones") {
+            .None | .Some(.Null) => Vec.new<OverlayBone>(),
+            .Some(v) => {
+                let vals = bv_array(v)?
+                let out = Vec.with_capacity<OverlayBone>(vals.len())
+                let i: u64 = 0
+                while i < vals.len() {
+                    let b = vals[i].clone()
+                    let color = match bv_get(b.clone(), "color") {
+                        .None | .Some(.Null) => 0x94a3b8u32,
+                        .Some(c) => bv_color(c)?,
+                    }
+                    let width = match bv_get(b.clone(), "width") {
+                        .None | .Some(.Null) => 1.5f32,
+                        .Some(w) => bv_float(w)?,
+                    }
+                    out.push(OverlayBone {
+                        a: bv_floats3(bv_idx(b.clone(), "a"))?,
+                        b: bv_floats3(bv_idx(b.clone(), "b"))?,
+                        color: color,
+                        width: width,
+                    })
+                    i += 1u64
+                }
+                out
+            },
+        }
+        let handles: Vec<OverlayHandle> = match bv_get(h.clone(), "handles") {
+            .None | .Some(.Null) => Vec.new<OverlayHandle>(),
+            .Some(v) => {
+                let vals = bv_array(v)?
+                let out = Vec.with_capacity<OverlayHandle>(vals.len())
+                let i: u64 = 0
+                while i < vals.len() {
+                    let x = vals[i].clone()
+                    let pinned = match bv_as_bool(bv_idx(x.clone(), "pinned")) {
+                        .Some(b) => b,
+                        .None => return bv_bad()?,
+                    }
+                    let selected = match bv_as_bool(bv_idx(x.clone(), "selected")) {
+                        .Some(b) => b,
+                        .None => return bv_bad()?,
+                    }
+                    let gs = bv_text(bv_idx(x.clone(), "gizmo"))?
+                    let gizmo: u8 = if gs == "none" { 0u8 } else if gs == "translate" { 1u8 } else if gs == "rotate" { 2u8 } else { return bv_bad()? }
+                    out.push(OverlayHandle {
+                        id: bv_string(bv_idx(x.clone(), "id"))?,
+                        label: bv_string(bv_idx(x.clone(), "label"))?,
+                        pos: bv_floats3(bv_idx(x.clone(), "pos"))?,
+                        rot: bv_floats4(bv_idx(x.clone(), "rot"))?,
+                        color: bv_color(bv_idx(x.clone(), "color"))?,
+                        radius: bv_float(bv_idx(x.clone(), "radius"))?,
+                        pinned: pinned,
+                        selected: selected,
+                        gizmo: gizmo,
+                    })
+                    i += 1u64
+                }
+                out
+            },
+        }
+        let show_joints = match bv_as_bool(bv_idx(h.clone(), "show_joints")) { .Some(b) => b, .None => true }
+        let studio_floor = match bv_as_bool(bv_idx(h.clone(), "studio_floor")) { .Some(b) => b, .None => false }
+        return Response.ExtOverlay { show_joints: show_joints, studio_floor: studio_floor, bones: bones, handles: handles }
+    }
+    if schema is .Some(sc) && sc == "baku.anim-timeline/1" {
+        let tvals = bv_array(bv_idx(h.clone(), "tracks"))?
+        let tracks = Vec.with_capacity<AnimTrack>(tvals.len())
+        let i: u64 = 0
+        while i < tvals.len() {
+            let x = tvals[i].clone()
+            let looping = match bv_as_bool(bv_idx(x.clone(), "loop")) {
+                .Some(b) => b,
+                .None => match bv_as_bool(bv_idx(x.clone(), "looping")) {
+                    .Some(b) => b,
+                    .None => return bv_bad()?,
+                },
+            }
+            let keys: Vec<AnimKey> = match bv_get(x.clone(), "keys") {
+                .None | .Some(.Null) => Vec.new<AnimKey>(),
+                .Some(v) => {
+                    let vals = bv_array(v)?
+                    let out = Vec.with_capacity<AnimKey>(vals.len())
+                    let ki: u64 = 0
+                    while ki < vals.len() {
+                        let k = vals[ki].clone()
+                        let author_val = bv_idx(k.clone(), "author")
+                        let author: u8 = match author_val.clone() {
+                            .Number { .. } => {
+                                let a = bv_uint(author_val.clone())?
+                                if a > 255u32 { return bv_bad()? }
+                                a.to_u8()
+                            },
+                            .Str { value } => if value == "animator" { 0u8 } else if value == "agent" { 1u8 } else { return bv_bad()? },
+                            _ => return bv_bad()?,
+                        }
+                        let ease_in = bv_ease(bv_idx(k.clone(), "ease_in"))?
+                        let ease_out = bv_ease(bv_idx(k.clone(), "ease_out"))?
+                        out.push(AnimKey {
+                            frame: bv_int(bv_idx(k.clone(), "frame"))?,
+                            author: author,
+                            ease_in: ease_in,
+                            ease_out: ease_out,
+                        })
+                        ki += 1u64
+                    }
+                    out
+                },
+            }
+            let sparkline: Vec<f32> = match bv_get(x.clone(), "sparkline") {
+                .None | .Some(.Null) => Vec.new<f32>(),
+                .Some(v) => {
+                    let vals = bv_array(v)?
+                    let out = Vec.with_capacity<f32>(vals.len())
+                    let si: u64 = 0
+                    while si < vals.len() {
+                        out.push(bv_float(vals[si].clone())?)
+                        si += 1u64
+                    }
+                    out
+                },
+            }
+            tracks.push(AnimTrack {
+                actor: bv_string(bv_idx(x.clone(), "actor"))?,
+                clip: bv_string(bv_idx(x.clone(), "clip"))?,
+                length: bv_int(bv_idx(x.clone(), "length"))?,
+                fps: bv_float(bv_idx(x.clone(), "fps"))?,
+                looping: looping,
+                keys: keys,
+                sparkline: sparkline,
+            })
+            i += 1u64
+        }
+        return Response.AnimKeysList {
+            active_clip: bv_string(bv_idx(h.clone(), "active_clip"))?,
+            tracks: tracks,
+        }
+    }
+    if bv_is_true(bv_idx(h.clone(), "anim_edit")) {
+        let revision = match bv_as_u64(bv_idx(h.clone(), "scene_revision")) {
+            .Some(v) => v,
+            .None => return bv_bad()?,
+        }
+        return Response.AnimKeysEdit {
+            ok: true,
+            revision: revision,
+            output: bv_convert(bv_idx(h.clone(), "result"), 1u64)?,
+        }
+    }
+    if bv_get(h.clone(), "findings").is_some() {
+        return bv_lint(h.clone())?
+    }
+    let revision = match bv_as_u64(bv_idx(h.clone(), "scene_revision")) {
+        .Some(v) => v,
+        .None => return bv_bad()?,
+    }
+    if bv_get(h.clone(), "result") is .Some(result) {
+        return Response.ExtInvoke {
+            ok: true,
+            revision: revision,
+            output: bv_convert(result, 1u64)?,
+        }
+    }
+    Response.SetFrame { frame: bv_int(bv_idx(h.clone(), "frame"))?, revision: revision }
+}
+
+priv fn bv_ease(v: std.json.Value) -> u8 fails { B1Error } {
+    match v.clone() {
+        .Number { .. } => {
+            let x = bv_uint(v)?
+            if x > 255u32 {
+                return bv_bad()?
+            }
+            x.to_u8()
+        },
+        .Str { value } => {
+            if value == "auto" { 0u8 } else if value == "linear" { 1u8 } else if value == "step" { 2u8 } else if value == "ease" { 3u8 } else { return bv_bad()? }
+        },
+        _ => bv_bad()?,
+    }
+}
+
+pub fn from_header(h: std.json.Value) -> Result<Response, B1Error> {
+    try {
+        .Ok(bv_from_header(h)?)
+    } catch {
+        B1Error { .. } => .Err(bv_invalid()),
+    }
+}

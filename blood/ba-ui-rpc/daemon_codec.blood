@@ -1,0 +1,1117 @@
+namespace ba_ui_rpc
+
+// Pure-Blood drop-in replacements for ba-host-bridge engine_ops PROTO_BKU1_*
+// and PROTO_BKU2_* codecs (byte-for-byte with crates/ba-host-bridge/src/engine_ops.rs).
+
+priv struct DcErr {
+    pub msg: str = ""
+}
+
+priv struct DcReader {
+    pub data: [u8] = []
+    pub pos: u64 = 0u64
+}
+
+priv fn dc_copy(data: [u8]) -> Vec<u8> {
+    if data.len() == 0u64 { return Vec.new<u8>() }
+    let v = Vec.with_capacity<u8>(data.len())
+    v.push_bytes(data)
+    v
+}
+
+priv fn dc_new_reader(data: [u8]) -> DcReader {
+    DcReader { data: data, pos: 0u64 }
+}
+
+priv fn DcReader.remaining(r: DcReader) -> u64 {
+    if r.pos >= r.data.len() { 0u64 } else { r.data.len() - r.pos }
+}
+
+priv fn DcReader.take(mut r: DcReader, n: u64) -> Vec<u8> fails { DcErr } {
+    if n > r.remaining() {
+        fail DcErr { msg: "truncated binary payload: need ${n} bytes at offset ${r.pos}, have ${r.data.len()}" }
+    }
+    let start = r.pos
+    r.pos = start + n
+    dc_copy(r.data[start..start + n])
+}
+
+priv fn DcReader.rest(r: DcReader) -> Vec<u8> {
+    if r.pos >= r.data.len() { return Vec.new<u8>() }
+    let start = r.pos
+    dc_copy(r.data[start..r.data.len()])
+}
+
+priv fn DcReader.u8(mut r: DcReader) -> u8 fails { DcErr } {
+    let b = r.take(1u64)?
+    b[0]
+}
+
+priv fn DcReader.u16(mut r: DcReader) -> u16 fails { DcErr } {
+    let b = r.take(2u64)?
+    std.bytes.load_u16_le(b, 0u64)
+}
+
+priv fn DcReader.u32(mut r: DcReader) -> u32 fails { DcErr } {
+    let b = r.take(4u64)?
+    std.bytes.load_u32_le(b, 0u64)
+}
+
+priv fn DcReader.u64(mut r: DcReader) -> u64 fails { DcErr } {
+    let b = r.take(8u64)?
+    std.bytes.load_u64_le(b, 0u64)
+}
+
+priv fn DcReader.lp(mut r: DcReader) -> Vec<u8> fails { DcErr } {
+    let n = r.u32()?.to_u64()
+    r.take(n)?
+}
+
+priv fn DcReader.lp_str(mut r: DcReader) -> str fails { DcErr } {
+    let b = r.lp()?
+    let s = try {
+        std.text.from_utf8_slice(b)?
+    } catch {
+        std.Malformed { .. } => fail DcErr { msg: "invalid UTF-8" },
+    }
+    s
+}
+
+priv fn dc_arr32(data: [u8]) -> [u8; 32] fails { DcErr } {
+    if data.len() < 32u64 {
+        fail DcErr { msg: "truncated binary payload: need 32 bytes" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = data[i]
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn dc_push_lp(mut out: Vec<u8>, bytes: [u8]) {
+    out.push_u32_le(bytes.len().to_u32())
+    out.push_bytes(bytes)
+}
+
+priv fn dc_push_str(mut out: Vec<u8>, s: str) {
+    dc_push_lp(mut out, std.bytes.of_str(s))
+}
+
+priv fn dc_decode_bsl(data: [u8]) -> Vec<str> fails { DcErr } {
+    if data.len() == 0u64 {
+        return Vec.new<str>()
+    }
+    let r = dc_new_reader(data)
+    let count = r.u32()?.to_u64()
+    let out: Vec<str> = Vec.with_capacity<str>(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(r.lp_str()?)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn dc_error_value(msg: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("error", std.json.Value.Str { value: msg.clone() })
+    o.finish()
+}
+
+priv fn dc_json_bytes(v: std.json.Value) -> Vec<u8> {
+    std.bytes.of_str(json_encode_sorted(v))
+}
+
+priv fn dc_header_frame_value(id: u32, val: std.json.Value) -> Result<Vec<u8>, str> {
+    let resp = match from_header(val) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e.message.clone()),
+    }
+    match Response.encode_prefix(resp, id, 0u64) {
+        .Ok(b) => .Ok(b),
+        .Err(e) => .Err(e.message.clone()),
+    }
+}
+
+priv fn dc_request_from_parts(op: u8, id: u32, body: [u8]) -> Request fails { DcErr } {
+    let input = Vec.with_capacity<u8>(12u64 + body.len())
+    input.push_byte(op)
+    input.push_byte(0u8)
+    input.push_byte(0u8)
+    input.push_byte(0u8)
+    input.push_u32_le(id)
+    input.push_u32_le(body.len().to_u32())
+    input.push_bytes(body)
+    match Request.decode(input, HEADER) {
+        .Ok(req) => req,
+        .Err(e) => fail DcErr { msg: e.message.clone() },
+    }
+}
+
+priv fn dc_decode_call_inner(payload: [u8]) -> (i32, Vec<u8>) fails { DcErr } {
+    let r = dc_new_reader(payload)
+    let b_op = r.u8()?
+    let id = r.u32()?
+    let body = r.rest()
+    if b_op == 31u8 {
+        let out = Vec.with_capacity<u8>(14u64)
+        out.push_byte(3u8)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        dc_push_lp(mut out, Vec.new<u8>())
+        out.push_byte(5u8)
+        dc_push_lp(mut out, Vec.new<u8>())
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        return (0i32, out)
+    }
+    let req_res: Result<Request, str> = try {
+        .Ok(dc_request_from_parts(b_op, id, body)?)
+    } catch {
+        DcErr { msg } => .Err(msg),
+    }
+    let req = match req_res {
+        .Ok(q) => q,
+        .Err(msg) => {
+            let val = dc_error_value(msg)
+            let frame = match dc_header_frame_value(0u32, val) {
+                .Ok(f) => f,
+                .Err(e) => fail DcErr { msg: e },
+            }
+            return (1i32, frame)
+        }
+    }
+    let sess = req.call.session()
+    let requires_control = if req.call.requires_control() { 1u8 } else { 0u8 }
+    let claims_session = match req.call {
+        .RenderFrame { .. } | .RenderSequence { .. } | .ProgramRun { .. } | .RemoteRun { .. } | .PullScene { .. } | .AnimKeysEdit { .. } => 1u8,
+        _ => 0u8,
+    }
+    let route: u8 = 2u8
+    let is_render: u8 = 0u8
+    let obs_kind: u8 = 6u8
+    let mut_obs: Vec<u8> = Vec.new<u8>()
+    match req.call {
+        .SessionInfo { .. } | .RemoteSceneInfo { .. } => {
+            route = 0u8; is_render = 0u8; obs_kind = 5u8; mut_obs = Vec.new<u8>()
+        }
+        .RenderFrame { .. } | .RenderSequence { .. } | .ProgramRun { .. } | .RemoteRun { .. } | .PullScene { .. } => {
+            route = 0u8; is_render = 1u8; obs_kind = 5u8; mut_obs = Vec.new<u8>()
+        }
+        .SetFrame { .. } | .ExtList { .. } | .ExtPanel { .. } | .ExtInvoke { .. } | .ExtOverlay { .. } | .AnimKeysList { .. } | .AnimKeysEdit { .. } => {
+            route = 1u8; is_render = 0u8; obs_kind = 5u8; mut_obs = Vec.new<u8>()
+        }
+        .Snapshot { .. } => {
+            route = 2u8; is_render = 0u8; obs_kind = 0u8; mut_obs = Vec.new<u8>()
+        }
+        .Watch { interval_ms, .. } => {
+            route = 2u8; is_render = 0u8; obs_kind = 4u8
+            let a = Vec.with_capacity<u8>(8u64)
+            a.push_u64_le(interval_ms.to_u64())
+            mut_obs = a
+        }
+        .PlaybackPack { frame_start, frame_end, include_skin, .. } => {
+            route = 2u8; is_render = 0u8; obs_kind = 1u8
+            let a = Vec.with_capacity<u8>(12u64)
+            match frame_start {
+                .Some(v) => { a.push_byte(1u8); a.push_u32_le(v.to_u32()) }
+                .None => { a.push_byte(0u8); a.push_u32_le(0u32) }
+            }
+            match frame_end {
+                .Some(v) => { a.push_byte(1u8); a.push_u32_le(v.to_u32()) }
+                .None => { a.push_byte(0u8); a.push_u32_le(0u32) }
+            }
+            match include_skin {
+                .Some(v) => { a.push_byte(1u8); a.push_byte(if v { 1u8 } else { 0u8 }) }
+                .None => { a.push_byte(0u8); a.push_byte(0u8) }
+            }
+            mut_obs = a
+        }
+        .Lint { include_static, top, rig, .. } => {
+            route = 2u8; is_render = 0u8; obs_kind = 2u8
+            let o = std.json.object()
+            o.push("include_static", std.json.Value.Bool { value: include_static })
+            o.push("top", std.json.Value.from_u64(top.to_u64()))
+            o.push("rig", std.json.Value.Bool { value: rig })
+            mut_obs = dc_json_bytes(o.finish())
+        }
+        .Preview { width, height, camera, .. } => {
+            route = 2u8; is_render = 0u8; obs_kind = 3u8
+            let o = std.json.object()
+            o.push("width", std.json.Value.from_u64(width.to_u64()))
+            o.push("height", std.json.Value.from_u64(height.to_u64()))
+            o.push("samples", std.json.Value.from_u64(4u64))
+            match camera {
+                .Some(c) => o.push("camera", std.json.Value.Str { value: c }),
+                .None => (),
+            }
+            mut_obs = dc_json_bytes(o.finish())
+        }
+        .List { .. } => {
+            route = 2u8; is_render = 0u8; obs_kind = 5u8; mut_obs = Vec.new<u8>()
+        }
+        _ => {
+            route = 2u8; is_render = 0u8; obs_kind = 6u8; mut_obs = Vec.new<u8>()
+        }
+    }
+    let out = Vec.with_capacity<u8>(32u64 + mut_obs.len())
+    out.push_byte(route)
+    out.push_byte(is_render)
+    match sess {
+        .Some(s) => {
+            out.push_byte(1u8)
+            dc_push_str(mut out, s)
+        }
+        .None => {
+            out.push_byte(0u8)
+            dc_push_lp(mut out, Vec.new<u8>())
+        }
+    }
+    out.push_byte(obs_kind)
+    dc_push_lp(mut out, mut_obs)
+    out.push_byte(requires_control)
+    out.push_byte(claims_session)
+    (0i32, out)
+}
+
+pub fn proto_bku1_validate(payload: [u8]) -> Result<(i32, Vec<u8>), str> {
+    try {
+        let r = dc_new_reader(payload)
+        let b_op = r.u8()?
+        let id = r.u32()?
+        let body = r.rest()
+        let req_res: Result<Request, str> = try {
+            .Ok(dc_request_from_parts(b_op, id, body)?)
+        } catch {
+            DcErr { msg } => .Err(msg),
+        }
+        match req_res {
+            .Ok(_) => .Ok((0i32, Vec.new<u8>())),
+            .Err(msg) => {
+                let val = dc_error_value(msg)
+                match dc_header_frame_value(0u32, val) {
+                    .Ok(frame) => .Ok((1i32, frame)),
+                    .Err(e) => .Err(e),
+                }
+            }
+        }
+    } catch {
+        DcErr { msg } => .Err(msg),
+    }
+}
+
+pub fn proto_bku1_decode_call(payload: [u8]) -> Result<(i32, Vec<u8>), str> {
+    try {
+        .Ok(dc_decode_call_inner(payload)?)
+    } catch {
+        DcErr { msg } => .Err(msg),
+    }
+}
+
+pub fn proto_bku1_encode_err(payload: [u8]) -> Result<Vec<u8>, str> {
+    try {
+        let r = dc_new_reader(payload)
+        let id = r.u32()?
+        let items = dc_decode_bsl(r.rest())?
+        let code = if items.len() > 0u64 { items[0] } else { "SESSION_ERROR" }
+        let msg = if items.len() > 1u64 { items[1] } else { "" }
+        let hint = if items.len() > 2u64 { items[2] } else { "" }
+        .Ok(encode_error_frame(id, code, msg, hint))
+    } catch {
+        DcErr { msg } => .Err(msg),
+    }
+}
+
+pub fn proto_bku1_encode_hb(payload: [u8]) -> Result<Vec<u8>, str> {
+    try {
+        let r = dc_new_reader(payload)
+        let id = r.u32()?
+        .Ok(encode_heartbeat_frame(id))
+    } catch {
+        DcErr { msg } => .Err(msg),
+    }
+}
+
+priv fn dc_header_cameras(h: std.json.Value) -> std.json.Value {
+    match h {
+        .Object { keys, values } => {
+            let has_cameras = false
+            let i: u64 = 0u64
+            while i < keys.len() {
+                if keys[i] == "cameras" { has_cameras = true }
+                i = i + 1u64
+            }
+            let cams_found = false
+            let cams_val = std.json.Value.Null
+            let o = std.json.object()
+            let j: u64 = 0u64
+            while j < keys.len() {
+                if keys[j] == "_bku1_cameras" {
+                    cams_found = true
+                    cams_val = values[j].clone()
+                } else {
+                    o.push(keys[j].clone(), values[j].clone())
+                }
+                j = j + 1u64
+            }
+            if cams_found && !has_cameras {
+                o.push("cameras", cams_val)
+            }
+            o.finish()
+        }
+        _ => h,
+    }
+}
+
+priv fn dc_hash32_bytes(h: [u8; 32]) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(32u64)
+    let i: u64 = 0u64
+    while i < 32u64 { v.push_byte(h[i]); i = i + 1u64 }
+    v
+}
+
+priv fn dc_playback_layout_new(frames: u64, objects: u64, cameras: u64, bones: u64, vertices: u64) -> Option<u64> {
+    if frames < 1u64 || frames > 4096u64 || cameras > objects {
+        return .None
+    }
+    let rows = frames * objects
+    let visibility = rows * 64u64
+    let camera_lenses = visibility + rows
+    let cl = if camera_lenses % 4u64 == 0u64 { camera_lenses } else { camera_lenses + (4u64 - camera_lenses % 4u64) }
+    let bone_palettes = cl + frames * cameras * 8u64
+    let skin_joints = bone_palettes + frames * bones * 64u64
+    let skin_weights = skin_joints + vertices * 8u64
+    let rest_positions = skin_weights + vertices * 16u64
+    let rest_normals = rest_positions + vertices * 12u64
+    let bytes = rest_normals + vertices * 12u64
+    if bytes > 134217728u64 { return .None }
+    .Some(bytes)
+}
+
+priv fn dc_json_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match bv_get(v.clone(), key) {
+        .Some(x) => x.as_u64(),
+        .None => .None,
+    }
+}
+
+priv fn dc_json_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match bv_get(v.clone(), key) {
+        .Some(x) => x.as_i64(),
+        .None => .None,
+    }
+}
+
+priv fn dc_json_arr_len(v: std.json.Value, key: str) -> Option<u64> {
+    match bv_get(v, key) {
+        .Some(.List { items }) => .Some(items.len()),
+        _ => .None,
+    }
+}
+
+priv fn dc_playback_layout_from_header(h: std.json.Value) -> Option<u64> {
+    let fs = match dc_json_i64(h.clone(), "frame_start") { .Some(x) => x, .None => return .None }
+    let fe = match dc_json_i64(h.clone(), "frame_end") { .Some(x) => x, .None => return .None }
+    let diff = fe - fs + 1i64
+    if diff < 1i64 || diff > 4096i64 { return .None }
+    let frames = diff.to_u64()
+    let objects = match dc_json_arr_len(h.clone(), "animated_objects") { .Some(n) => n, .None => return .None }
+    let cameras = match dc_json_arr_len(h.clone(), "animated_cameras") { .Some(n) => n, .None => return .None }
+    let armatures = match bv_get(h.clone(), "armatures") {
+        .Some(.List { items }) => items,
+        _ => return .None,
+    }
+    let bones = 0u64
+    let ai: u64 = 0u64
+    while ai < armatures.len() {
+        let a = armatures[ai].clone()
+        let blen = match dc_json_arr_len(a.clone(), "bone_names") { .Some(n) => n, .None => return .None }
+        let bc = match dc_json_u64(a, "bone_count") { .Some(n) => n, .None => return .None }
+        if bc != blen { return .None }
+        bones = bones + blen
+        ai = ai + 1u64
+    }
+    let meshes = match bv_get(h.clone(), "skinned_meshes") {
+        .Some(.List { items }) => items,
+        _ => return .None,
+    }
+    let vertices = 0u64
+    let mi: u64 = 0u64
+    while mi < meshes.len() {
+        let vc = match dc_json_u64(meshes[mi].clone(), "vertex_count") { .Some(n) => n, .None => return .None }
+        vertices = vertices + vc
+        mi = mi + 1u64
+    }
+    let layout_bytes = match dc_playback_layout_new(frames, objects, cameras, bones, vertices) { .Some(b) => b, .None => return .None }
+    match bv_get(h.clone(), "schema") {
+        .Some(x) => match x.as_str() {
+            .Some(s) => if s != "baku.playback-pack/1" { return .None },
+            .None => return .None,
+        }
+        .None => return .None,
+    }
+    if dc_json_u64(h.clone(), "frame_count") != .Some(frames) { return .None }
+    if dc_json_u64(h.clone(), "binary_bytes") != .Some(layout_bytes) { return .None }
+    let offsets = match bv_get(h.clone(), "offsets") {
+        .Some(o) => o,
+        .None => return .None,
+    }
+    let rows = frames * objects
+    let visibility = rows * 64u64
+    let camera_lenses_raw = visibility + rows
+    let camera_lenses = if camera_lenses_raw % 4u64 == 0u64 { camera_lenses_raw } else { camera_lenses_raw + (4u64 - camera_lenses_raw % 4u64) }
+    let bone_palettes = camera_lenses + frames * cameras * 8u64
+    let skin_joints = bone_palettes + frames * bones * 64u64
+    let skin_weights = skin_joints + vertices * 8u64
+    let rest_positions = skin_weights + vertices * 16u64
+    let rest_normals = rest_positions + vertices * 12u64
+    if dc_json_u64(offsets.clone(), "transforms") != .Some(0u64) { return .None }
+    if dc_json_u64(offsets.clone(), "visibility") != .Some(visibility) { return .None }
+    if dc_json_u64(offsets.clone(), "camera_lenses") != .Some(camera_lenses) { return .None }
+    if dc_json_u64(offsets.clone(), "bone_palettes") != .Some(bone_palettes) { return .None }
+    if dc_json_u64(offsets.clone(), "skin_joints") != .Some(skin_joints) { return .None }
+    if dc_json_u64(offsets.clone(), "skin_weights") != .Some(skin_weights) { return .None }
+    if dc_json_u64(offsets.clone(), "rest_positions") != .Some(rest_positions) { return .None }
+    if dc_json_u64(offsets.clone(), "rest_normals") != .Some(rest_normals) { return .None }
+    if dc_json_u64(offsets, "bytes") != .Some(layout_bytes) { return .None }
+    let v = 0u64
+    let k: u64 = 0u64
+    while k < meshes.len() {
+        let m = meshes[k].clone()
+        let ai_idx = match dc_json_u64(m.clone(), "armature_index") { .Some(n) => n, .None => return .None }
+        if ai_idx >= armatures.len() { return .None }
+        if dc_json_u64(m.clone(), "joints_offset") != .Some(skin_joints + v * 8u64) { return .None }
+        if dc_json_u64(m.clone(), "weights_offset") != .Some(skin_weights + v * 16u64) { return .None }
+        if dc_json_u64(m.clone(), "positions_offset") != .Some(rest_positions + v * 12u64) { return .None }
+        if dc_json_u64(m.clone(), "normals_offset") != .Some(rest_normals + v * 12u64) { return .None }
+        let vc = match dc_json_u64(m, "vertex_count") { .Some(n) => n, .None => return .None }
+        v = v + vc
+        k = k + 1u64
+    }
+    .Some(layout_bytes)
+}
+
+priv fn dc_watch_lengths(header: std.json.Value) -> u64 fails { DcErr } {
+    let is_obj = match header {
+        .Object { .. } => true,
+        _ => false,
+    }
+    let has_meshes = bv_get(header.clone(), "meshes") is .Some
+    let has_png = bv_get(header.clone(), "png_bytes") is .Some
+    if !is_obj || (has_meshes && has_png) {
+        fail DcErr { msg: "invalid session frame" }
+    }
+    let has_binary = bv_get(header.clone(), "binary_bytes") is .Some
+    let is_playback = match bv_get(header.clone(), "schema") {
+        .Some(x) => match x.as_str() { .Some(s) => s == "baku.playback-pack/1", .None => false }
+        .None => false
+    }
+    if has_binary || is_playback {
+        if bv_get(header.clone(), "meshes") is .Some || bv_get(header.clone(), "png_bytes") is .Some || bv_get(header.clone(), "idle") is .Some || bv_get(header.clone(), "error") is .Some {
+            fail DcErr { msg: "invalid session frame" }
+        }
+        return match dc_playback_layout_from_header(header) {
+            .Some(b) => b,
+            .None => fail DcErr { msg: "invalid session frame" },
+        }
+    }
+    let total = 0u64
+    if has_meshes {
+        match bv_get(header, "meshes") {
+            .Some(.List { items }) => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let n = match dc_json_u64(items[i].clone(), "bytes") {
+                        .Some(v) => v,
+                        .None => fail DcErr { msg: "invalid session frame" },
+                    }
+                    if n == 0u64 || n > 67108864u64 {
+                        fail DcErr { msg: "invalid session frame" }
+                    }
+                    total = total + n
+                    if total > 134217728u64 {
+                        fail DcErr { msg: "invalid session frame" }
+                    }
+                    i = i + 1u64
+                }
+            }
+            _ => fail DcErr { msg: "invalid session frame" },
+        }
+    } else if has_png {
+        let n = match dc_json_u64(header, "png_bytes") {
+            .Some(v) => v,
+            .None => fail DcErr { msg: "invalid session frame" },
+        }
+        if n == 0u64 || n > 4194304u64 {
+            fail DcErr { msg: "invalid session frame" }
+        }
+        total = total + n
+        if total > 134217728u64 {
+            fail DcErr { msg: "invalid session frame" }
+        }
+    }
+    total
+}
+
+priv fn dc_encode_sample_inner(payload: [u8]) -> Vec<u8> fails { DcErr } {
+    let r = dc_new_reader(payload)
+    let id = r.u32()?
+    let sample = r.rest()
+    let sr = dc_new_reader(sample)
+    let kind = sr.u8()?
+    let _rev = sr.u64()?
+    let hdr_bytes = sr.lp()?
+    let body = sr.lp()?
+    if hdr_bytes.len() == 0u64 {
+        return Vec.new<u8>()
+    }
+    let header = try {
+        std.json.Value.parse_bytes(hdr_bytes)?
+    } catch {
+        std.json.Bad { .. } => fail DcErr { msg: "invalid JSON header" },
+    }
+    let transformed = dc_header_cameras(header)
+    let total_bytes = dc_watch_lengths(transformed.clone())?
+    let meshes_n = match bv_get(transformed.clone(), "meshes") {
+        .Some(.List { items }) => items.len(),
+        _ => 0u64,
+    }
+    let descriptors = meshes_n * 36u64
+    let resp = match from_header(transformed) {
+        .Ok(x) => x,
+        .Err(e) => fail DcErr { msg: e.message.clone() },
+    }
+    let out = match Response.encode_prefix(resp, id, total_bytes + descriptors) {
+        .Ok(b) => b,
+        .Err(e) => fail DcErr { msg: e.message.clone() },
+    }
+    if kind == 0u8 {
+        let pr = dc_new_reader(body)
+        let count = pr.u32()?.to_u64()
+        let i: u64 = 0u64
+        while i < count {
+            let hash = pr.take(32u64)?
+            let mesh_bytes = pr.lp()?
+            if mesh_bytes.len() < 1u64 || mesh_bytes.len() > 67108864u64 {
+                fail DcErr { msg: "invalid baku.bin-rpc/1 frame" }
+            }
+            out.push_bytes(hash)
+            out.push_u32_le(mesh_bytes.len().to_u32())
+            out.push_bytes(mesh_bytes.view_of())
+            i = i + 1u64
+        }
+    } else {
+        out.push_bytes(body.view_of())
+    }
+    out
+}
+
+pub fn proto_bku1_encode_sample(payload: [u8]) -> Result<Vec<u8>, str> {
+    try {
+        .Ok(dc_encode_sample_inner(payload)?)
+    } catch {
+        DcErr { msg } => .Err(msg),
+    }
+}
+
+priv fn encode_bsl_strings(items: Vec<str>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(4u64)
+    out.push_u32_le(items.len().to_u32())
+    let i: u64 = 0u64
+    while i < items.len() {
+        dc_push_str(mut out, items[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn dc_pack_action_call(op: u16, args: [u8]) -> Vec<u8> fails { DcErr } {
+    let call = match ActionCall.decode(op, args) {
+        .Ok(c) => c,
+        .Err(msg) => fail DcErr { msg: msg },
+    }
+    let out = Vec.with_capacity<u8>(32u64)
+    match call {
+        .SetFrame { frame } => { out.push_byte(1u8); out.push_u32_le(frame.to_u32()) }
+        .ExtList => out.push_byte(2u8),
+        .ExtPanel { ext_id, selection } => {
+            out.push_byte(3u8)
+            dc_push_str(mut out, ext_id)
+            dc_push_lp(mut out, encode_bsl_strings(selection))
+        }
+        .ExtOverlay { ext_id, selection } => {
+            out.push_byte(4u8)
+            dc_push_str(mut out, ext_id)
+            dc_push_lp(mut out, encode_bsl_strings(selection))
+        }
+        .ExtInvoke { ext_id, operation, input } => {
+            let is_clip_select = operation == "clip_select" || operation.ends_with(".clip_select")
+            let mut_clip: Option<str> = .None
+            let mut_actor: str = ""
+            if is_clip_select {
+                match input.clone() {
+                    .Map { keys, values } => {
+                        let ci: u64 = 0u64
+                        while ci < keys.len() {
+                            if keys[ci] == "clip" {
+                                match values[ci].clone() {
+                                    .Str { value } => mut_clip = .Some(value),
+                                    _ => (),
+                                }
+                            }
+                            if keys[ci] == "actor" {
+                                match values[ci].clone() {
+                                    .Str { value } => mut_actor = value,
+                                    _ => (),
+                                }
+                            }
+                            ci = ci + 1u64
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            match mut_clip {
+                .Some(clip_name) => {
+                    let rk: Vec<str> = Vec.with_capacity<str>(2u64)
+                    rk.push("active_clip")
+                    rk.push("ok")
+                    let rv: Vec<Bku2BinVal> = Vec.with_capacity<Bku2BinVal>(2u64)
+                    rv.push(.Str { value: clip_name.clone() })
+                    rv.push(.Bool { value: true })
+                    let reply_val = Bku2BinVal.Map { keys: rk, values: rv }
+                    let reply_bytes = match b2_encode_binval(reply_val) {
+                        .Ok(b) => b,
+                        .Err(msg) => fail DcErr { msg: msg },
+                    }
+                    out.push_byte(254u8)
+                    dc_push_str(mut out, ext_id)
+                    dc_push_str(mut out, mut_actor)
+                    dc_push_str(mut out, clip_name)
+                    dc_push_lp(mut out, reply_bytes)
+                }
+                .None => {
+                    out.push_byte(5u8)
+                    dc_push_str(mut out, ext_id)
+                    dc_push_str(mut out, operation)
+                    dc_push_lp(mut out, dc_json_bytes(input.to_input_json()))
+                }
+            }
+        }
+        .DragHandle { ext_id, handle_id, phase, mode, pos, rot } => {
+            out.push_byte(6u8)
+            dc_push_str(mut out, ext_id)
+            dc_push_str(mut out, handle_id)
+            out.push_byte(phase)
+            out.push_byte(mode)
+            let i: u64 = 0u64
+            while i < 3u64 { out.push_u32_le(std.f32.to_bits(pos[i])); i = i + 1u64 }
+            let j: u64 = 0u64
+            while j < 4u64 { out.push_u32_le(std.f32.to_bits(rot[j])); j = j + 1u64 }
+        }
+        .ClipSelect { ext_id, actor, clip } => {
+            out.push_byte(7u8)
+            dc_push_str(mut out, ext_id)
+            dc_push_str(mut out, actor)
+            dc_push_str(mut out, clip)
+        }
+        .AnimKeysList { ext_id } => { out.push_byte(8u8); dc_push_str(mut out, ext_id) }
+        .AnimKeysEdit { operation, input } => {
+            out.push_byte(9u8)
+            dc_push_str(mut out, operation)
+            dc_push_lp(mut out, dc_json_bytes(input.to_input_json()))
+        }
+        .SceneLint { include_static, top, rig } => {
+            out.push_byte(10u8)
+            out.push_byte(if include_static { 1u8 } else { 0u8 })
+            out.push_u32_le(top)
+            out.push_byte(if rig { 1u8 } else { 0u8 })
+        }
+        .CyclesPreview { width, height, max_spp, camera } => {
+            out.push_byte(11u8)
+            out.push_u32_le(width)
+            out.push_u32_le(height)
+            out.push_u16_le(max_spp)
+            match camera {
+                .Some(c) => { out.push_byte(1u8); dc_push_str(mut out, c) }
+                .None => { out.push_byte(0u8); dc_push_lp(mut out, Vec.new<u8>()) }
+            }
+        }
+        .PerfDump => out.push_byte(12u8),
+        .SessionList => out.push_byte(13u8),
+        .ExtStateGet { entity, slot_id } => {
+            out.push_byte(14u8)
+            dc_push_str(mut out, entity)
+            dc_push_str(mut out, slot_id)
+        }
+        .ExtStateSet { entity, slot_id, bytes } => {
+            out.push_byte(15u8)
+            dc_push_str(mut out, entity)
+            dc_push_str(mut out, slot_id)
+            dc_push_lp(mut out, bytes)
+        }
+        .ExtOpCall { op_name, req } => {
+            out.push_byte(16u8)
+            dc_push_str(mut out, op_name)
+            dc_push_lp(mut out, req)
+        }
+        .ExtPanelV2 { panel_id, entity } => {
+            out.push_byte(17u8)
+            dc_push_str(mut out, panel_id)
+            dc_push_str(mut out, entity)
+        }
+        .ExtOverlayV2 { overlay_id, entity, frame, event } => {
+            out.push_byte(18u8)
+            dc_push_str(mut out, overlay_id)
+            dc_push_str(mut out, entity)
+            out.push_u32_le(std.f32.to_bits(frame))
+            dc_push_lp(mut out, event)
+        }
+        .ExtV2List => out.push_byte(19u8),
+    }
+    out
+}
+
+priv fn dc_decode_frame_inner(payload: [u8]) -> Vec<u8> fails { DcErr } {
+    let r = dc_new_reader(payload)
+    let kind_u8 = r.u8()?
+    let kind = match FrameKind.from_u8(kind_u8) {
+        .Some(k) => k,
+        .None => fail DcErr { msg: "unknown BKU2 frame_kind ${kind_u8}" },
+    }
+    let body = r.rest()
+    let frame = match Bku2Frame.decode_payload(kind, body) {
+        .Ok(f) => f,
+        .Err(msg) => fail DcErr { msg: msg },
+    }
+    let out = Vec.with_capacity<u8>(1u64 + body.len())
+    out.push_byte(kind_u8)
+    match frame {
+        .Hello { hello } => {
+            let valid = match hello.validate_version_and_schema() {
+                .Ok(_) => 1u8,
+                .Err(_) => 0u8,
+            }
+            out.push_byte(valid)
+            out.push_u32_le(hello.proto)
+            out.push_u32_le(hello.caps)
+            out.push_u32_le(hello.inline_limit)
+            out.push_u64_le(hello.credit_bytes)
+            dc_push_lp(mut out, hello.auth_cap)
+        }
+        .Control { ctrl } => match ctrl {
+            .Subscribe { topic, subject, max_hz, base_rev } => {
+                out.push_byte(0u8)
+                out.push_byte(topic.as_u8())
+                out.push_u16_le(max_hz)
+                out.push_u64_le(base_rev)
+                dc_push_str(mut out, subject)
+            }
+            .Unsubscribe { topic, subject } => {
+                out.push_byte(1u8)
+                out.push_byte(topic.as_u8())
+                dc_push_str(mut out, subject)
+            }
+            .Cancel { req_id } => { out.push_byte(2u8); out.push_u64_le(req_id) }
+            .Release { pool, slot, generation } => {
+                out.push_byte(3u8)
+                out.push_u32_le(pool)
+                out.push_u16_le(slot)
+                out.push_u32_le(generation)
+            }
+            .Credit { bytes } => { out.push_byte(4u8); out.push_u64_le(bytes) }
+        }
+        .GetBlobs { get } => {
+            out.push_u64_le(get.req_id)
+            out.push_byte(get.prio)
+            out.push_u32_le(get.items.len().to_u32())
+            let i: u64 = 0u64
+            while i < get.items.len() {
+                let it = get.items[i]
+                out.push_bytes(dc_hash32_bytes(it.hash).view_of())
+                out.push_u64_le(it.offset)
+                out.push_u64_le(it.len)
+                i = i + 1u64
+            }
+        }
+        .Action { action } => {
+            out.push_u64_le(action.seq)
+            out.push_u64_le(action.trace_id)
+            out.push_byte(action.topic.as_u8())
+            out.push_u32_le(action.coalesce_key)
+            match action.idempotency_key {
+                .Some(k) => {
+                    out.push_byte(1u8)
+                    let i: u64 = 0u64
+                    while i < 16u64 { out.push_byte(k[i]); i = i + 1u64 }
+                }
+                .None => {
+                    out.push_byte(0u8)
+                    let i: u64 = 0u64
+                    while i < 16u64 { out.push_byte(0u8); i = i + 1u64 }
+                }
+            }
+            out.push_u16_le(action.op)
+            let packed = try {
+                dc_pack_action_call(action.op, action.args)?
+            } catch {
+                DcErr { msg } => {
+                    let b = Vec.with_capacity<u8>(5u64 + msg.len())
+                    b.push_byte(255u8)
+                    dc_push_str(mut b, msg)
+                    b
+                }
+            }
+            dc_push_lp(mut out, packed)
+        }
+        .Ephemeral { eph } => {
+            out.push_byte(eph.topic.as_u8())
+            out.push_u32_le(eph.key)
+            out.push_u64_le(eph.seq)
+            out.push_u64_le(eph.acked_seq)
+            out.push_u64_le(eph.trace_id)
+            out.push_byte(eph.kind.as_u8())
+            dc_push_lp(mut out, eph.meta)
+            match eph.payload {
+                .Inline { data } => { out.push_byte(0u8); dc_push_lp(mut out, data) }
+                .PoolSlot { pool, slot, generation, byte_len } => {
+                    out.push_byte(1u8)
+                    out.push_u32_le(pool)
+                    out.push_u16_le(slot)
+                    out.push_u32_le(generation)
+                    out.push_u32_le(byte_len)
+                }
+            }
+        }
+        _ => {
+            dc_push_lp(mut out, body)
+        }
+    }
+    out
+}
+
+pub fn proto_bku2_decode_frame(payload: [u8]) -> Result<Vec<u8>, str> {
+    try {
+        .Ok(dc_decode_frame_inner(payload)?)
+    } catch {
+        DcErr { msg } => .Err(msg),
+    }
+}
+
+priv fn dc_wire_chunks(f: Bku2Frame, stream_id: u32, prio_override: Option<u8>) -> Vec<u8> fails { DcErr } {
+    let payload = match f.encode_payload() {
+        .Ok(p) => p,
+        .Err(msg) => fail DcErr { msg: msg },
+    }
+    let prio = match prio_override {
+        .Some(p) => p,
+        .None => f.default_prio(),
+    }
+    let lane = lane_for_prio(prio)
+    let max_chunk = if lane == .Bulk { BULK_MAX_CHUNK_LEN } else { MAX_NON_BULK_CHUNK_LEN }
+    let out = Vec.with_capacity<u8>(12u64 + payload.len())
+    if payload.len() == 0u64 {
+        let hdr = ChunkHeader {
+            frame_kind: f.kind(),
+            prio: prio,
+            chunk_flags: CHUNK_FLAG_FIRST | CHUNK_FLAG_LAST,
+            lane: lane,
+            stream_id: stream_id,
+            chunk_len: 0u32,
+        }
+        let hb = match hdr.to_bytes() {
+            .Ok(b) => b,
+            .Err(msg) => fail DcErr { msg: msg },
+        }
+        out.push_bytes(hb.view_of())
+        return out
+    }
+    let off = 0u64
+    while off < payload.len() {
+        let end = if off + max_chunk < payload.len() { off + max_chunk } else { payload.len() }
+        let mutflags: u8 = 0u8
+        if off == 0u64 { mutflags = mutflags | CHUNK_FLAG_FIRST }
+        if end == payload.len() { mutflags = mutflags | CHUNK_FLAG_LAST }
+        let hdr = ChunkHeader {
+            frame_kind: f.kind(),
+            prio: prio,
+            chunk_flags: mutflags,
+            lane: lane,
+            stream_id: stream_id,
+            chunk_len: (end - off).to_u32(),
+        }
+        let hb = match hdr.to_bytes() {
+            .Ok(b) => b,
+            .Err(msg) => fail DcErr { msg: msg },
+        }
+        out.push_bytes(hb.view_of())
+        out.push_bytes(payload[off..end])
+        off = end
+    }
+    out
+}
+
+priv fn dc_encode_bku2_inner(
+    payload: [u8],
+    is_unix: bool,
+    ext_list_bytes: [u8],
+    session_list_json: Option<std.json.Value>,
+) -> Vec<u8> fails { DcErr } {
+    let r = dc_new_reader(payload)
+    let sub = r.u32()?
+    let stream_id = r.u32()?
+    if sub == 0u32 {
+        let client_caps = r.u32()?
+        let server_caps = if is_unix { ALL_LOCAL_CAPS } else { ALL_REMOTE_CAPS }
+        let hello = Hello {
+            proto: PROTO_VERSION,
+            schema_hash: bku2_schema_hash(),
+            caps: client_caps & server_caps,
+            inline_limit: DEFAULT_INLINE_LIMIT,
+            credit_bytes: DEFAULT_CREDIT_BYTES,
+            auth_cap: Vec.new<u8>(),
+        }
+        return dc_wire_chunks(Bku2Frame.Hello { hello: hello }, stream_id, .None)?
+    }
+    if sub == 1u32 {
+        let seq = r.u64()?
+        let trace_id = r.u64()?
+        let rev = r.u64()?
+        let status = r.u8()?
+        let code = r.lp_str()?
+        let msg = r.lp_str()?
+        let has_val = r.u8()? != 0u8
+        let val = r.lp()?
+        let reply: Reply = if status == 0u8 {
+            Reply.ok(seq, trace_id, rev, if has_val { .Some(val) } else { .None })
+        } else if status == 1u8 {
+            Reply.err(seq, trace_id, rev, code, msg)
+        } else if status == 2u8 {
+            Reply.cancelled(seq, trace_id, rev)
+        } else if status == 3u8 {
+            Reply.superseded(seq, trace_id, rev)
+        } else {
+            Reply { seq: seq, trace_id: trace_id, rev: rev, status: .Err, error: .Some((code, msg)), value: .None }
+        }
+        return dc_wire_chunks(Bku2Frame.Reply { reply: reply }, stream_id, .None)?
+    }
+    if sub == 2u32 {
+        let req_id = r.u64()?
+        let hraw = r.take(32u64)?
+        let hash = dc_arr32(hraw)?
+        let offset = r.u64()?
+        let total_len = r.u64()?
+        let present = r.u8()? != 0u8
+        let bytes = r.lp()?
+        let payload_kind: BlobPayload = if present {
+            .Inline { data: bytes }
+        } else {
+            .Missing
+        }
+        let bd = BlobData {
+            req_id: req_id,
+            hash: hash,
+            offset: offset,
+            total_len: total_len,
+            encoding: ENCODING_RAW,
+            payload: payload_kind,
+        }
+        return dc_wire_chunks(Bku2Frame.BlobData { data: bd }, stream_id, .None)?
+    }
+    if sub == 3u32 {
+        let kind_u8 = r.u8()?
+        let prio = r.u8()?
+        let body = r.lp()?
+        let kind = match FrameKind.from_u8(kind_u8) {
+            .Some(k) => k,
+            .None => fail DcErr { msg: "unknown BKU2 frame_kind ${kind_u8}" },
+        }
+        let frame = match Bku2Frame.decode_payload(kind, body) {
+            .Ok(f) => f,
+            .Err(msg) => fail DcErr { msg: msg },
+        }
+        return dc_wire_chunks(frame, stream_id, .Some(prio))?
+    }
+    if sub == 4u32 {
+        return dc_copy(ext_list_bytes)
+    }
+    if sub == 5u32 {
+        let _root = r.lp_str()?
+        let val = match session_list_json {
+            .Some(v) => v,
+            .None => fail DcErr { msg: "session list unavailable" },
+        }
+        let resp = match from_header(val) {
+            .Ok(x) => x,
+            .Err(e) => fail DcErr { msg: e.message.clone() },
+        }
+        return match Response.encode_body(resp) {
+            .Ok(b) => b,
+            .Err(e) => fail DcErr { msg: e.message.clone() },
+        }
+    }
+    fail DcErr { msg: "unknown PROTO_BKU2_ENCODE_FRAME sub ${sub}" }
+}
+
+pub fn proto_bku2_encode_frame(
+    payload: [u8],
+    is_unix: bool,
+    ext_list_bytes: [u8],
+    session_list_json: Option<std.json.Value>,
+) -> Result<Vec<u8>, str> {
+    try {
+        .Ok(dc_encode_bku2_inner(payload, is_unix, ext_list_bytes, session_list_json)?)
+    } catch {
+        DcErr { msg } => .Err(msg),
+    }
+}
+
+priv fn dc_session_rpc_inner(payload: [u8], session_list_json: Option<std.json.Value>) -> Vec<u8> fails { DcErr } {
+    let r = dc_new_reader(payload)
+    let sub = r.u32()?
+    if sub == 0u32 {
+        let id = r.u32()?
+        let _root = r.lp_str()?
+        let val = match session_list_json {
+            .Some(v) => v,
+            .None => fail DcErr { msg: "session list unavailable" },
+        }
+        return match dc_header_frame_value(id, val) {
+            .Ok(f) => f,
+            .Err(msg) => fail DcErr { msg: msg },
+        }
+    }
+    if sub == 1u32 {
+        let id = r.u32()?
+        let _ext = r.lp_str()?
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let o = std.json.object()
+        o.push("extensions", std.json.Value.List { items: items })
+        return match dc_header_frame_value(id, o.finish()) {
+            .Ok(f) => f,
+            .Err(msg) => fail DcErr { msg: msg },
+        }
+    }
+    fail DcErr { msg: "unknown PROTO_BKU1_SESSION_RPC sub ${sub}" }
+}
+
+pub fn proto_bku1_session_rpc(payload: [u8], session_list_json: Option<std.json.Value>) -> Result<Vec<u8>, str> {
+    try {
+        .Ok(dc_session_rpc_inner(payload, session_list_json)?)
+    } catch {
+        DcErr { msg } => .Err(msg),
+    }
+}
+
+priv fn bku2_schema_hash() -> [u8; 32] {
+    let raw = std.bytes.of_str(SCHEMA_HASH_STR)
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = raw[i]
+        i = i + 1u64
+    }
+    out
+}

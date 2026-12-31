@@ -10,7 +10,7 @@
 //!   a mutating command one door rejects fails with the same code when the socket runs it.
 //! - **M-FD-2** the CLI exit status and the JSON error code on stderr, and MCP isError plus the
 //!   tool error's code, agree with the socket's error code, following the documented mapping
-//!   (ba_mcp::result::exit_code: 2 usage, 3 not found, 5 state, 1 other failures; a success
+//!   (the MCP result mapping: 2 usage, 3 not found, 5 state, 1 other failures; a success
 //!   whose result says ok: false, scene.validate with errors, exits 6; an unknown command is an
 //!   unknown MCP tool, JSON-RPC -32602).
 //! - **M-FD-3** after a mutating command through the CLI or MCP, the scene (a bpy probe through
@@ -1422,7 +1422,7 @@ impl App {
             )
         })?;
         let expected = if out.get("ok") == Some(&Value::Bool(false)) {
-            ba_protocol::error::EXIT_CHECK_FAILED
+            ba_core::engine_abi::EXIT_CHECK_FAILED
         } else {
             0
         };
@@ -1481,9 +1481,9 @@ impl App {
                         got.unwrap_or_else(|| "<none>".into()),
                     ));
                 }
-                let mut expected = serde_json::from_value::<ba_protocol::ErrorCode>(json!(code))
-                    .map(ba_protocol::ErrorCode::exit_code)
-                    .unwrap_or(ba_protocol::error::EXIT_FAILURE);
+                let mut expected = serde_json::from_value::<ba_core::engine_abi::ErrorCode>(json!(code))
+                    .map(ba_core::engine_abi::ErrorCode::exit_code)
+                    .unwrap_or(ba_core::engine_abi::EXIT_FAILURE);
                 if self.plant.as_deref() == Some("fd-exit") {
                     expected = if expected == 2 { 1 } else { 2 };
                 }

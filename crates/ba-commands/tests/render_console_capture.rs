@@ -104,7 +104,7 @@ fn capture_reads_c_stdio_and_restores_the_console() {
     );
     // The capture file is gone from the scratch dir.
     let prefix = format!("render-console-{}-", std::process::id());
-    let left: Vec<_> = std::fs::read_dir(ba_protocol::scratch_dir())
+    let left: Vec<_> = std::fs::read_dir(ba_core::engine_abi::scratch_dir())
         .into_iter()
         .flatten()
         .flatten()

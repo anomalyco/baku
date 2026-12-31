@@ -281,7 +281,7 @@ fn expand_home_with(raw: str, home: str) -> str {
 
 fn make_absolute(raw: str, home: str, cwd: str) -> str {
     let expanded = expand_home_with(raw, home)
-    if expanded.starts_with("/") || cwd.is_empty() {
+    if ba_protocol.is_absolute_path(expanded.clone()) || cwd.is_empty() {
         return expanded
     }
     std.path.join(cwd, expanded)
@@ -898,9 +898,9 @@ pub fn parse_args_with_env(
 
     let invocation: Invocation = if cmd == "commands" {
         .Commands(rest)
-    } else if cmd == "guide" || cmd == "help" {
+    } else if cmd == "guide" && rest.is_empty() {
         .Guide(rest)
-    } else if cmd == "describe" {
+    } else if cmd == "guide" || cmd == "help" || cmd == "describe" {
         .Describe(rest)
     } else if cmd == "update" {
         .Update(rest)

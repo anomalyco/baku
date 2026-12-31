@@ -2780,7 +2780,7 @@ mod tests {
             assert_eq!(error.code, BA_ERR_DRIVER_UNSAFE, "{expression}: {error:?}");
             assert_eq!(
                 error.protocol_code(),
-                ba_protocol::ErrorCode::DriverUnsafe,
+                crate::engine_abi::ErrorCode::DriverUnsafe,
                 "{expression}"
             );
         }

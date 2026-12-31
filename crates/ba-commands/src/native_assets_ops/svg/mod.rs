@@ -12,7 +12,7 @@ mod parser;
 mod util;
 
 use ba_core::dom::{Handle, Kind, NativeEngine};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use glam::{DMat3, DVec2};
 use serde_json::json;
 use std::collections::HashMap;

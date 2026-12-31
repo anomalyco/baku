@@ -1,0 +1,1022 @@
+namespace ba_spec
+
+// JSON Schema subset validator, lenient coercion and structured fixes
+// (crates/ba-spec/src/validator.rs).
+
+pub struct Invalid {
+    pub message: str,
+    pub hint: str,
+    pub details: std.json.Value,
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+pub fn validate_params(params: std.json.Value, schema: std.json.Value) -> Vec<str> {
+    let errs = Vec.new<str>()
+    if !params.is_object() {
+        errs.push("params must be a JSON object")
+        return errs
+    }
+    let sorted = spec_j_sort_keys(params.clone())
+    validate_value(sorted, schema, "params", mut errs)
+    errs
+}
+
+pub fn coerce_params(mut params: std.json.Value, schema: std.json.Value) {
+    let next = validate_coerce_value(params.clone(), schema)
+    params = spec_j_sort_keys(move next)
+}
+
+pub fn edit_distance(a: str, b: str) -> u64 {
+    let cap = std.text.char_count(a) + std.text.char_count(b)
+    std.text.damerau_levenshtein(a, b, cap) ?? 0u64
+}
+
+pub fn accepted_params(schema: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    if !schema.is_object() {
+        return out
+    }
+    let looks_schema = spec_j_has(schema, "properties")
+        || spec_j_has(schema, "type")
+        || spec_j_has(schema, "additionalProperties")
+        || spec_j_has(schema, "required")
+    let props: std.json.Value = if looks_schema {
+        match spec_j_get(schema, "properties") {
+            .Some(p) => p,
+            .None => return out,
+        }
+    } else {
+        schema
+    }
+    if !props.is_object() {
+        return out
+    }
+    let keys = spec_j_keys_sorted(props)
+    for i in 0..keys.len() {
+        out.push(keys[i].clone())
+    }
+    out
+}
+
+priv fn validate_accepted_from_props(properties: Option<std.json.Value>) -> Vec<str> {
+    let out = Vec.new<str>()
+    match properties {
+        .Some(props) => {
+            if props.is_object() {
+                let keys = spec_j_keys_sorted(props)
+                for i in 0..keys.len() {
+                    out.push(keys[i].clone())
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+pub fn similar_params(
+    key: str,
+    properties: std.json.Value,
+    supplied: Option<std.json.Value>,
+) -> Vec<str> {
+    let props: Option<std.json.Value> = if properties.is_object() { .Some(properties.clone()) } else { .None }
+    let supplied_keys: Option<Vec<str>> = match supplied {
+        .Some(v) => {
+            if v.is_object() {
+                .Some(spec_j_keys(v))
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    validate_similar(key, props, supplied_keys)
+}
+
+pub fn fix_for(cmd: str, params: std.json.Value, schema: std.json.Value) -> Option<std.json.Value> {
+    if !params.is_object() {
+        return .None
+    }
+    let original = spec_j_keys_sorted(params)
+    let sorted_params = spec_j_sort_keys(params.clone())
+    let properties: Option<std.json.Value> = match spec_j_get(schema, "properties") {
+        .Some(p) => {
+            if p.is_object() { .Some(p) } else { .None }
+        }
+        .None => .None,
+    }
+    let unknown = Vec.new<str>()
+    match properties {
+        .Some(props) => {
+            for i in 0..original.len() {
+                if !spec_j_has(props, original[i].clone()) {
+                    unknown.push(original[i].clone())
+                }
+            }
+        }
+        .None => {
+            for i in 0..original.len() {
+                unknown.push(original[i].clone())
+            }
+        }
+    }
+    let closed = match spec_j_get(schema, "additionalProperties") {
+        .Some(v) => v.is_bool() && v.as_bool() == .Some(false),
+        .None => false,
+    }
+    if closed && unknown.len() > 0u64 {
+        let corrected = std.OrderedMap.new<str, std.json.Value>()
+        for i in 0..original.len() {
+            let k = original[i].clone()
+            let v = spec_j_get(sorted_params, k.clone()) ?? std.json.Value.Null
+            corrected.insert(k, v)
+        }
+        for ui in 0..unknown.len() {
+            let key = unknown[ui].clone()
+            let value = corrected.remove(key.clone()) ?? std.json.Value.Null
+            let owner = validate_nested_owner(properties, key.clone())
+            if owner is .Some(_) {
+                let oname = owner ?? ""
+                let existing = corrected.get_cloned(oname.clone())
+                match existing {
+                    .Some(obj) => {
+                        if !obj.is_object() {
+                            return .None
+                        }
+                        let updated = validate_obj_insert(obj, key.clone(), value)
+                        corrected.insert(oname, updated)
+                    }
+                    .None => {
+                        let empty = spec_j_empty_object()
+                        let updated = validate_obj_insert(empty, key.clone(), value)
+                        corrected.insert(oname, updated)
+                    }
+                }
+                continue
+            }
+            let similar = validate_similar(key.clone(), properties, .Some(original.clone()))
+            let moved = false
+            if similar.len() > 0u64 {
+                let name = similar[0].clone()
+                if !corrected.contains(name.clone()) {
+                    corrected.insert(name, value)
+                    moved = true
+                }
+            }
+            if !moved {
+                return .Some(validate_accepted_fix("params.${key}", properties))
+            }
+        }
+        let val = validate_map_to_value(corrected)
+        let sorted = spec_j_sort_keys(move val)
+        if validate_params(sorted.clone(), schema).is_empty() {
+            let o = std.json.object()
+            o.push("cmd", .Str { value: cmd.clone() })
+            o.push("params", sorted)
+            return .Some(o.finish())
+        }
+        return .None
+    }
+    for i in 0..original.len() {
+        let key = original[i].clone()
+        let value = spec_j_get(sorted_params, key.clone()) ?? std.json.Value.Null
+        let prop_opt: Option<std.json.Value> = match properties {
+            .Some(props) => spec_j_get(props, key.clone()),
+            .None => .None,
+        }
+        if prop_opt is .Some(_) {
+            let prop = prop_opt ?? std.json.Value.Null
+            let enum_opt = spec_j_get(prop, "enum")
+            if enum_opt is .Some(_) {
+                let ev = enum_opt ?? std.json.Value.Null
+                if ev.is_array() {
+                    let found = false
+                    for j in 0..ev.len() {
+                        let cand = ev.at_view(j) ?? std.json.Value.Null
+                        if spec_j_eq(cand, value) {
+                            found = true
+                            break
+                        }
+                    }
+                    if !found {
+                        let o = std.json.object()
+                        o.push("accepted", ev)
+                        o.push("param", .Str { value: "params.${key}" })
+                        return .Some(o.finish())
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn check(cmd: str, params: std.json.Value, schema: std.json.Value) -> Result<(), Invalid> {
+    let errs = validate_params(params, schema)
+    if errs.len() == 0u64 {
+        return .Ok(())
+    }
+    let fix_opt = fix_for(cmd, params, schema)
+    let view_error = (cmd == "render.frame" || cmd == "render.contact_sheet")
+        && validate_any_prefix(errs, "params.view")
+    let hint = ""
+    if fix_opt is .None {
+        if view_error {
+            hint = "Each view needs a 16-number matrix_world or view_matrix, or distinct location and target arrays of three finite numbers; use a nonzero up vector, lens >= 1 mm and 0.000001 <= clip_start < clip_end."
+        } else {
+            hint = "Run `ba describe ${cmd}` to inspect required fields and types."
+        }
+    } else if fix_opt is .Some(_) {
+        let fix = fix_opt.clone() ?? std.json.Value.Null
+        if spec_j_has(fix, "accepted") {
+            let accepted_vals = spec_j_get(fix, "accepted") ?? std.json.Value.Null
+            let accepted = Vec.new<str>()
+            if accepted_vals.is_array() {
+                for i in 0..accepted_vals.len() {
+                    let item = accepted_vals.at_view(i) ?? std.json.Value.Null
+                    if item.as_str() is .Some(s) {
+                        accepted.push(s)
+                    } else {
+                        accepted.push(item.encode())
+                    }
+                }
+            }
+            let param = spec_j_str(fix, "param") ?? "the value"
+            let bare = spec_trim_start_matches(param, "params.")
+            let declared = match spec_j_get(schema, "properties") {
+                .Some(props) => spec_j_has(props, bare),
+                .None => false,
+            }
+            if declared {
+                hint = "${param} is not accepted; use one of: ${validate_join(accepted, ", ")}. Run `ba describe ${cmd}` for types and defaults."
+            } else if accepted.len() == 0u64 {
+                hint = "${param} is not accepted; '${cmd}' takes no parameters."
+            } else {
+                hint = "${param} is not a parameter of '${cmd}'; its parameters: ${validate_join(accepted, ", ")}. Run `ba describe ${cmd}` for types and defaults."
+            }
+        } else {
+            hint = "Retry with details.fix.params (the same call with the names corrected). Run `ba describe ${cmd}` for types and defaults."
+        }
+    }
+    let err_items = Vec.with_capacity<std.json.Value>(errs.len())
+    for i in 0..errs.len() {
+        err_items.push(.Str { value: errs[i].clone() })
+    }
+    let o = std.json.object()
+    o.push("command", .Str { value: cmd.clone() })
+    o.push("errors", spec_j_list(move err_items))
+    if fix_opt is .Some(_) {
+        let fv = fix_opt ?? std.json.Value.Null
+        o.push("fix", fv)
+    }
+    .Err(Invalid {
+        message: "Invalid parameters for '${cmd}': ${validate_join(errs, "; ")}",
+        hint,
+        details: o.finish(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Coercion
+// ---------------------------------------------------------------------------
+
+priv fn validate_coerce_value(move v: std.json.Value, schema: std.json.Value) -> std.json.Value {
+    if !schema.is_object() {
+        return v
+    }
+    let properties: Option<std.json.Value> = match spec_j_get(schema, "properties") {
+        .Some(p) => {
+            if p.is_object() { .Some(p) } else { .None }
+        }
+        .None => .None,
+    }
+    let item_schema: Option<std.json.Value> = match spec_j_get(schema, "items") {
+        .Some(it) => {
+            if it.is_object() { .Some(it) } else { .None }
+        }
+        .None => .None,
+    }
+    match move v {
+        .Str { value } => {
+            let types = Vec.new<str>()
+            let got = true
+            match spec_j_get(schema, "type") {
+                .Some(t) => {
+                    if t.is_str() {
+                        types.push(t.as_str() ?? "")
+                    } else if t.is_array() {
+                        for i in 0..t.len() {
+                            let item = t.at_view(i) ?? std.json.Value.Null
+                            if item.as_str() is .Some(s) {
+                                types.push(s)
+                            }
+                        }
+                    } else {
+                        got = false
+                    }
+                }
+                .None => {
+                    got = false
+                }
+            }
+            if !got {
+                return .Str { value }
+            }
+            if types.contains("string") {
+                return .Str { value }
+            }
+            let text = value.trim().clone()
+            for i in 0..types.len() {
+                let tn = types[i]
+                if tn == "boolean" {
+                    if text == "true" || text == "1" {
+                        return .Bool { value: true }
+                    }
+                    if text == "false" || text == "0" {
+                        return .Bool { value: false }
+                    }
+                } else if tn == "integer" {
+                    let parsed: Option<i64> = try { .Some(std.text.parse_i64(text)?) } catch { _ => .None }
+                    if parsed is .Some(n) {
+                        return std.json.Value.from_i64(n)
+                    }
+                } else if tn == "number" {
+                    let parsed: Option<f64> = try { .Some(std.num.parse_f64(text)?) } catch { _ => .None }
+                    if parsed is .Some(n) {
+                        if std.f64.is_finite(n) {
+                            return std.json.Value.from_f64(n)
+                        }
+                    }
+                }
+            }
+            .Str { value }
+        }
+        .Object { keys, values } => {
+            match properties {
+                .Some(props) => {
+                    for i in 0..keys.len() {
+                        let k = keys[i].clone()
+                        let cs_opt = spec_j_get(props, k)
+                        if cs_opt is .Some(_) {
+                            let cs = cs_opt ?? std.json.Value.Null
+                            let child = values[i].clone()
+                            let nv = validate_coerce_value(move child, cs)
+                            std.buf.set(mut values, i, move nv)
+                        }
+                    }
+                }
+                .None => {}
+            }
+            .Object { keys, values }
+        }
+        .List { items } => {
+            match item_schema {
+                .Some(isch) => {
+                    for i in 0..items.len() {
+                        let child = items[i].clone()
+                        let nv = validate_coerce_value(move child, isch)
+                        std.buf.set(mut items, i, move nv)
+                    }
+                }
+                .None => {}
+            }
+            .List { items }
+        }
+        other => other,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+priv fn validate_any_prefix(errs: Vec<str>, prefix: str) -> bool {
+    for i in 0..errs.len() {
+        if errs[i].starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_join(items: Vec<str>, sep: str) -> str {
+    let out = std.text.with_capacity(64u64)
+    for i in 0..items.len() {
+        if i > 0u64 {
+            out.push(sep)
+        }
+        out.push(items[i])
+    }
+    out
+}
+
+priv fn validate_clean(value: std.json.Value, schema: std.json.Value, path: str) -> bool {
+    let e = Vec.new<str>()
+    validate_value(value, schema, path, mut e)
+    e.len() == 0u64
+}
+
+priv fn validate_value(
+    value: std.json.Value,
+    schema: std.json.Value,
+    path: str,
+    mut errs: Vec<str>,
+) {
+    if !schema.is_object() {
+        return
+    }
+    if spec_j_get(schema, "anyOf") is .Some(_) {
+        let branches = spec_j_get(schema, "anyOf") ?? std.json.Value.Null
+        if branches.is_array() {
+            let matched = false
+            for i in 0..branches.len() {
+                let br = branches.at_view(i) ?? std.json.Value.Null
+                if validate_clean(value, br, path) {
+                    matched = true
+                    break
+                }
+            }
+            if !matched {
+                errs.push("${path}: value does not match any allowed schema variant")
+            }
+        }
+    }
+    if spec_j_get(schema, "oneOf") is .Some(_) {
+        let branches = spec_j_get(schema, "oneOf") ?? std.json.Value.Null
+        if branches.is_array() {
+            let matches = 0u64
+            for i in 0..branches.len() {
+                let br = branches.at_view(i) ?? std.json.Value.Null
+                if validate_clean(value, br, path) {
+                    matches += 1u64
+                }
+            }
+            if matches != 1u64 {
+                errs.push("${path}: value must match exactly one schema variant (matched ${matches})")
+            }
+        }
+    }
+    if spec_j_get(schema, "allOf") is .Some(_) {
+        let branches = spec_j_get(schema, "allOf") ?? std.json.Value.Null
+        if branches.is_array() {
+            for i in 0..branches.len() {
+                let br = branches.at_view(i) ?? std.json.Value.Null
+                validate_value(value, br, path, mut errs)
+            }
+        }
+    }
+    if spec_j_get(schema, "type") is .Some(_) {
+        let expected = spec_j_get(schema, "type") ?? std.json.Value.Null
+        if !validate_matches_type(value, expected) {
+            let ex = validate_compact(validate_example_value(schema))
+            errs.push("${path}: expected type ${validate_describe_expected_type(expected)}, got ${validate_value_type_name(value)}: send ${ex}")
+            return
+        }
+    }
+    if spec_j_get(schema, "enum") is .Some(_) {
+        let ev = spec_j_get(schema, "enum") ?? std.json.Value.Null
+        if ev.is_array() {
+            let found = false
+            for i in 0..ev.len() {
+                let cand = ev.at_view(i) ?? std.json.Value.Null
+                if spec_j_eq(cand, value) {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                let allowed = Vec.new<str>()
+                for i in 0..ev.len() {
+                    let cand = ev.at_view(i) ?? std.json.Value.Null
+                    allowed.push(validate_compact(cand))
+                }
+                errs.push("${path}: value ${validate_compact(value)} must be one of [${validate_join(allowed, ", ")}]")
+                return
+            }
+        }
+    }
+    if spec_j_has(schema, "const") {
+        let expected = spec_j_get(schema, "const") ?? std.json.Value.Null
+        if !spec_j_eq(value, expected) {
+            errs.push("${path}: value must be ${validate_compact(expected)}")
+            return
+        }
+    }
+    if value.as_f64() is .Some(_) {
+        let number = value.as_f64() ?? 0.0
+        validate_number_bounds(number, schema, path, mut errs)
+    }
+    if value.as_str() is .Some(_) {
+        let text = value.as_str() ?? ""
+        let length = std.text.char_count(text)
+        if spec_j_u64(schema, "minLength") is .Some(_) {
+            let min = spec_j_u64(schema, "minLength") ?? 0u64
+            if length < min {
+                errs.push("${path}: string length ${length} < minLength ${min}")
+            }
+        }
+        if spec_j_u64(schema, "maxLength") is .Some(_) {
+            let max = spec_j_u64(schema, "maxLength") ?? 0u64
+            if length > max {
+                errs.push("${path}: string length ${length} > maxLength ${max}")
+            }
+        }
+        if spec_j_str(schema, "pattern") is .Some(_) {
+            let pattern = spec_j_str(schema, "pattern") ?? ""
+            match validate_pattern_state(pattern, text) {
+                .Some(true) => {}
+                .Some(false) => {
+                    errs.push("${path}: string does not match pattern ${pattern}")
+                }
+                .None => {
+                    errs.push("${path}: schema pattern ${pattern} is not a valid regex")
+                }
+            }
+        }
+    }
+    match value {
+        .List { items } => {
+            validate_array_bounds(items, schema, path, mut errs)
+            match spec_j_get(schema, "items") {
+                .Some(.List { items: tups }) => {
+                    let n = std.num.min(items.len(), tups.len())
+                    for i in 0..n {
+                        let item = items[i].clone()
+                        let ts = tups[i].clone()
+                        validate_value(item, ts, "${path}[${i}]", mut errs)
+                    }
+                }
+                .Some(item_schema) => {
+                    if item_schema.is_object() || item_schema.is_bool() {
+                        for i in 0..items.len() {
+                            let item = items[i].clone()
+                            validate_value(item, item_schema, "${path}[${i}]", mut errs)
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        _ => {}
+    }
+    match value {
+        .Object { keys, values } => {
+            validate_object_bounds(keys.len(), schema, path, mut errs)
+            let properties: Option<std.json.Value> = match spec_j_get(schema, "properties") {
+                .Some(p) => {
+                    if p.is_object() { .Some(p) } else { .None }
+                }
+                .None => .None,
+            }
+            if spec_j_get(schema, "required") is .Some(_) {
+                let req = spec_j_get(schema, "required") ?? std.json.Value.Null
+                if req.is_array() {
+                    for ri in 0..req.len() {
+                        let item = req.at_view(ri) ?? std.json.Value.Null
+                        if item.as_str() is .Some(rk) {
+                            let key = rk
+                            let present = false
+                            for ki in 0..keys.len() {
+                                if keys[ki] == key {
+                                    present = true
+                                    break
+                                }
+                            }
+                            if !present {
+                                errs.push("${path}.${key}: missing required parameter")
+                            }
+                        }
+                    }
+                }
+            }
+            let additional: Option<std.json.Value> = spec_j_get(schema, "additionalProperties")
+            let supplied = Vec.with_capacity<str>(keys.len())
+            for ki in 0..keys.len() {
+                supplied.push(keys[ki].clone())
+            }
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                let child_path = "${path}.${key}"
+                let prop_opt: Option<std.json.Value> = match properties {
+                    .Some(props) => spec_j_get(props, key.clone()),
+                    .None => .None,
+                }
+                if prop_opt is .Some(_) {
+                    let cs = prop_opt ?? std.json.Value.Null
+                    let child = values[i].clone()
+                    validate_value(child, cs, child_path, mut errs)
+                } else {
+                    match additional {
+                        .Some(av) => {
+                            if av.is_bool() {
+                                if av.as_bool() == .Some(false) {
+                                    let owner = validate_nested_owner(properties, key.clone())
+                                    if owner is .Some(_) {
+                                        let oname = owner ?? ""
+                                        if path == "params" {
+                                            errs.push("${child_path}: unexpected parameter (${key} is not a top-level parameter; pass it inside ${oname}: {\"${key}\": ...})")
+                                        } else {
+                                            errs.push("${child_path}: unexpected parameter (pass it inside ${path}.${oname}: {\"${key}\": ...})")
+                                        }
+                                    } else {
+                                        let similar = validate_similar(key.clone(), properties, .Some(supplied.clone()))
+                                        if similar.len() == 0u64 {
+                                            errs.push("${child_path}: unexpected parameter")
+                                        } else {
+                                            errs.push("${child_path}: unexpected parameter (did you mean ${validate_join(similar, " or ")}?)")
+                                        }
+                                    }
+                                }
+                            } else if av.is_object() {
+                                let child = values[i].clone()
+                                validate_value(child, av, child_path, mut errs)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn validate_number_bounds(
+    number: f64,
+    schema: std.json.Value,
+    path: str,
+    mut errs: Vec<str>,
+) {
+    let ns = spec_fmt_f64(number)
+    if spec_j_f64(schema, "minimum") is .Some(_) {
+        let min = spec_j_f64(schema, "minimum") ?? 0.0
+        if number < min {
+            errs.push("${path}: ${ns} < minimum ${spec_fmt_f64(min)}")
+        }
+    }
+    if spec_j_f64(schema, "maximum") is .Some(_) {
+        let max = spec_j_f64(schema, "maximum") ?? 0.0
+        if number > max {
+            errs.push("${path}: ${ns} > maximum ${spec_fmt_f64(max)}")
+        }
+    }
+    if spec_j_f64(schema, "exclusiveMinimum") is .Some(_) {
+        let min = spec_j_f64(schema, "exclusiveMinimum") ?? 0.0
+        if number <= min {
+            errs.push("${path}: ${ns} <= exclusiveMinimum ${spec_fmt_f64(min)}")
+        }
+    }
+    if spec_j_f64(schema, "exclusiveMaximum") is .Some(_) {
+        let max = spec_j_f64(schema, "exclusiveMaximum") ?? 0.0
+        if number >= max {
+            errs.push("${path}: ${ns} >= exclusiveMaximum ${spec_fmt_f64(max)}")
+        }
+    }
+}
+
+priv fn validate_pattern_state(pattern: str, text: str) -> Option<bool> {
+    let compiled: Option<regex.Matcher> = try {
+        let m = regex.Matcher.compile(pattern, regex.CompileOptions {})?
+        .Some(m)
+    } catch { regex.Refused { .. } => .None }
+    match compiled {
+        .Some(m) => .Some(regex.is_match(m, text)),
+        .None => .None,
+    }
+}
+
+priv fn validate_array_bounds(
+    items: buf<std.json.Value>,
+    schema: std.json.Value,
+    path: str,
+    mut errs: Vec<str>,
+) {
+    let length = items.len()
+    if spec_j_u64(schema, "minItems") is .Some(_) {
+        let min = spec_j_u64(schema, "minItems") ?? 0u64
+        if length < min {
+            errs.push("${path}: array length ${length} < minItems ${min}")
+        }
+    }
+    if spec_j_u64(schema, "maxItems") is .Some(_) {
+        let max = spec_j_u64(schema, "maxItems") ?? 0u64
+        if length > max {
+            errs.push("${path}: array length ${length} > maxItems ${max}")
+        }
+    }
+    let unique = spec_j_bool(schema, "uniqueItems") == .Some(true)
+    if unique {
+        for i in 0..length {
+            let dup = false
+            for j in 0..i {
+                if spec_j_eq(items[j].clone(), items[i].clone()) {
+                    dup = true
+                    break
+                }
+            }
+            if dup {
+                errs.push("${path}[${i}]: duplicate item (uniqueItems)")
+            }
+        }
+    }
+}
+
+priv fn validate_object_bounds(
+    length: u64,
+    schema: std.json.Value,
+    path: str,
+    mut errs: Vec<str>,
+) {
+    if spec_j_u64(schema, "minProperties") is .Some(_) {
+        let min = spec_j_u64(schema, "minProperties") ?? 0u64
+        if length < min {
+            errs.push("${path}: object has ${length} properties < minProperties ${min}")
+        }
+    }
+    if spec_j_u64(schema, "maxProperties") is .Some(_) {
+        let max = spec_j_u64(schema, "maxProperties") ?? 0u64
+        if length > max {
+            errs.push("${path}: object has ${length} properties > maxProperties ${max}")
+        }
+    }
+}
+
+priv fn validate_matches_type(value: std.json.Value, expected: std.json.Value) -> bool {
+    if expected.is_str() {
+        return validate_matches_single_type(value, expected.as_str() ?? "")
+    }
+    if expected.is_array() {
+        for i in 0..expected.len() {
+            let item = expected.at_view(i) ?? std.json.Value.Null
+            if item.as_str() is .Some(name) {
+                if validate_matches_single_type(value, name) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    true
+}
+
+priv fn validate_matches_single_type(value: std.json.Value, name: str) -> bool {
+    if name == "null" { return value.is_null() }
+    if name == "boolean" { return value.is_bool() }
+    if name == "integer" {
+        if !value.is_number() { return false }
+        if value.as_i64() is .Some(_) || value.as_u64() is .Some(_) { return true }
+        let f = value.as_f64()
+        if f is .Some(v) {
+            return std.f64.is_finite(v) && std.f64.fract(v) == 0.0
+        }
+        return false
+    }
+    if name == "number" { return value.is_number() }
+    if name == "string" { return value.is_str() }
+    if name == "array" { return value.is_array() }
+    if name == "object" { return value.is_object() }
+    true
+}
+
+priv fn validate_describe_expected_type(expected: std.json.Value) -> str {
+    if expected.is_str() {
+        return expected.as_str() ?? ""
+    }
+    validate_compact(expected)
+}
+
+priv fn validate_value_type_name(value: std.json.Value) -> str {
+    if value.is_null() { return "null" }
+    if value.is_bool() { return "boolean" }
+    if value.is_number() {
+        if value.as_i64() is .Some(_) || value.as_u64() is .Some(_) {
+            return "integer"
+        }
+        return "number"
+    }
+    if value.is_str() { return "string" }
+    if value.is_array() { return "array" }
+    if value.is_object() { return "object" }
+    "null"
+}
+
+priv fn validate_example_value(schema: std.json.Value) -> std.json.Value {
+    if spec_j_has(schema, "default") {
+        return spec_j_get(schema, "default") ?? std.json.Value.Null
+    }
+    if spec_j_get(schema, "enum") is .Some(_) {
+        let ev = spec_j_get(schema, "enum") ?? std.json.Value.Null
+        if ev.is_array() && ev.len() > 0u64 {
+            match ev.at_view(0) {
+                .Some(v) => return v.to_owned(),
+                .None => {}
+            }
+        }
+    }
+    let name = if spec_j_get(schema, "type") is .Some(_) {
+        let t = spec_j_get(schema, "type") ?? std.json.Value.Null
+        if t.is_str() {
+            t.as_str() ?? "null"
+        } else if t.is_array() {
+            let found = "null"
+            for i in 0..t.len() {
+                let item = t.at_view(i) ?? std.json.Value.Null
+                if item.as_str() is .Some(sn) {
+                    if sn != "null" {
+                        found = sn
+                        break
+                    }
+                }
+            }
+            found
+        } else {
+            "null"
+        }
+    } else {
+        "null"
+    }
+    let minimum = spec_j_get(schema, "minimum")
+    if name == "boolean" { return .Bool { value: true } }
+    if name == "integer" {
+        if minimum is .Some(_) {
+            let mv = minimum ?? std.json.Value.Null
+            if spec_j_is_int_number(mv) {
+                return mv
+            }
+        }
+        return std.json.Value.from_i64(1i64)
+    }
+    if name == "number" {
+        if minimum is .Some(_) {
+            return minimum ?? std.json.Value.Null
+        }
+        return std.json.Value.from_f64(1.0)
+    }
+    if name == "string" { return .Str { value: "text" } }
+    if name == "array" {
+        let item: std.json.Value = match spec_j_get(schema, "items") {
+            .Some(it) => {
+                if it.is_object() { validate_example_value(it) } else { std.json.Value.Null }
+            }
+            .None => std.json.Value.Null,
+        }
+        let items = Vec.with_capacity<std.json.Value>(1u64)
+        items.push(item)
+        return spec_j_list(move items)
+    }
+    if name == "object" {
+        return spec_j_empty_object()
+    }
+    std.json.Value.Null
+}
+
+priv fn validate_compact(value: std.json.Value) -> str {
+    value.encode()
+}
+
+priv fn validate_nested_owner(
+    properties: Option<std.json.Value>,
+    key: str,
+) -> Option<str> {
+    match properties {
+        .Some(props) => {
+            let names = spec_j_keys_sorted(props)
+            for i in 0..names.len() {
+                let name = names[i].clone()
+                if spec_j_get(props, name.clone()) is .Some(ps) {
+                    if ps.is_object() {
+                        if spec_j_get(ps, "properties") is .Some(nested) {
+                            if nested.is_object() && spec_j_has(nested, key.clone()) {
+                                return .Some(name)
+                            }
+                        }
+                    }
+                }
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+priv fn validate_words(text: str) -> Vec<str> {
+    let all = search_words(text)
+    let out = Vec.new<str>()
+    for i in 0..all.len() {
+        if all[i].len() >= 3u64 {
+            out.push(all[i].clone())
+        }
+    }
+    out
+}
+
+priv fn validate_split_dot(description: str) -> str {
+    match spec_s_find(description, ". ") {
+        .Some(i) => description[0..i].clone(),
+        .None => description.clone(),
+    }
+}
+
+priv fn validate_similar(
+    key: str,
+    properties: Option<std.json.Value>,
+    supplied_keys: Option<Vec<str>>,
+) -> Vec<str> {
+    let props = match properties {
+        .Some(p) => {
+            if p.is_object() { p } else { return Vec.new<str>() }
+        }
+        .None => return Vec.new<str>(),
+    }
+    let pnames = spec_j_keys_sorted(props)
+    let has_supplied = supplied_keys is .Some(_)
+    let supplied = supplied_keys ?? Vec.new<str>()
+    let key_lower = std.text.lower(key)
+    let limit = std.text.char_count(key_lower) / 3u64
+    let key_words = validate_words(key_lower.clone())
+    for rule in 0..3u64 {
+        let found = Vec.new<str>()
+        for pi in 0..pnames.len() {
+            let name = pnames[pi].clone()
+            if has_supplied && supplied.contains(name.clone()) {
+                continue
+            }
+            let schema = spec_j_get(props, name.clone()) ?? std.json.Value.Null
+            let matched = if rule == 0u64 {
+                limit > 0u64 && edit_distance(key_lower.clone(), std.text.lower(name.clone())) <= limit
+            } else if rule == 1u64 {
+                let name_words = validate_words(std.text.lower(name.clone()))
+                name_words.contains(key_lower.clone()) || key_words.contains(std.text.lower(name.clone()))
+            } else {
+                let desc = spec_j_str(schema, "description") ?? ""
+                let first = validate_split_dot(desc)
+                validate_words(first).contains(key_lower.clone())
+            }
+            if matched {
+                found.push(name.clone())
+            }
+        }
+        if found.len() > 0u64 {
+            if found.len() > 3u64 {
+                found.truncate(3u64)
+            }
+            return found
+        }
+    }
+    Vec.new<str>()
+}
+
+// ---------------------------------------------------------------------------
+// Fix helpers
+// ---------------------------------------------------------------------------
+
+priv fn validate_accepted_fix(
+    param: str,
+    properties: Option<std.json.Value>,
+) -> std.json.Value {
+    let accepted = validate_accepted_from_props(properties)
+    let items = Vec.with_capacity<std.json.Value>(accepted.len())
+    for i in 0..accepted.len() {
+        items.push(.Str { value: accepted[i].clone() })
+    }
+    let o = std.json.object()
+    o.push("accepted", spec_j_list(move items))
+    o.push("param", .Str { value: param.clone() })
+    o.finish()
+}
+
+priv fn validate_obj_insert(
+    move obj: std.json.Value,
+    key: str,
+    move value: std.json.Value,
+) -> std.json.Value {
+    match move obj {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    std.buf.set(mut values, i, move value)
+                    return .Object { keys, values }
+                }
+            }
+            std.buf.push(mut keys, key.clone())
+            std.buf.push(mut values, move value)
+            .Object { keys, values }
+        }
+        other => other,
+    }
+}
+
+priv fn validate_map_to_value(m: std.OrderedMap<str, std.json.Value>) -> std.json.Value {
+    let ks = m.keys()
+    ks.sort_by { a, b => spec_str_cmp(a, b) }
+    let o = std.json.object()
+    for i in 0..ks.len() {
+        let k = ks[i].clone()
+        let v = m.get_cloned(k.clone()) ?? std.json.Value.Null
+        o.push(k, v)
+    }
+    o.finish()
+}

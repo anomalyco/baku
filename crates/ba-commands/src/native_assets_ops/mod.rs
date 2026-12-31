@@ -34,7 +34,7 @@ mod p0_parity_tests;
 mod tests;
 
 use ba_core::dom::NativeEngine;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 use std::time::Instant;
 

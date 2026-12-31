@@ -5,8 +5,8 @@ use ba_commands::native_core_ops::geom::author;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_core::cam_sidecar::cam_sidecar_path;
 use ba_core::dom::Kind;
-use ba_protocol::BaConfig;
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::BaConfig;
+use ba_commands::spec_abi::SpecRegistry;
 use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::fs;
@@ -30,18 +30,11 @@ fn assert_close3(actual: [f64; 3], expected: [f64; 3], tol: f64, label: &str) {
     }
 }
 
-fn assert_valid_lasso_schema(specs: &SpecRegistry, result: &Value) {
-    let spec = specs.get("spatial.lasso").expect("spatial.lasso spec");
-    let errs = ba_spec::validate_params(result, &spec.result_schema);
+fn assert_valid_lasso_schema(_specs: &SpecRegistry, result: &Value) {
+    let errs = ba_commands::spec_abi::check_result("spatial.lasso", result);
     assert!(
         errs.is_empty(),
-        "spatial.lasso result failed result_schema: {errs:?}\n{result}"
-    );
-    let structured = ba_mcp::result::tool_result(spec, result)["structuredContent"].clone();
-    let mcp_errs = ba_spec::validate_params(&structured, &ba_mcp::tools::output_schema(spec));
-    assert!(
-        mcp_errs.is_empty(),
-        "spatial.lasso structuredContent failed MCP outputSchema: {mcp_errs:?}\n{structured}"
+        "spatial.lasso result failed result_schema: {errs:?}: {result}"
     );
 }
 

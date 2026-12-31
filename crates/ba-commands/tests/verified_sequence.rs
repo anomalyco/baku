@@ -3,8 +3,8 @@ use ba_commands::{
     HandlerRegistry, SessionState,
     handlers::{jobs, render},
 };
-use ba_protocol::{BaConfig, GpuMode};
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::{BaConfig, GpuMode};
+use ba_commands::spec_abi::SpecRegistry;
 use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::{

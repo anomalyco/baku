@@ -431,11 +431,10 @@ for sym in \
     ba_eng_tick \
     ba_eng_checkpoint \
     ba_eng_install_hooks \
+    ba_eng_install_cp_hook \
     ba_eng_cancel_render \
-    ba_eng_proto \
     ba_eng_runtime \
-    ba_eng_render_worker \
-    ba_cli_dispatch
+    ba_eng_render_worker
 do
     if has_exported_sym "$BLOOD_LIB" "$sym"; then
         pass "libba_ffi exports $sym"

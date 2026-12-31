@@ -1,7 +1,7 @@
 //! Off-thread PNG compression pipeline for uncached GPU sequences.
 use super::frame_png_path;
 use ba_core::dom::NativeEngine;
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use std::{
     path::Path,
     sync::mpsc::sync_channel,
@@ -28,7 +28,7 @@ pub(super) fn run<T>(
                     ba_frames::compress_staged(
                         &frame_png_path(stage, frame),
                         size,
-                        ba_protocol::platform::replace_file,
+                        ba_core::engine_abi::platform::replace_file,
                     )
                     .map_err(|e| {
                         cancel();
@@ -123,7 +123,7 @@ mod tests {
         });
         assert_eq!(
             result.unwrap_err().code,
-            ba_protocol::ErrorCode::JobCancelled
+            ba_core::engine_abi::ErrorCode::JobCancelled
         );
         assert!(stopped.load(Ordering::SeqCst));
     }

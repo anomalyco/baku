@@ -7,8 +7,8 @@ use ba_core::{
     dom::{Kind, NativeEngine, ResetSpec},
     scene as core_scene,
 };
-use ba_protocol::{BaConfig, GpuMode};
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::{BaConfig, GpuMode};
+use ba_commands::spec_abi::SpecRegistry;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},

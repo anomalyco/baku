@@ -4,8 +4,8 @@
 
 use ba_commands::{HandlerRegistry, NativeEngine, SessionState};
 use ba_core::dom::Kind;
-use ba_protocol::{BaConfig, GpuMode};
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::{BaConfig, GpuMode};
+use ba_commands::spec_abi::SpecRegistry;
 use serde_json::{Value, json};
 use std::{
     fs,

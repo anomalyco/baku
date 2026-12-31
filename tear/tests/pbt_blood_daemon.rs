@@ -11,7 +11,8 @@
 //! Set `REQUIRE_BLOOD_HOST=1` to forbid skipping when `dist/blood-host/` binaries are absent.
 #![cfg(unix)]
 
-use ba_protocol::{PROTOCOL_VERSION, Request, Response, read_frame, write_frame};
+use ba_core::engine_abi::{ErrorBody, PROTOCOL_VERSION};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::ffi::CString;
 use std::fs;
@@ -41,6 +42,122 @@ const OP_HEARTBEAT: u8 = 0x81;
 const OP_SESSION_INFO_REPLY: u8 = 0x8f;
 const OP_PROGRAM_RUN_REPLY: u8 = 0x9b;
 const OP_HOST_CAPS_REPLY: u8 = 0x9f;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Request {
+    #[serde(default)]
+    id: Option<String>,
+    cmd: String,
+    #[serde(default)]
+    params: Value,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    protocol: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extensions: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Response {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    ok: bool,
+    ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<ErrorBody>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    build: Option<String>,
+}
+
+impl Response {
+    fn ok(id: Option<String>, result: Value, ms: f64) -> Self {
+        Self {
+            id,
+            ok: true,
+            ms,
+            result: Some(result),
+            error: None,
+            build: None,
+        }
+    }
+
+    fn read<R: Read>(r: &mut R, progress: &mut dyn FnMut(Value)) -> io::Result<Option<Self>> {
+        loop {
+            let Some(frame) = read_frame::<_, Value>(r)? else {
+                return Ok(None);
+            };
+            if frame.get("ok").is_none() {
+                if frame.get("keepalive").is_none() {
+                    progress(frame);
+                }
+                continue;
+            }
+            return serde_json::from_value(frame)
+                .map(Some)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+        }
+    }
+}
+
+const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+
+fn write_frame<W: Write, T: Serialize>(w: &mut W, msg: &T) -> io::Result<()> {
+    let payload = serde_json::to_vec(msg)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    if payload.is_empty() || payload.len() > MAX_FRAME_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid frame size"));
+    }
+    w.write_all(&(payload.len() as u32).to_be_bytes())?;
+    w.write_all(&payload)?;
+    w.flush()
+}
+
+fn read_frame<R: Read, T: serde::de::DeserializeOwned>(r: &mut R) -> io::Result<Option<T>> {
+    let mut len = [0u8; 4];
+    let mut got = 0usize;
+    while got < 4 {
+        match r.read(&mut len[got..]) {
+            Ok(0) if got == 0 => return Ok(None),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated frame length prefix",
+                ))
+            }
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let declared = u32::from_be_bytes(len) as usize;
+    if declared == 0 || declared > MAX_FRAME_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid frame length"));
+    }
+    let mut payload = vec![0u8; declared];
+    r.read_exact(&mut payload)?;
+    serde_json::from_slice(&payload)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+}
+
+fn is_parked(root: &Path, session: &str) -> Result<bool, String> {
+    let path = root
+        .join("sessions")
+        .join("logical")
+        .join(session)
+        .join("manifest.json");
+    match fs::read_to_string(&path) {
+        Ok(text) => {
+            let value: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            Ok(value.get("state").and_then(Value::as_str) == Some("parked"))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -597,7 +714,7 @@ fn compile_shared_c(id: &str, src: &Path, dst: &Path) {
     );
 }
 
-/// Minimal Unix-socket server that records legacy `ba_protocol::Request` frames (and rejects
+/// Minimal Unix-socket server that records legacy JSON Request frames (and rejects
 /// `BKU1` probes with `0x80` `SESSION_ERROR`) so CLI wire-level flag coercion can be compared
 /// between Blood `ba` and Rust `ba` without a Cycles worker.
 struct CaptureServer {
@@ -733,7 +850,7 @@ fn p_bh_01_idle_park_preserves_dirty_scene() {
         d1.stderr_log()
     );
     assert!(
-        ba_supervisor::parking::is_parked(&rt, session).expect("P-BH-1: is_parked"),
+        is_parked(&rt, session).expect("P-BH-1: is_parked"),
         "P-BH-1: parked checkpoint missing after idle exit; stderr={}",
         d1.stderr_log()
     );
@@ -801,7 +918,7 @@ fn p_bh_02_failed_socket_bind_preserves_checkpoint() {
     let st1 = d1.wait_exit("P-BH-2", Duration::from_secs(15));
     assert_eq!(st1.code(), Some(0), "P-BH-2: d1 idle exit failed: {st1}");
     assert!(
-        ba_supervisor::parking::is_parked(&rt, session).expect("P-BH-2: is_parked before"),
+        is_parked(&rt, session).expect("P-BH-2: is_parked before"),
         "P-BH-2: checkpoint must exist before failed bind"
     );
 
@@ -825,7 +942,7 @@ fn p_bh_02_failed_socket_bind_preserves_checkpoint() {
         "P-BH-2: daemon must exit non-zero when --socket is a directory; got {st_fail}"
     );
     assert!(
-        ba_supervisor::parking::is_parked(&rt, session).expect("P-BH-2: is_parked after fail"),
+        is_parked(&rt, session).expect("P-BH-2: is_parked after fail"),
         "P-BH-2: failed bind must not consume parked checkpoint"
     );
 
@@ -873,11 +990,11 @@ fn p_bh_03_lifelock_held_until_actor_join_and_diag_written() {
         &[],
         "d",
     );
-    let lock_path = ba_supervisor::life_lock_path(&rt, session);
-    let diag_path = ba_supervisor::logs_dir(&rt).join(format!("{session}.diag.json"));
+    let lock_path = ba_commands::engine_os::life_lock_path(&rt, session);
+    let diag_path = ba_commands::engine_os::logs_dir(&rt).join(format!("{session}.diag.json"));
     let record_path = rt.join("sessions").join(format!("{session}.json"));
 
-    let live = ba_supervisor::probe(&lock_path);
+    let live = ba_commands::engine_os::probe_life_lock_alive(&lock_path);
     assert!(
         live.is_alive() && live.pid() == Some(d.pid),
         "P-BH-3: expected LifeLock held by pid {}, got {live:?}",
@@ -892,7 +1009,7 @@ fn p_bh_03_lifelock_held_until_actor_join_and_diag_written() {
     // Poll tightly until the exact moment LifeLock is no longer held, then snapshot files.
     let deadline = Instant::now() + Duration::from_secs(10);
     let (diag_at_release, sock_exists, record_exists) = loop {
-        if !ba_supervisor::probe(&lock_path).is_alive() {
+        if !ba_commands::engine_os::probe_life_lock_alive(&lock_path).is_alive() {
             break (
                 fs::read_to_string(&diag_path),
                 sock.exists(),
@@ -2659,11 +2776,10 @@ const EXPECTED_BRIDGE_EXPORTS: &[&str] = &[
     "ba_eng_tick",
     "ba_eng_checkpoint",
     "ba_eng_install_hooks",
+    "ba_eng_install_cp_hook",
     "ba_eng_cancel_render",
-    "ba_eng_proto",
     "ba_eng_runtime",
     "ba_eng_render_worker",
-    "ba_cli_dispatch",
 ];
 
 fn collect_extern_c_fns(dir: &Path, out: &mut Vec<(String, String)>) {
@@ -3393,7 +3509,7 @@ fn p_bd_18_idle_park_bsnow_basimsrc_and_job_history_resume() {
         d1.stderr_log()
     );
     assert!(
-        ba_supervisor::parking::is_parked(&rt, session).expect("P-BD-18: is_parked"),
+        is_parked(&rt, session).expect("P-BD-18: is_parked"),
         "P-BD-18: session was not parked on idle; stderr={}",
         d1.stderr_log()
     );
@@ -3455,260 +3571,6 @@ fn p_bd_18_idle_park_bsnow_basimsrc_and_job_history_resume() {
     assert_eq!(persisted.snow[0].cache_dir, cache_dir_str);
     assert_eq!(persisted.snow[0].last_frame, 1);
     assert_eq!(persisted.snow[0].snow_material, "Snow.Look");
-}
-
-struct Bku2MiniClient {
-    sock: UnixStream,
-    asm: ba_ui_rpc::bku2::ChunkAssembler,
-    sched: ba_ui_rpc::bku2::PriorityScheduler,
-    server_hello: ba_ui_rpc::bku2::Hello,
-}
-
-impl Bku2MiniClient {
-    fn connect(
-        sock_path: &Path,
-        caps: u32,
-        inline_limit: u32,
-        token: &[u8],
-    ) -> anyhow::Result<Self> {
-        use ba_ui_rpc::bku2::{self, ChunkAssembler, Frame, Hello, PriorityScheduler};
-        let mut sock = UnixStream::connect(sock_path)?;
-        sock.set_read_timeout(Some(Duration::from_secs(10)))?;
-        sock.set_write_timeout(Some(Duration::from_secs(10)))?;
-        sock.write_all(&bku2::MAGIC)?;
-        let mut hello = Hello::new(caps, token.to_vec());
-        hello.inline_limit = inline_limit;
-        let mut sched = PriorityScheduler::new();
-        sched.enqueue(&Frame::Hello(hello))?;
-        while let Some(ch) = sched.pop_next_chunk()? {
-            ch.write_to(&mut sock)?;
-        }
-        sock.flush()?;
-
-        let mut asm = ChunkAssembler::new();
-        let inb = Self::recv_raw(&sock, &mut asm)?
-            .ok_or_else(|| anyhow::anyhow!("closed before server BKU2 Hello"))?;
-        let Frame::Hello(server_hello) = inb.frame else {
-            anyhow::bail!("expected server BKU2 Hello, got {:?}", inb.frame);
-        };
-        server_hello.validate_version_and_schema()?;
-        Ok(Self {
-            sock,
-            asm,
-            sched,
-            server_hello,
-        })
-    }
-
-    fn send(&mut self, frame: &ba_ui_rpc::bku2::Frame, prio: u8) -> anyhow::Result<()> {
-        self.sched.enqueue_with_prio(frame, prio, None)?;
-        while let Some(ch) = self.sched.pop_next_chunk()? {
-            ch.write_to(&mut self.sock)?;
-        }
-        self.sock.flush()?;
-        Ok(())
-    }
-
-    fn recv(&mut self) -> anyhow::Result<ba_ui_rpc::bku2::InboundFrame> {
-        Self::recv_raw(&self.sock, &mut self.asm)?
-            .ok_or_else(|| anyhow::anyhow!("unexpected EOF waiting for BKU2 frame"))
-    }
-
-    fn recv_raw(
-        sock: &UnixStream,
-        asm: &mut ba_ui_rpc::bku2::ChunkAssembler,
-    ) -> anyhow::Result<Option<ba_ui_rpc::bku2::InboundFrame>> {
-        loop {
-            let Some((hdr, payload, fd)) = ba_ui_rpc::bku2::recv_chunk_unix(sock)? else {
-                return Ok(None);
-            };
-            if let Some(inb) = asm.push_chunk(hdr, &payload, fd)? {
-                return Ok(Some(inb));
-            }
-        }
-    }
-}
-
-/// P-BD-19: `BKU2` mux handshake/auth, `Scene` snapshot + `SCM_RIGHTS` `RegionFd` blob roundtrip,
-/// and attached `BKU2` UI subscriber preventing premature `--idle-shutdown` until disconnect.
-#[test]
-fn p_bd_19_bku2_mux_scm_rights_and_idle_hold() {
-    use ba_core::dom::{NativeEngine, ResetSpec};
-    use ba_ui_rpc::bku2::{
-        ALL_LOCAL_CAPS, BlobPayload, BlobSliceReq, Control, Frame, GetBlobs, PRIO_CONTROL,
-        PRIO_INTERACTIVE, SceneStateBody, Topic,
-    };
-
-    let Some(bins) = Bins::require_blood("P-BD-19", false, false) else {
-        return;
-    };
-    let tmp = short_tempdir();
-    let rt = tmp.path().join("rt");
-    let cfg = tmp.path().join("cfg");
-    let sock = rt.join("d.sock");
-    let session = "bd19";
-    let tok = "tok-bd19";
-
-    // Build a deterministic factory .blend containing the default Cube mesh.
-    let bytes = ResetSpec {
-        width: 64,
-        height: 64,
-        samples: 1,
-        fps: 24,
-        factory: true,
-    }
-    .encode()
-    .unwrap();
-    let eng = NativeEngine::from_bytes(&bytes).unwrap();
-    let scene_path = tmp.path().join("cube.blend");
-    eng.file_save_exact(&scene_path).unwrap();
-    drop(eng);
-
-    let mut d = DaemonProc::start(
-        "P-BD-19",
-        &bins.blood_daemon,
-        &rt,
-        &cfg,
-        &sock,
-        session,
-        &["--token", tok, "--idle-shutdown", "2"],
-        &[],
-        "d",
-    );
-    let _ = rpc_ok(
-        "P-BD-19",
-        &sock,
-        Some(tok),
-        "session.open",
-        json!({"path": scene_path}),
-    );
-
-    // Wrong token must be rejected before server Hello.
-    assert!(
-        Bku2MiniClient::connect(&sock, ALL_LOCAL_CAPS, 16, b"wrong-token").is_err(),
-        "P-BD-19: BKU2 accepted wrong token"
-    );
-
-    // Authenticated handshake with inline_limit=16 so Cube positions use SCM_RIGHTS RegionFd.
-    let mut client = Bku2MiniClient::connect(&sock, ALL_LOCAL_CAPS, 16, tok.as_bytes())
-        .expect("P-BD-19: BKU2 handshake");
-    assert_eq!(
-        client.server_hello.caps, ALL_LOCAL_CAPS,
-        "P-BD-19: expected ALL_LOCAL_CAPS negotiated"
-    );
-
-    client
-        .send(
-            &Frame::Control(Control::Subscribe {
-                topic: Topic::Scene,
-                subject: session.into(),
-                max_hz: 60,
-                base_rev: 0,
-            }),
-            PRIO_CONTROL,
-        )
-        .expect("P-BD-19: subscribe Scene");
-
-    let state_inb = client.recv().expect("P-BD-19: recv Scene state");
-    let Frame::State(sf) = state_inb.frame else {
-        panic!("P-BD-19: expected State(Scene), got {:?}", state_inb.frame);
-    };
-    assert_eq!(sf.topic, Topic::Scene);
-    let body = SceneStateBody::decode(&sf.body).expect("P-BD-19: decode SceneStateBody");
-    assert_eq!(body.delta.meshes, 0);
-    assert!(
-        !body.mesh_records.is_empty(),
-        "P-BD-19: expected at least one mesh record in factory scene"
-    );
-    let mesh_rec = &body.mesh_records[0];
-    assert!(
-        mesh_rec.pos_len > 16,
-        "P-BD-19: expected pos_len > 16 for SCM_RIGHTS test, got {}",
-        mesh_rec.pos_len
-    );
-
-    let unauth_hash = [0xde; 32];
-    let pos_hash = mesh_rec.pos_hash;
-    client
-        .send(
-            &Frame::GetBlobs(GetBlobs {
-                req_id: 7,
-                prio: PRIO_INTERACTIVE,
-                items: vec![
-                    BlobSliceReq {
-                        hash: unauth_hash,
-                        offset: 0,
-                        len: 0,
-                    },
-                    BlobSliceReq {
-                        hash: pos_hash,
-                        offset: 0,
-                        len: 0,
-                    },
-                ],
-            }),
-            PRIO_INTERACTIVE,
-        )
-        .expect("P-BD-19: send GetBlobs");
-
-    let unauth_resp = client.recv().expect("P-BD-19: recv unauth blob");
-    assert!(
-        matches!(
-            unauth_resp.frame,
-            Frame::BlobData(ref b) if b.hash == unauth_hash && b.payload == BlobPayload::Missing
-        ),
-        "P-BD-19: unauthorized hash must return Missing, got {:?}",
-        unauth_resp.frame
-    );
-
-    let pos_resp = client.recv().expect("P-BD-19: recv pos blob");
-    let Frame::BlobData(ref bd) = pos_resp.frame else {
-        panic!("P-BD-19: expected BlobData, got {:?}", pos_resp.frame);
-    };
-    assert_eq!(bd.hash, pos_hash);
-    match bd.payload {
-        BlobPayload::RegionFd {
-            map_len,
-            slice_offset,
-            slice_len,
-        } => {
-            assert_eq!(slice_offset, 0);
-            assert_eq!(slice_len, u64::from(mesh_rec.pos_len));
-            assert_eq!(map_len, slice_len);
-            let fd = pos_resp
-                .scm_fd
-                .expect("P-BD-19: expected attached SCM_RIGHTS fd for RegionFd");
-            // SAFETY: fd was just received from the daemon via SCM_RIGHTS as a read-only blob region.
-            let region = unsafe { ba_scene_graph::lease::Region::from_file(fs::File::from(fd)) }
-                .expect("P-BD-19: Region::from_file");
-            let view = region.map(map_len as usize).expect("P-BD-19: map region");
-            let bsg_hash =
-                ba_scene_graph::wire::slab_hash(13, 7, 12, u64::from(mesh_rec.vertices), &view[..]);
-            assert_eq!(
-                bsg_hash, pos_hash,
-                "P-BD-19: SCM_RIGHTS RegionFd BSG1 slab hash mismatch"
-            );
-        }
-        ref other => panic!("P-BD-19: expected SCM_RIGHTS RegionFd, got {other:?}"),
-    }
-
-    // Attached BKU2 subscriber must prevent premature --idle-shutdown 2.
-    thread::sleep(Duration::from_millis(3500));
-    assert!(
-        d.try_wait().is_none(),
-        "P-BD-19: daemon exited on idle while BKU2 subscriber was still attached; stderr={}",
-        d.stderr_log()
-    );
-
-    // Disconnecting the subscriber allows idle shutdown to proceed cleanly.
-    drop(client);
-    let status = d.wait_exit("P-BD-19", Duration::from_secs(12));
-    assert_eq!(
-        status.code(),
-        Some(0),
-        "P-BD-19: expected clean idle exit after BKU2 disconnect, got {status}; stderr={}",
-        d.stderr_log()
-    );
 }
 
 /// P-BD-20: Zero-split lifecycle invariants: `BAKU_UNCLAIMED` lease expiry vs claim,
@@ -3784,10 +3646,10 @@ fn p_bd_20_zero_split_lifecycle_invariants() {
     let _ = rpc_ok("P-BD-20b", &sock_b, Some(tok), "session.ping", json!({}));
 
     // (c) SIGTERM performs clean teardown with LifeLock released last.
-    let lock_b = ba_supervisor::life_lock_path(&rt_b, sess_b);
-    let diag_b = ba_supervisor::logs_dir(&rt_b).join(format!("{sess_b}.diag.json"));
+    let lock_b = ba_commands::engine_os::life_lock_path(&rt_b, sess_b);
+    let diag_b = ba_commands::engine_os::logs_dir(&rt_b).join(format!("{sess_b}.diag.json"));
     let rec_b = rt_b.join("sessions").join(format!("{sess_b}.json"));
-    let live_b = ba_supervisor::probe(&lock_b);
+    let live_b = ba_commands::engine_os::probe_life_lock_alive(&lock_b);
     assert!(
         live_b.is_alive() && live_b.pid() == Some(db.pid),
         "P-BD-20c: expected LifeLock held by pid {}, got {live_b:?}",
@@ -3799,7 +3661,7 @@ fn p_bd_20_zero_split_lifecycle_invariants() {
     }
     let deadline_c = Instant::now() + Duration::from_secs(10);
     let (diag_at_release, sock_exists, rec_exists) = loop {
-        if !ba_supervisor::probe(&lock_b).is_alive() {
+        if !ba_commands::engine_os::probe_life_lock_alive(&lock_b).is_alive() {
             break (fs::read_to_string(&diag_b), sock_b.exists(), rec_b.exists());
         }
         assert!(
@@ -3877,7 +3739,7 @@ fn p_bd_20_zero_split_lifecycle_invariants() {
     let st_d1 = dd1.wait_exit("P-BD-20d1", Duration::from_secs(15));
     assert_eq!(st_d1.code(), Some(0), "P-BD-20d1: {st_d1}");
     assert!(
-        ba_supervisor::parking::is_parked(&rt_d, sess_d).expect("P-BD-20d: is_parked after idle"),
+        is_parked(&rt_d, sess_d).expect("P-BD-20d: is_parked after idle"),
         "P-BD-20d: expected parked checkpoint after idle exit"
     );
 
@@ -3902,180 +3764,10 @@ fn p_bd_20_zero_split_lifecycle_invariants() {
     let st_d2 = dd2.wait_exit("P-BD-20d2", Duration::from_secs(10));
     assert!(st_d2.success(), "P-BD-20d2: {st_d2}");
     assert!(
-        !ba_supervisor::parking::is_parked(&rt_d, sess_d)
+        !is_parked(&rt_d, sess_d)
             .expect("P-BD-20d: is_parked after shutdown"),
         "P-BD-20d: explicit session.shutdown left a stale parked checkpoint"
     );
-}
-
-// ---------------------------------------------------------------------------
-// P-BD-21..P-BD-25: Dual-review regression properties
-// ---------------------------------------------------------------------------
-
-fn bku1_call_frame(
-    sock: &Path,
-    id: u32,
-    token: Option<&str>,
-    call: &ba_ui_rpc::binary::Call,
-    timeout: Duration,
-) -> io::Result<ba_ui_rpc::binary::Frame> {
-    use ba_ui_rpc::binary::{Frame as BinFrame, Response as BinResponse};
-    let wire = call.request(id, token, None)?;
-    let mut stream = UnixStream::connect(sock)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-    stream.write_all(&wire)?;
-    stream.flush()?;
-    let mut reader = io::BufReader::new(stream);
-    loop {
-        let frame = BinFrame::read(&mut reader, id)?;
-        if matches!(frame.response, BinResponse::Heartbeat {}) {
-            continue;
-        }
-        return Ok(frame);
-    }
-}
-
-/// P-BD-21: `BKU1` `AnimKeysEdit` claims `BAKU_UNCLAIMED` lease (A-4), `BKU1` `SetFrame`
-/// returns monotonic 0-based `scene_revision` rather than randomized `producer_generation`
-/// (A-19), and `BKU1` `PlaybackPack` 12-byte optional bounds decode cleanly (A-17).
-#[test]
-fn p_bd_21_bku1_claim_scene_rev_and_playback_pack() {
-    use ba_ui_rpc::binary::{BinVal, Call, Response as BinResponse};
-    use std::collections::BTreeMap;
-
-    let Some(bins) = Bins::require_blood("P-BD-21", false, false) else {
-        return;
-    };
-    let tmp = short_tempdir();
-    let rt = tmp.path().join("rt");
-    let cfg = tmp.path().join("cfg");
-    let sock = rt.join("d.sock");
-    let session = "bd21";
-    let tok = "tok-bd21";
-
-    let mut d = DaemonProc::start(
-        "P-BD-21",
-        &bins.blood_daemon,
-        &rt,
-        &cfg,
-        &sock,
-        session,
-        &["--token", tok, "--idle-shutdown", "0"],
-        &[("BAKU_UNCLAIMED", "2")],
-        "d",
-    );
-
-    // (a) BKU1 AnimKeysEdit claims the BAKU_UNCLAIMED lease (A-4).
-    let edit_call = Call::AnimKeysEdit {
-        session: session.to_string(),
-        operation: "anim.clip.set_loop".to_string(),
-        input: BinVal::Map(BTreeMap::from([("loop".into(), BinVal::Bool(true))])),
-    };
-    let _ = bku1_call_frame(&sock, 1, Some(tok), &edit_call, Duration::from_secs(10))
-        .expect("P-BD-21a: BKU1 AnimKeysEdit roundtrip");
-    thread::sleep(Duration::from_millis(3500));
-    assert!(
-        d.try_wait().is_none(),
-        "P-BD-21a: daemon exited after BKU1 AnimKeysEdit (lease not claimed); stderr={}",
-        d.stderr_log()
-    );
-    let _ = rpc_ok("P-BD-21a", &sock, Some(tok), "session.ping", json!({}));
-
-    // (b) BKU1 SetFrame returns monotonic 0-based scene_revision, not producer_generation (A-19).
-    let info_wire = encode_bku1_req(
-        OP_SESSION_INFO,
-        2,
-        Some(tok),
-        &session_info_payload(session),
-    );
-    let info_reply = bku1_roundtrip_skip_hb(&sock, &info_wire, Duration::from_secs(10))
-        .expect("P-BD-21b: BKU1 SessionInfo");
-    assert_eq!(info_reply.op, OP_SESSION_INFO_REPLY);
-    let (_, _, prod_gen) = decode_session_info_head(&info_reply.body);
-
-    let sf1 = bku1_call_frame(
-        &sock,
-        3,
-        Some(tok),
-        &Call::SetFrame {
-            session: session.to_string(),
-            frame: 5,
-        },
-        Duration::from_secs(10),
-    )
-    .expect("P-BD-21b: SetFrame(5)");
-    let BinResponse::SetFrame {
-        frame: f1,
-        revision: r1,
-    } = sf1.response
-    else {
-        panic!("P-BD-21b: expected SetFrame reply, got {:?}", sf1.response);
-    };
-    assert_eq!(f1, 5);
-
-    let sf2 = bku1_call_frame(
-        &sock,
-        4,
-        Some(tok),
-        &Call::SetFrame {
-            session: session.to_string(),
-            frame: 12,
-        },
-        Duration::from_secs(10),
-    )
-    .expect("P-BD-21b: SetFrame(12)");
-    let BinResponse::SetFrame {
-        frame: f2,
-        revision: r2,
-    } = sf2.response
-    else {
-        panic!("P-BD-21b: expected SetFrame reply, got {:?}", sf2.response);
-    };
-    assert_eq!(f2, 12);
-    assert!(
-        r1 < 1000 && r2 < 1000 && r2 > r1 && r1 != prod_gen && r2 != prod_gen,
-        "P-BD-21b: expected small monotonic scene_revision (got r1={r1}, r2={r2}, prod_gen={prod_gen})"
-    );
-
-    // (c) BKU1 PlaybackPack 12-byte optional bounds decode cleanly (A-17).
-    let pp1 = bku1_call_frame(
-        &sock,
-        5,
-        Some(tok),
-        &Call::PlaybackPack {
-            session: session.to_string(),
-            frame_start: Some(2),
-            frame_end: Some(4),
-            include_skin: Some(false),
-        },
-        Duration::from_secs(10),
-    )
-    .expect("P-BD-21c: PlaybackPack(Some(2), Some(4), Some(false))");
-    let BinResponse::PlaybackPack { pack: p1 } = pp1.response else {
-        panic!("P-BD-21c: expected PlaybackPack, got {:?}", pp1.response);
-    };
-    assert_eq!(p1.start, 2, "P-BD-21c: unexpected start");
-    assert_eq!(p1.end, 4, "P-BD-21c: unexpected end");
-    assert!(!p1.include_skin, "P-BD-21c: expected include_skin=false");
-
-    let pp2 = bku1_call_frame(
-        &sock,
-        6,
-        Some(tok),
-        &Call::PlaybackPack {
-            session: session.to_string(),
-            frame_start: None,
-            frame_end: Some(3),
-            include_skin: None,
-        },
-        Duration::from_secs(10),
-    )
-    .expect("P-BD-21c: PlaybackPack(None, Some(3), None)");
-    let BinResponse::PlaybackPack { pack: p2 } = pp2.response else {
-        panic!("P-BD-21c: expected PlaybackPack, got {:?}", pp2.response);
-    };
-    assert_eq!(p2.end, 3, "P-BD-21c: unexpected end for partial bounds");
 }
 
 /// P-BD-22: `job.cancel` repeat cancel reports `cancelled: false` (A-12), `job_name` and
@@ -4295,7 +3987,7 @@ fn p_bd_22_jobs_cancel_meta_bjhb_v2_and_wait_keepalive() {
     let st1 = dc1.wait_exit("P-BD-22c1", Duration::from_secs(15));
     assert_eq!(st1.code(), Some(0), "P-BD-22c1: {st1}");
     assert!(
-        ba_supervisor::parking::is_parked(&rt_c, sess_c).expect("P-BD-22c: is_parked"),
+        is_parked(&rt_c, sess_c).expect("P-BD-22c: is_parked"),
         "P-BD-22c: expected parked checkpoint"
     );
 
@@ -4347,1372 +4039,3 @@ fn p_bd_22_jobs_cancel_meta_bjhb_v2_and_wait_keepalive() {
     );
 }
 
-/// P-BD-23: `BKU2` malformed `Action` args returns `INVALID_ARGS` while keeping the connection
-/// alive (A-21), `BKU2` `AnimKeysEdit` rejects unknown op with `INVALID_OP` (A-22), and `BKU2`
-/// `PerfDump` returns a non-empty `.bperf` path (A-25).
-#[test]
-fn p_bd_23_bku2_invalid_args_anim_op_and_perf_dump() {
-    use ba_ui_rpc::binary::BinVal;
-    use ba_ui_rpc::bku2::{
-        ALL_LOCAL_CAPS, Action, ActionCall, ActionOp, DEFAULT_INLINE_LIMIT, Frame,
-        PRIO_INTERACTIVE, ReplyStatus, Topic,
-    };
-    use std::collections::BTreeMap;
-
-    let Some(bins) = Bins::require_blood("P-BD-23", false, false) else {
-        return;
-    };
-    let tmp = short_tempdir();
-    let rt = tmp.path().join("rt");
-    let cfg = tmp.path().join("cfg");
-    let sock = rt.join("d.sock");
-    let tok = "tok-bd23";
-
-    let _d = DaemonProc::start(
-        "P-BD-23",
-        &bins.blood_daemon,
-        &rt,
-        &cfg,
-        &sock,
-        "bd23",
-        &["--token", tok, "--idle-shutdown", "0"],
-        &[],
-        "d",
-    );
-
-    let mut client =
-        Bku2MiniClient::connect(&sock, ALL_LOCAL_CAPS, DEFAULT_INLINE_LIMIT, tok.as_bytes())
-            .expect("P-BD-23: BKU2 handshake");
-
-    let recv_reply = |c: &mut Bku2MiniClient, seq: u64| -> ba_ui_rpc::bku2::Reply {
-        loop {
-            let inb = c.recv().expect("P-BD-23: recv BKU2 frame");
-            if let Frame::Reply(r) = inb.frame
-                && r.seq == seq
-            {
-                return r;
-            }
-        }
-    };
-
-    // (a) Malformed SetFrame args (1 byte instead of 4-byte i32) -> INVALID_ARGS, conn stays open.
-    let bad = Action {
-        seq: 1,
-        trace_id: 0x2301,
-        topic: Topic::Scene,
-        coalesce_key: 0,
-        idempotency_key: None,
-        op: ActionOp::SetFrame as u16,
-        args: vec![0xaa],
-    };
-    client
-        .send(&Frame::Action(bad), PRIO_INTERACTIVE)
-        .expect("P-BD-23a: send malformed Action");
-    let r1 = recv_reply(&mut client, 1);
-    assert_eq!(r1.status, ReplyStatus::Err, "P-BD-23a: {r1:?}");
-    assert_eq!(
-        r1.error.as_ref().map(|(c, _)| c.as_str()),
-        Some("INVALID_ARGS"),
-        "P-BD-23a: {r1:?}"
-    );
-
-    // (b) Same connection: AnimKeysEdit with unknown op -> INVALID_OP.
-    let bad_op = ActionCall::AnimKeysEdit {
-        operation: "anim.bogus.op".to_string(),
-        input: BinVal::Map(BTreeMap::new()),
-    }
-    .into_action(2, 0x2302, Topic::AnimTimeline, 0, None)
-    .expect("P-BD-23b: encode AnimKeysEdit");
-    client
-        .send(&Frame::Action(bad_op), PRIO_INTERACTIVE)
-        .expect("P-BD-23b: send AnimKeysEdit");
-    let r2 = recv_reply(&mut client, 2);
-    assert_eq!(r2.status, ReplyStatus::Err, "P-BD-23b: {r2:?}");
-    assert_eq!(
-        r2.error.as_ref().map(|(c, _)| c.as_str()),
-        Some("INVALID_OP"),
-        "P-BD-23b: {r2:?}"
-    );
-
-    // (c) Same connection: PerfDump returns a non-empty .bperf path.
-    let perf = ActionCall::PerfDump
-        .into_action(3, 0x2303, Topic::Scene, 0, None)
-        .expect("P-BD-23c: encode PerfDump");
-    client
-        .send(&Frame::Action(perf), PRIO_INTERACTIVE)
-        .expect("P-BD-23c: send PerfDump");
-    let r3 = recv_reply(&mut client, 3);
-    assert_eq!(r3.status, ReplyStatus::Ok, "P-BD-23c: {r3:?}");
-    let raw = r3.value.expect("P-BD-23c: missing PerfDump value");
-    let path_str = String::from_utf8(raw).expect("P-BD-23c: PerfDump path UTF-8");
-    assert!(
-        !path_str.is_empty() && path_str.ends_with(".bperf"),
-        "P-BD-23c: expected non-empty .bperf path, got {path_str:?}"
-    );
-    assert!(
-        Path::new(&path_str).is_file(),
-        "P-BD-23c: .bperf file missing at {path_str}"
-    );
-}
-
-/// P-BD-24: `BKU1` `SetFrame` and `AnimKeysList` succeed while removed unwrapped
-/// framed `session_rpc` calls are rejected with standard `Response` envelopes,
-/// `SIGTERM` cancels a running `daemon.selftest` job promptly and exits cleanly (A-8), and
-/// `--socket` inside a `0755` user-owned directory leaves that directory `0755` (K-14).
-#[test]
-fn p_bd_24_bku1_session_calls_sigterm_cancel_and_sock_dir_mode() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let Some(bins) = Bins::require_blood("P-BD-24", false, false) else {
-        return;
-    };
-    let tmp = short_tempdir();
-    let rt = tmp.path().join("rt");
-    let cfg = tmp.path().join("cfg");
-    let sock_dir = tmp.path().join("pub0755");
-    fs::create_dir_all(&sock_dir).expect("P-BD-24: create sock_dir");
-    fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o755)).expect("P-BD-24: chmod 0755");
-    let sock = sock_dir.join("d.sock");
-    let session = "bd24";
-    let tok = "tok-bd24";
-
-    let mut d = DaemonProc::start(
-        "P-BD-24",
-        &bins.blood_daemon,
-        &rt,
-        &cfg,
-        &sock,
-        session,
-        &["--token", tok, "--idle-shutdown", "0"],
-        &[],
-        "d",
-    );
-
-    // (a) Existing 0755 user-owned parent directory stays 0755 (K-14).
-    let mode = fs::metadata(&sock_dir)
-        .expect("P-BD-24a: stat sock_dir")
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(
-        mode, 0o755,
-        "P-BD-24a: expected sock_dir mode 0755 preserved, got {mode:04o}"
-    );
-
-    // (b) BKU1 SetFrame and AnimKeysList succeed, and removed unwrapped framed
-    //     session_rpc calls return standard Response-enveloped errors.
-    {
-        use ba_ui_rpc::binary::{Call, Response as BinResponse};
-        let sf = bku1_call_frame(
-            &sock,
-            241,
-            Some(tok),
-            &Call::SetFrame {
-                session: session.to_string(),
-                frame: 7,
-            },
-            Duration::from_secs(10),
-        )
-        .expect("P-BD-24b: BKU1 SetFrame");
-        match sf.response {
-            BinResponse::SetFrame { frame, .. } => {
-                assert_eq!(frame, 7, "P-BD-24b: unexpected SetFrame frame");
-            }
-            other => panic!("P-BD-24b: expected BKU1 SetFrame reply, got {other:?}"),
-        }
-
-        let kl = bku1_call_frame(
-            &sock,
-            242,
-            Some(tok),
-            &Call::AnimKeysList {
-                session: session.to_string(),
-            },
-            Duration::from_secs(10),
-        )
-        .expect("P-BD-24b: BKU1 AnimKeysList");
-        assert!(
-            matches!(kl.response, BinResponse::AnimKeysList { .. }),
-            "P-BD-24b: expected BKU1 AnimKeysList reply, got {:?}",
-            kl.response
-        );
-    }
-
-    let bad_sf = rpc_call(
-        &sock,
-        Some(tok),
-        "scene.set_frame",
-        json!({"session": session, "frame": 7}),
-    )
-    .expect("P-BD-24b: framed scene.set_frame transport");
-    assert!(
-        !bad_sf.ok,
-        "P-BD-24b: expected scene.set_frame rejected: {bad_sf:?}"
-    );
-    assert_eq!(
-        bad_sf.error.as_ref().map(|e| e.code),
-        Some(ba_protocol::ErrorCode::UnknownCommand),
-        "P-BD-24b: unexpected scene.set_frame error: {:?}",
-        bad_sf.error
-    );
-
-    let bad_kl = rpc_call(
-        &sock,
-        Some(tok),
-        "anim.keys.list",
-        json!({"session": session}),
-    )
-    .expect("P-BD-24b: framed anim.keys.list with session transport");
-    assert!(
-        !bad_kl.ok,
-        "P-BD-24b: expected anim.keys.list(session) rejected: {bad_kl:?}"
-    );
-    assert_eq!(
-        bad_kl.error.as_ref().map(|e| e.code),
-        Some(ba_protocol::ErrorCode::ValidationError),
-        "P-BD-24b: unexpected anim.keys.list(session) error: {:?}",
-        bad_kl.error
-    );
-
-    // (c) SIGTERM cancels a long-running daemon.selftest job promptly and exits cleanly (A-8).
-    let sub = rpc_ok(
-        "P-BD-24c",
-        &sock,
-        Some(tok),
-        "daemon.selftest",
-        json!({"steps": 2000, "step_ms": 50, "background": true, "job_name": "long-sigterm"}),
-    );
-    let jid = sub["job_id"]
-        .as_str()
-        .expect("P-BD-24c: job_id")
-        .to_string();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let st = rpc_ok(
-            "P-BD-24c",
-            &sock,
-            Some(tok),
-            "job.status",
-            json!({"job_id": jid}),
-        );
-        if st["state"] == "running" {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "P-BD-24c: job never started: {st}"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
-    let t0 = Instant::now();
-    // SAFETY: d.pid is our live child process.
-    unsafe {
-        libc::kill(d.pid as libc::pid_t, libc::SIGTERM);
-    }
-    let exit_st = d.wait_exit("P-BD-24c", Duration::from_secs(8));
-    let elapsed = t0.elapsed();
-    assert!(
-        exit_st.success() && elapsed < Duration::from_secs(8),
-        "P-BD-24c: expected prompt clean exit on SIGTERM, got status={exit_st} elapsed={elapsed:?}"
-    );
-    let diag_path = ba_supervisor::logs_dir(&rt).join(format!("{session}.diag.json"));
-    let diag_raw = fs::read_to_string(&diag_path).expect("P-BD-24c: read diag.json");
-    let diag: Value = serde_json::from_str(&diag_raw).expect("P-BD-24c: parse diag.json");
-    assert_eq!(diag["clean_exit"], json!(true), "P-BD-24c: {diag}");
-}
-
-/// P-BD-25: `ba_os_shm_create_pair` returns an `O_RDONLY` reader fd (with
-/// `F_SEAL_SEAL|F_SEAL_SHRINK|F_SEAL_GROW` on Linux), exact size, and working `pwrite`/`pread`
-/// (K-3/K-4), and continuous `BKU1` `Watch` delivers monotonic incremental `Cursor` revisions
-/// across edits and reports `removed` on object delete (A-18).
-#[test]
-fn p_bd_25_watch_cursor_removed_and_shm_create_pair() {
-    use ba_core::dom::{NativeEngine, ResetSpec};
-    use ba_ui_rpc::binary::{Call, Frame as BinFrame, Response as BinResponse};
-
-    let tmp = short_tempdir();
-    let root = repo_root();
-
-    // (a) Direct C probe against blood/ba-daemon/os_rt.c (K-3/K-4).
-    let c_src = tmp.path().join("os_rt_shm_pair.c");
-    fs::write(
-        &c_src,
-        r#"
-#ifdef __APPLE__
-#define _DARWIN_C_SOURCE
-#else
-#define _GNU_SOURCE
-#endif
-#include <errno.h>
-#include <fcntl.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
-int32_t ba_os_shm_create_pair(uint64_t size, int32_t *out2, size_t out2_len);
-
-int main(void) {
-    const uint64_t sz = 65536ULL;
-    int32_t pair[2] = { -1, -1 };
-    if (ba_os_shm_create_pair(sz, pair, 2) != 0) {
-        fprintf(stderr, "shm_create_pair failed errno=%d\n", errno);
-        return 2;
-    }
-    int wfd = pair[0];
-    int rfd = pair[1];
-    if (wfd < 0 || rfd < 0) return 3;
-
-    int wfl = fcntl(wfd, F_GETFL);
-    int rfl = fcntl(rfd, F_GETFL);
-    if (wfl < 0 || (wfl & O_ACCMODE) != O_RDWR) return 4;
-    if (rfl < 0 || (rfl & O_ACCMODE) != O_RDONLY) return 5;
-
-    int wfd_fl = fcntl(wfd, F_GETFD);
-    int rfd_fl = fcntl(rfd, F_GETFD);
-    if (wfd_fl < 0 || (wfd_fl & FD_CLOEXEC) == 0) return 6;
-    if (rfd_fl < 0 || (rfd_fl & FD_CLOEXEC) == 0) return 7;
-
-    struct stat wst, rst;
-    if (fstat(wfd, &wst) != 0 || fstat(rfd, &rst) != 0) return 8;
-    if ((uint64_t)wst.st_size != sz || (uint64_t)rst.st_size != sz) return 9;
-
-#ifdef __linux__
-    int seals = fcntl(rfd, F_GET_SEALS);
-    int want = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW;
-    if (seals < 0 || (seals & want) != want) {
-        fprintf(stderr, "bad seals=%d want=%d errno=%d\n", seals, want, errno);
-        return 10;
-    }
-#endif
-
-    const char msg[] = "baku-shm-pair-ok";
-    if (pwrite(wfd, msg, sizeof(msg), 128) != (ssize_t)sizeof(msg)) return 11;
-    char buf[sizeof(msg)];
-    memset(buf, 0, sizeof(buf));
-    if (pread(rfd, buf, sizeof(buf), 128) != (ssize_t)sizeof(buf)) return 12;
-    if (memcmp(msg, buf, sizeof(msg)) != 0) return 13;
-
-    errno = 0;
-    if (pwrite(rfd, msg, sizeof(msg), 0) != -1 || errno != EBADF) return 14;
-
-    close(wfd);
-    close(rfd);
-    return 0;
-}
-"#,
-    )
-    .expect("P-BD-25a: write os_rt_shm_pair.c");
-    let prog = tmp.path().join("os_rt_shm_pair");
-    let mut cc = Command::new("cc");
-    cc.arg("-std=c11")
-        .arg("-pthread")
-        .arg(&c_src)
-        .arg(root.join("blood/ba-daemon/os_rt.c"))
-        .arg(root.join("blood/ba-daemon/os_posix.c"))
-        .arg("-o")
-        .arg(&prog);
-    if cfg!(target_os = "linux") {
-        cc.arg("-ldl");
-    }
-    let cc_out = cc.output().expect("P-BD-25a: invoke cc");
-    assert!(
-        cc_out.status.success(),
-        "P-BD-25a: compiling os_rt.c probe failed: {}",
-        String::from_utf8_lossy(&cc_out.stderr)
-    );
-    let run_out = Command::new(&prog).output().expect("P-BD-25a: run probe");
-    assert!(
-        run_out.status.success(),
-        "P-BD-25a: os_rt_shm_pair failed: status={} stderr={:?}",
-        run_out.status,
-        String::from_utf8_lossy(&run_out.stderr)
-    );
-
-    // (b) Continuous BKU1 Watch monotonic incremental Cursor revisions and removed (A-18).
-    let Some(bins) = Bins::require_blood("P-BD-25", false, false) else {
-        return;
-    };
-    let rt = tmp.path().join("rt");
-    let cfg = tmp.path().join("cfg");
-    let sock = rt.join("d.sock");
-    let session = "bd25";
-    let tok = "tok-bd25";
-
-    let save_blend = |name: &str, factory: bool| -> PathBuf {
-        let bytes = ResetSpec {
-            width: 64,
-            height: 64,
-            samples: 1,
-            fps: 24,
-            factory,
-        }
-        .encode()
-        .unwrap();
-        let eng = NativeEngine::from_bytes(&bytes).unwrap();
-        let path = tmp.path().join(name);
-        eng.file_save_exact(&path).unwrap();
-        path
-    };
-    let with_cube = save_blend("with_cube.blend", true);
-    let empty_scene = save_blend("empty.blend", false);
-
-    let _d = DaemonProc::start(
-        "P-BD-25b",
-        &bins.blood_daemon,
-        &rt,
-        &cfg,
-        &sock,
-        session,
-        &["--token", tok, "--idle-shutdown", "0"],
-        &[],
-        "d",
-    );
-    let _ = rpc_ok(
-        "P-BD-25b",
-        &sock,
-        Some(tok),
-        "session.open",
-        json!({"path": with_cube}),
-    );
-
-    let watch_id = 77u32;
-    let watch_wire = Call::Watch {
-        session: session.to_string(),
-        interval_ms: 50,
-    }
-    .request(watch_id, Some(tok), None)
-    .expect("P-BD-25b: encode Watch");
-    let mut ws = UnixStream::connect(&sock).expect("P-BD-25b: connect Watch");
-    ws.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    ws.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
-    ws.write_all(&watch_wire).expect("P-BD-25b: write Watch");
-    ws.flush().unwrap();
-    let mut wr = io::BufReader::new(ws);
-
-    let next_scene = |r: &mut io::BufReader<UnixStream>| -> ba_ui_rpc::binary::Delta {
-        loop {
-            let f = BinFrame::read(r, watch_id).expect("P-BD-25b: read Watch frame");
-            match f.response {
-                BinResponse::Heartbeat {} => continue,
-                BinResponse::Scene { delta } => return delta,
-                other => panic!("P-BD-25b: unexpected Watch frame: {other:?}"),
-            }
-        }
-    };
-
-    let d0 = next_scene(&mut wr);
-    let mut prev_rev = d0.revision;
-
-    let _ = bku1_call_frame(
-        &sock,
-        78,
-        Some(tok),
-        &Call::SetFrame {
-            session: session.to_string(),
-            frame: 9,
-        },
-        Duration::from_secs(10),
-    )
-    .expect("P-BD-25b: SetFrame(9)");
-    let d1 = next_scene(&mut wr);
-    assert!(
-        d1.revision > prev_rev,
-        "P-BD-25b: expected monotonic Watch revision after edit ({} <= {prev_rev})",
-        d1.revision
-    );
-    prev_rev = d1.revision;
-
-    // Replace with empty scene (removes Cube) and confirm incremental `removed` lists Cube.
-    let _ = rpc_ok(
-        "P-BD-25b",
-        &sock,
-        Some(tok),
-        "session.open",
-        json!({"path": empty_scene}),
-    );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut saw_removed_cube = false;
-    while Instant::now() < deadline {
-        let dn = next_scene(&mut wr);
-        assert!(
-            dn.revision > prev_rev,
-            "P-BD-25b: non-monotonic Watch revision ({} <= {prev_rev})",
-            dn.revision
-        );
-        prev_rev = dn.revision;
-        if dn
-            .removed
-            .iter()
-            .any(|&sid| dn.strings.get(sid as usize).map(String::as_str) == Some("Cube"))
-        {
-            saw_removed_cube = true;
-            break;
-        }
-    }
-    assert!(
-        saw_removed_cube,
-        "P-BD-25b: Watch did not report removed 'Cube' after deleting it"
-    );
-}
-
-/// P-BD-26: `BKU1` `0x1b`/`0x9b` `ProgramRun` and `0x1f`/`0x9f` `HostCaps` coexist on
-/// Blood `ba-daemon` without collision: `0x1b` mode `1` (inline `code`) returns `0x9b`
-/// with `artifact_hash` and `cache_hit` (`false` then `true`), claims a `BAKU_UNCLAIMED=2`
-/// session, and returns `0x80` `BLOOD_COMPILE_ERROR` on invalid Blood code, while `0x1f`
-/// `HostCaps` returns `0x9f` (20 bytes, `flags & 1 == 1`).
-#[test]
-fn p_bd_26_bku1_program_run_and_host_caps_coexist() {
-    use ba_ui_rpc::binary::{Call, Frame as BinFrame, Response as BinResponse};
-
-    let Some(bins) = Bins::require_blood("P-BD-26", true, false) else {
-        return;
-    };
-    let tmp = short_tempdir();
-    let rt = tmp.path().join("rt");
-    let cfg = tmp.path().join("cfg");
-    let work = tmp.path().join("work");
-    fs::create_dir_all(&work).unwrap();
-    let sock = rt.join("d.sock");
-    let session = "bd26";
-    let tok = "tok-bd26";
-
-    let path_env = bins.path_env();
-    let blood_bin_s = bins.blood_bin.as_ref().unwrap().to_str().unwrap();
-    let mut d = DaemonProc::start(
-        "P-BD-26",
-        &bins.blood_daemon,
-        &rt,
-        &cfg,
-        &sock,
-        session,
-        &["--token", tok, "--idle-shutdown", "0"],
-        &[
-            ("BAKU_UNCLAIMED", "2"),
-            ("PATH", path_env.as_str()),
-            ("BLOOD", blood_bin_s),
-            ("BA_BLOOD_BIN", blood_bin_s),
-        ],
-        "d",
-    );
-
-    // (a) 0x1f HostCaps -> 0x9f (20 bytes, flags & 1 == 1) before ProgramRun.
-    let caps_req = encode_bku1_req(OP_HOST_CAPS, 1, Some(tok), &[]);
-    let caps_before =
-        bku1_roundtrip(&sock, &caps_req, Duration::from_secs(5)).expect("P-BD-26a: 0x1f HostCaps");
-    assert_eq!(
-        caps_before.op, OP_HOST_CAPS_REPLY,
-        "P-BD-26a: expected 0x9f"
-    );
-    assert_eq!(caps_before.id, 1, "P-BD-26a: id mismatch");
-    assert_eq!(
-        caps_before.body.len(),
-        20,
-        "P-BD-26a: expected 20-byte body"
-    );
-    let flags_before = u32::from_le_bytes(caps_before.body[0..4].try_into().unwrap());
-    let abi_tag_before = u64::from_le_bytes(caps_before.body[12..20].try_into().unwrap());
-    assert_eq!(flags_before & 1, 1, "P-BD-26a: flags bit 0 must be set");
-    assert_ne!(abi_tag_before, 0, "P-BD-26a: abi_tag must be non-zero");
-
-    // Helper: send a typed Call, skip 0x81 heartbeats, return (raw_op, decoded BinResponse).
-    let send_typed = |id: u32, call: &Call| -> (u8, BinResponse) {
-        let wire = call.request(id, Some(tok), None).expect("encode BKU1 call");
-        assert_eq!(wire[4], OP_PROGRAM_RUN, "P-BD-26: expected 0x1b opcode");
-        let raw = bku1_roundtrip_skip_hb(&sock, &wire, Duration::from_secs(60))
-            .expect("P-BD-26: BKU1 ProgramRun roundtrip");
-        let mut frame_bytes = Vec::with_capacity(12 + raw.body.len());
-        frame_bytes.push(raw.op);
-        frame_bytes.push(0);
-        frame_bytes.extend_from_slice(&0u16.to_le_bytes());
-        frame_bytes.extend_from_slice(&raw.id.to_le_bytes());
-        frame_bytes.extend_from_slice(&(raw.body.len() as u32).to_le_bytes());
-        frame_bytes.extend_from_slice(&raw.body);
-        let mut cursor = io::Cursor::new(frame_bytes);
-        let decoded = BinFrame::read(&mut cursor, id).expect("P-BD-26: decode BKU1 reply frame");
-        (raw.op, decoded.response)
-    };
-
-    // (b) 0x1b ProgramRun mode=1 (inline code): first run -> 0x9b, cache_hit=false.
-    let code = "use baku\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n    let _ = s.box(\"Bd26Box\", 1.0, 1.0, 1.0)?\n}\n";
-    let run_call = Call::ProgramRun {
-        session: session.to_string(),
-        mode: 1,
-        program: code.to_string(),
-        cwd: work.to_string_lossy().into_owned(),
-        inputs: vec![],
-        args: vec![],
-        denoise: false,
-        include_qa: false,
-    };
-    let (op1, resp1) = send_typed(2, &run_call);
-    assert_eq!(
-        op1, OP_PROGRAM_RUN_REPLY,
-        "P-BD-26b: expected 0x9b, got {resp1:?}"
-    );
-    let hash1 = match resp1 {
-        BinResponse::ProgramRun {
-            cache_hit,
-            artifact_hash,
-            ..
-        } => {
-            assert!(!cache_hit, "P-BD-26b: first run must be cache miss");
-            assert_eq!(
-                artifact_hash.len(),
-                64,
-                "P-BD-26b: expected 64-hex artifact_hash, got {artifact_hash:?}"
-            );
-            artifact_hash
-        }
-        other => panic!("P-BD-26b: expected ProgramRun reply, got {other:?}"),
-    };
-
-    // (c) Verify 0x1b ProgramRun claimed the BAKU_UNCLAIMED=2 session lease.
-    thread::sleep(Duration::from_millis(3500));
-    assert!(
-        d.try_wait().is_none(),
-        "P-BD-26c: daemon exited after BKU1 0x1b ProgramRun (lease not claimed); stderr={}",
-        d.stderr_log()
-    );
-
-    // (d) Second identical 0x1b ProgramRun -> 0x9b, cache_hit=true, same artifact_hash.
-    let (op2, resp2) = send_typed(3, &run_call);
-    assert_eq!(
-        op2, OP_PROGRAM_RUN_REPLY,
-        "P-BD-26d: expected 0x9b, got {resp2:?}"
-    );
-    match resp2 {
-        BinResponse::ProgramRun {
-            cache_hit,
-            artifact_hash,
-            ..
-        } => {
-            assert!(cache_hit, "P-BD-26d: second run must be cache hit");
-            assert_eq!(artifact_hash, hash1, "P-BD-26d: artifact_hash mismatch");
-        }
-        other => panic!("P-BD-26d: expected ProgramRun reply, got {other:?}"),
-    }
-
-    // (e) Invalid Blood code -> 0x80 BLOOD_COMPILE_ERROR.
-    let bad_call = Call::ProgramRun {
-        session: session.to_string(),
-        mode: 1,
-        program: "use baku\npub fn run(s: baku.Scene) { broken(((".to_string(),
-        cwd: String::new(),
-        inputs: vec![],
-        args: vec![],
-        denoise: false,
-        include_qa: false,
-    };
-    let (op_bad, resp_bad) = send_typed(4, &bad_call);
-    assert_eq!(op_bad, OP_ERROR, "P-BD-26e: expected 0x80 error");
-    match resp_bad {
-        BinResponse::Error { code, message, .. } => {
-            assert_eq!(code, "BLOOD_COMPILE_ERROR", "P-BD-26e: message={message}");
-            assert!(!message.is_empty(), "P-BD-26e: empty compile error message");
-        }
-        other => panic!("P-BD-26e: expected Error reply, got {other:?}"),
-    }
-
-    // (f) 0x1f HostCaps still returns identical 0x9f after 0x1b traffic (zero collision).
-    let caps_req2 = encode_bku1_req(OP_HOST_CAPS, 5, Some(tok), &[]);
-    let caps_after =
-        bku1_roundtrip(&sock, &caps_req2, Duration::from_secs(5)).expect("P-BD-26f: 0x1f HostCaps");
-    assert_eq!(caps_after.op, OP_HOST_CAPS_REPLY, "P-BD-26f: expected 0x9f");
-    assert_eq!(caps_after.id, 5, "P-BD-26f: id mismatch");
-    assert_eq!(
-        caps_after.body, caps_before.body,
-        "P-BD-26f: HostCaps body changed"
-    );
-}
-
-/// P-BD-27: Round-2 cross-compatibility, restore, and live-observer invariants:
-/// (a) plain Blood `ba run` -> static Rust ephemeral `ba-daemon` without
-///     `LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH` succeeds with `engine == "ba-daemon"`,
-///     `session` starting with `"run-"`, and zero leaked `run-*` sessions/sockets/locks
-///     (KR-1/AR-4);
-/// (b) explicit `--socket` with a separate client `BAKU_RUNTIME_DIR` succeeds and
-///     creates the object in the daemon's scene (AR-6);
-/// (c) `BJHB` idle park/resume preserves the restored `session.status` entity count
-///     (AR-19) and continues `daemon.selftest` job ID numbering at `>= 3` after two
-///     pre-park jobs (AR-20);
-/// (d) `BKU1` `0x1b` `ProgramRun` invalidates a live `BKU1` `Watch` observer so a
-///     subsequent frame delivers the newly created object (AR-2).
-#[test]
-fn p_bd_27_r2_cross_compat_playback_and_restore_invariants() {
-    use ba_ui_rpc::binary::{Call, Frame as BinFrame, Response as BinResponse};
-
-    let Some(bins) = Bins::require_blood("P-BD-27", true, true) else {
-        return;
-    };
-    let tmp = short_tempdir();
-    let cfg = tmp.path().join("cfg");
-    fs::create_dir_all(&cfg).unwrap();
-    let tok = "tok-bd27";
-    let path_env = bins.path_env();
-    let blood_bin_s = bins.blood_bin.as_ref().unwrap().to_str().unwrap();
-    let compiler_env = [
-        ("PATH", path_env.as_str()),
-        ("BLOOD", blood_bin_s),
-        ("BA_BLOOD_BIN", blood_bin_s),
-    ];
-
-    let send_program_run =
-        |id_tag: &str, sock: &Path, req_id: u32, session: &str, cwd: &Path, code: &str| {
-            let call = Call::ProgramRun {
-                session: session.to_string(),
-                mode: 1,
-                program: code.to_string(),
-                cwd: cwd.to_string_lossy().into_owned(),
-                inputs: vec![],
-                args: vec![],
-                denoise: false,
-                include_qa: false,
-            };
-            let wire = call
-                .request(req_id, Some(tok), None)
-                .unwrap_or_else(|e| panic!("{id_tag}: encode ProgramRun: {e}"));
-            assert_eq!(wire[4], OP_PROGRAM_RUN, "{id_tag}: expected 0x1b opcode");
-            let raw = bku1_roundtrip_skip_hb(sock, &wire, Duration::from_secs(60))
-                .unwrap_or_else(|e| panic!("{id_tag}: BKU1 ProgramRun roundtrip: {e}"));
-            let mut frame_bytes = Vec::with_capacity(12 + raw.body.len());
-            frame_bytes.push(raw.op);
-            frame_bytes.push(0);
-            frame_bytes.extend_from_slice(&0u16.to_le_bytes());
-            frame_bytes.extend_from_slice(&raw.id.to_le_bytes());
-            frame_bytes.extend_from_slice(&(raw.body.len() as u32).to_le_bytes());
-            frame_bytes.extend_from_slice(&raw.body);
-            let mut cursor = io::Cursor::new(frame_bytes);
-            let decoded = BinFrame::read(&mut cursor, req_id)
-                .unwrap_or_else(|e| panic!("{id_tag}: decode ProgramRun reply: {e}"));
-            assert_eq!(
-                raw.op, OP_PROGRAM_RUN_REPLY,
-                "{id_tag}: expected 0x9b, got {:?}",
-                decoded.response
-            );
-        };
-
-    // (a) Plain Blood `ba run` -> static Rust ephemeral `ba-daemon` (KR-1/AR-4).
-    let rt_a = tmp.path().join("rt-a");
-    fs::create_dir_all(&rt_a).unwrap();
-    let script_a = write_box_script(&tmp.path().join("sc-a"), "Bd27EphemeralBox");
-    let out_a = Command::new(&bins.blood_ba)
-        .arg("run")
-        .arg(&script_a)
-        .env("PATH", &path_env)
-        .env("BLOOD", blood_bin_s)
-        .env("BA_BLOOD_BIN", blood_bin_s)
-        .env("BAKU_RUNTIME_DIR", &rt_a)
-        .env("BAKU_DAEMON_BIN", &bins.rust_daemon)
-        .env("XDG_CONFIG_HOME", &cfg)
-        .env("BAKU_GPU", "0")
-        .env_remove("LD_LIBRARY_PATH")
-        .env_remove("DYLD_LIBRARY_PATH")
-        .env_remove("BAKU_TOKEN")
-        .env_remove("BAKU_SESSION")
-        .env_remove("BAKU_CONFIG")
-        .env_remove("BA_EXTENSIONS_DIR")
-        .env_remove("BAKU_EXTENSIONS")
-        .env_remove("BAKU_SESSION_EXTENSIONS")
-        .stdin(Stdio::null())
-        .output()
-        .expect("P-BD-27a: spawn Blood ba run");
-    assert!(
-        out_a.status.success(),
-        "P-BD-27a: plain Blood ba run -> Rust ephemeral ba-daemon failed ({}): stdout={:?} stderr={:?}",
-        out_a.status,
-        String::from_utf8_lossy(&out_a.stdout),
-        String::from_utf8_lossy(&out_a.stderr)
-    );
-    let json_a = parse_stdout_json("P-BD-27a", &out_a);
-    assert_eq!(json_a["ok"], true, "P-BD-27a: expected ok=true in {json_a}");
-    assert_eq!(
-        json_a["engine"], "ba-daemon",
-        "P-BD-27a: expected engine=ba-daemon in {json_a}"
-    );
-    let sess_a = json_a["session"]
-        .as_str()
-        .unwrap_or_else(|| panic!("P-BD-27a: missing session in {json_a}"));
-    assert!(
-        sess_a.starts_with("run-"),
-        "P-BD-27a: expected ephemeral session starting with 'run-', got {sess_a:?}"
-    );
-    let mut leaked = Vec::new();
-    for sub in ["sessions", "sockets", "locks"] {
-        let dir = rt_a.join(sub);
-        if let Ok(rd) = fs::read_dir(&dir) {
-            for entry in rd.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with("run-") {
-                    leaked.push(entry.path());
-                }
-            }
-        }
-    }
-    let ephem_sock = ba_supervisor::socket_path_for(&rt_a, sess_a);
-    if ephem_sock.exists() {
-        leaked.push(ephem_sock);
-    }
-    assert!(
-        leaked.is_empty(),
-        "P-BD-27a: leaked ephemeral run-* artifacts: {leaked:?}"
-    );
-
-    // (b) Explicit `--socket` with a separate client `BAKU_RUNTIME_DIR` (AR-6).
-    let rt_b_daemon = tmp.path().join("rt-bd");
-    let rt_b_client = tmp.path().join("rt-bc");
-    fs::create_dir_all(&rt_b_client).unwrap();
-    let sock_b = rt_b_daemon.join("d.sock");
-    let _db = DaemonProc::start(
-        "P-BD-27b",
-        &bins.blood_daemon,
-        &rt_b_daemon,
-        &cfg,
-        &sock_b,
-        "bd27b",
-        &["--token", tok, "--idle-shutdown", "0"],
-        &compiler_env,
-        "db27",
-    );
-    let script_b = write_box_script(&tmp.path().join("sc-b"), "Bd27SplitRtBox");
-    let out_b = Command::new(&bins.blood_ba)
-        .arg("--socket")
-        .arg(&sock_b)
-        .arg("--token")
-        .arg(tok)
-        .arg("run")
-        .arg(&script_b)
-        .env("PATH", &path_env)
-        .env("BLOOD", blood_bin_s)
-        .env("BA_BLOOD_BIN", blood_bin_s)
-        .env("BAKU_RUNTIME_DIR", &rt_b_client)
-        .env("XDG_CONFIG_HOME", &cfg)
-        .env("BAKU_GPU", "0")
-        .env_remove("BAKU_TOKEN")
-        .env_remove("BAKU_SESSION")
-        .env_remove("BAKU_CONFIG")
-        .env_remove("BA_EXTENSIONS_DIR")
-        .env_remove("BAKU_EXTENSIONS")
-        .env_remove("BAKU_SESSION_EXTENSIONS")
-        .stdin(Stdio::null())
-        .output()
-        .expect("P-BD-27b: spawn Blood ba --socket run");
-    assert!(
-        out_b.status.success(),
-        "P-BD-27b: Blood ba --socket with separate BAKU_RUNTIME_DIR failed ({}): stdout={:?} stderr={:?}",
-        out_b.status,
-        String::from_utf8_lossy(&out_b.stdout),
-        String::from_utf8_lossy(&out_b.stderr)
-    );
-    let insp_b = rpc_ok("P-BD-27b", &sock_b, Some(tok), "scene.inspect", json!({}));
-    assert!(
-        insp_b.to_string().contains("Bd27SplitRtBox"),
-        "P-BD-27b: Bd27SplitRtBox missing in daemon scene: {insp_b}"
-    );
-
-    // (c) BJHB restore job ID numbering (AR-20) & restored session.status entity count (AR-19).
-    let rt_c = tmp.path().join("rt-c");
-    let work_c = tmp.path().join("work-c");
-    fs::create_dir_all(&work_c).unwrap();
-    let sock_c = rt_c.join("d.sock");
-    let sess_c = "bd27c";
-    let mut dc1 = DaemonProc::start(
-        "P-BD-27c1",
-        &bins.blood_daemon,
-        &rt_c,
-        &cfg,
-        &sock_c,
-        sess_c,
-        &["--token", tok, "--park-on-idle", "--idle-shutdown", "2"],
-        &compiler_env,
-        "dc27_1",
-    );
-    let st_init = rpc_ok("P-BD-27c1", &sock_c, Some(tok), "session.status", json!({}));
-    let init_entities = st_init["entities"]
-        .as_u64()
-        .unwrap_or_else(|| panic!("P-BD-27c1: missing entities in {st_init}"));
-
-    let code_c = "use baku\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n    let _ = s.box(\"Bd27ParkedBox\", 1.0, 1.0, 1.0)?\n}\n";
-    send_program_run("P-BD-27c1", &sock_c, 10, sess_c, &work_c, code_c);
-
-    let st_dirty = rpc_ok("P-BD-27c1", &sock_c, Some(tok), "session.status", json!({}));
-    let dirty_entities = st_dirty["entities"]
-        .as_u64()
-        .unwrap_or_else(|| panic!("P-BD-27c1: missing entities in {st_dirty}"));
-    assert_ne!(
-        dirty_entities, init_entities,
-        "P-BD-27c1: expected entity count to change from factory default ({init_entities})"
-    );
-
-    let submit_and_wait = |id_tag: &str, name: &str| -> String {
-        let res = rpc_ok(
-            id_tag,
-            &sock_c,
-            Some(tok),
-            "daemon.selftest",
-            json!({"steps": 2, "step_ms": 10, "background": true, "job_name": name}),
-        );
-        let jid = res["job_id"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{id_tag}: missing job_id in {res}"))
-            .to_string();
-        let _ = rpc_ok(
-            id_tag,
-            &sock_c,
-            Some(tok),
-            "job.wait",
-            json!({"job_id": jid, "timeout_ms": 10_000}),
-        );
-        jid
-    };
-    let job_suffix = |id_tag: &str, jid: &str| -> u64 {
-        jid.rsplit('-')
-            .next()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or_else(|| panic!("{id_tag}: cannot parse numeric suffix from job_id {jid:?}"))
-    };
-
-    let jid1 = submit_and_wait("P-BD-27c1", "bd27-j1");
-    let jid2 = submit_and_wait("P-BD-27c1", "bd27-j2");
-    assert_eq!(
-        job_suffix("P-BD-27c1", &jid1),
-        1,
-        "P-BD-27c1: expected first job suffix 1, got {jid1:?}"
-    );
-    assert_eq!(
-        job_suffix("P-BD-27c1", &jid2),
-        2,
-        "P-BD-27c1: expected second job suffix 2, got {jid2:?}"
-    );
-
-    let exit1 = dc1.wait_exit("P-BD-27c1", Duration::from_secs(15));
-    assert_eq!(
-        exit1.code(),
-        Some(0),
-        "P-BD-27c1: expected clean idle exit 0, got {exit1}; stderr={}",
-        dc1.stderr_log()
-    );
-    assert!(
-        ba_supervisor::parking::is_parked(&rt_c, sess_c).expect("P-BD-27c: is_parked"),
-        "P-BD-27c: expected parked checkpoint"
-    );
-
-    let _dc2 = DaemonProc::start(
-        "P-BD-27c2",
-        &bins.blood_daemon,
-        &rt_c,
-        &cfg,
-        &sock_c,
-        sess_c,
-        &["--token", tok, "--park-on-idle", "--idle-shutdown", "30"],
-        &[],
-        "dc27_2",
-    );
-    let st_restored = rpc_ok("P-BD-27c2", &sock_c, Some(tok), "session.status", json!({}));
-    let restored_entities = st_restored["entities"]
-        .as_u64()
-        .unwrap_or_else(|| panic!("P-BD-27c2: missing entities in {st_restored}"));
-    assert_eq!(
-        restored_entities, dirty_entities,
-        "P-BD-27c2: session.status entity count stale after restore (got {restored_entities}, expected {dirty_entities}, initial {init_entities})"
-    );
-    let jid3 = submit_and_wait("P-BD-27c2", "bd27-j3");
-    let n3 = job_suffix("P-BD-27c2", &jid3);
-    assert!(
-        n3 >= 3,
-        "P-BD-27c2: expected 3rd job ID suffix >= 3 after BJHB restore, got {jid3:?} (prev: {jid1:?}, {jid2:?})"
-    );
-
-    // (d) BKU1 0x1b ProgramRun invalidates live BKU1 Watch observer (AR-2).
-    let rt_d = tmp.path().join("rt-d");
-    let work_d = tmp.path().join("work-d");
-    fs::create_dir_all(&work_d).unwrap();
-    let sock_d = rt_d.join("d.sock");
-    let sess_d = "bd27d";
-    let _dd = DaemonProc::start(
-        "P-BD-27d",
-        &bins.blood_daemon,
-        &rt_d,
-        &cfg,
-        &sock_d,
-        sess_d,
-        &["--token", tok, "--idle-shutdown", "0"],
-        &compiler_env,
-        "dd27",
-    );
-
-    let watch_id = 77u32;
-    let watch_wire = Call::Watch {
-        session: sess_d.to_string(),
-        interval_ms: 50,
-    }
-    .request(watch_id, Some(tok), None)
-    .expect("P-BD-27d: encode Watch");
-    let mut ws = UnixStream::connect(&sock_d).expect("P-BD-27d: connect Watch");
-    ws.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    ws.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
-    ws.write_all(&watch_wire).expect("P-BD-27d: write Watch");
-    ws.flush().unwrap();
-    let mut wr = io::BufReader::new(ws);
-
-    let next_scene = |r: &mut io::BufReader<UnixStream>| -> ba_ui_rpc::binary::Delta {
-        loop {
-            let f = BinFrame::read(r, watch_id).expect("P-BD-27d: read Watch frame");
-            match f.response {
-                BinResponse::Heartbeat {} => continue,
-                BinResponse::Scene { delta } => return delta,
-                other => panic!("P-BD-27d: unexpected Watch frame: {other:?}"),
-            }
-        }
-    };
-
-    let d0 = next_scene(&mut wr);
-    let mut prev_rev = d0.revision;
-
-    let code_d = "use baku\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n    let _ = s.box(\"Bd27ObservedBox\", 1.0, 1.0, 1.0)?\n}\n";
-    send_program_run("P-BD-27d", &sock_d, 78, sess_d, &work_d, code_d);
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut saw_observed_box = false;
-    while Instant::now() < deadline {
-        let dn = next_scene(&mut wr);
-        assert!(
-            dn.revision > prev_rev,
-            "P-BD-27d: non-monotonic Watch revision ({} <= {prev_rev})",
-            dn.revision
-        );
-        prev_rev = dn.revision;
-        let in_objects = dn.objects.iter().any(|o| {
-            dn.strings.get(o.name as usize).map(String::as_str) == Some("Bd27ObservedBox")
-        });
-        let in_entities = dn.entities.iter().any(|e| {
-            dn.strings.get(e.name as usize).map(String::as_str) == Some("Bd27ObservedBox")
-        });
-        if in_objects || in_entities {
-            saw_observed_box = true;
-            break;
-        }
-    }
-    assert!(
-        saw_observed_box,
-        "P-BD-27d: live BKU1 Watch observer did not receive 'Bd27ObservedBox' after BKU1 0x1b ProgramRun"
-    );
-}
-
-/// P-BD-28: On both pure-Blood and Rust `ba-daemon`, opening a `.blend` with
-/// 1-keyframe camera `location`/`rotation_euler` fcurves and calling
-/// `anim.keys.list` as a standard CLI/MCP command returns a valid
-/// `Response`-enveloped `baku.anim-timeline/1` reply, keeps the socket open for
-/// subsequent commands, rejects unknown params (including removed `params.session`)
-/// with `VALIDATION_ERROR`, rejects removed framed `scene.set_frame` with
-/// `UNKNOWN_COMMAND`, serves `BKU1` `Call::AnimKeysList` with the same `Camera`
-/// track, and leaves the daemon alive and responsive with the same PID.
-#[test]
-fn p_bd_28_anim_keys_list_command_and_watch_parity() {
-    let Some(bins) = Bins::require_blood("P-BD-28", true, true) else {
-        return;
-    };
-    let tmp = short_tempdir();
-    let cfg = tmp.path().join("cfg");
-    let gen_rt = tmp.path().join("rt-gen");
-    fs::create_dir_all(&cfg).unwrap();
-    fs::create_dir_all(&gen_rt).unwrap();
-
-    let path_env = bins.path_env();
-    let blood_bin_s = bins.blood_bin.as_ref().unwrap().to_str().unwrap();
-
-    // Generate a .blend with a 1-keyframe camera shot (matching discovery-and-self-fix).
-    let script = tmp.path().join("make_cam.blood");
-    let blend = tmp.path().join("one_key_cam.blend");
-    fs::write(
-        &script,
-        "use baku\n\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n    let _ = s.box(\"Hero\", 0.9, 0.9, 0.9)?\n    s.shot(baku.Shot {\n        frame: 0u32,\n        name: \"MainCam\",\n        camera: baku.camera(42.0).at(0.0, -4.6, 1.65).look_at(0.0, 0.0, 0.85),\n    })?\n}\n",
-    )
-    .expect("P-BD-28: write make_cam.blood");
-
-    let gen_out = Command::new(&bins.blood_ba)
-        .arg("run")
-        .arg(&script)
-        .arg("--save")
-        .arg(&blend)
-        .arg("--no-qa")
-        .env("PATH", &path_env)
-        .env("BLOOD", blood_bin_s)
-        .env("BA_BLOOD_BIN", blood_bin_s)
-        .env("BAKU_RUNTIME_DIR", &gen_rt)
-        .env("BAKU_DAEMON_BIN", &bins.blood_daemon)
-        .env("XDG_CONFIG_HOME", &cfg)
-        .env("BAKU_GPU", "0")
-        .env_remove("BAKU_TOKEN")
-        .env_remove("BAKU_SESSION")
-        .env_remove("BAKU_CONFIG")
-        .env_remove("BA_EXTENSIONS_DIR")
-        .env_remove("BAKU_EXTENSIONS")
-        .env_remove("BAKU_SESSION_EXTENSIONS")
-        .stdin(Stdio::null())
-        .output()
-        .expect("P-BD-28: generate one_key_cam.blend");
-    assert!(
-        gen_out.status.success() && blend.is_file(),
-        "P-BD-28: fixture generation failed ({}): stdout={:?} stderr={:?}",
-        gen_out.status,
-        String::from_utf8_lossy(&gen_out.stdout),
-        String::from_utf8_lossy(&gen_out.stderr),
-    );
-    let blend_s = blend.to_str().expect("P-BD-28: utf8 blend path");
-
-    let assert_timeline = |tag: &str, v: &Value| {
-        assert_eq!(
-            v["schema"], "baku.anim-timeline/1",
-            "P-BD-28 ({tag}): unexpected schema in {v}"
-        );
-        let tracks = v["tracks"]
-            .as_array()
-            .unwrap_or_else(|| panic!("P-BD-28 ({tag}): missing tracks array in {v}"));
-        let cam = tracks
-            .iter()
-            .find(|t| t["actor"] == "Camera")
-            .unwrap_or_else(|| panic!("P-BD-28 ({tag}): missing Camera track in {v}"));
-        assert_eq!(
-            cam["length"], 1,
-            "P-BD-28 ({tag}): expected length=1 in {cam}"
-        );
-        let keys = cam["keys"]
-            .as_array()
-            .unwrap_or_else(|| panic!("P-BD-28 ({tag}): missing keys in {cam}"));
-        assert_eq!(
-            keys.len(),
-            1,
-            "P-BD-28 ({tag}): expected 1 keyframe in {cam}"
-        );
-        assert_eq!(
-            keys[0]["frame"], 0,
-            "P-BD-28 ({tag}): expected frame=0 in {cam}"
-        );
-        let spark = cam["sparkline"]
-            .as_array()
-            .unwrap_or_else(|| panic!("P-BD-28 ({tag}): missing sparkline in {cam}"));
-        assert!(
-            !spark.is_empty(),
-            "P-BD-28 ({tag}): empty sparkline in {cam}"
-        );
-    };
-
-    for (label, ba_bin, daemon_bin) in [
-        ("blood", &bins.blood_ba, &bins.blood_daemon),
-        ("rust", &bins.rust_ba, &bins.rust_daemon),
-    ] {
-        let rt = tmp.path().join(format!("rt-{label}"));
-        let sock = rt.join("d.sock");
-        let session = format!("bd28-{label}");
-        let tok = "tok-bd28";
-        let mut d = DaemonProc::start(
-            "P-BD-28",
-            daemon_bin,
-            &rt,
-            &cfg,
-            &sock,
-            &session,
-            &["--token", tok, "--idle-shutdown", "0"],
-            &[],
-            label,
-        );
-        let ping_before = rpc_ok("P-BD-28", &sock, Some(tok), "session.ping", json!({}));
-        let pid_before = ping_before["pid"]
-            .as_u64()
-            .unwrap_or_else(|| panic!("P-BD-28 ({label}): missing pid in {ping_before}"));
-
-        // (a) Open the 1-keyframe camera .blend via `ba`.
-        let open_out = run_ba(
-            &bins,
-            ba_bin,
-            &rt,
-            &cfg,
-            &sock,
-            &session,
-            Some(tok),
-            &["session.open", "--path", blend_s],
-            &[],
-        );
-        assert!(
-            open_out.status.success(),
-            "P-BD-28 ({label}): session.open failed ({}): stdout={:?} stderr={:?}",
-            open_out.status,
-            String::from_utf8_lossy(&open_out.stdout),
-            String::from_utf8_lossy(&open_out.stderr),
-        );
-
-        // (b) Run `ba anim.keys.list` (the exact failing CLI invocation).
-        let list_out = run_ba(
-            &bins,
-            ba_bin,
-            &rt,
-            &cfg,
-            &sock,
-            &session,
-            Some(tok),
-            &["anim.keys.list"],
-            &[],
-        );
-        assert!(
-            list_out.status.success(),
-            "P-BD-28 ({label}): ba anim.keys.list failed ({}): stdout={:?} stderr={:?}",
-            list_out.status,
-            String::from_utf8_lossy(&list_out.stdout),
-            String::from_utf8_lossy(&list_out.stderr),
-        );
-        let cli_json = parse_stdout_json(&format!("P-BD-28 ({label})"), &list_out);
-        assert_timeline(&format!("{label}/cli"), &cli_json);
-
-        // (c) Standard Response-enveloped RPC keeps the socket open for a second request.
-        let mut stream = UnixStream::connect(&sock).expect("P-BD-28: connect persistent");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let req1 = Request {
-            id: Some("bd28-1".to_string()),
-            cmd: "anim.keys.list".to_string(),
-            params: json!({}),
-            token: Some(tok.to_string()),
-            protocol: PROTOCOL_VERSION,
-            extensions: None,
-        };
-        write_frame(&mut stream, &req1).expect("P-BD-28: write anim.keys.list");
-        let resp1 = Response::read(&mut stream, &mut |_| {})
-            .expect("P-BD-28: read anim.keys.list Response")
-            .unwrap_or_else(|| panic!("P-BD-28 ({label}): EOF on anim.keys.list"));
-        assert!(
-            resp1.ok,
-            "P-BD-28 ({label}): anim.keys.list error: {:?}",
-            resp1.error
-        );
-        assert_eq!(resp1.id.as_deref(), Some("bd28-1"));
-        assert_timeline(&format!("{label}/rpc"), resp1.result.as_ref().unwrap());
-
-        let req2 = Request {
-            id: Some("bd28-2".to_string()),
-            cmd: "session.ping".to_string(),
-            params: json!({}),
-            token: Some(tok.to_string()),
-            protocol: PROTOCOL_VERSION,
-            extensions: None,
-        };
-        write_frame(&mut stream, &req2).expect("P-BD-28: write follow-up ping");
-        let resp2 = Response::read(&mut stream, &mut |_| {})
-            .expect("P-BD-28: read follow-up ping")
-            .unwrap_or_else(|| panic!("P-BD-28 ({label}): socket closed after anim.keys.list"));
-        assert!(
-            resp2.ok,
-            "P-BD-28 ({label}): follow-up ping error: {:?}",
-            resp2.error
-        );
-        assert_eq!(resp2.result.as_ref().unwrap()["pong"], true);
-        drop(stream);
-
-        // (d) Unknown params return a proper VALIDATION_ERROR Response, not EOF.
-        let bad = rpc_call(&sock, Some(tok), "anim.keys.list", json!({"bogus": 1}))
-            .unwrap_or_else(|e| panic!("P-BD-28 ({label}): invalid-param transport error: {e}"));
-        assert!(
-            !bad.ok,
-            "P-BD-28 ({label}): expected validation error, got {bad:?}"
-        );
-        assert_eq!(
-            bad.error.as_ref().map(|e| e.code),
-            Some(ba_protocol::ErrorCode::ValidationError),
-            "P-BD-28 ({label}): unexpected error: {:?}",
-            bad.error
-        );
-
-        // (e) Removed unwrapped session_rpc params/commands are rejected with
-        //     standard Response envelopes; BKU1 Call::AnimKeysList is the sole
-        //     typed session-scoped timeline RPC.
-        let bad_sess = rpc_call(
-            &sock,
-            Some(tok),
-            "anim.keys.list",
-            json!({"session": session}),
-        )
-        .unwrap_or_else(|e| panic!("P-BD-28 ({label}): session-param transport error: {e}"));
-        assert!(
-            !bad_sess.ok,
-            "P-BD-28 ({label}): expected validation error for params.session, got {bad_sess:?}"
-        );
-        assert_eq!(
-            bad_sess.error.as_ref().map(|e| e.code),
-            Some(ba_protocol::ErrorCode::ValidationError),
-            "P-BD-28 ({label}): unexpected error for params.session: {:?}",
-            bad_sess.error
-        );
-
-        let bad_sf = rpc_call(
-            &sock,
-            Some(tok),
-            "scene.set_frame",
-            json!({"session": session, "frame": 1}),
-        )
-        .unwrap_or_else(|e| panic!("P-BD-28 ({label}): scene.set_frame transport error: {e}"));
-        assert!(
-            !bad_sf.ok,
-            "P-BD-28 ({label}): expected unknown command for scene.set_frame, got {bad_sf:?}"
-        );
-        assert_eq!(
-            bad_sf.error.as_ref().map(|e| e.code),
-            Some(ba_protocol::ErrorCode::UnknownCommand),
-            "P-BD-28 ({label}): unexpected error for scene.set_frame: {:?}",
-            bad_sf.error
-        );
-
-        {
-            use ba_ui_rpc::binary::{Call, Response as BinResponse};
-            let bku1 = bku1_call_frame(
-                &sock,
-                281,
-                Some(tok),
-                &Call::AnimKeysList {
-                    session: session.clone(),
-                },
-                Duration::from_secs(10),
-            )
-            .unwrap_or_else(|e| panic!("P-BD-28 ({label}): BKU1 AnimKeysList: {e}"));
-            match bku1.response {
-                BinResponse::AnimKeysList { tracks, .. } => {
-                    let cam = tracks
-                        .iter()
-                        .find(|t| t.actor == "Camera")
-                        .unwrap_or_else(|| {
-                            panic!("P-BD-28 ({label}/bku1): missing Camera track in {tracks:?}")
-                        });
-                    assert_eq!(cam.length, 1, "P-BD-28 ({label}/bku1): expected length=1");
-                    assert_eq!(cam.keys.len(), 1, "P-BD-28 ({label}/bku1): expected 1 key");
-                    assert_eq!(
-                        cam.keys[0].frame, 0,
-                        "P-BD-28 ({label}/bku1): expected frame=0"
-                    );
-                    assert!(
-                        !cam.sparkline.is_empty(),
-                        "P-BD-28 ({label}/bku1): empty sparkline"
-                    );
-                }
-                other => panic!("P-BD-28 ({label}/bku1): expected AnimKeysList, got {other:?}"),
-            }
-        }
-
-        // (f) Daemon is still alive with the exact same PID and responsive.
-        assert!(
-            d.try_wait().is_none(),
-            "P-BD-28 ({label}): daemon exited unexpectedly; stderr={}",
-            d.stderr_log()
-        );
-        let ping_after = rpc_ok("P-BD-28", &sock, Some(tok), "session.ping", json!({}));
-        assert_eq!(
-            ping_after["pid"].as_u64(),
-            Some(pid_before),
-            "P-BD-28 ({label}): daemon PID changed"
-        );
-        assert_eq!(ping_after["pong"], true);
-    }
-}

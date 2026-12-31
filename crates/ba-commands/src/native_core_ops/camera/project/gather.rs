@@ -8,7 +8,7 @@ use crate::native_core_ops::geom::{ObjectInfo, Surface};
 use crate::native_core_ops::support::{not_found, validation};
 use crate::shots::{Marker, resolve_shots};
 use ba_core::dom::NativeEngine;
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;

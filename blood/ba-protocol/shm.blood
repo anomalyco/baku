@@ -1,0 +1,469 @@
+namespace ba_protocol
+
+// BAMESH01 bulk mesh buffer file codec (44-byte LE header + FNV-1a checksum).
+
+pub const SHM_MAGIC: str = "BAMESH01"
+pub const SHM_FORMAT_VERSION: u32 = 1
+pub const SHM_HEADER_LEN: u64 = 44
+pub const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325u64
+pub const FNV_PRIME: u64 = 0x00000100000001b3u64
+
+pub struct MeshBuffers {
+    pub verts: Vec<f32>
+    pub face_verts: Vec<i32>
+    pub face_sizes: Vec<i32>
+}
+
+@derive(Eq)
+pub enum ShmError {
+    Io { action: str, path: str, message: str }
+    Invalid { message: str }
+    BadMagic
+    UnsupportedVersion { version: u32 }
+    Truncated { expected: u64, actual: u64 }
+    Trailing { expected: u64, actual: u64 }
+    Checksum { expected: u64, actual: u64 }
+}
+
+pub fn ShmError.message(e: ShmError) -> str {
+    match e {
+        .Io { action, path, message } => "could not $action $path: $message"
+        .Invalid { message } => "invalid mesh buffer: $message"
+        .BadMagic => "not a Baku mesh buffer (bad magic)"
+        .UnsupportedVersion { version } => "unsupported mesh buffer version $version"
+        .Truncated { expected, actual } => "truncated mesh buffer: expected $expected bytes, found $actual"
+        .Trailing { expected, actual } => "mesh buffer has trailing data: expected $expected bytes, found $actual"
+        .Checksum { expected, actual } => "mesh buffer checksum mismatch: header says ${shm_hex_u64(expected)}, payload is ${shm_hex_u64(actual)}"
+    }
+}
+
+priv fn shm_hex_u64(v: u64) -> str {
+    if v == 0u64 { return "0x0" }
+    let out = std.text.with_capacity(18)
+    out.push("0x")
+    let started: bool = false
+    let shift: i64 = 60
+    while shift >= 0 {
+        let nib: u64 = (v >> shift.to_u64()) & 15u64
+        if nib != 0u64 || started {
+            started = true
+            if nib == 0u64 { out.push("0") }
+            else if nib == 1u64 { out.push("1") }
+            else if nib == 2u64 { out.push("2") }
+            else if nib == 3u64 { out.push("3") }
+            else if nib == 4u64 { out.push("4") }
+            else if nib == 5u64 { out.push("5") }
+            else if nib == 6u64 { out.push("6") }
+            else if nib == 7u64 { out.push("7") }
+            else if nib == 8u64 { out.push("8") }
+            else if nib == 9u64 { out.push("9") }
+            else if nib == 10u64 { out.push("a") }
+            else if nib == 11u64 { out.push("b") }
+            else if nib == 12u64 { out.push("c") }
+            else if nib == 13u64 { out.push("d") }
+            else if nib == 14u64 { out.push("e") }
+            else { out.push("f") }
+        }
+        shift = shift - 4
+    }
+    out
+}
+
+pub fn MeshBuffers.new(verts: Vec<f32>, face_verts: Vec<i32>, face_sizes: Vec<i32>) -> MeshBuffers {
+    MeshBuffers { verts: verts.clone(), face_verts: face_verts.clone(), face_sizes: face_sizes.clone() }
+}
+
+pub fn MeshBuffers.from_triangles(verts: Vec<f32>, indices: Vec<i32>) -> MeshBuffers {
+    let face_sizes = Vec.new<i32>()
+    let count: u64 = indices.len() / 3u64
+    let i: u64 = 0u64
+    while i < count {
+        face_sizes.push(3i32)
+        i = i + 1u64
+    }
+    MeshBuffers { verts: verts.clone(), face_verts: indices.clone(), face_sizes: face_sizes }
+}
+
+pub fn MeshBuffers.vertex_count(m: MeshBuffers) -> u64 {
+    m.verts.len() / 3u64
+}
+
+pub fn MeshBuffers.face_count(m: MeshBuffers) -> u64 {
+    m.face_sizes.len()
+}
+
+pub fn MeshBuffers.validate(m: MeshBuffers) -> Result<(), ShmError> {
+    if m.verts.len() % 3u64 != 0u64 {
+        return .Err(.Invalid { message: "vertex array has ${m.verts.len()} floats, which is not a multiple of 3" })
+    }
+    if m.face_sizes.len() == 0u64 && m.face_verts.len() != 0u64 {
+        return .Err(.Invalid { message: "face indices were supplied without any face sizes" })
+    }
+    let vertex_count = m.vertex_count()
+    let indexed: u64 = 0u64
+    let face: u64 = 0u64
+    while face < m.face_sizes.len() {
+        let size: i32 = m.face_sizes[face]
+        if size < 3i32 {
+            return .Err(.Invalid { message: "face $face has $size vertices; a face needs at least 3" })
+        }
+        let next = try { indexed.checked_add(size.to_u64())? } catch { std.Overflow { .. } => {
+            return .Err(.Invalid { message: "face vertex count overflows usize" })
+        } }
+        indexed = next
+        face = face + 1u64
+    }
+    if indexed != m.face_verts.len() {
+        return .Err(.Invalid { message: "face sizes describe $indexed indices but ${m.face_verts.len()} were supplied" })
+    }
+    let position: u64 = 0u64
+    while position < m.face_verts.len() {
+        let index: i32 = m.face_verts[position]
+        if index < 0i32 || index.to_u64() >= vertex_count {
+            return .Err(.Invalid { message: "face index $position is $index, outside 0..$vertex_count" })
+        }
+        position = position + 1u64
+    }
+    .Ok(())
+}
+
+pub fn MeshBuffers.encoded_len(m: MeshBuffers) -> Result<u64, ShmError> {
+    let verts = match shm_mul(m.verts.len(), 4u64) {
+        .Some(n) => n,
+        .None => { return .Err(.Invalid { message: "vertex byte count overflows u64" }) }
+    }
+    let indices = match shm_mul(m.face_verts.len(), 4u64) {
+        .Some(n) => n,
+        .None => { return .Err(.Invalid { message: "index byte count overflows u64" }) }
+    }
+    let sizes = match shm_mul(m.face_sizes.len(), 4u64) {
+        .Some(n) => n,
+        .None => { return .Err(.Invalid { message: "face size byte count overflows u64" }) }
+    }
+    let a = match shm_add(SHM_HEADER_LEN, verts) { .Some(n) => n, .None => { return .Err(.Invalid { message: "mesh buffer is too large to encode" }) } }
+    let b = match shm_add(a, indices) { .Some(n) => n, .None => { return .Err(.Invalid { message: "mesh buffer is too large to encode" }) } }
+    let c = match shm_add(b, sizes) { .Some(n) => n, .None => { return .Err(.Invalid { message: "mesh buffer is too large to encode" }) } }
+    .Ok(c)
+}
+
+priv fn shm_mul(a: u64, b: u64) -> Option<u64> {
+    let r = try { a.checked_mul(b)? } catch { std.Overflow { .. } => { return .None } }
+    .Some(r)
+}
+
+priv fn shm_add(a: u64, b: u64) -> Option<u64> {
+    let r = try { a.checked_add(b)? } catch { std.Overflow { .. } => { return .None } }
+    .Some(r)
+}
+
+pub fn mesh_shm_path(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let base = scratch_dir()
+    let clean = shm_sanitize_name(name)
+    let pid: u32 = std.os.current_pid()
+    std.path.join(base, "mesh-${clean}-${pid}.bin")
+}
+
+pub fn write_mesh_shm(name: str, mesh: MeshBuffers) -> Result<str, ShmError> needs { std.sys.Env, std.sys.Fs } {
+    let path = mesh_shm_path(name)
+    match write_mesh_shm_to(path.clone(), mesh) {
+        .Ok(()) => .Ok(path),
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn write_mesh_shm_to(path: str, mesh: MeshBuffers) -> Result<(), ShmError> needs { std.sys.Fs } {
+    match MeshBuffers.validate(mesh.clone()) {
+        .Ok(()) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let expected: u64 = match MeshBuffers.encoded_len(mesh.clone()) {
+        .Ok(n) => n,
+        .Err(e) => { return .Err(e) }
+    }
+    let _ = expected
+    let parent: str = try { std.path.parent_in(std.path.host_flavor(), path)? } catch { std.NotFound { .. } => "" }
+    let dir: str = if parent.len() == 0 { "." } else { parent }
+    if parent.len() != 0 {
+        match shm_ensure_private_dir(dir) {
+            .Ok(()) => {}
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    let vertex_count: u64 = mesh.vertex_count()
+    let face_count: u64 = mesh.face_count()
+    let face_vert_count: u64 = mesh.face_verts.len()
+    let payload = Vec.new<u8>()
+    for value in mesh.verts.clone() {
+        payload.push_u32_le(std.f32.to_bits(value))
+    }
+    for value in mesh.face_verts.clone() {
+        payload.push_u32_le(value.to_u32())
+    }
+    for value in mesh.face_sizes.clone() {
+        payload.push_u32_le(value.to_u32())
+    }
+    let header: [u8; 44] = [0u8; 44]
+    let magic = b"BAMESH01"
+    let mi: u64 = 0u64
+    while mi < 8u64 {
+        header[mi] = magic[mi]
+        mi = mi + 1u64
+    }
+    shm_put_u32_le(mut header, 8u64, SHM_FORMAT_VERSION)
+    shm_put_u64_le(mut header, 12u64, vertex_count)
+    shm_put_u64_le(mut header, 20u64, face_count)
+    shm_put_u64_le(mut header, 28u64, face_vert_count)
+    let checksum = shm_checksum(header[0..36], payload.view_of())
+    shm_put_u64_le(mut header, 36u64, checksum)
+
+    let name: str = try { std.path.file_name_in(std.path.host_flavor(), path)? } catch { std.NotFound { .. } => "mesh.bin" }
+    let pid: u32 = std.os.current_pid()
+    let last_err: str = "temporary file collision"
+    let attempt: u64 = 0u64
+    while attempt < 16u64 {
+        let tmp = std.path.join(dir, ".${name}.tmp-${pid}-${attempt}")
+        match shm_create_file(tmp.clone(), header, payload.view_of()) {
+            .Ok(()) => {}
+            .Err(msg) => {
+                if msg == "__exists__" {
+                    attempt = attempt + 1u64
+                    continue
+                }
+                return .Err(.Io { action: "write", path: path.clone(), message: msg })
+            }
+        }
+        match shm_rename_file(tmp.clone(), path.clone()) {
+            .Ok(()) => { return .Ok(()) }
+            .Err(msg) => {
+                let _ = try { std.sys.Fs.remove(tmp.clone())? } catch { std.sys.IoError { .. } => {} }
+                return .Err(.Io { action: "replace", path: path.clone(), message: msg })
+            }
+        }
+    }
+    .Err(.Io { action: "create a temporary file for", path: path.clone(), message: last_err })
+}
+
+priv fn shm_create_file(tmp: str, header: [u8], payload: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    let os_tmp = std.path.OsPath.from_str(tmp)
+    let fd = try {
+        std.sys.Fs.open_mode_os(os_tmp, .CreateNew, 384u32)?
+    } catch { std.sys.IoError { kind, .. } => {
+        if kind is .Exists { return .Err("__exists__") }
+        return .Err(std.sys.IoKind.message(kind))
+    } }
+    let err: Option<str> = try {
+        std.sys.Fs.write_all(fd, header)?
+        std.sys.Fs.write_all(fd, payload)?
+        std.sys.Fs.sync(fd, .Ordered)?
+        .None
+    } catch { std.sys.IoError { kind, .. } => .Some(std.sys.IoKind.message(kind)) }
+    std.sys.Fs.close_quiet(fd)
+    match err {
+        .Some(m) => .Err(m),
+        .None => .Ok(())
+    }
+}
+
+priv fn shm_rename_file(from: str, to: str) -> Result<(), str> needs { std.sys.Fs } {
+    let err: Option<str> = try {
+        std.sys.Fs.rename(from, to)?
+        .None
+    } catch { std.sys.IoError { kind, .. } => .Some(std.sys.IoKind.message(kind)) }
+    match err {
+        .Some(m) => .Err(m),
+        .None => .Ok(())
+    }
+}
+
+pub fn read_mesh_shm(path: str) -> Result<MeshBuffers, ShmError> needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read(path.clone())? } catch { std.sys.IoError { kind, .. } => {
+        return .Err(.Io { action: "read", path: path.clone(), message: std.sys.IoKind.message(kind) })
+    } }
+    decode_mesh_shm(data.view_of(), path)
+}
+
+pub fn remove_mesh_shm(path: str) -> Result<(), ShmError> needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path.clone())? } catch { std.sys.IoError { kind, .. } => {
+        return .Err(.Io { action: "remove", path: path.clone(), message: std.sys.IoKind.message(kind) })
+    } }
+    .Ok(())
+}
+
+pub fn decode_mesh_shm(data: [u8], path: str) -> Result<MeshBuffers, ShmError> {
+    let actual: u64 = data.len()
+    if actual < SHM_HEADER_LEN {
+        return .Err(.Truncated { expected: SHM_HEADER_LEN, actual: actual })
+    }
+    let magic = b"BAMESH01"
+    let mi: u64 = 0u64
+    while mi < 8u64 {
+        if data[mi] != magic[mi] {
+            return .Err(.BadMagic)
+        }
+        mi = mi + 1u64
+    }
+    let version = shm_get_u32_le(data, 8u64)
+    if version != SHM_FORMAT_VERSION {
+        return .Err(.UnsupportedVersion { version: version })
+    }
+    let vertex_count = shm_get_u64_le(data, 12u64)
+    let face_count = shm_get_u64_le(data, 20u64)
+    let face_vert_count = shm_get_u64_le(data, 28u64)
+    let declared_checksum = shm_get_u64_le(data, 36u64)
+    let vbytes = match shm_mul(vertex_count, 12u64) {
+        .Some(n) => n,
+        .None => { return .Err(.Invalid { message: "encoded mesh size overflows u64" }) }
+    }
+    let ibytes = match shm_mul(face_vert_count, 4u64) {
+        .Some(n) => n,
+        .None => { return .Err(.Invalid { message: "encoded mesh size overflows u64" }) }
+    }
+    let sbytes = match shm_mul(face_count, 4u64) {
+        .Some(n) => n,
+        .None => { return .Err(.Invalid { message: "encoded mesh size overflows u64" }) }
+    }
+    let p1 = match shm_add(vbytes, ibytes) { .Some(n) => n, .None => { return .Err(.Invalid { message: "encoded mesh size overflows u64" }) } }
+    let payload_bytes = match shm_add(p1, sbytes) { .Some(n) => n, .None => { return .Err(.Invalid { message: "encoded mesh size overflows u64" }) } }
+    let expected = match shm_add(SHM_HEADER_LEN, payload_bytes) { .Some(n) => n, .None => { return .Err(.Invalid { message: "encoded mesh size overflows u64" }) } }
+    if actual < expected {
+        return .Err(.Truncated { expected: expected, actual: actual })
+    }
+    if actual > expected {
+        return .Err(.Trailing { expected: expected, actual: actual })
+    }
+    let payload: [u8] = data[SHM_HEADER_LEN..]
+    let actual_checksum = shm_checksum(data[0..36], payload)
+    if actual_checksum != declared_checksum {
+        return .Err(.Checksum { expected: declared_checksum, actual: actual_checksum })
+    }
+    let cursor: u64 = 0u64
+    let verts = Vec.with_capacity<f32>(vertex_count * 3u64)
+    let nv: u64 = 0u64
+    while nv < vertex_count * 3u64 {
+        let bits = shm_get_u32_le(payload, cursor)
+        verts.push(std.f32.from_bits(bits))
+        cursor = cursor + 4u64
+        nv = nv + 1u64
+    }
+    let face_verts = Vec.with_capacity<i32>(face_vert_count)
+    let fi: u64 = 0u64
+    while fi < face_vert_count {
+        let bits = shm_get_u32_le(payload, cursor)
+        face_verts.push(bits.to_i32())
+        cursor = cursor + 4u64
+        fi = fi + 1u64
+    }
+    let face_sizes = Vec.with_capacity<i32>(face_count)
+    let si: u64 = 0u64
+    while si < face_count {
+        let bits = shm_get_u32_le(payload, cursor)
+        face_sizes.push(bits.to_i32())
+        cursor = cursor + 4u64
+        si = si + 1u64
+    }
+    let mesh = MeshBuffers { verts: verts.clone(), face_verts: face_verts.clone(), face_sizes: face_sizes.clone() }
+    match MeshBuffers.validate(mesh.clone()) {
+        .Ok(()) => .Ok(mesh),
+        .Err(e) => .Err(.Invalid { message: "${ShmError.message(e)} (from $path)" })
+    }
+}
+
+pub fn shm_checksum(header_prefix: [u8], payload: [u8]) -> u64 {
+    let hash: u64 = FNV_OFFSET_BASIS
+    let i: u64 = 0u64
+    while i < header_prefix.len() {
+        hash = hash ^ header_prefix[i].to_u64()
+        hash = hash.wrapping_mul(FNV_PRIME)
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < payload.len() {
+        hash = hash ^ payload[j].to_u64()
+        hash = hash.wrapping_mul(FNV_PRIME)
+        j = j + 1u64
+    }
+    hash
+}
+
+priv fn shm_ensure_private_dir(parent: str) -> Result<(), ShmError> needs { std.sys.Fs } {
+    let existed = try { std.sys.Fs.exists(parent.clone())? } catch { std.sys.IoError { .. } => false }
+    try { std.sys.Fs.make_dir_all(parent.clone())? } catch { std.sys.IoError { kind, .. } => {
+        return .Err(.Io { action: "create directory", path: parent.clone(), message: std.sys.IoKind.message(kind) })
+    } }
+    if !existed && !std.os.windows() {
+        shm_chmod_dir(parent)
+    }
+    .Ok(())
+}
+
+priv fn shm_sanitize_name(name: str) -> str {
+    let out = std.text.with_capacity(48)
+    let i: u64 = 0u64
+    while i < name.len() {
+        if out.len() >= 48u64 {
+            break
+        }
+        let b: u8 = name.byte(i)
+        if b < 128u8 {
+            if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' {
+                out.push_byte(b)
+            } else {
+                out.push("_")
+            }
+            i = i + 1u64
+        } else {
+            out.push("_")
+            let adv: u64 = 1u64
+            if b >= 240u8 { adv = 4u64 }
+            else if b >= 224u8 { adv = 3u64 }
+            else if b >= 192u8 { adv = 2u64 }
+            i = i + adv
+        }
+    }
+    if out.len() == 0u64 {
+        return "mesh"
+    }
+    out
+}
+
+priv fn shm_put_u32_le(mut out: [u8], at: u64, value: u32) {
+    out[at] = (value & 255u32).to_u8()
+    out[at + 1u64] = ((value >> 8) & 255u32).to_u8()
+    out[at + 2u64] = ((value >> 16) & 255u32).to_u8()
+    out[at + 3u64] = ((value >> 24) & 255u32).to_u8()
+}
+
+priv fn shm_put_u64_le(mut out: [u8], at: u64, value: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out[at + i] = ((value >> (i * 8u64)) & 255u64).to_u8()
+        i = i + 1u64
+    }
+}
+
+priv fn shm_get_u32_le(bytes: [u8], at: u64) -> u32 {
+    let v: u64 = bytes[at].to_u64()
+        + bytes[at + 1u64].to_u64() * 256u64
+        + bytes[at + 2u64].to_u64() * 65536u64
+        + bytes[at + 3u64].to_u64() * 16777216u64
+    v.to_u32()
+}
+
+priv fn shm_get_u64_le(bytes: [u8], at: u64) -> u64 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        v = v + bytes[at + i].to_u64() * (1u64 << (i * 8u64))
+        i = i + 1u64
+    }
+    v
+}
+priv fn shm_chmod_dir(dir: str) needs { std.sys.Fs } {
+    let opened: Option<()> = try {
+        let fd = std.sys.Fs.open(dir, .Read)?
+        let _ = try { std.sys.set_file_mode(fd, 448u32)? } catch { std.sys.IoError { .. } => {} }
+        std.sys.Fs.close_quiet(fd)
+        .Some(())
+    } catch { std.sys.IoError { .. } => .None }
+    let _ = opened
+}

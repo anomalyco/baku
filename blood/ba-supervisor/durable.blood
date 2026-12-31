@@ -1,0 +1,145 @@
+namespace ba_supervisor
+
+pub const FNV_OFFSET: u64 = 0xcbf29ce484222325u64
+pub const FNV_PRIME: u64 = 0x100000001b3u64
+
+pub fn fnv(bytes: [u8]) -> u64 {
+    let hash: u64 = FNV_OFFSET
+    for b in bytes {
+        hash = (hash ^ b.to_u64()).wrapping_mul(FNV_PRIME)
+    }
+    hash
+}
+
+pub fn now_secs() -> u64 needs { SupOs } {
+    sos_now_ms() / 1000u64
+}
+
+pub fn now_secs_f64() -> f64 needs { SupOs } {
+    sos_now_secs_f64()
+}
+
+pub fn now_ms() -> u64 needs { SupOs } {
+    sos_now_ms()
+}
+
+pub fn sync_dir(path: str) -> Result<(), str> needs { SupOs } {
+    sos_sync_dir(path)
+}
+
+priv fn durable_parent(path: str) -> str {
+    match std.path.parent_view_in(std.path.host_flavor(), path.clone()) {
+        .Some(p) => {
+            let s = p.to_owned()
+            if s.len() == 0u64 { "." } else { s }
+        }
+        .None => "."
+    }
+}
+
+priv fn publish(path: str, data: [u8]) -> Result<(), str> needs { SupOs } {
+    let dir = durable_parent(path.clone())
+    let pid = sos_getpid()
+    let attempt: u64 = 0u64
+    let tmp = ""
+    let fd: i64 = -1i64
+    let opened = false
+    while attempt < 1024u64 && !opened {
+        let seq = sos_next_seq()
+        let candidate = std.path.join(dir.clone(), ".ba-write-${pid}-${seq}")
+        match sos_open_file_nofollow(candidate.clone(), SOS_OPEN_CREATE_NEW, 0o600u32) {
+            .Ok(f) => {
+                tmp = candidate.clone()
+                fd = f
+                opened = true
+            }
+            .Err(e) => {
+                if SupOs.last_errno() == 17i32 {
+                    attempt = attempt + 1u64
+                } else {
+                    return .Err(e)
+                }
+            }
+        }
+    }
+    if !opened {
+        return .Err("could not create a temporary file beside ${path}")
+    }
+    match sos_fd_write_replace(fd, data) {
+        .Err(e) => {
+            sos_close(fd)
+            match sos_unlink(tmp.clone()) {
+                .Ok(_) => {}
+                .Err(c) => { return .Err("${e}; removing ${tmp}: ${c}") }
+            }
+            return .Err(e)
+        }
+        .Ok(_) => {}
+    }
+    sos_close(fd)
+    match sos_rename(tmp.clone(), path.clone()) {
+        .Ok(_) => .Ok(())
+        .Err(e) => {
+            match sos_unlink(tmp.clone()) {
+                .Ok(_) => .Err(e)
+                .Err(c) => .Err("${e}; removing ${tmp}: ${c}")
+            }
+        }
+    }
+}
+
+pub fn write_atomic(path: str, data: [u8]) -> Result<(), str> needs { SupOs } {
+    publish(path.clone(), data)?
+    sync_dir(durable_parent(path))
+}
+
+pub fn write_atomic_str(path: str, text: str) -> Result<(), str> needs { SupOs } {
+    write_atomic(path, std.bytes.of_str(text))
+}
+
+pub fn remove_file(path: str) -> Result<(), str> needs { SupOs } {
+    match sos_unlink(path.clone()) {
+        .Ok(_) => sync_dir(durable_parent(path))
+        .Err(_) => {
+            if SupOs.last_errno() == 2i32 {
+                .Ok(())
+            } else {
+                .Err(sos_last_error("remove ${path}"))
+            }
+        }
+    }
+}
+
+pub fn read_json_file(path: str) -> Result<Option<std.json.Value>, str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path.clone())? } catch { std.sys.IoError { kind, .. } => {
+        if kind is .NotFound {
+            return .Ok(.None)
+        }
+        return .Err("read ${path}: io error")
+    } }
+    let text = std.text.from_utf8_lossy(raw)
+    let v = try { std.json.Value.parse(text)? } catch { _ => { return .Err("parse ${path}: invalid json") } }
+    .Ok(.Some(v))
+}
+
+pub fn write_diag(root: str, session: str, pid: u32, last_rss: u64, peak_rss: u64, clean_exit: bool) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    let logs = logs_dir(root)
+    match sos_mkdir_0700(logs.clone()) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let obj = std.json.object()
+    obj.push("pid", std.json.Value.from_u64(pid.to_u64()))
+    obj.push("last_rss_bytes", std.json.Value.from_u64(last_rss))
+    obj.push("peak_rss_bytes", std.json.Value.from_u64(peak_rss))
+    obj.push("clean_exit", std.json.Value.Bool { value: clean_exit })
+    let json = ba_protocol.json_encode_sorted(obj.finish())
+    let path = session_diag_path(root, session)
+    let r = write_atomic(path, std.bytes.of_str(json))
+    match r {
+        .Ok(_) => .Ok(())
+        .Err(e) => {
+            if SupOs.last_errno() == 2i32 { .Ok(()) } else { .Err(e) }
+        }
+    }
+}

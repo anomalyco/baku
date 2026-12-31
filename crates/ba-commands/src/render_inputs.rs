@@ -12,7 +12,7 @@ pub(crate) use scan::{library_chain, record_path, resolve_export_path};
 pub use scan::library_owners;
 
 use crate::file_rollback;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},

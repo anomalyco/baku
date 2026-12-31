@@ -1,0 +1,581 @@
+namespace ba_cli
+
+// `ba spatial.visual_diff` and `ba diff.visual`: CLI parsing, describe doc,
+// daemon forwarding, and local RT_VISUAL_DIFF_OP execution with parity with
+// `crates/ba-cli/src/diff_cmd.rs`.
+
+pub const DIFF_HELP: str = r#"ba spatial.visual_diff (alias: ba diff.visual) — Visual 3D Geometry Diff & Contact Sheet
+Usage:
+  ba spatial.visual_diff --before <FILE|SNAPSHOT> [--after <FILE|SNAPSHOT>] [--out <DIFF.png>] [OPTIONS]
+  ba spatial.visual_diff --json '{"before":"before.blend","after":"after.blend","out":"diff.png"}'
+
+Options:
+  --before <PATH|SNAP>   Baseline .blend/.glb/.gltf/.obj/.stl path or session snapshot name (required)
+  --after <PATH|SNAP>    Candidate .blend/.glb/.gltf/.obj/.stl path or snapshot (defaults to active session)
+  --out, -o <PATH.png>   Output multi-view Visual 3D Diff Contact Sheet PNG (default: visual_diff.png)
+  --tolerance <METERS>   Surface & transform tolerance in meters (default: 0.0005 = 0.5 mm)
+  --views <LIST>         Comma-separated or JSON array of views (before,after,3/4,rear_3/4,front,side,top,diff_3q,diff_ortho)
+  --mode <MODE>          overlay (default: color-coded clay + translucent removed ghost) | heatmap | both
+  --device <DEV>         GPU | CPU | AUTO (default: GPU on macOS Metal, AUTO elsewhere)
+  --spp <N>              Cycles samples per pixel per tile (default: 24)
+  --size <WxH>           Per-tile resolution (default: 480x420)
+  --render <true|false>  Render contact sheet PNG (default: true; --no-render skips rendering)
+  --preset <PRESET>      cycles (default) | workbench (fast pure-Rust rasterizer, no Cycles)
+"#;
+
+const DF_DESCRIBE_PARAMS_JSON: str = r#"{"after":"string (optional) — path to .blend/.glb/.obj/.stl or snapshot name; defaults to current active session","before":"string (required) — path to .blend/.glb/.obj/.stl or snapshot name","contact_sheet":"boolean (alias for render)","device":"'GPU' | 'CPU' | 'AUTO'","mode":"'overlay' | 'heatmap' | 'both' (default 'overlay')","out":"string (optional, default 'visual_diff.png') — output PNG contact sheet path","preset":"'cycles' | 'workbench' (default 'cycles') — 'workbench' renders via fast pure-Rust rasterizer without launching Cycles","render":"boolean (default true) — set false to return pure geometry/object diff without rendering","spp":"integer (default 24)","tolerance":"number (optional, default 0.0005 = 0.5 mm) — surface/transform tolerance in meters","views":"string[] (optional) — views such as ['before','after','3/4','rear_3/4','side','top'] or ['3/4','front','side','top']"}"#;
+
+const DF_DESCRIBE_RETURNS_JSON: str = r#"{"added_objects":"array (emerald green #2ecc71)","deformed_objects":"array with exact max_disp_m, mean_disp_m, changed_area_pct, changed_bbox, max_disp_world","identical":"boolean","moved_objects":"array with exact delta_pos, delta_rot_deg, delta_scale (amber #f39c12)","out_image":"string","removed_objects":"array (translucent magenta ghost #e84393)","summary":"string","tolerance_m":"number","unchanged_count":"integer"}"#;
+
+const DF_DESCRIBE_EXAMPLES_JSON: str = r#"[{"after":"after.blend","before":"before.blend","out":"diff.png"},{"before":"base_snap","mode":"both","out":"live_diff.png","tolerance":0.0005}]"#;
+
+/// True for the two visual-diff command aliases.
+pub fn is_diff_cmd(cmd: str) -> bool {
+    cmd == "spatial.visual_diff" || cmd == "diff.visual"
+}
+
+priv fn df_handle(cmd: str) -> bool {
+    cmd == "spatial.visual_diff" || cmd == "diff.visual"
+}
+
+/// True when a describe argument list names the visual diff command.
+pub fn diff_matches_describe(args: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        if df_handle(args[i].clone()) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn df_parse_value(raw: str) -> Result<std.json.Value, str> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw)
+    match parsed {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(std.json.Bad.format(e))
+    }
+}
+
+/// Execute `ba describe spatial.visual_diff [--full]`.
+pub fn exec_diff_describe(g: Globals, args: Vec<str>) -> i32
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let full = false
+    let name = "spatial.visual_diff"
+    let mut_found = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--full" {
+            full = true
+        }
+        if !mut_found && df_handle(a.clone()) {
+            name = a.clone()
+            mut_found = true
+        }
+        i = i + 1
+    }
+    let _ = mut_found
+    let doc = std.json.object()
+    doc.push("name", std.json.Value.Str { value: name.clone() })
+    let aliases = ba_protocol.json_empty_arr()
+    ba_protocol.json_arr_push(mut aliases, std.json.Value.Str { value: "spatial.visual_diff" })
+    ba_protocol.json_arr_push(mut aliases, std.json.Value.Str { value: "diff.visual" })
+    doc.push("aliases", aliases)
+    doc.push("category", std.json.Value.Str { value: "spatial" })
+    doc.push("summary", std.json.Value.Str { value: "Pure-Rust 3D BVH geometry diff classifying added, removed, moved, and deformed objects with a multi-view color-coded Cycles contact sheet." })
+    match df_parse_value(DF_DESCRIBE_PARAMS_JSON) {
+        .Ok(v) => doc.push("params", v)
+        .Err(_) => doc.push("params", std.json.Value.Null)
+    }
+    match df_parse_value(DF_DESCRIBE_RETURNS_JSON) {
+        .Ok(v) => doc.push("returns", v)
+        .Err(_) => doc.push("returns", std.json.Value.Null)
+    }
+    if full {
+        match df_parse_value(DF_DESCRIBE_EXAMPLES_JSON) {
+            .Ok(v) => doc.push("examples", v)
+            .Err(_) => {}
+        }
+    }
+    cli_print_json(doc.finish(), g.pretty)
+    EXIT_OK
+}
+
+priv fn df_u64_parse(raw: str) -> Option<u64> {
+    if raw.len() == 0 {
+        return .None
+    }
+    let start: u64 = if raw.byte(0) == 43u8 { 1u64 } else { 0u64 }
+    if start >= raw.len() {
+        return .None
+    }
+    let i: u64 = start
+    while i < raw.len() {
+        if !std.text.is_ascii_digit(raw.byte(i)) {
+            return .None
+        }
+        i = i + 1
+    }
+    let text: str = raw[start..raw.len()].clone()
+    try {
+        .Some(std.text.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn df_f64_parse(raw: str) -> Option<f64> {
+    if raw.len() == 0 {
+        return .None
+    }
+    let text = raw.clone()
+    if raw.byte(0) == 43u8 {
+        if raw.len() < 2 {
+            return .None
+        }
+        let next = raw.byte(1)
+        if next == 43u8 || next == 45u8 {
+            return .None
+        }
+        text = raw[1..raw.len()].clone()
+    }
+    let parsed: Result<f64, std.Malformed> = try std.num.parse_f64(text)
+    match parsed {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn df_split_eq(arg: str) -> Option<(str, str)> {
+    let i: u64 = 0
+    while i < arg.len() {
+        if arg.byte(i) == 61u8 {
+            let left: str = arg[0..i].clone()
+            let right: str = arg[i + 1..arg.len()].clone()
+            return .Some((move left, move right))
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn df_apply_flag(mut map: std.json.Value, key: str, val: str) -> Result<(), str> {
+    if key == "before" {
+        ba_protocol.json_obj_set(mut map, "before", std.json.Value.Str { value: val.clone() })
+    } else if key == "after" {
+        ba_protocol.json_obj_set(mut map, "after", std.json.Value.Str { value: val.clone() })
+    } else if key == "out" || key == "path" {
+        ba_protocol.json_obj_set(mut map, "out", std.json.Value.Str { value: val.clone() })
+    } else if key == "tolerance" || key == "tol" {
+        let parsed = df_f64_parse(val)
+        let .Some(n) = parsed else {
+            return .Err("--${key} expects a float in meters")
+        }
+        if std.f64.is_finite(n) {
+            ba_protocol.json_obj_set(mut map, "tolerance", std.json.Value.from_f64(n))
+        } else {
+            ba_protocol.json_obj_set(mut map, "tolerance", std.json.Value.Null)
+        }
+    } else if key == "views" {
+        if std.text.starts_with(val.trim_start(), "[") {
+            let parsed = df_parse_value(val)
+            let arr = match parsed {
+                .Ok(v) => v
+                .Err(e) => return .Err("invalid --views JSON array: ${e}")
+            }
+            ba_protocol.json_obj_set(mut map, "views", arr)
+        } else {
+            let parts = std.text.split(val, ",")
+            let arr = ba_protocol.json_empty_arr()
+            for part in parts {
+                let t = part.trim()
+                if t.len() > 0 {
+                    ba_protocol.json_arr_push(mut arr, std.json.Value.Str { value: t })
+                }
+            }
+            ba_protocol.json_obj_set(mut map, "views", arr)
+        }
+    } else if key == "mode" {
+        ba_protocol.json_obj_set(mut map, "mode", std.json.Value.Str { value: val.clone() })
+    } else if key == "device" {
+        ba_protocol.json_obj_set(mut map, "device", std.json.Value.Str { value: val.clone() })
+    } else if key == "spp" || key == "samples" {
+        let parsed = df_u64_parse(val)
+        let .Some(n) = parsed else {
+            return .Err("--${key} expects a positive integer")
+        }
+        ba_protocol.json_obj_set(mut map, "spp", std.json.Value.from_u64(n))
+    } else if key == "tile-width" || key == "tile_width" || key == "width" {
+        let parsed = df_u64_parse(val)
+        let .Some(n) = parsed else {
+            return .Err("--${key} expects a positive integer")
+        }
+        ba_protocol.json_obj_set(mut map, "tile_width", std.json.Value.from_u64(n))
+    } else if key == "tile-height" || key == "tile_height" || key == "height" {
+        let parsed = df_u64_parse(val)
+        let .Some(n) = parsed else {
+            return .Err("--${key} expects a positive integer")
+        }
+        ba_protocol.json_obj_set(mut map, "tile_height", std.json.Value.from_u64(n))
+    } else if key == "size" {
+        let pair: Option<(str, str)> = .None
+        let k: u64 = 0
+        while k < val.len() {
+            if val.byte(k) == 120u8 {
+                let left: str = val[0..k].clone()
+                let right: str = val[k + 1..val.len()].clone()
+                pair = .Some((move left, move right))
+                break
+            }
+            k = k + 1
+        }
+        if pair is .None {
+            let k2: u64 = 0
+            while k2 < val.len() {
+                if val.byte(k2) == 88u8 {
+                    let left: str = val[0..k2].clone()
+                    let right: str = val[k2 + 1..val.len()].clone()
+                    pair = .Some((move left, move right))
+                    break
+                }
+                k2 = k2 + 1
+            }
+        }
+        let .Some(p) = pair else {
+            return .Err("--size expects WxH (e.g. 480x420)")
+        }
+        let w = df_u64_parse(p.0)
+        let .Some(wn) = w else {
+            return .Err("invalid width in --size")
+        }
+        let h = df_u64_parse(p.1)
+        let .Some(hn) = h else {
+            return .Err("invalid height in --size")
+        }
+        ba_protocol.json_obj_set(mut map, "tile_width", std.json.Value.from_u64(wn))
+        ba_protocol.json_obj_set(mut map, "tile_height", std.json.Value.from_u64(hn))
+    } else if key == "render" || key == "contact-sheet" || key == "contact_sheet" {
+        let low = std.text.ascii_lower_str(val)
+        let b = false
+        if low == "true" || low == "1" || low == "yes" {
+            b = true
+        } else if low == "false" || low == "0" || low == "no" {
+            b = false
+        } else {
+            return .Err("--${key} expects true or false")
+        }
+        ba_protocol.json_obj_set(mut map, "render", std.json.Value.Bool { value: b })
+    } else if key == "preset" {
+        ba_protocol.json_obj_set(mut map, "preset", std.json.Value.Str { value: val.clone() })
+    } else {
+        return .Err("unknown option '--${key}'")
+    }
+    .Ok(())
+}
+
+priv fn df_parse_cli_args(args: Vec<str>) -> Result<std.json.Value, str> {
+    let map = ba_protocol.json_empty_obj()
+    let positionals = Vec.new<str>()
+    let i: u64 = 0
+    while i < args.len() {
+        let tok = args[i].clone()
+        if tok == "--json" {
+            i = i + 1
+            if i >= args.len() {
+                return .Err("--json requires a JSON object string")
+            }
+            let raw = args[i].clone()
+            let parsed = df_parse_value(raw)
+            let obj = match parsed {
+                .Ok(v) => v
+                .Err(e) => return .Err("invalid --json payload: ${e}")
+            }
+            if !obj.is_object() {
+                return .Err("--json payload must be a JSON object")
+            }
+            let keys = ba_protocol.json_obj_keys(obj.clone())
+            for k in keys {
+                let v = ba_protocol.json_obj_get(obj.clone(), k.clone()) ?? std.json.Value.Null
+                ba_protocol.json_obj_set(mut map, k, v)
+            }
+            i = i + 1
+            continue
+        }
+        if std.text.starts_with(tok, "--") {
+            let flag = tok[2..tok.len()].clone()
+            if flag == "no-render" || flag == "no_render" || flag == "no-contact-sheet" || flag == "no_contact_sheet" {
+                ba_protocol.json_obj_set(mut map, "render", std.json.Value.Bool { value: false })
+                i = i + 1
+                continue
+            }
+            let k = flag.clone()
+            let mut_inline: Option<str> = .None
+            if df_split_eq(flag.clone()) is .Some(pair) {
+                k = pair.0.clone()
+                mut_inline = .Some(pair.1.clone())
+            }
+            let val_str = ""
+            if mut_inline is .Some(v) {
+                val_str = v
+            } else {
+                i = i + 1
+                if i >= args.len() {
+                    return .Err("--${k} expects a value")
+                }
+                val_str = args[i].clone()
+            }
+            df_apply_flag(mut map, k.clone(), val_str)?
+            i = i + 1
+            continue
+        }
+        if tok == "-o" {
+            i = i + 1
+            if i >= args.len() {
+                return .Err("-o expects an output PNG path")
+            }
+            ba_protocol.json_obj_set(mut map, "out", std.json.Value.Str { value: args[i].clone() })
+            i = i + 1
+            continue
+        }
+        if std.text.starts_with(tok, "-") {
+            return .Err("unknown flag '${tok}'")
+        }
+        positionals.push(tok)
+        i = i + 1
+    }
+    let mut_pidx: u64 = 0
+    if mut_pidx < positionals.len() && ba_protocol.json_obj_get(map.clone(), "before").is_none() {
+        ba_protocol.json_obj_set(mut map, "before", std.json.Value.Str { value: positionals[mut_pidx].clone() })
+        mut_pidx = mut_pidx + 1
+    }
+    if mut_pidx < positionals.len() && ba_protocol.json_obj_get(map.clone(), "after").is_none() {
+        ba_protocol.json_obj_set(mut map, "after", std.json.Value.Str { value: positionals[mut_pidx].clone() })
+        mut_pidx = mut_pidx + 1
+    }
+    if mut_pidx < positionals.len() && ba_protocol.json_obj_get(map.clone(), "out").is_none() {
+        ba_protocol.json_obj_set(mut map, "out", std.json.Value.Str { value: positionals[mut_pidx].clone() })
+        mut_pidx = mut_pidx + 1
+    }
+    if mut_pidx < positionals.len() {
+        return .Err("unexpected extra argument '${positionals[mut_pidx]}'")
+    }
+    .Ok(map)
+}
+
+priv fn df_expand_tilde(raw: str) -> str needs { std.sys.Env } {
+    if raw == "~" || std.text.starts_with(raw, "~/") || (std.os.windows() && std.text.starts_with(raw, "~\\")) {
+        return ba_protocol.expand_home(raw)
+    }
+    raw.clone()
+}
+
+priv fn df_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => {
+        return false
+    } }
+    match st.kind {
+        .File => true
+        _ => false
+    }
+}
+
+priv fn df_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => {
+        return false
+    } }
+    match st.kind {
+        .Dir => true
+        _ => false
+    }
+}
+
+priv fn df_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => {
+        return false
+    } }
+    let _ = st
+    true
+}
+
+priv fn df_looks_like_snapshot(s: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let p = df_expand_tilde(s)
+    if df_is_file(p) {
+        return false
+    }
+    if std.text.contains(s, "/") || std.text.contains(s, "\\") || std.text.contains(s, ".") {
+        return false
+    }
+    true
+}
+
+priv fn df_absolute(raw: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let p = df_expand_tilde(raw)
+    if ba_protocol.is_absolute_path(p) {
+        return .Some(p)
+    }
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => {
+        return .None
+    } }
+    .Some(ba_protocol.absolutize(p, cwd))
+}
+
+priv fn df_read_owner_is_daemon(path: str) -> bool needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(text)
+    match parsed {
+        .Ok(v) => {
+            if ba_protocol.json_str(v, "owner") is .Some(owner) {
+                return owner == "ba-daemon"
+            }
+            false
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn df_maybe_forward(g: Globals, cmd: str, params: std.json.Value) -> Option<Result<std.json.Value, CliError>>
+    needs { std.sys.Host, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    let after_none = match ba_protocol.json_obj_get(params.clone(), "after") {
+        .None => true
+        .Some(v) => v.is_null()
+    }
+    let before_snap = if ba_protocol.json_str(params.clone(), "before") is .Some(s) {
+        df_looks_like_snapshot(s)
+    } else {
+        false
+    }
+    let after_snap = if ba_protocol.json_str(params.clone(), "after") is .Some(s) {
+        df_looks_like_snapshot(s)
+    } else {
+        false
+    }
+    let needs_session = after_none || before_snap || after_snap
+    if !needs_session || g.native_strict {
+        return .None
+    }
+    let root = cli_runtime_root(g)
+    let sid = session_name(g)
+    let native_dir = std.path.join(std.path.join(root, "native"), "session-${sid}")
+    let scene_bin = std.path.join(native_dir.clone(), "scene.bin")
+    let snapshots = std.path.join(native_dir.clone(), "snapshots")
+    if df_is_file(scene_bin) || df_is_dir(snapshots) {
+        let owner_file = std.path.join(native_dir.clone(), "session.json")
+        if !df_read_owner_is_daemon(owner_file) {
+            return .None
+        }
+    }
+    let forwarded = params.clone()
+    let keys: Vec<str> = ["before", "after", "out", "path"]
+    for key in keys {
+        if ba_protocol.json_str(forwarded.clone(), key.clone()) is .Some(s) {
+            let p = df_expand_tilde(s)
+            let qualifies = key == "out" || key == "path" || df_path_exists(p.clone())
+            if qualifies {
+                if df_absolute(p.clone()) is .Some(abs) {
+                    ba_protocol.json_obj_set(mut forwarded, key, std.json.Value.Str { value: abs })
+                }
+            }
+        }
+    }
+    let resolved = match sess_resolve_for_call(g.clone(), .Disabled) {
+        .Ok(r) => r,
+        .Err(_) => return .None
+    }
+    let req = ba_protocol.Request {
+        id: .Some("cli-diff".clone()),
+        cmd: cmd.clone(),
+        params: forwarded,
+        token: resolved.token.clone(),
+        protocol: ba_protocol.PROTOCOL_VERSION,
+        extensions: .None,
+    }
+    match ba_supervisor.rpc_call(resolved.socket_path.clone(), req, ba_protocol.SILENCE_LIMIT_MS) {
+        .Ok { resp } => {
+            match resp.error {
+                .Some(err) => {
+                    let ce = cli_err(err.code.clone(), err.message.clone())
+                    if err.fix_hint is .Some(h) {
+                        if !h.is_empty() { ce.fix_hint = h.clone() }
+                    }
+                    if err.details is .Some(d) {
+                        ce.details = .Some(d.clone())
+                    }
+                    .Some(.Err(ce))
+                }
+                .None => {
+                    let val = match resp.result {
+                        .Some(v) => v,
+                        .None => std.json.Value.Null
+                    }
+                    .Some(.Ok(val))
+                }
+            }
+        }
+        .Unsent { .. } => .None,
+        .NoReply { msg } => .Some(.Err(cli_err_connection(msg))),
+        .Silent { msg } => {
+            let err = cli_err_connection(msg)
+            let o = std.json.object()
+            o.push("silent_ms", .from_u64(ba_protocol.SILENCE_LIMIT_MS))
+            err.details = .Some(o.finish())
+            .Some(.Err(err))
+        }
+        .Err { msg } => .Some(.Err(cli_err_connection(msg))),
+    }
+}
+
+priv fn df_local(g: Globals, params: std.json.Value) -> i32
+    needs { std.sys.Stdio, ba_bridge.Bridge } {
+    let raw = std.json.Value.encode(params)
+    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_VISUAL_DIFF_OP, std.bytes.of_str(raw))
+    if rc != 0 {
+        let msg = ba_bridge.take_err_str()
+        return cli_print_err(cli_err_validation(msg), g.pretty)
+    }
+    let out = ba_bridge.take_out_str()
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(out)
+    match parsed {
+        .Ok(v) => {
+            cli_print_json(v, g.pretty)
+            EXIT_OK
+        }
+        .Err(_) => cli_print_err(cli_err_internal("invalid visual diff response JSON"), g.pretty)
+    }
+}
+
+/// Execute `ba spatial.visual_diff` / `ba diff.visual` and return exit status.
+pub fn exec_diff(g: Globals, cmd: str, args: Vec<str>) -> i32
+    needs { std.sys.Host, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    let k: u64 = 0
+    while k < args.len() {
+        if args[k] == "-h" || args[k] == "--help" {
+            cli_print_text(DIFF_HELP)
+            return EXIT_OK
+        }
+        k = k + 1
+    }
+    let parsed = df_parse_cli_args(args)
+    let params = match parsed {
+        .Ok(p) => p
+        .Err(msg) => {
+            return cli_print_err(
+                cli_err_hint("VALIDATION_ERROR", msg, "Run `ba spatial.visual_diff --help`."),
+                g.pretty,
+            )
+        }
+    }
+    let forwarded = df_maybe_forward(g, cmd, params.clone())
+    match forwarded {
+        .Some(.Ok(val)) => {
+            cli_print_json(val, g.pretty)
+            EXIT_OK
+        }
+        .Some(.Err(err)) => cli_print_err(err, g.pretty),
+        .None => df_local(g, params),
+    }
+}

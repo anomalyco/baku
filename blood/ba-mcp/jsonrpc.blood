@@ -1,0 +1,113 @@
+namespace ba_mcp
+
+// Minimal JSON-RPC 2.0 message builders shared by the MCP server
+// (crates/ba-mcp/src/jsonrpc.rs).
+
+pub const JSONRPC_VERSION: str = "2.0"
+
+// JSON-RPC 2.0 reserved error codes.
+pub const PARSE_ERROR: i64 = -32700i64
+pub const INVALID_REQUEST: i64 = -32600i64
+pub const METHOD_NOT_FOUND: i64 = -32601i64
+pub const INVALID_PARAMS: i64 = -32602i64
+pub const INTERNAL_ERROR: i64 = -32603i64
+// Implementation-defined server error code for "retry when some work finished".
+pub const BUSY: i64 = -32000i64
+// MCP unsupported protocol version.
+pub const MODERN_META_ERROR: i64 = -32022i64
+
+/// A protocol-level JSON-RPC error (as opposed to a tool execution error).
+pub struct ProtocolError {
+    pub code: i64
+    pub message: str
+    pub data: Option<std.json.Value>
+}
+
+pub fn ProtocolError.new(code: i64, message: str) -> ProtocolError {
+    ProtocolError { code: code, message: message.clone(), data: .None }
+}
+
+pub fn ProtocolError.with_data(move e: ProtocolError, data: std.json.Value) -> ProtocolError {
+    e.data = .Some(data.clone())
+    e
+}
+
+pub fn ProtocolError.invalid_params(message: str) -> ProtocolError {
+    ProtocolError.new(INVALID_PARAMS, message)
+}
+
+/// Build a successful JSON-RPC response.
+pub fn result_response(id: std.json.Value, result: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", id.clone())
+    o.push("jsonrpc", .Str { value: JSONRPC_VERSION.clone() })
+    o.push("result", result.clone())
+    o.finish()
+}
+
+/// Build a JSON-RPC error response. The id is null when the request id could
+/// not be determined (parse errors / invalid requests).
+pub fn error_response(id: std.json.Value, error: ProtocolError) -> std.json.Value {
+    let err = std.json.object()
+    err.push("code", .Number { value: std.json.Number { text: "${error.code}" } })
+    err.push("message", .Str { value: error.message.clone() })
+    if error.data is .Some(data) {
+        err.push("data", data.clone())
+    }
+    let o = std.json.object()
+    o.push("error", err.finish())
+    o.push("id", id.clone())
+    o.push("jsonrpc", .Str { value: JSONRPC_VERSION.clone() })
+    o.finish()
+}
+
+/// Extract a response id from a request object, falling back to null.
+/// MCP forbids null request ids, so callers reject those explicitly.
+pub fn response_id(object: std.json.Value) -> std.json.Value {
+    let id = ba_protocol.json_obj_get(object.clone(), "id")
+    if id is .Some(v) {
+        if v is .Str { value } {
+            return .Str { value: value.clone() }
+        }
+        if v is .Number { value } {
+            return .Number { value: value.clone() }
+        }
+    }
+    .Null
+}
+
+priv fn mj_number_is_integer(value: std.json.Number) -> bool {
+    let text = value.text.clone()
+    let n = text.len()
+    if n == 0u64 {
+        return false
+    }
+    let bytes = std.bytes.of_str(text.clone())
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '.' || b == 'e'
+            || b == 'E' {
+            return false
+        }
+        i = i + 1u64
+    }
+    if text.byte(0u64) == 0x2du8 {
+        let ok = try { std.text.parse_i64(text.clone())? } catch { _ => { return false } }
+        let _ = ok
+        return true
+    }
+    let ok2 = try { std.text.parse_u64(text.clone())? } catch { _ => { return false } }
+    let _ = ok2
+    true
+}
+
+/// Validate an MCP request id: strings and integers are accepted, null and
+/// composite values are not.
+pub fn valid_request_id(value: std.json.Value) -> bool {
+    match value {
+        .Str { .. } => true
+        .Number { value } => mj_number_is_integer(value),
+        _ => false
+    }
+}

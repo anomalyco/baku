@@ -1,0 +1,9 @@
+Package {
+    name: "ba_spec"
+    version: "0.7.5"
+    caps: []
+    test_caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "regex", source: .Blood }
+    ]
+}

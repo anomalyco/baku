@@ -1,33 +1,33 @@
 //! Engine primitives for the pure-Blood render child, remote-run worker,
-//! remote-edit watch relay, and EXR verification.
+//! and EXR verification.
 //!
-//! These opcodes (40, 41, 42, 44) own no farm scheduling, lease, CAS, cloud or
+//! These opcodes (40, 41, 44) own no farm scheduling, lease, CAS, cloud or
 //! trust logic: every policy decision lives in the Blood host. Handles are
 //! opaque u64 identifiers that are never zero.
 
 use crate::{read_lp, set_err, set_out_vec};
 use anyhow::{Context, Result, bail, ensure};
-use ba_commands::render_export::fluids::{BoundFrame, Bundle};
+use ba_commands::engine_os::OwnedDir;
+use ba_commands::farm_abi::linked::Index;
+use ba_commands::farm_abi::remote_run::{
+    CHILD_HEADER_LEN, RemoteRunChildResp, RemoteRunErr, unpack_input_bundle,
+};
+use ba_commands::farm_abi::{Device, Product, Recipe, Unit};
 use ba_commands::handlers::render::{
     FarmFrameFormat, activate_cycles_device, cycles_kernels_state, enabled_cycles_devices,
     farm_unit_format, metal_watchdog, render_farm_unit, retry_cold_metal,
 };
+use ba_commands::render_export::fluids::{BoundFrame, Bundle};
+use ba_commands::spec_abi::SpecRegistry;
 use ba_commands::{HandlerRegistry, NativeEngine, SessionState};
-use ba_protocol::farm::linked::Index;
-use ba_protocol::farm::remote_run::{
-    CHILD_HEADER_LEN, RemoteRunChildResp, RemoteRunErr, unpack_input_bundle,
-};
-use ba_protocol::farm::{Device, Product, Recipe, Unit};
-use ba_protocol::{BaConfig, CommandError, ErrorCode};
-use ba_spec::SpecRegistry;
-use ba_supervisor::OwnedDir;
+use ba_core::engine_abi::{BaConfig, CommandError, ErrorCode};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const RC_INIT: u8 = 1;
@@ -35,13 +35,6 @@ const RC_OPEN_PROBE: u8 = 2;
 const RC_OPEN_SCENE: u8 = 3;
 const RC_RENDER_UNIT: u8 = 4;
 const RC_FREE: u8 = 5;
-
-const RE_OPEN: u8 = 1;
-const RE_CONN_OPEN: u8 = 2;
-const RE_CONN_CLOSE: u8 = 3;
-const RE_HANDLE: u8 = 4;
-const RE_SLOTS_CURRENT: u8 = 5;
-const RE_CLOSE: u8 = 6;
 
 const RR_INIT: u8 = 1;
 const RR_EXEC: u8 = 2;
@@ -79,7 +72,11 @@ fn decode_device(code: u8) -> Result<Device, String> {
         3 => Device::Hip,
         4 => Device::Oneapi,
         5 => Device::Metal,
-        other => return Err(format!("invalid device code {other} in farm engine payload")),
+        other => {
+            return Err(format!(
+                "invalid device code {other} in farm engine payload"
+            ));
+        }
     })
 }
 
@@ -87,7 +84,11 @@ fn decode_product(code: u8) -> Result<Product, String> {
     Ok(match code {
         0 => Product::Sequence,
         1 => Product::Tile,
-        other => return Err(format!("invalid product code {other} in farm engine payload")),
+        other => {
+            return Err(format!(
+                "invalid product code {other} in farm engine payload"
+            ));
+        }
     })
 }
 
@@ -197,8 +198,12 @@ fn child_init(rest: &[u8]) -> Result<i32, String> {
         return Err("render child init requires a non-empty output_dir".into());
     }
     let output_dir = PathBuf::from(output_dir);
-    fs::create_dir_all(&output_dir)
-        .map_err(|e| format!("cannot create render child output dir {}: {e}", output_dir.display()))?;
+    fs::create_dir_all(&output_dir).map_err(|e| {
+        format!(
+            "cannot create render child output dir {}: {e}",
+            output_dir.display()
+        )
+    })?;
     let probe = flags & 1 != 0;
     let retain = flags & 2 != 0;
     let allow_reload = flags & 4 != 0;
@@ -393,8 +398,12 @@ fn open_linked(
     input: &Path,
     _output_dir: &Path,
 ) -> std::result::Result<(Option<PathBuf>, i32), (i32, String)> {
-    let index = Index::parse(&bundle.bytes)
-        .map_err(|e| (i32::from(REASON_SCENE_INPUT), format!("invalid linked scene index: {e}")))?;
+    let index = Index::parse(&bundle.bytes).map_err(|e| {
+        (
+            i32::from(REASON_SCENE_INPUT),
+            format!("invalid linked scene index: {e}"),
+        )
+    })?;
     let (root, count) = if let Some(index) = index {
         #[cfg(unix)]
         let root = input
@@ -626,10 +635,7 @@ fn fail_render(error: &CommandError, probe: bool, device: Device, kernels: &str)
             && ["gpu", "cuda", "optix", "hip", "metal", "oneapi", "cycles"]
                 .iter()
                 .any(|backend| message.contains(backend));
-    let failed = probe
-        && device != Device::Cpu
-        && error.code == ErrorCode::BlenderError
-        && kernel;
+    let failed = probe && device != Device::Cpu && error.code == ErrorCode::BlenderError && kernel;
     let reason = if kernel {
         REASON_KERNELS
     } else if error.code == ErrorCode::InvalidState {
@@ -637,9 +643,8 @@ fn fail_render(error: &CommandError, probe: bool, device: Device, kernels: &str)
     } else {
         REASON_CYCLES_RENDER
     };
-    let watchdog = !probe
-        && device == Device::Metal
-        && metal_watchdog::is_metal_watchdog_error(error);
+    let watchdog =
+        !probe && device == Device::Metal && metal_watchdog::is_metal_watchdog_error(error);
     let code = if failed {
         RC_BACKEND_UNAVAILABLE
     } else if watchdog {
@@ -661,7 +666,10 @@ fn child_free(rest: &[u8]) -> Result<i32, String> {
         if map.borrow_mut().remove(&handle).is_some() {
             Ok(0)
         } else {
-            Ok(set_failure_err(-1, format!("unknown render child handle {handle}")))
+            Ok(set_failure_err(
+                -1,
+                format!("unknown render child handle {handle}"),
+            ))
         }
     })
 }
@@ -978,9 +986,7 @@ fn remote_run_exec(rest: &[u8]) -> Result<i32, String> {
         return Err("trailing bytes after remote run exec payload".into());
     }
     let mut state = {
-        let mut map = REMOTE_RUN_HANDLES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut map = REMOTE_RUN_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
         let Some(state) = map.remove(&handle) else {
             return Err(format!("unknown remote run handle {handle}"));
         };
@@ -1122,258 +1128,6 @@ fn remote_run_free(rest: &[u8]) -> Result<i32, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Opcode 42: remote edit
-// ---------------------------------------------------------------------------
-
-static EDIT_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .max_blocking_threads(16)
-        .thread_name("ba-remote-edit")
-        .build()
-        .expect("ba-remote-edit runtime")
-});
-
-static EDIT_REGISTRIES: LazyLock<Mutex<HashMap<u64, Arc<ba_remote_edit::Registry>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static EDIT_SLOTS: LazyLock<Mutex<HashMap<u64, Arc<ba_remote_edit::ClientSlots>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static NEXT_EDIT_REGISTRY: AtomicU64 = AtomicU64::new(1);
-static NEXT_EDIT_SLOTS: AtomicU64 = AtomicU64::new(1);
-
-pub(crate) fn remote_edit_op(payload: &[u8]) -> i32 {
-    match run_remote_edit(payload) {
-        Ok(code) => code,
-        Err(message) => {
-            set_err(message);
-            -1
-        }
-    }
-}
-
-fn run_remote_edit(payload: &[u8]) -> Result<i32, String> {
-    let (sub, rest) = read_u8(payload, "remote edit subopcode")?;
-    match sub {
-        RE_OPEN => remote_edit_open(rest),
-        RE_CONN_OPEN => remote_edit_conn_open(rest),
-        RE_CONN_CLOSE => remote_edit_conn_close(rest),
-        RE_HANDLE => remote_edit_handle(rest),
-        RE_SLOTS_CURRENT => remote_edit_slots_current(rest),
-        RE_CLOSE => remote_edit_close(rest),
-        other => Err(format!("unknown remote edit subopcode {other}")),
-    }
-}
-
-fn remote_edit_open(rest: &[u8]) -> Result<i32, String> {
-    if rest.len() < 4 {
-        return Err("truncated roots_count field in remote edit open payload".into());
-    }
-    let count = u32::from_le_bytes(rest[0..4].try_into().unwrap());
-    let mut rest = &rest[4..];
-    let mut roots = Vec::new();
-    for _ in 0..count {
-        let (root, tail) = read_str(rest, "root")?;
-        roots.push(PathBuf::from(root));
-        rest = tail;
-    }
-    let (read_only, rest) = read_bool(rest, "read_only")?;
-    let (host, rest) = read_str(rest, "host")?;
-    if !rest.is_empty() {
-        return Err("trailing bytes after remote edit open payload".into());
-    }
-    let registry =
-        ba_remote_edit::Registry::open(&roots, read_only, host).map_err(|e| format!("{e:#}"))?;
-    let handle = next_handle(&NEXT_EDIT_REGISTRY);
-    EDIT_REGISTRIES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(handle, registry);
-    set_out_vec(handle.to_le_bytes().to_vec());
-    Ok(0)
-}
-
-fn remote_edit_conn_open(rest: &[u8]) -> Result<i32, String> {
-    let (handle, rest) = read_u64(rest)?;
-    if !rest.is_empty() {
-        return Err("trailing bytes after remote edit conn_open payload".into());
-    }
-    let exists = EDIT_REGISTRIES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains_key(&handle);
-    if !exists {
-        return Err(format!("unknown remote edit registry handle {handle}"));
-    }
-    let conn = next_handle(&NEXT_EDIT_SLOTS);
-    EDIT_SLOTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(conn, Arc::new(ba_remote_edit::ClientSlots::default()));
-    set_out_vec(conn.to_le_bytes().to_vec());
-    Ok(0)
-}
-
-fn remote_edit_conn_close(rest: &[u8]) -> Result<i32, String> {
-    let (conn, rest) = read_u64(rest)?;
-    if !rest.is_empty() {
-        return Err("trailing bytes after remote edit conn_close payload".into());
-    }
-    let removed = EDIT_SLOTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&conn)
-        .is_some();
-    if removed {
-        Ok(0)
-    } else {
-        set_err(format!("unknown remote edit connection handle {conn}"));
-        Ok(-1)
-    }
-}
-
-fn edit_slots_for(
-    slots: &Arc<ba_remote_edit::ClientSlots>,
-    call: &ba_ui_rpc::binary::Call,
-) -> Result<Arc<ba_remote_edit::Slots>, String> {
-    if let ba_ui_rpc::binary::Call::EditFrame {
-        project_id,
-        client_id,
-        prefetch: false,
-        ..
-    } = call
-    {
-        slots
-            .get(project_id, *client_id)
-            .ok_or_else(|| "remote edit client limit reached".to_owned())
-    } else {
-        Ok(Arc::default())
-    }
-}
-
-fn parse_bku1_request(frame: &[u8]) -> Result<ba_ui_rpc::binary::Request, String> {
-    if frame.len() < 4 || &frame[..4] != b"BKU1".as_slice() {
-        return Err("remote edit frame must begin with the BKU1 magic".into());
-    }
-    if frame.len() < 4 + 12 {
-        return Err("truncated BKU1 envelope in remote edit frame".into());
-    }
-    if frame[5] != 0 {
-        return Err("remote edit request flags must be 0".into());
-    }
-    let mut cursor = &frame[4..];
-    let request = ba_ui_rpc::binary::Request::read(&mut cursor, 4096)
-        .map_err(|e| format!("invalid BKU1 request frame: {e}"))?;
-    if !cursor.is_empty() {
-        return Err("trailing bytes after BKU1 request frame".into());
-    }
-    Ok(request)
-}
-
-fn remote_edit_handle(rest: &[u8]) -> Result<i32, String> {
-    let (handle, rest) = read_u64(rest)?;
-    let (conn, rest) = read_u64(rest)?;
-    let (control, rest) = read_u8(rest, "control")?;
-    let (cancel_ptr, rest) = read_u64(rest)?;
-    let (frame, rest) = read_lp(rest)
-        .map_err(|e| format!("invalid bku1_request_frame field in remote edit payload: {e}"))?;
-    if !rest.is_empty() {
-        return Err("trailing bytes after remote edit handle payload".into());
-    }
-    let registry = EDIT_REGISTRIES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&handle)
-        .cloned()
-        .ok_or_else(|| format!("unknown remote edit registry handle {handle}"))?;
-    let slots = EDIT_SLOTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&conn)
-        .cloned()
-        .ok_or_else(|| format!("unknown remote edit connection handle {conn}"))?;
-    let request = parse_bku1_request(frame)?;
-    let edit_slots = edit_slots_for(&slots, &request.call)?;
-    let allowed: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-        if cancel_ptr == 0 {
-            return true;
-        }
-        // SAFETY: the caller passes a live AtomicU32 address (or 0) for the
-        // duration of this synchronous call.
-        let cell = unsafe { &*(cancel_ptr as usize as *const std::sync::atomic::AtomicU32) };
-        cell.load(Ordering::Acquire) == 0
-    });
-    let (response, body) =
-        EDIT_RUNTIME.block_on(registry.handle(request.call, edit_slots, control != 0, allowed));
-    let mut out = response
-        .prefix(request.id, body.len())
-        .map_err(|e| format!("encoding BKU1 response failed: {e}"))?;
-    out.extend_from_slice(&body);
-    set_out_vec(out);
-    Ok(0)
-}
-
-fn remote_edit_slots_current(rest: &[u8]) -> Result<i32, String> {
-    let (handle, rest) = read_u64(rest)?;
-    let (conn, rest) = read_u64(rest)?;
-    let (frame, rest) = read_lp(rest)
-        .map_err(|e| format!("invalid bku1_request_frame field in remote edit payload: {e}"))?;
-    if !rest.is_empty() {
-        return Err("trailing bytes after remote edit slots_current payload".into());
-    }
-    let exists = EDIT_REGISTRIES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains_key(&handle);
-    if !exists {
-        return Err(format!("unknown remote edit registry handle {handle}"));
-    }
-    let slots = EDIT_SLOTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&conn)
-        .cloned()
-        .ok_or_else(|| format!("unknown remote edit connection handle {conn}"))?;
-    let request = parse_bku1_request(frame)?;
-    let current = match &request.call {
-        ba_ui_rpc::binary::Call::EditFrame {
-            project_id,
-            client_id,
-            slot,
-            generation,
-            prefetch: false,
-            ..
-        } => match slots.get(project_id, *client_id) {
-            Some(entry) => entry.current(*slot, *generation),
-            None => false,
-        },
-        _ => {
-            set_out_vec(vec![2u8]);
-            return Ok(0);
-        }
-    };
-    set_out_vec(vec![u8::from(current)]);
-    Ok(0)
-}
-
-fn remote_edit_close(rest: &[u8]) -> Result<i32, String> {
-    let (handle, rest) = read_u64(rest)?;
-    if !rest.is_empty() {
-        return Err("trailing bytes after remote edit close payload".into());
-    }
-    let removed = EDIT_REGISTRIES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&handle)
-        .is_some();
-    if removed {
-        Ok(0)
-    } else {
-        set_err(format!("unknown remote edit registry handle {handle}"));
-        Ok(-1)
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Opcode 44: EXR verification
 // ---------------------------------------------------------------------------
 
@@ -1403,8 +1157,8 @@ fn run_verify_exr(payload: &[u8]) -> Result<i32, String> {
     } else {
         (None, rest)
     };
-    let (exr_bytes, rest) = read_lp(rest)
-        .map_err(|e| format!("invalid exr_bytes field in verify_exr payload: {e}"))?;
+    let (exr_bytes, rest) =
+        read_lp(rest).map_err(|e| format!("invalid exr_bytes field in verify_exr payload: {e}"))?;
     if !rest.is_empty() {
         return Err("trailing bytes after verify_exr payload".into());
     }
@@ -1425,8 +1179,8 @@ fn run_verify_exr(payload: &[u8]) -> Result<i32, String> {
     out.push(info.depth);
     out.push(u8::from(info.alpha));
     out.push(u8::from(info.has_named_layers));
-    let channel_count = u32::try_from(info.channel_count)
-        .map_err(|_| "EXR channel count overflow".to_owned())?;
+    let channel_count =
+        u32::try_from(info.channel_count).map_err(|_| "EXR channel count overflow".to_owned())?;
     out.extend_from_slice(&channel_count.to_le_bytes());
     let layer_count =
         u32::try_from(info.layers.len()).map_err(|_| "EXR layer count overflow".to_owned())?;

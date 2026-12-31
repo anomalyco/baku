@@ -5,7 +5,7 @@ use crate::native_core_ops::NativeCommandContext;
 use crate::native_core_ops::geom::{ObjectInfo, author, capture};
 use crate::native_core_ops::support::{i64_param, invalid_state, validation};
 use ba_core::dom::NativeEngine;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use glam::DVec3;
 use manifold_rust::{
     boolean3::compose_meshes,

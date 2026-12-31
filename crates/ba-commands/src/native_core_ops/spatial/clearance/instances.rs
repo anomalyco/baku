@@ -6,7 +6,7 @@ use crate::native_core_ops::geom::{M4, ObjectInfo, capture};
 use ba_blend::scene::Object;
 use ba_blend::{Blend, Value};
 use ba_core::dom::NativeEngine;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;

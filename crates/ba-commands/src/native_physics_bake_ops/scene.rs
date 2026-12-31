@@ -3,7 +3,7 @@
 
 use super::xform::{self, M4};
 use ba_core::dom::{Handle, Kind, NativeEngine, ShimError, eval::EvaluatedMesh};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 

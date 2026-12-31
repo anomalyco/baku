@@ -3,7 +3,7 @@
 use super::{invalid, wildcard_match};
 use ba_blend::scene::ObjectType;
 use ba_core::dom::{Checkpoint, Kind, NativeEngine};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::Value;
 
 fn geometry(kind: &str) -> bool {

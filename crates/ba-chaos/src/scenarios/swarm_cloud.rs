@@ -9,8 +9,8 @@ use crate::{
     scenarios::udp_proxy::UdpDelayProxy,
 };
 use anyhow::{Context, Result, bail, ensure};
-use ba_ui_rpc::binary::{
-    self, Call, Frame, Response,
+use crate::wire::{
+    self as binary, Call, Frame, Response,
     farm::{Snapshot, Watch},
 };
 use image::{ImageFormat, Rgb, RgbImage};
@@ -1860,7 +1860,7 @@ pub fn ba_ext_init_blood(abi_version: u32, assets_dir: [u8], host_lookup: u64, r
     let payload_len = payload.len();
     fs::write(ext_dir.join("assets/dup_payload.bin"), &payload)?;
 
-    let host = ba_protocol::farm::ext::host_target_triple();
+    let host = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     let lib_name = format!(
         "{}baku_pure_ext.{}",
         std::env::consts::DLL_PREFIX,
@@ -2246,7 +2246,12 @@ pub fn run(s: baku.Scene) needs {{ baku.Baku, baku.BakuExt, std.sys.Stdio }} fai
     );
     let active_remote_states: Vec<String> = seen_states
         .iter()
-        .filter(|s| ba_protocol::farm::remote_run::RemoteRunStage::is_active_worker_state(s))
+        .filter(|s| {
+            matches!(
+                s.as_str(),
+                "unpacking" | "compiling" | "executing" | "sealing" | "indexing" | "pulling"
+            )
+        })
         .cloned()
         .collect();
     ensure!(

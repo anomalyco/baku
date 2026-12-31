@@ -10,10 +10,7 @@
 
 use crate::{Harness, Workload, config::Provider, process, scenarios::cloud::Cloud};
 use anyhow::{Context, Result, ensure};
-use ba_supervisor::{
-    durable::now_secs,
-    farm::cloud::{Limits, Request, Store},
-};
+use ledger::{Limits, Request, Store};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -22,6 +19,443 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+mod ledger {
+    use super::random_invite_hex;
+    use serde::{Deserialize, Serialize};
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::io::{self, Write};
+    use std::path::{Path, PathBuf};
+
+    const UNBOUNDED_RESERVE_HORIZON_S: u64 = 3600;
+    const STOP_ALLOWANCE_S: u64 = 120;
+    const MAX_BYTES: usize = 1024 * 1024;
+
+    #[derive(Clone, Copy)]
+    pub struct Limits {
+        pub max_instances: u32,
+        pub max_hourly_micro: u64,
+        pub max_total_micro: u64,
+        pub idle_shutdown_s: u64,
+        pub max_lifetime_s: u64,
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct Request<'a> {
+        pub session: &'a str,
+        pub preset: &'a str,
+        pub rate_micro: u64,
+        pub count: u32,
+        pub keep_warm_s: u64,
+        pub now: u64,
+        pub max_usd_micro: Option<u64>,
+    }
+
+    #[derive(Clone, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Instance {
+        pub tag: String,
+        pub invite: String,
+        pub id: Option<String>,
+        #[serde(default)]
+        pub observed_live: bool,
+        #[serde(default)]
+        pub recovered: bool,
+        pub preset: String,
+        pub session: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub image: String,
+        pub rate_micro: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub actual_rate_micro: Option<u64>,
+        pub started_at: u64,
+        pub last_active: u64,
+        pub keep_warm_s: u64,
+        pub keep_warm_until: u64,
+        pub expires_at: u64,
+        pub retiring: bool,
+        pub reserved_micro: u64,
+    }
+
+    #[derive(Clone, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Ledger {
+        pub provider_id: String,
+        pub spent_micro: u64,
+        pub instances: Vec<Instance>,
+        pub updated_at: u64,
+    }
+
+    pub struct Store {
+        pub ledger: Ledger,
+        directory: PathBuf,
+        provider: String,
+        provider_id: String,
+        revision: std::cell::Cell<Option<[u8; 32]>>,
+    }
+
+    fn invalid(message: &'static str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidInput, message)
+    }
+
+    fn corrupt() -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, "invalid cloud farm ledger")
+    }
+
+    fn overflow() -> io::Error {
+        invalid("cloud reservation arithmetic overflow")
+    }
+
+    fn over_budget(reason: &str, requested: u64, cap: u64) -> io::Error {
+        let usd = |micro: u64| format!("${}.{:06}", micro / 1_000_000, micro % 1_000_000);
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{reason}: {} required, {} available", usd(requested), usd(cap)),
+        )
+    }
+
+    fn is_hex(value: &str, digits: usize) -> bool {
+        value.len() == digits
+            && value
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    fn valid_session_id(s: &str) -> bool {
+        if s.is_empty() || s.len() > 64 {
+            return false;
+        }
+        let mut chars = s.chars();
+        let first = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
+        first
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    }
+
+    fn has_control(s: &str) -> bool {
+        s.chars().any(char::is_control)
+    }
+
+    fn random_hex(digits: usize) -> String {
+        random_invite_hex().chars().take(digits).collect()
+    }
+
+    fn charge(rate: u64, seconds: u64) -> io::Result<u64> {
+        let minutes = seconds.div_ceil(60) + STOP_ALLOWANCE_S / 60;
+        let debit = (u128::from(rate) * u128::from(minutes)).div_ceil(60);
+        u64::try_from(debit).map_err(|_| overflow())
+    }
+
+    fn checksum(provider: &str, payload: &[u8]) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new_derive_key("Baku cloud farm ledger v1");
+        hasher.update(provider.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(payload);
+        *hasher.finalize().as_bytes()
+    }
+
+    fn load(path: &Path, provider: &str) -> io::Result<Option<(Ledger, [u8; 32])>> {
+        let data = match fs::read(path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if !(blake3::OUT_LEN..=MAX_BYTES).contains(&data.len()) {
+            return Err(corrupt());
+        }
+        let (payload, stored) = data.split_at(data.len() - blake3::OUT_LEN);
+        let digest = checksum(provider, payload);
+        if digest.as_slice() != stored {
+            return Err(corrupt());
+        }
+        let ledger: Ledger = serde_json::from_slice(payload).map_err(|_| corrupt())?;
+        ledger.validate()?;
+        Ok(Some((ledger, digest)))
+    }
+
+    fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+        let dir = path
+            .parent()
+            .ok_or_else(|| invalid("ledger path has no directory"))?;
+        for seq in 0u64..1024 {
+            let tmp = dir.join(format!(".ba-write-{}-{seq}", std::process::id()));
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&tmp) {
+                Ok(mut file) => {
+                    let write_result = file
+                        .write_all(data)
+                        .and_then(|()| file.sync_all());
+                    drop(file);
+                    if let Err(e) = write_result {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                    if let Err(e) = fs::rename(&tmp, path) {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                    return Ok(());
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "cannot create atomic ledger temp file",
+        ))
+    }
+
+    impl Ledger {
+        fn validate(&self) -> io::Result<()> {
+            if !is_hex(&self.provider_id, 12) {
+                return Err(corrupt());
+            }
+            let prefix = format!("ba-{}-", self.provider_id);
+            let mut tags = BTreeSet::new();
+            let mut invites = BTreeSet::new();
+            let mut ids = BTreeSet::new();
+            for row in &self.instances {
+                let lifetime_bad = if row.expires_at == 0 {
+                    row.rate_micro == 0
+                        || row.reserved_micro < charge(row.rate_micro, row.keep_warm_s.max(1))?
+                } else {
+                    let lifetime = row
+                        .expires_at
+                        .checked_sub(row.started_at)
+                        .ok_or_else(corrupt)?;
+                    lifetime == 0
+                        || row.rate_micro == 0
+                        || charge(row.rate_micro, lifetime)? != row.reserved_micro
+                        || row.keep_warm_s > lifetime
+                };
+                if lifetime_bad
+                    || row.started_at > self.updated_at
+                    || row.last_active < row.started_at
+                    || row.keep_warm_until < row.started_at
+                    || !valid_session_id(&row.session)
+                    || !valid_session_id(&row.preset)
+                    || row.image.len() > 512
+                    || has_control(&row.image)
+                    || !row.tag.strip_prefix(&prefix).is_some_and(|s| is_hex(s, 16))
+                    || !tags.insert(row.tag.clone())
+                    || !is_hex(&row.invite, 32)
+                    || !invites.insert(row.invite.clone())
+                {
+                    return Err(corrupt());
+                }
+                if let Some(id) = &row.id
+                    && (id.is_empty()
+                        || id.len() > 256
+                        || has_control(id)
+                        || !ids.insert(id.clone()))
+                {
+                    return Err(corrupt());
+                }
+            }
+            Ok(())
+        }
+
+        fn check_clock(&self, now: u64) -> io::Result<()> {
+            if now < self.updated_at || self.instances.iter().any(|row| now < row.last_active) {
+                return Err(invalid("cloud ledger clock regressed"));
+            }
+            Ok(())
+        }
+
+        fn plan(&self, limits: Limits, request: Request<'_>) -> io::Result<u64> {
+            self.validate()?;
+            self.check_clock(request.now)?;
+            if limits.max_instances == 0
+                || limits.max_hourly_micro == 0
+                || limits.max_total_micro == 0
+                || limits.idle_shutdown_s == 0
+                || (limits.max_lifetime_s != 0 && limits.idle_shutdown_s > limits.max_lifetime_s)
+                || request.keep_warm_s > limits.idle_shutdown_s
+                || request.rate_micro == 0
+                || !valid_session_id(request.session)
+                || !valid_session_id(request.preset)
+            {
+                return Err(invalid("invalid cloud limits or reservation"));
+            }
+            if request.count != 0
+                && limits.max_lifetime_s != 0
+                && request.now.checked_add(limits.max_lifetime_s).is_none()
+            {
+                return Err(overflow());
+            }
+            let existing = u32::try_from(self.instances.len()).map_err(|_| overflow())?;
+            if existing.checked_add(request.count).ok_or_else(overflow)? > limits.max_instances {
+                return Err(invalid("cloud instance limit exceeded"));
+            }
+            let count = u64::from(request.count);
+            let reserve_s = if limits.max_lifetime_s == 0 {
+                limits.idle_shutdown_s.max(UNBOUNDED_RESERVE_HORIZON_S)
+            } else {
+                limits.max_lifetime_s
+            };
+            let unit_micro = charge(request.rate_micro, reserve_s)?;
+            let additional_micro = unit_micro.checked_mul(count).ok_or_else(overflow)?;
+            let mut hourly_micro = request.rate_micro.checked_mul(count).ok_or_else(overflow)?;
+            let mut total_micro = self
+                .spent_micro
+                .checked_add(additional_micro)
+                .ok_or_else(overflow)?;
+            for row in &self.instances {
+                hourly_micro = hourly_micro
+                    .checked_add(row.rate_micro)
+                    .ok_or_else(overflow)?;
+                total_micro = total_micro
+                    .checked_add(row.reserved_micro)
+                    .ok_or_else(overflow)?;
+            }
+            if hourly_micro > limits.max_hourly_micro {
+                return Err(over_budget(
+                    "cloud hourly spend limit exceeded",
+                    hourly_micro,
+                    limits.max_hourly_micro,
+                ));
+            }
+            if total_micro > limits.max_total_micro {
+                return Err(over_budget(
+                    "cloud cumulative spend limit exceeded",
+                    total_micro,
+                    limits.max_total_micro,
+                ));
+            }
+            if let Some(cap) = request.max_usd_micro
+                && additional_micro > cap
+            {
+                return Err(over_budget(
+                    "cloud reservation exceeds --max-usd",
+                    additional_micro,
+                    cap,
+                ));
+            }
+            Ok(unit_micro)
+        }
+
+        pub fn reserve(
+            &mut self,
+            limits: Limits,
+            request: Request<'_>,
+            invite: &str,
+        ) -> io::Result<String> {
+            if request.count != 1
+                || !is_hex(invite, 32)
+                || self.instances.iter().any(|row| row.invite == invite)
+            {
+                return Err(invalid("expected one machine with a fresh invite ID"));
+            }
+            let unit_micro = self.plan(limits, request)?;
+            let tag = format!("ba-{}-{}", self.provider_id, random_hex(16));
+            if self.instances.iter().any(|row| row.tag == tag) {
+                return Err(io::Error::other("cloud launch tag collision"));
+            }
+            self.instances.push(Instance {
+                tag: tag.clone(),
+                invite: invite.to_owned(),
+                id: None,
+                observed_live: false,
+                recovered: false,
+                preset: request.preset.to_owned(),
+                session: request.session.to_owned(),
+                image: String::new(),
+                rate_micro: request.rate_micro,
+                actual_rate_micro: None,
+                started_at: request.now,
+                last_active: request.now,
+                keep_warm_s: request.keep_warm_s,
+                keep_warm_until: request.now.saturating_add(request.keep_warm_s),
+                expires_at: if limits.max_lifetime_s == 0 {
+                    0
+                } else {
+                    request.now + limits.max_lifetime_s
+                },
+                retiring: false,
+                reserved_micro: unit_micro,
+            });
+            self.updated_at = request.now;
+            Ok(tag)
+        }
+    }
+
+    impl Store {
+        pub fn open(base: &Path, provider: &str) -> io::Result<Self> {
+            if !(1..=64).contains(&provider.len())
+                || !provider
+                    .bytes()
+                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+            {
+                return Err(invalid("invalid cloud provider name"));
+            }
+            let directory = base.join("farm").join("cloud");
+            fs::create_dir_all(&directory)?;
+            let path = directory.join(format!("ledger-{provider}.bin"));
+            let (ledger, revision) = match load(&path, provider)? {
+                Some((ledger, digest)) => (ledger, Some(digest)),
+                None => (
+                    Ledger {
+                        provider_id: random_hex(12),
+                        spent_micro: 0,
+                        instances: Vec::new(),
+                        updated_at: 0,
+                    },
+                    None,
+                ),
+            };
+            let provider_id = ledger.provider_id.clone();
+            Ok(Self {
+                ledger,
+                directory,
+                provider: provider.to_owned(),
+                provider_id,
+                revision: std::cell::Cell::new(revision),
+            })
+        }
+
+        pub fn directory(&self) -> &Path {
+            &self.directory
+        }
+
+        pub fn save(&self) -> io::Result<()> {
+            self.ledger.validate()?;
+            let path = self.directory.join(format!("ledger-{}.bin", self.provider));
+            let previous = load(&path, &self.provider)?;
+            if previous.as_ref().map(|(_, digest)| *digest) != self.revision.get()
+                || self.ledger.provider_id != self.provider_id
+                || previous.is_some_and(|(old, _)| {
+                    self.ledger.spent_micro < old.spent_micro
+                        || self.ledger.updated_at < old.updated_at
+                })
+            {
+                return Err(corrupt());
+            }
+            let mut data = serde_json::to_vec(&self.ledger).map_err(|_| corrupt())?;
+            if data.len() > MAX_BYTES - blake3::OUT_LEN {
+                return Err(invalid("cloud ledger size limit exceeded"));
+            }
+            let digest = checksum(&self.provider, &data);
+            data.extend_from_slice(&digest);
+            write_atomic(&path, &data)?;
+            self.revision.set(Some(digest));
+            Ok(())
+        }
+    }
+}
 
 const EXT_ID: &str = "baku.chaos_portable";
 const EXT_LIB: &str = "chaos_portable";

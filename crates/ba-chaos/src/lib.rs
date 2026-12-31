@@ -4,10 +4,11 @@ pub mod config;
 mod lan;
 mod process;
 mod scenarios;
+mod wire;
 pub mod workloads;
 
 use anyhow::{Context, Result, bail, ensure};
-use ba_ui_rpc::binary::farm::Snapshot;
+use wire::farm::Snapshot;
 use config::{Config, Profile, Workload};
 use process::{Process, capture, isolated, stop_broker};
 use serde_json::{Value, json};

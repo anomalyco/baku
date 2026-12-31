@@ -1,0 +1,1425 @@
+namespace ba_cli
+
+// Pure-Blood port of `crates/ba-cli/src/registry_cmds.rs` and the static
+// section/extension-guide helpers of `crates/ba-cli/src/shape_guide.rs`.
+// Help, registry listing, describe/search, guide routing and preset JSON.
+
+pub const LINT_HELP_TEXT: str = "ba lint [--frames 1:48] [--step 2] [--include-static] [--top 20] [--fail-on error|warning]\n        [--near-gap-mm MM] [--objects '[\"Hand\",\"Torso\"]'] [--camera Cam] [--crops DIR]\n        [--profile default|geometry_only] [--suppress no_material,uv_density]\n        [--save-baseline FILE] [--baseline FILE]\n        [--rig] [--rig-max-influences 4] [--rig-max-edge-strain 1.65]\n        [--rig-min-edge-ratio 0.45] [--rig-min-area-ratio 0.25] [--rig-max-area-ratio 2.2]\n        [--allowlist '[{\"a\":\"Glass_*\",\"b\":\"Frame_?\",\"reason\":\"sash\"}]']\n\nCheck the current session's evaluated meshes (scene.lint). Default: current frame.\n--profile geometry_only omits material, missing image and UV diagnostics; geometry,\nclipping, near gaps and --rig checks still run. Default: default (all checks).\n--suppress accepts comma-separated issue codes or a JSON array, in addition to the\nprofile. Filtered rows (including matching scene material health issues) appear in\nsuppressed_count and suppressed_codes before --top, --fail-on and crops.\n--frames accepts inclusive START:END, a single frame or a JSON array of explicit frames.\nSweeps restore the playhead. Bake simulations first: seeking can update live caches.\nCrossings use the exact triangle BVH; depth_mm (max/p95) samples both surfaces\ninside closed solids. Outline length is in mm. Measured clipping up to 0.5 mm is a seam warning;\nflush faces appear separately in seams (info, never fail).\nShallow facial details and hair rigidly seated on their own head appear in\nfitted_attachments (info, original contact_kind and depth retained);\nfitted_attachment_count counts these before --top. Mixed skinning, ambiguous\ncontacts and deep crossings remain actionable.\nAllowlist pairs match either order; * matches any string and ? one character (case-sensitive).\n--near-gap-mm MM warns on positive gaps up to MM, including 0.1 mm (default 10; 0 disables).\nTouch, intersections, containment and farther pairs do not warn. Includes stationary props;\nclosest_a and closest_b are world points in scene units. The finding message and fix_hint\nname both objects and the measured gap; allowlist intentional pairs.\nStatic kitbashing and parent attachments are skipped unless --include-static,\nexcept animated head details which are checked for deep crossings.\n--rig adds armature, binding, deform weight, strain and new self-crossing checks.\nSelect meshes with --objects to include their armatures, or an armature for bone checks.\nRatios compare the evaluated stack to mesh data in object space. Topology changes\nskip deformation checks with a warning. Edge counts are per triangle edge.\nBone attribution uses normalized weights per armature scaled by modifier masks.\nEnvelope coverage is unknown. A change in signed fold angle over 120 degrees warns.\nSave a baseline before editing, then repeat with --baseline to include static edits\nand report only new or worse findings per frame. Use identical frame selections.\nActive UVs: anisotropy >1.5/2.5 and density deviation >sqrt(2)/2 warn/error.\nNegative UV winding warns (mirrors may be deliberate); collapsed or missing\nimage-texture UVs are errors. Collapse and stretch ignore solid materials and\nverified uniform direct-UV swatches (one texel alone is insufficient). --crops writes highlighted PNGs for visible, ambiguous hits.\nAdvisory by default: findings exit 0 and never block renders. Only explicit\n--fail-on error or --fail-on warning exits 6, counting findings before --top.\n"
+
+priv const REG_HELP_HEAD: str = "Baku CLI (ba "
+priv const REG_HELP_TAIL: str = ") - native, agent-first 3D, texture, simulation, rendering\nand media engine. Author scenes in Blood 0.0.28 (`ba run *.blood`) or drive\nnative CLI/GPU tools directly. Compatible with .blend files (--native-strict\nkeeps a session in process).\n\nQuick start: Blood 0.0.28 direct-engine scripting\n  ba run scene.blood --render hero.png --spp 32 --out model.glb --device GPU\n  ba program.run --path scene.blood --render hero.png --device GPU\n  ba guide              # Single Baku guide (quickstart, SDK, edit, physics)\n  ba guide --list       # list all guide sections (run, edit, shaders, ...)\n  Native rendering and baking require ba-cycles-worker.\n\nCapabilities\n  Run         ba run | ba program.run | ba guide run\n  Scene       ba session.open | ba scene.inspect | ba session.save\n  Mesh        ba mesh.boolean | ba mesh.remesh | ba mesh.decimate\n  Sculpt      ba mesh.sculpt_strokes | ba snapshot.save | ba snapshot.restore\n  Texture     ba texture extract | ba texture delight | ba texture project\n  Bake        ba bake | ba bake.maps | ba bake.physics\n  Render      ba render.frame | ba render.contact_sheet | ba render.sequence\n  Spatial     ba spatial.clearance | ba spatial.section | ba camera.fit\n  Checks      ba lint | ba image stats | ba image diff | ba image resize\n  Assets      ba asset.import | ba asset.export | ba export.glb\n  Edit        ba edit (conform MP4, sheet, stem mix, master, inspect, verify)\n  Physics     ba fluid | ba rigid | ba cloth | ba softbody\n  Farm        ba farm | ba worker | ba guide farm\n  Extensions  ba ext\n  Tasks       ba tasks | ba job.wait | ba status\n  Runtime     ba session.list | ba daemon list | ba gpu status | ba mcp\n  Updates     ba update | ba changelog\n\nDiscovery\n  ba guide [SECTION]           Quickstart & index, or one section (run, edit, ...)\n  ba help [TOPIC|CMD]          Same as ba guide; both accept commands\n  ba describe <CMD> [--full]   Signature and example or full specification\n  ba search <WORDS>            Find matching commands\n  ba commands                  List commands by category\n  ba schema.describe <RNA>     Inspect live properties and sockets\n\nUsage\n  ba [GLOBAL FLAGS] run <FILE.blood | -> [--render FILE.png] [--views PRESET]\n  ba [GLOBAL FLAGS] <command> [--param value ...] [--json OBJ]\n  Typed flags override JSON keys. Use --json - for stdin or --json @file.\n  Run ba <command> --help for command usage.\n\nGlobal flags (anywhere before --)\n  --session NAME           Select a session ($$BAKU_SESSION or \"default\")\n  --runtime-dir PATH       Runtime directory ($$BAKU_RUNTIME_DIR or ~/.baku)\n  --socket PATH            Connect directly without starting a daemon\n  --token TOKEN            Authenticate ($$BAKU_TOKEN or session record)\n  --no-start               Never start a daemon\n  --request-key KEY        Retry the same session.open or session.reset\n  --native                 Use ba-core when supported\n  --native-strict          Require native execution\n  --daemon                 Serve the session from ba-daemon\n  -p, --pretty             Pretty-print JSON\n  -h, --help               Show this summary\n  -V, --version            Print the version\n\nEnvironment\n  BLOOD / BA_BLOOD_BIN     Override the Blood 0.0.28 compiler binary\n  BAKU_GPU=auto|1|0        Select daemon GPU support\n  BAKU_DAEMON_BIN          Override the daemon executable\n  BAKU_CONFIG              Override the config file path\n  BA_NATIVE=1              Same as --native\n  BA_DAEMON=1              Same as --daemon; conflicts with native flags\n"
+priv const REG_EDIT_MIX_HELP: str = "Native film mix (ba edit help mix). Use ba edit alone, including inspection. No Python, ffprobe, external mixer or manual project-file edits.\nNEVER rm -rf an existing ba edit project between retakes. Keep project.json, history and caches.\nApply {\"op\":\"overlay.set\",\"id\":\"url\",\"at\":[1410,1560],\"path\":\"cards/url.png\",\"fade_in\":6,\"fade_out\":6,\"z\":10} or {\"op\":\"overlay.remove\",\"id\":\"url\"}.\nUse project-relative PNG, EXR, WebP or JPEG. One file holds; \"mark_####.png\" counts from first (default 0). x,y are top-left canvas pixels (default 0), scale and opacity default 1. Higher z draws last; ties sort by id. [start,end) and fades use frames.\nOverlay paths are live: swap the file and build again. For a pinned take use source {\"kind\":\"raster\",\"path\":\"shot_####.exr\",\"first\":1} or {\"kind\":\"raster\",\"path\":\"card.jpg\"}.\nrender.sequence or render.frame into shots/SHOT/frames/TAKE/ seals a take (changes become TAKE~2). ba edit get lists picks and disk takes; ba edit sync imports complete ones (--pick-latest to switch).\nApply {\"op\":\"take.pick\",\"shot\":\"s\",\"take\":\"alt\"} even before sync. Use path instead of take to probe media; {\"op\":\"media.set\",\"shot\":\"s\",\"path\":\"cuts/new\"} keeps v1, v2, … and picks the new version.\nCheck cleaned stems without pictures: ba edit export --project reel --out check --audio-only [--stem ID | --stems ID,ID]\nOnly audio.json and aligned stereo 48 kHz PCM24 WAVs are written (post-FX and ducking, pre-master). Unselected keys still drive ducking.\nUse audio[].path from the receipt: ba edit get --project check --args '{\"wav\":\"stem-0.wav\"}'\nFor source format and 48 kHz levels: ba edit get --project reel --args '{\"audio\":\"voice.mp3\"}' (alias: wav)\nMeter post-FX pre-master stems: ba edit verify --project reel --stems or get --args '{\"mix\":true,\"meter\":true}' (optional \"stem_ids\":[\"bed\"]); peak_sample & rms_dbfs match aligned PCM24, active_rms_dbfs spans the cue.\nget --args '{\"audio\":\"film.mp4\",\"step_ms\":250}' (also wav or \"mix\":true pre-AAC master); or \"windows\":[[0,48000]] half-open, unit samples (48 kHz), seconds or frames (file needs \"rate\":[30,1]); ≤4096 slices, peak_sample local, timeline_peak_sample absolute.\nAudio inspection also reports clipped_samples (|x| ≥ .999), clipped_runs per channel, dc_offset (largest absolute channel mean, signed), noise_floor_p10_dbfs and estimated_snr_db (P90−P10 of 50 ms RMS, ignore a tail under 25 ms after a full frame; silence/undefined = null). Use \"analyze\":false for levels only.\nbands_dbfs edges: 40/160/300/3000/8000 Hz. hum_peaks: strongest 30–1000 Hz DC-removed Blackman-Harris Welch peaks (Hz, main-lobe RMS dBFS, prominence ≥8 dB over local median). warnings are advisory: speech and music can also produce peaks; compare before cutting.\nOptional ordered fx on stem.set (after source mapping, before trim/duck/pan; duck keys stay dry) or mastering.set (after sum, before mastering). ba edit export --out prints stem fx only. Max 16 inserts per chain, one denoise.\nExample stem field: \"fx\":[{\"kind\":\"highpass\",\"hz\":80,\"order\":4},{\"kind\":\"notch\",\"hz\":60,\"q\":24,\"harmonics\":3},{\"kind\":\"denoise\",\"strength\":0.6}]\nkind highpass/lowpass: hz 1..23999, order 2 (default) or 4 Butterworth; optional q for order 2 only. bandpass/notch: hz, q 0.1..100; notch harmonics 1..6 including fundamental, all below 24 kHz. peaking/low_shelf/high_shelf: hz, q, gain_db ±24.\ngate/compressor/deesser: threshold_db -120..0, ratio 1..100, attack_ms and release_ms 0.01..10000. Linked stereo. Gate also needs floor_db -120..0, hold_ms 0..10000, hysteresis_db 0..36. Compressor options: detector rms (default) or peak, knee_db 0..48 and makeup_db ±24 (both default 0). Deesser needs max_reduction_db 0..60, defaults hz 6500, q 2.\nsoft_clip: drive_db ±24 and ceiling_db -60..0 (both default 0). denoise: mode spectral, strength 0..1 (0.8), floor_db -80..0 (-24). Adaptive noise tracking waits for diffuse audio before learning a noise floor; use a notch for steady hum.\nFor all pinned cues and mastering settings: ba edit get --project reel --args '{\"mix\":true}'\nRead ba edit get --project reel (current revision, shots, source handles); apply only changes at that revision with a fresh --id, then build and verify. Don't reconform a multistem timeline.\nExample: existing 2-second picture at revision 1; put mono/stereo WAVs in reel/ (music ≥2 s).\nba edit apply --project reel --rev 1 --id mix1 --ops '[\n  {\"op\":\"stem.set\",\"stem\":{\"id\":\"vo\",\"role\":\"dialogue\",\"source\":\"voice.wav\",\"at\":24000}},\n  {\"op\":\"stem.set\",\"stem\":{\"id\":\"bed\",\"role\":\"music\",\"source\":\"music.wav\",\"at\":0,\"source_in\":0,\"samples\":96000,\"gain_db\":-3,\"fade_in_ms\":10,\"fade_out_ms\":12,\"fade_curve\":\"linear\",\"duck\":{\"key\":\"vo\",\"duck_db\":-18,\"attack_ms\":10,\"hold_ms\":80,\"release_ms\":250,\"headroom_db\":12},\"silence\":[[48000,54000]],\"duck_ranges\":[{\"at\":[72000,84000],\"duck_db\":-9}]}},\n  {\"op\":\"stem.set\",\"stem\":{\"id\":\"hit\",\"role\":\"sfx\",\"source\":\"hit.wav\",\"at\":60000,\"gain_db\":-6}},\n  {\"op\":\"mastering.set\",\"mastering\":{\"loudness_lufs\":-16,\"true_peak_dbtp\":-1.5}}\n]'\nba edit build --project reel --rev 2\nba edit verify --project reel --rev 2\n\nstem.set replaces one whole cue by id. Use distinct ids to cut the same source repeatedly.\nsource = project-relative WAV (PCM16/24/32 or float32), MP3, M4A/AAC, FLAC or Ogg Vorbis; or media = registered audio id. Mono/stereo 8–192 kHz auto-converts to 48 kHz stereo, cached by source SHA-256.\nrole: dialogue (default), music, sfx, ambience. All audio positions are integer 48 kHz sample frames (48/ms).\nat = signed timeline start (0); source_in = source start (0); samples = length (0/omitted: rest of source). Picture fixes end.\ngain_db = trim (-120..36, default 0) times gain_ratio [1,1] (linear 0..64); pan -1 left to 1 right (0).\nfade_in_ms/fade_out_ms: whole ms (0), or fade_in/fade_out in samples (0); sum ≤ samples. fade_curve: linear (default) or exponential.\nOptional automation.gain / automation.pan: sorted [{ \"at\":0,\"value\":1 }] in cue-local samples, linear interpolation; gain multiplies (0..64), pan overrides (-1..1).\nOptional doppler: apex (local sample 0), speed (0 m/s), closest (1 m), sound_speed (343 m/s); absolute speed below sound_speed.\nduck (off unless object on bed): key = dialogue stem id (omit for all unducked dialogue); pre-gain peak above threshold_db (-30 dBFS, -120..0).\nduck_db: negative trim [-60,0), default -6. attack_ms 20 / release_ms 500 exponential time constants, hold_ms 80 after trigger (0 for legacy key without duck_db); whole ms 0..10000.\nheadroom_db (off; 0..60) deepens attenuation for that key-over-bed peak margin (100 ms decay, key after static trim).\nLegacy positive depth_db 6 and attack/release 960/24000 samples: use one spelling per control.\nsilence and duck_ranges default []; sorted disjoint absolute timeline [start,end) pairs per list. Hard mute wins, else deepest duck_db (-120 to <0) wins. For total silence mute every stem.\nmastering.set replaces settings. loudness_lufs (off, -60..0) targets BS.1770-4 / EBU R128 integrated loudness (needs ≥400 ms measurable audio).\ntrue_peak_dbtp (-60..0, default -1) is a ceiling, not a target. Either field enables stereo 4× look-ahead limiting. Legacy: gain_ratio [1,1], ceiling_mdbtp -1000 (milli-dBTP), static attenuation.\nbuild and verify: movies[] reports decoded integrated_lufs (±0.2 LU when targeted), true_peak_dbtp, lag_samples (null if ambiguous), master_gain_db (static gain, before dynamic limiting), duck_events (trigger runs + explicit dips). Unattainable targets fail publication.\nPicture-only retake example at revision 2 (existing shot end uses source frames [0,24)):\nba edit apply --project reel --rev 2 --id end2 --ops '[{\"op\":\"take.add\",\"shot\":\"end\",\"take\":\"v2\",\"media\":{\"available\":[0,24],\"source\":{\"kind\":\"solid\",\"rgb\":[70,100,130]}}},{\"op\":\"take.pick\",\"shot\":\"end\",\"take\":\"v2\"}]'\nba edit build --project reel --rev 3\nba edit verify --project reel --rev 3\nUse clip.set for a replacement placement, stem.set for a cue. Unchanged GOPs and audio are reused byte-for-byte (copied_gops, aac_encoded:false, remixed_blocks:0).\n"
+
+priv fn reg_build_version() -> str needs { ba_bridge.Bridge } {
+    let items = ba_bridge.decode_bsl(ba_bridge.rt_static_data(6u8))
+    if items.is_empty() {
+        return "0.0.0".clone()
+    }
+    items[0].clone()
+}
+
+pub fn exec_help() -> i32 needs { ba_bridge.Bridge, std.sys.Stdio } {
+    let text = REG_HELP_HEAD.clone()
+    text.push(reg_build_version())
+    text.push(REG_HELP_TAIL.clone())
+    cli_print_text(text)
+    EXIT_OK
+}
+
+priv fn reg_split_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == sep {
+            return .Some((s[0..i].clone(), s[i + 1u64..s.len()].clone()))
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn reg_split_once_str(s: str, sep: str) -> Option<(str, str)> {
+    if sep.is_empty() {
+        return .Some(("".clone(), s.clone()))
+    }
+    let i: u64 = 0
+    while i + sep.len() <= s.len() {
+        if std.text.matches_at(s, i, sep) {
+            return .Some((s[0..i].clone(), s[i + sep.len()..s.len()].clone()))
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn reg_starts_with(s: str, prefix: str) -> bool {
+    std.text.starts_with(s, prefix)
+}
+
+priv fn reg_find_str(s: str, needle: str) -> Option<u64> {
+    if needle.is_empty() {
+        return .Some(0u64)
+    }
+    let i: u64 = 0
+    while i + needle.len() <= s.len() {
+        if std.text.matches_at(s, i, needle) {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn reg_one_line(text: str) -> str {
+    let parts = std.text.split_whitespace(text)
+    std.text.join(parts, " ")
+}
+
+priv fn reg_pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let i = s.len()
+    while i < width {
+        out.push(" ")
+        i = i + 1
+    }
+    out
+}
+
+priv fn reg_trim_start_char(s: str, ch: u8) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == ch {
+        i = i + 1
+    }
+    s[i..s.len()].clone()
+}
+
+priv fn reg_usage(message: str) -> i32 needs { std.sys.Stdio } {
+    guide_print_usage_error(message)
+}
+
+priv fn reg_required_names(schema: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    if ba_protocol.json_obj_get(schema, "required") is .Some(reqv) {
+        if reqv is .List { items } {
+            let i: u64 = 0
+            while i < items.len() {
+                if items[i].as_str() is .Some(s) {
+                    out.push(s.clone())
+                }
+                i = i + 1
+            }
+        }
+    }
+    out
+}
+
+priv fn reg_property_type(property: std.json.Value) -> str {
+    if ba_protocol.json_obj_get(property, "type") is .Some(tv) {
+        if tv.as_str() is .Some(name) {
+            if name == "array" {
+                let inner = "any".clone()
+                if ba_protocol.json_obj_get(property, "items") is .Some(iv) {
+                    inner = reg_property_type(iv.clone())
+                }
+                return "array<${inner}>"
+            }
+            return name.clone()
+        }
+        if tv is .List { items } {
+            let names = Vec.new<str>()
+            let i: u64 = 0
+            while i < items.len() {
+                if items[i].as_str() is .Some(s) {
+                    names.push(s.clone())
+                }
+                i = i + 1
+            }
+            return std.text.join(names, "|")
+        }
+    }
+    let branches: Option<std.json.Value> = .None
+    if ba_protocol.json_obj_get(property, "anyOf") is .Some(av) {
+        branches = .Some(av)
+    } else if ba_protocol.json_obj_get(property, "oneOf") is .Some(ov) {
+        branches = .Some(ov)
+    }
+    if branches is .Some(bv) {
+        if bv is .List { items } {
+            let names = Vec.new<str>()
+            let i: u64 = 0
+            while i < items.len() {
+                let name = reg_property_type(items[i].clone())
+                if !names.contains(name.clone()) {
+                    names.push(name)
+                }
+                i = i + 1
+            }
+            return std.text.join(names, "|")
+        }
+    }
+    "any".clone()
+}
+
+priv struct RegSchemaRow {
+    name: str,
+    property: std.json.Value,
+    is_required: bool,
+}
+
+priv fn reg_schema_table(schema: std.json.Value, expand_nested: bool) -> str {
+    let props_opt = ba_protocol.json_obj_get(schema, "properties")
+    if props_opt is .None {
+        return "  (none)\n".clone()
+    }
+    let props = match props_opt {
+        .Some(p) => p,
+        .None => return "  (none)\n".clone()
+    }
+    if !props.is_object() {
+        return "  (none)\n".clone()
+    }
+    let pkeys = ba_spec.spec_j_keys_sorted(props.clone())
+    if pkeys.is_empty() {
+        return "  (none)\n".clone()
+    }
+    let required = reg_required_names(schema)
+    let rows = Vec.new<RegSchemaRow>()
+    let pi: u64 = 0
+    while pi < pkeys.len() {
+        let name = pkeys[pi].clone()
+        let prop_opt = ba_protocol.json_obj_get(props, name.clone())
+        if prop_opt is .Some(prop) {
+            rows.push(RegSchemaRow {
+                name: name.clone(),
+                property: prop.clone(),
+                is_required: required.contains(name.clone()),
+            })
+            let owner = prop.clone()
+            let prefix = name.clone()
+            if ba_protocol.json_obj_get(prop, "items") is .Some(items) {
+                if ba_protocol.json_obj_get(items, "properties") is .Some(_) {
+                    owner = items.clone()
+                    prefix = "${name}[]"
+                }
+            }
+            if expand_nested {
+                if ba_protocol.json_obj_get(owner, "properties") is .Some(nested) {
+                    if nested.is_object() {
+                        let nrequired = reg_required_names(owner.clone())
+                        let nkeys = ba_spec.spec_j_keys_sorted(nested.clone())
+                        let ni: u64 = 0
+                        while ni < nkeys.len() {
+                            let key = nkeys[ni].clone()
+                            if ba_protocol.json_obj_get(nested, key.clone()) is .Some(child) {
+                                rows.push(RegSchemaRow {
+                                    name: "${prefix}.${key}",
+                                    property: child.clone(),
+                                    is_required: nrequired.contains(key.clone()),
+                                })
+                            }
+                            ni = ni + 1
+                        }
+                    }
+                }
+            }
+        }
+        pi = pi + 1
+    }
+    let width: u64 = 0
+    let ri: u64 = 0
+    while ri < rows.len() {
+        if rows[ri].name.len() > width {
+            width = rows[ri].name.len()
+        }
+        ri = ri + 1
+    }
+    if width > 32u64 {
+        width = 32u64
+    }
+    let text = ""
+    let r: u64 = 0
+    while r < rows.len() {
+        let row_name = rows[r].name.clone()
+        let prop = rows[r].property.clone()
+        let is_required = rows[r].is_required
+        let facts = Vec.new<str>()
+        facts.push(reg_property_type(prop.clone()))
+        if is_required {
+            facts.push("required".clone())
+        }
+        if ba_protocol.json_obj_get(prop, "default") is .Some(defv) {
+            facts.push("default=${ba_protocol.json_encode_sorted(defv.clone())}")
+        }
+        if ba_protocol.json_obj_get(prop, "enum") is .Some(ev) {
+            if ev is .List { items } {
+                let options = Vec.new<str>()
+                let oi: u64 = 0
+                while oi < items.len() {
+                    options.push(ba_protocol.json_encode_sorted(items[oi].clone()))
+                    oi = oi + 1
+                }
+                facts.push("one of [${std.text.join(options, ", ")}]")
+            }
+        }
+        if ba_protocol.json_obj_get(prop, "minimum") is .Some(v) {
+            facts.push("min=${ba_protocol.json_encode_sorted(v.clone())}")
+        }
+        if ba_protocol.json_obj_get(prop, "maximum") is .Some(v) {
+            facts.push("max=${ba_protocol.json_encode_sorted(v.clone())}")
+        }
+        if ba_protocol.json_obj_get(prop, "minLength") is .Some(v) {
+            facts.push("minLength=${ba_protocol.json_encode_sorted(v.clone())}")
+        }
+        if ba_protocol.json_obj_get(prop, "maxLength") is .Some(v) {
+            facts.push("maxLength=${ba_protocol.json_encode_sorted(v.clone())}")
+        }
+        if ba_protocol.json_obj_get(prop, "minItems") is .Some(v) {
+            facts.push("minItems=${ba_protocol.json_encode_sorted(v.clone())}")
+        }
+        if ba_protocol.json_obj_get(prop, "maxItems") is .Some(v) {
+            facts.push("maxItems=${ba_protocol.json_encode_sorted(v.clone())}")
+        }
+        if ba_protocol.json_obj_get(prop, "pattern") is .Some(v) {
+            facts.push("pattern=${ba_protocol.json_encode_sorted(v.clone())}")
+        }
+        let descs = Vec.new<str>()
+        if ba_protocol.json_obj_get(prop, "title") is .Some(tv) {
+            if tv.as_str() is .Some(s) {
+                descs.push(s.clone())
+            }
+        }
+        if ba_protocol.json_obj_get(prop, "description") is .Some(dv) {
+            if dv.as_str() is .Some(s) {
+                descs.push(s.clone())
+            }
+        }
+        let description = std.text.join(descs, ". ")
+        text.push("  ")
+        text.push(row_name.clone())
+        if row_name.len() < width {
+            let pad = width - row_name.len()
+            let j: u64 = 0
+            while j < pad {
+                text.push(" ")
+                j = j + 1
+            }
+        }
+        text.push("  ")
+        text.push(std.text.join(facts, "  "))
+        if !description.is_empty() {
+            text.push("  - ")
+            text.push(description)
+        }
+        text.push("\n")
+        r = r + 1
+    }
+    text
+}
+
+priv fn reg_describe_text(spec: ba_spec.CommandSpec) -> str {
+    let text = ""
+    text.push(spec.name.clone())
+    text.push("  [")
+    text.push(spec.category.clone())
+    text.push("]  ")
+    if spec.mutating {
+        text.push("mutating")
+    } else {
+        text.push("read-only")
+    }
+    if spec.returns_image {
+        text.push("  image")
+    }
+    text.push("  plane: ")
+    text.push(spec.plane.as_str())
+    text.push("\n")
+    text.push(spec.summary.clone())
+    text.push("\n")
+    if !spec.description.is_empty() {
+        text.push("\n")
+        text.push(spec.description.clone())
+        text.push("\n")
+    }
+    text.push("\n")
+    if !spec.side_effects.is_empty() {
+        text.push("Side effects: ")
+        text.push(spec.side_effects.clone())
+        text.push("\n")
+    }
+    text.push("Cost: ")
+    text.push(spec.cost_hint.clone())
+    text.push("\n\n")
+    text.push("Parameters:\n")
+    text.push(reg_schema_table(spec.params_schema.clone(), true))
+    text.push("\n")
+    text.push("Result fields:\n")
+    text.push(reg_schema_table(spec.result_schema.clone(), false))
+    text.push("\n")
+    text.push("Examples:\n")
+    if spec.examples.is_empty() {
+        text.push("  (none)\n")
+    } else {
+        let i: u64 = 0
+        while i < spec.examples.len() {
+            let num: u64 = i + 1u64
+            let ex = spec.examples[i].clone()
+            text.push("  ${num}. ${ba_protocol.json_encode_sorted(ex.params.clone())}  - ${ex.note}\n")
+            i = i + 1
+        }
+    }
+    text
+}
+
+priv fn reg_spec_value(spec: ba_spec.CommandSpec) -> std.json.Value {
+    let value = spec.to_json_value()
+    if ba_spec.SpecRegistry.find_command(spec.name.clone()) is .Some(_) {
+        ba_protocol.json_obj_set(
+            mut value,
+            "mcp_name",
+            .Str { value: spec.mcp_endpoint() },
+        )
+    }
+    value
+}
+
+priv struct RegGroup {
+    category: str,
+    specs: Vec<ba_spec.CommandSpec>,
+}
+
+priv fn reg_category_groups(registry: ba_spec.SpecRegistry) -> Vec<RegGroup> {
+    let map = registry.by_category_map()
+    let aliases = registry.cli_aliases()
+    let cats = Vec.new<str>()
+    let mi: u64 = 0
+    while mi < map.len() {
+        let cat = map[mi].0.clone()
+        if !cats.contains(cat.clone()) {
+            cats.push(cat)
+        }
+        mi = mi + 1
+    }
+    let ai: u64 = 0
+    while ai < aliases.len() {
+        let cat = aliases[ai].category.clone()
+        if !cats.contains(cat.clone()) {
+            cats.push(cat)
+        }
+        ai = ai + 1
+    }
+    cats.sort_by { a, b => std.text.cmp(a, b) }
+    let groups = Vec.with_capacity<RegGroup>(cats.len())
+    let ci: u64 = 0
+    while ci < cats.len() {
+        let cat = cats[ci].clone()
+        let specs = Vec.new<ba_spec.CommandSpec>()
+        let m: u64 = 0
+        while m < map.len() {
+            if map[m].0 == cat {
+                let list = map[m].1.clone()
+                let li: u64 = 0
+                while li < list.len() {
+                    specs.push(list[li].clone())
+                    li = li + 1
+                }
+            }
+            m = m + 1
+        }
+        let a: u64 = 0
+        while a < aliases.len() {
+            if aliases[a].category == cat {
+                specs.push(aliases[a].clone())
+            }
+            a = a + 1
+        }
+        groups.push(RegGroup { category: cat.clone(), specs })
+        ci = ci + 1
+    }
+    groups
+}
+
+pub fn exec_commands(g: Globals, args: Vec<str>) -> i32 needs { std.sys.Stdio } {
+    let as_json = false
+    let full = false
+    let category: Option<str> = .None
+    let index: u64 = 0
+    while index < args.len() {
+        let arg = args[index].clone()
+        if arg == "--json" {
+            as_json = true
+            index = index + 1
+        } else if arg == "--full" {
+            full = true
+            index = index + 1
+        } else if arg == "--category" || arg == "-c" {
+            if index + 1u64 >= args.len() {
+                return reg_usage("--category expects a value")
+            }
+            category = .Some(args[index + 1u64].clone())
+            index = index + 2u64
+        } else if reg_starts_with(arg.clone(), "--category=") {
+            category = .Some(arg[11..arg.len()].clone())
+            index = index + 1
+        } else if reg_starts_with(arg.clone(), "-") {
+            return reg_usage("unknown flag '${arg}' for commands")
+        } else {
+            return reg_usage("unexpected argument '${arg}' for commands")
+        }
+    }
+
+    let registry = ba_spec.SpecRegistry.load_all()
+    let all_groups = reg_category_groups(registry)
+    let groups = Vec.new<RegGroup>()
+    let gi: u64 = 0
+    while gi < all_groups.len() {
+        let keep = true
+        if category is .Some(wanted) {
+            keep = all_groups[gi].category == wanted
+        }
+        if keep {
+            groups.push(all_groups[gi].clone())
+        }
+        gi = gi + 1
+    }
+    let specs = Vec.new<ba_spec.CommandSpec>()
+    let g1: u64 = 0
+    while g1 < groups.len() {
+        let list = groups[g1].specs.clone()
+        let si: u64 = 0
+        while si < list.len() {
+            specs.push(list[si].clone())
+            si = si + 1
+        }
+        g1 = g1 + 1
+    }
+
+    if full && as_json {
+        let commands = ba_protocol.json_empty_arr()
+        let names = ba_protocol.json_empty_arr()
+        let si: u64 = 0
+        while si < specs.len() {
+            ba_protocol.json_arr_push(mut commands, reg_spec_value(specs[si].clone()))
+            ba_protocol.json_arr_push(mut names, .Str { value: specs[si].name.clone() })
+            si = si + 1
+        }
+        let root = std.json.object()
+        root.push("count", .from_u64(specs.len()))
+        root.push("names", names)
+        root.push("commands", commands)
+        cli_print_json(root.finish(), g.pretty)
+    } else if !full && as_json {
+        let cats_obj = std.json.object()
+        let gi2: u64 = 0
+        while gi2 < groups.len() {
+            let arr = ba_protocol.json_empty_arr()
+            let list = groups[gi2].specs.clone()
+            let si: u64 = 0
+            while si < list.len() {
+                ba_protocol.json_arr_push(mut arr, .Str { value: list[si].name.clone() })
+                si = si + 1
+            }
+            cats_obj.push(groups[gi2].category.clone(), arr)
+            gi2 = gi2 + 1
+        }
+        let root = std.json.object()
+        root.push("count", .from_u64(specs.len()))
+        root.push("categories", cats_obj.finish())
+        cli_print_json(root.finish(), g.pretty)
+    } else if full && !as_json {
+        let text = ""
+        let si: u64 = 0
+        while si < specs.len() {
+            let spec = specs[si].clone()
+            text.push("${spec.name}\t${spec.category}\t${reg_one_line(spec.summary)}\n")
+            si = si + 1
+        }
+        cli_print_text(text)
+    } else {
+        let text = ""
+        let gi3: u64 = 0
+        while gi3 < groups.len() {
+            let names = Vec.new<str>()
+            let list = groups[gi3].specs.clone()
+            let si: u64 = 0
+            while si < list.len() {
+                names.push(list[si].name.clone())
+                si = si + 1
+            }
+            text.push("  ${groups[gi3].category}: ${std.text.join(names, " ")}\n")
+            gi3 = gi3 + 1
+        }
+        text.push("ba describe <command> for one; ba commands --full for every summary\n")
+        cli_print_text(text)
+    }
+    EXIT_OK
+}
+
+pub fn unknown_command_err(command: str) -> CliError {
+    let registry = ba_spec.SpecRegistry.load_all()
+    let group = reg_before_dot(command)
+    let suggestions = Vec.new<str>()
+    let all = registry.all()
+    let i: u64 = 0
+    while i < all.len() {
+        if reg_before_dot(all[i].name) == group {
+            suggestions.push(all[i].name.clone())
+        }
+        i = i + 1
+    }
+    if suggestions.is_empty() {
+        let hits = registry.search(group)
+        let h: u64 = 0
+        while h < hits.len() {
+            suggestions.push(hits[h].name.clone())
+            h = h + 1
+        }
+    }
+    let truncated = Vec.new<str>()
+    let ti: u64 = 0
+    while ti < suggestions.len() && ti < 8u64 {
+        truncated.push(suggestions[ti].clone())
+        ti = ti + 1
+    }
+    let hint = if truncated.is_empty() {
+        "Run \"ba commands\" to list every registered command, or \"ba guide\" for what to use when.".clone()
+    } else {
+        "Did you mean: ${std.text.join(truncated, ", ")}"
+    }
+    let arr = ba_protocol.json_empty_arr()
+    let ai: u64 = 0
+    while ai < truncated.len() {
+        ba_protocol.json_arr_push(mut arr, .Str { value: truncated[ai].clone() })
+        ai = ai + 1
+    }
+    let details = std.json.object()
+    details.push("command", .Str { value: command.clone() })
+    details.push("suggestions", arr)
+    CliError {
+        code: "UNKNOWN_COMMAND".clone(),
+        message: "Unknown command '${command}'",
+        fix_hint: hint,
+        details: .Some(details.finish()),
+        exit_code: ba_protocol.exit_code_for_str("UNKNOWN_COMMAND"),
+    }
+}
+
+priv fn reg_before_dot(command: str) -> str {
+    let i: u64 = 0
+    while i < command.len() {
+        if command.byte(i) == 46u8 {
+            return command[0..i].clone()
+        }
+        i = i + 1
+    }
+    command.clone()
+}
+
+pub fn exec_describe(g: Globals, args: Vec<str>) -> i32
+    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads }
+{
+    if diff_matches_describe(args.clone()) {
+        return exec_diff_describe(g, args)
+    }
+    reg_lookup(g, args, false)
+}
+
+priv fn reg_diff_matches_describe(args: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "spatial.visual_diff" || args[i] == "diff.visual" {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn reg_ext_rt(
+    sub: u8,
+    cwd: str,
+    arg: str,
+    has_topic: bool,
+    topic: str,
+) -> Result<Vec<u8>, (i32, str)> needs { ba_bridge.Bridge } {
+    let payload = Vec.with_capacity<u8>(1u64 + cwd.len() + arg.len() + topic.len() + 20u64)
+    payload.push(sub)
+    ba_bridge.push_lp_str(mut payload, cwd)
+    if sub != 1u8 {
+        ba_bridge.push_lp_str(mut payload, arg)
+    }
+    if has_topic {
+        ba_bridge.push_lp_str(mut payload, topic)
+    }
+    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_EXT_GUIDE_OP, payload)
+    if rc == 0 {
+        return .Ok(ba_bridge.take_out_bytes())
+    }
+    .Err((rc, ba_bridge.take_err_str()))
+}
+
+priv fn reg_ext_discover() -> std.json.Value needs { ba_bridge.Bridge } {
+    let res = reg_ext_rt(1u8, "", "", false, "")
+    match res {
+        .Ok(data) => {
+            let parsed: Result<std.json.Value, u8> = try {
+                let v = std.json.Value.parse_bytes(data)?
+                Result.Ok(move v)
+            } catch {
+                std.json.Bad { .. } => Result.Err(0u8)
+            }
+            match parsed {
+                .Ok(v) => v
+                .Err(_) => ba_protocol.json_empty_arr()
+            }
+        }
+        .Err(_) => ba_protocol.json_empty_arr()
+    }
+}
+
+priv fn reg_fold_alias(s: str) -> str {
+    let lower = std.text.ascii_lower_str(s)
+    let a = std.text.replace(lower, ".", "-")
+    std.text.replace(a, "_", "-")
+}
+
+priv fn reg_find_guide(guides: std.json.Value, query: str) -> Option<std.json.Value> {
+    let q = std.text.trim(query)
+    if q.is_empty() {
+        return .None
+    }
+    if guides is .List { items } {
+        let i: u64 = 0
+        while i < items.len() {
+            if ba_protocol.json_str(items[i].clone(), "id") is .Some(id) {
+                if std.text.eq_ignore_ascii_case(id, q) {
+                    return .Some(items[i].clone())
+                }
+            }
+            i = i + 1
+        }
+        let folded = reg_fold_alias(q)
+        let dir_count: u64 = 0
+        let dir_hit: Option<std.json.Value> = .None
+        let j: u64 = 0
+        while j < items.len() {
+            let dir_name = ba_protocol.json_str(items[j].clone(), "dir_name") ?? "".clone()
+            if !dir_name.is_empty() && std.text.eq_ignore_ascii_case(dir_name, q) {
+                dir_count = dir_count + 1u64
+                dir_hit = .Some(items[j].clone())
+            }
+            j = j + 1
+        }
+        if dir_count == 1u64 {
+            if dir_hit is .Some(g) {
+                return .Some(g)
+            }
+        }
+        let fold_count: u64 = 0
+        let fold_hit: Option<std.json.Value> = .None
+        let k: u64 = 0
+        while k < items.len() {
+            let id = ba_protocol.json_str(items[k].clone(), "id") ?? "".clone()
+            let dir_name = ba_protocol.json_str(items[k].clone(), "dir_name") ?? "".clone()
+            let match_id = reg_fold_alias(id) == folded
+            let match_dir = !dir_name.is_empty() && reg_fold_alias(dir_name) == folded
+            if match_id || match_dir {
+                fold_count = fold_count + 1u64
+                fold_hit = .Some(items[k].clone())
+            }
+            k = k + 1u64
+        }
+        if fold_count == 1u64 {
+            if fold_hit is .Some(g) {
+                return .Some(g)
+            }
+        }
+        let tail_count: u64 = 0
+        let tail_hit: Option<std.json.Value> = .None
+        let m: u64 = 0
+        while m < items.len() {
+            let id = ba_protocol.json_str(items[m].clone(), "id") ?? "".clone()
+            let dot: u64 = id.len()
+            let found = false
+            let idx: u64 = 0
+            while idx < id.len() {
+                if id.byte(idx) == 46u8 {
+                    dot = idx
+                    found = true
+                }
+                idx = idx + 1
+            }
+            if found && dot + 1u64 < id.len() {
+                let tail = id[dot + 1u64..id.len()].clone()
+                if reg_fold_alias(tail) == folded {
+                    tail_count = tail_count + 1u64
+                    tail_hit = .Some(items[m].clone())
+                }
+            }
+            m = m + 1
+        }
+        if tail_count == 1u64 {
+            if tail_hit is .Some(g) {
+                return .Some(g)
+            }
+        }
+    }
+    .None
+}
+
+priv fn reg_format_extension_guides(guides: std.json.Value) -> str {
+    if guides is .List { items } {
+        if items.len() == 0u64 {
+            return "".clone()
+        }
+        let width: u64 = 0
+        let i: u64 = 0
+        while i < items.len() {
+            let id = ba_protocol.json_str(items[i].clone(), "id") ?? "".clone()
+            if id.len() > width {
+                width = id.len()
+            }
+            i = i + 1
+        }
+        let out = "Installed extension guides:\n".clone()
+        let j: u64 = 0
+        while j < items.len() {
+            let id = ba_protocol.json_str(items[j].clone(), "id") ?? "".clone()
+            let summary = ba_protocol.json_str(items[j].clone(), "summary") ?? "".clone()
+            out.push("  ")
+            out.push(reg_pad_right(id.clone(), width))
+            out.push("  ")
+            if summary.is_empty() {
+                out.push("(ba guide ${id})\n")
+            } else {
+                out.push("${summary} (ba guide ${id})\n")
+            }
+            j = j + 1
+        }
+        return out
+    }
+    "".clone()
+}
+
+pub fn reg_extension_guides_section() -> str needs { ba_bridge.Bridge } {
+    reg_format_extension_guides(reg_ext_discover())
+}
+
+pub fn reg_manifest_with_extensions() -> str needs { ba_bridge.Bridge } {
+    let base = GUIDE_MANIFEST.clone()
+    let ext = reg_extension_guides_section()
+    if ext.is_empty() {
+        base
+    } else {
+        "${base}\n${ext}"
+    }
+}
+
+priv fn reg_ext_search(query: str) -> Option<str> needs { ba_bridge.Bridge } {
+    let res = reg_ext_rt(3u8, "", query, false, "")
+    match res {
+        .Ok(data) => {
+            let parsed: Result<std.json.Value, u8> = try {
+                let v = std.json.Value.parse_bytes(data)?
+                Result.Ok(move v)
+            } catch {
+                std.json.Bad { .. } => Result.Err(0u8)
+            }
+            match parsed {
+                .Ok(v) => {
+                    if v is .List { items } {
+                        if items.len() == 0u64 {
+                            return .None
+                        }
+                        let hits = Vec.with_capacity<str>(items.len())
+                        let i: u64 = 0
+                        while i < items.len() {
+                            if items[i].as_str() is .Some(s) {
+                                hits.push(s.clone())
+                            }
+                            i = i + 1
+                        }
+                        if hits.is_empty() {
+                            return .None
+                        }
+                        return .Some(std.text.join(hits, "\n"))
+                    }
+                    .None
+                }
+                .Err(_) => .None
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn reg_parse_ext_rt_text(res: Result<Vec<u8>, (i32, str)>) -> Result<str, CliError> {
+    match res {
+        .Ok(data) => .Ok(std.Vec.into_str_lossy(data.clone())),
+        .Err(pair) => {
+            let rc = pair.0
+            let msg = pair.1
+            if rc == 2 {
+                return .Err(cli_err_internal(msg))
+            }
+            let message = msg.clone()
+            let hint = "".clone()
+            if reg_split_once_str(msg.clone(), " | fix: ") is .Some(parts) {
+                message = parts.0
+                hint = parts.1
+            }
+            .Err(CliError {
+                code: "UNKNOWN_COMMAND".clone(),
+                message: message,
+                fix_hint: hint,
+                details: .None,
+                exit_code: ba_protocol.exit_code_for_str("UNKNOWN_COMMAND"),
+            })
+        }
+    }
+}
+
+priv fn reg_topics(guide_md: str) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let core = std.text.trim(ba_spec.guide_core(guide_md))
+    let blocks = std.text.split(core, "\n\n")
+    let i: u64 = 0
+    while i < blocks.len() {
+        let block = blocks[i].clone()
+        if reg_split_once_str(block.clone(), "\n") is .Some(pair) {
+            let heading = pair.0
+            let title = if reg_split_once_str(heading.clone(), " (") is .Some(hp) {
+                hp.0
+            } else {
+                heading
+            }
+            out.push((title, block))
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn reg_section_names() -> Vec<str> {
+    let out = Vec.with_capacity<str>(14u64)
+    out.push("run")
+    out.push("edit")
+    out.push("shape")
+    out.push("materials")
+    out.push("shaders")
+    out.push("bake")
+    out.push("assets")
+    out.push("snow")
+    out.push("fluid")
+    out.push("rig")
+    out.push("scene")
+    out.push("lookdev")
+    out.push("farm")
+    out.push("all")
+    out
+}
+
+priv fn reg_topic(
+    guide_md: str,
+    registry: ba_spec.SpecRegistry,
+    name: str,
+    ext_guides: std.json.Value,
+) -> Result<str, CliError> needs { ba_bridge.Bridge } {
+    let local_key = "".clone()
+    if std.text.eq_ignore_ascii_case(name, "CLI") {
+        local_key = "CLI".clone()
+    } else if std.text.eq_ignore_ascii_case(name, "shape") {
+        local_key = "shape".clone()
+    }
+    if !local_key.is_empty() {
+        let full = ba_spec.guide_full(guide_md, registry)
+        let guide = std.text.replace(full, "\r\n", "\n")
+        let needle = "\n${local_key}\n"
+        if reg_find_str(guide.clone(), needle) is .Some(pos) {
+            return .Ok(guide[pos + 1u64..guide.len()].clone())
+        }
+    }
+    let key = if std.text.eq_ignore_ascii_case(name, "Renders") {
+        "The loop".clone()
+    } else {
+        name.clone()
+    }
+    let topics = reg_topics(guide_md)
+    let ti: u64 = 0
+    while ti < topics.len() {
+        if std.text.eq_ignore_ascii_case(topics[ti].0.clone(), key) {
+            return .Ok("${topics[ti].1}\n")
+        }
+        ti = ti + 1
+    }
+
+    if reg_find_guide(ext_guides.clone(), name.clone()) is .Some(_) {
+        let res = reg_ext_rt(2u8, "", name.clone(), false, "")
+        return reg_parse_ext_rt_text(res)
+    }
+    if reg_split_once_byte(name.clone(), 32u8) is .Some(parts) {
+        let ext_query = parts.0
+        let sub_query = parts.1
+        if reg_find_guide(ext_guides.clone(), ext_query.clone()) is .Some(_) {
+            let res = reg_ext_rt(2u8, "", ext_query, true, sub_query)
+            return reg_parse_ext_rt_text(res)
+        }
+    }
+
+    let names = Vec.new<str>()
+    let t: u64 = 0
+    while t < topics.len() {
+        names.push(topics[t].0.clone())
+        t = t + 1
+    }
+    names.push("CLI")
+    names.push("shape")
+    names.push("Renders")
+    let sections = reg_section_names()
+    let hint = "Sections: ${std.text.join(sections, ", ")}. Topics: ${std.text.join(names, "; ")}."
+    let ext_ids = Vec.new<str>()
+    if ext_guides is .List { items } {
+        let ei: u64 = 0
+        while ei < items.len() {
+            if ba_protocol.json_str(items[ei].clone(), "id") is .Some(id) {
+                ext_ids.push(id.clone())
+            }
+            ei = ei + 1
+        }
+    }
+    if !ext_ids.is_empty() {
+        hint.push(" Installed extension guides: ${std.text.join(ext_ids, ", ")}.")
+    }
+    hint.push(" Try ba guide --list, ba commands or ba search <words>.")
+    .Err(CliError {
+        code: "UNKNOWN_COMMAND".clone(),
+        message: "no guide topic or command is named '${name}'",
+        fix_hint: hint,
+        details: .None,
+        exit_code: ba_protocol.exit_code_for_str("UNKNOWN_COMMAND"),
+    })
+}
+
+priv fn reg_edit_subcommand_help(sub: str) -> Option<str> {
+    match sub {
+        "conform" => .Some("Usage: ba edit conform --project DIR --images \"frames/*.png\" [flags]\n\nAssemble an image sequence (PNG/EXR/JPG/WebP) and optional audio into a verified\nfaststart MP4. Relative --images and --audio paths are resolved against --project\nfirst, then the current working directory (without allowing '..' traversal).\n\nFlags:\n  --project DIR        Project directory (created if missing; default '.')\n  --images GLOB|DIR    Image glob or directory (e.g. \"frames/*.png\")\n  --hold N             Extra frames to hold the final image\n  --fps N | --rate N/D Frame rate (default 24/1)\n  --size WxH           Canvas resolution (default 1920x1080)\n  --audio FILE         Optional audio track (e.g. mix.wav)\n  --fade-out-ms MS     Audio fade-out duration in milliseconds (requires --audio)\n  --lufs DB            BS.1770-4 integrated loudness target (e.g. -16)\n  --true-peak DBTP     True-peak ceiling in dBTP (e.g. -1.5)\n  --out FILE           Copy the built master MP4 to FILE\n  --rev N              Expected revision when replacing an existing conform\n  --gpu auto|true|false Enable or disable GPU encoding/compositing\n\nExample:\n  ba edit conform --project reel --images \"frames/*.png\" --fps 24 --size 1280x720 --audio mix.wav --fade-out-ms 25 --lufs -16 --out shot.mp4\n")
+        "sheet" => .Some("Usage: ba edit sheet --project DIR [--images \"frames/*.png\"] [--cols 3] [--rows 3] [--labels] [--out contact.png] [--rev N]\n\nBuild a review contact sheet from an edit project or an image glob.\n")
+        "stem" | "stem.set" => .Some("Usage: ba edit stem set --project DIR --id ID --role dialogue|music|sfx|ambience --source FILE [flags]\n\nAdd or update a 48 kHz audio stem (with fades and ducking).\nFlags: [--at SAMPLES] [--gain-db DB] [--fade-in-ms MS] [--fade-out-ms MS] [--duck-by KEY_ID --duck-db DB] [--rev N] [--op-id KEY]\nRemove with: ba edit stem remove --project DIR --id ID [--rev N] [--op-id KEY]\n")
+        "stem.remove" => .Some("Usage: ba edit stem remove --project DIR --id ID [--rev N] [--op-id KEY]\n\nRemove an audio stem from the project timeline.\n")
+        "master" => .Some("Usage: ba edit master --project DIR [--lufs -16] [--true-peak -1.5] [--rev N] [--op-id KEY]\n\nSet BS.1770-4 integrated loudness target and true-peak ceiling.\n")
+        "overlay" | "overlay.set" => .Some("Usage: ba edit overlay set --project DIR --id ID --path FILE --start FRAME --end FRAME [--fade-in N] [--fade-out N] [--z N] [--rev N] [--op-id KEY]\n\nAdd or update a picture overlay (title/end card, watermark).\nRemove with: ba edit overlay remove --project DIR --id ID [--rev N] [--op-id KEY]\n")
+        "overlay.remove" => .Some("Usage: ba edit overlay remove --project DIR --id ID [--rev N] [--op-id KEY]\n\nRemove a picture overlay from the project timeline.\n")
+        "take" | "take.pick" => .Some("Usage: ba edit take pick --project DIR --shot SHOT --take TAKE [--rev N] [--op-id KEY]\n\nSelect the active take for a shot.\n")
+        "inspect" => .Some("Usage: ba edit inspect --project DIR [--audio FILE] [--mix] [--meter] [--shot ID] [--range A:B]\n\nInspect project state, audio/video file levels, mix, or per-stem meters.\n")
+        "init" => .Some("Usage: ba edit init --project DIR [--fps 24 | --rate 24/1] [--size 1920x1080]\n\nCreate a new edit project directory.\n")
+        "build" => .Some("Usage: ba edit build --project DIR [--rev N] [--out FILE] [--gpu auto|true|false]\n\nRebuild the verified faststart master MP4, reusing unchanged GOPs and audio.\n")
+        "verify" => .Some("Usage: ba edit verify --project DIR [--stems] [--rev N]\n\nVerify the published master MP4, audio levels, and beats.\n")
+        "sync" => .Some("Usage: ba edit sync --project DIR [--pick-latest]\n\nImport completed rendered takes into the edit project.\n")
+        "resolve" => .Some("Usage: ba edit resolve SHOT [--project DIR] [--source REL_BLEND]\n\nResolve a shot's source .blend path.\n")
+        "export" => .Some(EDIT_EXPORT_HELP.clone())
+        "mix" => .Some(REG_EDIT_MIX_HELP.clone())
+        "summary" | "get" | "undo" | "redo" | "deltas" | "index" | "snapshot" | "snapshot.save" | "snapshot.restore" | "snapshot.diff" => .Some(EDIT_USAGE.clone())
+        _ => .None
+    }
+}
+
+priv fn reg_ext_v2_help(name: str) -> Option<str> {
+    match name {
+        "ext.v2" => .Some("ext.v2 — native v2 (BEV2) extension RPC commands\n\nCommands:\n  ext.v2.discover   Discover and load native v2 extensions from configured/extra dirs\n  ext.v2.load       Load a single native v2 extension shared library by path\n  ext.v2.list       List loaded native v2 extensions\n  ext.v2.call       Invoke a native v2 extension op atomically with binary payload\n  ext.v2.state_get  Read a binary state slot from an entity or scene\n  ext.v2.state_set  Write a binary state slot on an entity or scene\n  ext.v2.panel      Build a BPN2 UI panel payload for a panel_id\n  ext.v2.overlay    Build a BOV1 viewport overlay payload for an overlay_id\n  ext.v2.eval       Run a BEV2 evaluator hook with slot_bytes and inputs\n\nCLI frontend: ba ext <native-list|call|state-get|state-set|...> (see `ba ext --help`).\n")
+        "ext.v2.discover" => .Some("ext.v2.discover — discover and load native v2 extensions\n\nParams:\n  dirs (string[], optional)  Extra directories to scan for extension.toml manifests\nReturns: { extensions, count }\n")
+        "ext.v2.load" => .Some("ext.v2.load — load a native v2 extension library\n\nParams:\n  path (string, required)  Path to the extension shared library or directory\nReturns: extension info object\n")
+        "ext.v2.list" => .Some("ext.v2.list — list loaded native v2 extensions (auto-discovers if empty)\n\nParams: none\nReturns: { extensions, count }\nCLI: ba ext native-list\n")
+        "ext.v2.call" => .Some("ext.v2.call — invoke a native v2 extension operation atomically (rolls back on error)\n\nParams:\n  op    (string, required)  Registered extension operation name\n  bytes (bytes, optional)   Binary request payload (base64 string, hex, or byte array)\nReturns: { ok, op, byte_len, blake3, bytes_b64 }\nCLI: ba ext call <op> [--hex <HEX> | --b64 <B64> | --file <PATH>]\n")
+        "ext.v2.state_get" => .Some("ext.v2.state_get — read a binary extension state slot\n\nParams:\n  slot_id (string, required)  State slot identifier\n  entity  (string, optional)  Target entity name (default \"\" for scene-level slot)\nReturns: { found, entity, slot_id, byte_len, blake3?, bytes_b64? }\nCLI: ba ext state-get [entity] <slot_id>\n")
+        "ext.v2.state_set" => .Some("ext.v2.state_set — write a binary extension state slot\n\nParams:\n  slot_id (string, required)  State slot identifier\n  entity  (string, optional)  Target entity name (default \"\" for scene-level slot)\n  bytes   (bytes, optional)   Binary slot payload\nReturns: { ok, entity, slot_id, byte_len, blake3 }\nCLI: ba ext state-set [entity] <slot_id> [--hex <HEX> | --b64 <B64> | --file <PATH>]\n")
+        "ext.v2.panel" => .Some("ext.v2.panel — build a BPN2 panel payload from an extension\n\nParams:\n  panel_id (string, required)  Panel identifier\n  entity   (string, optional)  Target entity name (default \"\")\nReturns: { panel_id, byte_len, blake3, bytes_b64 }\n")
+        "ext.v2.overlay" => .Some("ext.v2.overlay — build a BOV1 viewport overlay payload from an extension\n\nParams:\n  overlay_id (string, required)  Overlay identifier\n  entity     (string, optional)  Target entity name (default \"\")\n  frame      (number, optional)  Evaluation frame (default: current scene frame)\nReturns: { overlay_id, byte_len, blake3, bytes_b64 }\n")
+        "ext.v2.eval" => .Some("ext.v2.eval — run a BEV2 evaluator hook\n\nParams:\n  eval_id    (string, required)  Evaluator identifier\n  frame      (number, optional)  Evaluation frame (default: current scene frame)\n  slot_bytes (bytes, optional)   Binary state slot payload\n  inputs     (bytes, optional)   Binary evaluator inputs payload\nReturns: { eval_id, byte_len, blake3, bytes_b64 }\n")
+        _ => .None
+    }
+}
+
+priv fn reg_cli_describe_extra(name: str) -> Option<(str, Option<str>)> {
+    if name == "run" {
+        if guide_lookup_section("run".clone()) is .Some(text) {
+            let doc = text.clone()
+            if !doc.ends_with("\n") {
+                doc.push("\n")
+            }
+            doc.push("\nRPC equivalent: program.run (run `ba describe program.run --full`).\n")
+            return .Some((doc, .Some("program.run".clone())))
+        }
+        return .None
+    }
+    if name == "edit" {
+        let text = EDIT_USAGE.clone()
+        text.push("\n")
+        return .Some((text, .None))
+    }
+    if reg_starts_with(name.clone(), "edit.") {
+        let sub = name[5u64..name.len()].clone()
+        if reg_edit_subcommand_help(sub) is .Some(raw) {
+            let owned = raw.clone()
+            if !owned.ends_with("\n") {
+                owned.push("\n")
+            }
+            return .Some((owned, .None))
+        }
+        return .None
+    }
+    if reg_ext_v2_help(name) is .Some(text) {
+        return .Some((text.clone(), .None))
+    }
+    .None
+}
+
+priv fn reg_lookup(g: Globals, args: Vec<str>, allow_topics: bool) -> i32
+    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads }
+{
+    let has_search = false
+    let si: u64 = 0
+    while si < args.len() {
+        if args[si] == "--search" {
+            has_search = true
+        }
+        si = si + 1
+    }
+    if has_search {
+        let query = Vec.new<str>()
+        let qi: u64 = 0
+        while qi < args.len() {
+            if args[qi] != "--search" {
+                query.push(args[qi].clone())
+            }
+            qi = qi + 1
+        }
+        return exec_search(g, query)
+    }
+    let as_json = false
+    let full = false
+    let has_name = false
+    let name = "".clone()
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--json" {
+            as_json = true
+        } else if arg == "--full" {
+            full = true
+        } else if arg == "--help" || arg == "-h" {
+            // ignored
+        } else if reg_starts_with(arg.clone(), "-") {
+            return reg_usage("unknown flag '${arg}' for describe")
+        } else if has_name {
+            name.push(" ")
+            name.push(arg)
+        } else {
+            name = arg.clone()
+            has_name = true
+        }
+        i = i + 1
+    }
+    if !has_name {
+        if allow_topics {
+            return reg_usage("Expected a topic or command before --full or --json")
+        }
+        return exec_help()
+    }
+    if allow_topics && !as_json {
+        if guide_lookup_section(name.clone()) is .Some(text) {
+            cli_print_text(text)
+            return EXIT_OK
+        }
+    }
+    if subcommand_help(name.clone(), .None) is .Some(text) {
+        if as_json {
+            let o = std.json.object()
+            o.push("name", .Str { value: name.clone() })
+            o.push("usage", .Str { value: text.clone() })
+            cli_print_json(o.finish(), g.pretty)
+        } else {
+            cli_print_text(text.clone())
+        }
+        return EXIT_OK
+    }
+    if reg_cli_describe_extra(name.clone()) is .Some(extra) {
+        if as_json {
+            let o = std.json.object()
+            o.push("name", .Str { value: name.clone() })
+            o.push("usage", .Str { value: extra.0.clone() })
+            if extra.1 is .Some(target) {
+                o.push("alias_of", .Str { value: target.clone() })
+            }
+            cli_print_json(o.finish(), g.pretty)
+        } else {
+            cli_print_text(extra.0.clone())
+        }
+        return EXIT_OK
+    }
+
+    let lookup_name = if name == "lint" {
+        "scene.lint".clone()
+    } else {
+        name.clone()
+    }
+    let registry = ba_spec.SpecRegistry.load_all()
+    let spec_opt = registry.describable(lookup_name)
+    if spec_opt is .None {
+        let guide_md = ba_bridge.rt_static_str(1u8)
+        let result: Result<str, CliError> = if allow_topics {
+            let ext_guides = reg_ext_discover()
+            reg_topic(guide_md, registry, name.clone(), ext_guides)
+        } else {
+            .Err(unknown_command_err(name.clone()))
+        }
+        match result {
+            .Ok(text) => {
+                if as_json {
+                    let o = std.json.object()
+                    o.push("topic", .Str { value: name.clone() })
+                    o.push("guide", .Str { value: text })
+                    cli_print_json(o.finish(), g.pretty)
+                } else {
+                    cli_print_text(text)
+                }
+                return EXIT_OK
+            }
+            .Err(error) => return cli_print_err(error, g.pretty)
+        }
+    }
+    let spec = match spec_opt {
+        .Some(s) => s,
+        .None => return EXIT_FAILURE
+    }
+    let more_suffix = if as_json { " --json" } else { "" }
+    let more = "More: ba describe ${spec.name} --full${more_suffix}; ba guide"
+    if full && as_json {
+        cli_print_json(reg_spec_value(spec), g.pretty)
+    } else if full && !as_json {
+        cli_print_text(reg_describe_text(spec))
+    } else if !full && as_json {
+        cli_print_json(ba_spec.short_value(spec, more), g.pretty)
+    } else {
+        cli_print_text(ba_spec.short_text(spec, more))
+    }
+    EXIT_OK
+}
+
+pub fn exec_search(g: Globals, args: Vec<str>) -> i32
+    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads }
+{
+    let as_json = false
+    let full = false
+    let words = Vec.new<str>()
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--json" {
+            as_json = true
+        } else if arg == "--full" {
+            full = true
+        } else if reg_starts_with(arg.clone(), "-") && arg != "-" {
+            return reg_usage("unknown flag '${arg}' for search")
+        } else {
+            let parts = std.text.split_whitespace(arg)
+            let pi: u64 = 0
+            while pi < parts.len() {
+                words.push(parts[pi].clone())
+                pi = pi + 1
+            }
+        }
+        i = i + 1
+    }
+    if words.is_empty() {
+        return reg_usage("search needs at least one query word, e.g. \"ba search render\"")
+    }
+    let query = std.text.join(words, " ")
+    let registry = ba_spec.SpecRegistry.load_all()
+    let found = ba_spec.search(registry, query.clone())
+    let guide_md = ba_bridge.rt_static_str(1u8)
+    let builtin = ba_spec.guide_search_help(guide_md, query.clone())
+    let ext = reg_ext_search(query.clone())
+    let guide: Option<str> = .None
+    if builtin is .Some(b) {
+        if ext is .Some(e) {
+            guide = .Some("${b.clone()}\n${e.clone()}")
+        } else {
+            guide = .Some(b.clone())
+        }
+    } else if ext is .Some(e) {
+        guide = .Some(e.clone())
+    }
+    let nearest = if found.is_empty() {
+        ba_spec.nearest(registry, query.clone())
+    } else {
+        Vec.new<str>()
+    }
+    if as_json {
+        let matches = ba_protocol.json_empty_arr()
+        let fi: u64 = 0
+        while fi < found.len() {
+            let spec = found[fi].clone()
+            if full {
+                ba_protocol.json_arr_push(mut matches, reg_spec_value(spec))
+            } else {
+                let o = std.json.object()
+                o.push("name", .Str { value: spec.name.clone() })
+                o.push("category", .Str { value: spec.category.clone() })
+                o.push("summary", .Str { value: ba_spec.first_sentence(spec.summary) })
+                ba_protocol.json_arr_push(mut matches, o.finish())
+            }
+            fi = fi + 1
+        }
+        let root = std.json.object()
+        root.push("query", .Str { value: query.clone() })
+        root.push("count", .from_u64(found.len()))
+        root.push("matches", matches)
+        if guide is .Some(help_text) {
+            root.push("guide", .Str { value: help_text.clone() })
+        }
+        if found.is_empty() && guide is .None {
+            let arr = ba_protocol.json_empty_arr()
+            let ni: u64 = 0
+            while ni < nearest.len() {
+                ba_protocol.json_arr_push(mut arr, .Str { value: nearest[ni].clone() })
+                ni = ni + 1
+            }
+            root.push("nearest", arr)
+        }
+        cli_print_json(root.finish(), g.pretty)
+    } else if found.is_empty() && guide is .None {
+        cli_print_text("no match for '${query}'; nearest: ${std.text.join(nearest, ", ")}\n")
+    } else {
+        let text = ""
+        if guide is .Some(help_text) {
+            text.push(help_text.clone())
+            text.push("\n")
+        }
+        let fi: u64 = 0
+        while fi < found.len() {
+            let spec = found[fi].clone()
+            text.push("${spec.name}\t${spec.category}\t${ba_spec.first_sentence(spec.summary)}\n")
+            fi = fi + 1
+        }
+        cli_print_text(text)
+    }
+    if found.is_empty() && guide is .None {
+        EXIT_NOT_FOUND
+    } else {
+        EXIT_OK
+    }
+}
+
+pub fn exec_guide_registry(g: Globals, args: Vec<str>) -> i32
+    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads }
+{
+    if args.is_empty() {
+        cli_print_text(GUIDE_STUDIO.clone())
+        let ext_section = reg_extension_guides_section()
+        if !ext_section.is_empty() {
+            cli_print_text("\n")
+            cli_print_text(ext_section)
+        }
+        return EXIT_OK
+    }
+    let li: u64 = 0
+    while li < args.len() {
+        if args[li] == "--list" || args[li] == "-l" {
+            cli_print_text(reg_manifest_with_extensions())
+            return EXIT_OK
+        }
+        li = li + 1
+    }
+    if args.len() == 1u64 {
+        if guide_lookup_section(args[0].clone()) is .Some(text) {
+            cli_print_text(text)
+            return EXIT_OK
+        }
+    }
+    reg_lookup(g, args, true)
+}
+
+priv fn reg_print_preset_json(sub: u8, g: Globals) -> i32 needs { ba_bridge.Bridge, std.sys.Stdio } {
+    let data = ba_bridge.rt_static_data(sub)
+    let parsed: Result<std.json.Value, CliError> = try {
+        let v = std.json.Value.parse_bytes(data)?
+        Result.Ok(move v)
+    } catch {
+        std.json.Bad { .. } => Result.Err(cli_err_internal("invalid preset JSON"))
+    }
+    match parsed {
+        .Ok(v) => {
+            cli_print_json(v, g.pretty)
+            EXIT_OK
+        }
+        .Err(err) => cli_print_err(err, g.pretty)
+    }
+}
+
+pub fn exec_cloth_presets(g: Globals) -> i32 needs { ba_bridge.Bridge, std.sys.Stdio } {
+    reg_print_preset_json(4u8, g)
+}
+
+pub fn exec_softbody_presets(g: Globals) -> i32 needs { ba_bridge.Bridge, std.sys.Stdio } {
+    reg_print_preset_json(5u8, g)
+}
+
+pub fn exec_misplaced_flag(items: Vec<str>) -> i32 needs { std.sys.Stdio } {
+    if items.is_empty() {
+        return EXIT_FAILURE
+    }
+    let flag = items[0].clone()
+    let raw_name = reg_trim_start_char(flag.clone(), 45u8)
+    let name = if reg_split_once_byte(raw_name.clone(), 61u8) is .Some(pair) {
+        pair.0
+    } else {
+        raw_name
+    }
+    let found_word = "".clone()
+    let found_cmd = "".clone()
+    let i: u64 = 1
+    while i < items.len() {
+        let word = items[i].clone()
+        if word == "--" {
+            break
+        }
+        if ba_spec.SpecRegistry.find_command(word.clone()) is .Some(_) {
+            found_word = word.clone()
+            found_cmd = word
+            break
+        }
+        i = i + 1
+    }
+    let unknown = CliError {
+        code: "PARSE_ERROR".clone(),
+        message: "unknown global flag '${flag}'",
+        fix_hint: "See ba --help for the global flags; a command's parameters go after the command name.".clone(),
+        details: .None,
+        exit_code: ba_protocol.exit_code_for_str("PARSE_ERROR"),
+    }
+    if found_word.is_empty() {
+        return cli_print_err(unknown, false)
+    }
+    let is_param = false
+    if ba_spec.SpecRegistry.find_command(found_cmd.clone()) is .Some(spec) {
+        if ba_protocol.json_obj_get(spec.params_schema, "properties") is .Some(props) {
+            if props.is_object() {
+                if ba_protocol.json_obj_get(props, name.clone()) is .Some(_) {
+                    is_param = true
+                }
+            }
+        }
+    }
+    if !is_param {
+        return cli_print_err(unknown, false)
+    }
+    let details = std.json.object()
+    details.push("flag", .Str { value: "--${name}" })
+    details.push("command", .Str { value: found_cmd.clone() })
+    let err = CliError {
+        code: "PARSE_ERROR".clone(),
+        message: "'--${name}' is a parameter of ${found_cmd}, not a global flag: it goes after the command name",
+        fix_hint: "ba [global flags] ${found_word} --${name} <value> ...: a command's parameters follow it; global flags (--session, --pretty, ...) may go anywhere.".clone(),
+        details: .Some(details.finish()),
+        exit_code: ba_protocol.exit_code_for_str("PARSE_ERROR"),
+    }
+    cli_print_err(err, false)
+}

@@ -2,8 +2,8 @@
 
 pub use ba_commands::NativeEngine;
 use ba_commands::{HandlerRegistry, SessionState};
-use ba_protocol::{BaConfig, CommandError, GpuMode};
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::{BaConfig, CommandError, GpuMode};
+use ba_commands::spec_abi::SpecRegistry;
 use serde_json::{Value, json};
 
 pub fn shared_engine<R>(f: impl FnOnce(&mut NativeEngine) -> R) -> R {

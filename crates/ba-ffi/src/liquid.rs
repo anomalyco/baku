@@ -3294,17 +3294,19 @@ mod tests {
             host::last_error_string()
         );
 
-        // Verify frame 0 has real prefilled liquid mesh + PR #487 multi-node blood shader
+        // Verify frame 0 has real prefilled liquid mesh + consolidated single-BSDF blood shader (#753)
         let (f0_liquid_verts, f0_liquid_tris) = with(&SCENES, scene, |d| {
             let body_graph = d
                 .textures
                 .graphs
                 .values()
-                .find(|g| g.nodes.values().any(|n| n.ty == "mix_closure"))
-                .expect("expected PR #487 dual-BSDF blood shader graph");
-            assert!(body_graph.nodes.values().any(|n| n.ty == "rgb_ramp"));
+                .find(|g| {
+                    g.nodes.values().any(|n| n.ty == "add_closure")
+                        && g.nodes.values().any(|n| n.ty == "rgb_ramp")
+                })
+                .expect("expected consolidated single-BSDF blood shader graph");
+            assert!(!body_graph.nodes.values().any(|n| n.ty == "mix_closure"));
             assert!(body_graph.nodes.values().any(|n| n.ty == "bump"));
-            assert!(body_graph.nodes.values().any(|n| n.ty == "add_closure"));
 
             let sample0 = d.film.sample(&d.scene, 0)?;
             let liq = sample0

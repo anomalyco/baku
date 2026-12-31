@@ -24,7 +24,7 @@ pub use policy::{ExportError, check_home_asset, is_denied_path, sanitize_portabl
 
 /// Biggest exact copy the broker accepts. A larger scene keeps the ordinary
 /// local path; it is never truncated or split.
-pub const MAX_EXPORT_BYTES: u64 = ba_protocol::farm::MAX_SCENE_BYTES;
+pub const MAX_EXPORT_BYTES: u64 = crate::farm_abi::MAX_SCENE_BYTES;
 
 fn export_size(len: u64) -> Result<(), &'static str> {
     if len == 0 {

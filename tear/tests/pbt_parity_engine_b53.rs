@@ -15,12 +15,12 @@ use ba_ffi::{
     ba_light_key_energy, ba_light_key_temperature, ba_scene_find_object, ba_scene_pose,
     with_engine_scene,
 };
-use ba_protocol::BaConfig;
+use ba_core::engine_abi::BaConfig;
 use ba_shape::{
     Geometry, model,
     shape::{bounds, placement, solids},
 };
-use ba_spec::SpecRegistry;
+use ba_commands::spec_abi::SpecRegistry;
 use glam::DVec3;
 use serde_json::json;
 use sha2::{Digest, Sha256};

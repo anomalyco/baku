@@ -116,7 +116,7 @@ pub fn cache_fallback() -> Option<&'static Value> {
 }
 
 /// Map a native engine error to the protocol error type.
-pub fn map_shim_err(e: ba_core::dom::ShimError) -> ba_protocol::CommandError {
+pub fn map_shim_err(e: ba_core::dom::ShimError) -> ba_core::engine_abi::CommandError {
     e.command_error()
 }
 
@@ -124,8 +124,8 @@ pub fn map_shim_err(e: ba_core::dom::ShimError) -> ba_protocol::CommandError {
 /// ready or a lazy Metal renderer is configured on macOS.
 pub fn init_scene_device(
     engine: &mut ba_core::dom::NativeEngine,
-    config: &ba_protocol::BaConfig,
-) -> Result<(), ba_protocol::CommandError> {
+    config: &ba_core::engine_abi::BaConfig,
+) -> Result<(), ba_core::engine_abi::CommandError> {
     super::render::init_scene_device(engine, config)
 }
 

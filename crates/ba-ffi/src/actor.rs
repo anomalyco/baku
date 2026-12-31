@@ -19,9 +19,11 @@ use ba_ext::eval_v3::{
 };
 use std::collections::BTreeSet;
 use std::path::Path;
-use ba_ext::native_v2::{NativeActorInfo, NativeExtError, NativeExtManifest};
-use ba_protocol::farm::ext::{
-    ExtProvenance, ExtRequirement, decode_provenance, encode_provenance, host_target_triple,
+use ba_core::engine_abi::ext_meta::{
+    ExtProvenance, ExtRequirement, decode_provenance, encode_provenance,
+};
+use ba_ext::native_v2::{
+    NativeActorInfo, NativeExtError, NativeExtManifest, host_target_triple,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -3048,7 +3050,7 @@ mod tests {
             .ids("SC")
             .find_map(frame_data::ext_meta)
             .expect("ba_extensions IDProperty persisted in .blend");
-        assert!(raw.starts_with(ba_protocol::farm::ext::PROVENANCE_MAGIC));
+        assert!(raw.starts_with(ba_core::engine_abi::ext_meta::PROVENANCE_MAGIC));
         assert!(!raw.starts_with(b"{") && !raw.starts_with(b"["));
         assert_eq!(read_scene_extensions(&reopened), vec![prov.clone()]);
 

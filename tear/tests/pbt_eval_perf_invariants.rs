@@ -4,10 +4,10 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_core::cycles_live::LiveConfig;
 use ba_core::dom::{Kind, NativeEngine, ResetSpec};
-use ba_protocol::{BaConfig, GpuMode};
+use ba_core::engine_abi::{BaConfig, GpuMode};
 use ba_scene_graph::shader::Value as ShaderValue;
 use ba_scene_graph::{Entity, MaterialGraph, Mesh, Scene, Slab, Snapshot, Validated};
-use ba_spec::SpecRegistry;
+use ba_commands::spec_abi::SpecRegistry;
 use image::ImageEncoder;
 use serde_json::{Value, json};
 use std::io::Write;

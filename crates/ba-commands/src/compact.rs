@@ -1,5 +1,5 @@
 //! Compact results: what reaches the model by default. A command with a compact form declares
-//! `detail` (ba_spec::detail_param, whose text says what it leaves out); without `detail: true`
+//! `detail` (whose schema text says what it leaves out); without `detail: true`
 //! dispatch passes its result through `compact`, which drops what carries no information there:
 //! unset values (null, false, empty lists and maps), values equal to their documented default,
 //! echoes of the request and listings a dedicated read command gives. Inside script.run calls

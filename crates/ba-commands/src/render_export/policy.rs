@@ -9,7 +9,7 @@
 //! a deterministic, portable relative slot under `/in/linked/` with zero `..`
 //! traversal or absolute paths.
 use super::{ASSET_OUTSIDE_ROOT, MISSING_DATA, TOO_LARGE, narrow_root};
-use ba_protocol::farm::linked::portable;
+use crate::farm_abi::linked::portable;
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -339,9 +339,9 @@ fn path_starts_with_dir(path: &Path, dir: &Path) -> bool {
 fn baku_protected_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     for raw in [
-        ba_protocol::platform::config_dir(),
-        ba_protocol::platform::state_dir(),
-        ba_protocol::platform::runtime_dir(),
+        ba_core::engine_abi::platform::config_dir(),
+        ba_core::engine_abi::platform::state_dir(),
+        ba_core::engine_abi::platform::runtime_dir(),
     ] {
         let norm = normalize_lexical(&strip_windows_verbatim(&raw));
         if narrow_root(&norm) {
@@ -678,7 +678,7 @@ pub fn sanitize_portable_filename(path: &Path) -> String {
 /// Deterministic, host-path-free relative slot under `/in/linked/` for any
 /// external asset. Hashes the canonical parent directory so sibling files from
 /// the same folder colocate under `_ext/<dir_hash>/` without colliding across
-/// distinct directories. Guaranteed to pass `ba_protocol::farm::linked::portable`.
+/// distinct directories. Guaranteed to pass `crate::farm_abi::linked::portable`.
 pub fn external_slot(canonical: &Path) -> String {
     let dir = canonical.parent().unwrap_or(canonical);
     let hash = blake3::hash(dir.as_os_str().as_encoded_bytes());

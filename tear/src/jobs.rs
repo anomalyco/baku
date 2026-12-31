@@ -65,7 +65,7 @@
 
 use crate::harness::{AppTest, Choice, Client, Ctx, Daemon, DaemonOpts, Reply, probe, test};
 use crate::model::{self, Obj, Scene, Source};
-use ba_protocol::ErrorCode;
+use ba_core::engine_abi::ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

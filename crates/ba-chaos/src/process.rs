@@ -296,6 +296,7 @@ pub fn runtime_cycles_workers(rt: &Path) -> Result<Vec<u32>> {
         else {
             continue;
         };
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut matches = line.contains(marker.as_ref());
         #[cfg(target_os = "linux")]
         if !matches && let Ok(env_bytes) = fs::read(format!("/proc/{pid}/environ")) {

@@ -8,8 +8,8 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_core::blend_bridge::extract_color_settings;
 use ba_core::dom::{Handle, Kind, NativeEngine, mesh::MeshGeometry};
-use ba_protocol::BaConfig;
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::BaConfig;
+use ba_commands::spec_abi::SpecRegistry;
 use glam::{DMat4, DQuat, DVec3, EulerRot};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

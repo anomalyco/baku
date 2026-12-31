@@ -1,7 +1,7 @@
 //! Hand the worker one connected AF_UNIX socket in a job object. A Winsock socket
 //! isn't an inheritable file descriptor: send the provider's child-specific
 //! duplication record through the inherited stdin pipe instead.
-use ba_protocol::transport::{self, Stream};
+use crate::wire_min::transport::{self, Stream};
 use std::{
     io::{self, Read, Write},
     os::windows::io::{AsRawHandle, AsRawSocket, FromRawSocket, RawSocket},

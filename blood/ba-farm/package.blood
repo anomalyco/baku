@@ -5,11 +5,16 @@ Package {
     test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
     deps: [
         Dep { name: "ba_bridge", allow_ffi: true }
+        Dep { name: "ba_protocol", caps: [.Env, .Fs, .Clock] }
+        Dep { name: "ba_spec" }
+        Dep { name: "ba_ui_rpc" }
+        Dep { name: "ba_supervisor", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random] }
+        Dep { name: "ba_remote_edit", allow_ffi: true, caps: [.Fs, .Clock, .Env, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
     ]
     ffi: Ffi {
-        symbols: ["ba_iroh_*", "ba_fos_*", "ba_eng_*", "ba_cli_dispatch"]
+        symbols: ["ba_iroh_*", "ba_fos_*", "ba_sos_*", "ba_sup_*", "ba_eng_*"]
         common: Link {
             c_sources: ["farm_os.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
@@ -26,7 +31,7 @@ Package {
             ]
         }
         windows: Link {
-            libs: ["ba_iroh", "ba_ffi.dll", "advapi32", "bcrypt", "crypt32", "iphlpapi", "kernel32", "ntdll", "ole32", "oleaut32", "propsys", "rpcrt4", "user32", "ws2_32", "userenv", "ncrypt", "mswsock", "shell32"]
+            libs: ["ba_iroh", "ba_ffi.dll", "advapi32", "bcrypt", "crypt32", "iphlpapi", "kernel32", "ntdll", "ole32", "oleaut32", "propsys", "psapi", "rpcrt4", "user32", "ws2_32", "userenv", "ncrypt", "mswsock", "shell32"]
         }
     }
 }

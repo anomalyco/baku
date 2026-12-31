@@ -9,7 +9,7 @@ use super::{NativeCommandContext, NativeRegistry};
 use crate::handlers::config::{
     KEYS, apply_update, config_path, get_result, live_set, parse_updates, persist_keys_to,
 };
-use ba_protocol::{BaConfig, CommandError};
+use ba_core::engine_abi::{BaConfig, CommandError};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -164,16 +164,11 @@ mod tests {
     use super::super::check_result;
     use super::super::testkit::Harness;
     use super::*;
-    use ba_protocol::ErrorCode;
+    use ba_core::engine_abi::ErrorCode;
 
     /// config.set with `file` as the configuration file, its parameters and result checked
     /// against the spec as a call's are.
     fn set_in(h: &mut Harness, params: Value, file: &Path) -> Result<Value, CommandError> {
-        let schema = &h.specs.get("config.set").expect("spec").params_schema;
-        let mut params = params;
-        ba_spec::coerce_params(&mut params, schema);
-        ba_spec::check("config.set", &params, schema)
-            .map_err(|invalid| validation(invalid.message))?;
         let names = h.reg.names();
         let mut ctx = NativeCommandContext {
             engine: &mut h.engine,

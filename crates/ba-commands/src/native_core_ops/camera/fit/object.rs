@@ -9,7 +9,7 @@ use crate::native_core_ops::support::{invalid_state, shim};
 use ba_blend::Value;
 use ba_blend::rig::{Action, AnimData};
 use ba_core::dom::NativeEngine;
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde_json::json;
 
 /// Parent types that place a child by the parent object's own matrix (object and armature

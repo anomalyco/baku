@@ -7,7 +7,7 @@ use ba_core::dom::{
     Handle, Kind, NativeEngine, Result as DomResult, ShimError, StorageField, eval::EvaluatedMesh,
     mesh::MeshGeometry,
 };
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use glam::{EulerRot, Mat4, Vec3};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};

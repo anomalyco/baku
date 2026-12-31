@@ -1044,7 +1044,7 @@ priv fn pool_reconcile_store(ctx: CloudCtx, p: PoolProviderCfg, key: str, cloud_
 // ---------------- watcher ----------------
 
 priv fn pool_daemon_exe(ctx: CloudCtx) -> str fails { FarmError } {
-    let parent = try { std.path.parent(ctx.env.self_exe.clone())? } catch { std.NotFound { .. } => {
+    let parent = try { std.path.parent_in(std.path.host_flavor(), ctx.env.self_exe.clone())? } catch { std.NotFound { .. } => {
         fail farm_err(.NotFound, "no ba-daemon beside ${ctx.env.self_exe}")
     } }
     let name = if std.text.ends_with(ctx.env.self_exe.clone(), ".exe") { "ba-daemon.exe" } else { "ba-daemon" }

@@ -1,0 +1,960 @@
+namespace ba_supervisor
+
+// OS primitives for the pure-Blood supervisor (sup_os.c). All C entry points
+// are thread-safe; byte results return through SupOs TLS.
+
+pub const SOS_KIND_LINUX: i32 = 0
+pub const SOS_KIND_MACOS: i32 = 1
+pub const SOS_KIND_WINDOWS: i32 = 2
+
+pub const SOS_OPEN_RO: u32 = 0u32
+pub const SOS_OPEN_RW_CREATE: u32 = 1u32
+pub const SOS_OPEN_APPEND: u32 = 2u32
+pub const SOS_OPEN_CREATE_NEW: u32 = 3u32
+
+pub shareable extern service SupOs {
+    fn last_errno() -> i32 = "ba_sos_last_errno"
+    fn tls_len() -> u64 = "ba_sos_tls_len"
+    fn tls_copy(mut dst: [u8]) -> u64 = "ba_sos_tls_copy"
+
+    fn os_kind() -> i32 = "ba_sos_os_kind"
+    fn getpid() -> u64 = "ba_sos_getpid"
+    fn geteuid() -> u32 = "ba_sos_geteuid"
+    fn now_ns() -> i64 = "ba_sos_now_ns"
+    fn mono_ms() -> u64 = "ba_sos_mono_ms"
+    fn sleep_ms(ms: u64) = "ba_sos_sleep_ms"
+    fn next_seq() -> u64 = "ba_sos_next_seq"
+    fn random(mut out: [u8]) -> i32 = "ba_sos_random"
+    fn nvidia_present() -> i32 = "ba_sos_nvidia_present"
+    fn err_string(e: i32) -> i32 = "ba_sos_err_string"
+
+    fn set_cp_cb(fn_addr: u64) = "ba_sos_set_cp_cb"
+    fn cp_tramp_addr() -> u64 = "ba_sos_cp_tramp_addr"
+    fn cb_in_len() -> u64 = "ba_sos_cb_in_len"
+    fn cb_in_copy(mut dst: [u8]) -> u64 = "ba_sos_cb_in_copy"
+    fn cb_set_out(data: [u8]) -> i32 = "ba_sos_cb_set_out"
+
+    fn ht_put(kind: u32, data: [u8]) -> u64 = "ba_sos_ht_put"
+    fn ht_get(id: u64) -> i32 = "ba_sos_ht_get"
+    fn ht_set(id: u64, data: [u8]) -> i32 = "ba_sos_ht_set"
+    fn ht_take(id: u64) -> i32 = "ba_sos_ht_take"
+    fn ht_del(id: u64) -> i32 = "ba_sos_ht_del"
+
+    fn mkdir_all(path: [u8], mode: u32) -> i32 = "ba_sos_mkdir_all"
+    fn chmod(path: [u8], mode: u32) -> i32 = "ba_sos_chmod"
+    fn unlink(path: [u8]) -> i32 = "ba_sos_unlink"
+    fn rmdir(path: [u8]) -> i32 = "ba_sos_rmdir"
+    fn remove_tree(path: [u8]) -> i32 = "ba_sos_remove_tree"
+    fn rename(from: [u8], to: [u8]) -> i32 = "ba_sos_rename"
+    fn sync_dir(path: [u8]) -> i32 = "ba_sos_sync_dir"
+    fn symlink(target: [u8], link: [u8]) -> i32 = "ba_sos_symlink"
+    fn readlink(path: [u8]) -> i32 = "ba_sos_readlink"
+    fn junction_create(target: [u8], link: [u8]) -> i32 = "ba_sos_junction_create"
+    fn junction_get(link: [u8]) -> i32 = "ba_sos_junction_get"
+    fn junction_retarget(link: [u8], target: [u8]) -> i32 = "ba_sos_junction_retarget"
+
+    fn stat_raw(path: [u8], mut out: [u8]) -> i32 = "ba_sos_stat"
+    fn lstat_raw(path: [u8], mut out: [u8]) -> i32 = "ba_sos_lstat"
+    fn fstat_raw(fd: i64, mut out: [u8]) -> i32 = "ba_sos_fstat"
+    fn fs_network_name(path: [u8]) -> i32 = "ba_sos_fs_network_name"
+
+    fn open_file(path: [u8], kind: u32, mode: u32, nofollow: i32) -> i64 = "ba_sos_open_file"
+    fn open_lock(path: [u8], create: i32, ro_fallback: i32) -> i64 = "ba_sos_open_lock"
+    fn open_dir(path: [u8]) -> i64 = "ba_sos_open_dir"
+    fn close(fd: i64) -> i32 = "ba_sos_close"
+
+    fn fd_read_all(fd: i64) -> i32 = "ba_sos_fd_read_all"
+    fn fd_write_replace(fd: i64, data: [u8]) -> i32 = "ba_sos_fd_write_replace"
+    fn fd_append(fd: i64, data: [u8]) -> i32 = "ba_sos_fd_append"
+    fn fd_truncate(fd: i64, len: u64) -> i32 = "ba_sos_fd_truncate"
+    fn fd_fsync(fd: i64) -> i32 = "ba_sos_fd_fsync"
+    fn same_file(fd: i64, path: [u8]) -> i32 = "ba_sos_same_file"
+
+    fn flock_try_ex(fd: i64) -> i32 = "ba_sos_flock_try_ex"
+    fn flock_ex(fd: i64) -> i32 = "ba_sos_flock_ex"
+    fn flock_try_sh(fd: i64) -> i32 = "ba_sos_flock_try_sh"
+    fn flock_sh(fd: i64) -> i32 = "ba_sos_flock_sh"
+    fn flock_unlock(fd: i64) -> i32 = "ba_sos_flock_unlock"
+
+    fn proc_alive(pid: u32, created_at: u64) -> i32 = "ba_sos_proc_alive"
+    fn proc_created_at(pid: u32) -> u64 = "ba_sos_proc_created_at"
+    fn proc_cpu_ns(pid: u32) -> u64 = "ba_sos_proc_cpu_ns"
+    fn proc_signal(pid: u32, created_at: u64, sig_kill: i32) -> i32 = "ba_sos_proc_signal"
+    fn pidfd_open(pid: u32) -> i64 = "ba_sos_pidfd_open"
+    fn pidfd_send(pidfd: i64, sig_kill: i32) -> i32 = "ba_sos_pidfd_send"
+    fn waitpid_nb(pid: u32, mut out: [i32]) -> i32 = "ba_sos_waitpid_nb"
+    fn reap_child_async(pid: u32, exit_path: [u8]) -> i32 = "ba_sos_reap_child_async"
+
+    fn spawn_detached(exe: [u8], argv_bsl: [u8], env_bsl: [u8], unset_bsl: [u8], log_path: [u8], cwd: [u8], mut out_pid: u64, mut out_created: u64) -> i32 = "ba_sos_spawn_detached"
+
+    fn pipe_open(mut out_r: i64, mut out_w: i64) -> i32 = "ba_sos_pipe_open"
+    fn pipe_write(fd: i64, data: [u8]) -> i32 = "ba_sos_pipe_write"
+    fn pipe_read(fd: i64, max: u64) -> i32 = "ba_sos_pipe_read"
+    fn stdin_open(fd_or_neg1: i64) -> i64 = "ba_sos_stdin_open"
+    fn stdin_read(id: i64, max: u64) -> i32 = "ba_sos_stdin_read"
+    fn stdin_wake(id: i64) -> i32 = "ba_sos_stdin_wake"
+    fn stdin_close(id: i64) -> i32 = "ba_sos_stdin_close"
+    fn writer_open(fd_or_neg1: i64, wake_stdin_id: i64) -> i64 = "ba_sos_writer_open"
+    fn writer_push(id: i64, data: [u8], ordered: i32, mut out_seq: u64) -> i32 = "ba_sos_writer_push"
+    fn writer_wait_seq(id: i64, seq: u64) -> i32 = "ba_sos_writer_wait_seq"
+    fn writer_check(id: i64) -> i32 = "ba_sos_writer_check"
+    fn writer_close(id: i64, grace_ms: u64) -> i32 = "ba_sos_writer_close"
+
+    fn unix_connect(path: [u8], timeout_ms: u64) -> i64 = "ba_sos_unix_connect"
+    fn unix_listen(path: [u8]) -> i64 = "ba_sos_unix_listen"
+    fn unix_accept(listen_fd: i64, timeout_ms: u64) -> i64 = "ba_sos_unix_accept"
+    fn sock_read(fd: i64, max: u64, timeout_ms: u64) -> i32 = "ba_sos_sock_read"
+    fn sock_read_exact(fd: i64, n: u64, timeout_ms: u64) -> i32 = "ba_sos_sock_read_exact"
+    fn sock_write_all(fd: i64, data: [u8], timeout_ms: u64) -> i32 = "ba_sos_sock_write_all"
+    fn sock_poll_read(fd: i64, timeout_ms: u64) -> i32 = "ba_sos_sock_poll_read"
+    fn sock_shutdown(fd: i64) -> i32 = "ba_sos_sock_shutdown"
+
+    fn wake_bind(path: [u8]) -> i64 = "ba_sos_wake_bind"
+    fn wake_wait(fd: i64, timeout_ms: u64) -> i32 = "ba_sos_wake_wait"
+    fn wake_send(path: [u8]) -> i32 = "ba_sos_wake_send"
+
+    fn mem_rss(mut out: u64) -> i32 = "ba_sos_mem_rss"
+    fn mem_available(mut out: u64) -> i32 = "ba_sos_mem_available"
+    fn mem_total(mut out: u64) -> i32 = "ba_sos_mem_total"
+    fn nvml_query(mut total: u64, mut used: u64, mut free: u64) -> i32 = "ba_sos_nvml_query"
+    fn nvml_backend() -> i32 = "ba_sos_nvml_backend"
+    fn nvml_proc_mib(pid: u32, mut out: u64) -> i32 = "ba_sos_nvml_proc_mib"
+    fn nvml_farm_free(mut out: u64) -> i32 = "ba_sos_nvml_farm_free"
+    fn nvml_driver(mut has_driver: i32, mut has_cuda: i32, mut cuda: i32) -> i32 = "ba_sos_nvml_driver"
+    fn cpu_info() -> i32 = "ba_sos_cpu_info"
+    fn os_build() -> i32 = "ba_sos_os_build"
+}
+
+pub fn sos_tls_bytes() -> Vec<u8> needs { SupOs } {
+    let n = SupOs.tls_len()
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = SupOs.tls_copy(mut buf)
+    buf
+}
+
+pub fn sos_tls_str() -> str needs { SupOs } {
+    std.Vec.into_str_lossy(sos_tls_bytes())
+}
+
+pub fn sos_err_text(e: i32) -> str needs { SupOs } {
+    let _ = SupOs.err_string(e)
+    sos_tls_str()
+}
+
+pub fn sos_errno_msg(what: str, e: i32) -> str needs { SupOs } {
+    "${what}: ${sos_err_text(e)}"
+}
+
+pub fn sos_last_error(what: str) -> str needs { SupOs } {
+    sos_errno_msg(what, SupOs.last_errno())
+}
+
+pub fn sos_is_linux() -> bool needs { SupOs } {
+    SupOs.os_kind() == SOS_KIND_LINUX
+}
+
+pub fn sos_is_macos() -> bool needs { SupOs } {
+    SupOs.os_kind() == SOS_KIND_MACOS
+}
+
+pub fn sos_is_windows() -> bool needs { SupOs } {
+    SupOs.os_kind() == SOS_KIND_WINDOWS
+}
+
+pub fn sos_getpid() -> u32 needs { SupOs } {
+    SupOs.getpid().to_u32()
+}
+
+pub fn sos_geteuid() -> u32 needs { SupOs } {
+    SupOs.geteuid()
+}
+
+pub fn sos_now_ns() -> u64 needs { SupOs } {
+    let n = SupOs.now_ns()
+    if n < 0i64 { 0u64 } else { n.to_u64() }
+}
+
+pub fn sos_now_ms() -> u64 needs { SupOs } {
+    sos_now_ns() / 1000000u64
+}
+
+pub fn sos_now_secs_f64() -> f64 needs { SupOs } {
+    sos_now_ns().to_f64() / 1000000000.0
+}
+
+pub fn sos_mono_ms() -> u64 needs { SupOs } {
+    SupOs.mono_ms()
+}
+
+pub fn sos_sleep_ms(ms: u64) needs { SupOs } {
+    if ms > 0u64 {
+        SupOs.sleep_ms(ms)
+    }
+}
+
+pub fn sos_next_seq() -> u64 needs { SupOs } {
+    SupOs.next_seq()
+}
+
+pub fn sos_random_bytes(n: u64) -> Vec<u8> needs { SupOs } {
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled(n, 0u8)
+    if SupOs.random(mut buf) != 0 {
+        return Vec.new<u8>()
+    }
+    buf
+}
+
+pub fn sos_random_hex(n_bytes: u64) -> str needs { SupOs } {
+    let raw = sos_random_bytes(n_bytes)
+    let hex = b"0123456789abcdef"
+    let out = Vec.with_capacity<u8>(raw.len() * 2u64)
+    for b in raw {
+        out.push(hex[(b >> 4u8).to_u64()])
+        out.push(hex[(b & 15u8).to_u64()])
+    }
+    std.Vec.into_str_lossy(out)
+}
+
+pub fn sos_bsl1_strs(items: Vec<str>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(32u64)
+    out.push_u32_le(items.len().to_u32())
+    for s in items {
+        let b = std.bytes.of_str(s)
+        out.push_u32_le(b.len().to_u32())
+        out.push_bytes(b)
+    }
+    out
+}
+
+pub struct SosStat {
+    pub exists: bool,
+    pub is_file: bool,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub mode: u32,
+    pub uid: u32,
+    pub size: u64,
+    pub dev: u64,
+    pub ino: u64,
+    pub mtime_ns: u64,
+}
+
+pub fn SosStat.missing() -> SosStat {
+    SosStat {
+        exists: false,
+        is_file: false,
+        is_dir: false,
+        is_symlink: false,
+        mode: 0u32,
+        uid: 0u32,
+        size: 0u64,
+        dev: 0u64,
+        ino: 0u64,
+        mtime_ns: 0u64,
+    }
+}
+
+priv fn sos_parse_stat(raw: [u8]) -> SosStat {
+    let kind = std.bytes.load_u32_le(raw, 0u64)
+    SosStat {
+        exists: true,
+        is_file: kind == 1u32,
+        is_dir: kind == 2u32,
+        is_symlink: kind == 3u32,
+        mode: std.bytes.load_u32_le(raw, 4u64),
+        uid: std.bytes.load_u32_le(raw, 8u64),
+        size: std.bytes.load_u64_le(raw, 16u64),
+        dev: std.bytes.load_u64_le(raw, 24u64),
+        ino: std.bytes.load_u64_le(raw, 32u64),
+        mtime_ns: std.bytes.load_u64_le(raw, 40u64),
+    }
+}
+
+pub fn sos_stat(path: str) -> SosStat needs { SupOs } {
+    let pb = std.bytes.of_str(path)
+    let out = Vec.filled(48u64, 0u8)
+    let rc = SupOs.stat_raw(pb, mut out)
+    if rc <= 0 {
+        return SosStat.missing()
+    }
+    sos_parse_stat(out)
+}
+
+pub fn sos_lstat(path: str) -> SosStat needs { SupOs } {
+    let pb = std.bytes.of_str(path)
+    let out = Vec.filled(48u64, 0u8)
+    let rc = SupOs.lstat_raw(pb, mut out)
+    if rc <= 0 {
+        return SosStat.missing()
+    }
+    sos_parse_stat(out)
+}
+
+pub fn sos_fstat(fd: i64) -> Result<SosStat, str> needs { SupOs } {
+    let out = Vec.filled(48u64, 0u8)
+    let rc = SupOs.fstat_raw(fd, mut out)
+    if rc < 0 {
+        return .Err(sos_last_error("fstat"))
+    }
+    .Ok(sos_parse_stat(out))
+}
+
+pub fn sos_mkdir_0700(path: str) -> Result<(), str> needs { SupOs } {
+    let pb = std.bytes.of_str(path)
+    let rc = SupOs.mkdir_all(pb, 0o700u32)
+    if rc != 0 {
+        return .Err(sos_last_error("create directory ${path}"))
+    }
+    let st = sos_lstat(path)
+    if st.exists && !sos_is_windows() && (st.mode & 0o777u32) != 0o700u32 {
+        let c = sos_chmod(path, 0o700u32)
+        if c is .Err(e) {
+            return .Err(e)
+        }
+    }
+    .Ok(())
+}
+
+pub fn sos_chmod(path: str, mode: u32) -> Result<(), str> needs { SupOs } {
+    let pb = std.bytes.of_str(path)
+    if SupOs.chmod(pb, mode) != 0 {
+        return .Err(sos_last_error("chmod ${path}"))
+    }
+    .Ok(())
+}
+
+pub fn sos_unlink(path: str) -> Result<(), str> needs { SupOs } {
+    let pb = std.bytes.of_str(path)
+    if SupOs.unlink(pb) != 0 {
+        return .Err(sos_last_error("remove ${path}"))
+    }
+    .Ok(())
+}
+
+pub fn sos_rmdir(path: str) -> Result<(), str> needs { SupOs } {
+    let pb = std.bytes.of_str(path)
+    if SupOs.rmdir(pb) != 0 {
+        return .Err(sos_last_error("remove directory ${path}"))
+    }
+    .Ok(())
+}
+
+pub fn sos_remove_tree(path: str) -> Result<(), str> needs { SupOs } {
+    let pb = std.bytes.of_str(path)
+    if SupOs.remove_tree(pb) != 0 {
+        return .Err(sos_last_error("remove ${path}"))
+    }
+    .Ok(())
+}
+
+pub fn sos_rename(from: str, to: str) -> Result<(), str> needs { SupOs } {
+    let fb = std.bytes.of_str(from)
+    let tb = std.bytes.of_str(to)
+    if SupOs.rename(fb, tb) != 0 {
+        return .Err(sos_last_error("rename ${from} to ${to}"))
+    }
+    .Ok(())
+}
+
+pub fn sos_sync_dir(path: str) -> Result<(), str> needs { SupOs } {
+    let pb = std.bytes.of_str(path)
+    if SupOs.sync_dir(pb) != 0 {
+        return .Err(sos_last_error("sync directory ${path}"))
+    }
+    .Ok(())
+}
+
+pub fn sos_symlink(target: str, link: str) -> Result<(), str> needs { SupOs } {
+    let tb = std.bytes.of_str(target)
+    let lb = std.bytes.of_str(link)
+    if SupOs.symlink(tb, lb) != 0 {
+        return .Err(sos_last_error("symlink ${link}"))
+    }
+    .Ok(())
+}
+
+pub fn sos_readlink(path: str) -> Result<str, str> needs { SupOs } {
+    let pb = std.bytes.of_str(path)
+    if SupOs.readlink(pb) != 0 {
+        return .Err(sos_last_error("read link ${path}"))
+    }
+    .Ok(sos_tls_str())
+}
+
+pub fn sos_junction_create(target: str, link: str) -> Result<(), str> needs { SupOs } {
+    let tb = std.bytes.of_str(target)
+    let lb = std.bytes.of_str(link)
+    if SupOs.junction_create(tb, lb) != 0 {
+        return .Err(sos_last_error("create junction ${link}"))
+    }
+    .Ok(())
+}
+
+pub fn sos_junction_get(link: str) -> Result<str, str> needs { SupOs } {
+    let lb = std.bytes.of_str(link)
+    if SupOs.junction_get(lb) != 0 {
+        return .Err(sos_last_error("read junction ${link}"))
+    }
+    .Ok(sos_tls_str())
+}
+
+pub fn sos_junction_retarget(link: str, target: str) -> Result<(), str> needs { SupOs } {
+    let lb = std.bytes.of_str(link)
+    let tb = std.bytes.of_str(target)
+    if SupOs.junction_retarget(lb, tb) != 0 {
+        return .Err(sos_last_error("retarget junction ${link}"))
+    }
+    .Ok(())
+}
+
+pub fn sos_fs_network_name(path: str) -> str needs { SupOs } {
+    let pb = std.bytes.of_str(path)
+    if SupOs.fs_network_name(pb) != 0 {
+        return ""
+    }
+    sos_tls_str()
+}
+
+pub fn sos_open_lock(path: str, create: bool, readonly_fallback: bool) -> Result<i64, str> needs { SupOs } {
+    let pb = std.bytes.of_str(path)
+    let fd = SupOs.open_lock(pb, if create { 1i32 } else { 0i32 }, if readonly_fallback { 1i32 } else { 0i32 })
+    if fd < 0i64 {
+        return .Err(sos_last_error("open ${path}"))
+    }
+    .Ok(fd)
+}
+
+pub fn sos_open_file_nofollow(path: str, kind: u32, mode: u32) -> Result<i64, str> needs { SupOs } {
+    let pb = std.bytes.of_str(path)
+    let fd = SupOs.open_file(pb, kind, mode, 1i32)
+    if fd < 0i64 {
+        return .Err(sos_last_error("open ${path}"))
+    }
+    .Ok(fd)
+}
+
+pub fn sos_open_dir(path: str) -> Result<i64, str> needs { SupOs } {
+    let pb = std.bytes.of_str(path)
+    let fd = SupOs.open_dir(pb)
+    if fd < 0i64 {
+        return .Err(sos_last_error("open directory ${path}"))
+    }
+    .Ok(fd)
+}
+
+pub fn sos_close(fd: i64) needs { SupOs } {
+    if fd >= 0i64 {
+        let _ = SupOs.close(fd)
+    }
+}
+
+pub fn sos_fd_read_all(fd: i64) -> Result<Vec<u8>, str> needs { SupOs } {
+    if SupOs.fd_read_all(fd) != 0 {
+        return .Err(sos_last_error("read file"))
+    }
+    .Ok(sos_tls_bytes())
+}
+
+pub fn sos_fd_write_replace(fd: i64, data: [u8]) -> Result<(), str> needs { SupOs } {
+    if SupOs.fd_write_replace(fd, data) != 0 {
+        return .Err(sos_last_error("write file"))
+    }
+    .Ok(())
+}
+
+pub fn sos_fd_append(fd: i64, data: [u8]) -> Result<(), str> needs { SupOs } {
+    if SupOs.fd_append(fd, data) != 0 {
+        return .Err(sos_last_error("append file"))
+    }
+    .Ok(())
+}
+
+pub fn sos_fd_truncate(fd: i64, len: u64) -> Result<(), str> needs { SupOs } {
+    if SupOs.fd_truncate(fd, len) != 0 {
+        return .Err(sos_last_error("truncate file"))
+    }
+    .Ok(())
+}
+
+pub fn sos_fd_fsync(fd: i64) -> Result<(), str> needs { SupOs } {
+    if SupOs.fd_fsync(fd) != 0 {
+        return .Err(sos_last_error("sync file"))
+    }
+    .Ok(())
+}
+
+pub fn sos_same_file(fd: i64, path: str) -> bool needs { SupOs } {
+    let pb = std.bytes.of_str(path)
+    SupOs.same_file(fd, pb) != 0
+}
+
+pub fn sos_flock_try_ex(fd: i64) -> Result<bool, str> needs { SupOs } {
+    let rc = SupOs.flock_try_ex(fd)
+    if rc < 0 {
+        return .Err(sos_last_error("lock file"))
+    }
+    .Ok(rc == 1)
+}
+
+pub fn sos_flock_ex(fd: i64) -> Result<(), str> needs { SupOs } {
+    if SupOs.flock_ex(fd) != 0 {
+        return .Err(sos_last_error("lock file"))
+    }
+    .Ok(())
+}
+
+pub fn sos_flock_try_sh(fd: i64) -> Result<bool, str> needs { SupOs } {
+    let rc = SupOs.flock_try_sh(fd)
+    if rc < 0 {
+        return .Err(sos_last_error("lock file"))
+    }
+    .Ok(rc == 1)
+}
+
+pub fn sos_flock_sh(fd: i64) -> Result<(), str> needs { SupOs } {
+    if SupOs.flock_sh(fd) != 0 {
+        return .Err(sos_last_error("lock file"))
+    }
+    .Ok(())
+}
+
+pub fn sos_flock_unlock(fd: i64) needs { SupOs } {
+    let _ = SupOs.flock_unlock(fd)
+}
+
+pub fn sos_proc_alive(pid: u32, created_at: u64) -> bool needs { SupOs } {
+    SupOs.proc_alive(pid, created_at) != 0
+}
+
+pub fn sos_proc_created_at(pid: u32) -> u64 needs { SupOs } {
+    SupOs.proc_created_at(pid)
+}
+
+pub fn sos_proc_cpu_ns(pid: u32) -> u64 needs { SupOs } {
+    SupOs.proc_cpu_ns(pid)
+}
+
+pub fn sos_proc_signal(pid: u32, created_at: u64, sig_kill: bool) -> Result<bool, str> needs { SupOs } {
+    let rc = SupOs.proc_signal(pid, created_at, if sig_kill { 1i32 } else { 0i32 })
+    if rc < 0 {
+        return .Err(sos_last_error("signal process ${pid}"))
+    }
+    .Ok(rc == 0)
+}
+
+pub fn sos_pidfd_open(pid: u32) -> Result<i64, str> needs { SupOs } {
+    let fd = SupOs.pidfd_open(pid)
+    if fd < 0i64 {
+        return .Err(sos_last_error("pidfd_open ${pid}"))
+    }
+    .Ok(fd)
+}
+
+pub fn sos_pidfd_send(pidfd: i64, sig_kill: bool) -> Result<bool, str> needs { SupOs } {
+    let rc = SupOs.pidfd_send(pidfd, if sig_kill { 1i32 } else { 0i32 })
+    if rc < 0 {
+        return .Err(sos_last_error("pidfd_send_signal"))
+    }
+    .Ok(rc == 0)
+}
+
+pub fn sos_waitpid_nb(pid: u32) -> (i32, i32) needs { SupOs } {
+    let out = Vec.filled(2u64, 0i32)
+    let rc = SupOs.waitpid_nb(pid, mut out)
+    if rc != 0 {
+        return (-1i32, SupOs.last_errno())
+    }
+    (out[0], out[1])
+}
+
+/// Spawn a detached OS thread to reap `pid` on exit (avoiding zombies in
+/// long-lived supervisors and releasing the retained Windows process handle)
+/// and, when `exit_path` is non-empty, atomically write its exit record.
+pub fn sos_reap_child_async(pid: u32, exit_path: str) -> Result<(), str> needs { SupOs } {
+    let pb = std.bytes.of_str(exit_path)
+    if SupOs.reap_child_async(pid, pb) != 0 {
+        return .Err(sos_last_error("reap child ${pid}"))
+    }
+    .Ok(())
+}
+
+pub fn sos_pipe_open() -> Result<(i64, i64), str> needs { SupOs } {
+    let r: i64 = -1i64
+    let w: i64 = -1i64
+    if SupOs.pipe_open(mut r, mut w) != 0 {
+        return .Err(sos_last_error("pipe"))
+    }
+    .Ok((r, w))
+}
+
+pub fn sos_pipe_write(fd: i64, data: [u8]) -> Result<(), str> needs { SupOs } {
+    if SupOs.pipe_write(fd, data) != 0 {
+        return .Err(sos_last_error("pipe write"))
+    }
+    .Ok(())
+}
+
+pub fn sos_pipe_read(fd: i64, max: u64) -> Result<Vec<u8>, str> needs { SupOs } {
+    if SupOs.pipe_read(fd, max) != 0 {
+        return .Err(sos_last_error("pipe read"))
+    }
+    .Ok(sos_tls_bytes())
+}
+
+pub enum StdinEvent {
+    Data { bytes: Vec<u8> }
+    Eof
+    Woken
+}
+
+pub fn sos_stdin_open(fd_or_neg1: i64) -> Result<i64, str> needs { SupOs } {
+    let id = SupOs.stdin_open(fd_or_neg1)
+    if id < 0i64 {
+        return .Err(sos_last_error("open stdin reader"))
+    }
+    .Ok(id)
+}
+
+pub fn sos_stdin_read(id: i64, max: u64) -> Result<StdinEvent, str> needs { SupOs } {
+    let rc = SupOs.stdin_read(id, max)
+    if rc == 0i32 {
+        return .Ok(.Data { bytes: sos_tls_bytes() })
+    }
+    if rc == 1i32 {
+        return .Ok(.Eof)
+    }
+    if rc == 2i32 {
+        return .Ok(.Woken)
+    }
+    .Err(sos_last_error("stdin read"))
+}
+
+pub fn sos_stdin_wake(id: i64) needs { SupOs } {
+    let _ = SupOs.stdin_wake(id)
+}
+
+pub fn sos_stdin_close(id: i64) needs { SupOs } {
+    let _ = SupOs.stdin_close(id)
+}
+
+pub fn sos_writer_open(fd_or_neg1: i64, wake_stdin_id: i64) -> Result<i64, str> needs { SupOs } {
+    let id = SupOs.writer_open(fd_or_neg1, wake_stdin_id)
+    if id < 0i64 {
+        return .Err(sos_last_error("open stdout writer"))
+    }
+    .Ok(id)
+}
+
+pub fn sos_writer_push(id: i64, data: [u8], ordered: bool) -> Result<u64, str> needs { SupOs } {
+    let seq: u64 = 0u64
+    let flag: i32 = if ordered { 1i32 } else { 0i32 }
+    if SupOs.writer_push(id, data, flag, mut seq) != 0 {
+        let msg = sos_tls_str()
+        if msg.len() > 0u64 {
+            return .Err(msg)
+        }
+        return .Err("stdout writer closed".clone())
+    }
+    .Ok(seq)
+}
+
+pub fn sos_writer_wait_seq(id: i64, seq: u64) -> Result<(), str> needs { SupOs } {
+    if SupOs.writer_wait_seq(id, seq) != 0 {
+        let msg = sos_tls_str()
+        if msg.len() > 0u64 {
+            return .Err(msg)
+        }
+        return .Err("stdout writer closed".clone())
+    }
+    .Ok(())
+}
+
+pub fn sos_writer_check(id: i64) -> Result<(), str> needs { SupOs } {
+    if SupOs.writer_check(id) == 1i32 {
+        let msg = sos_tls_str()
+        if msg.len() > 0u64 {
+            return .Err(msg)
+        }
+        return .Err("stdout write failed".clone())
+    }
+    .Ok(())
+}
+
+/// Close the writer queue and wait up to `grace_ms` for it to flush.
+/// Returns `Ok(true)` if flushed cleanly, `Ok(false)` if detached after the
+/// grace period expired, or `Err(msg)` if a write error was recorded.
+pub fn sos_writer_close(id: i64, grace_ms: u64) -> Result<bool, str> needs { SupOs } {
+    let rc = SupOs.writer_close(id, grace_ms)
+    if rc == 0i32 {
+        return .Ok(true)
+    }
+    if rc == 1i32 {
+        return .Ok(false)
+    }
+    let msg = sos_tls_str()
+    if msg.len() > 0u64 {
+        return .Err(msg)
+    }
+    .Err("stdout write failed".clone())
+}
+
+pub fn sos_spawn_detached(exe: str, argv: Vec<str>, env_kv: Vec<str>, remove_env: Vec<str>, log_path: str, cwd: str) -> Result<(u32, u64), str> needs { SupOs } {
+    let eb = std.bytes.of_str(exe)
+    let ab = sos_bsl1_strs(argv)
+    let vb = sos_bsl1_strs(env_kv)
+    let ub = sos_bsl1_strs(remove_env)
+    let lb = std.bytes.of_str(log_path)
+    let cb = std.bytes.of_str(cwd)
+    let pid: u64 = 0u64
+    let created: u64 = 0u64
+    let rc = SupOs.spawn_detached(eb, ab, vb, ub, lb, cb, mut pid, mut created)
+    if rc != 0 {
+        return .Err(sos_last_error("spawn ${exe}"))
+    }
+    .Ok((pid.to_u32(), created))
+}
+
+pub fn sos_unix_connect(path: str, timeout_ms: u64) -> Result<i64, str> needs { SupOs } {
+    let pb = std.bytes.of_str(path)
+    let fd = SupOs.unix_connect(pb, timeout_ms)
+    if fd == -2i64 {
+        return .Err("timeout")
+    }
+    if fd < 0i64 {
+        return .Err(sos_last_error("connect ${path}"))
+    }
+    .Ok(fd)
+}
+
+pub fn sos_unix_listen(path: str) -> Result<i64, str> needs { SupOs } {
+    let pb = std.bytes.of_str(path)
+    let fd = SupOs.unix_listen(pb)
+    if fd < 0i64 {
+        return .Err(sos_last_error("listen ${path}"))
+    }
+    .Ok(fd)
+}
+
+pub fn sos_unix_accept(listen_fd: i64, timeout_ms: u64) -> Result<i64, str> needs { SupOs } {
+    let fd = SupOs.unix_accept(listen_fd, timeout_ms)
+    if fd == -2i64 {
+        return .Err("timeout")
+    }
+    if fd < 0i64 {
+        return .Err(sos_last_error("accept"))
+    }
+    .Ok(fd)
+}
+
+pub fn sos_sock_read(fd: i64, max: u64, timeout_ms: u64) -> Result<Vec<u8>, str> needs { SupOs } {
+    let rc = SupOs.sock_read(fd, max, timeout_ms)
+    if rc == -2i32 {
+        return .Err("timeout")
+    }
+    if rc < 0i32 {
+        return .Err(sos_last_error("read socket"))
+    }
+    .Ok(sos_tls_bytes())
+}
+
+pub fn sos_sock_read_exact(fd: i64, n: u64, timeout_ms: u64) -> Result<Option<Vec<u8>>, str> needs { SupOs } {
+    let rc = SupOs.sock_read_exact(fd, n, timeout_ms)
+    if rc == 1i32 {
+        return .Ok(.None)
+    }
+    if rc == -2i32 {
+        return .Err("timeout")
+    }
+    if rc < 0i32 {
+        return .Err(sos_last_error("read socket"))
+    }
+    .Ok(.Some(sos_tls_bytes()))
+}
+
+pub fn sos_sock_write_all(fd: i64, data: [u8], timeout_ms: u64) -> Result<(), str> needs { SupOs } {
+    let rc = SupOs.sock_write_all(fd, data, timeout_ms)
+    if rc == -2i32 {
+        return .Err("timeout")
+    }
+    if rc < 0i32 {
+        return .Err(sos_last_error("write socket"))
+    }
+    .Ok(())
+}
+
+pub fn sos_sock_poll_read(fd: i64, timeout_ms: u64) -> i32 needs { SupOs } {
+    SupOs.sock_poll_read(fd, timeout_ms)
+}
+
+pub fn sos_sock_shutdown(fd: i64) needs { SupOs } {
+    let _ = SupOs.sock_shutdown(fd)
+}
+
+pub fn sos_wake_bind(path: str) -> Result<i64, str> needs { SupOs } {
+    let pb = std.bytes.of_str(path)
+    let fd = SupOs.wake_bind(pb)
+    if fd < 0i64 {
+        return .Err(sos_last_error("bind wake ${path}"))
+    }
+    .Ok(fd)
+}
+
+pub fn sos_wake_wait(fd: i64, timeout_ms: u64) -> bool needs { SupOs } {
+    SupOs.wake_wait(fd, timeout_ms) > 0i32
+}
+
+pub fn sos_wake_send(path: str) needs { SupOs } {
+    let pb = std.bytes.of_str(path)
+    let _ = SupOs.wake_send(pb)
+}
+
+pub fn sos_mem_rss_bytes() -> Option<u64> needs { SupOs } {
+    let out: u64 = 0u64
+    if SupOs.mem_rss(mut out) != 0 {
+        return .None
+    }
+    .Some(out)
+}
+
+pub fn sos_mem_available_bytes() -> Option<u64> needs { SupOs } {
+    let out: u64 = 0u64
+    if SupOs.mem_available(mut out) != 0 {
+        return .None
+    }
+    .Some(out)
+}
+
+pub fn sos_mem_total_bytes() -> Option<u64> needs { SupOs } {
+    let out: u64 = 0u64
+    if SupOs.mem_total(mut out) != 0 {
+        return .None
+    }
+    .Some(out)
+}
+
+pub fn sos_nvml_query() -> Option<(u64, u64, u64)> needs { SupOs } {
+    let total: u64 = 0u64
+    let used: u64 = 0u64
+    let free: u64 = 0u64
+    if SupOs.nvml_query(mut total, mut used, mut free) != 0 {
+        return .None
+    }
+    .Some((total, used, free))
+}
+
+pub fn sos_nvml_backend() -> str needs { SupOs } {
+    if SupOs.nvml_backend() != 0 { "nvml" } else { "none" }
+}
+
+pub fn sos_nvml_proc_mib(pid: u32) -> Option<u64> needs { SupOs } {
+    let out: u64 = 0u64
+    if SupOs.nvml_proc_mib(pid, mut out) != 0 {
+        return .None
+    }
+    .Some(out)
+}
+
+pub fn sos_nvml_farm_free_mib() -> Option<u64> needs { SupOs } {
+    let out: u64 = 0u64
+    if SupOs.nvml_farm_free(mut out) != 0 {
+        return .None
+    }
+    .Some(out)
+}
+
+pub fn sos_nvml_driver_parts() -> Option<(Option<str>, Option<i32>)> needs { SupOs } {
+    let has_driver: i32 = 0i32
+    let has_cuda: i32 = 0i32
+    let cuda: i32 = 0i32
+    if SupOs.nvml_driver(mut has_driver, mut has_cuda, mut cuda) != 0 {
+        return .None
+    }
+    let version: Option<str> = if has_driver != 0 {
+        Option.Some(sos_tls_str())
+    } else {
+        Option.None
+    }
+    let cuda_opt: Option<i32> = if has_cuda != 0 { Option.Some(cuda) } else { Option.None }
+    Option.Some((version, cuda_opt))
+}
+
+pub fn sos_nvml_driver() -> Option<(str, u32)> needs { SupOs } {
+    match sos_nvml_driver_parts() {
+        .Some((ver, cuda)) => {
+            let v = match ver {
+                .Some(s) => s
+                .None => ""
+            }
+            let c: u32 = match cuda {
+                .Some(n) => if n < 0i32 { 0u32 } else { n.to_u32() }
+                .None => 0u32
+            }
+            .Some((v, c))
+        }
+        .None => .None
+    }
+}
+
+pub fn sos_cpu_info_rc() -> i32 needs { SupOs } {
+    SupOs.cpu_info()
+}
+
+pub fn sos_cpu_info() -> str needs { SupOs } {
+    let _ = SupOs.cpu_info()
+    sos_tls_str()
+}
+
+pub fn sos_os_build_rc() -> i32 needs { SupOs } {
+    SupOs.os_build()
+}
+
+pub fn sos_os_build() -> str needs { SupOs } {
+    let _ = SupOs.os_build()
+    sos_tls_str()
+}
+
+pub fn sos_ht_put(kind: u32, data: [u8]) -> u64 needs { SupOs } {
+    SupOs.ht_put(kind, data)
+}
+
+pub fn sos_ht_get(id: u64) -> Option<Vec<u8>> needs { SupOs } {
+    if SupOs.ht_get(id) != 0 {
+        return .None
+    }
+    .Some(sos_tls_bytes())
+}
+
+pub fn sos_ht_set(id: u64, data: [u8]) -> bool needs { SupOs } {
+    SupOs.ht_set(id, data) != 0
+}
+
+pub fn sos_ht_take(id: u64) -> Option<Vec<u8>> needs { SupOs } {
+    if SupOs.ht_take(id) != 0 {
+        return .None
+    }
+    .Some(sos_tls_bytes())
+}
+
+pub fn sos_ht_del(id: u64) -> bool needs { SupOs } {
+    SupOs.ht_del(id) != 0
+}
+
+pub fn sos_cb_in() -> Vec<u8> needs { SupOs } {
+    let n = SupOs.cb_in_len()
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = SupOs.cb_in_copy(mut buf)
+    buf
+}
+
+pub fn sos_cb_out(data: [u8]) needs { SupOs } {
+    let _ = SupOs.cb_set_out(data)
+}

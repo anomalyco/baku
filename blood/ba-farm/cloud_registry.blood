@@ -813,35 +813,24 @@ priv fn reg_lp_read(data: [u8], pos: u64) -> Option<str> {
     .Some(std.text.from_utf8_lossy(data[start..start + n]))
 }
 
-priv fn reg_bridge_trust_base() -> str needs { ba_bridge.Bridge } fails { FarmError } {
-    let payload = Vec.with_capacity<u8>(8u64)
-    payload.push_byte(1u8)
-    payload.push_u32_le(0u32)
-    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_FARM_PATHS, payload)
-    if rc != 0i32 {
+priv fn reg_bridge_trust_base() -> str
+    needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } fails { FarmError } {
+    let paths = match ba_supervisor.farm_resolve_paths("") {
+        .Ok(pair) => pair.0,
+        .Err(_) => fail reg_fail(.Io, "cannot resolve the farm configuration directory"),
+    }
+    if paths.len() < 4u64 || paths[3].len() == 0u64 {
         fail reg_fail(.Io, "cannot resolve the farm configuration directory")
     }
-    let out = ba_bridge.take_out_bytes()
-    let p0: u64 = 0u64
-    let rr = reg_lp_read(out, p0) ?? ""
-    let p1: u64 = p0 + 4u64 + rr.len()
-    let state_parent = reg_lp_read(out, p1) ?? ""
-    let p2: u64 = p1 + 4u64 + state_parent.len()
-    let farm_state = reg_lp_read(out, p2) ?? ""
-    let p3: u64 = p2 + 4u64 + farm_state.len()
-    let trust = reg_lp_read(out, p3) ?? ""
-    if trust.len() == 0u64 {
-        fail reg_fail(.Io, "cannot resolve the farm configuration directory")
-    }
-    trust
+    paths[3].clone()
 }
 
-pub fn reg_config_path() -> str needs { ba_bridge.Bridge } fails { FarmError } {
+pub fn reg_config_path() -> str needs { ba_bridge.Bridge , std.sys.Env , std.sys.Fs , ba_supervisor.SupOs } fails { FarmError } {
     let trust = reg_bridge_trust_base()?
     "${reg_trim_slashes(trust)}/farm/providers"
 }
 
-pub fn reg_ext_config_path() -> str needs { FarmOs, ba_bridge.Bridge } fails { FarmError } {
+pub fn reg_ext_config_path() -> str needs { FarmOs, ba_bridge.Bridge , std.sys.Env , std.sys.Fs , ba_supervisor.SupOs } fails { FarmError } {
     let entries = try {
         fos_env_snapshot()?
     } catch {

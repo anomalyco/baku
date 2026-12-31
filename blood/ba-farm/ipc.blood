@@ -272,8 +272,8 @@ priv fn ipc_farm_write_err(e: FosError) -> FarmError {
 }
 
 priv fn ipc_unlink_path(path: str) -> () needs { FarmOs } {
-    let pv = std.path.parent_view(path)
-    let fv = std.path.file_name_view(path)
+    let pv = std.path.parent_view_in(std.path.host_flavor(), path)
+    let fv = std.path.file_name_view_in(std.path.host_flavor(), path)
     if pv is .Some(p) && fv is .Some(f) {
         let dirb = std.bytes.of_str(p)
         let dirfd = FarmOs.open_dir_anchored(dirb, 0i32, 0u32)
@@ -302,7 +302,7 @@ priv fn ipc_check_owner(fd: i32) -> () needs { FarmOs } fails { FarmError } {
 
 pub fn ipc_listen(path: str, cap: Hash32) -> IpcListener
     needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
-    let pv = std.path.parent_view(path)
+    let pv = std.path.parent_view_in(std.path.host_flavor(), path)
     let parent = match pv {
         .Some(p) => p.to_owned(),
         .None => fail farm_err_at(.Invalid, "farm IPC socket path has no parent directory: ${path}", "resolve the runtime directory", "Pass an absolute socket path below the farm runtime root."),
@@ -322,7 +322,7 @@ pub fn ipc_listen(path: str, cap: Hash32) -> IpcListener
         let e = FosError.from_rc("open farm runtime directory for capability file", dirfd)
         fail ipc_farm_err_io("open farm runtime directory for capability file", e)
     }
-    let fv = std.path.file_name_view(cap_path)
+    let fv = std.path.file_name_view_in(std.path.host_flavor(), cap_path)
     let fname = match fv {
         .Some(f) => f.to_owned(),
         .None => {

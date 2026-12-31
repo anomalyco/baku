@@ -259,14 +259,32 @@ priv fn trust_fstat_raw(fd: i32, what: str) -> FosStat needs { FarmOs } fails { 
     FosStat.from_bytes(raw)
 }
 
+priv fn trust_is_sep(b: u8) -> bool {
+    b == '/' || (std.os.windows() && b == '\\')
+}
+
+priv fn trust_root_len(p: str) -> u64 {
+    if std.os.windows() {
+        if p.len() >= 3u64 && p.byte(1u64) == ':' && (p.byte(2u64) == '/' || p.byte(2u64) == '\\') {
+            let c = p.byte(0u64)
+            if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+                return 3u64
+            }
+        }
+        return 0u64
+    }
+    if p.len() > 0u64 && p.byte(0u64) == '/' { 1u64 } else { 0u64 }
+}
+
 priv fn trust_prepare_dir_impl(dir: str) needs { FarmOs } fails { FarmError } {
-    if dir.len() == 0u64 || dir.byte(0u64) != '/' {
+    let rlen = trust_root_len(dir)
+    if rlen == 0u64 {
         let e = farm_err_at(.Invalid, "create the farm trust directory ${dir}: path must be absolute", "farm trust store", "use an absolute private local directory path")
         fail e
     }
-    let i: u64 = 1u64
+    let i: u64 = rlen
     while i < dir.len() {
-        if dir.byte(i) == '/' && i > 1u64 {
+        if trust_is_sep(dir.byte(i)) && i > rlen {
             let prefix = dir[0u64..i]
             let fd = FarmOs.open_dir_anchored(std.bytes.of_str(prefix), 1i32, FOS_MODE_PRIVATE_DIR)
             if fd < 0i32 {
@@ -1458,95 +1476,292 @@ priv fn trust_read_lp(data: [u8], off: u64) -> Option<(str, u64)> {
     .Some((s, start + n))
 }
 
-pub fn trust_paths(runtime_root: str) -> TrustPaths needs { ba_bridge.Bridge, FarmOs } fails { FarmError } {
-    let w = BinWriter.new()
-    w.put_u8(1u8)
-    let root_bytes = std.bytes.of_str(runtime_root)
-    w.put_u32_le(root_bytes.len().to_u32())
-    w.put_raw(root_bytes.view_of())
-    let payload = BinWriter.into_vec(move w)
-    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_FARM_PATHS, payload)
-    if rc != 0i32 {
-        let msg = ba_bridge.take_err_str()
-        let e = farm_err_at(.Io, "resolve farm paths: ${msg}", "FarmPaths", "check runtime, state and config directory permissions")
-        fail e
+pub struct TpEnv {
+    runtime_override: str,
+    state_override: str,
+    xdg_state: str,
+    xdg_config: str,
+    appdata: str,
+    local_appdata: str,
+    home: Option<str>,
+    temp: str,
+    config_override: str,
+}
+
+pub fn tp_env_load() -> Option<TpEnv> needs { FarmOs } {
+    let snap_res: Result<Vec<Vec<u8>>, FosError> = try fos_env_snapshot()
+    let entries = match snap_res {
+        .Ok(v) => v,
+        .Err(_) => return .None,
     }
-    let out = ba_bridge.take_out_bytes()
-    let r0 = trust_read_lp(out.view_of(), 0u64)
-    if r0 is .None {
-        let e = farm_err(.Protocol, "RT_FARM_PATHS reply is truncated before runtime root")
-        fail e
+    let runtime_override = ""
+    let state_override = ""
+    let xdg_state = ""
+    let xdg_config = ""
+    let appdata = ""
+    let local_appdata = ""
+    let home_raw = ""
+    let userprofile = ""
+    let homedrive = ""
+    let homepath = ""
+    let tmpdir = ""
+    let tmp = ""
+    let temp = ""
+    let config_override = ""
+    for raw in entries {
+        let text_opt: Option<str> = try {
+            let v = std.text.from_utf8_slice(raw.view_of())?
+            Option.Some(v)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        let text = match text_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let eq = try { std.text.find(text.clone(), "=")? } catch { std.NotFound { .. } => 0u64 }
+        if eq == 0u64 || eq + 1u64 > text.len() {
+            if std.text.starts_with(text.clone(), "=") {
+                continue
+            }
+            continue
+        }
+        let key = text[0u64..eq].clone()
+        let val = text[eq + 1u64..text.len()].clone()
+        if key == "BAKU_RUNTIME_DIR" { runtime_override = val.clone() }
+        else if key == "BAKU_STATE_DIR" { state_override = val.clone() }
+        else if key == "XDG_STATE_HOME" { xdg_state = val.clone() }
+        else if key == "XDG_CONFIG_HOME" { xdg_config = val.clone() }
+        else if key == "APPDATA" { appdata = val.clone() }
+        else if key == "LOCALAPPDATA" { local_appdata = val.clone() }
+        else if key == "HOME" { home_raw = val.clone() }
+        else if key == "USERPROFILE" { userprofile = val.clone() }
+        else if key == "HOMEDRIVE" { homedrive = val.clone() }
+        else if key == "HOMEPATH" { homepath = val.clone() }
+        else if key == "TMPDIR" { tmpdir = val.clone() }
+        else if key == "TMP" { tmp = val.clone() }
+        else if key == "TEMP" { temp = val.clone() }
+        else if key == "BAKU_CONFIG" { config_override = val.clone() }
     }
-    let .Some((p_runtime, o1)) = r0 else {
-        let e = farm_err(.Protocol, "RT_FARM_PATHS reply is truncated before runtime root")
-        fail e
+    let home: Option<str> = .None
+    if home_raw.len() > 0u64 {
+        if !std.os.windows() || ba_protocol.is_absolute_path(home_raw.clone()) {
+            home = .Some(home_raw.clone())
+        }
     }
-    let r1 = trust_read_lp(out.view_of(), o1)
-    if r1 is .None {
-        let e = farm_err(.Protocol, "RT_FARM_PATHS reply is truncated before state parent")
-        fail e
+    if home is .None && std.os.windows() {
+        if userprofile.len() > 0u64 {
+            home = .Some(userprofile.clone())
+        } else if homedrive.len() > 0u64 && homepath.len() > 0u64 {
+            home = .Some("${homedrive}${homepath}")
+        }
     }
-    let .Some((p_state_parent, o2)) = r1 else {
-        let e = farm_err(.Protocol, "RT_FARM_PATHS reply is truncated before state parent")
-        fail e
+    let temp_val = ""
+    if std.os.windows() {
+        if tmp.len() > 0u64 { temp_val = tmp.clone() }
+        else if temp.len() > 0u64 { temp_val = temp.clone() }
+        else { temp_val = "C:\\Windows\\Temp".clone() }
+    } else {
+        if tmpdir.len() > 0u64 { temp_val = tmpdir.clone() }
+        else if tmp.len() > 0u64 { temp_val = tmp.clone() }
+        else if temp.len() > 0u64 { temp_val = temp.clone() }
+        else { temp_val = "/tmp".clone() }
     }
-    let r2 = trust_read_lp(out.view_of(), o2)
-    if r2 is .None {
-        let e = farm_err(.Protocol, "RT_FARM_PATHS reply is truncated before farm state dir")
-        fail e
+    .Some(TpEnv {
+        runtime_override: runtime_override,
+        state_override: state_override,
+        xdg_state: xdg_state,
+        xdg_config: xdg_config,
+        appdata: appdata,
+        local_appdata: local_appdata,
+        home: home,
+        temp: temp_val,
+        config_override: config_override,
+    })
+}
+
+priv fn tp_env_temp_dirne(e: TpEnv) -> str {
+    if !std.os.windows() {
+        return e.temp.clone()
     }
-    let .Some((p_farm_state, o3)) = r2 else {
-        let e = farm_err(.Protocol, "RT_FARM_PATHS reply is truncated before farm state dir")
-        fail e
+    e.temp.clone()
+}
+
+pub fn tp_env_runtime_dir(e: TpEnv, cwd: str) -> str {
+    if e.runtime_override.len() > 0u64 {
+        return ba_protocol.absolutize(e.runtime_override.clone(), cwd.clone())
     }
-    let r3 = trust_read_lp(out.view_of(), o3)
-    if r3 is .None {
-        let e = farm_err(.Protocol, "RT_FARM_PATHS reply is truncated before trust base")
-        fail e
+    if e.state_override.len() > 0u64 {
+        return ba_protocol.absolutize(std.path.join(e.state_override.clone(), "runtime"), cwd.clone())
     }
-    let .Some((p_trust_base, o4)) = r3 else {
-        let e = farm_err(.Protocol, "RT_FARM_PATHS reply is truncated before trust base")
-        fail e
-    }
-    let r4 = trust_read_lp(out.view_of(), o4)
-    if r4 is .None {
-        let e = farm_err(.Protocol, "RT_FARM_PATHS reply is truncated before config file")
-        fail e
-    }
-    let .Some((p_config_file, o5)) = r4 else {
-        let e = farm_err(.Protocol, "RT_FARM_PATHS reply is truncated before config file")
-        fail e
-    }
-    let r5 = trust_read_lp(out.view_of(), o5)
-    if r5 is .None {
-        let e = farm_err(.Protocol, "RT_FARM_PATHS reply is truncated before names dir")
-        fail e
-    }
-    let .Some((p_names_dir, o6)) = r5 else {
-        let e = farm_err(.Protocol, "RT_FARM_PATHS reply is truncated before names dir")
-        fail e
-    }
-    if o6 + 32u64 > out.len() {
-        let e = farm_err(.Protocol, "RT_FARM_PATHS reply is truncated before names scope")
-        fail e
-    }
-    let scope_raw: [u8; 32] = [0u8; 32]
-    for i in 0..32u64 {
-        scope_raw[i] = out[o6 + i]
-    }
-    let trust_base_clone = p_trust_base.clone()
-    TrustPaths {
-        runtime_root: p_runtime,
-        state_parent: p_state_parent,
-        farm_state_dir: p_farm_state,
-        trust_base: p_trust_base,
-        config_file: p_config_file,
-        trust_dir: trust_base_clone,
-        names_dir: p_names_dir,
-        names_scope: Hash32 { raw: scope_raw },
+    match e.home.clone() {
+        .Some(h) => std.path.join(h, ".baku"),
+        .None => "/".clone(),
     }
 }
 
+pub fn tp_env_config_dir(e: TpEnv) -> str {
+    if e.xdg_config.len() > 0u64 {
+        return std.path.join(e.xdg_config.clone(), "baku")
+    }
+    if std.os.windows() && e.appdata.len() > 0u64 {
+        return std.path.join(e.appdata.clone(), "baku")
+    }
+    match e.home.clone() {
+        .Some(h) => std.path.join(std.path.join(h, ".config"), "baku"),
+        .None => std.path.join(e.temp.clone(), "baku"),
+    }
+}
+
+priv fn tp_env_state_dir(e: TpEnv, cwd: str) -> str {
+    if e.state_override.len() > 0u64 {
+        return ba_protocol.absolutize(e.state_override.clone(), cwd.clone())
+    }
+    if e.xdg_state.len() > 0u64 {
+        return std.path.join(e.xdg_state.clone(), "baku")
+    }
+    if std.os.windows() && e.local_appdata.len() > 0u64 {
+        return std.path.join(e.local_appdata.clone(), "baku")
+    }
+    match e.home.clone() {
+        .Some(h) => std.path.join(std.path.join(std.path.join(h, ".local"), "state"), "baku"),
+        .None => std.path.join(e.temp.clone(), "baku"),
+    }
+}
+
+pub fn tp_env_config_path(e: TpEnv) -> str {
+    if e.config_override.len() > 0u64 {
+        return e.config_override.clone()
+    }
+    std.path.join(tp_env_config_dir(e), "config.json")
+}
+
+pub fn tp_env_expand_home(e: TpEnv, raw: str) -> str {
+    if raw == "~" {
+        match e.home.clone() {
+            .Some(home) => return home,
+            .None => return raw.clone(),
+        }
+    }
+    let rest: Option<str> = if raw.len() >= 2u64 && raw.byte(0u64) == 126u8 && raw.byte(1u64) == 47u8 {
+        .Some(raw[2u64..raw.len()].clone())
+    } else if std.os.windows() && raw.len() >= 2u64 && raw.byte(0u64) == 126u8 && raw.byte(1u64) == 92u8 {
+        .Some(raw[2u64..raw.len()].clone())
+    } else {
+        .None
+    }
+    if rest is .Some(tail) {
+        match e.home.clone() {
+            .Some(home) => {
+                let fixed: str = if std.os.windows() { std.text.replace(tail, "/", "\\") } else { tail.clone() }
+                return std.path.join(home, fixed)
+            },
+            .None => {}
+        }
+    }
+    raw.clone()
+}
+
+pub fn tp_env_map() -> Option<Map<str, str>> needs { FarmOs } {
+    let snap_res: Result<Vec<Vec<u8>>, FosError> = try fos_env_snapshot()
+    let entries = match snap_res {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let out = Map.new<str, str>()
+    for raw in entries {
+        let text_opt: Option<str> = try {
+            let v = std.text.from_utf8_slice(raw.view_of())?
+            Option.Some(v)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        let text = match text_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let eq = try { std.text.find(text.clone(), "=")? } catch { std.NotFound { .. } => 0u64 }
+        if eq == 0u64 || (eq + 1u64 > text.len() && !std.text.starts_with(text.clone(), "=")) {
+            continue
+        }
+        let key = text[0u64..eq].clone()
+        let val = if eq + 1u64 <= text.len() { text[eq + 1u64..text.len()].clone() } else { "".clone() }
+        out.insert(key, val)
+    }
+    Option.Some(out)
+}
+
+pub fn trust_paths(runtime_root: str) -> TrustPaths
+    needs { ba_supervisor.SupOs, std.sys.Fs, FarmOs } fails { FarmError } {
+    let env_opt = tp_env_load()
+    let .Some(e) = env_opt else {
+        fail farm_err_at(.Io, "resolve farm paths: cannot snapshot environment", "FarmPaths", "check runtime, state and config directory permissions")
+    }
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => ".".clone() }
+    let root = if runtime_root.len() == 0u64 {
+        tp_env_runtime_dir(e.clone(), cwd.clone())
+    } else {
+        ba_protocol.absolutize(runtime_root, cwd.clone())
+    }
+    if !ba_protocol.is_absolute_path(root.clone()) {
+        fail farm_err_at(.Io, "resolve farm paths: farm runtime root ${root} is not absolute", "FarmPaths", "check runtime, state and config directory permissions")
+    }
+    let state_parent = tp_env_state_dir(e.clone(), cwd.clone())
+    let farm_state = std.path.join(state_parent.clone(), "farm")
+    if !ba_protocol.is_absolute_path(state_parent.clone()) {
+        fail farm_err_at(.Io, "resolve farm paths: farm state directory ${state_parent} is not absolute", "FarmPaths", "check runtime, state and config directory permissions")
+    }
+    if ba_supervisor.sos_lstat(state_parent.clone()).is_symlink || ba_supervisor.sos_lstat(farm_state.clone()).is_symlink {
+        fail farm_err_at(.Io, "resolve farm paths: farm state directory ${farm_state} must not be a symbolic link", "FarmPaths", "check runtime, state and config directory permissions")
+    }
+    match ba_supervisor.runtime_fs_network(farm_state.clone()) {
+        .Some(fs) => fail farm_err_at(.Io, "resolve farm paths: the farm state directory ${farm_state} must be on a local filesystem, but it is on ${fs}", "FarmPaths", "check runtime, state and config directory permissions"),
+        .None => {}
+    }
+    let trust_base = tp_env_config_dir(e.clone())
+    let temp_baku = std.path.join(e.temp.clone(), "baku")
+    if !ba_protocol.is_absolute_path(trust_base.clone()) || trust_base == temp_baku || ba_supervisor.sos_lstat(trust_base.clone()).is_symlink {
+        fail farm_err_at(.Io, "resolve farm paths: farm configuration base ${trust_base} must be a private, non-symlink local directory", "FarmPaths", "check runtime, state and config directory permissions")
+    }
+    let cfg_raw = tp_env_config_path(e.clone())
+    let config_file = if ba_protocol.is_absolute_path(cfg_raw.clone()) {
+        cfg_raw
+    } else {
+        ba_protocol.absolutize(cfg_raw, cwd.clone())
+    }
+    let domain = Vec.with_capacity<u8>(128u64)
+    domain.push_bytes(std.bytes.of_str("baku/farm/names/1"))
+    let path_list = Vec.with_capacity<str>(4u64)
+    path_list.push(farm_state.clone())
+    path_list.push(root.clone())
+    path_list.push(trust_base.clone())
+    path_list.push(config_file.clone())
+    for p in path_list {
+        let np = if std.os.windows() { std.path.normalize_in(std.path.host_flavor(), p) } else { p.clone() }
+        domain.push(0u8)
+        domain.push_bytes(std.bytes.of_str(np))
+    }
+    let digest = std.crypto.sha256(domain.view_of())
+    let scope = digest.to_vec()
+    let names_dir = std.path.join(farm_state.clone(), "names-${std.enc.hex_str(scope.view_of())}")
+    let scope_raw: [u8; 32] = [0u8; 32]
+    let si: u64 = 0u64
+    while si < 32u64 {
+        scope_raw[si] = scope[si]
+        si = si + 1u64
+    }
+    let trust_base_clone = trust_base.clone()
+    TrustPaths {
+        runtime_root: root,
+        state_parent: state_parent,
+        farm_state_dir: farm_state,
+        trust_base: trust_base,
+        config_file: config_file,
+        trust_dir: trust_base_clone,
+        names_dir: names_dir,
+        names_scope: Hash32 { raw: scope_raw },
+    }
+}
 pub fn trust_peek_role(base: str) -> Option<Role> needs { FarmOs } fails { FarmError } {
     let path = "${base}/${trust_STATE_FILE}"
     let fd = FarmOs.open_nofollow(std.bytes.of_str(path), FOS_OPEN_RDONLY, 0u32)
@@ -1975,17 +2190,21 @@ pub fn trust_peek_invite(t: TrustStore, worker: Hash32, id: Id16, token: Hash32,
 // Named session index
 // ---------------------------------------------------------------------------
 
+priv fn trust_scope_path(p: str) -> str {
+    if std.os.windows() { std.path.normalize_in(std.path.host_flavor(), p) } else { p.clone() }
+}
+
 pub fn trust_names_new(state: str, runtime: str, config: str, file: str) -> TrustNames needs {} {
     let v = Vec.with_capacity<u8>(128u64)
     v.push_bytes(trust_NAMES_DOMAIN)
     v.push_byte(0u8)
-    v.push_str(state)
+    v.push_str(trust_scope_path(state))
     v.push_byte(0u8)
-    v.push_str(runtime)
+    v.push_str(trust_scope_path(runtime))
     v.push_byte(0u8)
-    v.push_str(config)
+    v.push_str(trust_scope_path(config))
     v.push_byte(0u8)
-    v.push_str(file)
+    v.push_str(trust_scope_path(file))
     let h = sha256_bytes(v.view_of())
     let hex = hex_encode(h)
     TrustNames { dir: "${state}/names-${hex}", scope: Hash32 { raw: h } }
@@ -3006,16 +3225,17 @@ pub fn trust_policy_default() -> TrustPolicy {
 }
 
 pub fn trust_policy_check_edit_project(root: str) -> () fails { FarmError } {
-    if root.len() == 0u64 || root.byte(0u64) != '/' {
+    let rlen = trust_root_len(root)
+    if rlen == 0u64 {
         let e = farm_err(.Invalid, "edit project must be an absolute project directory without '..'")
         fail e
     }
     let n = root.len()
-    let start: u64 = 0u64
-    let i: u64 = 0u64
+    let start: u64 = rlen
+    let i: u64 = rlen
     let has_seg = false
     while i <= n {
-        if i == n || root.byte(i) == '/' {
+        if i == n || trust_is_sep(root.byte(i)) {
             if i > start {
                 let seg = root[start..i]
                 if seg == ".." {

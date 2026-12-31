@@ -1,6 +1,6 @@
 use ba_commands::{HandlerRegistry, SessionState};
-use ba_protocol::BaConfig;
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::BaConfig;
+use ba_commands::spec_abi::SpecRegistry;
 use crate::support::NativeEngine;
 use serde_json::json;
 
@@ -20,7 +20,7 @@ fn in_process_skeleton_smoke_gpu_free() {
     let handlers = HandlerRegistry::new();
     let mut state = SessionState::new("test-skeleton");
     let mut cfg = BaConfig::default();
-    assert_eq!(cfg.gpu, ba_protocol::GpuMode::Auto);
+    assert_eq!(cfg.gpu, ba_core::engine_abi::GpuMode::Auto);
     assert_eq!(cfg.gpu_slots, 2);
 
     let ping = handlers
@@ -117,7 +117,7 @@ fn workbench_anim_progress_gpu() {
     let handlers = HandlerRegistry::new();
     let mut state = SessionState::new("test-skeleton-prog");
     let mut cfg = BaConfig {
-        gpu: ba_protocol::GpuMode::On,
+        gpu: ba_core::engine_abi::GpuMode::On,
         ..BaConfig::default()
     };
     let ticks = Arc::new(AtomicI32::new(0));

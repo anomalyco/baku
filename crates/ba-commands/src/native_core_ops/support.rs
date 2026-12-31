@@ -1,7 +1,7 @@
 //! Parameter readers, error constructors and rounding shared by the native handlers.
 
 use ba_core::dom::ShimError;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::Value;
 
 pub(crate) fn validation(message: impl Into<String>) -> CommandError {

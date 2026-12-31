@@ -4,7 +4,7 @@ pub mod bake {
     use super::*;
     use ba_commands::NativeEngine;
     use ba_commands::native_physics_bake_ops::{DirectHost, GpuHooks, Host, NativeContext, dispatch};
-    use ba_protocol::CommandError;
+    use ba_core::engine_abi::CommandError;
     use serde_json::json;
     use std::path::PathBuf;
 

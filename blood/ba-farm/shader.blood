@@ -122,7 +122,7 @@ priv fn shader_ensure_dir_exists(path: str) -> ()
     if !missing {
         fail shader_fos_from_rc("open shader cache directory ${path}", fd)
     }
-    let pv = std.path.parent_view(path)
+    let pv = std.path.parent_view_in(std.path.host_flavor(), path)
     if pv is .Some(p) {
         let parent = p.to_owned()
         if parent.len() > 0u64 && parent != path {
@@ -235,7 +235,7 @@ priv fn shader_prepare_cache_root(root: str) -> ()
 }
 
 priv fn shader_kernel_base(cache_root: str) -> str {
-    let fv = std.path.file_name_view(cache_root)
+    let fv = std.path.file_name_view_in(std.path.host_flavor(), cache_root)
     if fv is .Some(f) {
         if f == "farm-kernels" {
             return cache_root.clone()
@@ -361,10 +361,10 @@ pub fn shader_apply_kernel_cache(mut env: ShaderEnvMap, device: Device,
 }
 
 priv fn shader_purge_base(kernel_root: str) -> str {
-    let fv = std.path.file_name_view(kernel_root)
+    let fv = std.path.file_name_view_in(std.path.host_flavor(), kernel_root)
     if fv is .Some(f) {
         if f == "farm-kernels" {
-            let pv = std.path.parent_view(kernel_root)
+            let pv = std.path.parent_view_in(std.path.host_flavor(), kernel_root)
             if pv is .Some(p) {
                 return p.to_owned()
             }
@@ -517,13 +517,13 @@ priv fn shader_copy_tree(from: str, to: str, depth: u64, mut budget: ShaderCopyB
                 }
                 budget.entries = budget.entries - 1u64
                 let parent_name = ""
-                let pv = std.path.file_name_view(from)
+                let pv = std.path.file_name_view_in(std.path.host_flavor(), from)
                 if pv is .Some(p) {
                     parent_name = p.to_owned()
                 }
                 let generic = parent_name == "PSO_GENERIC"
                 let specialized = std.text.starts_with(parent_name, "PSO_SPECIALIZED")
-                let ext = std.path.extension_view(name)
+                let ext = std.path.extension_view_in(std.path.host_flavor(), name)
                 let is_bin = ext is .Some(e) && e == "bin"
                 let copy_it = !budget.metal || ((generic || specialized) && is_bin)
                 if !copy_it {
@@ -765,7 +765,7 @@ priv fn shader_snapshot_restore_impl(state: str, scratch: str, bucket: str, budg
         .None => fail farm_err_at(.Conflict, "shader cache is busy: ${lock_path} is locked", "shader cache snapshot", "retry once the current snapshot or purge finishes"),
     }
     defer { let _ = fos_unlock_close(lock_fd) }
-    let pv = std.path.parent_view(scratch)
+    let pv = std.path.parent_view_in(std.path.host_flavor(), scratch)
     let parent = match pv {
         .Some(p) => p.to_owned(),
         .None => fail farm_err_at(.Invalid, "scratch path has no parent: ${scratch}", "shader cache snapshot", "pass a scratch path below the job directory"),

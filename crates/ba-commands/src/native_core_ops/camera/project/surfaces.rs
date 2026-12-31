@@ -7,7 +7,7 @@ use crate::native_core_ops::geom::{Surface, TriBvh};
 use ba_blend::Blend;
 use ba_blend::scene::Object;
 use ba_core::dom::NativeEngine;
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use ba_scene_graph::{Entity, Id, NULL, Snapshot};
 use std::collections::{HashMap, HashSet};
 
