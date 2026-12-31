@@ -796,6 +796,10 @@ test "estimate_bytes counts retained packed inputs and upload copies and allows 
     rec_only.budget_bytes = 16u64 << 20u64
     let rec_bytes = estimate_bytes(one.view_of(), rec_only)?
     assert rec_bytes > 0u64
+
+    let many_iters = rt_settings(2u32, 24.0f32, 1u32, 1000u32, [0.0f32, 0.0f32, -9.81f32])
+    many_iters.budget_bytes = 512u64 << 10u64
+    assert rt_estimate_rejects(one, many_iters)
 }
 
 test "pack hull marks unique vertex corners and prism rests symmetrically" {

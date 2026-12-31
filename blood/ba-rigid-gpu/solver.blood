@@ -217,16 +217,21 @@ priv fn rigid_plan_capped(bodies: [Body], s: Settings, cap_arg: u64, align: u64)
     let max_upload = std.num.max(s1, std.num.max(s3, std.num.max(s4, std.num.max(s5, s7))))
     let upload_scratch = checked_mul_u64(max_upload, 2u64)?
     let ubo_pair = checked_mul_u64(s0, 2u64)?
+    // Each dispatch in the live submission List retains its 64-byte inline
+    // parameter word vector alongside ubo_plan.data and the GPU UBO buffer.
+    let inline_params = checked_mul_u64(max_dispatches, 64u64)?
+    let submit_params = checked_add_u64(ubo_pair, inline_params)?
     let upload_peak = checked_add_u64(
-        host_inputs,
+        checked_add_u64(host_inputs, inline_params)?,
         std.num.max(checked_add_u64(s0, upload_scratch)?, ubo_pair),
     )?
     // Steady-state/readback phase (after pending_bufs are dropped): retained
-    // output poses plus either the per-submit UBO pair or history readback
-    // (staging + host raw bytes + decoded u32 words) and status readback (12B).
+    // output poses plus either the per-submit UBO pair and inline parameter
+    // vectors or history readback (staging + host raw bytes + decoded u32
+    // words) and status readback (12B).
     let readback_scratch = checked_add_u64(checked_mul_u64(s8, 3u64)?, 12u64)?
     let retained = checked_mul_u64(frame_bytes, frames64)?
-    let run_peak = checked_add_u64(retained, std.num.max(ubo_pair, readback_scratch))?
+    let run_peak = checked_add_u64(retained, std.num.max(submit_params, readback_scratch))?
     let transient_peak = std.num.max(upload_peak, run_peak)
     let total = checked_add_u64(checked_add_u64(gpu_persistent, host_inputs)?, transient_peak)?
     if total > s.budget_bytes {
