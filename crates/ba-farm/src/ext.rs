@@ -1492,6 +1492,9 @@ fn compile_blood_source_in(ext_dir: &Path, cache_root: Option<&Path>) -> Result<
         fs::create_dir_all(parent)?;
     }
     let mut cmd = Command::new(&blood);
+    // A caller's BLOOD_DB is bound to a single workspace path; unset it so
+    // staged extension builds keep their own store under BLOOD_CACHE_DIR.
+    cmd.env_remove("BLOOD_DB");
     if std::env::var_os("BLOOD_TOOLCHAIN").is_none() {
         cmd.env("BLOOD_TOOLCHAIN", "local");
     }

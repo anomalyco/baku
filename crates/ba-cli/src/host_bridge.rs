@@ -671,6 +671,14 @@ pub fn cli_print_error(code: &str, message: &str, hint: &str, exit_code: i32, pr
     }
 }
 
+/// Print the parse error for a non-global flag placed before the command name,
+/// naming the command and parameter in `details` when `flag` belongs to a later command.
+pub fn cli_misplaced_flag(flag: &str, after: &[String]) -> i32 {
+    let error = args::misplaced_flag(flag, after);
+    out::print_error(&error, false);
+    error.exit
+}
+
 pub fn cli_is_diff_cmd(cmd: &str) -> bool {
     diff_cmd::handles(cmd)
 }

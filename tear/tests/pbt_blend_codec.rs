@@ -40,19 +40,32 @@ fn run(case: &str, seed: u32) -> bool {
         }
         let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
         let suffix = std::env::consts::EXE_SUFFIX;
-        for sub in ["target/release", "target/debug"] {
-            let cand = root.join(sub).join(format!("ba{suffix}"));
+        let out_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .filter(|v| !v.is_empty())
+            .map(|td| PathBuf::from(td).join("blood-host"))
+            .unwrap_or_else(|| root.join("target/blood-host"));
+        let mut dirs = Vec::new();
+        if let Some(dir) = std::env::var_os("BA_TEAR_BIN_DIR").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(dir));
+        }
+        dirs.push(out_dir.join("bin"));
+        dirs.push(root.join("target/blood-host/bin"));
+        dirs.push(root.join("dist/blood-host/bin"));
+        for dir in dirs {
+            let cand = dir.join(format!("ba{suffix}"));
             if cand.is_file() {
                 return cand;
             }
         }
-        let status = Command::new(env!("CARGO"))
+        let status = Command::new(root.join("tools/build-blood-host.sh"))
             .current_dir(&root)
-            .args(["build", "--locked", "-p", "ba-cli"])
+            .env("CARGO_LOCKED", "true")
+            .arg("--out")
+            .arg(&out_dir)
             .status()
-            .expect("build ba-cli for blend oracle");
+            .expect("build pure-Blood host for blend oracle");
         assert!(status.success());
-        root.join("target/debug").join(format!("ba{suffix}"))
+        out_dir.join("bin").join(format!("ba{suffix}"))
     });
     let out = Command::new(exe)
         .args(["--exact", case, "--include-ignored"])

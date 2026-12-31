@@ -949,7 +949,17 @@ fn snow_blood_bins() -> Option<(
     let bin_dir = std::env::var_os("BA_TEAR_BIN_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("target/release"));
+        .or_else(|| {
+            let mut dirs = Vec::new();
+            if let Some(td) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+                dirs.push(PathBuf::from(td).join("blood-host/bin"));
+            }
+            dirs.push(root.join("target/blood-host/bin"));
+            dirs.push(root.join("dist/blood-host/bin"));
+            dirs.into_iter()
+                .find(|d| d.join(format!("ba{}", std::env::consts::EXE_SUFFIX)).is_file())
+        })
+        .unwrap_or_else(|| root.join("target/blood-host/bin"));
     let ba_bin = std::env::var_os("RUST_BA")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)

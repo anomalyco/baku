@@ -434,3 +434,21 @@ test "globals_to_bsl: roundtrip of all fields, repeatable disable_ext, and extra
     assert ct_kv_find(e_items, "token") == .Some("")
     assert ct_kv_find(e_items, "has_token") == .Some("1")
 }
+
+test "parse_args: misplaced flag before command records flag and trailing argv" {
+    let .Err(e1) = ct_parse(["--init_gpu", "session.ping"]) else { assert false; return }
+    assert e1.code == "PARSE_ERROR"
+    assert e1.exit_code == EXIT_USAGE
+    assert e1.misplaced.len() == 2
+    assert e1.misplaced[0] == "--init_gpu"
+    assert e1.misplaced[1] == "session.ping"
+
+    let .Err(e2) = ct_parse(["--init_gpu=true", "session.ping", "--pretty"]) else { assert false; return }
+    assert e2.misplaced.len() == 3
+    assert e2.misplaced[0] == "--init_gpu=true"
+    assert e2.misplaced[1] == "session.ping"
+    assert e2.misplaced[2] == "--pretty"
+
+    let .Err(e3) = ct_parse(["--daemon", "--native", "--version"]) else { assert false; return }
+    assert e3.misplaced.is_empty()
+}

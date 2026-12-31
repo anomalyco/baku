@@ -131,6 +131,11 @@ pub fn cli_coerce_program_run(globals_bsl: [u8], args_bsl: [u8]) -> i32 needs { 
     ba_bridge.Bridge.cli_dispatch(ba_bridge.CLI_COERCE_PROGRAM_RUN, globals_bsl, args_bsl)
 }
 
+pub fn cli_misplaced_flag(items: Vec<str>) -> i32 needs { ba_bridge.Bridge } {
+    let empty = Vec.new<u8>()
+    ba_bridge.Bridge.cli_dispatch(ba_bridge.CLI_MISPLACED_FLAG, empty, ba_bridge.encode_bsl(items))
+}
+
 // --- Runtime helpers (`ba_eng_runtime`) ---
 
 pub fn rt_version() -> i32 needs { ba_bridge.Bridge } {

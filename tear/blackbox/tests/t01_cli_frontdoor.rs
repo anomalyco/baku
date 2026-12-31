@@ -1817,7 +1817,11 @@ fn p_bb_01_9_changelog_version_and_selection_property() {
     let inner = &line[open + 2..line.len() - 1];
     let parts: Vec<&str> = inner.split_whitespace().collect();
     assert_eq!(parts.len(), 2, "P-BB-01-9: version line inner shape: {line}");
-    assert!(!parts[0].is_empty() && parts[0].chars().all(|c| c.is_ascii_hexdigit() || c == '-'), "commit: {line}");
+    let commit_hash = parts[0].strip_suffix("-dirty").unwrap_or(parts[0]);
+    assert!(
+        commit_hash.len() >= 7 && commit_hash.chars().all(|c| c.is_ascii_hexdigit()),
+        "commit: {line}"
+    );
     assert_eq!(parts[1].len(), 10, "date shape: {line}");
     assert_eq!(parts[1].matches('-').count(), 2, "date shape: {line}");
     let env_version = sb

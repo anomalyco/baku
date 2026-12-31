@@ -685,13 +685,22 @@ pub fn exec_run(g: Globals, args: Vec<str>) -> i32
 
     if opts.script.is_empty() {
         source = "use baku\npub fn run(s: baku.Scene) {\n    let _ = s\n}\n"
-        display_name = "<empty>"
+        display_name = "<inline>"
     } else if opts.script == "-" {
         let stdin_res = read_stdin_all()
         match stdin_res {
             .Ok(s) => {
+                if s.is_empty() {
+                    return print_cli_err(
+                        "VALIDATION_ERROR",
+                        "cannot read stdin: empty input",
+                        "Pass a Blood script on stdin, such as `ba run - < scene.blood`.",
+                        RUN_EXIT_USAGE,
+                        g.pretty,
+                    )
+                }
                 source = s
-                display_name = "<stdin>"
+                display_name = "<inline>"
             }
             .Err(msg) => {
                 return print_cli_err("VALIDATION_ERROR", msg, "", RUN_EXIT_USAGE, g.pretty)

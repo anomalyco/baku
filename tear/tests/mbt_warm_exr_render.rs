@@ -88,13 +88,14 @@ fn find_bin(env_key: &str, name: &str) -> Option<PathBuf> {
     let exe = format!("{name}{}", env::consts::EXE_SUFFIX);
     let root = repo_root();
     let mut dirs = Vec::new();
-    if let Some(td) = env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
-        let td = PathBuf::from(td);
-        dirs.push(td.join("debug"));
-        dirs.push(td.join("release"));
+    if let Some(dir) = env::var_os("BA_TEAR_BIN_DIR").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(dir));
     }
-    dirs.push(root.join("target/debug"));
-    dirs.push(root.join("target/release"));
+    if let Some(td) = env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(td).join("blood-host/bin"));
+    }
+    dirs.push(root.join("target/blood-host/bin"));
+    dirs.push(root.join("dist/blood-host/bin"));
     for d in dirs {
         let cand = d.join(&exe);
         if cand.is_file() {

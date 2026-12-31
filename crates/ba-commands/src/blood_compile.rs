@@ -1231,6 +1231,9 @@ fn compile_or_cached_with_bin_and_modules(
 
     let mut cmd = Command::new(blood_bin);
     cmd.current_dir(&ws_dir)
+        // A caller's BLOOD_DB is bound to a single workspace path; unset it so
+        // this staged workspace keeps its own store under BLOOD_CACHE_DIR.
+        .env_remove("BLOOD_DB")
         // Line tables let a failed run name the script line.
         .args(["--no-color", "build", "ba_script", "--dev", "--symbols", "--emit", "cdylib"])
         .arg("--emit-header")

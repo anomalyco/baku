@@ -673,7 +673,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
 /// The error for `flag`, not a global flag, given before the command name; `after` is the rest of
 /// the command line. A parameter of the command that follows is named as such, with the one place
 /// it goes: after the command name.
-fn misplaced_flag(flag: &str, after: &[String]) -> CliError {
+pub(crate) fn misplaced_flag(flag: &str, after: &[String]) -> CliError {
     let name = flag.trim_start_matches('-');
     let name = name.split_once('=').map_or(name, |(name, _)| name);
     // The command: the first word that names one (flag values, the misplaced one's included,

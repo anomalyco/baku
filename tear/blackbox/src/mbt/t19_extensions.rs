@@ -450,6 +450,7 @@ fn build_fixture() -> Result<Fixtures, String> {
         ])
         .arg(&lib_path)
         .current_dir(&dest)
+        .env_remove("BLOOD_DB")
         .env("BLOOD_TOOLCHAIN", "local")
         .env("BLOOD_CACHE_DIR", &cache)
         .output()

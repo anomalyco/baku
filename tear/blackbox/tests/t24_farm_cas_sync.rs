@@ -760,6 +760,7 @@ fn compile_probe_ext(blood: &Path, ext_dir: &Path, cache: &Path) {
         ])
         .arg(&out_lib)
         .current_dir(ext_dir)
+        .env_remove("BLOOD_DB")
         .env("BLOOD_TOOLCHAIN", "local")
         .env("BLOOD_CACHE_DIR", cache)
         .output()

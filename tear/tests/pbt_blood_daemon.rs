@@ -92,13 +92,28 @@ struct Bins {
 impl Bins {
     fn locate() -> Self {
         let root = repo_root();
+        let bin_dir = std::env::var_os("BA_TEAR_BIN_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                let mut dirs = Vec::new();
+                if let Some(td) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+                    dirs.push(PathBuf::from(td).join("blood-host/bin"));
+                }
+                dirs.push(root.join("target/blood-host/bin"));
+                dirs.push(root.join("dist/blood-host/bin"));
+                dirs.into_iter()
+                    .find(|d| d.join(format!("ba{}", std::env::consts::EXE_SUFFIX)).is_file())
+            })
+            .unwrap_or_else(|| root.join("dist/blood-host/bin"));
+        let lib_dir = bin_dir
+            .parent()
+            .map(|p| p.join("lib"))
+            .unwrap_or_else(|| root.join("dist/blood-host/lib"));
         Self {
-            blood_ba: env_path("BLOOD_BA", root.join("dist/blood-host/bin/ba")),
-            blood_daemon: env_path("BLOOD_DAEMON", root.join("dist/blood-host/bin/ba-daemon")),
-            blood_lib: env_path(
-                "BLOOD_LIB",
-                root.join(format!("dist/blood-host/lib/libba_ffi.{LIB_EXT}")),
-            ),
+            blood_ba: env_path("BLOOD_BA", bin_dir.join("ba")),
+            blood_daemon: env_path("BLOOD_DAEMON", bin_dir.join("ba-daemon")),
+            blood_lib: env_path("BLOOD_LIB", lib_dir.join(format!("libba_ffi.{LIB_EXT}"))),
             rust_ba: env_path("RUST_BA", root.join("target/release/ba")),
             rust_daemon: env_path("RUST_DAEMON", root.join("target/release/ba-daemon")),
             blood_bin: find_blood_bin(),

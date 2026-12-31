@@ -1,6 +1,6 @@
 #!/bin/bash
-# tear/run.sh [--gpu] [--bin-dir DIR] [TEAR TEST FLAGS...]: build Baku's release binaries (ba, ba-daemon)
-# and the suite's host (ba-tear) into one target folder, then run `tear test` on the host with the
+# tear/run.sh [--gpu] [--bin-dir DIR] [TEAR TEST FLAGS...]: build Baku's pure-Blood binaries (ba, ba-daemon)
+# via tools/build-blood-host.sh and the suite's host (ba-tear), then run `tear test` on the host with the
 # tear CLI built from the revision tear/Cargo.toml pins for tear-host (a CLI from another revision
 # may speak another protocol). The CLI installs once per revision into ~/.cache/tear-cli-<rev>/bin.
 #   tear/run.sh                              # every GPU-free test at the default count
@@ -26,7 +26,7 @@ set -eu
 cd "$(dirname "$0")/.."
 export PATH=$HOME/.cargo/bin:$PATH
 gpu=0
-bin_dir=""
+bin_dir="${BA_TEAR_BIN_DIR:-}"
 args=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -44,8 +44,8 @@ rev=$(sed -n 's/^tear-host = .*rev = "\([0-9a-f]*\)".*/\1/p' tear/Cargo.toml)
 tear=$HOME/.cache/tear-cli-${rev:0:7}/bin/tear
 [ -x "$tear" ] || cargo install --locked --git https://github.com/anomalyco/tear --rev "$rev" --root "$HOME/.cache/tear-cli-${rev:0:7}" tear-cli
 if [ -z "$bin_dir" ]; then
-  cargo build --release -q -p ba-cli -p ba-daemon
-  bin_dir=$CARGO_TARGET_DIR/release
+  CARGO_LOCKED=true ./tools/build-blood-host.sh --out "$CARGO_TARGET_DIR/blood-host"
+  bin_dir=$CARGO_TARGET_DIR/blood-host/bin
 else
   bin_dir=$(cd "$bin_dir" && pwd)
 fi

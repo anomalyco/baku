@@ -68,9 +68,10 @@ fn find_bin(name: &str) -> PathBuf {
         dirs.push(PathBuf::from(raw));
     }
     if let Some(raw) = env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
-        dirs.push(PathBuf::from(raw).join("release"));
+        dirs.push(PathBuf::from(raw).join("blood-host/bin"));
     }
-    dirs.push(repo_root().join("target/release"));
+    dirs.push(repo_root().join("target/blood-host/bin"));
+    dirs.push(repo_root().join("dist/blood-host/bin"));
     for dir in dirs {
         let candidate = dir.join(&exe);
         if candidate.is_file() {

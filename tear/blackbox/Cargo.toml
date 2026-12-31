@@ -8,7 +8,7 @@ description = "Implementation-agnostic black-box Tear MBT/PBT suite for Baku and
 
 # Standalone workspace: intentionally depends on ZERO internal Baku crates (no ba-*,
 # no ufbx-write, no path dependencies, no test-hooks). Runs unchanged against any
-# BA_TEAR_BIN_DIR containing `ba` and `ba-daemon` (Rust today, pure-Blood tomorrow).
+# BA_TEAR_BIN_DIR containing `ba` and `ba-daemon` (pure-Blood by default).
 [workspace]
 
 [lib]

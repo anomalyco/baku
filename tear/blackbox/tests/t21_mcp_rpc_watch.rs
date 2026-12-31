@@ -3088,10 +3088,44 @@ fn p_bb_21_8_bku1_malformed_frames_and_fragmentation() {
     assert_eq!(code, "AUTH_ERROR");
     assert!(!message.is_empty());
 
-    // Reserved HostCaps / unsupported request opcode 0x1f is rejected closed.
+    // HostCaps 0x1f (shared-library libba_ffi capability probe) answers 0x9f
+    // with the 20-byte ABI header on an authenticated empty payload, rejects
+    // bad tokens with AUTH_ERROR, and rejects non-empty payloads closed.
     let (flags, body) = routed_body(Some(&token), &[]);
     let reply = raw_call(0x1f, flags, 0, 0x23, body);
-    assert_eq!(reply.op, 0x80, "P-BB-21-8: HostCaps op 0x1f is reserved");
+    assert_eq!(reply.op, 0x9f, "P-BB-21-8: HostCaps op 0x1f reply op");
+    assert_eq!(reply.id, 0x23, "P-BB-21-8: HostCaps echoes request id");
+    assert_eq!(reply.body.len(), 20, "P-BB-21-8: HostCaps body is 20 bytes");
+    let caps_flags = u32::from_le_bytes(reply.body[0..4].try_into().expect("flags"));
+    let abi_version = u32::from_le_bytes(reply.body[4..8].try_into().expect("abi_version"));
+    let struct_size = u32::from_le_bytes(reply.body[8..12].try_into().expect("struct_size"));
+    let abi_tag = u64::from_le_bytes(reply.body[12..20].try_into().expect("abi_tag"));
+    assert_eq!(caps_flags & 1, 1, "P-BB-21-8: HostCaps direct-host flag set");
+    assert!(abi_version > 0, "P-BB-21-8: HostCaps abi_version > 0");
+    assert!(struct_size > 0, "P-BB-21-8: HostCaps struct_size > 0");
+    assert_ne!(abi_tag, 0, "P-BB-21-8: HostCaps abi_tag non-zero");
+
+    let (flags, body) = routed_body(Some("bad-token"), &[]);
+    let reply = raw_call(0x1f, flags, 0, 0x24, body);
+    assert_eq!(reply.op, 0x80, "P-BB-21-8: HostCaps wrong token");
+    assert_eq!(reply.id, 0x24, "P-BB-21-8: HostCaps auth error echoes id");
+    let (code, _, _) = parse_error_body(&reply.body).expect("error body");
+    assert_eq!(code, "AUTH_ERROR");
+
+    let (flags, body) = routed_body(Some(&token), &[0x01]);
+    let reply = raw_call(0x1f, flags, 0, 0x25, body);
+    assert_eq!(reply.op, 0x80, "P-BB-21-8: HostCaps non-empty payload");
+    assert_eq!(reply.id, 0, "P-BB-21-8: HostCaps malformed id 0");
+    let (code, _, _) = parse_error_body(&reply.body).expect("error body");
+    assert_eq!(code, "SESSION_ERROR");
+
+    // Reserved bridge opcode 0x1e is rejected closed.
+    let (flags, body) = routed_body(Some(&token), &[]);
+    let reply = raw_call(0x1e, flags, 0, 0x26, body);
+    assert_eq!(reply.op, 0x80, "P-BB-21-8: reserved op 0x1e rejected");
+    assert_eq!(reply.id, 0);
+    let (code, _, _) = parse_error_body(&reply.body).expect("error body");
+    assert_eq!(code, "SESSION_ERROR");
 
     daemon.finish().expect("P-BB-21-8 M-ALL-3 daemon finish");
 }
