@@ -2555,10 +2555,24 @@ fn run_stack<'a>(
             };
             // The attribute-carrying interpreter follows Blender's element
             // order; graphs outside it fall to the constant-chain decoder.
-            if !unweighted
-                && trusted
-                && let Some(Ok(geo)) =
-                    nodes_mesh::evaluate(file, m.old, input, remaining, Some(nodes), object.old)
+            let interpreted = if !unweighted && trusted {
+                nodes_mesh::evaluate(file, m.old, input, remaining, Some(nodes), object.old)
+            } else {
+                None
+            };
+            // BA_GN_DEBUG=1 names the reason a graph left the interpreter,
+            // which otherwise falls back silently.
+            if std::env::var_os("BA_GN_DEBUG").is_some() {
+                match &interpreted {
+                    Some(Err(e)) => eprintln!("[gn] {}: {e:#}", object.name),
+                    None if !unweighted && trusted => {
+                        eprintln!("[gn] {}: no node group", object.name)
+                    }
+                    None => eprintln!("[gn] {}: skipped (weights or order)", object.name),
+                    Some(Ok(_)) => {}
+                }
+            }
+            if let Some(Ok(geo)) = interpreted
                 && let Ok(generated) = nodes_mesh::lower(file, &geo, object, mesh)
             {
                 current = Some(generated);
