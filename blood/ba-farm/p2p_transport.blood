@@ -344,6 +344,7 @@ priv linear struct P2ptReactorState {
     shutting_down: bool
     shutdown_deadline_ns: u64
     mdns_next_announce_ns: u64
+    stats_next_sync_ns: u64
     stun_addr: Option<p2p_core.SocketAddr>
     stun_tx_id: [u8; 12]
     stun_active: bool
@@ -5931,6 +5932,32 @@ priv fn p2pt_global_timers(mut rs: P2ptReactorState, now: u64) needs { std.sys.N
     for e in move old {
         if e.expires_ns > now { rs.mdns_entries.push(move e) }
     }
+    if now >= rs.stats_next_sync_ns {
+        rs.stats_next_sync_ns = p2p_core.mc_sat_add(now, 1000000000u64)
+        let snaps = Vec.new<(u64, PathKind, u64)>()
+        let si: u64 = 0u64
+        while si < rs.conns.len() {
+            if rs.conns[si].connected && !rs.conns[si].remove_now {
+                let desc = p2p_conn.mn_describe(rs.conns[si].c)
+                snaps.push((rs.conns[si].conn_id, p2pt_path_kind(desc.mode), desc.rtt_ms.saturating_mul(1000u64)))
+            }
+            si += 1u64
+        }
+        if snaps.len() > 0u64 {
+            let _ = std.sync.Shared.with_mutex(rs.state, { mut g =>
+                for sp in snaps {
+                    match g.conns.index_of_opt(sp.0) {
+                        .Some(cix) => g.conns.with_value_mut(cix, { mut c =>
+                            c.path = sp.1
+                            if sp.2 > 0u64 { c.rtt_us = sp.2 }
+                        }),
+                        .None => (),
+                    }
+                }
+                true
+            })
+        }
+    }
     p2pt_stun_tick(mut rs, now)
 }
 
@@ -6219,6 +6246,7 @@ priv fn p2pt_reactor_thread_entry(move args: P2ptReactorArgs) -> () needs {
         shutting_down: false,
         shutdown_deadline_ns: 0u64,
         mdns_next_announce_ns: 0u64,
+        stats_next_sync_ns: 0u64,
         stun_addr: .None,
         stun_tx_id: [0u8; 12],
         stun_active: false,

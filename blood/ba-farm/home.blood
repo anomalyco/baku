@@ -1264,7 +1264,7 @@ priv fn home_wait_data_ack(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
             ping_nonce = ping_nonce + 1u64
             next_beat = now + HEARTBEAT_MS
         }
-        if now.saturating_sub(last_rx) > TRANSFER_IDLE_MS {
+        if now.saturating_sub(last_rx) > home_LIVENESS_MS {
             fail home_ferr(.Timeout, "worker heartbeat missed during transfer")
         }
         let Some(frame) = home_poll_frame(stream, mut rw, 250i64)? else {
@@ -1494,6 +1494,13 @@ priv fn home_conn_closed(conn: u64) -> bool needs { FarmTransport } {
     match home_conn_info(conn) {
         .Some(info) => info.closed,
         .None => true,
+    }
+}
+
+priv fn home_report_conn_path(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, peer: Hash32, conn: u64) needs { FarmTransport } {
+    match home_conn_info(conn) {
+        .Some(ci) => broker_peer_path_report(h, peer, ci.path, ci.rtt_us),
+        .None => {},
     }
 }
 
@@ -2667,6 +2674,7 @@ priv fn home_serve_unit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, co
             fail home_ferr(.Closed, "worker connection closed during render")
         }
         if now >= next_beat {
+            home_report_conn_path(h, peer, conn)
             let active = Vec.new<Id16>()
             home_send_ping(stream, mut ww, home_TAG_PING, ping_nonce, active)?
             ping_nonce = ping_nonce + 1u64
@@ -2826,7 +2834,7 @@ priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, c
             ping_nonce = ping_nonce + 1u64
             next_beat = now + HEARTBEAT_MS
         }
-        if now.saturating_sub(activity) > STAGING_IDLE_MS {
+        if now.saturating_sub(activity) > home_LIVENESS_MS {
             fail home_ferr(.Timeout, "worker heartbeat missed during staging")
         }
         if now >= next_renew {
@@ -4218,6 +4226,7 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
     outcome.owner = .Some(owner)
     match home_conn_info(conn) {
         .Some(ci) => {
+            broker_peer_path_report(h, peer, ci.path, ci.rtt_us)
             let pk = match ci.path { .Direct => "direct", .Relay => "relay", .Unknown => "unknown" }
             let ph = hex_encode_32(peer.raw)
             let lb = std.bytes.of_str("ba-daemon: peer ${ph[0u64..8u64]} registered path=${pk} rtt_ms=${ci.rtt_us / 1000u64} alpn=${ci.alpn}\n")
@@ -4237,6 +4246,7 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
         }
         let now = home_now_ms()
         if now >= next_beat {
+            home_report_conn_path(h, peer, conn)
             let active: Vec<Id16> = Vec.new<Id16>()
             home_send_ping(stream, mut ww, home_TAG_PING, ping_nonce, active)?
             ping_nonce = ping_nonce + 1u64
@@ -4329,6 +4339,7 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
             continue
         }
         if tag == home_TAG_READY {
+            home_report_conn_path(h, peer, conn)
             let rd = home_parse_ready(frame.body)?
             if rd.0 != 0u8 || rd.1 != 1u64 || rd.2 > 1u8 {
                 fail home_ferr(.Protocol, "expected ready")

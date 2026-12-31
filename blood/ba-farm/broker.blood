@@ -244,6 +244,7 @@ priv struct BrokerPeerMeta {
     hits: u64,
     input: u64,
     peer_bytes: u64,
+    path: PathKind,
     rtt_us: u64,
     baseline_us: u64,
 }
@@ -471,6 +472,7 @@ priv fn broker_meta_default(id: Hash32) -> BrokerPeerMeta {
         hits: 0u64,
         input: 0u64,
         peer_bytes: 0u64,
+        path: .Unknown,
         rtt_us: 0u64,
         baseline_us: 0u64,
     }
@@ -497,6 +499,7 @@ priv fn broker_meta_ensure(mut st: BrokerState, id: Hash32) -> u64 {
                 hits: 0u64,
                 input: 0u64,
                 peer_bytes: 0u64,
+                path: .Unknown,
                 rtt_us: 0u64,
                 baseline_us: 0u64,
             })
@@ -4099,6 +4102,25 @@ pub fn broker_peer_cache_report(h: view std.sync.Shared<std.sync.Mutex<BrokerSta
     }
 }
 
+pub fn broker_peer_path_report(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32, path: PathKind, rtt_us: u64) -> () needs {} {
+    h.with_mutex { mut st =>
+        let mi = broker_meta_ensure(mut st, peer)
+        let next_rtt = if rtt_us > 0u64 { rtt_us } else { st.peer_meta[mi].rtt_us }
+        let changed = st.peer_meta[mi].path != path || st.peer_meta[mi].rtt_us != next_rtt
+        st.peer_meta[mi].path = path
+        if rtt_us > 0u64 {
+            st.peer_meta[mi].rtt_us = rtt_us
+            if st.peer_meta[mi].baseline_us == 0u64 || rtt_us < st.peer_meta[mi].baseline_us {
+                st.peer_meta[mi].baseline_us = rtt_us
+            }
+        }
+        if changed {
+            broker_bump(mut st)
+        }
+    }
+}
+
 pub fn broker_peer_bytes_report(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   peer: Hash32, input_bytes: u64, peer_bytes: u64, cache_hits: u64, now_ms: u64) -> () needs {} {
     h.with_mutex { mut st =>
@@ -4295,7 +4317,16 @@ priv fn broker_status_peer_row(mut w: JsonWriter, st: BrokerState, p: BrokerPeer
     w.field_str("label", p.label.clone())
     w.field_str("state", state_s.clone())
     w.field_str("cycles", p.device.to_str())
-    w.field_str("path", "direct")
+    let path_s = if p.state == .Reconnecting {
+        "disconnected"
+    } else {
+        match meta.path {
+            .Direct => "direct",
+            .Relay => "relay",
+            .Unknown => "unknown",
+        }
+    }
+    w.field_str("path", path_s)
     w.key("rtt_ms")
     if meta.rtt_us > 0u64 { w.u64(meta.rtt_us / 1000u64) } else { w.null() }
     w.key("rtt_us")

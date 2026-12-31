@@ -2466,6 +2466,14 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
                 bytes = maybe
             }
         }
+        if link.metered {
+            let now_b = worker_now_ms()
+            if now_b >= last_beat + HEARTBEAT_MS {
+                let prog_b = WorkerMsg { tag: 18u8, attempt: offer, kind: 0u8, num: 0u32, n1: now_b - last_beat, ..WorkerMsg.empty() }
+                worker_link_send_msg(mut link, prog_b)?
+                last_beat = now_b
+            }
+        }
         if have {
             for oi in 0..unique[ui].offsets.len() {
                 let off = unique[ui].offsets[oi]
@@ -2524,6 +2532,7 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
             if now >= last_beat + HEARTBEAT_MS {
                 let prog = WorkerMsg { tag: 18u8, attempt: offer, kind: 0u8, num: 0u32, n1: now - last_beat, ..WorkerMsg.empty() }
                 worker_link_send_msg(mut link, prog)?
+                last_beat = now
             }
         }
     }

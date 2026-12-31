@@ -1879,5 +1879,26 @@ test "broker disk-backed bundle, sample_bytes, cross-device offer rewrite, ext e
         broker_cancel(h, run_id)?
         let still_exists = try { let _ = std.sys.Fs.stat(staged_path)?; true } catch { std.sys.IoError { .. } => false }
         assert !still_exists
+
+        // Live peer path and RTT propagate into broker status JSON instead of hardcoded "direct".
+        broker_peer_path_report(h, worker_id, .Relay, 42500u64)
+        let snap1 = broker_status_snapshot_json(h, 2000u64, now_s)
+        let doc1 = json_parse_strict(std.bytes.of_str(snap1), 64u64, true)?
+        let ws1 = doc1.obj_get(doc1.root(), "workers") ?? 0u32
+        let w1 = doc1.arr_at(ws1, 1u64) ?? 0u32
+        assert (doc1.as_str(doc1.obj_get(w1, "path") ?? 0u32) ?? "") == "relay"
+        assert (doc1.as_u64(doc1.obj_get(w1, "rtt_us") ?? 0u32) ?? 0u64) == 42500u64
+        assert (doc1.as_u64(doc1.obj_get(w1, "rtt_ms") ?? 0u32) ?? 0u64) == 42u64
+        assert (doc1.as_u64(doc1.obj_get(w1, "rtt_baseline_us") ?? 0u32) ?? 0u64) == 42500u64
+
+        broker_peer_path_report(h, worker_id, .Direct, 18000u64)
+        broker_peer_path_report(h, worker_id, .Direct, 0u64)
+        let snap2 = broker_status_snapshot_json(h, 3000u64, now_s)
+        let doc2 = json_parse_strict(std.bytes.of_str(snap2), 64u64, true)?
+        let ws2 = doc2.obj_get(doc2.root(), "workers") ?? 0u32
+        let w2 = doc2.arr_at(ws2, 1u64) ?? 0u32
+        assert (doc2.as_str(doc2.obj_get(w2, "path") ?? 0u32) ?? "") == "direct"
+        assert (doc2.as_u64(doc2.obj_get(w2, "rtt_us") ?? 0u32) ?? 0u64) == 18000u64
+        assert (doc2.as_u64(doc2.obj_get(w2, "rtt_baseline_us") ?? 0u32) ?? 0u64) == 18000u64
     }
 }
