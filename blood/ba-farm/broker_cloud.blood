@@ -1,0 +1,698 @@
+namespace ba_farm
+
+// In-memory cloud render membership for the Home broker.
+//
+// A cloud invitation buys only a connection and a probe, never a scene. Only a
+// local, one-shot permit can place bound cloud workers on a run. Every window
+// carries both a wall-clock (unix seconds) and a monotonic (millisecond) age so
+// a clock step in either direction cannot extend a grant or a permit.
+
+pub struct BCloudWindow {
+    pub issued_unix: u64,
+    pub start_ms: u64,
+    pub lifetime_s: u64,
+}
+
+pub struct BCloudGrant {
+    pub id: Id16,
+    pub name: str,
+    pub document: Id16,
+    pub window: BCloudWindow,
+    pub binding_kind: u8,
+    pub peer: Option<Hash32>,
+    pub reject_reason: str,
+    pub registered: bool,
+}
+
+pub struct BCloudMembers {
+    pub document: Id16,
+    pub peers: Vec<(Hash32, Id16)>,
+}
+
+pub struct BCloudPermit {
+    pub id: Id16,
+    pub name: str = "",
+    pub document: Id16,
+    pub scope: Hash32,
+    pub members: BCloudMembers,
+    pub skip_home: bool,
+    pub expires_ms: u64,
+}
+
+pub struct BCloudPool {
+    pub grants: Vec<BCloudGrant>,
+    pub permits: Vec<BCloudPermit>,
+}
+
+pub struct BCloudRefusal {
+    pub reason: str,
+    pub detail: str,
+    pub hint: str,
+}
+
+pub const bcloud_PERMIT_SECONDS: u64 = 120u64
+
+// Binding kinds shared with home.blood, cloud_broker.blood and watch.blood:
+// 0 = pending invitation, 1 = rejected invitation, 2 = paired worker grant.
+priv const bcloud_BIND_PENDING: u8 = 0u8
+priv const bcloud_BIND_REJECTED: u8 = 1u8
+priv const bcloud_BIND_PAIRED: u8 = 2u8
+priv const bcloud_INVITE_TTL_SECS: u64 = 300u64
+priv const bcloud_MAX_PERMITS: u64 = 16u64
+priv const bcloud_MAX_PEERS: u64 = 32u64
+priv const bcloud_MAX_WINDOW_SECS: u64 = 315360000u64
+
+priv fn bcloud_now_unix() -> u64 needs { std.sys.Clock } {
+    let raw = fos_wall_secs()
+    if raw > 0i64 { raw.to_u64() } else { 0u64 }
+}
+
+pub fn bcloud_identifier(s: str) -> Option<Id16> needs {} {
+    if s.len() != 32u64 { return .None }
+    let raw = try { hex_decode_strict_lower(s)? } catch { _ => return .None }
+    if raw.len() != 16u64 { return .None }
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = raw[i]
+        i = i + 1u64
+    }
+    .Some(Id16 { raw: out })
+}
+
+pub fn bcloud_window_new(issued_unix: u64, lifetime_s: u64, now_ms: u64)
+  -> BCloudWindow needs { std.sys.Clock } {
+    let _ = std.sys.Clock.now()
+    BCloudWindow { issued_unix: issued_unix, start_ms: now_ms, lifetime_s: lifetime_s }
+}
+
+pub fn bcloud_window_live(w: BCloudWindow, limit_s: u64, now_unix: u64,
+  now_ms: u64) -> bool needs {} {
+    let seconds: u64 = if limit_s == 0u64 && w.lifetime_s == 0u64 {
+        return true
+    } else if limit_s == 0u64 {
+        w.lifetime_s
+    } else if w.lifetime_s == 0u64 {
+        limit_s
+    } else if limit_s < w.lifetime_s {
+        limit_s
+    } else {
+        w.lifetime_s
+    }
+    if now_unix < w.issued_unix { return false }
+    if now_ms < w.start_ms { return false }
+    if now_unix - w.issued_unix >= seconds { return false }
+    if seconds > std.u64.MAX / 1000u64 { return true }
+    if now_ms - w.start_ms >= seconds * 1000u64 { return false }
+    true
+}
+
+pub fn bcloud_pool_new() -> BCloudPool needs {} {
+    BCloudPool {
+        grants: Vec.new<BCloudGrant>(),
+        permits: Vec.new<BCloudPermit>(),
+    }
+}
+
+pub fn bcloud_pool_register_invite(mut p: BCloudPool, id: Id16, name: str,
+  document: Id16, issued_unix: u64, lifetime_s: u64, now_ms: u64)
+  -> BCloudGrant needs { std.sys.Clock } {
+    let g = BCloudGrant {
+        id: id,
+        name: name.clone(),
+        document: document,
+        window: bcloud_window_new(issued_unix, lifetime_s, now_ms),
+        binding_kind: bcloud_BIND_PENDING,
+        peer: .None,
+        reject_reason: "",
+        registered: false,
+    }
+    let i: u64 = 0u64
+    while i < p.grants.len() {
+        if id16_eq(p.grants[i].id, id) {
+            p.grants[i] = g.clone()
+            return g
+        }
+        i = i + 1u64
+    }
+    p.grants.push(g.clone())
+    g
+}
+
+priv fn bcloud_grant_live(g: BCloudGrant, now_ms: u64) -> bool needs { std.sys.Clock } {
+    let now_unix = bcloud_now_unix()
+    if g.binding_kind == bcloud_BIND_REJECTED {
+        return false
+    }
+    if g.binding_kind == bcloud_BIND_PAIRED {
+        return bcloud_window_live(g.window, 0u64, now_unix, now_ms)
+    }
+    bcloud_window_live(g.window, bcloud_INVITE_TTL_SECS, now_unix, now_ms)
+}
+
+pub fn bcloud_pool_bind(mut p: BCloudPool, id: Id16, peer: Hash32,
+  now_ms: u64) -> bool needs { std.sys.Clock } {
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < p.grants.len() {
+        if id16_eq(p.grants[i].id, id) {
+            found = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    let Some(idx) = found else { return false }
+    let g = p.grants[idx].clone()
+    if g.binding_kind != bcloud_BIND_PENDING { return false }
+    if g.peer is .Some(_) { return false }
+    if !bcloud_grant_live(g, now_ms) { return false }
+    // A peer may hold only one live cloud grant at a time.
+    let j: u64 = 0u64
+    while j < p.grants.len() {
+        if j != idx && p.grants[j].binding_kind == bcloud_BIND_PAIRED {
+            match p.grants[j].peer {
+                .Some(other) => if hash32_eq(other, peer) { return false },
+                .None => {},
+            }
+        }
+        j = j + 1u64
+    }
+    p.grants[idx].binding_kind = bcloud_BIND_PAIRED
+    p.grants[idx].peer = .Some(peer)
+    p.grants[idx].reject_reason = ""
+    true
+}
+
+pub fn bcloud_pool_peek(p: BCloudPool, id: Id16, now_ms: u64)
+  -> Option<BCloudGrant> needs { std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < p.grants.len() {
+        let g = p.grants[i].clone()
+        if id16_eq(g.id, id) {
+            if bcloud_grant_live(g, now_ms) {
+                return .Some(g)
+            }
+            return .None
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn bcloud_pool_peek_pending(p: BCloudPool, id: Id16, now_ms: u64)
+  -> Option<BCloudGrant> needs { std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < p.grants.len() {
+        let g = p.grants[i].clone()
+        if id16_eq(g.id, id) {
+            if g.binding_kind == bcloud_BIND_PENDING && bcloud_grant_live(g, now_ms) {
+                return .Some(g)
+            }
+            return .None
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn bcloud_peek_invite(p: BCloudPool, id: Id16, now_ms: u64)
+  -> Option<BCloudGrant> needs { std.sys.Clock } {
+    bcloud_pool_peek(p, id, now_ms)
+}
+
+pub fn bcloud_peek_invite_pending(p: BCloudPool, id: Id16, now_ms: u64)
+  -> Option<BCloudGrant> needs { std.sys.Clock } {
+    bcloud_pool_peek_pending(p, id, now_ms)
+}
+
+pub fn bcloud_pool_bind_precheck(p: BCloudPool, id: Id16, peer: Hash32,
+  now_ms: u64) -> bool needs { std.sys.Clock } {
+    let idx_opt: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < p.grants.len() {
+        if id16_eq(p.grants[i].id, id) { idx_opt = .Some(i); break }
+        i = i + 1u64
+    }
+    let Some(idx) = idx_opt else { return false }
+    let g = p.grants[idx].clone()
+    if g.binding_kind != bcloud_BIND_PENDING { return false }
+    if g.peer is .Some(_) { return false }
+    if !bcloud_grant_live(g, now_ms) { return false }
+    let j: u64 = 0u64
+    while j < p.grants.len() {
+        if j != idx && p.grants[j].binding_kind == bcloud_BIND_PAIRED {
+            match p.grants[j].peer {
+                .Some(other) => if hash32_eq(other, peer) { return false },
+                .None => {},
+            }
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+pub fn bcloud_pool_reject(mut p: BCloudPool, id: Id16, reason: str,
+  now_ms: u64) -> () needs { std.sys.Clock } {
+    let _ = now_ms
+    let i: u64 = 0u64
+    while i < p.grants.len() {
+        if id16_eq(p.grants[i].id, id) {
+            let old_peer = p.grants[i].peer
+            p.grants[i].binding_kind = bcloud_BIND_REJECTED
+            p.grants[i].peer = .None
+            p.grants[i].reject_reason = reason.clone()
+            // Drop every permit that still names this rejected worker/grant.
+            let kept = Vec.new<BCloudPermit>()
+            let k: u64 = 0u64
+            while k < p.permits.len() {
+                let perm = p.permits[k].clone()
+                let drop_it = false
+                let m: u64 = 0u64
+                while m < perm.members.peers.len() {
+                    let pair = perm.members.peers[m]
+                    if id16_eq(pair.1, id) { drop_it = true }
+                    if old_peer is .Some(op) && hash32_eq(pair.0, op) && id16_eq(pair.1, id) {
+                        drop_it = true
+                    }
+                    m = m + 1u64
+                }
+                if !drop_it { kept.push(perm) }
+                k = k + 1u64
+            }
+            p.permits = kept
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn bcloud_permit_key(id: Id16) -> Hash32 needs {} {
+    let raw: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        raw[i] = id.raw[i]
+        raw[i + 16u64] = id.raw[i]
+        i = i + 1u64
+    }
+    Hash32 { raw: raw }
+}
+
+priv fn bcloud_permit_matches(perm_id: Id16, query: Hash32) -> bool {
+    let any = false
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if query.raw[i] != 0u8 { any = true }
+        i = i + 1u64
+    }
+    if !any { return false }
+    let head_ok = true
+    let tail_ok = true
+    let j: u64 = 0u64
+    while j < 16u64 {
+        if perm_id.raw[j] != query.raw[j] { head_ok = false }
+        if perm_id.raw[j] != query.raw[j + 16u64] { tail_ok = false }
+        j = j + 1u64
+    }
+    head_ok || tail_ok
+}
+
+priv fn bcloud_permit_live(p: BCloudPermit, now_ms: u64) -> bool {
+    p.expires_ms == 0u64 || now_ms < p.expires_ms
+}
+
+priv fn bcloud_members_bound(p: BCloudPool, m: BCloudMembers, now_ms: u64) -> bool
+  needs { std.sys.Clock } {
+    if m.peers.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < m.peers.len() {
+        let pair = m.peers[i]
+        let ok = false
+        let j: u64 = 0u64
+        while j < p.grants.len() {
+            let g = p.grants[j].clone()
+            if id16_eq(g.id, pair.1) {
+                match g.peer {
+                    .Some(gp) => if hash32_eq(gp, pair.0)
+                        && g.binding_kind == bcloud_BIND_PAIRED
+                        && bcloud_grant_live(g, now_ms)
+                    {
+                        ok = true
+                    },
+                    .None => {},
+                }
+                break
+            }
+            j = j + 1u64
+        }
+        if !ok { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn bcloud_pool_redeem(mut p: BCloudPool, permit_id: Hash32, scope: Hash32,
+  document_ok: bool, now_ms: u64) -> bool needs { std.sys.Clock } {
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < p.permits.len() {
+        let perm = p.permits[i].clone()
+        if bcloud_permit_matches(perm.id, permit_id) && bcloud_permit_live(perm, now_ms) {
+            found = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    let Some(idx) = found else { return false }
+    let perm = p.permits[idx].clone()
+    // Single use: consume the permit before validating the rest of the operation.
+    let _ = p.permits.try_remove(idx)
+    if !document_ok { return false }
+    if !hash32_eq(perm.scope, scope) { return false }
+    if !bcloud_members_bound(p, perm.members, now_ms) { return false }
+    true
+}
+
+pub fn bcloud_pool_redeem_id(mut p: BCloudPool, id: Id16, scope: Hash32,
+  document_ok: bool, now_ms: u64) -> bool needs { std.sys.Clock } {
+    bcloud_pool_redeem(mut p, bcloud_permit_key(id), scope, document_ok, now_ms)
+}
+
+pub fn bcloud_pool_permit(mut p: BCloudPool, document: Id16,
+  members: BCloudMembers, skip_home: bool, ttl_s: u64, scope: Hash32, now_ms: u64)
+  -> Option<BCloudPermit> needs { std.sys.Clock, std.sys.Random } {
+    if members.peers.len() == 0u64 || members.peers.len() > bcloud_MAX_PEERS { return .None }
+    if p.permits.len() >= bcloud_MAX_PERMITS { return .None }
+    let i: u64 = 0u64
+    while i < members.peers.len() {
+        let pair = members.peers[i]
+        let dup = false
+        let j: u64 = 0u64
+        while j < i {
+            if hash32_eq(members.peers[j].0, pair.0) { dup = true }
+            j = j + 1u64
+        }
+        if dup { return .None }
+        let bound = false
+        let g_i: u64 = 0u64
+        while g_i < p.grants.len() {
+            let g = p.grants[g_i].clone()
+            if id16_eq(g.id, pair.1) {
+                match g.peer {
+                    .Some(gp) => if hash32_eq(gp, pair.0)
+                        && g.binding_kind == bcloud_BIND_PAIRED
+                        && id16_eq(g.document, document)
+                        && bcloud_grant_live(g, now_ms)
+                    {
+                        bound = true
+                    },
+                    .None => {},
+                }
+                break
+            }
+            g_i = g_i + 1u64
+        }
+        if !bound { return .None }
+        i = i + 1u64
+    }
+    let name = ""
+    let n_i: u64 = 0u64
+    while n_i < p.grants.len() {
+        if id16_eq(p.grants[n_i].id, members.peers[0u64].1) {
+            name = p.grants[n_i].name.clone()
+            break
+        }
+        n_i = n_i + 1u64
+    }
+    let raw = try { rand_id16()? } catch { _ => return .None }
+    let id = Id16 { raw: raw }
+    let k: u64 = 0u64
+    while k < p.permits.len() {
+        if id16_eq(p.permits[k].id, id) { return .None }
+        k = k + 1u64
+    }
+    let ttl = if ttl_s == 0u64 { bcloud_PERMIT_SECONDS } else { ttl_s }
+    let expires_ms = if ttl == 0u64 { 0u64 } else { now_ms.saturating_add(ttl.saturating_mul(1000u64)) }
+    let perm = BCloudPermit {
+        id: id,
+        name: name.clone(),
+        document: document,
+        scope: scope,
+        members: members.clone(),
+        skip_home: skip_home,
+        expires_ms: expires_ms,
+    }
+    p.permits.push(perm.clone())
+    .Some(perm)
+}
+
+pub fn bcloud_pool_expire(mut p: BCloudPool, now_ms: u64, now_unix: u64) -> ()
+  needs { std.sys.Clock } {
+    let kept_permits = Vec.new<BCloudPermit>()
+    let i: u64 = 0u64
+    while i < p.permits.len() {
+        let perm = p.permits[i].clone()
+        if perm.expires_ms == 0u64 || now_ms < perm.expires_ms {
+            kept_permits.push(perm)
+        }
+        i = i + 1u64
+    }
+    p.permits = kept_permits
+    let kept_grants = Vec.new<BCloudGrant>()
+    let j: u64 = 0u64
+    while j < p.grants.len() {
+        let g = p.grants[j].clone()
+        let keep = if g.binding_kind == bcloud_BIND_REJECTED {
+            bcloud_window_live(g.window, bcloud_INVITE_TTL_SECS, now_unix, now_ms)
+        } else if g.binding_kind == bcloud_BIND_PAIRED {
+            bcloud_window_live(g.window, 0u64, now_unix, now_ms)
+        } else {
+            bcloud_window_live(g.window, bcloud_INVITE_TTL_SECS, now_unix, now_ms)
+        }
+        if keep { kept_grants.push(g) }
+        j = j + 1u64
+    }
+    p.grants = kept_grants
+}
+
+pub fn bcloud_pool_live_permit(p: BCloudPool, id: Hash32, now_ms: u64)
+  -> Option<BCloudPermit> needs { std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < p.permits.len() {
+        let perm = p.permits[i].clone()
+        if bcloud_permit_matches(perm.id, id) && bcloud_permit_live(perm, now_ms) {
+            return .Some(perm)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn bcloud_members_contains(m: BCloudMembers, peer: Hash32, invite: Id16)
+  -> bool needs {} {
+    let i: u64 = 0u64
+    while i < m.peers.len() {
+        let pair = m.peers[i]
+        if hash32_eq(pair.0, peer) && id16_eq(pair.1, invite) { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn bcloud_members_effective_device(m: BCloudMembers, requested: Device,
+  skip_home: bool, first_peer_device: Device) -> Device needs {} {
+    if skip_home && requested == .Cpu && m.peers.len() > 0u64 && first_peer_device != .Cpu {
+        return first_peer_device
+    }
+    requested
+}
+
+pub fn bcloud_pool_active(p: BCloudPool, now_ms: u64) -> bool needs { std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < p.grants.len() {
+        let g = p.grants[i].clone()
+        if g.binding_kind != bcloud_BIND_REJECTED && bcloud_grant_live(g, now_ms) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn bcloud_refusal_of(reason: str, detail: str, hint: str) -> BCloudRefusal {
+    BCloudRefusal { reason: reason.clone(), detail: detail.clone(), hint: hint.clone() }
+}
+
+priv fn bcloud_count_live_bound(p: BCloudPool, now_ms: u64) -> u64
+  needs { std.sys.Clock } {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < p.grants.len() {
+        let g = p.grants[i].clone()
+        if g.binding_kind == bcloud_BIND_PAIRED && g.peer is .Some(_) && bcloud_grant_live(g, now_ms) {
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+pub fn bcloud_pool_refusal(p: BCloudPool, spec: RunSpec, skip_home: bool,
+  now_ms: u64) -> Option<BCloudRefusal> needs { std.sys.Clock } {
+    if spec.recipe.product != .Sequence {
+        return .Some(bcloud_refusal_of("invalid_operation",
+            "cloud permits only support sequence/still farm runs", ""))
+    }
+    if !skip_home && spec.calibration == .Off {
+        return .Some(bcloud_refusal_of("invalid_calibration",
+            "hybrid cloud renders require farm calibration",
+            "Pass --cloud-only to disable calibration, or use default/strict."))
+    }
+    if spec.worker is .Some(_) {
+        return .Some(bcloud_refusal_of("invalid_operation",
+            "cloud renders cannot be pinned to a single --worker",
+            "Omit --worker for cloud renders."))
+    }
+    // Choose the first live permit, preferring one matching skip_home.
+    let chosen: Option<BCloudPermit> = .None
+    let any_permit = false
+    let i: u64 = 0u64
+    while i < p.permits.len() {
+        let perm = p.permits[i].clone()
+        any_permit = true
+        if bcloud_permit_live(perm, now_ms) {
+            if perm.skip_home == skip_home {
+                chosen = .Some(perm)
+                break
+            }
+            if chosen is .None { chosen = .Some(perm) }
+        }
+        i = i + 1u64
+    }
+    let Some(perm) = chosen else {
+        if any_permit {
+            return .Some(bcloud_refusal_of("invalid_permit",
+                "cloud permit expired before the render started",
+                "Retry the cloud render to obtain a fresh permit."))
+        }
+        return .Some(bcloud_refusal_of("invalid_permit",
+            "cloud permit is missing, expired, or already consumed",
+            "Retry the cloud render to obtain a fresh permit."))
+    }
+    if perm.skip_home && spec.calibration == .Strict && perm.members.peers.len() < 2u64 {
+        return .Some(bcloud_refusal_of("invalid_calibration",
+            "strict calibration with --cloud-only requires at least 2 cloud workers for cross-checking",
+            "Pass --count 2 (or more) or use default/off farm calibration."))
+    }
+    if perm.members.peers.len() == 0u64 {
+        return .Some(bcloud_refusal_of("worker_unavailable",
+            "no compatible cloud worker accepted the run",
+            "Check `ba status` and retry the cloud-only render."))
+    }
+    let m: u64 = 0u64
+    while m < perm.members.peers.len() {
+        let pair = perm.members.peers[m]
+        let bound = false
+        let j: u64 = 0u64
+        while j < p.grants.len() {
+            let g = p.grants[j].clone()
+            if id16_eq(g.id, pair.1) {
+                match g.peer {
+                    .Some(gp) => if hash32_eq(gp, pair.0)
+                        && g.binding_kind == bcloud_BIND_PAIRED
+                        && bcloud_grant_live(g, now_ms)
+                    {
+                        bound = true
+                    },
+                    .None => {},
+                }
+                break
+            }
+            j = j + 1u64
+        }
+        if !bound {
+            return .Some(bcloud_refusal_of("worker_unavailable",
+                "no compatible cloud worker (cloud worker grant is expired or revoked)",
+                "Re-provision or re-invite the cloud worker and retry."))
+        }
+        m = m + 1u64
+    }
+    let _ = bcloud_count_live_bound(p, now_ms)
+    let _ = bcloud_MAX_WINDOW_SECS
+    .None
+}
+
+pub fn bcloud_pool_report_health(mut p: BCloudPool, invite: Id16, status: HealthStatus,
+  now_ms: u64) -> bool needs { std.sys.Clock } {
+    if status.is_dead() {
+        return bcloud_pool_revoke(mut p, invite, now_ms)
+    }
+    false
+}
+
+pub fn bcloud_pool_revoke(mut p: BCloudPool, invite: Id16, now_ms: u64) -> bool needs { std.sys.Clock } {
+    let _ = now_ms
+    let idx: u64 = 0u64
+    let found: Option<u64> = .None
+    while idx < p.grants.len() {
+        if id16_eq(p.grants[idx].id, invite) { found = .Some(idx); break }
+        idx = idx + 1u64
+    }
+    let Some(gi) = found else { return false }
+    let g = p.grants[gi].clone()
+    let _ = p.grants.try_remove(gi)
+    let kept = Vec.new<BCloudPermit>()
+    let k: u64 = 0u64
+    while k < p.permits.len() {
+        let perm = p.permits[k].clone()
+        let drop_it = false
+        let m: u64 = 0u64
+        while m < perm.members.peers.len() {
+            let pair = perm.members.peers[m]
+            if id16_eq(pair.1, invite) { drop_it = true }
+            match g.peer {
+                .Some(gp) => if hash32_eq(pair.0, gp) && id16_eq(pair.1, invite) { drop_it = true },
+                .None => {},
+            }
+            m = m + 1u64
+        }
+        if !drop_it { kept.push(perm) }
+        k = k + 1u64
+    }
+    p.permits = kept
+    true
+}
+
+pub fn bcloud_pool_revoke_peer(mut p: BCloudPool, peer: Hash32, now_ms: u64) -> bool
+  needs { std.sys.Clock } {
+    let kept = Vec.new<BCloudGrant>()
+    let removed = false
+    let i: u64 = 0u64
+    while i < p.grants.len() {
+        let g = p.grants[i].clone()
+        let drop_it = false
+        match g.peer {
+            .Some(gp) => if hash32_eq(gp, peer) { drop_it = true },
+            .None => {},
+        }
+        if drop_it { removed = true } else { kept.push(g) }
+        i = i + 1u64
+    }
+    if !removed { return false }
+    p.grants = kept
+    let kept_permits = Vec.new<BCloudPermit>()
+    let k: u64 = 0u64
+    while k < p.permits.len() {
+        let perm = p.permits[k].clone()
+        let drop_p = false
+        let m: u64 = 0u64
+        while m < perm.members.peers.len() {
+            if hash32_eq(perm.members.peers[m].0, peer) { drop_p = true }
+            m = m + 1u64
+        }
+        if !drop_p { kept_permits.push(perm) }
+        k = k + 1u64
+    }
+    p.permits = kept_permits
+    let _ = now_ms
+    true
+}

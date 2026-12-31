@@ -1,0 +1,2323 @@
+namespace ba_farm
+
+// Declarative provider adapter: route templates, JSON Pointer body mapping,
+// strict RFC 6901 extraction, response identity validation and refusal classification.
+// Matches crates/ba-cli/src/cloud/adapter.rs semantics without evaluating provider data.
+
+pub const adp_BAD_PATH: str = "invalid provider route or missing route parameter"
+pub const adp_BAD_DATA: str = "invalid provider response"
+pub const adp_BAD_PAGE: str = "incomplete or ambiguous provider collection"
+pub const adp_BAD_PRICE: str = "invalid provider rate"
+pub const adp_BAD_OWNER: str = "provider resource identity mismatch"
+pub const adp_BAD_BODY: str = "invalid provider create template"
+pub const adp_MAX_ROWS: u64 = 1000u64
+pub const adp_MAX_REFUSAL_DETAIL_CHARS: u64 = 240u64
+
+pub enum AdpKind { Runpod, Shadeform, HuggingFace, Custom }
+
+pub struct AdpProvider {
+    pub kind: AdpKind,
+    pub origin: str,
+    pub image: str,
+    pub r#namespace: str,
+    pub api_key_env: str,
+}
+
+pub struct AdpRequest {
+    pub method: str,
+    pub url: str,
+    pub headers: Vec<HttpHeader>,
+    pub body: Vec<u8>,
+    pub timeout_ms: u64,
+}
+
+pub struct AdpInstance {
+    pub id: str,
+    pub state: str,
+    pub hourly_micro: u64,
+    pub host: str,
+    pub port: u16,
+}
+
+@derive(Copy, Eq) pub enum AdpAuth { Bearer, XApiKey }
+@derive(Copy, Eq) pub enum AdpUnit { UsdPerHour, CentsPerHour, MicroUsdPerMinute, MicroUsdPerHour }
+@derive(Copy, Eq) pub enum AdpPage { Complete, Cursor, Total }
+
+pub enum AdpPrivateEnv {
+    Map(str),
+    List(str),
+}
+
+pub enum AdpExpiry {
+    Rfc3339(str),
+    Unix(str),
+    SingleAttempt { attempts: str, schedule_s: str, runtime_s: str },
+}
+
+pub enum AdpBudget {
+    Usd(str),
+    MicroUsd(str),
+}
+
+pub enum AdpConstVal {
+    Other,
+    Bool(bool),
+    Uint(u64),
+    Int(i64),
+    Float(f64),
+    Str(str),
+    EmptyArr,
+}
+
+pub struct AdpAvailability {
+    pub rows: str,
+    pub r#region: str,
+    pub price_usd: Option<str> = .None,
+    pub require: Vec<(str, AdpConstVal)> = Vec.new<(str, AdpConstVal)>(),
+}
+
+pub struct AdpQuote {
+    pub path: str,
+    pub rows: Option<str> = .None,
+    pub gpu: str,
+    pub vram: str,
+    pub cloud: Option<str> = .None,
+    pub fixed_cloud: Option<str> = .None,
+    pub availability: Option<AdpAvailability> = .None,
+    pub require: Vec<(str, AdpConstVal)> = Vec.new<(str, AdpConstVal)>(),
+    pub price: str,
+    pub unit: AdpUnit,
+}
+
+pub struct AdpEcho {
+    pub gpu: str,
+    pub cloud: Option<str> = .None,
+    pub price_usd: Option<str> = .None,
+    pub require: Vec<(str, AdpConstVal)> = Vec.new<(str, AdpConstVal)>(),
+}
+
+pub struct AdpBody {
+    pub tag: str,
+    pub image: str,
+    pub gpu: str,
+    pub cloud: Option<str> = .None,
+    pub r#region: Option<str> = .None,
+    pub data_centers: Option<str> = .None,
+    pub disk_gb: Option<str> = .None,
+    pub volume_id: Option<str> = .None,
+    pub volume_mount: Option<str> = .None,
+    pub volume_constants: Vec<(str, AdpConstVal)> = Vec.new<(str, AdpConstVal)>(),
+    pub private_env: AdpPrivateEnv,
+    pub expiry: AdpExpiry,
+    pub budget: Option<AdpBudget> = .None,
+    pub constants: Vec<(str, AdpConstVal)> = Vec.new<(str, AdpConstVal)>(),
+}
+
+pub struct AdpCreate {
+    pub path: str,
+    pub body: AdpBody,
+    pub echo: Option<AdpEcho> = .None,
+}
+
+pub struct AdpList {
+    pub path: str,
+    pub rows: str,
+    pub page: AdpPage,
+}
+
+pub struct AdpTerminate {
+    pub method: str,
+    pub path: str,
+}
+
+pub struct AdpResource {
+    pub id: str,
+    pub tag: str,
+    pub state: str,
+    pub r#namespace: Option<str> = .None,
+    pub require: Vec<(str, AdpConstVal)> = Vec.new<(str, AdpConstVal)>(),
+    pub terminal: Vec<str>,
+    pub unhealthy: Vec<str> = Vec.new<str>(),
+}
+
+pub struct AdpAdapter {
+    pub origin: str,
+    pub auth: AdpAuth,
+    pub quote: AdpQuote,
+    pub create: AdpCreate,
+    pub list: AdpList,
+    pub status: str,
+    pub terminate: AdpTerminate,
+    pub resource: AdpResource,
+}
+
+pub struct AdpPreset {
+    pub gpu: str,
+    pub vram_gb: u32,
+    pub disk_gb: u32,
+    pub max_usd_per_hour_micro: u64,
+    pub name: str = "",
+    pub r#region: str = "",
+    pub cloud: str = "",
+    pub volume_id: str = "",
+    pub volume_mount: str = "",
+}
+
+pub struct AdpLaunch {
+    pub r#namespace: str,
+    pub tag: str,
+    pub image: str,
+    pub token: str,
+    pub preset: AdpPreset,
+    pub data_centers: Vec<str>,
+    pub expires_at: u64,
+    pub lifetime_s: u64,
+    pub budget_micro: u64,
+}
+
+pub enum AdpCreation {
+    Accepted { id: str, observed_live: bool, rate_micro: Option<u64> },
+    Refused { code: u16, detail: Option<str> },
+}
+
+@derive(Copy, Eq) pub enum AdpPresence { Live, Terminal, Missing }
+@derive(Copy, Eq) pub enum AdpHealth { Healthy, Unhealthy, Terminated, Unknown }
+@derive(Copy, Eq) pub enum AdpRefusalClass { Capacity, Auth, Billing, Permanent, Transient, Ambiguous }
+
+priv fn adp_bad_json_err() -> FarmError {
+    farm_err_at(.Invalid, "invalid provider JSON", "provider adapter JSON", "Fix the provider configuration to match the adapter schema.")
+}
+
+priv fn adp_bad_path_err() -> FarmError { farm_err(.Invalid, adp_BAD_PATH) }
+priv fn adp_bad_data_err() -> FarmError { farm_err(.Protocol, adp_BAD_DATA) }
+priv fn adp_bad_page_err() -> FarmError { farm_err(.Protocol, adp_BAD_PAGE) }
+priv fn adp_bad_price_err() -> FarmError { farm_err(.Invalid, adp_BAD_PRICE) }
+priv fn adp_bad_owner_err() -> FarmError { farm_err(.Protocol, adp_BAD_OWNER) }
+priv fn adp_bad_body_err() -> FarmError { farm_err(.Invalid, adp_BAD_BODY) }
+
+pub fn adp_kind_code(k: AdpKind) -> u8 needs {} {
+    match k {
+        .Runpod => 0u8,
+        .Shadeform => 1u8,
+        .HuggingFace => 2u8,
+        .Custom => 3u8,
+    }
+}
+
+pub fn adp_kind_from_name(name: str) -> Option<AdpKind> needs {} {
+    match name {
+        "runpod" => .Some(.Runpod),
+        "shadeform" => .Some(.Shadeform),
+        "huggingface" => .Some(.HuggingFace),
+        "custom" => .Some(.Custom),
+        _ => .None,
+    }
+}
+
+pub fn adp_builtin_names() -> Vec<str> needs {} {
+    let out = Vec.new<str>()
+    out.push("runpod")
+    out.push("shadeform")
+    out.push("huggingface")
+    out
+}
+
+pub fn adp_identifier(s: str) -> bool needs {} {
+    if s.len() < 1u64 || s.len() > 128u64 { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn adp_pointer_ok(s: str) -> bool needs {} {
+    if s.len() < 1u64 || s.len() > 256u64 || s.byte(0u64) != '/' { return false }
+    let start: u64 = 1u64
+    let n = s.len()
+    while true {
+        let end = start
+        while end < n && s.byte(end) != '/' { end = end + 1u64 }
+        let seg = s[start..end].clone()
+        if !adp_identifier(seg) { return false }
+        if end >= n { break }
+        start = end + 1u64
+    }
+    true
+}
+
+priv fn adp_contains(s: str, needle: str) -> bool {
+    std.text.contains(s, needle)
+}
+
+pub fn adp_micro(s: str) -> u64 fails { FarmError } {
+    let whole = ""
+    let part = ""
+    let dot_at = s.len()
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == '.' { dot_at = i; break }
+        i = i + 1u64
+    }
+    if dot_at < s.len() {
+        whole = s[0u64..dot_at].clone()
+        part = s[dot_at + 1u64..s.len()].clone()
+    } else {
+        whole = s.clone()
+        part = ""
+    }
+    if whole.len() == 0u64 || whole.len() > 9u64 || part.len() > 6u64 || s.ends_with(".") {
+        fail farm_err(.Invalid, "expected decimal USD with at most six fractional digits")
+    }
+    let j: u64 = 0u64
+    while j < whole.len() {
+        let b = whole.byte(j)
+        if b < '0' || b > '9' { fail farm_err(.Invalid, "expected decimal USD with at most six fractional digits") }
+        j = j + 1u64
+    }
+    let k: u64 = 0u64
+    while k < part.len() {
+        let b = part.byte(k)
+        if b < '0' || b > '9' { fail farm_err(.Invalid, "expected decimal USD with at most six fractional digits") }
+        k = k + 1u64
+    }
+    let whole_n = parse_u64_strict(whole) ?? fail adp_bad_price_err()
+    let padded = "${part}${std.text.repeat("0", 6u64 - part.len())}"
+    let frac_n = parse_u64_strict(padded) ?? fail adp_bad_price_err()
+    let base = try { whole_n.checked_mul(1000000u64)? } catch { std.Overflow { .. } => fail adp_bad_price_err() }
+    let n = try { base.checked_add(frac_n)? } catch { std.Overflow { .. } => fail adp_bad_price_err() }
+    if n == 0u64 { fail farm_err(.Invalid, "USD amount must be positive") }
+    n
+}
+
+priv fn adp_unit_hourly(unit: AdpUnit, doc: JsonDoc, price_node: u32) -> u64 fails { FarmError } {
+    match unit {
+        .CentsPerHour => {
+            let n = doc.as_u64(price_node) ?? fail adp_bad_price_err()
+            try { n.checked_mul(10000u64)? } catch { std.Overflow { .. } => fail adp_bad_price_err() }
+        },
+        .MicroUsdPerMinute => {
+            let n = doc.as_u64(price_node) ?? fail adp_bad_price_err()
+            try { n.checked_mul(60u64)? } catch { std.Overflow { .. } => fail adp_bad_price_err() }
+        },
+        .MicroUsdPerHour => {
+            doc.as_u64(price_node) ?? fail adp_bad_price_err()
+        },
+        .UsdPerHour => {
+            let f = doc.as_f64(price_node) ?? fail adp_bad_price_err()
+            let raw = ""
+            std.text.push_f64_shortest(mut raw, f)
+            let usd = adp_expand_decimal(raw)
+            let usd_len = usd.len()
+            let whole = ""
+            let fraction = ""
+            let dot_at = usd_len
+            let i: u64 = 0u64
+            while i < usd.len() {
+                if usd.byte(i) == '.' { dot_at = i; break }
+                i = i + 1u64
+            }
+            if dot_at < usd.len() {
+                whole = usd[0u64..dot_at].clone()
+                fraction = usd[dot_at + 1u64..usd.len()].clone()
+            } else {
+                whole = usd.clone()
+                fraction = ""
+            }
+            if whole.len() > 9u64 || whole.len() == 0u64 { fail adp_bad_price_err() }
+            let j: u64 = 0u64
+            while j < whole.len() {
+                let b = whole.byte(j)
+                if b < '0' || b > '9' { fail adp_bad_price_err() }
+                j = j + 1u64
+            }
+            let take = if fraction.len() > 6u64 { 6u64 } else { fraction.len() }
+            let digits = fraction[0u64..take].clone()
+            let tail = fraction[take..fraction.len()].clone()
+            let padded = "${digits}${std.text.repeat("0", 6u64 - digits.len())}"
+            let micros = parse_u64_strict(padded) ?? fail adp_bad_price_err()
+            let whole_n = parse_u64_strict(whole) ?? fail adp_bad_price_err()
+            let base = try { whole_n.checked_mul(1000000u64)? } catch { std.Overflow { .. } => fail adp_bad_price_err() }
+            let tail_up: u64 = 0u64
+            let t: u64 = 0u64
+            while t < tail.len() {
+                if tail.byte(t) != '0' { tail_up = 1u64; break }
+                t = t + 1u64
+            }
+            let sum = try { base.checked_add(micros)? } catch { std.Overflow { .. } => fail adp_bad_price_err() }
+            let rate = try { sum.checked_add(tail_up)? } catch { std.Overflow { .. } => fail adp_bad_price_err() }
+            if rate == 0u64 { fail adp_bad_price_err() }
+            rate
+        },
+    }
+}
+
+// Expand a shortest decimal f64 rendering that uses exponent notation into plain decimal.
+priv fn adp_expand_decimal(raw: str) -> str {
+    let exp_at = raw.len()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 'e' || b == 'E' { exp_at = i; break }
+        i = i + 1u64
+    }
+    if exp_at >= raw.len() { return raw.clone() }
+    let mant = raw[0u64..exp_at].clone()
+    let exp_s = raw[exp_at + 1u64..raw.len()].clone()
+    let exp_opt = parse_i64_strict(exp_s)
+    if exp_opt is .None { return raw.clone() }
+    let exp = exp_opt ?? 0i64
+    let neg = false
+    let body = mant
+    if body.len() > 0u64 && body.byte(0u64) == '-' {
+        neg = true
+        body = body[1u64..body.len()].clone()
+    }
+    let dot_at = body.len()
+    let j: u64 = 0u64
+    while j < body.len() {
+        if body.byte(j) == '.' { dot_at = j; break }
+        j = j + 1u64
+    }
+    let digits = ""
+    if dot_at < body.len() {
+        digits = "${body[0u64..dot_at]}${body[dot_at + 1u64..body.len()]}"
+    } else {
+        digits = body.clone()
+    }
+    let new_dot = dot_at.to_i64() + exp
+    let out = ""
+    if neg { out.push("-") }
+    if new_dot <= 0i64 {
+        out.push("0.")
+        let z = -new_dot
+        let zi: i64 = 0i64
+        while zi < z { out.push("0"); zi = zi + 1i64 }
+        out.push(digits)
+    } else if new_dot >= digits.len().to_i64() {
+        out.push(digits)
+        let z = new_dot - digits.len().to_i64()
+        let zi: i64 = 0i64
+        while zi < z { out.push("0"); zi = zi + 1i64 }
+    } else {
+        let cut = new_dot.to_u64()
+        out.push(digits[0u64..cut])
+        out.push(".")
+        out.push(digits[cut..digits.len()])
+    }
+    out
+}
+
+pub fn adp_route(template: str, slots: Vec<(str, str)>) -> str fails { FarmError } {
+    if template.len() > 1024u64 { fail adp_bad_path_err() }
+    let path = template.clone()
+    let query = ""
+    let q_at = template.len()
+    let i: u64 = 0u64
+    while i < template.len() {
+        if template.byte(i) == '?' { q_at = i; break }
+        i = i + 1u64
+    }
+    if q_at < template.len() {
+        path = template[0u64..q_at].clone()
+        query = template[q_at + 1u64..template.len()].clone()
+    }
+    if path.len() == 0u64 || path.byte(0u64) != '/' { fail adp_bad_path_err() }
+    let out = ""
+    let rest = path[1u64..path.len()].clone()
+    for part in std.text.split(rest, "/") {
+        out.push("/")
+        out.push(adp_route_segment(part, slots)?)
+    }
+    if query.len() > 0u64 {
+        let keys = Vec.new<str>()
+        for part in std.text.split(query, "&") {
+            let eq_at = part.len()
+            let j: u64 = 0u64
+            while j < part.len() {
+                if part.byte(j) == '=' { eq_at = j; break }
+                j = j + 1u64
+            }
+            if eq_at >= part.len() { fail adp_bad_path_err() }
+            let key = part[0u64..eq_at].clone()
+            let val = part[eq_at + 1u64..part.len()].clone()
+            if !adp_identifier(key) || keys.contains(key) { fail adp_bad_path_err() }
+            keys.push(key.clone())
+            if keys.len() == 1u64 { out.push("?") } else { out.push("&") }
+            out.push(key)
+            out.push("=")
+            let val_eq = val.len()
+            let k: u64 = 0u64
+            while k < val.len() {
+                if val.byte(k) == '=' { val_eq = k; break }
+                k = k + 1u64
+            }
+            if val_eq < val.len() {
+                let label = val[0u64..val_eq].clone()
+                let sub = val[val_eq + 1u64..val.len()].clone()
+                if !adp_identifier(label) { fail adp_bad_path_err() }
+                out.push(label)
+                out.push("%3D")
+                out.push(adp_route_segment(sub, slots)?)
+            } else {
+                out.push(adp_route_segment(val, slots)?)
+            }
+        }
+    }
+    out
+}
+
+priv fn adp_route_segment(part: str, slots: Vec<(str, str)>) -> str fails { FarmError } {
+    let value = part.clone()
+    if part.len() > 0u64 && part.byte(0u64) == '{' {
+        let found = false
+        for pair in slots {
+            if pair.0 == part { value = pair.1.clone(); found = true; break }
+        }
+        if !found { fail adp_bad_path_err() }
+    }
+    if value.len() < 1u64 || value.len() > 128u64 || value == "." || value == ".." { fail adp_bad_path_err() }
+    let out = ""
+    let i: u64 = 0u64
+    while i < value.len() {
+        let b = value.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-' || b == ' '
+        if !ok { fail adp_bad_path_err() }
+        if b == ' ' { out.push("%20") } else { out.push_byte(b) }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn adp_valid_volume_mount(s: str) -> bool needs {} {
+    if s.len() < 2u64 || s.len() > 128u64 || s.byte(0u64) != '/' || s.ends_with("/") || adp_contains(s, "//") { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '/' || b == '-'
+        if !ok { return false }
+        i = i + 1u64
+    }
+    let segs = std.text.split(s[1u64..s.len()].clone(), "/")
+    if segs.len() == 0u64 { return false }
+    for seg in segs {
+        if seg.len() == 0u64 || seg == "." || seg == ".." { return false }
+    }
+    let first = segs[0u64].clone()
+    if first == "runpod-volume" { return true }
+    if first == "workspace" || first == "mnt" || first == "vol" || first == "volumes" || first == "cache" || first == "shared" {
+        return segs.len() >= 2u64
+    }
+    false
+}
+
+priv fn adp_array_index(seg: str) -> Option<u64> {
+    if seg.len() == 0u64 { return .None }
+    if seg.len() == 1u64 && seg.byte(0u64) == '0' { return .Some(0u64) }
+    let first = seg.byte(0u64)
+    if first < '1' || first > '9' { return .None }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < seg.len() {
+        let b = seg.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        let m = try { v.checked_mul(10u64)? } catch { std.Overflow { .. } => return .None }
+        let n = try { m.checked_add(d)? } catch { std.Overflow { .. } => return .None }
+        v = n
+        i = i + 1u64
+    }
+    .Some(v)
+}
+
+priv fn adp_seg_all_digits(seg: str) -> bool {
+    if seg.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < seg.len() {
+        let b = seg.byte(i)
+        if b < '0' || b > '9' { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn adp_forbidden_body_segment(part: str, allow_volume_container: bool) -> bool {
+    let norm = ""
+    let i: u64 = 0u64
+    while i < part.len() {
+        let b = part.byte(i)
+        if b != '_' && b != '-' {
+            if b >= 'A' && b <= 'Z' { norm.push_byte(b + 32u8) } else { norm.push_byte(b) }
+        }
+        i = i + 1u64
+    }
+    if norm == "mounts" || norm == "volumes" || norm == "volumemounts" {
+        return !allow_volume_container
+    }
+    norm == "cmd" || norm == "command" || norm == "commands" || norm == "args" || norm == "arguments"
+        || norm == "entrypoint" || norm == "exec" || norm == "hook" || norm == "hooks" || norm == "script"
+        || norm == "scriptconfiguration" || norm == "startupscript" || norm == "userdata" || norm == "cloudinit"
+        || norm == "onstart" || norm == "webhook" || norm == "webhookurl" || norm == "templateid"
+        || norm == "credentials" || norm == "apikey" || norm == "token" || norm == "bakujointoken"
+        || norm == "privatekey" || norm == "password" || norm == "authorization" || norm == "privileged"
+}
+
+priv fn adp_path_list_split(path: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = path.len()
+    let start: u64 = 1u64
+    while start <= n {
+        let end = start
+        while end < n && path.byte(end) != '/' { end = end + 1u64 }
+        out.push(path[start..end].clone())
+        if end >= n { break }
+        start = end + 1u64
+    }
+    out
+}
+
+priv fn adp_validate_pointer_containers(paths: Vec<str>) -> () fails { FarmError } {
+    let array_parents = Vec.new<str>()
+    let array_indices = Vec.new<Vec<u64>>()
+    let objects = Vec.new<str>()
+    for path in paths {
+        let parent = ""
+        for seg in adp_path_list_split(path) {
+            if adp_seg_all_digits(seg) {
+                let idx_opt = adp_array_index(seg)
+                if idx_opt is .None { fail adp_bad_body_err() }
+                let idx = idx_opt ?? fail adp_bad_body_err()
+                if parent.len() == 0u64 || objects.contains(parent.clone()) { fail adp_bad_body_err() }
+                let found = -1i64
+                let i: u64 = 0u64
+                while i < array_parents.len() {
+                    if array_parents[i] == parent { found = i.to_i64(); break }
+                    i = i + 1u64
+                }
+                if found < 0i64 {
+                    let list = Vec.new<u64>()
+                    list.push(idx)
+                    array_parents.push(parent.clone())
+                    array_indices.push(move list)
+                } else {
+                    let list = array_indices[found.to_u64()]
+                    if !list.contains(idx) { list.push(idx) }
+                }
+            } else {
+                if array_parents.contains(parent.clone()) { fail adp_bad_body_err() }
+                if !objects.contains(parent.clone()) { objects.push(parent.clone()) }
+            }
+            parent.push("/")
+            parent.push(seg)
+        }
+    }
+    let p: u64 = 0u64
+    while p < array_indices.len() {
+        let idxs = array_indices[p]
+        // insertion sort ascending
+        let i: u64 = 1u64
+        while i < idxs.len() {
+            let key = idxs[i]
+            let j: u64 = i
+            while j > 0u64 && idxs[j - 1u64] > key {
+                let prev = idxs[j - 1u64]
+                idxs[j] = prev
+                j = j - 1u64
+            }
+            idxs[j] = key
+            i = i + 1u64
+        }
+        let e: u64 = 0u64
+        while e < idxs.len() {
+            if idxs[e] != e { fail adp_bad_body_err() }
+            e = e + 1u64
+        }
+        p = p + 1u64
+    }
+}
+
+priv fn adp_is_prefix_path(prefix: str, path: str) -> bool {
+    if path.len() <= prefix.len() { return false }
+    if !path.starts_with(prefix) { return false }
+    path.byte(prefix.len()) == '/'
+}
+
+priv fn adp_private_env_path_ok(p: str) -> bool {
+    let last = p.clone()
+    let cut = p.len()
+    let i: u64 = 0u64
+    while i < p.len() {
+        if p.byte(i) == '/' { cut = i }
+        i = i + 1u64
+    }
+    if cut < p.len() { last = p[cut + 1u64..p.len()].clone() }
+    let last_ok = last == "env" || last == "envs" || last == "secrets" || last == "environment" || last == "private_env"
+    if !last_ok { return false }
+    for seg in std.text.split(p, "/") {
+        let low = std.text.ascii_lower_str(seg)
+        if low == "labels" || low == "metadata" || low == "tags" || low == "public" || low == "annotations" { return false }
+    }
+    true
+}
+
+priv fn adp_valid_checks(checks: Vec<(str, AdpConstVal)>) -> bool {
+    if checks.len() > 16u64 { return false }
+    for pair in checks {
+        let key = pair.0
+        if !adp_pointer_ok(key) { return false }
+        match pair.1 {
+            .Bool(_) => {},
+            .Uint(_) => {},
+            .Str(s) => { if !adp_identifier(s) { return false } },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn adp_valid_constant_value(v: AdpConstVal) -> bool {
+    match v {
+        .Bool(_) => true,
+        .Uint(_) => true,
+        .Str(s) => adp_identifier(s),
+        .EmptyArr => true,
+        _ => false,
+    }
+}
+
+priv fn adp_const_eq(doc: JsonDoc, node: Option<u32>, expected: AdpConstVal) -> bool {
+    if node is .None { return false }
+    let n = node ?? 0u32
+    match expected {
+        .Bool(b) => { let v = doc.as_bool(n); if v is .Some(x) { x == b } else { false } },
+        .Uint(u) => { let v = doc.as_u64(n); if v is .Some(x) { x == u } else { false } },
+        .Str(s) => { let v = doc.as_str(n); if v is .Some(x) { x == s } else { false } },
+        .EmptyArr => (doc.kind(n) is .Arr) && doc.arr_len(n) == 0u64,
+        _ => false,
+    }
+}
+
+priv fn adp_matches(doc: JsonDoc, row: u32, checks: Vec<(str, AdpConstVal)>) -> bool {
+    for pair in checks {
+        let node = doc.pointer(row, pair.0)
+        if !adp_const_eq(doc, node, pair.1) { return false }
+    }
+    true
+}
+
+priv fn adp_body_validate(body: AdpBody) -> () fails { FarmError } {
+    if (body.volume_mount is .None) && body.volume_constants.len() == 0u64 {
+        // ok
+    } else if body.volume_id is .None {
+        fail adp_bad_body_err()
+    }
+    let base_paths = Vec.new<str>()
+    base_paths.push(body.tag.clone())
+    base_paths.push(body.image.clone())
+    base_paths.push(body.gpu.clone())
+    if body.cloud is .Some(p) { base_paths.push(p.clone()) }
+    if body.r#region is .Some(p) { base_paths.push(p.clone()) }
+    if body.data_centers is .Some(p) { base_paths.push(p.clone()) }
+    if body.disk_gb is .Some(p) { base_paths.push(p.clone()) }
+    let private = ""
+    match body.private_env {
+        .Map(p) => private = p.clone(),
+        .List(p) => private = p.clone(),
+    }
+    if !adp_private_env_path_ok(private) { fail adp_bad_body_err() }
+    base_paths.push(private.clone())
+    match body.budget {
+        .Some(.Usd(p)) => base_paths.push(p.clone()),
+        .Some(.MicroUsd(p)) => base_paths.push(p.clone()),
+        .None => {},
+    }
+    match body.expiry {
+        .Rfc3339(p) => base_paths.push(p.clone()),
+        .Unix(p) => base_paths.push(p.clone()),
+        .SingleAttempt { attempts, schedule_s, runtime_s } => {
+            base_paths.push(attempts.clone())
+            base_paths.push(schedule_s.clone())
+            base_paths.push(runtime_s.clone())
+        },
+    }
+    if body.constants.len() + body.volume_constants.len() > 24u64 { fail adp_bad_body_err() }
+    for pair in body.constants {
+        if !adp_valid_constant_value(pair.1) { fail adp_bad_body_err() }
+        base_paths.push(pair.0.clone())
+    }
+    let volume_paths = Vec.new<str>()
+    if body.volume_id is .Some(p) { volume_paths.push(p.clone()) }
+    if body.volume_mount is .Some(p) { volume_paths.push(p.clone()) }
+    for pair in body.volume_constants {
+        if !adp_valid_constant_value(pair.1) { fail adp_bad_body_err() }
+        volume_paths.push(pair.0.clone())
+    }
+    let all_paths = Vec.new<(str, bool)>()
+    for p in base_paths { all_paths.push((p.clone(), false)) }
+    for p in volume_paths { all_paths.push((p.clone(), true)) }
+    let i: u64 = 0u64
+    while i < all_paths.len() {
+        let path = all_paths[i].0.clone()
+        let is_vol = all_paths[i].1
+        if !adp_pointer_ok(path) { fail adp_bad_body_err() }
+        if std.text.split(path, "/").len() > 9u64 { fail adp_bad_body_err() }
+        for part in std.text.split(path, "/") {
+            if adp_forbidden_body_segment(part, is_vol) { fail adp_bad_body_err() }
+        }
+        let j: u64 = 0u64
+        while j < i {
+            let other = all_paths[j].0.clone()
+            if path == other || adp_is_prefix_path(other, path) || adp_is_prefix_path(path, other) { fail adp_bad_body_err() }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    adp_validate_pointer_containers(base_paths.clone())?
+    let optional_expiry = Vec.new<str>()
+    match body.expiry {
+        .Rfc3339(p) => optional_expiry.push(p.clone()),
+        .Unix(p) => optional_expiry.push(p.clone()),
+        .SingleAttempt { schedule_s, runtime_s, .. } => {
+            optional_expiry.push(schedule_s.clone())
+            optional_expiry.push(runtime_s.clone())
+        },
+    }
+    let without_expiry = Vec.new<str>()
+    for p in base_paths {
+        if !optional_expiry.contains(p.clone()) { without_expiry.push(p.clone()) }
+    }
+    adp_validate_pointer_containers(without_expiry)?
+    if body.data_centers is .Some(dc) {
+        let without_dc = Vec.new<str>()
+        for p in base_paths {
+            if p != dc { without_dc.push(p.clone()) }
+        }
+        adp_validate_pointer_containers(without_dc)?
+    }
+    if volume_paths.len() > 0u64 {
+        let combined = Vec.new<str>()
+        for p in base_paths { combined.push(p.clone()) }
+        for p in volume_paths { combined.push(p.clone()) }
+        adp_validate_pointer_containers(combined)?
+    }
+}
+
+pub fn adp_validate_origin(origin: str) -> () fails { FarmError } {
+    let invalid = false
+    if !origin.starts_with("https://") { fail farm_err(.Invalid, "expected a public HTTPS provider origin on port 443") }
+    let authority = origin[8u64..origin.len()].clone()
+    let host = authority.clone()
+    if authority.ends_with(":443") { host = authority[0u64..authority.len() - 4u64].clone() }
+    if host.len() > 253u64 { invalid = true }
+    if !invalid {
+        for label in std.text.split(host, ".") {
+            if label.len() < 1u64 || label.len() > 63u64 || label.starts_with("-") || label.ends_with("-") { invalid = true; break }
+            let i: u64 = 0u64
+            while i < label.len() {
+                let b = label.byte(i)
+                let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+                if !ok { invalid = true; break }
+                i = i + 1u64
+            }
+            if invalid { break }
+        }
+    }
+    if !invalid && !adp_contains(host, ".") { invalid = true }
+    if !invalid {
+        let tld = ""
+        let cut = host.len()
+        let i: u64 = 0u64
+        while i < host.len() {
+            if host.byte(i) == '.' { cut = i }
+            i = i + 1u64
+        }
+        if cut < host.len() { tld = std.text.ascii_lower_str(host[cut + 1u64..host.len()].clone()) }
+        if tld.len() < 2u64 || !(tld.starts_with("xn--") || adp_all_alpha(tld)) { invalid = true }
+        if tld == "alt" || tld == "arpa" || tld == "corp" || tld == "example" || tld == "home"
+            || tld == "internal" || tld == "intranet" || tld == "invalid" || tld == "lan"
+            || tld == "local" || tld == "localdomain" || tld == "localhost" || tld == "onion"
+            || tld == "private" || tld == "test"
+        { invalid = true }
+        let lower_host = std.text.ascii_lower_str(host.clone())
+        if lower_host != host && !adp_eq_ascii_ci(lower_host, host) { invalid = true }
+    }
+    if invalid { fail farm_err(.Invalid, "expected a public HTTPS provider origin on port 443") }
+}
+
+priv fn adp_all_alpha(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn adp_eq_ascii_ci(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+pub fn adp_valid_path(path: str) -> bool needs {} {
+    if path.len() > 8192u64 || path.len() == 0u64 || path.byte(0u64) != '/' { return false }
+    let i: u64 = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '/' || b == '.' || b == '_' || b == '-' || b == '%' || b == '?' || b == '=' || b == '&'
+        if !ok { return false }
+        i = i + 1u64
+    }
+    let i2: u64 = 0u64
+    while i2 < path.len() {
+        if path.byte(i2) == '%' {
+            if i2 + 2u64 >= path.len() { return false }
+            let a = adp_hex_val(path.byte(i2 + 1u64))
+            let b = adp_hex_val(path.byte(i2 + 2u64))
+            if a < 0i32 || b < 0i32 { return false }
+            let v = (a * 16i32 + b).to_u64()
+            if v < 0x20u64 || v == 0x7fu64 { return false }
+        }
+        i2 = i2 + 1u64
+    }
+    let route = path.clone()
+    let cut = path.len()
+    let j: u64 = 0u64
+    while j < path.len() {
+        if path.byte(j) == '?' { cut = j; break }
+        j = j + 1u64
+    }
+    if cut < path.len() { route = path[0u64..cut].clone() }
+    let low = std.text.ascii_lower_str(route.clone())
+    if adp_contains(low, "//") || adp_contains(low, "%2f") || adp_contains(low, "%5c") || adp_contains(low, "%3f") || adp_contains(low, "%23") || adp_contains(low, "%25") { return false }
+    let normalized = low.replace("%2e", ".")
+    for seg in std.text.split(normalized, "/") {
+        if seg == "." || seg == ".." { return false }
+    }
+    true
+}
+
+priv fn adp_hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i32() + 10i32 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i32() + 10i32 }
+    -1i32
+}
+
+pub fn adp_auth_headers(auth: AdpAuth, key: str) -> Vec<HttpHeader> fails { FarmError } {
+    if key.len() < 1u64 || key.len() > 4096u64 { fail farm_err(.Auth, "invalid provider credential") }
+    let i: u64 = 0u64
+    while i < key.len() {
+        let b = key.byte(i)
+        if b < 0x21u8 || b > 0x7eu8 { fail farm_err(.Auth, "invalid provider credential") }
+        i = i + 1u64
+    }
+    let out = Vec.new<HttpHeader>()
+    match auth {
+        .Bearer => out.push(HttpHeader { name: "authorization", value: "Bearer ${key}" }),
+        .XApiKey => out.push(HttpHeader { name: "x-api-key", value: key.clone() }),
+    }
+    out
+}
+
+pub fn adp_supports_region_override(a: AdpAdapter) -> bool needs {} {
+    (a.create.body.r#region is .Some(_)) || (a.create.body.data_centers is .Some(_))
+}
+
+pub fn adp_adapter_validate(a: AdpAdapter) -> () fails { FarmError } {
+    adp_validate_origin(a.origin)?
+    match a.auth {
+        .Bearer => {},
+        .XApiKey => {},
+    }
+    if a.terminate.method != "DELETE" && a.terminate.method != "POST" {
+        fail farm_err(.Invalid, "invalid termination method")
+    }
+    adp_body_validate(a.create.body)?
+    adp_probe_route(a.quote.path, [("{gpu}", "g"), ("{cloud}", "c"), ("{region}", "r"), ("{namespace}", "n")])?
+    adp_probe_route(a.create.path, [("{namespace}", "n"), ("{id}", "i"), ("{tag}", "t")])?
+    adp_probe_route(a.list.path, [("{namespace}", "n"), ("{id}", "i"), ("{tag}", "t")])?
+    adp_probe_route(a.status, [("{namespace}", "n"), ("{id}", "i"), ("{tag}", "t")])?
+    adp_probe_route(a.terminate.path, [("{namespace}", "n"), ("{id}", "i"), ("{tag}", "t")])?
+    adp_check_route_shape(a.create.path, false, false, a.resource.r#namespace is .Some(_))?
+    adp_check_route_shape(a.list.path, false, true, a.resource.r#namespace is .Some(_))?
+    adp_check_route_shape(a.status, true, false, a.resource.r#namespace is .Some(_))?
+    adp_check_route_shape(a.terminate.path, true, false, a.resource.r#namespace is .Some(_))?
+    if a.quote.rows is .Some(rows) {
+        if rows.len() > 0u64 {
+            if !rows.starts_with("/") || !adp_identifier(rows[1u64..rows.len()].clone()) { fail adp_bad_page_err() }
+        }
+    }
+    if a.list.rows.len() > 0u64 {
+        if !a.list.rows.starts_with("/") || !adp_identifier(a.list.rows[1u64..a.list.rows.len()].clone()) { fail adp_bad_page_err() }
+    } else if !(a.list.page is .Complete) {
+        fail adp_bad_page_err()
+    }
+    let res = a.resource
+    let res_ok = adp_pointer_ok(res.id) && adp_pointer_ok(res.tag) && adp_pointer_ok(res.state)
+        && (res.r#namespace is .None || adp_pointer_ok(res.r#namespace ?? ""))
+        && res.id != res.tag && res.id != res.state && res.tag != res.state
+        && adp_valid_checks(res.require) && res.terminal.len() <= 16u64 && res.unhealthy.len() <= 16u64
+    if !res_ok { fail adp_bad_owner_err() }
+    for s in res.terminal { if !adp_identifier(s) { fail adp_bad_owner_err() } }
+    for s in res.unhealthy { if !adp_identifier(s) { fail adp_bad_owner_err() } }
+    let q = a.quote
+    let body = a.create.body
+    let q_ok = adp_pointer_ok(q.gpu) && adp_pointer_ok(q.price) && adp_pointer_ok(q.vram)
+        && adp_valid_checks(q.require)
+        && (q.cloud is .None || adp_pointer_ok(q.cloud ?? ""))
+        && (q.fixed_cloud is .None || adp_identifier(q.fixed_cloud ?? ""))
+        && !((q.cloud is .Some(_)) && (q.fixed_cloud is .Some(_)))
+        && ((body.cloud is .Some(_)) == ((q.cloud is .Some(_)) || (q.fixed_cloud is .Some(_))))
+        && ((body.r#region is .Some(_)) == (q.availability is .Some(_)))
+    if !q_ok { fail adp_bad_price_err() }
+    if q.availability is .Some(av) {
+        let av_ok = adp_pointer_ok(av.rows) && adp_pointer_ok(av.r#region)
+            && (av.price_usd is .None || adp_pointer_ok(av.price_usd ?? ""))
+            && adp_valid_checks(av.require)
+        if !av_ok { fail adp_bad_price_err() }
+    }
+    if a.create.echo is .Some(e) {
+        let e_ok = adp_pointer_ok(e.gpu)
+            && (e.cloud is .None || adp_pointer_ok(e.cloud ?? ""))
+            && (e.price_usd is .None || adp_pointer_ok(e.price_usd ?? ""))
+            && adp_valid_checks(e.require)
+        if !e_ok { fail adp_bad_owner_err() }
+    }
+}
+
+pub fn adp_probe_route(template: str, slots: Vec<(str, str)>) -> str fails { FarmError } {
+    adp_route(template, slots)?
+}
+
+priv fn adp_path_no_query(path: str) -> str {
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == '?' { return path[0u64..i].clone() }
+        i = i + 1u64
+    }
+    path.clone()
+}
+
+priv fn adp_count_sub(s: str, needle: str) -> u64 {
+    if needle.len() == 0u64 || s.len() < needle.len() { return 0u64 }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i + needle.len() <= s.len() {
+        if std.text.matches_at(s, i, needle) { count = count + 1u64; i = i + needle.len() } else { i = i + 1u64 }
+    }
+    count
+}
+
+priv fn adp_check_route_shape(path: str, by_id: bool, listing: bool, has_namespace: bool) -> () fails { FarmError } {
+    let id_count = adp_count_sub(path, "{id}")
+    let want_id = if by_id { 1u64 } else { 0u64 }
+    if id_count != want_id { fail adp_bad_path_err() }
+    let parts = std.text.split(adp_path_no_query(path), "/")
+    let has_id_seg = false
+    for s in parts { if s == "{id}" { has_id_seg = true } }
+    if has_id_seg != by_id { fail adp_bad_path_err() }
+    if adp_contains(path, "{namespace}") != has_namespace { fail adp_bad_path_err() }
+    if !listing && adp_contains(path, "{tag}") { fail adp_bad_path_err() }
+}
+
+priv fn adp_region_spec_syntax_ok(spec: str) -> bool {
+    let trimmed = std.text.trim(spec.clone())
+    if trimmed.len() == 0u64 || trimmed.len() > 256u64 { return false }
+    let upper = std.text.ascii_upper_str(trimmed.clone())
+    if upper == "AUTO" || upper == "EU" || upper == "EUR" || upper == "EUROPE" || upper == "US" || upper == "NA"
+        || upper == "NORTH_AMERICA" || upper == "NORTH-AMERICA" || upper == "CA" || upper == "CANADA"
+        || upper == "AP" || upper == "APAC" || upper == "ASIA" || upper == "OC" || upper == "OCEANIA" || upper == "AU" {
+        return true
+    }
+    let ids = Vec.new<str>()
+    for part in std.text.split(trimmed, ",") {
+        if part.len() == 0u64 || ids.len() >= 16u64 || !adp_identifier(part.clone()) || ids.contains(part.clone()) { return false }
+        ids.push(part.clone())
+    }
+    ids.len() > 0u64
+}
+
+pub fn adp_check_preset(a: AdpAdapter, p: AdpPreset, r#namespace: str) -> () fails { FarmError } {
+    let body = a.create.body
+    if (a.resource.r#namespace is .Some(_)) && r#namespace.len() == 0u64 {
+        fail farm_err(.Invalid, "provider requires --namespace")
+    }
+    let region_ok = false
+    if body.r#region is .Some(_) {
+        region_ok = p.r#region.len() > 0u64 && adp_identifier(p.r#region)
+    } else if body.data_centers is .Some(_) {
+        if p.r#region.len() == 0u64 { region_ok = true } else { region_ok = adp_region_spec_syntax_ok(p.r#region.clone()) }
+    } else {
+        region_ok = p.r#region.len() == 0u64
+    }
+    let cloud_ok = (body.cloud is .Some(_)) == (p.cloud.len() > 0u64)
+    let disk_ok = (body.disk_gb is .Some(_)) == (p.disk_gb > 0u32)
+    let fixed_ok = true
+    if a.quote.fixed_cloud is .Some(c) { if c != p.cloud { fixed_ok = false } }
+    if !cloud_ok || !region_ok || !disk_ok || !fixed_ok {
+        fail farm_err(.Invalid, "preset does not match provider placement or disk policy")
+    }
+    if p.volume_id.len() > 0u64 || p.volume_mount.len() > 0u64 {
+        if p.volume_id.len() == 0u64 || (body.volume_id is .None) {
+            fail farm_err(.Invalid, "provider does not support shared volume_id or --volume-id is missing")
+        }
+        if !adp_identifier(p.volume_id) { fail farm_err(.Invalid, "invalid shared volume_id") }
+        if !adp_valid_volume_mount(p.volume_mount) { fail farm_err(.Invalid, "invalid or missing shared volume_mount path") }
+    }
+}
+
+pub fn adp_parse_adapter(doc: JsonDoc, node: u32) -> AdpAdapter fails { FarmError } {
+    if !(doc.kind(node) is .Obj) { fail adp_bad_json_err() }
+    let allowed = ["origin", "auth", "quote", "create", "list", "status", "terminate", "resource"]
+    if !doc.obj_check_only_keys(node, allowed) { fail adp_bad_json_err() }
+    let origin = adp_req_str(doc, node, "origin")?
+    let auth_s = adp_req_str(doc, node, "auth")?
+    let auth = if auth_s == "bearer" { AdpAuth.Bearer } else if auth_s == "x-api-key" { AdpAuth.XApiKey } else { fail adp_bad_json_err() }
+    let q_node = adp_req_obj(doc, node, "quote")?
+    let quote = adp_parse_quote(doc, q_node)?
+    let c_node = adp_req_obj(doc, node, "create")?
+    let create = adp_parse_create(doc, c_node)?
+    let l_node = adp_req_obj(doc, node, "list")?
+    let list = adp_parse_list(doc, l_node)?
+    let status = adp_req_str(doc, node, "status")?
+    let t_node = adp_req_obj(doc, node, "terminate")?
+    let terminate = adp_parse_terminate(doc, t_node)?
+    let r_node = adp_req_obj(doc, node, "resource")?
+    let resource = adp_parse_resource(doc, r_node)?
+    AdpAdapter { origin: origin, auth: auth, quote: quote, create: create, list: list, status: status, terminate: terminate, resource: resource }
+}
+
+pub fn adp_parse_adapter_bytes(body: [u8]) -> AdpAdapter fails { FarmError } {
+    let doc_opt: Option<JsonDoc> = try { Option.Some(json_parse_strict(body, 64u64, true)?) } catch { _ => Option.None }
+    if doc_opt is .None { fail adp_bad_json_err() }
+    let doc = doc_opt ?? fail adp_bad_json_err()
+    adp_parse_adapter(doc, doc.root())?
+}
+
+pub fn adp_adapter_from_provider_bytes(body: [u8]) -> AdpAdapter fails { FarmError } {
+    let doc_opt: Option<JsonDoc> = try { Option.Some(json_parse_strict(body, 64u64, true)?) } catch { _ => Option.None }
+    if doc_opt is .None { fail adp_bad_json_err() }
+    let doc = doc_opt ?? fail adp_bad_json_err()
+    let root = doc.root()
+    if !(doc.kind(root) is .Obj) { fail adp_bad_json_err() }
+    let a_node = doc.obj_get(root, "adapter") ?? fail adp_bad_json_err()
+    adp_parse_adapter(doc, a_node)?
+}
+
+pub fn adp_parse_preset(doc: JsonDoc, node: u32, name: str) -> AdpPreset fails { FarmError } {
+    if !(doc.kind(node) is .Obj) { fail adp_bad_json_err() }
+    let allowed = ["gpu", "vram_gb", "disk_gb", "region", "cloud", "max_usd_per_hour", "volume_id", "volume_mount"]
+    if !doc.obj_check_only_keys(node, allowed) { fail adp_bad_json_err() }
+    let gpu = adp_req_str(doc, node, "gpu")?
+    let vram_u = adp_req_u64(doc, node, "vram_gb")?
+    let disk_u = adp_req_u64(doc, node, "disk_gb")?
+    if vram_u > 4294967295u64 || disk_u > 4294967295u64 { fail adp_bad_json_err() }
+    let preset_region = adp_opt_str(doc, node, "region")? ?? ""
+    let cloud = adp_opt_str(doc, node, "cloud")? ?? ""
+    let price_s = adp_req_str(doc, node, "max_usd_per_hour")?
+    let price = adp_micro(price_s)?
+    let volume_id = adp_opt_str(doc, node, "volume_id")? ?? ""
+    let volume_mount = adp_opt_str(doc, node, "volume_mount")? ?? ""
+    AdpPreset {
+        gpu: gpu, vram_gb: vram_u.to_u32(), disk_gb: disk_u.to_u32(), max_usd_per_hour_micro: price,
+        name: name.clone(), r#region: preset_region, cloud: cloud, volume_id: volume_id, volume_mount: volume_mount,
+    }
+}
+
+priv fn adp_req_str(doc: JsonDoc, node: u32, key: str) -> str fails { FarmError } {
+    let n = doc.obj_get(node, key) ?? fail adp_bad_json_err()
+    if !(doc.kind(n) is .Str) { fail adp_bad_json_err() }
+    doc.as_str(n) ?? fail adp_bad_json_err()
+}
+
+priv fn adp_req_u64(doc: JsonDoc, node: u32, key: str) -> u64 fails { FarmError } {
+    let n = doc.obj_get(node, key) ?? fail adp_bad_json_err()
+    doc.as_u64(n) ?? fail adp_bad_json_err()
+}
+
+priv fn adp_req_bool(doc: JsonDoc, node: u32, key: str) -> bool fails { FarmError } {
+    let n = doc.obj_get(node, key) ?? fail adp_bad_json_err()
+    doc.as_bool(n) ?? fail adp_bad_json_err()
+}
+
+priv fn adp_req_obj(doc: JsonDoc, node: u32, key: str) -> u32 fails { FarmError } {
+    let n = doc.obj_get(node, key) ?? fail adp_bad_json_err()
+    if !(doc.kind(n) is .Obj) { fail adp_bad_json_err() }
+    n
+}
+
+priv fn adp_opt_str(doc: JsonDoc, node: u32, key: str) -> Option<str> fails { FarmError } {
+    let no = doc.obj_get(node, key)
+    if no is .None { return .None }
+    let n = no ?? return .None
+    if doc.is_null(n) { return .None }
+    if !(doc.kind(n) is .Str) { fail adp_bad_json_err() }
+    .Some(doc.as_str(n) ?? fail adp_bad_json_err())
+}
+
+priv fn adp_opt_obj(doc: JsonDoc, node: u32, key: str) -> Option<u32> fails { FarmError } {
+    let no = doc.obj_get(node, key)
+    if no is .None { return .None }
+    let n = no ?? return .None
+    if doc.is_null(n) { return .None }
+    if !(doc.kind(n) is .Obj) { fail adp_bad_json_err() }
+    .Some(n)
+}
+
+priv fn adp_parse_const_val(doc: JsonDoc, node: u32) -> AdpConstVal {
+    let b = doc.as_bool(node)
+    if b is .Some(v) { return .Bool(v) }
+    let u = doc.as_u64(node)
+    if u is .Some(v) { return .Uint(v) }
+    let s = doc.as_str(node)
+    if s is .Some(v) { return .Str(v) }
+    if (doc.kind(node) is .Arr) && doc.arr_len(node) == 0u64 { return .EmptyArr }
+    if doc.kind(node) is .Arr { return .Other }
+    if doc.kind(node) is .Obj { return .Other }
+    if doc.kind(node) is .Bool { return .Other }
+    if doc.kind(node) is .Float { return .Other }
+    let i = doc.as_i64(node)
+    if i is .Some(v) { return .Int(v) }
+    .Other
+}
+
+priv fn adp_parse_checks(doc: JsonDoc, node: u32, key: str) -> Vec<(str, AdpConstVal)> fails { FarmError } {
+    let out = Vec.new<(str, AdpConstVal)>()
+    let no = doc.obj_get(node, key)
+    if no is .None { return out }
+    let n = no ?? return out
+    if doc.is_null(n) { fail adp_bad_json_err() }
+    if !(doc.kind(n) is .Obj) { fail adp_bad_json_err() }
+    let count = doc.obj_len(n)
+    let i: u64 = 0u64
+    while i < count {
+        let k = doc.obj_key_at(n, i) ?? fail adp_bad_json_err()
+        let vn = doc.obj_val_at(n, i) ?? fail adp_bad_json_err()
+        out.push((k, adp_parse_const_val(doc, vn)))
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn adp_parse_str_array(doc: JsonDoc, node: u32, key: str, required: bool) -> Vec<str> fails { FarmError } {
+    let out = Vec.new<str>()
+    let no = doc.obj_get(node, key)
+    if no is .None { if required { fail adp_bad_json_err() } else { return out } }
+    let n = no ?? return out
+    if !(doc.kind(n) is .Arr) { fail adp_bad_json_err() }
+    let count = doc.arr_len(n)
+    let i: u64 = 0u64
+    while i < count {
+        let child = doc.arr_at(n, i) ?? fail adp_bad_json_err()
+        if !(doc.kind(child) is .Str) { fail adp_bad_json_err() }
+        out.push(doc.as_str(child) ?? fail adp_bad_json_err())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn adp_parse_quote(doc: JsonDoc, node: u32) -> AdpQuote fails { FarmError } {
+    let allowed = ["path", "rows", "gpu", "vram", "cloud", "fixed_cloud", "availability", "require", "price", "unit"]
+    if !doc.obj_check_only_keys(node, allowed) { fail adp_bad_json_err() }
+    let path = adp_req_str(doc, node, "path")?
+    let rows = adp_opt_str(doc, node, "rows")?
+    let gpu = adp_req_str(doc, node, "gpu")?
+    let vram = adp_req_str(doc, node, "vram")?
+    let cloud = adp_opt_str(doc, node, "cloud")?
+    let fixed_cloud = adp_opt_str(doc, node, "fixed_cloud")?
+    let mut_av: Option<AdpAvailability> = .None
+    let avn = adp_opt_obj(doc, node, "availability")?
+    if avn is .Some(av_node) {
+        if !doc.obj_check_only_keys(av_node, ["rows", "region", "price_usd", "require"]) { fail adp_bad_json_err() }
+        let arows = adp_req_str(doc, av_node, "rows")?
+        let aregion = adp_req_str(doc, av_node, "region")?
+        let aprice = adp_opt_str(doc, av_node, "price_usd")?
+        let areq = adp_parse_checks(doc, av_node, "require")?
+        mut_av = .Some(AdpAvailability { rows: arows, r#region: aregion, price_usd: aprice, require: areq })
+    }
+    let require = adp_parse_checks(doc, node, "require")?
+    let price = adp_req_str(doc, node, "price")?
+    let unit_s = adp_req_str(doc, node, "unit")?
+    let unit = if unit_s == "usd_per_hour" { AdpUnit.UsdPerHour }
+        else if unit_s == "cents_per_hour" { AdpUnit.CentsPerHour }
+        else if unit_s == "micro_usd_per_minute" { AdpUnit.MicroUsdPerMinute }
+        else if unit_s == "micro_usd_per_hour" { AdpUnit.MicroUsdPerHour }
+        else { fail adp_bad_json_err() }
+    AdpQuote { path: path, rows: rows, gpu: gpu, vram: vram, cloud: cloud, fixed_cloud: fixed_cloud, availability: mut_av, require: require, price: price, unit: unit }
+}
+
+priv fn adp_parse_private_env(doc: JsonDoc, node: u32) -> AdpPrivateEnv fails { FarmError } {
+    if !(doc.kind(node) is .Obj) || doc.obj_len(node) != 1u64 { fail adp_bad_json_err() }
+    if !doc.obj_check_only_keys(node, ["map", "list"]) { fail adp_bad_json_err() }
+    let mn = doc.obj_get(node, "map")
+    if mn is .Some(n) {
+        if !(doc.kind(n) is .Str) { fail adp_bad_json_err() }
+        return AdpPrivateEnv.Map(doc.as_str(n) ?? fail adp_bad_json_err())
+    }
+    let ln = doc.obj_get(node, "list") ?? fail adp_bad_json_err()
+    if !(doc.kind(ln) is .Str) { fail adp_bad_json_err() }
+    AdpPrivateEnv.List(doc.as_str(ln) ?? fail adp_bad_json_err())
+}
+
+priv fn adp_parse_expiry(doc: JsonDoc, node: u32) -> AdpExpiry fails { FarmError } {
+    if !(doc.kind(node) is .Obj) || doc.obj_len(node) != 1u64 { fail adp_bad_json_err() }
+    if !doc.obj_check_only_keys(node, ["rfc3339", "unix", "single_attempt"]) { fail adp_bad_json_err() }
+    let rn = doc.obj_get(node, "rfc3339")
+    if rn is .Some(n) {
+        if !(doc.kind(n) is .Str) { fail adp_bad_json_err() }
+        return AdpExpiry.Rfc3339(doc.as_str(n) ?? fail adp_bad_json_err())
+    }
+    let un = doc.obj_get(node, "unix")
+    if un is .Some(n) {
+        if !(doc.kind(n) is .Str) { fail adp_bad_json_err() }
+        return AdpExpiry.Unix(doc.as_str(n) ?? fail adp_bad_json_err())
+    }
+    let sn = doc.obj_get(node, "single_attempt") ?? fail adp_bad_json_err()
+    if !(doc.kind(sn) is .Obj) { fail adp_bad_json_err() }
+    if !doc.obj_check_only_keys(sn, ["attempts", "schedule_s", "runtime_s"]) { fail adp_bad_json_err() }
+    let attempts = adp_req_str(doc, sn, "attempts")?
+    let schedule_s = adp_req_str(doc, sn, "schedule_s")?
+    let runtime_s = adp_req_str(doc, sn, "runtime_s")?
+    AdpExpiry.SingleAttempt { attempts: attempts, schedule_s: schedule_s, runtime_s: runtime_s }
+}
+
+priv fn adp_parse_budget(doc: JsonDoc, node: u32) -> AdpBudget fails { FarmError } {
+    if !(doc.kind(node) is .Obj) || doc.obj_len(node) != 1u64 { fail adp_bad_json_err() }
+    if !doc.obj_check_only_keys(node, ["usd", "micro_usd"]) { fail adp_bad_json_err() }
+    let un = doc.obj_get(node, "usd")
+    if un is .Some(n) {
+        if !(doc.kind(n) is .Str) { fail adp_bad_json_err() }
+        return AdpBudget.Usd(doc.as_str(n) ?? fail adp_bad_json_err())
+    }
+    let mn = doc.obj_get(node, "micro_usd") ?? fail adp_bad_json_err()
+    if !(doc.kind(mn) is .Str) { fail adp_bad_json_err() }
+    AdpBudget.MicroUsd(doc.as_str(mn) ?? fail adp_bad_json_err())
+}
+
+priv fn adp_parse_body(doc: JsonDoc, node: u32) -> AdpBody fails { FarmError } {
+    if !(doc.kind(node) is .Obj) { fail adp_bad_json_err() }
+    let keys = ["tag", "image", "gpu", "cloud", "region", "data_centers", "disk_gb", "volume_id", "volume_mount", "volume_constants", "private_env", "expiry", "budget", "constants"]
+    if !doc.obj_check_only_keys(node, keys) { fail adp_bad_json_err() }
+    let tag = adp_req_str(doc, node, "tag")?
+    let image = adp_req_str(doc, node, "image")?
+    let gpu = adp_req_str(doc, node, "gpu")?
+    let cloud = adp_opt_str(doc, node, "cloud")?
+    let preset_region = adp_opt_str(doc, node, "region")?
+    let data_centers = adp_opt_str(doc, node, "data_centers")?
+    let disk_gb = adp_opt_str(doc, node, "disk_gb")?
+    let volume_id = adp_opt_str(doc, node, "volume_id")?
+    let volume_mount = adp_opt_str(doc, node, "volume_mount")?
+    let volume_constants = adp_parse_checks(doc, node, "volume_constants")?
+    let penv_node = adp_req_obj(doc, node, "private_env")?
+    let private_env = adp_parse_private_env(doc, penv_node)?
+    let exp_node = adp_req_obj(doc, node, "expiry")?
+    let expiry = adp_parse_expiry(doc, exp_node)?
+    let budget_val: Option<AdpBudget> = .None
+    let bn = adp_opt_obj(doc, node, "budget")?
+    if bn is .Some(bnode) { budget_val = .Some(adp_parse_budget(doc, bnode)?) }
+    let constants = adp_parse_checks(doc, node, "constants")?
+    AdpBody { tag: tag, image: image, gpu: gpu, cloud: cloud, r#region: preset_region, data_centers: data_centers, disk_gb: disk_gb, volume_id: volume_id, volume_mount: volume_mount, volume_constants: volume_constants, private_env: private_env, expiry: expiry, budget: budget_val, constants: constants }
+}
+
+priv fn adp_parse_create(doc: JsonDoc, node: u32) -> AdpCreate fails { FarmError } {
+    if !(doc.kind(node) is .Obj) { fail adp_bad_json_err() }
+    if !doc.obj_check_only_keys(node, ["path", "body", "echo"]) { fail adp_bad_json_err() }
+    let path = adp_req_str(doc, node, "path")?
+    let bnode = adp_req_obj(doc, node, "body")?
+    let body = adp_parse_body(doc, bnode)?
+    let echo_val: Option<AdpEcho> = .None
+    let en = adp_opt_obj(doc, node, "echo")?
+    if en is .Some(echo_node) {
+        if !doc.obj_check_only_keys(echo_node, ["gpu", "cloud", "price_usd", "require"]) { fail adp_bad_json_err() }
+        let egpu = adp_req_str(doc, echo_node, "gpu")?
+        let ecloud = adp_opt_str(doc, echo_node, "cloud")?
+        let eprice = adp_opt_str(doc, echo_node, "price_usd")?
+        let ereq = adp_parse_checks(doc, echo_node, "require")?
+        echo_val = .Some(AdpEcho { gpu: egpu, cloud: ecloud, price_usd: eprice, require: ereq })
+    }
+    AdpCreate { path: path, body: body, echo: echo_val }
+}
+
+priv fn adp_parse_list(doc: JsonDoc, node: u32) -> AdpList fails { FarmError } {
+    if !(doc.kind(node) is .Obj) { fail adp_bad_json_err() }
+    if !doc.obj_check_only_keys(node, ["path", "rows", "page"]) { fail adp_bad_json_err() }
+    let path = adp_req_str(doc, node, "path")?
+    let rows = adp_req_str(doc, node, "rows")?
+    let page_s = adp_req_str(doc, node, "page")?
+    let page = if page_s == "complete" { AdpPage.Complete } else if page_s == "cursor" { AdpPage.Cursor } else if page_s == "total" { AdpPage.Total } else { fail adp_bad_json_err() }
+    AdpList { path: path, rows: rows, page: page }
+}
+
+priv fn adp_parse_terminate(doc: JsonDoc, node: u32) -> AdpTerminate fails { FarmError } {
+    if !(doc.kind(node) is .Obj) { fail adp_bad_json_err() }
+    if !doc.obj_check_only_keys(node, ["method", "path"]) { fail adp_bad_json_err() }
+    let method = adp_req_str(doc, node, "method")?
+    let path = adp_req_str(doc, node, "path")?
+    AdpTerminate { method: method, path: path }
+}
+
+priv fn adp_parse_resource(doc: JsonDoc, node: u32) -> AdpResource fails { FarmError } {
+    if !(doc.kind(node) is .Obj) { fail adp_bad_json_err() }
+    let keys = ["id", "tag", "state", "namespace", "require", "terminal", "unhealthy"]
+    if !doc.obj_check_only_keys(node, keys) { fail adp_bad_json_err() }
+    let id = adp_req_str(doc, node, "id")?
+    let tag = adp_req_str(doc, node, "tag")?
+    let state = adp_req_str(doc, node, "state")?
+    let ns = adp_opt_str(doc, node, "namespace")?
+    let require = adp_parse_checks(doc, node, "require")?
+    let terminal = adp_parse_str_array(doc, node, "terminal", true)?
+    let unhealthy = adp_parse_str_array(doc, node, "unhealthy", false)?
+    AdpResource { id: id, tag: tag, state: state, r#namespace: ns, require: require, terminal: terminal, unhealthy: unhealthy }
+}
+
+// Dynamic JSON builder for create body pointers.
+@derive(Copy, Eq) priv enum AdpJKind { Null, Bool, Uint, Str, Arr, Obj }
+priv struct AdpJNode { kind: AdpJKind, bool_v: bool = false, uint_v: u64 = 0u64, str_v: str = "" }
+priv struct AdpJEdge { parent: u32, key: str = "", idx: u64 = 0u64, is_arr: bool = false, child: u32 }
+priv struct AdpJBuild { nodes: Vec<AdpJNode>, edges: Vec<AdpJEdge> }
+
+priv fn adp_jb_new() -> AdpJBuild {
+    let nodes = Vec.new<AdpJNode>()
+    nodes.push(AdpJNode { kind: AdpJKind.Null })
+    let edges = Vec.new<AdpJEdge>()
+    AdpJBuild { nodes: nodes, edges: edges }
+}
+
+priv fn adp_jb_ensure_arr(mut b: AdpJBuild, node: u32) fails { FarmError } {
+    if b.nodes[node].kind is .Null { b.nodes[node].kind = AdpJKind.Arr; return }
+    if !(b.nodes[node].kind is .Arr) { fail adp_bad_body_err() }
+}
+
+priv fn adp_jb_ensure_obj(mut b: AdpJBuild, node: u32) fails { FarmError } {
+    if b.nodes[node].kind is .Null { b.nodes[node].kind = AdpJKind.Obj; return }
+    if !(b.nodes[node].kind is .Obj) { fail adp_bad_body_err() }
+}
+
+priv fn adp_jb_find_arr(b: AdpJBuild, parent: u32, idx: u64) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < b.edges.len() {
+        if b.edges[i].parent == parent && b.edges[i].is_arr && b.edges[i].idx == idx { return .Some(b.edges[i].child) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn adp_jb_find_obj(b: AdpJBuild, parent: u32, key: str) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < b.edges.len() {
+        if b.edges[i].parent == parent && !b.edges[i].is_arr && b.edges[i].key == key { return .Some(b.edges[i].child) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn adp_jb_child_arr(mut b: AdpJBuild, parent: u32, idx: u64) -> u32 fails { FarmError } {
+    let found = adp_jb_find_arr(b, parent, idx)
+    if found is .Some(c) { return c }
+    let id = b.nodes.len().to_u32()
+    b.nodes.push(AdpJNode { kind: AdpJKind.Null })
+    b.edges.push(AdpJEdge { parent: parent, key: "", idx: idx, is_arr: true, child: id })
+    id
+}
+
+priv fn adp_jb_child_obj(mut b: AdpJBuild, parent: u32, key: str) -> u32 fails { FarmError } {
+    let found = adp_jb_find_obj(b, parent, key)
+    if found is .Some(c) { return c }
+    let id = b.nodes.len().to_u32()
+    b.nodes.push(AdpJNode { kind: AdpJKind.Null })
+    b.edges.push(AdpJEdge { parent: parent, key: key.clone(), idx: 0u64, is_arr: false, child: id })
+    id
+}
+
+priv fn adp_jb_set(mut b: AdpJBuild, path: str, val_kind: AdpJKind, bool_v: bool, uint_v: u64, str_v: str) fails { FarmError } {
+    let cur: u32 = 0u32
+    let n = path.len()
+    let start: u64 = 1u64
+    if n == 0u64 || path.byte(0u64) != '/' { fail adp_bad_body_err() }
+    while start <= n {
+        let end = start
+        while end < n && path.byte(end) != '/' { end = end + 1u64 }
+        let seg = path[start..end].clone()
+        let idx_opt = adp_array_index(seg)
+        if idx_opt is .Some(idx) {
+            adp_jb_ensure_arr(mut b, cur)?
+            cur = adp_jb_child_arr(mut b, cur, idx)?
+        } else {
+            adp_jb_ensure_obj(mut b, cur)?
+            cur = adp_jb_child_obj(mut b, cur, seg)?
+        }
+        if end >= n { break }
+        start = end + 1u64
+    }
+    b.nodes[cur] = AdpJNode { kind: val_kind, bool_v: bool_v, uint_v: uint_v, str_v: str_v.clone() }
+}
+
+priv fn adp_jb_set_bool(mut b: AdpJBuild, path: str, v: bool) fails { FarmError } {
+    adp_jb_set(mut b, path, AdpJKind.Bool, v, 0u64, "")?
+}
+
+priv fn adp_jb_set_u64(mut b: AdpJBuild, path: str, v: u64) fails { FarmError } {
+    adp_jb_set(mut b, path, AdpJKind.Uint, false, v, "")?
+}
+
+priv fn adp_jb_set_str(mut b: AdpJBuild, path: str, v: str) fails { FarmError } {
+    adp_jb_set(mut b, path, AdpJKind.Str, false, 0u64, v)?
+}
+
+priv fn adp_jb_set_empty_arr(mut b: AdpJBuild, path: str) fails { FarmError } {
+    adp_jb_set(mut b, path, AdpJKind.Arr, false, 0u64, "")?
+}
+
+priv fn adp_jb_set_const(mut b: AdpJBuild, path: str, v: AdpConstVal) fails { FarmError } {
+    match v {
+        .Bool(x) => adp_jb_set_bool(mut b, path, x)?,
+        .Uint(x) => adp_jb_set_u64(mut b, path, x)?,
+        .Str(x) => adp_jb_set_str(mut b, path, x)?,
+        .EmptyArr => adp_jb_set_empty_arr(mut b, path)?,
+        _ => fail adp_bad_body_err(),
+    }
+}
+
+priv fn adp_jrender(mut w: JsonWriter, b: AdpJBuild, node: u32) {
+    let kind = b.nodes[node].kind
+    match kind {
+        .Null => w.null(),
+        .Bool => w.bool(b.nodes[node].bool_v),
+        .Uint => w.u64(b.nodes[node].uint_v),
+        .Str => w.str(b.nodes[node].str_v),
+        .Arr => {
+            w.begin_arr()
+            let ids = Vec.new<u64>()
+            let i: u64 = 0u64
+            while i < b.edges.len() {
+                if b.edges[i].parent == node && b.edges[i].is_arr { ids.push(i) }
+                i = i + 1u64
+            }
+            let a: u64 = 1u64
+            while a < ids.len() {
+                let key_ei = ids[a]
+                let key_idx = b.edges[key_ei].idx
+                let j: u64 = a
+                while j > 0u64 && b.edges[ids[j - 1u64]].idx > key_idx {
+                    ids[j] = ids[j - 1u64]
+                    j = j - 1u64
+                }
+                ids[j] = key_ei
+                a = a + 1u64
+            }
+            let next_idx: u64 = 0u64
+            for ei in ids {
+                let e_idx = b.edges[ei].idx
+                let e_child = b.edges[ei].child
+                while next_idx < e_idx { w.null(); next_idx = next_idx + 1u64 }
+                adp_jrender(mut w, b, e_child)
+                next_idx = next_idx + 1u64
+            }
+            w.end_arr()
+        },
+        .Obj => {
+            w.begin_obj()
+            let i: u64 = 0u64
+            while i < b.edges.len() {
+                if b.edges[i].parent == node && !b.edges[i].is_arr {
+                    let key = b.edges[i].key.clone()
+                    let child = b.edges[i].child
+                    w.key(key)
+                    adp_jrender(mut w, b, child)
+                }
+                i = i + 1u64
+            }
+            w.end_obj()
+        },
+    }
+}
+
+priv fn adp_jbuild_json(b: AdpJBuild) -> Vec<u8> {
+    let w = JsonWriter.new()
+    adp_jrender(mut w, b, 0u32)
+    let s = JsonWriter.finish(move w)
+    std.bytes.of_str(s)
+}
+
+priv fn adp_format_rfc3339(unix: u64) -> str fails { FarmError } {
+    if unix > 253402300799u64 { fail farm_err(.Invalid, "invalid provider lease") }
+    let days = unix / 86400u64
+    let rem = unix % 86400u64
+    let d = std.time.civil_from_days(days.to_i64())
+    let hh = rem / 3600u64
+    let mm = (rem % 3600u64) / 60u64
+    let ss = rem % 60u64
+    let year = d.year.to_u64()
+    let mon = d.month.to_u64()
+    let day = d.day.to_u64()
+    "${pad_u64_zero(year, 4u64)}-${pad_u64_zero(mon, 2u64)}-${pad_u64_zero(day, 2u64)}T${pad_u64_zero(hh, 2u64)}:${pad_u64_zero(mm, 2u64)}:${pad_u64_zero(ss, 2u64)}Z"
+}
+pub fn adp_render_body(a: AdpAdapter, launch: AdpLaunch, now: u64) -> Vec<u8> fails { FarmError } {
+    let remaining: Option<u64> = .None
+    if launch.lifetime_s == 0u64 {
+        if !(launch.expires_at == 0u64 && launch.budget_micro > 0u64) { fail farm_err(.Invalid, "invalid provider lease") }
+    } else {
+        if launch.expires_at < now { fail farm_err(.Invalid, "provider lease expired") }
+        let rem = launch.expires_at - now
+        if !(rem >= 1u64 && rem <= launch.lifetime_s && launch.budget_micro > 0u64) { fail farm_err(.Invalid, "invalid provider lease") }
+        remaining = .Some(rem)
+    }
+    let b = adp_jb_new()
+    let body = a.create.body
+    let preset = launch.preset
+    adp_jb_set_str(mut b, body.tag, launch.tag)?
+    adp_jb_set_str(mut b, body.image, launch.image)?
+    adp_jb_set_str(mut b, body.gpu, preset.gpu)?
+    if body.cloud is .Some(p) { adp_jb_set_str(mut b, p, preset.cloud)? }
+    if body.r#region is .Some(p) { adp_jb_set_str(mut b, p, preset.r#region)? }
+    if body.data_centers is .Some(p) {
+        if launch.data_centers.len() > 0u64 {
+            let di: u64 = 0u64
+            while di < launch.data_centers.len() {
+                adp_jb_set_str(mut b, "${p}/${di}", launch.data_centers[di])?
+                di = di + 1u64
+            }
+        }
+    }
+    if body.disk_gb is .Some(p) { adp_jb_set_u64(mut b, p, preset.disk_gb.to_u64())? }
+    if preset.volume_id.len() > 0u64 {
+        if body.volume_id is .Some(p) { adp_jb_set_str(mut b, p, preset.volume_id)? }
+        if body.volume_mount is .Some(p) {
+            if preset.volume_mount.len() > 0u64 { adp_jb_set_str(mut b, p, preset.volume_mount)? }
+        }
+        for pair in body.volume_constants { adp_jb_set_const(mut b, pair.0, pair.1)? }
+    }
+    for pair in body.constants { adp_jb_set_const(mut b, pair.0, pair.1)? }
+    match body.expiry {
+        .Rfc3339(p) => {
+            if remaining is .Some(_) {
+                adp_jb_set_str(mut b, p, adp_format_rfc3339(launch.expires_at)?)?
+            }
+        },
+        .Unix(p) => {
+            if remaining is .Some(_) { adp_jb_set_u64(mut b, p, launch.expires_at)? }
+        },
+        .SingleAttempt { attempts, schedule_s, runtime_s } => {
+            adp_jb_set_u64(mut b, attempts, 1u64)?
+            if remaining is .Some(rem) {
+                if rem <= 5u64 { fail farm_err(.Invalid, "insufficient time left to schedule job") }
+                let queue = rem / 3u64
+                if queue < 5u64 { queue = 5u64 }
+                if queue > 120u64 { queue = 120u64 }
+                adp_jb_set_u64(mut b, schedule_s, queue)?
+                adp_jb_set_u64(mut b, runtime_s, rem - queue)?
+            }
+        },
+    }
+    match body.budget {
+        .Some(.Usd(p)) => {
+            let whole = launch.budget_micro / 1000000u64
+            let frac = launch.budget_micro % 1000000u64
+            let txt = "${u64_to_str(whole)}.${pad_u64_zero(frac, 6u64)}"
+            adp_jb_set_str(mut b, p, txt)?
+        },
+        .Some(.MicroUsd(p)) => { adp_jb_set_u64(mut b, p, launch.budget_micro)? },
+        .None => {},
+    }
+    let shared_dir: Option<str> = .None
+    if preset.volume_id.len() > 0u64 && preset.volume_mount.len() > 0u64 {
+        shared_dir = .Some(preset.volume_mount.clone())
+    }
+    match body.private_env {
+        .Map(p) => {
+            adp_jb_set_str(mut b, "${p}/BAKU_JOIN_TOKEN", launch.token)?
+            if shared_dir is .Some(dir) { adp_jb_set_str(mut b, "${p}/BAKU_SHARED_CACHE_DIR", dir)? }
+        },
+        .List(p) => {
+            adp_jb_set_str(mut b, "${p}/0/name", "BAKU_JOIN_TOKEN")?
+            adp_jb_set_str(mut b, "${p}/0/value", launch.token)?
+            if shared_dir is .Some(dir) {
+                adp_jb_set_str(mut b, "${p}/1/name", "BAKU_SHARED_CACHE_DIR")?
+                adp_jb_set_str(mut b, "${p}/1/value", dir)?
+            }
+        },
+    }
+    adp_jbuild_json(b)
+}
+
+priv fn adp_build_request(a: AdpAdapter, key: str, method: str, path: str, body_opt: Option<Vec<u8>>) -> AdpRequest fails { FarmError } {
+    if adp_contains(path, key) { fail adp_bad_path_err() }
+    let headers = adp_auth_headers(a.auth, key)?
+    let url = "${a.origin}${path}"
+    let body = Vec.new<u8>()
+    if body_opt is .Some(b) { body = b.clone() }
+    AdpRequest { method: method.clone(), url: url, headers: headers, body: body, timeout_ms: 30000u64 }
+}
+
+pub fn adp_build_quote_request(a: AdpAdapter, p: AdpPreset, r#namespace: str, key: str) -> AdpRequest fails { FarmError } {
+    adp_check_preset(a, p, r#namespace)?
+    let slots = Vec.new<(str, str)>()
+    slots.push(("{namespace}", r#namespace.clone()))
+    slots.push(("{gpu}", p.gpu.clone()))
+    slots.push(("{cloud}", p.cloud.clone()))
+    slots.push(("{region}", p.r#region.clone()))
+    let path = adp_route(a.quote.path, slots)?
+    adp_build_request(a, key, "GET", path, .None)?
+}
+
+pub fn adp_build_create_request(a: AdpAdapter, launch: AdpLaunch, key: str, now: u64) -> AdpRequest fails { FarmError } {
+    adp_check_preset(a, launch.preset, launch.r#namespace)?
+    let slots = Vec.new<(str, str)>()
+    slots.push(("{namespace}", launch.r#namespace.clone()))
+    let path = adp_route(a.create.path, slots)?
+    let body = adp_render_body(a, launch, now)?
+    adp_build_request(a, key, "POST", path, .Some(body))?
+}
+
+pub fn adp_build_list_request(a: AdpAdapter, r#namespace: str, tag: str, key: str) -> AdpRequest fails { FarmError } {
+    let slots = Vec.new<(str, str)>()
+    slots.push(("{namespace}", r#namespace.clone()))
+    slots.push(("{tag}", tag.clone()))
+    let path = adp_route(a.list.path, slots)?
+    adp_build_request(a, key, "GET", path, .None)?
+}
+
+pub fn adp_build_status_request(a: AdpAdapter, r#namespace: str, id: str, key: str) -> AdpRequest fails { FarmError } {
+    if !adp_identifier(id) { fail adp_bad_owner_err() }
+    let slots = Vec.new<(str, str)>()
+    slots.push(("{namespace}", r#namespace.clone()))
+    slots.push(("{id}", id.clone()))
+    let path = adp_route(a.status, slots)?
+    adp_build_request(a, key, "GET", path, .None)?
+}
+
+pub fn adp_build_terminate_request(a: AdpAdapter, r#namespace: str, id: str, key: str) -> AdpRequest fails { FarmError } {
+    if !adp_identifier(id) { fail adp_bad_owner_err() }
+    let slots = Vec.new<(str, str)>()
+    slots.push(("{namespace}", r#namespace.clone()))
+    slots.push(("{id}", id.clone()))
+    let path = adp_route(a.terminate.path, slots)?
+    adp_build_request(a, key, a.terminate.method.clone(), path, .None)?
+}
+
+pub fn adp_build_datacenters_request(a: AdpAdapter, region_enum: str, key: str) -> AdpRequest fails { FarmError } {
+    let path = "/v2/catalog/datacenters?regions=${region_enum}&include=GPU_AVAILABILITY"
+    adp_build_request(a, key, "GET", path, .None)?
+}
+
+priv fn adp_empty_doc() -> JsonDoc {
+    JsonDoc { nodes: Vec.new<JsonNode>(), elems: Vec.new<u32>(), keys: Vec.new<str>(), vals: Vec.new<u32>(), root_node: 0u32 }
+}
+
+priv fn adp_safe_json_integers(src: [u8]) -> bool {
+    let n = src.len()
+    let i: u64 = 0u64
+    let in_str = false
+    let escaped = false
+    while i < n {
+        let b = src[i]
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+            i = i + 1u64
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            i = i + 1u64
+            continue
+        }
+        if b == '-' || (b >= '0' && b <= '9') {
+            let start = i
+            let j = i
+            let is_float = false
+            while j < n {
+                let c = src[j]
+                if c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' {
+                    if c == '.' || c == 'e' || c == 'E' { is_float = true }
+                    j = j + 1u64
+                } else if c >= '0' && c <= '9' {
+                    j = j + 1u64
+                } else {
+                    break
+                }
+            }
+            if !is_float {
+                let digits_start = if src[start] == '-' { start + 1u64 } else { start }
+                let limit = 9007199254740991u64
+                let mag: u64 = 0u64
+                let overflow = false
+                let k = digits_start
+                while k < j && !overflow {
+                    let d = (src[k] - '0').to_u64()
+                    if mag > (limit - d) / 10u64 {
+                        overflow = true
+                    } else {
+                        mag = mag * 10u64 + d
+                        k = k + 1u64
+                    }
+                }
+                if overflow { return false }
+            }
+            i = j
+            continue
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn adp_parse_response_doc(body: [u8]) -> JsonDoc fails { FarmError } {
+    if body.len() == 0u64 { return adp_empty_doc() }
+    let doc_opt: Option<JsonDoc> = try { Option.Some(json_parse_strict(body, 64u64, true)?) } catch { _ => Option.None }
+    if doc_opt is .None || !adp_safe_json_integers(body) { fail farm_err_at(.Protocol, "invalid provider JSON", "provider response", "Retry or check the provider endpoint; responses must be strict JSON without duplicate keys or trailing data.") }
+    doc_opt ?? fail adp_bad_data_err()
+}
+
+priv fn adp_error_doc(body: [u8]) -> JsonDoc {
+    let take = if body.len() > 16384u64 { 16384u64 } else { body.len() }
+    if take == 0u64 { return adp_empty_doc() }
+    let slice = body[0u64..take]
+    let doc_opt: Option<JsonDoc> = try { Option.Some(json_parse_strict(slice, 64u64, true)?) } catch { _ => Option.None }
+    if doc_opt is .None || !adp_safe_json_integers(slice) { return adp_empty_doc() }
+    let doc = doc_opt ?? return adp_empty_doc()
+    let root = doc.root()
+    if !(doc.kind(root) is .Obj) { return adp_empty_doc() }
+    doc
+}
+
+priv fn adp_text(doc: JsonDoc, node: u32, ptr: str) -> str fails { FarmError } {
+    let n = doc.pointer(node, ptr) ?? fail adp_bad_data_err()
+    let s = doc.as_str(n) ?? fail adp_bad_data_err()
+    if s.len() == 0u64 { fail adp_bad_data_err() }
+    s
+}
+
+priv fn adp_array_nodes(doc: JsonDoc, node: u32) -> Vec<u32> fails { FarmError } {
+    if !(doc.kind(node) is .Arr) { fail adp_bad_page_err() }
+    let count = doc.arr_len(node)
+    if count > adp_MAX_ROWS { fail adp_bad_page_err() }
+    let out = Vec.new<u32>()
+    let i: u64 = 0u64
+    while i < count {
+        out.push(doc.arr_at(node, i) ?? fail adp_bad_page_err())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn adp_pagination_empty(doc: JsonDoc, node: u32) -> bool {
+    let p = doc.obj_get(node, "pagination")
+    if p is .None { return false }
+    let pn = p ?? return false
+    if !(doc.kind(pn) is .Obj) || doc.obj_len(pn) != 2u64 { return false }
+    let nc = doc.obj_get(pn, "nextCursor")
+    let hn = doc.obj_get(pn, "hasNextPage")
+    if nc is .None || hn is .None { return false }
+    let next_cursor = nc ?? 0u32
+    let has_next = hn ?? 0u32
+    if !doc.is_null(next_cursor) { return false }
+    let b = doc.as_bool(has_next)
+    if b is .Some(v) { !v } else { false }
+}
+
+priv fn adp_page_rows(doc: JsonDoc, root: u32, page: AdpPage, path: str) -> Vec<u32> fails { FarmError } {
+    let value = doc.pointer(root, path) ?? fail adp_bad_page_err()
+    if path.len() == 0u64 {
+        if !(page is .Complete) { fail adp_bad_page_err() }
+        return adp_array_nodes(doc, value)?
+    }
+    if !(doc.kind(root) is .Obj) { fail adp_bad_page_err() }
+    match page {
+        .Complete => { if doc.obj_len(root) != 1u64 { fail adp_bad_page_err() } },
+        .Cursor => {
+            if doc.obj_len(root) != 2u64 || !adp_pagination_empty(doc, root) { fail adp_bad_page_err() }
+        },
+        .Total => {
+            let tn = doc.obj_get(root, "total") ?? fail adp_bad_page_err()
+            let total = doc.as_u64(tn) ?? fail adp_bad_page_err()
+            if doc.obj_len(root) != 2u64 { fail adp_bad_page_err() }
+            if doc.is_null(value) && total == 0u64 { return Vec.new<u32>() }
+            let arr = adp_array_nodes(doc, value)?
+            if total != arr.len() { fail adp_bad_page_err() }
+            return arr
+        },
+    }
+    adp_array_nodes(doc, value)?
+}
+
+priv fn adp_ceiling(p: AdpPreset, rate: u64) -> u64 fails { FarmError } {
+    if rate > p.max_usd_per_hour_micro { fail farm_err(.Invalid, "provider rate exceeds preset ceiling") }
+    rate
+}
+
+pub fn adp_quote_rate(a: AdpAdapter, p: AdpPreset, doc: JsonDoc, response: u32) -> u64 fails { FarmError } {
+    let rows = Vec.new<u32>()
+    let q = a.quote
+    if q.rows is .Some(path) {
+        let parsed = adp_page_rows(doc, response, AdpPage.Complete, path)?
+        for r in parsed { rows.push(r) }
+    } else {
+        rows.push(response)
+    }
+    let selected: Option<u32> = .None
+    for row in rows {
+        if adp_text(doc, row, q.gpu)? != p.gpu { continue }
+        if q.cloud is .Some(cpath) {
+            if adp_text(doc, row, cpath)? != p.cloud { continue }
+        }
+        if q.availability is .Some(av) {
+            let choices_node = doc.pointer(row, av.rows) ?? fail adp_bad_data_err()
+            let choices = adp_array_nodes(doc, choices_node)?
+            let found = false
+            for choice in choices {
+                if adp_text(doc, choice, av.r#region)? == p.r#region && adp_matches(doc, choice, av.require) {
+                    if found { fail farm_err(.Invalid, "ambiguous regional offer") }
+                    if av.price_usd is .Some(pp) {
+                        let price_node_opt = doc.pointer(choice, pp)
+                        if price_node_opt is .Some(price_node) {
+                            let ps = doc.as_str(price_node) ?? fail adp_bad_price_err()
+                            let regional = adp_micro(ps)?
+                            let rp = doc.pointer(row, q.price) ?? fail adp_bad_price_err()
+                            let catalog_rate = adp_unit_hourly(q.unit, doc, rp)?
+                            if regional != catalog_rate { fail farm_err(.Invalid, "conflicting regional rate") }
+                        }
+                    }
+                    found = true
+                }
+            }
+            if !found { continue }
+        }
+        if selected is .Some(_) { fail farm_err(.Invalid, "ambiguous provider rate") }
+        selected = .Some(row)
+    }
+    if selected is .None { fail farm_err(.Invalid, "no matching provider offer") }
+    let row = selected ?? fail adp_bad_price_err()
+    let vram_node = doc.pointer(row, q.vram) ?? fail adp_bad_data_err()
+    let vram_u = doc.as_u64(vram_node)
+    let vram_ok = if vram_u is .Some(v) { v == p.vram_gb.to_u64() } else { false }
+    let vram_str_ok = false
+    let vram_s = doc.as_str(vram_node)
+    if vram_s is .Some(vs) { if vs == "${p.vram_gb} GB" { vram_str_ok = true } }
+    if !(adp_matches(doc, row, q.require) && (vram_ok || vram_str_ok)) {
+        fail farm_err(.Invalid, "provider offer does not match requested hardware or units")
+    }
+    let price_node = doc.pointer(row, q.price) ?? fail adp_bad_price_err()
+    let rate = adp_unit_hourly(q.unit, doc, price_node)?
+    adp_ceiling(p, rate)?
+}
+
+pub fn adp_parse_quote_response(a: AdpAdapter, p: AdpPreset, status: u16, body: [u8]) -> u64 fails { FarmError } {
+    if status != 200u16 { fail farm_err(.Unavailable, "provider catalog unavailable") }
+    let doc = adp_parse_response_doc(body)?
+    adp_quote_rate(a, p, doc, doc.root())?
+}
+
+priv fn adp_resource_id(a: AdpAdapter, doc: JsonDoc, row: u32) -> str fails { FarmError } {
+    let id = adp_text(doc, row, a.resource.id)?
+    if !adp_identifier(id) || adp_contains(id, "bkt1_") { fail adp_bad_owner_err() }
+    id
+}
+
+priv fn adp_resource_live(a: AdpAdapter, doc: JsonDoc, row: u32, r#namespace: str, tag: str) -> bool fails { FarmError } {
+    if adp_text(doc, row, a.resource.tag)? != tag || !adp_matches(doc, row, a.resource.require) { fail adp_bad_owner_err() }
+    if a.resource.r#namespace is .Some(ns_path) {
+        if adp_text(doc, row, ns_path)? != r#namespace { fail adp_bad_owner_err() }
+    }
+    let state = adp_text(doc, row, a.resource.state)?
+    !a.resource.terminal.contains(state)
+}
+
+priv fn adp_created_from_doc(a: AdpAdapter, launch: AdpLaunch, doc: JsonDoc, row: u32) -> (str, Option<u64>) fails { FarmError } {
+    let id = adp_resource_id(a, doc, row)?
+    let echoed: Option<u64> = .None
+    if a.create.echo is .Some(echo) {
+        let live = adp_resource_live(a, doc, row, launch.r#namespace, launch.tag)?
+        if !live || adp_text(doc, row, echo.gpu)? != launch.preset.gpu || !adp_matches(doc, row, echo.require) { fail adp_bad_owner_err() }
+        if echo.cloud is .Some(cpath) {
+            if adp_text(doc, row, cpath)? != launch.preset.cloud { fail adp_bad_owner_err() }
+        }
+        if echo.price_usd is .Some(ppath) {
+            let pn = doc.pointer(row, ppath) ?? fail adp_bad_price_err()
+            let rate = adp_unit_hourly(AdpUnit.UsdPerHour, doc, pn)?
+            adp_ceiling(launch.preset, rate)?
+            echoed = .Some(rate)
+        }
+    } else {
+        let state = adp_text(doc, row, a.resource.state)?
+        if a.resource.terminal.contains(state) { fail adp_bad_owner_err() }
+        if doc.pointer(row, a.resource.tag) is .Some(_) {
+            if adp_text(doc, row, a.resource.tag)? != launch.tag { fail adp_bad_owner_err() }
+        }
+    }
+    (id, echoed)
+}
+
+pub fn adp_extract_refusal_detail(doc: JsonDoc, node: u32, secrets: Vec<str>) -> Option<str> {
+    let parts = Vec.new<str>()
+    let raw_parts = Vec.new<str>()
+    if doc.kind(node) is .Obj {
+        let d = doc.obj_get(node, "detail")
+        if d is .Some(dn) {
+            if doc.kind(dn) is .Str { raw_parts.push(doc.as_str(dn) ?? "") }
+        }
+        let e = doc.obj_get(node, "error")
+        if e is .Some(en) {
+            if doc.kind(en) is .Str { raw_parts.push(doc.as_str(en) ?? "") }
+            else if doc.kind(en) is .Obj {
+                let ed = doc.obj_get(en, "detail")
+                if ed is .Some(x) { if doc.kind(x) is .Str { raw_parts.push(doc.as_str(x) ?? "") } }
+                let em = doc.obj_get(en, "message")
+                if em is .Some(x) { if doc.kind(x) is .Str { raw_parts.push(doc.as_str(x) ?? "") } }
+            }
+        }
+        let m = doc.obj_get(node, "message")
+        if m is .Some(mn) {
+            if doc.kind(mn) is .Str { raw_parts.push(doc.as_str(mn) ?? "") }
+        }
+    }
+    for raw in raw_parts {
+        let cleaned = ""
+        for c in std.text.chars(raw) {
+            if c < 0x20u32 || (c >= 0x7fu32 && c <= 0x9fu32) { cleaned.push_byte(' ') } else { cleaned.push_char(c) }
+        }
+        let words = std.text.split_whitespace(cleaned)
+        let text = std.text.join(words, " ")
+        if text.len() == 0u64 { continue }
+        for secret in secrets {
+            if secret.len() > 0u64 && adp_contains(text, secret) { text = text.replace(secret, "[redacted]") }
+        }
+        let trimmed = std.text.trim(text.clone())
+        if trimmed.len() > 0u64 && !parts.contains(trimmed.clone()) { parts.push(trimmed.clone()) }
+    }
+    if parts.len() == 0u64 { return .None }
+    let joined = std.text.join(parts, " — ")
+    let bounded = ""
+    let count: u64 = 0u64
+    for c in std.text.chars(joined) {
+        if count >= adp_MAX_REFUSAL_DETAIL_CHARS { break }
+        bounded.push_char(c)
+        count = count + 1u64
+    }
+    let trimmed = std.text.trim(bounded)
+    if trimmed.len() == 0u64 { return .None }
+    .Some(trimmed)
+}
+
+pub fn adp_extract_refusal_detail_body(body: [u8], secrets: Vec<str>) -> Option<str> {
+    let doc = adp_error_doc(body)
+    let root = doc.root()
+    if !(doc.kind(root) is .Obj) { return .None }
+    adp_extract_refusal_detail(doc, root, secrets)
+}
+
+pub fn adp_is_transient_capacity_refusal(code: u16, detail: Option<str>) -> bool needs {} {
+    if !(code == 400u16 || code == 429u16 || code == 503u16) { return false }
+    if detail is .None { return false }
+    let d = detail ?? ""
+    let lower = std.text.ascii_lower_str(d)
+    if adp_contains(lower, "fund") || adp_contains(lower, "balance") || adp_contains(lower, "credit") || adp_contains(lower, "billing") || adp_contains(lower, "payment") { return false }
+    let m = adp_contains(lower, "does not have the resources to deploy")
+        || adp_contains(lower, "does not have the resources")
+        || adp_contains(lower, "try a different machine")
+        || adp_contains(lower, "no longer any instances available")
+        || adp_contains(lower, "no longer any instances")
+        || adp_contains(lower, "no available")
+        || adp_contains(lower, "no instances")
+        || adp_contains(lower, "no machines")
+        || adp_contains(lower, "not available")
+        || adp_contains(lower, "not enough resources")
+        || adp_contains(lower, "not enough free")
+        || adp_contains(lower, "out of stock")
+        || adp_contains(lower, "capacity")
+        || adp_contains(lower, "supply")
+        || adp_contains(lower, "insufficient")
+    m || (code == 400u16 && adp_contains(lower, "unavailable"))
+}
+
+pub fn adp_is_preset_fallback_refusal(code: u16, detail: Option<str>) -> bool needs {} {
+    if adp_is_transient_capacity_refusal(code, detail.clone()) { return true }
+    if !(code == 400u16 || code == 404u16 || code == 409u16 || code == 422u16 || code == 429u16 || code == 503u16) { return false }
+    if detail is .None { return false }
+    let lower = std.text.ascii_lower_str(detail ?? "")
+    if adp_contains(lower, "fund") || adp_contains(lower, "balance") || adp_contains(lower, "credit") || adp_contains(lower, "billing") || adp_contains(lower, "payment")
+        || adp_contains(lower, "unauthorized") || adp_contains(lower, "forbidden") || adp_contains(lower, "api key")
+        || adp_contains(lower, "invalid token") || adp_contains(lower, "invalid image") { return false }
+    adp_contains(lower, "stock") || adp_contains(lower, "capacity") || adp_contains(lower, "unavailable")
+        || adp_contains(lower, "available") || adp_contains(lower, "supply") || adp_contains(lower, "no gpu")
+        || adp_contains(lower, "not found") || adp_contains(lower, "no resources") || adp_contains(lower, "insufficient")
+}
+
+pub fn adp_classify_refusal(code: u16, detail: Option<str>) -> AdpRefusalClass needs {} {
+    if adp_is_transient_capacity_refusal(code, detail.clone()) { return .Capacity }
+    let lower = std.text.ascii_lower_str(detail ?? "")
+    if adp_contains(lower, "fund") || adp_contains(lower, "balance") || adp_contains(lower, "credit") || adp_contains(lower, "billing") || adp_contains(lower, "payment") { return .Billing }
+    if code == 401u16 || code == 403u16 || adp_contains(lower, "unauthorized") || adp_contains(lower, "forbidden") || adp_contains(lower, "api key") || adp_contains(lower, "invalid token") { return .Auth }
+    if code == 400u16 || code == 403u16 || code == 404u16 || code == 409u16 || code == 422u16 { return .Permanent }
+    if code == 408u16 || code == 429u16 || code == 503u16 || (code >= 500u16 && code <= 599u16) { return .Ambiguous }
+    .Permanent
+}
+
+pub fn adp_format_refusal(code: u16, detail: Option<str>) -> str needs {} {
+    if detail is .Some(d) {
+        if d.len() > 0u64 { return "provider refused create (HTTP ${code}): ${d}" }
+    }
+    "provider refused create (HTTP ${code})"
+}
+
+pub fn adp_classify_create_response(a: AdpAdapter, launch: AdpLaunch, code: u16, body: [u8], key: str) -> AdpCreation fails { FarmError } {
+    if code >= 200u16 && code <= 202u16 {
+        let doc = adp_parse_response_doc(body)?
+        let pair = adp_created_from_doc(a, launch, doc, doc.root())?
+        let (id, rate) = pair
+        return AdpCreation.Accepted { id: id, observed_live: a.create.echo is .Some(_), rate_micro: rate }
+    }
+    if code == 400u16 || code == 403u16 || code == 404u16 || code == 409u16 || code == 422u16 {
+        let secrets = Vec.new<str>()
+        secrets.push(key.clone())
+        secrets.push(launch.token.clone())
+        let detail = adp_extract_refusal_detail_body(body, secrets)
+        return AdpCreation.Refused { code: code, detail: detail }
+    }
+    if code == 429u16 || code == 503u16 {
+        let secrets = Vec.new<str>()
+        secrets.push(key.clone())
+        secrets.push(launch.token.clone())
+        let detail = adp_extract_refusal_detail_body(body, secrets)
+        if adp_is_transient_capacity_refusal(code, detail.clone()) {
+            return AdpCreation.Refused { code: code, detail: detail }
+        }
+        fail farm_err(.Unavailable, "provider did not confirm creation")
+    }
+    fail farm_err(.Unavailable, "provider did not confirm creation")
+}
+
+pub fn adp_parse_create_id(a: AdpAdapter, body: [u8]) -> Option<str> fails { FarmError } {
+    let doc = adp_parse_response_doc(body)?
+    let id = adp_resource_id(a, doc, doc.root())?
+    .Some(id)
+}
+
+pub fn adp_parse_list_response(a: AdpAdapter, r#namespace: str, tag: str, status: u16, body: [u8]) -> Vec<str> fails { FarmError } {
+    if status != 200u16 { fail adp_bad_page_err() }
+    let doc = adp_parse_response_doc(body)?
+    let rows = adp_page_rows(doc, doc.root(), a.list.page, a.list.rows)?
+    let seen = Vec.new<str>()
+    let ids = Vec.new<str>()
+    for row in rows {
+        let id = adp_resource_id(a, doc, row)?
+        if seen.contains(id.clone()) { fail adp_bad_page_err() }
+        seen.push(id.clone())
+        if adp_text(doc, row, a.resource.tag)? == tag && adp_resource_live(a, doc, row, r#namespace, tag)? {
+            ids.push(id)
+        }
+    }
+    ids
+}
+
+pub fn adp_parse_status_response(a: AdpAdapter, r#namespace: str, id: str, tag: str, status: u16, body: [u8]) -> AdpPresence fails { FarmError } {
+    if status == 404u16 { return AdpPresence.Missing }
+    if status != 200u16 { fail adp_bad_owner_err() }
+    let doc = adp_parse_response_doc(body)?
+    let row = doc.root()
+    if adp_resource_id(a, doc, row)? != id { fail adp_bad_owner_err() }
+    if adp_resource_live(a, doc, row, r#namespace, tag)? { AdpPresence.Live } else { AdpPresence.Terminal }
+}
+
+priv fn adp_health_inner(a: AdpAdapter, doc: JsonDoc, row: u32, r#namespace: str, id: str, tag: str) -> AdpHealth fails { FarmError } {
+    if adp_resource_id(a, doc, row)? != id { fail adp_bad_owner_err() }
+    if adp_text(doc, row, a.resource.tag)? != tag || !adp_matches(doc, row, a.resource.require) { fail adp_bad_owner_err() }
+    if a.resource.r#namespace is .Some(ns_path) {
+        if adp_text(doc, row, ns_path)? != r#namespace { fail adp_bad_owner_err() }
+    }
+    let state = adp_text(doc, row, a.resource.state)?
+    if a.resource.terminal.contains(state.clone()) { return AdpHealth.Terminated }
+    if a.resource.unhealthy.contains(state) { return AdpHealth.Unhealthy }
+    AdpHealth.Healthy
+}
+
+pub fn adp_parse_health_response(a: AdpAdapter, r#namespace: str, id: str, tag: str, status: u16, body: [u8]) -> AdpHealth needs {} {
+    if status == 404u16 { return .Unknown }
+    if !adp_identifier(id) { return .Unknown }
+    let slots = Vec.new<(str, str)>()
+    slots.push(("{namespace}", r#namespace.clone()))
+    slots.push(("{id}", id.clone()))
+    let p = try { adp_route(a.status, slots)? } catch { _ => return .Unknown }
+    let _ = p
+    if status != 200u16 { return .Unknown }
+    let res: AdpHealth = try {
+        let doc = adp_parse_response_doc(body)?
+        adp_health_inner(a, doc, doc.root(), r#namespace, id, tag)?
+    } catch { _ => AdpHealth.Unknown }
+    res
+}
+
+pub fn adp_parse_terminate_response(status: u16) -> () fails { FarmError } {
+    if (status >= 200u16 && status <= 299u16) || status == 404u16 { return }
+    fail farm_err(.Conflict, "provider termination pending")
+}
+
+priv fn adp_region_from_tz_name(tz: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(tz.clone())
+    if adp_contains(lower, "europe/") || adp_contains(lower, "atlantic/reykjavik") { return .Some("EU") }
+    if adp_contains(lower, "america/") || adp_contains(lower, "us/") || adp_contains(lower, "canada/") { return .Some("US") }
+    if adp_contains(lower, "asia/") { return .Some("AP") }
+    if adp_contains(lower, "australia/") || adp_contains(lower, "pacific/auckland") { return .Some("OC") }
+    .None
+}
+
+pub fn adp_detect_nearby_region_code(tz: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if tz.len() > 0u64 {
+        let r = adp_region_from_tz_name(tz)
+        if r is .Some(code) { return code }
+    }
+    let link_opt: Option<str> = try { Option.Some(std.sys.Fs.read_link("/etc/localtime")?) } catch { _ => Option.None }
+    if link_opt is .Some(target) {
+        let r = adp_region_from_tz_name(target)
+        if r is .Some(code) { return code }
+    }
+    let off_opt: Option<i64> = try { Option.Some(std.sys.Clock.zone_offset(std.sys.Clock.wall())?) } catch { _ => Option.None }
+    if off_opt is .Some(secs) {
+        let hours = secs / 3600i64
+        if hours >= -11i64 && hours <= -2i64 { return "US" }
+        if hours >= -1i64 && hours <= 4i64 { return "EU" }
+        if hours >= 5i64 && hours <= 9i64 { return "AP" }
+        if hours >= 10i64 && hours <= 14i64 { return "OC" }
+        return "US"
+    }
+    "EU"
+}
+
+pub fn adp_expand_region_preference(spec: str, tz: str) -> (Option<str>, Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let trimmed = std.text.trim(spec.clone())
+    if trimmed.len() == 0u64 || trimmed.len() > 256u64 { fail farm_err(.Invalid, "invalid cloud region") }
+    let effective = if std.text.eq_ignore_ascii_case(trimmed.clone(), "auto") { adp_detect_nearby_region_code(tz) } else { trimmed.clone() }
+    let upper = std.text.ascii_upper_str(effective)
+    let none: Option<str> = .None
+    let ids = Vec.new<str>()
+    if upper == "EU" || upper == "EUR" || upper == "EUROPE" {
+        let list = ["EU-RO-1", "EU-NL-1", "EU-CZ-1", "EU-SE-1", "EU-FR-1", "EUR-IS-1", "EUR-IS-2"]
+        for s in list { ids.push(s.clone()) }
+        return (Option.Some("EUROPE"), ids)
+    }
+    if upper == "US" || upper == "NA" || upper == "NORTH_AMERICA" || upper == "NORTH-AMERICA" {
+        let list = ["US-TX-3", "US-TX-4", "US-KS-2", "US-GA-2", "US-IL-1", "US-CA-2", "US-DE-1", "US-NC-1", "US-WA-1"]
+        for s in list { ids.push(s.clone()) }
+        return (Option.Some("NORTH_AMERICA"), ids)
+    }
+    if upper == "CA" || upper == "CANADA" {
+        let list = ["CA-MTL-1", "CA-MTL-2", "CA-MTL-3"]
+        for s in list { ids.push(s.clone()) }
+        return (Option.None, ids)
+    }
+    if upper == "AP" || upper == "APAC" || upper == "ASIA" {
+        let list = ["AP-JP-1", "SEA-SG-1"]
+        for s in list { ids.push(s.clone()) }
+        return (Option.Some("ASIA"), ids)
+    }
+    if upper == "OC" || upper == "OCEANIA" || upper == "AU" {
+        let list = ["OC-AU-1"]
+        for s in list { ids.push(s.clone()) }
+        return (Option.Some("OCEANIA"), ids)
+    }
+    for part in std.text.split(trimmed, ",") {
+        if part.len() == 0u64 || ids.len() >= 16u64 || !adp_identifier(part) || ids.contains(part.clone()) {
+            fail farm_err(.Invalid, "invalid datacenter or region preference")
+        }
+        ids.push(part.clone())
+    }
+    if ids.len() == 0u64 { fail farm_err(.Invalid, "invalid datacenter or region preference") }
+    (none, ids)
+}
+
+pub fn adp_rank_datacenters(gpu: str, doc: JsonDoc, rows_node: u32) -> Vec<str> needs {} {
+    let ranks = Vec.new<u64>()
+    let ids = Vec.new<str>()
+    if !(doc.kind(rows_node) is .Arr) { return ids }
+    let count = doc.arr_len(rows_node)
+    let i: u64 = 0u64
+    while i < count {
+        let dc_opt = doc.arr_at(rows_node, i)
+        if dc_opt is .Some(dc) {
+            let id_opt = doc.obj_get(dc, "id")
+            if id_opt is .Some(idn) {
+                let id_s = doc.as_str(idn)
+                if id_s is .Some(idv) {
+                    if adp_identifier(idv) {
+                        let gpus_opt = doc.obj_get(dc, "gpuAvailability")
+                        if gpus_opt is .Some(gn) {
+                            if doc.kind(gn) is .Arr {
+                                let gc = doc.arr_len(gn)
+                                let gi: u64 = 0u64
+                                while gi < gc {
+                                    let gopt = doc.arr_at(gn, gi)
+                                    if gopt is .Some(g) {
+                                        let gid_opt = doc.obj_get(g, "id")
+                                        if gid_opt is .Some(gidn) {
+                                            let gid = doc.as_str(gidn)
+                                            if gid is .Some(gv) {
+                                                if gv == gpu {
+                                                    let av_opt = doc.obj_get(g, "availability")
+                                                    if av_opt is .Some(avn) {
+                                                        let av = doc.as_str(avn)
+                                                        if av is .Some(avv) {
+                                                            let r_opt: Option<u64> = if avv == "HIGH" { Option.Some(0u64) } else if avv == "MEDIUM" { Option.Some(1u64) } else if avv == "LOW" { Option.Some(2u64) } else { Option.None }
+                                                            if r_opt is .Some(rv) {
+                                                                if !ids.contains(idv.clone()) {
+                                                                    ranks.push(rv)
+                                                                    ids.push(idv.clone())
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    gi = gi + 1u64
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    let a: u64 = 1u64
+    while a < ranks.len() {
+        let kr = ranks[a]
+        let kid = ids[a].clone()
+        let j: u64 = a
+        while j > 0u64 && ranks[j - 1u64] > kr {
+            ranks[j] = ranks[j - 1u64]
+            let prev = ids[j - 1u64].clone()
+            ids[j] = prev
+            j = j - 1u64
+        }
+        ranks[j] = kr
+        ids[j] = kid
+        a = a + 1u64
+    }
+    let out = Vec.new<str>()
+    let take = if ids.len() > 16u64 { 16u64 } else { ids.len() }
+    let k: u64 = 0u64
+    while k < take { out.push(ids[k].clone()); k = k + 1u64 }
+    out
+}
+
+pub fn adp_parse_datacenters_response(gpu: str, body: [u8]) -> Vec<str> needs {} {
+    let doc_opt: Option<JsonDoc> = try { Option.Some(json_parse_strict(body, 64u64, true)?) } catch { _ => Option.None }
+    if doc_opt is .None || !adp_safe_json_integers(body) { return Vec.new<str>() }
+    let doc = doc_opt ?? return Vec.new<str>()
+    let root = doc.root()
+    let rows_opt = doc.obj_get(root, "dataCenters")
+    if rows_opt is .None { return Vec.new<str>() }
+    let rows = rows_opt ?? return Vec.new<str>()
+    adp_rank_datacenters(gpu, doc, rows)
+}

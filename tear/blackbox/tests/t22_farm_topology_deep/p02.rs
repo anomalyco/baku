@@ -740,7 +740,6 @@ fn p_bb_22d_02_selective_revoke_blocks_reconnect_and_keeps_sibling_rendering() {
 /// resumed must clear its local pairing and stop retrying once home refuses it,
 /// while its paired sibling stays idle.
 #[test]
-#[ignore = "known-bug: crates/ba-farm/src/home.rs:92-95 closes offline-revoked LAN peers with reason 'denied' while crates/ba-farm/src/worker.rs:7353-7357 only clears local pairing on 'revoked', so a resumed worker stays paired=true and retries indefinitely"]
 fn p_bb_22d_02_offline_revoked_worker_clears_pairing() {
     let prop = "P-BB-22D-02-05";
     let cluster = FarmCluster::new("t22-p02-05", 2).expect("offline revoke cluster");

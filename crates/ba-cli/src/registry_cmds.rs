@@ -6,8 +6,8 @@ use crate::output;
 use ba_spec::{CommandSpec, SpecRegistry, describe};
 use serde_json::{Value, json};
 
-const STUDIO: &str = r#"Everything is authored in Blood 0.0.26 (ba run) and assembled with ba edit — scenes, geometry, instancing, point clouds, motion, GPU physics, shaders, QA, sheets, audio, and MP4s.
-Baku — Blood 0.0.26 (`use baku;`) 3D, simulation, rendering & media engine
+const STUDIO: &str = r#"Everything is authored in Blood 0.0.28 (ba run) and assembled with ba edit — scenes, geometry, instancing, point clouds, motion, GPU physics, shaders, QA, sheets, audio, and MP4s.
+Baku — Blood 0.0.28 (`use baku;`) 3D, simulation, rendering & media engine
 Usage: ba run scene.blood --session s01 --preset workbench --render block.png  (stdin: `ba run -`)
 
 Guide sections (`ba guide <section>` | `ba guide <ext-id> [topic]`):
@@ -33,11 +33,11 @@ SDK files: ~/.local/share/baku/current/bindings/blood/*.blood (or bindings/blood
 pub(crate) fn help_text() -> String {
     let mut text = format!(
         r#"Baku CLI (ba {}) - native, agent-first 3D, texture, simulation, rendering
-and media engine. Author scenes in Blood 0.0.26 (`ba run *.blood`) or drive
+and media engine. Author scenes in Blood 0.0.28 (`ba run *.blood`) or drive
 native CLI/GPU tools directly. Compatible with .blend files (--native-strict
 keeps a session in process).
 
-Quick start: Blood 0.0.26 direct-engine scripting
+Quick start: Blood 0.0.28 direct-engine scripting
   ba run scene.blood --render hero.png --spp 32 --out model.glb --device GPU
   ba program.run --path scene.blood --render hero.png --device GPU
   ba guide              # Single Baku guide (quickstart, SDK, edit, physics)
@@ -97,7 +97,7 @@ Global flags (anywhere before --)
   -V, --version            Print the version
 
 Environment
-  BLOOD / BA_BLOOD_BIN     Override the Blood 0.0.26 compiler binary
+  BLOOD / BA_BLOOD_BIN     Override the Blood 0.0.28 compiler binary
   BAKU_GPU=auto|1|0        Select daemon GPU support
   BAKU_DAEMON_BIN          Override the daemon executable
   BAKU_CONFIG              Override the config file path

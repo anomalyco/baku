@@ -13,7 +13,6 @@ mod engine;
 mod eval;
 pub mod ext;
 mod failure_site;
-pub mod farm;
 mod film;
 mod garment;
 mod fluid;
@@ -55,7 +54,6 @@ pub use dynamics::*;
 pub use engine::*;
 pub use ext::*;
 pub use failure_site::{FailureSite, last_failure_site};
-pub use farm::*;
 pub use film::*;
 pub use garment::*;
 pub use fluid::*;
@@ -97,7 +95,7 @@ use std::{
     fs,
     panic::{AssertUnwindSafe, catch_unwind},
     process::Command,
-    ptr::NonNull,
+    ptr::{self, NonNull},
     sync::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -424,6 +422,54 @@ fn remove<T>(table: &Table<T>, id: u64) -> Result {
         .ok_or_else(bad_handle)?;
     drop(item);
     Ok(())
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BaBytes {
+    pub data: *mut u8,
+    pub len: usize,
+    pub capacity: usize,
+}
+
+impl Default for BaBytes {
+    fn default() -> Self {
+        Self {
+            data: ptr::null_mut(),
+            len: 0,
+            capacity: 0,
+        }
+    }
+}
+
+/// # Safety
+/// `bytes` must point to a writable, aligned `BaBytes` initialized to zero or returned by Baku.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_bytes_free(bytes: *mut BaBytes) -> BaStatus {
+    boundary(|| {
+        let slot = pointer(bytes)?;
+        let current = unsafe { slot.read() };
+        if current.data.is_null() {
+            if current.len != 0 || current.capacity != 0 {
+                return Err(invalid("corrupt null BaBytes length or capacity"));
+            }
+            return Ok(());
+        }
+        if current.capacity == 0
+            || current.len > current.capacity
+            || current.capacity > isize::MAX as usize
+        {
+            return Err(invalid("invalid BaBytes capacity"));
+        }
+        unsafe {
+            slot.write(BaBytes::default());
+            drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
+                current.data,
+                current.capacity,
+            )));
+        }
+        Ok(())
+    })
 }
 
 fn pointer<T>(p: *mut T) -> Result<NonNull<T>> {

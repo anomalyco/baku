@@ -19,9 +19,6 @@ path = "src/main.rs"
 ba-protocol = { path = "../crates/ba-protocol" }
 ba-spec = { path = "../crates/ba-spec" }
 ba-supervisor = { path = "../crates/ba-supervisor", features = ["farm"] }
-# The cloud_farm host drives the real broker at its transport boundary.
-# These hooks are confined to this isolated Tear workspace.
-ba-farm = { path = "../crates/ba-farm", features = ["test-hooks"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "io-util", "time", "macros"] }
 ba-imaging = { path = "../crates/ba-imaging" }
 ba-test-support = { path = "../crates/ba-test-support" }
@@ -65,7 +62,6 @@ crc32fast = "1"
 http = "1"
 ba-commands = { path = "../crates/ba-commands", features = ["farm", "test-hooks"] }
 blake3 = "1"
-ba-daemon = { path = "../crates/ba-daemon", features = ["test-hooks"] }
 ba-mcp = { path = "../crates/ba-mcp" }
 ba-cli = { path = "../crates/ba-cli", features = ["test-hooks"] }
 sha2 = "0.10"
@@ -74,7 +70,3 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 regex-lite = "0.1"
 ufbx-write = { path = "../crates/ufbx-write" }
 ufbx = "0.11.7"
-
-# iroh-blobs with the stale-complete-entry repair fix: see third_party/iroh-blobs-0.105.0/README.baku.md.
-[patch.crates-io]
-iroh-blobs = { path = "../third_party/iroh-blobs-0.105.0" }

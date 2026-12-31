@@ -1,0 +1,1671 @@
+namespace ba_farm
+
+// Deterministic unit tests for codec, wire, invite/trust, manifest, outbox,
+// journal, scheduler, image validation and the Iroh loopback transport.
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+priv fn ftest_seed32(byte: u8) -> Hash32 {
+    let raw: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        raw[i] = byte
+        i = i + 1u64
+    }
+    Hash32 { raw: raw }
+}
+
+priv fn ftest_id16(byte: u8) -> Id16 {
+    let raw: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        raw[i] = byte
+        i = i + 1u64
+    }
+    Id16 { raw: raw }
+}
+
+priv fn ftest_now_s() -> u64 needs { std.sys.Clock } {
+    let s = fos_wall_secs()
+    if s < 0i64 { 0u64 } else { s.to_u64() }
+}
+
+priv fn ftest_addr_for(home_id: Hash32) -> EndpointAddr {
+    let routes = Vec.new<TransportAddr>()
+    routes.push(.Ip { addr: SockAddr { ip: .V4 { octets: [127u8, 0u8, 0u8, 1u8] }, port: 43123u16 } })
+    EndpointAddr { id: home_id, addrs: routes }
+}
+
+priv fn ftest_clone_bytes(data: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(data.len())
+    out.push_bytes(data)
+    out
+}
+
+priv fn ftest_replace_byte(data: [u8], at: u64, value: u8) -> Vec<u8> {
+    let out = ftest_clone_bytes(data)
+    out[at] = value
+    out
+}
+
+priv fn ftest_append_byte(data: [u8], value: u8) -> Vec<u8> {
+    let out = ftest_clone_bytes(data)
+    out.push_byte(value)
+    out
+}
+
+priv fn ftest_upper_first_letter(s: str, from: u64) -> Option<str> {
+    let out = std.text.with_capacity(s.len())
+    let done = false
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if !done && i >= from && b >= 'a' && b <= 'z' {
+            out.push_byte(std.text.ascii_upper(b))
+            done = true
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    if done { .Some(out) } else { .None }
+}
+
+priv fn ftest_flip_last(s: str) -> str {
+    let n = s.len()
+    if n == 0u64 { return s.clone() }
+    let at = n - 1u64
+    let b = s.byte(at)
+    let next: u8 = if b == 'a' { 'b' } else if b == '0' { '1' } else if b == 'A' { 'B' } else if b == '2' { '3' } else { 'a' }
+    let out = std.text.with_capacity(n)
+    if at > 0u64 { out.push(s[0..at]) }
+    out.push_byte(next)
+    out
+}
+
+priv fn ftest_png_chunk(mut out: Vec<u8>, kind: [u8], body: [u8]) {
+    let crc_buf = Vec.with_capacity<u8>(kind.len() + body.len())
+    crc_buf.push_bytes(kind)
+    crc_buf.push_bytes(body)
+    let crc = crc32_ieee(crc_buf.view_of())
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(kind)
+    out.push_bytes(body)
+    out.push_u32_be(crc)
+}
+
+priv fn ftest_adler32(data: [u8]) -> u32 {
+    let a: u32 = 1u32
+    let b: u32 = 0u32
+    let i: u64 = 0u64
+    while i < data.len() {
+        a = (a + data[i].to_u32()) % 65521u32
+        b = (b + a) % 65521u32
+        i = i + 1u64
+    }
+    (b << 16u32) | a
+}
+
+priv fn ftest_zlib_stored(raw: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_byte(0x78u8)
+    out.push_byte(0x01u8)
+    let n = raw.len().to_u16()
+    out.push_byte(0x01u8)
+    out.push_u16_le(n)
+    out.push_u16_le(65535u16 - n)
+    out.push_bytes(raw)
+    out.push_u32_be(ftest_adler32(raw))
+    out
+}
+
+priv struct FtestPngOpts {
+    pub w: u32,
+    pub h: u32,
+    pub color: u8,
+    pub depth: u8,
+    pub interlace: u8,
+    pub text: bool,
+    pub unknown_critical: bool,
+}
+
+priv fn ftest_png_opts(w: u32, h: u32, color: u8) -> FtestPngOpts {
+    FtestPngOpts { w: w, h: h, color: color, depth: 8u8, interlace: 0u8, text: false, unknown_critical: false }
+}
+
+priv fn ftest_png_build(o: FtestPngOpts) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let sig: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+    out.push_bytes(sig)
+    let ihdr = Vec.new<u8>()
+    ihdr.push_u32_be(o.w)
+    ihdr.push_u32_be(o.h)
+    ihdr.push_byte(o.depth)
+    ihdr.push_byte(o.color)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(o.interlace)
+    ftest_png_chunk(mut out, b"IHDR", ihdr.view_of())
+    if o.text {
+        ftest_png_chunk(mut out, b"tEXt", b"Comment\x00hello")
+    }
+    if o.unknown_critical {
+        ftest_png_chunk(mut out, b"ABCD", b"")
+    }
+    let channels: u64 = if o.color == 6u8 { 4u64 } else { 3u64 }
+    let bps: u64 = if o.depth == 16u8 { 2u64 } else { 1u64 }
+    let row_len = o.w.to_u64() * channels * bps
+    let raw = Vec.new<u8>()
+    let y: u64 = 0u64
+    while y < o.h.to_u64() {
+        raw.push_byte(0u8)
+        let x: u64 = 0u64
+        while x < row_len {
+            raw.push_byte(((x * 7u64 + y * 31u64) % 251u64).to_u8())
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    let z = ftest_zlib_stored(raw.view_of())
+    ftest_png_chunk(mut out, b"IDAT", z.view_of())
+    ftest_png_chunk(mut out, b"IEND", b"")
+    out
+}
+
+priv fn ftest_png_rgb(w: u32, h: u32) -> Vec<u8> {
+    ftest_png_build(ftest_png_opts(w, h, 2u8))
+}
+
+priv fn ftest_png_rgba(w: u32, h: u32) -> Vec<u8> {
+    ftest_png_build(ftest_png_opts(w, h, 6u8))
+}
+
+// ---------------------------------------------------------------------------
+// codec.blood
+// ---------------------------------------------------------------------------
+
+test "codec canonical LEB128, zigzag, cursor trailing-byte reject and FNV-1a" {
+    let w = BinWriter.new()
+    w.put_var_u64(0u64)
+    w.put_var_u64(127u64)
+    w.put_var_u64(128u64)
+    w.put_var_u64(std.u64.MAX)
+    w.put_var_u32(300u32)
+    w.put_var_u16(65535u16)
+    w.put_var_i32(-1i32)
+    w.put_var_i32(1i32)
+    w.put_var_i64(-9000000000i64)
+    let bytes = BinWriter.into_vec(move w)
+    let c = BinCur.new()
+    assert c.get_var_u64(bytes)? == 0u64
+    assert c.get_var_u64(bytes)? == 127u64
+    assert c.get_var_u64(bytes)? == 128u64
+    assert c.get_var_u64(bytes)? == std.u64.MAX
+    assert c.get_var_u32(bytes)? == 300u32
+    assert c.get_var_u16(bytes)? == 65535u16
+    assert c.get_var_i32(bytes)? == -1i32
+    assert c.get_var_i32(bytes)? == 1i32
+    assert c.get_var_i64(bytes)? == -9000000000i64
+    c.finish(bytes)?
+
+    let wz = BinWriter.new()
+    wz.put_var_i32(-1i32)
+    wz.put_var_i32(1i32)
+    wz.put_var_i32(-2i32)
+    wz.put_var_i32(63i32)
+    wz.put_var_i64(-1i64)
+    let z = BinWriter.into_vec(move wz)
+    assert z[0u64] == 0x01u8
+    assert z[1u64] == 0x02u8
+    assert z[2u64] == 0x03u8
+    assert z[3u64] == 0x7eu8
+    assert z[4u64] == 0x01u8
+
+    let overlong: [u8; 2] = [0x80u8, 0x00u8]
+    let c1 = BinCur.new()
+    let over_bad = try { let _ = c1.get_var_u64(overlong)?; false } catch { CodecError { .. } => true }
+    assert over_bad
+    let c2 = BinCur.new()
+    let over_u32_bad = try { let _ = c2.get_var_u32(overlong)?; false } catch { CodecError { .. } => true }
+    assert over_u32_bad
+
+    let ten_bad: [u8; 10] = [0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x02u8]
+    let c3 = BinCur.new()
+    let ten_bad_res = try { let _ = c3.get_var_u64(ten_bad)?; false } catch { CodecError { .. } => true }
+    assert ten_bad_res
+    let ten_ok: [u8; 10] = [0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x01u8]
+    let c4 = BinCur.new()
+    assert c4.get_var_u64(ten_ok)? == std.u64.MAX
+
+    let two: [u8; 2] = [7u8, 9u8]
+    let c5 = BinCur.new()
+    assert c5.get_u8(two)? == 7u8
+    let trail = try { c5.finish(two)?; false } catch { CodecError { .. } => true }
+    assert trail
+    let c6 = BinCur.new()
+    assert c6.get_opt_bool([0u8])? is .None
+    assert c6.rem([0u8]) == 0u64
+
+    assert fnv1a_64(b"") == 0xcbf29ce484222325u64
+    assert fnv1a_64(b"a") == 0xaf63dc4c8601ec8cu64
+    assert fnv1a_64(b"foobar") == 0x85944171f73967e8u64
+}
+
+test "codec strict hex, base32, hashes, ed25519, CRC32 and constant-time equality" {
+    let enc = hex_encode(b"\x00\xab\xff")
+    assert enc == "00abff"
+    let dec = hex_decode_strict_lower("00abff")?
+    assert bytes_eq(dec.view_of(), [0u8, 0xabu8, 0xffu8])
+    let up_bad = try { let _ = hex_decode_strict_lower("00ABFF")?; false } catch { CodecError { .. } => true }
+    assert up_bad
+    let odd_bad = try { let _ = hex_decode_strict_lower("abc")?; false } catch { CodecError { .. } => true }
+    assert odd_bad
+    let any = hex_decode_any("00ABFF")?
+    assert bytes_eq(any.view_of(), dec.view_of())
+    let h16 = hex_decode_16("00112233445566778899aabbccddeeff")?
+    assert hex_encode_16(h16) == "00112233445566778899aabbccddeeff"
+    let h32 = hex_decode_32("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
+    assert hex_encode_32(h32) == "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+
+    assert base32_lower_nopad_encode(b"\x00") == "aa"
+    let b0 = base32_lower_nopad_decode("aa")?
+    assert b0.len() == 1u64 && b0[0u64] == 0u8
+    let b_hello = base32_lower_nopad_encode(b"hello world")
+    let b_hello_dec = base32_lower_nopad_decode(b_hello)?
+    assert bytes_eq(b_hello_dec.view_of(), b"hello world")
+    let trailing_bad = try { let _ = base32_lower_nopad_decode("ab")?; false } catch { CodecError { .. } => true }
+    assert trailing_bad
+    let len_bad = try { let _ = base32_lower_nopad_decode("a")?; false } catch { CodecError { .. } => true }
+    assert len_bad
+    let upper_bad = try { let _ = base32_lower_nopad_decode("AA")?; false } catch { CodecError { .. } => true }
+    assert upper_bad
+
+    assert hex_encode(sha256_bytes(b"abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert hex_encode(sha256_two(b"a", b"bc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert hex_encode(sha256_three(b"a", b"b", b"c")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert hex_encode(blake3_bytes(b"")) == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    assert hex_encode(blake3_bytes(b"abc")) == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+    let dk1 = blake3_derive("Baku cloud farm ledger v1", b"payload")
+    let dk2 = blake3_derive("Baku cloud farm ledger v1", b"payload")
+    let dk3 = blake3_derive("other context", b"payload")
+    assert bytes_eq(dk1, dk2)
+    assert !bytes_eq(dk1, dk3)
+    let key: [u8; 32] = [9u8; 32]
+    let km1 = blake3_keyed(key, b"msg")
+    let km2 = blake3_keyed(key, b"msg")
+    assert bytes_eq(km1, km2)
+    assert crc32_ieee(b"123456789") == 0xcbf43926u32
+
+    let seed: [u8; 32] = [1u8; 32]
+    let pub = ed25519_pub(seed)
+    let msg: [u8; 5] = b"hello"
+    let sig = ed25519_sign(seed, msg)
+    assert ed25519_verify(pub, msg, sig)
+    let bad_sig = sig
+    bad_sig[10u64] = bad_sig[10u64] ^ 1u8
+    assert !ed25519_verify(pub, msg, bad_sig)
+    let bad_msg: [u8; 5] = b"hellp"
+    assert !ed25519_verify(pub, bad_msg, sig)
+    let other_pub = ed25519_pub([2u8; 32])
+    assert !ed25519_verify(other_pub, msg, sig)
+    assert sig64_from_slice(sig) is .Some(_)
+    assert hash32_from_slice(pub) is .Some(_)
+    assert id16_from_slice([0u8; 16]) is .Some(_)
+    assert hash32_from_slice([0u8; 31]) is .None
+
+    let a32: [u8; 32] = [3u8; 32]
+    let b32: [u8; 32] = [3u8; 32]
+    let c32: [u8; 32] = [3u8; 32]
+    c32[31u64] = 4u8
+    assert ct_eq_32(a32, b32)
+    assert !ct_eq_32(a32, c32)
+    assert ct_eq_bytes(b"same", b"same")
+    assert !ct_eq_bytes(b"same", b"sane")
+    assert !ct_eq_bytes(b"short", b"shorter")
+}
+
+test "codec strict JSON parser, pointer, unknown fields and writers" {
+    let src: [u8] = std.bytes.of_str("{\"a\":1,\"b\":[true,null,\"x\\uD83D\\uDE00\"],\"c\":-2}").view_of()
+    let doc = json_parse_strict(src, 16u64, true)?
+    let root = doc.root()
+    assert doc.kind(root) is .Obj
+    assert doc.obj_len(root) == 3u64
+    assert doc.obj_check_only_keys(root, ["a", "b", "c"])
+    assert !doc.obj_check_only_keys(root, ["a", "b"])
+    let a = doc.pointer(root, "/a") ?? 999u32
+    assert doc.as_i64(a) is .Some(1i64)
+    let s = doc.pointer(root, "/b/2") ?? 999u32
+    let emoji = doc.as_str(s) ?? ""
+    assert emoji.len() == 5u64
+    assert emoji.byte(0u64) == 'x'
+    assert emoji.byte(1u64) == 0xf0u8
+
+    let pdoc = json_parse_strict(std.bytes.of_str("{\"a/b\":{\"m~n\":5},\"arr\":[10,20]}").view_of(), 8u64, true)?
+    let proot = pdoc.root()
+    let esc = pdoc.pointer(proot, "/a~1b/m~0n") ?? 999u32
+    assert pdoc.as_i64(esc) is .Some(5i64)
+    let arr1 = pdoc.pointer(proot, "/arr/1") ?? 999u32
+    assert pdoc.as_i64(arr1) is .Some(20i64)
+    assert pdoc.pointer(proot, "/arr/01") is .None
+    assert pdoc.pointer(proot, "/arr/2") is .None
+    assert pdoc.pointer(proot, "arr/0") is .None
+
+    let dup_bad = try { let _ = json_parse_strict(std.bytes.of_str("{\"a\":1,\"a\":2}").view_of(), 8u64, true)?; false } catch { CodecError { .. } => true }
+    assert dup_bad
+    let trail_comma_arr = try { let _ = json_parse_strict(std.bytes.of_str("[1,2,]").view_of(), 8u64, true)?; false } catch { CodecError { .. } => true }
+    assert trail_comma_arr
+    let trail_comma_obj = try { let _ = json_parse_strict(std.bytes.of_str("{\"a\":1,}").view_of(), 8u64, true)?; false } catch { CodecError { .. } => true }
+    assert trail_comma_obj
+    let lone_high = try { let _ = json_parse_strict(std.bytes.of_str("\"\\uD800\"").view_of(), 8u64, true)?; false } catch { CodecError { .. } => true }
+    assert lone_high
+    let lone_low = try { let _ = json_parse_strict(std.bytes.of_str("\"\\uDC00\"").view_of(), 8u64, true)?; false } catch { CodecError { .. } => true }
+    assert lone_low
+    let leading_zero = try { let _ = json_parse_strict(std.bytes.of_str("01").view_of(), 8u64, true)?; false } catch { CodecError { .. } => true }
+    assert leading_zero
+    let nested = json_parse_strict(std.bytes.of_str("{\"peers\":[{\"grants\":[\"aa\",\"bb\"]}]}").view_of(), 8u64, true)?
+    let nroot = nested.root()
+    let nptr = nested.pointer(nroot, "/peers/0/grants/1") ?? 999u32
+    assert nested.as_str(nptr) is .Some("bb")
+
+    let w = JsonWriter.new()
+    w.begin_obj()
+    w.field_str("name", "baku")
+    w.field_u64("n", 3u64)
+    w.field_bool("ok", true)
+    w.field_null("none")
+    w.end_obj()
+    let compact = JsonWriter.finish(move w)
+    assert compact == "{\"name\":\"baku\",\"n\":3,\"ok\":true,\"none\":null}"
+    let doc2 = json_parse_strict(std.bytes.of_str(compact).view_of(), 8u64, true)?
+    assert doc2.render_compact(doc2.root()) == compact
+    let pretty = doc2.render_pretty(doc2.root(), 2u64)
+    assert pretty.contains("\n")
+    assert pretty.contains(": ")
+    let doc3 = json_parse_strict(std.bytes.of_str(pretty).view_of(), 8u64, true)?
+    assert doc3.render_compact(doc3.root()) == compact
+}
+
+test "codec ip_is_public covers all SSRF ranges and endpoint address sort roundtrip" {
+    let pub_ips: Vec<str> = ["8.8.8.8", "1.1.1.1", "93.184.216.34", "2606:4700:4700::1111", "2a00:1450:4001:81b::200e"]
+    for s in pub_ips {
+        let ip_opt = parse_ip_addr(s)
+        assert ip_opt is .Some(_)
+        let ip = ip_opt ?? .V4 { octets: [0u8; 4] }
+        assert ip_is_public(ip)
+        assert format_ip_addr(ip).len() > 0u64
+    }
+    let blocked: Vec<str> = [
+        "0.0.0.0", "10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.169.254",
+        "172.16.0.1", "172.31.255.255", "192.0.0.1", "192.0.2.1", "192.31.196.1",
+        "192.52.193.1", "192.88.99.1", "192.168.1.1", "192.175.48.1", "198.18.0.1",
+        "198.51.100.1", "203.0.113.1", "224.0.0.1", "240.0.0.1", "255.255.255.255",
+        "168.63.129.16", "::", "::1", "fe80::1", "fc00::1", "fd12::1",
+        "2001:db8::1", "2002::1", "3ffe::1", "::ffff:127.0.0.1",
+    ]
+    for s in blocked {
+        let ip_opt = parse_ip_addr(s)
+        if ip_opt is .Some(ip) {
+            assert !ip_is_public(ip)
+        }
+    }
+    let sa = parse_sock_addr("127.0.0.1:43123")
+    assert sa is .Some(_)
+    let sa_v = sa ?? SockAddr { ip: .V4 { octets: [0u8; 4] }, port: 0u16 }
+    assert format_sock_addr(sa_v) == "127.0.0.1:43123"
+
+    let routes = Vec.new<TransportAddr>()
+    routes.push(.Ip { addr: SockAddr { ip: .V6 { octets: [0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8] }, port: 443u16 } })
+    routes.push(.Ip { addr: SockAddr { ip: .V4 { octets: [10u8, 0u8, 0u8, 2u8] }, port: 80u16 } })
+    routes.push(.Relay { url: "https://relay.example.com" })
+    routes.push(.Ip { addr: SockAddr { ip: .V4 { octets: [10u8, 0u8, 0u8, 1u8] }, port: 443u16 } })
+    routes.push(.Ip { addr: SockAddr { ip: .V4 { octets: [10u8, 0u8, 0u8, 1u8] }, port: 443u16 } })
+    let addr = EndpointAddr { id: ftest_seed32(5u8), addrs: routes }
+    let enc = encode_endpoint_addr(addr)
+    let dec = decode_endpoint_addr(enc.view_of())?
+    assert dec.addrs.len() == 4u64
+    assert dec.id == addr.id
+    assert dec.addrs[0u64] is .Relay { .. }
+    assert dec.addrs[1u64] is .Ip { .. }
+    let re = encode_endpoint_addr(dec)
+    assert bytes_eq(re.view_of(), enc.view_of())
+    let ticket = encode_endpoint_ticket(addr)
+    assert ticket.len() == enc.len() + 1u64
+    assert ticket[0u64] == 0u8
+    let tdec = decode_endpoint_ticket(ticket.view_of())?
+    assert bytes_eq(encode_endpoint_addr(tdec).view_of(), enc.view_of())
+    let bad_ticket = ftest_replace_byte(ticket.view_of(), 0u64, 1u8)
+    let bad_ticket_res = try { let _ = decode_endpoint_ticket(bad_ticket.view_of())?; false } catch { CodecError { .. } => true }
+    assert bad_ticket_res
+    let trailing_addr = ftest_append_byte(enc.view_of(), 0u8)
+    let trailing_res = try { let _ = decode_endpoint_addr(trailing_addr.view_of())?; false } catch { CodecError { .. } => true }
+    assert trailing_res
+}
+
+// ---------------------------------------------------------------------------
+// wire.blood
+// ---------------------------------------------------------------------------
+
+test "wire frame and message envelopes roundtrip and reject malformed input" {
+    let body = std.bytes.of_str("hello-frame")
+    let f = WireFrame { magic: wire_BFC1_MAGIC, version: wire_VERSION, tag: wire_TAG_EXT_READY, id: 4242u32, body: body }
+    let enc = wire_frame_encode(f)
+    assert enc.len() == wire_BFC1_HEADER_LEN + 11u64
+    let dec = wire_frame_decode(enc.view_of())?
+    assert dec.version == wire_VERSION
+    assert dec.tag == wire_TAG_EXT_READY
+    assert dec.id == 4242u32
+    assert bytes_eq(dec.body.view_of(), b"hello-frame")
+    let empty = WireFrame { magic: wire_BFC1_MAGIC, version: wire_VERSION, tag: wire_TAG_PING, id: 1u32, body: Vec.new<u8>() }
+    let edec = wire_frame_decode(wire_frame_encode(empty).view_of())?
+    assert edec.body.len() == 0u64
+    let bad_version = ftest_replace_byte(enc.view_of(), 4u64, 2u8)
+    let bv = try { let _ = wire_frame_decode(bad_version.view_of())?; false } catch { FarmError { .. } => true }
+    assert bv
+    let bad_magic = ftest_replace_byte(enc.view_of(), 0u64, 0x58u8)
+    let bm = try { let _ = wire_frame_decode(bad_magic.view_of())?; false } catch { FarmError { .. } => true }
+    assert bm
+    let trailing = ftest_append_byte(enc.view_of(), 7u8)
+    let tr = try { let _ = wire_frame_decode(trailing.view_of())?; false } catch { FarmError { .. } => true }
+    assert tr
+
+    let msg = WireMsg { tag: wire_TAG_PAIR, body: std.bytes.of_str("pair-body") }
+    let menc = wire_msg_encode(msg)
+    let mdec = wire_msg_decode(menc.view_of())?
+    assert mdec.tag == wire_TAG_PAIR
+    assert bytes_eq(mdec.body.view_of(), b"pair-body")
+    let mt = try { let _ = wire_msg_decode(ftest_append_byte(menc.view_of(), 1u8).view_of())?; false } catch { FarmError { .. } => true }
+    assert mt
+
+    assert wire_tag_valid(wire_TAG_PAIR)
+    assert wire_tag_valid(wire_TAG_EXT_READY)
+    assert !wire_tag_valid(9u8)
+    assert wire_tag_name(9u8) is .None
+    assert wire_tag_name(55u8) is .None
+    let tag9 = WireMsg { tag: 9u8, body: Vec.new<u8>() }
+    let tag9_res = try { let _ = wire_message_decode(tag9)?; false } catch { FarmError { .. } => true }
+    assert tag9_res
+
+    assert wire_reason_render_failure(.Failed) is .Some(_)
+    assert wire_reason_render_failure(.RenderTimeout) is .Some(_)
+    assert wire_reason_render_failure(.SceneOpen) is .Some(_)
+    assert wire_reason_render_failure(.Cancelled) is .None
+    assert wire_reason_render_failure(.StaleLease) is .None
+    assert wire_reason_render_failure(.LocalPriority) is .None
+}
+
+test "wire ALPN gating and bulk header roundtrip and bounds" {
+    assert wire_msg_alpn_ok(wire_TAG_PING, ALPN_RENDER_V1)
+    assert wire_msg_alpn_ok(wire_TAG_BSG1_CAPS, ALPN_RENDER_BSG1)
+    assert !wire_msg_alpn_ok(wire_TAG_BSG1_CAPS, ALPN_RENDER_V1)
+    assert !wire_msg_alpn_ok(wire_TAG_BSG1_CAPS, ALPN_RENDER_SWARM)
+    assert wire_msg_requires_metered(wire_TAG_REMOTE_RUN)
+    assert wire_msg_requires_metered(wire_TAG_PULL_SCENE)
+    assert !wire_msg_requires_metered(wire_TAG_PING)
+    assert wire_msg_alpn_ok(wire_TAG_REMOTE_RUN, ALPN_RENDER_SWARM)
+    assert !wire_msg_alpn_ok(wire_TAG_REMOTE_RUN, ALPN_RENDER_V1)
+    let bad_alpn_msg = WireMsg { tag: wire_TAG_REMOTE_RUN, body: Vec.new<u8>() }
+    let bad_alpn = try { let _ = wire_message_decode_alpn(bad_alpn_msg, ALPN_RENDER_V1)?; false } catch { FarmError { .. } => true }
+    assert bad_alpn
+    let bsg_bad_msg = WireMsg { tag: wire_TAG_BSG1_CAPS, body: Vec.new<u8>() }
+    let bad_bsg = try { let _ = wire_message_decode_alpn(bsg_bad_msg, ALPN_RENDER_V1)?; false } catch { FarmError { .. } => true }
+    assert bad_bsg
+
+    let h = WireBulkHeader { kind: .Output, root: ftest_seed32(9u8), len: 4096u64, chunk_size: 1024u32, count: 4u32 }
+    let enc = wire_bulk_header_encode(h)
+    assert enc.len() <= wire_MAX_BULK_HEADER + 4u64
+    let dec = wire_bulk_header_decode(enc.view_of())?
+    assert dec.kind is .Output
+    assert dec.root == h.root
+    assert dec.len == 4096u64
+    assert dec.chunk_size == 1024u32
+    assert dec.count == 4u32
+    let tr = try { let _ = wire_bulk_header_decode(ftest_append_byte(enc.view_of(), 0u8).view_of())?; false } catch { FarmError { .. } => true }
+    assert tr
+    let empty_h = WireBulkHeader { kind: .Input, root: ftest_seed32(1u8), len: 0u64, chunk_size: 1u32, count: 0u32 }
+    let empty_res = try { let _ = wire_bulk_header_decode(wire_bulk_header_encode(empty_h).view_of())?; false } catch { FarmError { .. } => true }
+    assert empty_res
+    let over_node = WireBulkHeader { kind: .Input, root: ftest_seed32(1u8), len: 3000000u64, chunk_size: 1048576u32, count: 1u32 }
+    let on_res = try { let _ = wire_bulk_header_decode(wire_bulk_header_encode(over_node).view_of())?; false } catch { FarmError { .. } => true }
+    assert on_res
+    let over_leaf = WireBulkHeader { kind: .Output, root: ftest_seed32(1u8), len: 5000000u64, chunk_size: 1048576u32, count: 1u32 }
+    let ol_res = try { let _ = wire_bulk_header_decode(wire_bulk_header_encode(over_leaf).view_of())?; false } catch { FarmError { .. } => true }
+    assert ol_res
+    let leaf_ok = WireBulkHeader { kind: .Output, root: ftest_seed32(1u8), len: wire_MAX_BULK_LEAF.to_u64(), chunk_size: 1048576u32, count: 1u32 }
+    let leaf_dec = wire_bulk_header_decode(wire_bulk_header_encode(leaf_ok).view_of())?
+    assert leaf_dec.len == wire_MAX_BULK_LEAF.to_u64()
+
+    let rw = BinWriter.new()
+    wire_write_recipe(mut rw, Recipe { product: .Sequence, device: .Cpu, width: 640u32, height: 480u32, percentage: 100u32, samples: 8u32 })
+    let rb = BinWriter.into_vec(move rw)
+    let rc = BinCur.new()
+    let rr = wire_read_recipe(mut rc, rb.view_of())?
+    rc.finish(rb.view_of())?
+    assert rr.width == 640u32 && rr.height == 480u32 && rr.samples == 8u32
+    let uw = BinWriter.new()
+    wire_write_unit(mut uw, Unit { ordinal: 3u32, frame: -7i32, recipe_index: 2u32 })
+    let ub = BinWriter.into_vec(move uw)
+    let uc = BinCur.new()
+    let uu = wire_read_unit(mut uc, ub.view_of())?
+    uc.finish(ub.view_of())?
+    assert uu.ordinal == 3u32 && uu.frame == -7i32 && uu.recipe_index == 2u32
+}
+
+// ---------------------------------------------------------------------------
+// invite.blood and trust.blood
+// ---------------------------------------------------------------------------
+
+test "invite LAN and cloud roundtrip, tamper, uppercase, wrong worker, expiry and route policy" {
+    provide { std.sys.Host } {
+        let now = ftest_now_s()
+        let home_seed = ftest_seed32(7u8)
+        let home_pub = Hash32 { raw: ed25519_pub(home_seed.raw) }
+        let worker_pub = ftest_seed32(9u8)
+        let worker2 = ftest_seed32(10u8)
+        let id = ftest_id16(3u8)
+        let token = ftest_seed32(4u8)
+        let addr = ftest_addr_for(home_pub)
+        let exp = now + 200u64
+        let lan = invite_encode_lan(home_seed, worker_pub, id, token, exp, addr)?
+        assert std.text.starts_with(lan, invite_KIND)
+        assert invite_ticket_prefix(lan)
+        let t = invite_decode_lan(lan)?
+        assert t.v == 1u8
+        assert t.worker == worker_pub
+        assert t.id == id
+        assert t.token == token
+        assert t.expires_at == exp
+        assert t.home.id == home_pub
+        assert invite_verify_lan(t, worker_pub, now)
+        assert !invite_verify_lan(t, worker2, now)
+        assert !invite_verify_lan(t, worker_pub, exp)
+        assert invite_verify_lan(t, worker_pub, exp - 1u64)
+
+        let bad_tamper = ftest_flip_last(lan)
+        let tamper_ok = try { let _ = invite_decode_lan(bad_tamper)?; false } catch { _ => true }
+        let tamper_verify = try { invite_verify_lan(invite_decode_lan(bad_tamper)?, worker_pub, now) } catch { _ => false }
+        assert tamper_ok || !tamper_verify
+
+        let expired_bad = try { let _ = invite_encode_lan(home_seed, worker_pub, id, token, now - 1u64, addr)?; false } catch { FarmError { .. } => true }
+        assert expired_bad
+        let too_long_bad = try { let _ = invite_encode_lan(home_seed, worker_pub, id, token, now + 301u64, addr)?; false } catch { FarmError { .. } => true }
+        assert too_long_bad
+        let wrong_home_addr = EndpointAddr { id: worker_pub, addrs: addr.addrs.clone() }
+        let wrong_home = try { let _ = invite_encode_lan(home_seed, worker_pub, id, token, exp, wrong_home_addr)?; false } catch { FarmError { .. } => true }
+        assert wrong_home
+
+        let pairing = invite_parse(lan, worker_pub)?
+        assert pairing.msg_tag == wire_TAG_PAIR
+        assert !pairing.ephemeral
+        assert pairing.invite_id == id
+        assert pairing.token == token
+        assert pairing.addr.id == home_pub
+        let wrong_worker_parse = try { let _ = invite_parse(lan, worker2)?; false } catch { FarmError { .. } => true }
+        assert wrong_worker_parse
+
+        let scope = ftest_seed32(11u8)
+        let issued = now
+        let redeem_by = now + 200u64
+        let expires = now + 600u64
+        let cloud = invite_encode_cloud(home_seed, worker_pub, id, token, scope, issued, redeem_by, expires, addr)?
+        assert std.text.starts_with(cloud, invite_CLOUD_PREFIX)
+        assert invite_ticket_prefix(cloud)
+        let c = invite_decode_cloud(cloud)?
+        assert c.version == 1u8
+        assert c.id == id
+        assert c.nonce == token
+        assert c.scope == scope
+        assert c.issued == issued && c.redeem_by == redeem_by && c.expires == expires
+        assert c.home.id == home_pub
+        assert invite_verify_cloud(c, home_pub, now, true, false)
+        assert !invite_verify_cloud(c, home_pub, now, false, true)
+        assert !invite_verify_cloud(c, home_pub, now, false, false)
+        assert !invite_verify_cloud(c, home_pub, now + 999u64, true, false)
+        assert !invite_verify_cloud(c, worker_pub, now, true, false)
+        let cloud_upper_opt = ftest_upper_first_letter(cloud, 5u64)
+        let .Some(cloud_upper) = cloud_upper_opt else { assert false; return }
+        let upper_bad = try { let _ = invite_decode_cloud(cloud_upper)?; false } catch { FarmError { .. } => true }
+        assert upper_bad
+        let cloud_tamper = ftest_flip_last(cloud)
+        let ct_ok = try { let _ = invite_decode_cloud(cloud_tamper)?; false } catch { _ => true }
+        let ct_verify = try { invite_verify_cloud(invite_decode_cloud(cloud_tamper)?, home_pub, now, true, false) } catch { _ => false }
+        assert ct_ok || !ct_verify
+        let cp = invite_parse(cloud, worker_pub)?
+        assert cp.ephemeral
+        assert cp.msg_tag == wire_TAG_PAIR
+        assert cp.invite_id == id
+        assert cp.token == token
+    }
+}
+
+test "trust identity key, host/redeem single use, persistence, revocation tombstone, pinning and names" {
+    provide { std.sys.Host, FarmOs } {
+        let td = std.r#test.TempDir.with_prefix("b19-trust")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let now = ftest_now_s()
+        let base = "${td.path()}/home"
+        let state_dir = "${td.path()}/state"
+        let runtime_dir = "${td.path()}/runtime"
+        let config_dir = "${td.path()}/config"
+        let config_file = "${config_dir}/config.json"
+        let names = trust_names_new(state_dir.clone(), runtime_dir.clone(), config_dir.clone(), config_file.clone())
+        let scope_expected = Vec.new<u8>()
+        scope_expected.push_bytes(b"baku/farm/names/1")
+        scope_expected.push_byte(0u8)
+        scope_expected.push_str(state_dir)
+        scope_expected.push_byte(0u8)
+        scope_expected.push_str(runtime_dir)
+        scope_expected.push_byte(0u8)
+        scope_expected.push_str(config_dir)
+        scope_expected.push_byte(0u8)
+        scope_expected.push_str(config_file)
+        let scope_hash = sha256_bytes(scope_expected.view_of())
+        assert bytes_eq(trust_names_scope(names).raw, scope_hash)
+        assert trust_names_dir(names) == "${state_dir}/names-${hex_encode(scope_hash)}"
+
+        let paths = TrustPaths {
+            runtime_root: runtime_dir,
+            state_parent: state_dir,
+            farm_state_dir: "${state_dir}/farm",
+            trust_base: base.clone(),
+            config_file: config_file,
+            trust_dir: base.clone(),
+            names_dir: trust_names_dir(names),
+            names_scope: trust_names_scope(names),
+        }
+        let t = trust_open(base, .Home, paths)?
+        let tdir = trust_role_dir(base, .Home)?
+        assert tdir == base
+        let seed = trust_key_seed(t)
+        let id = trust_id(t)
+        assert id == Hash32 { raw: ed25519_pub(seed.raw) }
+        assert t.role is .Home
+        let keyb = trust_secure_read(tdir, "identity.key", 512u64)?
+        let .Some(keyb) = keyb else { assert false; return }
+        assert keyb.len() == 86u64
+        assert bytes_starts_with(keyb.view_of(), b"baku.farm.identity.v1\n")
+        assert bytes_eq(keyb.view_of()[22u64..54u64], seed.raw)
+        let sum = sha256_bytes(keyb.view_of()[0u64..54u64])
+        assert bytes_eq(keyb.view_of()[54u64..86u64], sum)
+        assert !trust_is_active(t)
+        assert !trust_admitted(t, ftest_seed32(9u8))
+        assert !trust_has_grants(t)
+
+        let worker_pub = ftest_seed32(9u8)
+        let grant = ftest_id16(5u8)
+        let addr = ftest_addr_for(id)
+        let tick = trust_host(mut t, worker_pub, grant, addr.clone(), .None, now + 200u64)?
+        let .Some(ticket) = tick else { assert false; return }
+        assert ticket.worker == worker_pub
+        assert invite_verify_lan(ticket, worker_pub, now)
+        let st0 = trust_state_decode(t.state_bytes.view_of())?
+        assert st0.invites.len() == 1u64
+        assert st0.invites[0u64].worker == worker_pub
+        assert st0.invites[0u64].grant == grant
+        assert trust_pending(t, worker_pub)
+        assert trust_is_active(t)
+        assert !trust_admitted(t, worker_pub)
+        assert !trust_allowed(t, worker_pub, grant)
+
+        let bad_redeem = try { trust_redeem(mut t, worker_pub, ticket.id, ftest_seed32(99u8))?; false } catch { FarmError { .. } => true }
+        assert bad_redeem
+        trust_redeem(mut t, worker_pub, ticket.id, ticket.token)?
+        assert trust_admitted(t, worker_pub)
+        assert trust_allowed(t, worker_pub, grant)
+        assert trust_peers(t).len() == 1u64
+        let st1 = trust_state_decode(t.state_bytes.view_of())?
+        assert st1.invites.len() == 0u64
+        assert trust_has_grants(t)
+        let reuse_bad = try { trust_redeem(mut t, worker_pub, ticket.id, ticket.token)?; false } catch { FarmError { .. } => true }
+        assert reuse_bad
+
+        let worker2 = ftest_seed32(12u8)
+        let tick2 = trust_host(mut t, worker2, ftest_id16(6u8), addr.clone(), .None, now + 200u64)?
+        assert tick2 is .Some(_)
+        trust_save(t)?
+        trust_close(t)
+        let t2 = trust_open(base, .Home, paths.clone())?
+        let st2 = trust_state_decode(t2.state_bytes.view_of())?
+        assert st2.invites.len() == 0u64
+        assert trust_admitted(t2, worker_pub)
+        assert trust_allowed(t2, worker_pub, grant)
+        assert !trust_pending(t2, worker2)
+        let stale_redeem = try { trust_redeem(mut t2, worker2, ftest_id16(6u8), ftest_seed32(1u8))?; false } catch { FarmError { .. } => true }
+        assert stale_redeem
+
+        trust_revoke(mut t2, worker_pub)?
+        assert !trust_admitted(t2, worker_pub)
+        assert !trust_allowed(t2, worker_pub, grant)
+        assert trust_is_revoked(t2, worker_pub)
+        assert !trust_is_active(t2)
+        let st3 = trust_state_decode(t2.state_bytes.view_of())?
+        assert st3.peers.len() == 1u64
+        assert st3.peers[0u64].revoked_at > 0u64
+        assert st3.peers[0u64].grants.len() == 0u64
+        trust_save(t2)?
+        trust_close(t2)
+        let t3 = trust_open(base, .Home, paths.clone())?
+        assert trust_is_revoked(t3, worker_pub)
+        assert !trust_admitted(t3, worker_pub)
+
+        let tick3 = trust_host(mut t3, worker_pub, grant, addr.clone(), .None, now + 200u64)?
+        let .Some(ticket3) = tick3 else { assert false; return }
+        trust_redeem(mut t3, worker_pub, ticket3.id, ticket3.token)?
+        assert trust_admitted(t3, worker_pub)
+        assert !trust_is_revoked(t3, worker_pub)
+        assert trust_allowed(t3, worker_pub, grant)
+
+        let nt = trust_with_names(mut t3, paths.clone())?
+        trust_names_save_session(names, "sess-b", ftest_id16(21u8))?
+        let gen_opt = trust_names_lookup(names, "sess-b")?
+        let .Some(ngrant_b) = gen_opt else { assert false; return }
+        let listed = trust_names_list(names)?
+        assert listed.len() == 1u64
+        assert listed[0u64].0 == "sess-b"
+        assert listed[0u64].1 == ngrant_b
+        assert trust_names_lookup(names, "missing")? is .None
+        let doc_gen = ftest_id16(22u8)
+        let tick_named = trust_host(mut nt, worker2, doc_gen, addr.clone(), .Some("sess-a"), now + 200u64)?
+        let .Some(ticket_named) = tick_named else { assert false; return }
+        let gen_a_opt = trust_names_lookup(names, "sess-a")?
+        let .Some(ngrant) = gen_a_opt else { assert false; return }
+        trust_redeem(mut nt, worker2, ticket_named.id, ticket_named.token)?
+        assert trust_allowed(nt, worker2, ngrant)
+        assert trust_watch_allowed(nt, worker2, "sess-a", doc_gen)?
+        trust_close(nt)
+
+        let wbase = "${td.path()}/worker"
+        let w = trust_open(wbase, .Worker, paths.clone())?
+        assert trust_unused_worker(w)
+        assert !trust_is_paired(w)
+        assert trust_home(w) is .None
+        let home_id = id
+        trust_pin_addr(mut w, EndpointAddr { id: home_id, addrs: addr.addrs.clone() })?
+        assert !trust_is_paired(w)
+        assert trust_pending(w, home_id)
+        let h_opt = trust_home(w)
+        assert h_opt is .Some(_)
+        trust_paired(mut w, home_id)?
+        assert trust_is_paired(w)
+        assert trust_admitted(w, home_id)
+        assert trust_allowed(w, home_id, ftest_id16(1u8))
+        assert !trust_unused_worker(w)
+        assert trust_home(w) is .Some(_)
+        trust_close(w)
+        let w2 = trust_open(wbase, .Worker, paths.clone())?
+        assert trust_is_paired(w2)
+        assert trust_admitted(w2, home_id)
+        let peek = trust_peek_role(wbase)?
+        assert peek is .Some(.Worker)
+        trust_close(w2)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// cas_store.blood
+// ---------------------------------------------------------------------------
+
+priv fn ftest_list_has_prefix(dir: str, prefix: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        if std.text.starts_with(e.name, prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ftest_cas_record_ok(bytes: [u8], hash: Hash32, len: u32) -> bool {
+    if bytes.len() != 64u64 { return false }
+    if bytes[0u64] != 1u8 { return false }
+    if bytes[1u64] != 0u8 || bytes[2u64] != 0u8 || bytes[3u64] != 0u8 { return false }
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if bytes[4u64 + i] != hash.raw[i] { return false }
+        i = i + 1u64
+    }
+    if std.bytes.load_u32_le(bytes, 36u64) != len { return false }
+    let tick = std.bytes.load_u64_le(bytes, 40u64)
+    if tick == 0u64 { return false }
+    let sum = sha256_bytes(bytes[0u64..48u64])
+    if bytes[48u64] != sum[0u64] || bytes[49u64] != sum[1u64] || bytes[50u64] != sum[2u64] || bytes[51u64] != sum[3u64] {
+        return false
+    }
+    let j: u64 = 52u64
+    while j < 64u64 {
+        if bytes[j] != 0u8 { return false }
+        j = j + 1u64
+    }
+    true
+}
+
+test "cas_store blobs.db layout, chunks.idx record, dedup, torn tail, corrupt repair and raw put" {
+    provide { std.sys.Host, FarmOs } {
+        let td = std.r#test.TempDir.with_prefix("b19-cas")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = "${td.path()}/cache"
+        let cfg = CasConfig { budget_bytes: CHUNK_SIZE }
+        let data_a = Vec.filled<u8>(1572864u64, 11u8)
+        data_a[0u64] = 1u8
+        let c_a = cas_chunk_new(data_a.view_of())
+        assert cas_chunk_check(c_a, data_a.view_of())
+        assert c_a.len == 1572864u32
+        assert c_a.hash == Hash32 { raw: blake3_bytes(data_a.view_of()) }
+        assert c_a.sha256 == Hash32 { raw: sha256_bytes(data_a.view_of()) }
+        let mut_bad = ftest_replace_byte(data_a.view_of(), 0u64, 2u8)
+        assert !cas_chunk_check(c_a, mut_bad.view_of())
+        {
+            let h = cas_open(root, cfg)?
+            defer cas_release(move h)
+            let blob_dir_stat = std.sys.Fs.stat("${root}/blobs.db")?
+            assert blob_dir_stat.kind is .Dir
+            let put_bad = try { cas_put(h, c_a, mut_bad.view_of())?; false } catch { FarmError { .. } => true }
+            assert put_bad
+            cas_put(h, c_a, data_a.view_of())?
+            assert cas_has(h, c_a.hash)?
+            let got = cas_get(h, c_a.hash)?
+            assert bytes_eq(got.view_of(), data_a.view_of())
+            let stats1 = cas_stats(h)?
+            assert stats1.chunks == 1u64 && stats1.used_bytes == data_a.len()
+            cas_put(h, c_a, data_a.view_of())?
+            let stats2 = cas_stats(h)?
+            assert stats2.chunks == 1u64 && stats2.used_bytes == stats1.used_bytes
+            let idx = std.sys.Fs.read("${root}/chunks.idx")?
+            assert ftest_cas_record_ok(idx.view_of(), c_a.hash, c_a.len)
+            let hex = hex_encode_32(c_a.hash.raw)
+            let blob_path = "${root}/blobs.db/${hex[0u64..2u64].clone()}/${hex}.blob"
+            assert std.sys.Fs.exists(blob_path)?
+        }
+
+        // torn tail is ignored and truncated on reopen
+        let idx_path = "${root}/chunks.idx"
+        let old_idx = std.sys.Fs.read(idx_path)?
+        let with_tail = ftest_clone_bytes(old_idx.view_of())
+        let junk: [u8; 17] = [0x5au8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+        with_tail.push_bytes(junk)
+        std.sys.Fs.write(idx_path, with_tail)?
+        {
+            let h2 = cas_open(root, cfg)?
+            defer cas_release(move h2)
+            let got = cas_get(h2, c_a.hash)?
+            assert bytes_eq(got.view_of(), data_a.view_of())
+            let repaired = std.sys.Fs.read(idx_path)?
+            assert repaired.len() % 64u64 == 0u64
+            assert repaired.len() == 64u64
+        }
+
+        // corrupt local blob is detected and overwritten by a fresh put
+        let hex2 = hex_encode_32(c_a.hash.raw)
+        let blob_path2 = "${root}/blobs.db/${hex2[0u64..2u64].clone()}/${hex2}.blob"
+        let corrupt_local = Vec.filled<u8>(data_a.len(), 0x7fu8)
+        std.sys.Fs.write(blob_path2, corrupt_local)?
+        {
+            let h3 = cas_open(root, cfg)?
+            defer cas_release(move h3)
+            let corrupt_get = try { let _ = cas_get(h3, c_a.hash)?; false } catch { FarmError { .. } => true }
+            assert corrupt_get
+            cas_put(h3, c_a, data_a.view_of())?
+            let healed = cas_get(h3, c_a.hash)?
+            assert bytes_eq(healed.view_of(), data_a.view_of())
+        }
+
+        // same-length corrupt blob repaired by put before any get
+        let data_c = Vec.filled<u8>(1572864u64, 22u8)
+        data_c[0u64] = 3u8
+        let c_c = cas_chunk_new(data_c.view_of())
+        {
+            let hc = cas_open("${td.path()}/cache_c", cfg)?
+            defer cas_release(move hc)
+            cas_put(hc, c_c, data_c.view_of())?
+            let hexc = hex_encode_32(c_c.hash.raw)
+            let bpc = "${td.path()}/cache_c/blobs.db/${hexc[0u64..2u64].clone()}/${hexc}.blob"
+            std.sys.Fs.write(bpc, corrupt_local)?
+            cas_put(hc, c_c, data_c.view_of())?
+            let healed = cas_get(hc, c_c.hash)?
+            assert bytes_eq(healed.view_of(), data_c.view_of())
+        }
+
+        // raw CAS blob path outside the chunk budget
+        {
+            let hr = cas_open("${td.path()}/cache_r", cfg)?
+            defer cas_release(move hr)
+            let raw_bytes = std.bytes.of_str("raw-blob-payload")
+            let rh = cas_put_raw(hr, "rawtag", raw_bytes.view_of())?
+            assert cas_has_raw(hr, rh)?
+            let rg = cas_get_raw(hr, rh)?
+            assert bytes_eq(rg.view_of(), raw_bytes.view_of())
+            let rawh = hex_encode_32(rh.raw)
+            let raw_path = "${td.path()}/cache_r/blobs.db/${rawh[0u64..2u64].clone()}/${rawh}.blob"
+            assert std.sys.Fs.exists(raw_path)?
+        }
+    }
+}
+
+test "cas_store shared volume, symlink root refusal, leftover tmp sweep and pin/LRU eviction" {
+    provide { std.sys.Host, FarmOs } {
+        let td = std.r#test.TempDir.with_prefix("b19-cas-shared")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cfg = CasConfig { budget_bytes: CHUNK_SIZE }
+        let shared = "${td.path()}/shared"
+        std.sys.Fs.make_dir_all(shared)?
+        let data_s = Vec.filled<u8>(4096u64, 55u8)
+        data_s[0u64] = 7u8
+        let c_s = cas_chunk_new(data_s.view_of())
+        let hs = hex_encode_32(c_s.hash.raw)
+        let bucket = "${shared}/${hs[0u64..2u64].clone()}"
+        {
+            let h = cas_open("${td.path()}/local1", cfg)?
+            defer cas_release(move h)
+            h.with_mutex { mut st => st.shared_root = shared.clone() }
+            cas_put(h, c_s, data_s.view_of())?
+            let shared_file = "${bucket}/${hs}.chunk"
+            assert std.sys.Fs.exists(shared_file)?
+            let sf = std.sys.Fs.read(shared_file)?
+            assert bytes_eq(sf.view_of(), data_s.view_of())
+            assert !ftest_list_has_prefix(bucket, ".tmp.")?
+        }
+        {
+            let h2 = cas_open("${td.path()}/local2", cfg)?
+            defer cas_release(move h2)
+            h2.with_mutex { mut st => st.shared_root = shared.clone() }
+            assert cas_has(h2, c_s.hash)?
+            let got = cas_get(h2, c_s.hash)?
+            assert bytes_eq(got.view_of(), data_s.view_of())
+            assert cas_stats(h2)?.chunks == 1u64
+        }
+
+        // corrupt shared file with same length is replaced by put
+        let shared_file2 = "${bucket}/${hs}.chunk"
+        let corrupt = Vec.filled<u8>(data_s.len(), 0u8)
+        std.sys.Fs.write(shared_file2, corrupt)?
+        {
+            let h3 = cas_open("${td.path()}/local3", cfg)?
+            defer cas_release(move h3)
+            h3.with_mutex { mut st => st.shared_root = shared.clone() }
+            let bad_get = try { let _ = cas_get(h3, c_s.hash)?; false } catch { FarmError { .. } => true }
+            assert bad_get
+            cas_put(h3, c_s, data_s.view_of())?
+            let fixed = std.sys.Fs.read(shared_file2)?
+            assert bytes_eq(fixed.view_of(), data_s.view_of())
+        }
+
+        // symlink shared root is refused, with no writes through the link
+        let link_target = "${td.path()}/shared-target"
+        std.sys.Fs.make_dir_all(link_target)?
+        let link_path = "${td.path()}/shared-link"
+        std.sys.Fs.symlink(link_target.clone(), link_path.clone())?
+        let data_l = Vec.filled<u8>(2048u64, 77u8)
+        data_l[0u64] = 8u8
+        let c_l = cas_chunk_new(data_l.view_of())
+        {
+            let h4 = cas_open("${td.path()}/local4", cfg)?
+            defer cas_release(move h4)
+            h4.with_mutex { mut st => st.shared_root = link_path.clone() }
+            cas_put(h4, c_l, data_l.view_of())?
+            let got = cas_get(h4, c_l.hash)?
+            assert bytes_eq(got.view_of(), data_l.view_of())
+            let target_entries = std.sys.Fs.list(link_target)?
+            assert target_entries.len() == 0u64
+        }
+
+        // pin protects the oldest chunk; unpinned LRU chunk evicted first
+        let root5 = "${td.path()}/local5"
+        let data_p = Vec.filled<u8>(1572864u64, 1u8)
+        data_p[0u64] = 11u8
+        let data_q = Vec.filled<u8>(1572864u64, 2u8)
+        let _ = data_q
+        let h5 = cas_open(root5, cfg)?
+        defer cas_release(move h5)
+        let cp = cas_chunk_new(data_p.view_of())
+        let dq = ftest_clone_bytes(data_p.view_of())
+        dq[1u64] = 33u8
+        let cq = cas_chunk_new(dq.view_of())
+        let dr = ftest_clone_bytes(data_p.view_of())
+        dr[2u64] = 44u8
+        let cr = cas_chunk_new(dr.view_of())
+        cas_put(h5, cp, data_p.view_of())?
+        cas_pin(h5, "keep", cp.hash)?
+        fos_sleep_ms(2u64)
+        cas_put(h5, cq, dq.view_of())?
+        fos_sleep_ms(2u64)
+        cas_put(h5, cr, dr.view_of())?
+        assert cas_has(h5, cp.hash)?
+        assert cas_has(h5, cr.hash)?
+        assert !cas_has(h5, cq.hash)?
+        let st5 = cas_stats(h5)?
+        assert st5.chunks == 2u64 && st5.used_bytes == 3145728u64
+        cas_unpin(h5, "keep", cp.hash)?
+        let freed = cas_gc(h5, 1048576u64)?
+        assert freed > 0u64
+        assert !cas_has(h5, cp.hash)?
+        assert !cas_has(h5, cr.hash)?
+        assert cas_stats(h5)?.chunks == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// manifest.blood, outbox.blood, journal.blood
+// ---------------------------------------------------------------------------
+
+test "manifest chunks, descriptors, verification, slices and recipe hash" {
+    let data = std.bytes.of_str("a small deterministic scene payload")
+    let recipe = Recipe { product: .Sequence, device: .Cpu, width: 320u32, height: 240u32, percentage: 100u32, samples: 16u32 }
+    let c = man_chunk_from_bytes(data.view_of())
+    assert c.len == data.len().to_u32()
+    assert c.hash == c.blake3
+    assert c.sha256 == Hash32 { raw: sha256_bytes(data.view_of()) }
+    assert c.blake3 == Hash32 { raw: blake3_bytes(data.view_of()) }
+    assert man_chunk_check(c, data.view_of())
+    let mutated = ftest_replace_byte(data.view_of(), 0u64, data[0u64] ^ 1u8)
+    assert !man_chunk_check(c, mutated.view_of())
+
+    let m = man_manifest_from_bytes(data.view_of(), recipe)
+    assert m.len == data.len()
+    assert m.sha256 == Hash32 { raw: sha256_bytes(data.view_of()) }
+    assert m.chunks.len() >= 1u64
+    assert man_manifest_root(m) == m.sha256
+    let rh = man_manifest_recipe_hash(m)
+    let m2 = man_manifest_from_bytes(data.view_of(), Recipe { product: .Sequence, device: .Cpu, width: 320u32, height: 240u32, percentage: 100u32, samples: 32u32 })
+    assert !bytes_eq(rh.raw, man_manifest_recipe_hash(m2).raw)
+
+    let desc = man_manifest_descriptor(m, man_VERSION)?
+    assert desc.len == data.len()
+    assert desc.root == Hash32 { raw: sha256_bytes(desc.bytes.view_of()) }
+    let back = man_manifest_from_descriptor(desc)?
+    assert back.len == m.len && back.sha256 == m.sha256
+    assert back.chunks.len() == m.chunks.len()
+    assert back.recipe.samples == recipe.samples
+    let desc_bad = ManDesc { bytes: desc.bytes.clone(), root: ftest_seed32(1u8), len: desc.len }
+    let dbad = try { let _ = man_manifest_from_descriptor(desc_bad)?; false } catch { FarmError { .. } => true }
+    assert dbad
+    let enc_bad = ftest_replace_byte(desc.bytes.view_of(), 0u64, 99u8)
+    let decode_bad = try { let _ = man_manifest_decode(enc_bad.view_of())?; false } catch { FarmError { .. } => true }
+    assert decode_bad
+    let enc_trail = ftest_append_byte(desc.bytes.view_of(), 0u8)
+    let trail_bad = try { let _ = man_manifest_decode(enc_trail.view_of())?; false } catch { FarmError { .. } => true }
+    assert trail_bad
+    man_manifest_verify(m, man_VERSION, data.view_of())?
+    let verify_bad = try { man_manifest_verify(m, man_VERSION, mutated.view_of())?; false } catch { FarmError { .. } => true }
+    assert verify_bad
+    let dchunks = man_descriptor_chunks(m, man_VERSION)
+    assert dchunks.len() >= 1u64
+    let v3 = man_manifest_descriptor(m, man_SLICED)?
+    assert man_manifest_decode(v3.bytes.view_of())?.len == m.len
+    let d3 = std.bytes.of_str("abc")
+    let d3b = std.bytes.of_str("def")
+    let d3c = std.bytes.of_str("ghij")
+    let m_chunks = Vec.new<ManChunk>()
+    m_chunks.push(man_chunk_from_bytes(d3.view_of()))
+    m_chunks.push(man_chunk_from_bytes(d3b.view_of()))
+    m_chunks.push(man_chunk_from_bytes(d3c.view_of()))
+    let whole3 = std.bytes.of_str("abcdefghij")
+    let m_leaves = ManManifest { chunks: m_chunks, len: 10u64, sha256: Hash32 { raw: sha256_bytes(whole3.view_of()) }, recipe: recipe, ocio: .None }
+    let v2 = man_manifest_descriptor(m_leaves, man_FILE_LEAVES)?
+    assert man_manifest_decode(v2.bytes.view_of())?.chunks.len() == 3u64
+
+    let sl = ManSlices { base: ftest_seed32(2u8), slices: Vec.new<(Hash32, Hash32)>(), len: 123u64 }
+    sl.slices.push((ftest_seed32(3u8), ftest_seed32(4u8)))
+    let senc = man_slices_encode(sl)?
+    let sdec = man_slices_decode(senc.view_of())?
+    assert sdec.base == sl.base && sdec.len == 123u64
+    assert sdec.slices.len() == 1u64 && sdec.slices[0u64].0 == sl.slices[0u64].0
+    let strail = try { let _ = man_slices_decode(ftest_append_byte(senc.view_of(), 0u8).view_of())?; false } catch { FarmError { .. } => true }
+    assert strail
+}
+
+test "outbox append/peek/reopen, replace, TTL prune, torn cleanup and SHA-256 check" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, FarmOs } {
+        let td = std.r#test.TempDir.with_prefix("b19-outbox")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let spool = "${td.path()}/spool"
+        let img = ftest_png_rgb(2u32, 2u32)
+        let img2 = ftest_png_rgba(2u32, 2u32)
+        let o = out_open(spool, 65536u64)?
+        let f = OutFrame {
+            ordinal: 7u32,
+            frame: 3i32,
+            profile: ftest_seed32(1u8),
+            sha256: ftest_seed32(2u8),
+            chunk_root: ftest_seed32(3u8),
+            timing_ms: 42u64,
+            len: img.len(),
+            image: img.clone(),
+        }
+        let _seq = out_append(mut o, f)?
+        assert out_len(o) == 1u32
+        let stats = out_stats(o)
+        assert stats.frames == 1u32 && stats.bytes == img.len() && stats.max_bytes == 65536u64
+        let peek = out_peek(o, 7u32)?
+        let .Some(pf) = peek else { assert false; return }
+        assert pf.frame == 3i32 && pf.timing_ms == 42u64
+        assert pf.sha256 == Hash32 { raw: sha256_bytes(img.view_of()) }
+        assert bytes_eq(pf.image.view_of(), img.view_of())
+        let plan = out_flush_plan(o)
+        assert plan.len() == 1u64 && plan[0u64].ordinal == 7u32
+
+        let f2 = OutFrame {
+            ordinal: 7u32,
+            frame: 4i32,
+            profile: ftest_seed32(4u8),
+            sha256: ftest_seed32(5u8),
+            chunk_root: ftest_seed32(6u8),
+            timing_ms: 99u64,
+            len: img2.len(),
+            image: img2.clone(),
+        }
+        let _ = out_append(mut o, f2)?
+        assert out_len(o) == 1u32
+        let peek2 = out_peek(o, 7u32)?
+        let .Some(pf2) = peek2 else { assert false; return }
+        assert pf2.frame == 4i32 && bytes_eq(pf2.image.view_of(), img2.view_of())
+
+        let f3 = OutFrame {
+            ordinal: 9u32,
+            frame: 10i32,
+            profile: ftest_seed32(7u8),
+            sha256: ftest_seed32(8u8),
+            chunk_root: ZERO_HASH32,
+            timing_ms: 1u64,
+            len: img.len(),
+            image: img.clone(),
+        }
+        let _ = out_append(mut o, f3)?
+        assert out_len(o) == 2u32
+        let outdir = "${spool}/outbox"
+        std.sys.Fs.write("${outdir}/.tmp-torn", std.bytes.of_str("junk"))?
+        std.sys.Fs.write("${outdir}/orphan.png", img.clone())?
+        let reopened = out_open(spool, 65536u64)?
+        assert out_len(reopened) == 2u32
+        assert !std.sys.Fs.exists("${outdir}/.tmp-torn")?
+        assert !std.sys.Fs.exists("${outdir}/orphan.png")?
+        assert out_peek(reopened, 9u32)? is .Some(_)
+
+        let entries = std.sys.Fs.list(outdir)?
+        let target = ""
+        let i: u64 = 0u64
+        while i < entries.len() {
+            let nm = entries[i].name.clone()
+            if std.text.ends_with(nm, ".png") {
+                target = nm.clone()
+                break
+            }
+            i = i + 1u64
+        }
+        assert target.len() > 0u64
+        let corrupt = std.bytes.of_str("not a png at all")
+        std.sys.Fs.write("${outdir}/${target}", corrupt)?
+        let corrupt_res = try { out_peek(reopened, 7u32)?; false } catch { FarmError { .. } => true }
+        let corrupt_res2 = try { out_peek(reopened, 9u32)?; false } catch { FarmError { .. } => true }
+        assert corrupt_res || corrupt_res2
+
+        let reopened2 = out_open(spool, 65536u64)?
+        let before_ttl = out_len(reopened2)
+        std.sys.Clock.Test.advance(std.time.seconds(901i64))
+        let expired = out_open(spool, 65536u64)?
+        assert before_ttl == 1u32
+        assert out_len(expired) == 0u32
+
+        let cleared_box = out_open(spool, 65536u64)?
+        let _ = out_append(mut cleared_box, f)?
+        out_clear(mut cleared_box)?
+        assert out_len(cleared_box) == 0u32
+        assert !std.sys.Fs.exists("${outdir}/${target}")?
+    }
+}
+
+test "journal roundtrip, duplicate ordinal idempotent vs conflict, torn tail and blob integrity" {
+    provide { std.sys.Host, FarmOs } {
+        let td = std.r#test.TempDir.with_prefix("b19-journal")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = "${td.path()}/runs"
+        let run = ftest_id16(1u8)
+        let generation = ftest_id16(2u8)
+        let digest = ftest_seed32(3u8)
+        let rhash = ftest_seed32(4u8)
+        let j = jnl_create(root, run, generation, digest, rhash)?
+        let hdr = jnl_read_header(j)?
+        assert hdr.version == 1u8
+        assert hdr.run == run && hdr.generation == generation
+        assert hdr.manifest_sha256 == digest && hdr.recipe_hash == rhash
+
+        let png = ftest_png_rgb(2u32, 2u32)
+        let psha = Hash32 { raw: sha256_bytes(png.view_of()) }
+        let rec = JnlReceipt {
+            peer: ftest_seed32(5u8),
+            epoch: 9u64,
+            attempt: ftest_id16(6u8),
+            ordinal: 0u32,
+            frame: 12i32,
+            sha256: psha,
+        }
+        let rw = jnl_record_encode(rec)
+        let rd = jnl_record_decode(rw.view_of())?
+        assert rd.peer == rec.peer && rd.epoch == 9u64 && rd.ordinal == 0u32 && rd.frame == 12i32 && rd.sha256 == psha
+        let rtrail = try { let _ = jnl_record_decode(ftest_append_byte(rw.view_of(), 1u8).view_of())?; false } catch { FarmError { .. } => true }
+        assert rtrail
+
+        let wrong_hash_png = ftest_png_rgba(2u32, 2u32)
+        let wrong_hash = try { jnl_append(mut j, rec, wrong_hash_png.view_of())?; false } catch { FarmError { .. } => true }
+        assert wrong_hash
+        jnl_append(mut j, rec, png.view_of())?
+        assert j.records == 1u64
+        jnl_append(mut j, rec, png.view_of())?
+        assert j.records == 1u64
+        let recs = jnl_read_receipts(j)?
+        assert recs.len() == 1u64 && recs[0u64].ordinal == 0u32
+        let blob = jnl_read_blob(j, psha)?
+        assert bytes_eq(blob.view_of(), png.view_of())
+        let bp = jnl_blob_path(j, psha)
+        assert std.sys.Fs.exists(bp)?
+
+        let conflict = JnlReceipt {
+            peer: ftest_seed32(5u8),
+            epoch: 10u64,
+            attempt: ftest_id16(7u8),
+            ordinal: 0u32,
+            frame: 12i32,
+            sha256: Hash32 { raw: sha256_bytes(wrong_hash_png.view_of()) },
+        }
+        let conflict_res = try { jnl_append(mut j, conflict, wrong_hash_png.view_of())?; false } catch { FarmError { .. } => true }
+        assert conflict_res
+
+        let log_path = "${j.dir}/journal.log"
+        let old = std.sys.Fs.read(log_path)?
+        let with_junk = ftest_clone_bytes(old.view_of())
+        let partial: [u8; 7] = [0u8, 0u8, 0u8, 20u8, 1u8, 2u8, 3u8]
+        with_junk.push_bytes(partial)
+        std.sys.Fs.write(log_path, with_junk)?
+        let recs2 = jnl_read_receipts(j)?
+        assert recs2.len() == 1u64
+        let cleaned_len = std.sys.Fs.read(log_path)?.len()
+        assert cleaned_len == old.len()
+
+        let png2 = ftest_png_rgba(2u32, 2u32)
+        let psha2 = Hash32 { raw: sha256_bytes(png2.view_of()) }
+        let rec2 = JnlReceipt {
+            peer: ftest_seed32(8u8),
+            epoch: 11u64,
+            attempt: ftest_id16(9u8),
+            ordinal: 1u32,
+            frame: 13i32,
+            sha256: psha2,
+        }
+        jnl_append(mut j, rec2, png2.view_of())?
+        let recs3 = jnl_read_receipts(j)?
+        assert recs3.len() == 2u64 && recs3[1u64].ordinal == 1u32
+
+        let bp2 = jnl_blob_path(j, psha2)
+        std.sys.Fs.write(bp2, std.bytes.of_str("corrupt"))?
+        let corrupt_blob = try { let _ = jnl_read_blob(j, psha2)?; false } catch { FarmError { .. } => true }
+        assert corrupt_blob
+
+        let dup_root = try { let _ = jnl_create(root, run, generation, digest, rhash)?; false } catch { FarmError { .. } => true }
+        assert dup_root
+        jnl_cleanup(mut j)?
+        assert !std.sys.Fs.exists(j.dir)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// scheduler.blood
+// ---------------------------------------------------------------------------
+
+test "scheduler adaptive sizing, three-attempt limit, retries before fresh, expiry and renew" {
+    provide { std.sys.Host } {
+        assert sched_adaptive_chunk_size(0u64) == 1u32
+        assert sched_adaptive_chunk_size(1u64) == 1u32
+        assert sched_adaptive_chunk_size(2u64) == 4u32
+        assert sched_adaptive_chunk_size(8u64) == 4u32
+        assert sched_adaptive_chunk_size(9u64) == 10u32
+        assert sched_adaptive_chunk_size(32u64) == 10u32
+        assert sched_adaptive_chunk_size(33u64) == 16u32
+        let empty_frames = Vec.new<i32>()
+        let empty_bad = try { let _ = sched_new(empty_frames, 4u32)?; false } catch { FarmError { .. } => true }
+        assert empty_bad
+        let frames: Vec<i32> = [0i32, 1i32, 2i32, 3i32]
+        let zero_bad = try { let _ = sched_new(frames.clone(), 0u32)?; false } catch { FarmError { .. } => true }
+        assert zero_bad
+
+        let s = sched_new(frames.clone(), 4u32)?
+        assert sched_total(s) == 4u32
+        assert sched_pending(s) == 4u32
+        let home = sched_owner_home()
+        assert sched_owner_is_home(home)
+        let t: u64 = 1000u64
+        let p1 = sched_pull(mut s, home, 1u32, t)
+        let .Some(l1) = p1 else { assert false; return }
+        assert l1.units.len() == 1u32
+        assert l1.units[0u64].ordinal == 0u32 && l1.units[0u64].frame == 0i32
+        assert l1.expires_ms == t + LEASE_MS
+        assert sched_current(s, home, l1.attempt, 0u32, t)
+        assert !sched_current(s, home, l1.attempt, 0u32, t + LEASE_MS)
+        assert sched_held_by(s, home).len() == 1u64
+        assert sched_in_flight(s) == 1u32
+        let t_renew = t + 1000u64
+        assert sched_renew(mut s, home, l1.attempt, t_renew)
+        assert sched_current(s, home, l1.attempt, 0u32, t_renew)
+        let t_expired = t_renew + LEASE_MS
+        assert !sched_renew(mut s, home, l1.attempt, t_expired)
+        assert sched_expire(mut s, t_expired).len() == 1u64
+        assert sched_in_flight(s) == 0u32
+        assert sched_pending(s) == 4u32
+
+        let p2 = sched_pull(mut s, home, 1u32, t_expired + 1000u64)
+        let .Some(l2) = p2 else { assert false; return }
+        assert l2.units[0u64].ordinal == 0u32
+        assert sched_retries(s) == 1u32
+        assert !bytes_eq(l1.attempt.raw, l2.attempt.raw)
+        let seq1: u64 = 0u64
+        let seq2: u64 = 0u64
+        let k: u64 = 0u64
+        while k < 8u64 {
+            assert l2.attempt.raw[k] == s.attempt_prefix[k]
+            seq1 = (seq1 << 8u64) | l1.attempt.raw[8u64 + k].to_u64()
+            seq2 = (seq2 << 8u64) | l2.attempt.raw[8u64 + k].to_u64()
+            k = k + 1u64
+        }
+        assert seq2 > seq1
+        sched_release(mut s, home)
+        assert sched_pending(s) == 4u32
+        let p3 = sched_pull(mut s, home, 1u32, t_expired + 2000u64)
+        let .Some(l3) = p3 else { assert false; return }
+        assert l3.units[0u64].ordinal == 0u32
+
+        assert s.slots[0u64].attempts == 3u8
+        assert sched_expire(mut s, t_expired + 2000u64 + LEASE_MS).len() == 1u64
+        assert sched_dropped(s, 0u32)
+        assert sched_failed(s)
+        let p4 = sched_pull(mut s, home, 1u32, t_expired + 30000u64)
+        let .Some(l4) = p4 else { assert false; return }
+        assert l4.units[0u64].ordinal == 1u32
+    }
+}
+
+test "scheduler first-wins idempotent conflict, reconnect rebind, cancel and tail sizing" {
+    provide { std.sys.Host } {
+        let frames: Vec<i32> = [10i32, 11i32, 12i32, 13i32, 14i32, 15i32]
+        let s = sched_new(frames.clone(), 4u32)?
+        let home = sched_owner_home()
+        let t: u64 = 500u64
+        let lease_opt = sched_pull(mut s, home, 1u32, t)
+        let .Some(lease) = lease_opt else { assert false; return }
+        let sha_a = ftest_seed32(11u8)
+        let sha_b = ftest_seed32(12u8)
+        assert sched_commit(mut s, home, lease.attempt, 0u32, sha_a, 250u32, t)?
+        assert !sched_commit(mut s, home, lease.attempt, 0u32, sha_a, 250u32, t)?
+        let conflict = try { sched_commit(mut s, home, lease.attempt, 0u32, sha_b, 250u32, t)?; false } catch { FarmError { .. } => true }
+        assert conflict
+        assert sched_is_done(s, 0u32)
+        assert sched_done_hash(s, 0u32) is .Some(_)
+        assert sched_verified(s) == 1u32
+        let wrong_attempt = ftest_id16(77u8)
+        let stale = try { sched_commit(mut s, home, wrong_attempt, 1u32, sha_a, 1u32, t)?; false } catch { FarmError { .. } => true }
+        assert stale
+
+        let peer = ftest_seed32(33u8)
+        let a = sched_owner_new(peer, 1u64)
+        let b = sched_owner_new(peer, 2u64)
+        let remote_lease_opt = sched_pull(mut s, a, 1u32, t)
+        let .Some(rl) = remote_lease_opt else { assert false; return }
+        assert rl.units[0u64].ordinal == 1u32
+        assert sched_current(s, a, rl.attempt, 1u32, t)
+        let rebound = sched_rebind_owner(mut s, a, b, t + 10u64)
+        assert rebound.len() == 1u64
+        assert rebound[0u64].0 == rl.attempt
+        assert !sched_current(s, a, rl.attempt, 1u32, t + 10u64)
+        assert sched_current(s, b, rl.attempt, 1u32, t + 10u64)
+        assert sched_commit(mut s, b, rl.attempt, 1u32, sha_a, 100u32, t + 20u64)?
+        assert sched_is_done(s, 1u32)
+        let reconn = try { sched_commit_reconnected(mut s, b, rl.attempt, 1u32, sha_a, 100u32, t + 30u64)?; false } catch { FarmError { .. } => true }
+        assert !reconn
+        let reconn_other = try { sched_commit_reconnected(mut s, a, ftest_id16(1u8), 2u32, sha_a, 1u32, t + 30u64)?; false } catch { FarmError { .. } => true }
+        assert reconn_other
+
+        sched_cancel(mut s)
+        assert sched_cancelled(s)
+        assert sched_complete(s) == false
+        assert sched_verified(s) == 2u32
+        assert sched_pull(mut s, home, 1u32, t + 100u64) is .None
+        let cancelled_commit = try { sched_commit(mut s, home, lease.attempt, 0u32, sha_a, 1u32, t + 100u64)?; false } catch { FarmError { .. } => true }
+        assert cancelled_commit
+        assert !sched_renew(mut s, home, lease.attempt, t + 100u64)
+        sched_cancel(mut s)
+        assert sched_cancelled(s)
+
+        let w = sched_new(frames.clone(), 4u32)?
+        let p = ftest_seed32(44u8)
+        let owner = sched_owner_new(p, 1u64)
+        let wl1 = sched_pull(mut w, owner, 1u32, t)
+        let .Some(one) = wl1 else { assert false; return }
+        assert one.units.len() == 1u32
+        assert sched_commit(mut w, owner, one.attempt, 0u32, sha_a, 2000u32, t)?
+        assert sched_is_warm(w, owner)
+        let wl2 = sched_pull(mut w, owner, 1u32, t + 100u64)
+        let .Some(two) = wl2 else { assert false; return }
+        assert two.units.len() == 1u32
+        assert sched_commit(mut w, owner, two.attempt, two.units[0u64].ordinal, sha_a, 2000u32, t + 200u64)?
+        let wl3 = sched_pull(mut w, owner, 1u32, t + 300u64)
+        let .Some(three) = wl3 else { assert false; return }
+        assert three.units.len() == 4u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// image_check.blood
+// ---------------------------------------------------------------------------
+
+test "image_check PNG RGB/RGBA validation, canonical re-encode and hostile rejects" {
+    let rgb = ftest_png_rgb(2u32, 2u32)
+    let v = img_png_validate(rgb.view_of(), 2u32, 2u32)
+    assert v.ok
+    assert v.format is .Png
+    assert v.width == 2u32 && v.height == 2u32
+    assert v.detail.len() > 0u64
+    let rgba = ftest_png_rgba(2u32, 2u32)
+    assert img_png_validate(rgba.view_of(), 2u32, 2u32).ok
+    let wrong_dims = img_png_validate(rgb.view_of(), 3u32, 2u32)
+    assert !wrong_dims.ok
+
+    let canon = img_png_canonical(rgb.view_of(), 2u32, 2u32)?
+    assert img_png_validate(canon.view_of(), 2u32, 2u32).ok
+    let canon2 = img_png_canonical(canon.view_of(), 2u32, 2u32)?
+    assert bytes_eq(canon.view_of(), canon2.view_of())
+    let canon_rgba = img_png_canonical(rgba.view_of(), 2u32, 2u32)?
+    assert img_png_validate(canon_rgba.view_of(), 2u32, 2u32).ok
+
+    let mut_text = ftest_png_opts(2u32, 2u32, 2u8)
+    mut_text.text = true
+    let with_text = ftest_png_build(mut_text)
+    assert img_png_validate(with_text.view_of(), 2u32, 2u32).ok
+    assert with_text.len() > rgb.len()
+    let stripped = img_png_canonical(with_text.view_of(), 2u32, 2u32)?
+    assert stripped.len() < with_text.len()
+    assert img_png_validate(stripped.view_of(), 2u32, 2u32).ok
+
+    let bad_sig = ftest_replace_byte(rgb.view_of(), 0u64, 0u8)
+    assert !img_png_validate(bad_sig.view_of(), 2u32, 2u32).ok
+    let bad_crc = ftest_replace_byte(rgb.view_of(), rgb.len() - 1u64, rgb[rgb.len() - 1u64] ^ 1u8)
+    assert !img_png_validate(bad_crc.view_of(), 2u32, 2u32).ok
+    let mut_palette = ftest_png_opts(2u32, 2u32, 3u8)
+    let palette = ftest_png_build(mut_palette)
+    assert !img_png_validate(palette.view_of(), 2u32, 2u32).ok
+    let mut_inter = ftest_png_opts(2u32, 2u32, 2u8)
+    mut_inter.interlace = 1u8
+    let interlaced = ftest_png_build(mut_inter)
+    assert !img_png_validate(interlaced.view_of(), 2u32, 2u32).ok
+    let mut_depth = ftest_png_opts(2u32, 2u32, 2u8)
+    mut_depth.depth = 4u8
+    let bad_depth = ftest_png_build(mut_depth)
+    assert !img_png_validate(bad_depth.view_of(), 2u32, 2u32).ok
+    let mut_dims = ftest_png_opts(0u32, 2u32, 2u8)
+    let zero_dims = ftest_png_build(mut_dims)
+    assert !img_png_validate(zero_dims.view_of(), 0u32, 2u32).ok
+    let mut_crit = ftest_png_opts(2u32, 2u32, 2u8)
+    mut_crit.unknown_critical = true
+    let crit = ftest_png_build(mut_crit)
+    assert !img_png_validate(crit.view_of(), 2u32, 2u32).ok
+    let trailing = ftest_append_byte(rgb.view_of(), 0u8)
+    assert !img_png_validate(trailing.view_of(), 2u32, 2u32).ok
+    let truncated = ftest_clone_bytes(rgb.view_of()[0u64..24u64])
+    assert !img_png_validate(truncated.view_of(), 2u32, 2u32).ok
+}
+
+priv const ftest_EXR_PLAIN_HEX: str = "762f3101020000006368616e6e656c730063686c697374003700000042000200000000000000010000000100000047000200000000000000010000000100000052000200000000000000010000000100000000636f6d7072657373696f6e00636f6d7072657373696f6e0001000000006461746157696e646f7700626f783269001000000000000000000000000300000002000000646973706c617957696e646f7700626f7832690010000000000000000000000003000000020000006c696e654f72646572006c696e654f72646572000100000000706978656c417370656374526174696f00666c6f617400040000000000803f73637265656e57696e646f7743656e746572007632660008000000000000000000000073637265656e57696e646f77576964746800666c6f617400040000000000803f0051010000000000008901000000000000c1010000000000000000000030000000000306090c0f1215181b1e2124272a2d303336393c3f4245484b4e5154575a5d606366696c6f7275787b7e8184878a8d0100000030000000070a0d101316191c1f2225282b2e3134373a3d404346494c4f5255585b5e6164676a6d707376797c7f8285888b8e919402000000300000000e1114171a1d202326292c2f3235383b3e4144474a4d505356595c5f6265686b6e7174777a7d808386898c8f9295989b"
+priv const ftest_EXR_NAMED_HEX: str = "762f3101020000006368616e6e656c730063686c6973740055000000566965774c617965722e420002000000000000000100000001000000566965774c617965722e470002000000000000000100000001000000566965774c617965722e52000200000000000000010000000100000000636f6d7072657373696f6e00636f6d7072657373696f6e0001000000006461746157696e646f7700626f783269001000000000000000000000000300000002000000646973706c617957696e646f7700626f7832690010000000000000000000000003000000020000006c696e654f72646572006c696e654f72646572000100000000706978656c417370656374526174696f00666c6f617400040000000000803f73637265656e57696e646f7743656e746572007632660008000000000000000000000073637265656e57696e646f77576964746800666c6f617400040000000000803f006f01000000000000a701000000000000df010000000000000000000030000000000306090c0f1215181b1e2124272a2d303336393c3f4245484b4e5154575a5d606366696c6f7275787b7e8184878a8d0100000030000000070a0d101316191c1f2225282b2e3134373a3d404346494c4f5255585b5e6164676a6d707376797c7f8285888b8e919402000000300000000e1114171a1d202326292c2f3235383b3e4144474a4d505356595c5f6265686b6e7174777a7d808386898c8f9295989b"
+priv const ftest_EXR_DEEP_HEX: str = "762f3101020800006368616e6e656c730063686c697374001300000042000200000000000000010000000100000000636f6d7072657373696f6e00636f6d7072657373696f6e0001000000006461746157696e646f7700626f783269001000000000000000000000000300000002000000646973706c617957696e646f7700626f7832690010000000000000000000000003000000020000006c696e654f72646572006c696e654f72646572000100000000706978656c417370656374526174696f00666c6f617400040000000000803f73637265656e57696e646f7743656e746572007632660008000000000000000000000073637265656e57696e646f77576964746800666c6f617400040000000000803f7479706500737472696e67000c000000646565707363616e6c696e6576657273696f6e00696e740004000000010000006d617853616d706c6573506572506978656c00696e7400040000000100000000"
+
+test "image_check EXR header validation plain/named/multilayer, deep, bad magic and dimensions" {
+    provide { ba_bridge.Bridge } {
+    let plain = hex_decode_any(ftest_EXR_PLAIN_HEX)?
+    let vp = img_exr_header_validate(plain.view_of(), 4u32, 3u32, false)
+    assert vp.ok
+    assert vp.format is .OpenExr
+    assert vp.width == 4u32 && vp.height == 3u32
+    let mplain = img_exr_header_validate(plain.view_of(), 4u32, 3u32, true)
+    assert !mplain.ok
+    let dim_bad = img_exr_header_validate(plain.view_of(), 5u32, 3u32, false)
+    assert !dim_bad.ok
+    let named = hex_decode_any(ftest_EXR_NAMED_HEX)?
+    assert img_exr_header_validate(named.view_of(), 4u32, 3u32, false).ok
+    let vn = img_exr_header_validate(named.view_of(), 4u32, 3u32, true)
+    assert vn.ok
+    assert vn.format is .OpenExrMultilayer
+    let deep = hex_decode_any(ftest_EXR_DEEP_HEX)?
+    let vd = img_exr_header_validate(deep.view_of(), 4u32, 3u32, false)
+    assert !vd.ok
+    let bad_magic = ftest_replace_byte(plain.view_of(), 0u64, 0u8)
+    assert !img_exr_header_validate(bad_magic.view_of(), 4u32, 3u32, false).ok
+    let bad_version = ftest_replace_byte(plain.view_of(), 4u64, 3u8)
+    assert !img_exr_header_validate(bad_version.view_of(), 4u32, 3u32, false).ok
+    let trunc16 = ftest_clone_bytes(plain.view_of()[0u64..16u64])
+    assert !img_exr_header_validate(trunc16.view_of(), 4u32, 3u32, false).ok
+    assert img_exr_codec_needs_bridge(0u8) == false
+    assert img_exr_codec_needs_bridge(3u8) == false
+    assert img_exr_codec_needs_bridge(4u8)
+    assert img_frame_format_from_name("PNG") is .Some(.Png)
+    assert img_frame_format_from_name("OPEN_EXR") is .Some(.OpenExr)
+    assert img_frame_format_from_name("OPEN_EXR_MULTILAYER") is .Some(.OpenExrMultilayer)
+    assert img_frame_format_from_name("JPEG") is .None
+    let png_v = img_validate_frame(ftest_png_rgb(2u32, 2u32).view_of(), .Png, 2u32, 2u32)
+    assert png_v.ok
+    let expect_exr = img_validate_frame(ftest_png_rgb(2u32, 2u32).view_of(), .OpenExr, 2u32, 2u32)
+    assert !expect_exr.ok
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FarmTransport.Iroh loopback
+// ---------------------------------------------------------------------------
+
+priv fn ftest_loopback_cfg(alpns: Vec<str>) -> BindConfig {
+    BindConfig {
+        relay: false,
+        mdns: false,
+        loopback: true,
+        relay_only: false,
+        relay_url: "",
+        port: 0u16,
+        alpns: alpns.clone(),
+        seed: .None,
+    }
+}
+
+test "FarmTransport Iroh loopback streams, write before accept, EOF, close code 2 revoked and shutdown" {
+    provide { std.sys.Host, std.sys.Threads.Live, Iroh, FarmTransport.Iroh } {
+        let alpn_list = Vec.new<str>()
+        alpn_list.push(ALPN_RENDER_V1.clone())
+        let ep_s = FarmTransport.bind(ftest_loopback_cfg(alpn_list.clone()))?
+        let ep_c = FarmTransport.bind(ftest_loopback_cfg(alpn_list.clone()))?
+        let sid = FarmTransport.peer_id(ep_s)?
+        let cid = FarmTransport.peer_id(ep_c)?
+        assert !bytes_eq(sid.raw, cid.raw)
+        let ticket = FarmTransport.addr_bytes(ep_s, 0u32)?
+        assert ticket.len() > 32u64
+        let port = tp_bound_port(ep_s)?
+        assert port != 0u16
+
+        let bad_offer = Vec.new<str>()
+        bad_offer.push("baku/not-configured/9")
+        let bad_conn = try { let _ = FarmTransport.connect(ep_c, ticket.view_of(), bad_offer, 3000i64)?; false } catch { TransportError { .. } => true }
+        assert bad_conn
+
+        let acc = std.sys.Thread.spawn(move ep_s, std.sys.Thread.Options{}, { move ep => {
+            let conn = try { FarmTransport.accept(ep, 5000i64)? } catch { TransportError { .. } => 0u64 }
+            conn
+        } })
+        let .Ok(acc_thread) = acc else { assert false; return }
+        let conn_c_res = try { FarmTransport.connect(ep_c, ticket.view_of(), alpn_list.clone(), 5000i64)? } catch { TransportError { .. } => 0u64 }
+        let conn_s = std.sys.Thread.join(move acc_thread)
+        assert conn_c_res != 0u64
+        assert conn_s != 0u64
+        let conn_c = conn_c_res
+
+        let info_c = FarmTransport.conn_info(conn_c)?
+        assert info_c.alpn == ALPN_RENDER_V1
+        assert info_c.remote_id == sid
+        assert !info_c.closed
+        let info_s = FarmTransport.conn_info(conn_s)?
+        assert info_s.remote_id == cid
+
+        let cs = FarmTransport.open_stream(conn_c, 0u32, 80i32, 5000i64)?
+        let hello: [u8; 5] = b"hello"
+        let wrote = tp_write_all(cs, hello, 5000i64)?
+        assert wrote == 5u64
+        let sres = FarmTransport.accept_stream(conn_s, 0u32, 5000i64)?
+        let ss = sres.0
+        assert sres.1 == false
+        let inbuf = Vec.filled<u8>(5u64, 0u8)
+        let ib = inbuf.slice_mut(0u64, 5u64)
+        let got = tp_read_exact(ss, mut ib, 5000i64)?
+        assert got == 5u64
+        assert bytes_eq(inbuf.view_of(), b"hello")
+        tp_finish_send(cs)?
+        let tail = tp_read_to_end(ss, 16u64, 500i64)?
+        assert tail.len() == 0u64
+
+        let reply: [u8; 4] = b"pong"
+        let _ = tp_write_all(ss, reply, 5000i64)?
+        tp_finish_send(ss)?
+        let rbuf = Vec.filled<u8>(4u64, 0u8)
+        let rb = rbuf.slice_mut(0u64, 4u64)
+        let rn = tp_read_exact(cs, mut rb, 5000i64)?
+        assert rn == 4u64
+        assert bytes_eq(rbuf.view_of(), b"pong")
+        let ctail = tp_read_to_end(cs, 16u64, 500i64)?
+        assert ctail.len() == 0u64
+        tp_drop_stream(cs)?
+        tp_drop_stream(ss)?
+
+        tp_close_conn(conn_c, 2u32, b"revoked")?
+        let saw_close = false
+        let tries: u64 = 0u64
+        let closed_code: u64 = 0u64
+        let closed_reason = ""
+        while tries < 100u64 && !saw_close {
+            let inf_res: Option<ConnInfo> = try { .Some(FarmTransport.conn_info(conn_s)?) } catch { TransportError { .. } => .None }
+            match inf_res {
+                .Some(inf) => {
+                    if inf.closed {
+                        closed_code = inf.close_code
+                        closed_reason = inf.reason.clone()
+                        saw_close = true
+                    } else {
+                        fos_sleep_ms(10u64)
+                        tries = tries + 1u64
+                    }
+                },
+                .None => {
+                    fos_sleep_ms(10u64)
+                    tries = tries + 1u64
+                },
+            }
+        }
+        assert saw_close
+        assert closed_code == 2u64
+        assert closed_reason == "revoked"
+        tp_drop_conn(conn_s)?
+        FarmTransport.shutdown(ep_s)?
+        FarmTransport.shutdown(ep_c)?
+    }
+}

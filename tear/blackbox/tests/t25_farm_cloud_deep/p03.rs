@@ -1325,8 +1325,8 @@ fn cloud_mock_bb_25d_03_pbt_keep_warm_reuse_census() {
 /// a new pod whose create body carries the new digest image, and down removes
 /// both pods.
 #[test]
-#[ignore = "known-bug: crates/ba-cli/src/cloud/reuse.rs:24-28 and crates/ba-supervisor/src/farm/cloud.rs:56-82 omit container image from Instance and warm-pod reuse matching, so farm up after provider set-image silently reuses the stale-image pod (requires BA_TEAR_CLOUD_BIN_DIR)"]
-fn p_bb_25d_03_known_bug_set_image_does_not_reuse_stale_warm_pod() -> Result<()> {
+#[ignore = "cloud-mock"]
+fn cloud_mock_bb_25d_03_set_image_does_not_reuse_stale_warm_pod() -> Result<()> {
     let prop = "P-BB-25D-03-IMAGE";
     let bins = require_cloud_mock(prop);
     let mock = CloudMock::new(Api::Runpod, bins.clone())?;

@@ -1,19 +1,19 @@
-//! Session-scoped requests name BSG1 hashes, while iroh-blobs indexes raw
-//! content. Keep the mapping private: no peer can request an arbitrary blob.
+//! Session-scoped requests name BSG1 hashes, while the private slab cache
+//! indexes raw BLAKE3 content. Keep the mapping private: no peer can request
+//! an arbitrary blob.
 use anyhow::{Result, bail, ensure};
 use ba_scene_graph::{H, Validated, wire};
 use ba_ui_rpc::live::{Call, Event};
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream};
-use iroh_blobs::{Hash, store::mem::MemStore};
 use std::collections::HashMap;
 
 const BUDGET: u64 = 256 << 20;
 
 #[derive(Default)]
 pub struct SlabCache {
-    blobs: Option<MemStore>,
-    index: HashMap<H, Hash>,
+    blobs: HashMap<[u8; 32], Vec<u8>>,
+    index: HashMap<H, [u8; 32]>,
     used: u64,
 }
 
@@ -37,18 +37,20 @@ impl SlabCache {
         ensure!(rev == revision, "wrong BSG1 revision");
         let size: u64 = entries.iter().map(|e| e.byte_len).sum();
         ensure!(size <= BUDGET, "scene exceeds cache budget");
-        let blobs = self.blobs.get_or_insert_with(MemStore::new);
         let index = &self.index;
         let missing = entries.iter().filter(|e| !index.contains_key(&e.hash));
         let downloaded = missing.clone().count();
         let added: u64 = missing.map(|e| e.byte_len).sum();
         // Pipeline independent requests, preserving descriptor order. Verify
         // lengths as each request completes, before buffering the next.
-        let blobs = &*blobs;
+        let blobs = &self.blobs;
         let payloads = stream::iter(entries.iter())
             .map(|e| async move {
                 let bytes = if let Some(hash) = index.get(&e.hash) {
-                    blobs.blobs().get_bytes(*hash).await?
+                    let Some(cached) = blobs.get(hash) else {
+                        bail!("missing cached BSG1 slab")
+                    };
+                    Bytes::from(cached.clone())
                 } else {
                     let Event::Slab(data) = client
                         .call(Call::Fetch {
@@ -85,11 +87,11 @@ impl SlabCache {
         if self.used + added > BUDGET || self.index.len() + downloaded > wire::MAX_ENTRIES {
             *self = Self::new();
         }
-        let blobs = self.blobs.get_or_insert_with(MemStore::new);
         for (entry, bytes) in entries.iter().zip(&scene.payloads) {
             if let std::collections::hash_map::Entry::Vacant(slot) = self.index.entry(entry.hash) {
-                let tag = blobs.blobs().add_bytes(bytes.clone()).await?;
-                slot.insert(tag.hash);
+                let hash: [u8; 32] = *blake3::hash(bytes.as_ref()).as_bytes();
+                self.blobs.insert(hash, bytes.to_vec());
+                slot.insert(hash);
                 self.used += entry.byte_len;
             }
         }

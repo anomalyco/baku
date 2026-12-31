@@ -1,0 +1,2729 @@
+namespace ba_farm
+
+// Cloud broker: exact BCB1 packed wire codec (baku/cloud-broker/1), Home-side
+// lease backend spawning sibling `ba farm __lease`, and worker-side BCB1
+// client calls. No provider secret ever crosses the wire.
+
+pub const cb_ALPN: str = ALPN_CLOUD_BROKER
+pub const cb_CLOSE_OK: u32 = 0u32
+pub const cb_CLOSE_UNPAIRED: u32 = 2u32
+pub const cb_CLOSE_REVOKED: u32 = 3u32
+pub const cb_CLOSE_UNAVAILABLE: u32 = 4u32
+pub const cb_TAG_LIST_PROVIDERS: u8 = 1u8
+pub const cb_TAG_SUBMIT_JOB: u8 = 2u8
+pub const cb_TAG_CANCEL: u8 = 3u8
+pub const cb_TAG_SUBMIT_REMOTE_RUN: u8 = 4u8
+pub const cb_TAG_SUBMIT_REMOTE_JOB: u8 = 5u8
+pub const cb_TAG_PULL_SCENE: u8 = 6u8
+pub const cb_TAG_UPLOAD_READY: u8 = 100u8
+pub const cb_TAG_CATALOG: u8 = 101u8
+pub const cb_TAG_ACCEPTED: u8 = 102u8
+pub const cb_TAG_VERIFIED_FRAME: u8 = 103u8
+pub const cb_TAG_DIAGNOSTIC: u8 = 104u8
+pub const cb_TAG_COMPLETE: u8 = 105u8
+pub const cb_TAG_ERROR: u8 = 106u8
+pub const cb_TAG_PROGRESS: u8 = 107u8
+pub const cb_TAG_REMOTE_RUN_DONE: u8 = 108u8
+pub const cb_TAG_SCENE_CHUNK: u8 = 109u8
+pub const cb_ERR_UNAUTHORIZED: u8 = 1u8
+pub const cb_ERR_REVOKED: u8 = 2u8
+pub const cb_ERR_UNAVAILABLE: u8 = 3u8
+pub const cb_ERR_UNKNOWN_PROVIDER: u8 = 4u8
+pub const cb_ERR_UNKNOWN_PRESET: u8 = 5u8
+pub const cb_ERR_OVER_BUDGET: u8 = 6u8
+pub const cb_ERR_INVALID_REQUEST: u8 = 7u8
+pub const cb_ERR_DISK_FULL: u8 = 8u8
+pub const cb_ERR_CANCELLED: u8 = 9u8
+pub const cb_ERR_RENDER_FAILED: u8 = 10u8
+pub const cb_ERR_MISSING_EXTENSION: u8 = 11u8
+pub const cb_PHASE_UPLOADING: u8 = 1u8
+pub const cb_PHASE_PROVISIONING: u8 = 2u8
+pub const cb_PHASE_STAGING: u8 = 3u8
+pub const cb_PHASE_RUNNING: u8 = 4u8
+pub const cb_PHASE_FINISHING: u8 = 5u8
+pub const cb_IO_CHUNK: u64 = 65536u64
+pub const cb_PULL_CHUNK: u64 = 262144u64
+pub const cb_MAX_SCENE: u64 = MAX_SCENE_BYTES
+pub const cb_FORWARD_TTL: u64 = 120u64
+
+pub struct CBProviderCatalog { pub home_id: Hash32, pub providers: Vec<CBProviderSummary> }
+pub struct CBProviderSummary { pub name: str, pub ready: bool, pub image: str,
+  pub presets: Vec<RegPreset>, pub limits: RegLimits }
+pub struct CBInstance { pub provider: str, pub id: str, pub invite_id: Id16,
+  pub state: str, pub hourly_micro: u64 }
+pub struct CBBackend { pub state_dir: str, pub catalog_path: str,
+  pub runtime_root: str = "", pub self_exe: str = "",
+  pub home_keys: Vec<EnvKv> = [], pub env_vars: Vec<EnvKv> = [],
+  pub mock_env_name: Option<str> = .None, pub mock_http: Option<str> = .None }
+pub struct CBBroker { pub backend: CBBackend, pub forward_sock: str, pub stopping: bool }
+
+pub struct CBPackedExt { pub id: str, pub target: str, pub len: u64, pub sha256: [u8; 32] }
+pub struct CBSubmitHeader { pub selection: CloudSelection, pub scene_label: Option<str>,
+  pub spec: RunSpec, pub scene_len: u64, pub scene_sha256: [u8; 32],
+  pub ext_bundles: Vec<CBPackedExt> }
+pub struct CBSubmitRemoteRunHeader { pub selection: CloudSelection, pub session: str,
+  pub bundle_len: u64, pub bundle_sha256: [u8; 32], pub ext_bundles: Vec<CBPackedExt> }
+pub struct CBSubmitRemoteJobHeader { pub selection: CloudSelection,
+  pub scene_label: Option<str>, pub spec: RunSpec, pub pin_bytes: Vec<u8> }
+pub struct CBPullSceneHeader { pub selection: CloudSelection, pub session: str,
+  pub pin_bytes: Vec<u8> }
+
+pub enum CBRequest {
+    ListProviders,
+    SubmitJob { header: CBSubmitHeader },
+    Cancel,
+    SubmitRemoteRun { header: CBSubmitRemoteRunHeader },
+    SubmitRemoteJob { header: CBSubmitRemoteJobHeader },
+    PullScene { header: CBPullSceneHeader },
+}
+
+pub struct CBAccepted { pub job_id: [u8; 16], pub image: str, pub pods: u32,
+  pub reused_pods: u32 }
+pub struct CBVerifiedMeta { pub unit: Unit, pub elapsed_ms: u64, pub done: u32,
+  pub total: u32, pub len: u64, pub sha256: [u8; 32] }
+pub struct CBProgress { pub phase: u8, pub uploaded_bytes: u64, pub peer_bytes: u64,
+  pub done: u32, pub total: u32 }
+pub struct CBComplete { pub mixed_device: Option<Device>, pub verified_frames: u32,
+  pub diagnostics: Vec<str> }
+pub struct CBBrokerError { pub kind: u8, pub message: str }
+
+pub enum CBResponse {
+    UploadReady,
+    Catalog { catalog: CBProviderCatalog },
+    Accepted { info: CBAccepted },
+    VerifiedFrame { meta: CBVerifiedMeta },
+    Diagnostic { message: str },
+    Progress { info: CBProgress },
+    Complete { info: CBComplete },
+    Error { err: CBBrokerError },
+    RemoteRunDone { len: u64, sha256: [u8; 32] },
+    SceneChunk { len: u32 },
+}
+
+pub enum CBEvent {
+    Accepted { info: CBAccepted },
+    Progress { info: CBProgress },
+    VerifiedFrame { meta: CBVerifiedMeta, data: Vec<u8> },
+    Diagnostic { message: str },
+}
+
+pub struct CBSubmitOutcome { pub accepted: CBAccepted, pub complete: CBComplete,
+  pub events: Vec<CBEvent> }
+pub struct CBRemoteRunOutcome { pub result_bytes: Vec<u8>, pub events: Vec<CBEvent> }
+pub struct CBPullOutcome { pub bytes: u64, pub sha256: Hash32, pub events: Vec<CBEvent> }
+pub struct CBExtUpload { pub id: str, pub target: str, pub bytes: Vec<u8> }
+pub struct CBLeaseGuard { pub stdin_fd: i32, pub err_fd: i32, pub pid: u64 }
+pub struct CBLease { pub session: str, pub invite_ids: Vec<str>, pub image: str,
+  pub reused_pods: u32, pub diagnostics: Vec<str>, pub guard: CBLeaseGuard }
+
+pub fn cb_err(kind: u8, message: str) -> CBBrokerError {
+    CBBrokerError { kind, message: message.clone() }
+}
+
+pub fn cb_kind_str(kind: u8) -> str {
+    match kind {
+        1u8 => "unauthorized",
+        2u8 => "revoked",
+        3u8 => "unavailable",
+        4u8 => "unknown_provider",
+        5u8 => "unknown_preset",
+        6u8 => "over_budget",
+        7u8 => "invalid_request",
+        8u8 => "disk_full",
+        9u8 => "cancelled",
+        10u8 => "render_failed",
+        11u8 => "missing_extension",
+        _ => "unavailable",
+    }
+}
+
+priv fn cb_kind_to_farm(kind: u8) -> FarmErrKind {
+    match kind {
+        1u8 => .Auth,
+        2u8 => .Revoked,
+        3u8 => .Unavailable,
+        4u8 => .NotFound,
+        5u8 => .NotFound,
+        6u8 => .OverBudget,
+        7u8 => .Invalid,
+        8u8 => .DiskFull,
+        9u8 => .Cancelled,
+        10u8 => .RenderFailed,
+        11u8 => .MissingExt,
+        _ => .Unavailable,
+    }
+}
+
+priv fn cb_err_to_farm(e: CBBrokerError) -> FarmError {
+    farm_err_at(cb_kind_to_farm(e.kind), "${cb_kind_str(e.kind)}: ${e.message}", "cloud broker", "check the provider configuration and request parameters")
+}
+
+priv fn cb_cu8(mut c: BinCur, data: [u8]) -> u8 fails { FarmError } {
+    let v = try { c.get_u8(data)? } catch { e => fail farm_err(.Protocol, e.message) }
+    v
+}
+
+priv fn cb_cbool(mut c: BinCur, data: [u8]) -> bool fails { FarmError } {
+    let v = try { c.get_bool(data)? } catch { e => fail farm_err(.Protocol, e.message) }
+    v
+}
+
+priv fn cb_cu32(mut c: BinCur, data: [u8]) -> u32 fails { FarmError } {
+    let v = try { c.get_u32_le(data)? } catch { e => fail farm_err(.Protocol, e.message) }
+    v
+}
+
+priv fn cb_ci32(mut c: BinCur, data: [u8]) -> i32 fails { FarmError } {
+    let v = try { c.get_i32_le(data)? } catch { e => fail farm_err(.Protocol, e.message) }
+    v
+}
+
+priv fn cb_cu64(mut c: BinCur, data: [u8]) -> u64 fails { FarmError } {
+    let v = try { c.get_u64_le(data)? } catch { e => fail farm_err(.Protocol, e.message) }
+    v
+}
+
+priv fn cb_carr16(mut c: BinCur, data: [u8]) -> [u8; 16] fails { FarmError } {
+    let v = try { c.get_arr16(data)? } catch { e => fail farm_err(.Protocol, e.message) }
+    v
+}
+
+priv fn cb_carr32(mut c: BinCur, data: [u8]) -> [u8; 32] fails { FarmError } {
+    let v = try { c.get_arr32(data)? } catch { e => fail farm_err(.Protocol, e.message) }
+    v
+}
+
+priv fn cb_cbytes(mut c: BinCur, data: [u8], max_len: u64) -> Vec<u8> fails { FarmError } {
+    let v = try { c.get_le_bytes(data, max_len)? } catch { e => fail farm_err(.Protocol, e.message) }
+    v
+}
+
+priv fn cb_cstr(mut c: BinCur, data: [u8], max_len: u64) -> str fails { FarmError } {
+    let v = try { c.get_le_str(data, max_len)? } catch { e => fail farm_err(.Protocol, e.message) }
+    v
+}
+
+priv fn cb_cfinish(c: BinCur, data: [u8]) -> () fails { FarmError } {
+    try { c.finish(data)? } catch { e => fail farm_err(.Protocol, e.message) }
+}
+
+priv fn cb_copt_str(mut c: BinCur, data: [u8], max_len: u64) -> Option<str> fails { FarmError } {
+    if cb_cbool(mut c, data)? {
+        return .Some(cb_cstr(mut c, data, max_len)?)
+    }
+    .None
+}
+
+priv fn cb_copt_u64(mut c: BinCur, data: [u8]) -> Option<u64> fails { FarmError } {
+    if cb_cbool(mut c, data)? {
+        return .Some(cb_cu64(mut c, data)?)
+    }
+    .None
+}
+
+priv fn cb_put_opt_str(mut w: BinWriter, v: Option<str>) {
+    if v is .Some(s) {
+        w.put_bool(true)
+        w.put_le_str(s)
+    } else {
+        w.put_bool(false)
+    }
+}
+
+priv fn cb_put_opt_u64(mut w: BinWriter, v: Option<u64>) {
+    if v is .Some(n) {
+        w.put_bool(true)
+        w.put_u64_le(n)
+    } else {
+        w.put_bool(false)
+    }
+}
+
+priv fn cb_write_selection(mut w: BinWriter, sel: CloudSelection) {
+    w.put_le_str(sel.provider)
+    w.put_le_str(sel.preset)
+    w.put_u32_le(sel.count)
+    cb_put_opt_str(mut w, sel.image)
+    cb_put_opt_u64(mut w, sel.keep_warm_s)
+    cb_put_opt_u64(mut w, sel.max_usd_micro)
+    w.put_bool(sel.cloud_only)
+    cb_put_opt_str(mut w, sel.r#region)
+    cb_put_opt_str(mut w, sel.volume_id)
+    cb_put_opt_str(mut w, sel.volume_mount)
+}
+
+priv fn cb_read_selection(mut c: BinCur, data: [u8]) -> CloudSelection fails { FarmError } {
+    let provider = cb_cstr(mut c, data, 65536u64)?
+    let preset = cb_cstr(mut c, data, 65536u64)?
+    let count = cb_cu32(mut c, data)?
+    let image = cb_copt_str(mut c, data, 65536u64)?
+    let keep_warm_s = cb_copt_u64(mut c, data)?
+    let max_usd_micro = cb_copt_u64(mut c, data)?
+    let cloud_only = cb_cbool(mut c, data)?
+    let reg = cb_copt_str(mut c, data, 65536u64)?
+    let volume_id = cb_copt_str(mut c, data, 65536u64)?
+    let volume_mount = cb_copt_str(mut c, data, 65536u64)?
+    CloudSelection {
+        provider, preset, count, image, keep_warm_s, max_usd_micro, cloud_only,
+        r#region: reg, volume_id, volume_mount,
+    }
+}
+
+priv fn cb_put_provenance_one(mut w: BinWriter, p: ExtProvenance) {
+    let mag = std.bytes.of_str("BAEXTM01")
+    let pw = BinWriter.with_cap(128u64)
+    pw.put_raw(mag.view_of())
+    pw.put_u32_le(1u32)
+    pw.put_u32_le(1u32)
+    pw.put_le_str(p.id)
+    pw.put_le_str(p.version)
+    let evals = p.eval_ids.clone()
+    evals.sort()
+    evals.dedup()
+    pw.put_u32_le(evals.len().to_u32())
+    for ev in evals {
+        pw.put_le_str(ev.clone())
+    }
+    pw.put_le_str(p.source)
+    pw.put_le_str(p.repository)
+    pw.put_le_str(p.commit)
+    if p.blake3 is .Some(h) {
+        pw.put_u8(1u8)
+        pw.put_raw(h.raw)
+    } else {
+        pw.put_u8(0u8)
+    }
+    pw.put_u32_le(p.releases.len().to_u32())
+    for r in p.releases {
+        pw.put_le_str(r.target)
+        pw.put_le_str(r.url)
+    }
+    let raw = BinWriter.into_vec(move pw)
+    w.put_le_bytes(raw.view_of())
+}
+
+priv fn cb_read_provenance_one(bytes: [u8]) -> ExtProvenance fails { FarmError } {
+    if bytes.len() < 12u64 {
+        fail farm_err(.Protocol, "truncated BAEXTM01 provenance record")
+    }
+    let magic = std.text.from_utf8_lossy(bytes[0u64..8u64])
+    if magic != "BAEXTM01" {
+        fail farm_err(.Protocol, "invalid BAEXTM01 magic in BCB1 provenance")
+    }
+    let c = BinCur.at(8u64)
+    let ver = cb_cu32(mut c, bytes)?
+    if ver != 1u32 {
+        fail farm_err(.Protocol, "unsupported BAEXTM01 version ${ver}")
+    }
+    let count = cb_cu32(mut c, bytes)?
+    if count != 1u32 {
+        fail farm_err(.Protocol, "expected single BAEXTM01 provenance entry, found ${count}")
+    }
+    let id = cb_cstr(mut c, bytes, 65536u64)?
+    let version = cb_cstr(mut c, bytes, 65536u64)?
+    let ec = cb_cu32(mut c, bytes)?
+    let eval_ids = Vec.with_capacity<str>(ec.to_u64())
+    for _ in 0..ec.to_u64() {
+        let e = cb_cstr(mut c, bytes, 65536u64)?
+        eval_ids.push(e)
+    }
+    let source = cb_cstr(mut c, bytes, 65536u64)?
+    let repository = cb_cstr(mut c, bytes, 65536u64)?
+    let commit = cb_cstr(mut c, bytes, 65536u64)?
+    let flag = cb_cu8(mut c, bytes)?
+    let blake3: Option<Hash32> = .None
+    if flag == 1u8 {
+        blake3 = .Some(Hash32 { raw: cb_carr32(mut c, bytes)? })
+    } else if flag != 0u8 {
+        fail farm_err(.Protocol, "invalid BAEXTM01 blake3 flag ${flag}")
+    }
+    let rc = cb_cu32(mut c, bytes)?
+    let releases = Vec.with_capacity<ExtRelease>(rc.to_u64())
+    for _ in 0..rc.to_u64() {
+        let target = cb_cstr(mut c, bytes, 65536u64)?
+        let url = cb_cstr(mut c, bytes, 65536u64)?
+        releases.push(ExtRelease { target: target.clone(), url: url.clone() })
+    }
+    cb_cfinish(c, bytes)?
+    ExtProvenance {
+        id, version, eval_ids, source, repository, commit, blake3, releases,
+    }
+}
+
+priv fn cb_write_ext_spec(mut w: BinWriter, ext: ExtSpec) {
+    w.put_bool(ext.bake_actors)
+    w.put_u32_le(ext.required.len().to_u32())
+    for req in ext.required {
+        w.put_le_str(req.id)
+        w.put_u32_le(req.eval_ids.len().to_u32())
+        for eid in req.eval_ids {
+            w.put_le_str(eid)
+        }
+        if req.provenance is .Some(p) {
+            w.put_u8(1u8)
+            cb_put_provenance_one(mut w, p)
+        } else {
+            w.put_u8(0u8)
+        }
+    }
+    w.put_u32_le(ext.sources.len().to_u32())
+    for src in ext.sources {
+        w.put_le_str(src.id)
+        w.put_le_str(src.source)
+        cb_put_opt_str(mut w, src.target)
+    }
+}
+
+priv fn cb_read_ext_spec(mut c: BinCur, data: [u8]) -> ExtSpec fails { FarmError } {
+    let bake_actors = cb_cbool(mut c, data)?
+    let req_count = cb_cu32(mut c, data)?
+    let required = Vec.with_capacity<ExtRequirement>(req_count.to_u64())
+    for _ in 0..req_count.to_u64() {
+        let id = cb_cstr(mut c, data, 65536u64)?
+        let ec = cb_cu32(mut c, data)?
+        let eval_ids = Vec.with_capacity<str>(ec.to_u64())
+        for _ in 0..ec.to_u64() {
+            let e = cb_cstr(mut c, data, 65536u64)?
+            eval_ids.push(e)
+        }
+        let has_prov = cb_cbool(mut c, data)?
+        let prov: Option<ExtProvenance> = .None
+        if has_prov {
+            let raw = cb_cbytes(mut c, data, 16777216u64)?
+            prov = .Some(cb_read_provenance_one(raw.view_of())?)
+        }
+        required.push(ExtRequirement { id: id.clone(), eval_ids: eval_ids.clone(), provenance: prov })
+    }
+    let src_count = cb_cu32(mut c, data)?
+    let sources = Vec.with_capacity<ExtSource>(src_count.to_u64())
+    for _ in 0..src_count.to_u64() {
+        let id = cb_cstr(mut c, data, 65536u64)?
+        let source = cb_cstr(mut c, data, 65536u64)?
+        let target = cb_copt_str(mut c, data, 65536u64)?
+        sources.push(ExtSource { id: id.clone(), source: source.clone(), target: target.clone() })
+    }
+    ExtSpec { required: required.clone(), sources: sources.clone(), bake_actors: bake_actors }
+}
+
+priv fn cb_write_run_spec(mut w: BinWriter, spec: RunSpec) {
+    cb_put_opt_str(mut w, spec.worker)
+    w.put_u8(Calibration.to_u8(spec.calibration))
+    w.put_le_str(spec.session)
+    cb_put_opt_str(mut w, spec.job)
+    w.put_u8(Product.to_u8(spec.recipe.product))
+    w.put_u8(Device.to_u8(spec.recipe.device))
+    w.put_u32_le(spec.recipe.width)
+    w.put_u32_le(spec.recipe.height)
+    w.put_u32_le(spec.recipe.percentage)
+    w.put_u32_le(spec.recipe.samples)
+    w.put_u32_le(spec.frames.len().to_u32())
+    for f in spec.frames {
+        w.put_i32_le(f)
+    }
+    w.put_u32_le(spec.chunk_size)
+    cb_write_ext_spec(mut w, spec.extensions)
+}
+
+priv fn cb_read_device(mut c: BinCur, data: [u8]) -> Device fails { FarmError } {
+    let v = cb_cu8(mut c, data)?
+    let d = Device.from_u8(v) ?? fail farm_err(.Protocol, "invalid BCB1 device code ${v}")
+    d
+}
+
+priv fn cb_read_run_spec(mut c: BinCur, data: [u8]) -> RunSpec fails { FarmError } {
+    let worker = cb_copt_str(mut c, data, 65536u64)?
+    let cal_code = cb_cu8(mut c, data)?
+    let calibration = Calibration.from_u8(cal_code) ?? fail farm_err(.Protocol, "invalid BCB1 calibration code ${cal_code}")
+    let session = cb_cstr(mut c, data, 65536u64)?
+    let job = cb_copt_str(mut c, data, 65536u64)?
+    let prod_code = cb_cu8(mut c, data)?
+    let product = Product.from_u8(prod_code) ?? fail farm_err(.Protocol, "invalid BCB1 product code ${prod_code}")
+    if product == .ContactSheet {
+        fail farm_err(.Protocol, "invalid BCB1 product code ${prod_code}")
+    }
+    let device = cb_read_device(mut c, data)?
+    let width = cb_cu32(mut c, data)?
+    let height = cb_cu32(mut c, data)?
+    let percentage = cb_cu32(mut c, data)?
+    let samples = cb_cu32(mut c, data)?
+    let fcount = cb_cu32(mut c, data)?
+    if fcount.to_u64() * 4u64 > c.rem(data) {
+        fail farm_err(.Protocol, "truncated BCB1 run-spec frame list")
+    }
+    let frames = Vec.with_capacity<i32>(fcount.to_u64())
+    for _ in 0..fcount.to_u64() {
+        let f = cb_ci32(mut c, data)?
+        frames.push(f)
+    }
+    let chunk_size = cb_cu32(mut c, data)?
+    let extensions = cb_read_ext_spec(mut c, data)?
+    RunSpec {
+        worker, calibration, session, job,
+        recipe: Recipe { product, device, width, height, percentage, samples },
+        frames, chunk_size, extensions,
+    }
+}
+
+pub fn cb_encode_run_spec(spec: RunSpec) -> Vec<u8> needs {} {
+    let w = BinWriter.with_cap(128u64)
+    cb_write_run_spec(mut w, spec)
+    BinWriter.into_vec(move w)
+}
+
+pub fn cb_decode_run_spec(bytes: [u8]) -> RunSpec fails { FarmError } {
+    let c = BinCur.new()
+    let spec = cb_read_run_spec(mut c, bytes)?
+    cb_cfinish(c, bytes)?
+    spec
+}
+
+pub fn cb_catalog_encode(cat: CBProviderCatalog) -> Vec<u8> needs {} {
+    let w = BinWriter.with_cap(256u64)
+    w.put_raw(cat.home_id.raw)
+    w.put_u32_le(cat.providers.len().to_u32())
+    for p in cat.providers {
+        w.put_le_str(p.name)
+        w.put_le_str(p.image)
+        w.put_bool(p.ready)
+        w.put_u32_le(p.presets.len().to_u32())
+        for pr in p.presets {
+            w.put_le_str(pr.name)
+            w.put_le_str("")
+            w.put_u32_le(pr.vram_gb)
+            w.put_u32_le(0u32)
+            w.put_le_str("")
+            w.put_le_str("")
+            w.put_u64_le(pr.hourly_micro)
+            w.put_bool(false)
+        }
+        w.put_u32_le(p.limits.max_instances)
+        w.put_u64_le(p.limits.max_usd_per_hour_micro)
+        w.put_u64_le(p.limits.max_total_usd_micro)
+        w.put_u64_le(p.limits.idle_shutdown_s)
+        w.put_u64_le(p.limits.max_lifetime_s)
+        w.put_u32_le(0u32)
+        w.put_u32_le(0u32)
+        w.put_u64_le(0u64)
+        w.put_u64_le(0u64)
+        w.put_u64_le(0u64)
+        w.put_u64_le(0u64)
+        w.put_u64_le(0u64)
+    }
+    BinWriter.into_vec(move w)
+}
+
+pub fn cb_catalog_decode(bytes: [u8]) -> CBProviderCatalog fails { FarmError } {
+    let c = BinCur.new()
+    let home = Hash32 { raw: cb_carr32(mut c, bytes)? }
+    let count = cb_cu32(mut c, bytes)?.to_u64()
+    if count * 97u64 > c.rem(bytes) {
+        fail farm_err(.Protocol, "truncated BCB1 provider list")
+    }
+    let providers = Vec.with_capacity<CBProviderSummary>(count)
+    for _ in 0..count {
+        let name = cb_cstr(mut c, bytes, 1048576u64)?
+        let image = cb_cstr(mut c, bytes, 1048576u64)?
+        let ready = cb_cbool(mut c, bytes)?
+        let pcount = cb_cu32(mut c, bytes)?.to_u64()
+        if pcount * 33u64 > c.rem(bytes) {
+            fail farm_err(.Protocol, "truncated BCB1 preset list")
+        }
+        let presets = Vec.with_capacity<RegPreset>(pcount)
+        for _ in 0..pcount {
+            let pname = cb_cstr(mut c, bytes, 1048576u64)?
+            let _gpu = cb_cstr(mut c, bytes, 1048576u64)?
+            let vram = cb_cu32(mut c, bytes)?
+            let _disk = cb_cu32(mut c, bytes)?
+            let _region = cb_cstr(mut c, bytes, 1048576u64)?
+            let _cloud = cb_cstr(mut c, bytes, 1048576u64)?
+            let hourly = cb_cu64(mut c, bytes)?
+            let _hv = cb_cbool(mut c, bytes)?
+            presets.push(RegPreset { name: pname.clone(), vram_gb: vram, hourly_micro: hourly })
+        }
+        let max_instances = cb_cu32(mut c, bytes)?
+        let max_hourly = cb_cu64(mut c, bytes)?
+        let max_total = cb_cu64(mut c, bytes)?
+        let idle_s = cb_cu64(mut c, bytes)?
+        let max_life = cb_cu64(mut c, bytes)?
+        let _active = cb_cu32(mut c, bytes)?
+        let _retiring = cb_cu32(mut c, bytes)?
+        let _hourly = cb_cu64(mut c, bytes)?
+        let _spent = cb_cu64(mut c, bytes)?
+        let _reserved = cb_cu64(mut c, bytes)?
+        let _rem_total = cb_cu64(mut c, bytes)?
+        let _rem_hourly = cb_cu64(mut c, bytes)?
+        providers.push(CBProviderSummary {
+            name: name.clone(), ready, image: image.clone(), presets: presets.clone(),
+            limits: RegLimits {
+                max_instances, max_usd_per_hour_micro: max_hourly,
+                max_total_usd_micro: max_total, idle_shutdown_s: idle_s,
+                max_lifetime_s: max_life,
+            },
+        })
+    }
+    cb_cfinish(c, bytes)?
+    CBProviderCatalog { home_id: home, providers: providers.clone() }
+}
+
+pub fn cb_selection_encode(sel: CloudSelection) -> Vec<u8> needs {} {
+    let w = BinWriter.with_cap(64u64)
+    cb_write_selection(mut w, sel)
+    let body = BinWriter.into_vec(move w)
+    cb_frame(cb_TAG_SUBMIT_JOB, body.view_of())
+}
+
+pub fn cb_selection_decode(bytes: [u8]) -> CloudSelection fails { FarmError } {
+    let (tag, body) = cb_decode_frame_raw(bytes)?
+    if tag != cb_TAG_SUBMIT_JOB {
+        fail farm_err(.Protocol, "unexpected BCB1 selection tag ${tag.to_u64()}")
+    }
+    let c = BinCur.new()
+    let sel = cb_read_selection(mut c, body.view_of())?
+    cb_cfinish(c, body.view_of())?
+    sel
+}
+
+pub fn cb_decode_header(raw: [u8]) -> (u8, u32) fails { FarmError } {
+    if raw.len() < 10u64 {
+        fail farm_err(.Protocol, "truncated BCB1 frame header")
+    }
+    if raw[0] != 0x42u8 || raw[1] != 0x43u8 || raw[2] != 0x42u8 || raw[3] != 0x31u8 {
+        fail farm_err(.Protocol, "invalid BCB1 frame magic")
+    }
+    if raw[4] != 1u8 {
+        fail farm_err(.Protocol, "unsupported BCB1 version ${raw[4].to_u64()}")
+    }
+    let tag = raw[5]
+    let len = std.bytes.load_u32_le(raw, 6u64)
+    (tag, len)
+}
+
+priv fn cb_frame(tag: u8, body: [u8]) -> Vec<u8> needs {} {
+    let out = Vec.with_capacity<u8>(10u64 + body.len())
+    out.push(0x42u8)
+    out.push(0x43u8)
+    out.push(0x42u8)
+    out.push(0x31u8)
+    out.push(1u8)
+    out.push(tag)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    out
+}
+
+priv fn cb_decode_frame_raw(bytes: [u8]) -> (u8, Vec<u8>) fails { FarmError } {
+    if bytes.len() < 10u64 {
+        fail farm_err(.Protocol, "truncated BCB1 frame header")
+    }
+    let (tag, len) = cb_decode_header(bytes[0u64..10u64])?
+    if bytes.len() != 10u64 + len.to_u64() {
+        fail farm_err(.Protocol, "BCB1 frame length mismatch: header declares ${len} bytes")
+    }
+    let body = Vec.with_capacity<u8>(len.to_u64())
+    body.push_bytes(bytes[10u64..10u64 + len.to_u64()])
+    (tag, body)
+}
+
+priv fn cb_write_ext_bundles(mut w: BinWriter, exts: Vec<CBPackedExt>) {
+    w.put_u32_le(exts.len().to_u32())
+    for e in exts {
+        w.put_le_str(e.id)
+        w.put_le_str(e.target)
+        w.put_u64_le(e.len)
+        w.put_raw(e.sha256)
+    }
+}
+
+priv fn cb_read_ext_bundles(mut c: BinCur, data: [u8]) -> Vec<CBPackedExt> fails { FarmError } {
+    let count = cb_cu32(mut c, data)?.to_u64()
+    if count * 48u64 > c.rem(data) {
+        fail farm_err(.Protocol, "truncated BCB1 extension bundle list")
+    }
+    let out = Vec.with_capacity<CBPackedExt>(count)
+    for _ in 0..count {
+        let id = cb_cstr(mut c, data, 65536u64)?
+        let target = cb_cstr(mut c, data, 65536u64)?
+        let len = cb_cu64(mut c, data)?
+        let sha = cb_carr32(mut c, data)?
+        out.push(CBPackedExt { id: id.clone(), target: target.clone(), len, sha256: sha })
+    }
+    out
+}
+
+pub fn cb_request_encode(req: CBRequest) -> Vec<u8> needs {} {
+    match req {
+        .ListProviders => {
+            let empty = Vec.new<u8>()
+            cb_frame(cb_TAG_LIST_PROVIDERS, empty.view_of())
+        },
+        .Cancel => {
+            let empty = Vec.new<u8>()
+            cb_frame(cb_TAG_CANCEL, empty.view_of())
+        },
+        .SubmitJob { header } => {
+            let w = BinWriter.with_cap(256u64)
+            cb_write_selection(mut w, header.selection)
+            cb_put_opt_str(mut w, header.scene_label)
+            cb_write_run_spec(mut w, header.spec)
+            w.put_u64_le(header.scene_len)
+            w.put_raw(header.scene_sha256)
+            cb_write_ext_bundles(mut w, header.ext_bundles)
+            let body = BinWriter.into_vec(move w)
+            cb_frame(cb_TAG_SUBMIT_JOB, body.view_of())
+        },
+        .SubmitRemoteRun { header } => {
+            let w = BinWriter.with_cap(256u64)
+            cb_write_selection(mut w, header.selection)
+            w.put_le_str(header.session)
+            w.put_u64_le(header.bundle_len)
+            w.put_raw(header.bundle_sha256)
+            cb_write_ext_bundles(mut w, header.ext_bundles)
+            let body = BinWriter.into_vec(move w)
+            cb_frame(cb_TAG_SUBMIT_REMOTE_RUN, body.view_of())
+        },
+        .SubmitRemoteJob { header } => {
+            let w = BinWriter.with_cap(256u64 + header.pin_bytes.len())
+            cb_write_selection(mut w, header.selection)
+            cb_put_opt_str(mut w, header.scene_label)
+            cb_write_run_spec(mut w, header.spec)
+            w.put_le_bytes(header.pin_bytes.view_of())
+            let body = BinWriter.into_vec(move w)
+            cb_frame(cb_TAG_SUBMIT_REMOTE_JOB, body.view_of())
+        },
+        .PullScene { header } => {
+            let w = BinWriter.with_cap(256u64 + header.pin_bytes.len())
+            cb_write_selection(mut w, header.selection)
+            w.put_le_str(header.session)
+            w.put_le_bytes(header.pin_bytes.view_of())
+            let body = BinWriter.into_vec(move w)
+            cb_frame(cb_TAG_PULL_SCENE, body.view_of())
+        },
+    }
+}
+
+pub fn cb_request_decode_body(tag: u8, body: [u8]) -> CBRequest fails { FarmError } {
+    match tag {
+        1u8 => {
+            if body.len() != 0u64 { fail farm_err(.Protocol, "trailing bytes in ListProviders") }
+            CBRequest.ListProviders
+        },
+        3u8 => {
+            if body.len() != 0u64 { fail farm_err(.Protocol, "trailing bytes in Cancel") }
+            CBRequest.Cancel
+        },
+        2u8 => {
+            let c = BinCur.new()
+            let selection = cb_read_selection(mut c, body)?
+            let scene_label = cb_copt_str(mut c, body, 65536u64)?
+            let spec = cb_read_run_spec(mut c, body)?
+            let scene_len = cb_cu64(mut c, body)?
+            let scene_sha256 = cb_carr32(mut c, body)?
+            let ext_bundles = cb_read_ext_bundles(mut c, body)?
+            cb_cfinish(c, body)?
+            CBRequest.SubmitJob { header: CBSubmitHeader {
+                selection, scene_label, spec, scene_len, scene_sha256,
+                ext_bundles: ext_bundles.clone(),
+            } }
+        },
+        4u8 => {
+            let c = BinCur.new()
+            let selection = cb_read_selection(mut c, body)?
+            let session = cb_cstr(mut c, body, 65536u64)?
+            let bundle_len = cb_cu64(mut c, body)?
+            let bundle_sha256 = cb_carr32(mut c, body)?
+            let ext_bundles = cb_read_ext_bundles(mut c, body)?
+            cb_cfinish(c, body)?
+            CBRequest.SubmitRemoteRun { header: CBSubmitRemoteRunHeader {
+                selection, session: session.clone(), bundle_len, bundle_sha256,
+                ext_bundles: ext_bundles.clone(),
+            } }
+        },
+        5u8 => {
+            let c = BinCur.new()
+            let selection = cb_read_selection(mut c, body)?
+            let scene_label = cb_copt_str(mut c, body, 65536u64)?
+            let spec = cb_read_run_spec(mut c, body)?
+            let pin_bytes = cb_cbytes(mut c, body, 67108864u64)?
+            cb_cfinish(c, body)?
+            CBRequest.SubmitRemoteJob { header: CBSubmitRemoteJobHeader {
+                selection, scene_label, spec, pin_bytes: pin_bytes.clone(),
+            } }
+        },
+        6u8 => {
+            let c = BinCur.new()
+            let selection = cb_read_selection(mut c, body)?
+            let session = cb_cstr(mut c, body, 65536u64)?
+            let pin_bytes = cb_cbytes(mut c, body, 67108864u64)?
+            cb_cfinish(c, body)?
+            CBRequest.PullScene { header: CBPullSceneHeader {
+                selection, session: session.clone(), pin_bytes: pin_bytes.clone(),
+            } }
+        },
+        _ => fail farm_err(.Protocol, "unknown BCB1 request tag ${tag.to_u64()}"),
+    }
+}
+
+pub fn cb_request_decode(bytes: [u8]) -> CBRequest fails { FarmError } {
+    let (tag, body) = cb_decode_frame_raw(bytes)?
+    cb_request_decode_body(tag, body.view_of())?
+}
+
+pub fn cb_response_encode(resp: CBResponse) -> Vec<u8> needs {} {
+    match resp {
+        .UploadReady => {
+            let empty = Vec.new<u8>()
+            cb_frame(cb_TAG_UPLOAD_READY, empty.view_of())
+        },
+        .Catalog { catalog } => {
+            let bytes = cb_catalog_encode(catalog)
+            cb_frame(cb_TAG_CATALOG, bytes.view_of())
+        },
+        .Accepted { info } => {
+            let w = BinWriter.with_cap(128u64)
+            w.put_raw(info.job_id)
+            w.put_le_str(info.image)
+            w.put_u32_le(info.pods)
+            w.put_u32_le(info.reused_pods)
+            let body = BinWriter.into_vec(move w)
+            cb_frame(cb_TAG_ACCEPTED, body.view_of())
+        },
+        .VerifiedFrame { meta } => {
+            let w = BinWriter.with_cap(80u64)
+            w.put_u32_le(meta.unit.ordinal)
+            w.put_i32_le(meta.unit.frame)
+            w.put_u32_le(meta.unit.recipe_index)
+            w.put_u64_le(meta.elapsed_ms)
+            w.put_u32_le(meta.done)
+            w.put_u32_le(meta.total)
+            w.put_u64_le(meta.len)
+            w.put_raw(meta.sha256)
+            let body = BinWriter.into_vec(move w)
+            cb_frame(cb_TAG_VERIFIED_FRAME, body.view_of())
+        },
+        .Diagnostic { message } => {
+            let w = BinWriter.with_cap(32u64 + message.len())
+            w.put_le_str(message)
+            let body = BinWriter.into_vec(move w)
+            cb_frame(cb_TAG_DIAGNOSTIC, body.view_of())
+        },
+        .Progress { info } => {
+            let w = BinWriter.with_cap(32u64)
+            w.put_u8(info.phase)
+            w.put_u64_le(info.uploaded_bytes)
+            w.put_u64_le(info.peer_bytes)
+            w.put_u32_le(info.done)
+            w.put_u32_le(info.total)
+            let body = BinWriter.into_vec(move w)
+            cb_frame(cb_TAG_PROGRESS, body.view_of())
+        },
+        .Complete { info } => {
+            let w = BinWriter.with_cap(64u64)
+            if info.mixed_device is .Some(d) {
+                w.put_u8(1u8)
+                w.put_u8(Device.to_u8(d))
+            } else {
+                w.put_u8(0u8)
+            }
+            w.put_u32_le(info.verified_frames)
+            w.put_u32_le(info.diagnostics.len().to_u32())
+            for d in info.diagnostics {
+                w.put_le_str(d)
+            }
+            let body = BinWriter.into_vec(move w)
+            cb_frame(cb_TAG_COMPLETE, body.view_of())
+        },
+        .Error { err } => {
+            let w = BinWriter.with_cap(32u64 + err.message.len())
+            w.put_u8(err.kind)
+            w.put_le_str(err.message)
+            let body = BinWriter.into_vec(move w)
+            cb_frame(cb_TAG_ERROR, body.view_of())
+        },
+        .RemoteRunDone { len, sha256 } => {
+            let w = BinWriter.with_cap(48u64)
+            w.put_u64_le(len)
+            w.put_raw(sha256)
+            let body = BinWriter.into_vec(move w)
+            cb_frame(cb_TAG_REMOTE_RUN_DONE, body.view_of())
+        },
+        .SceneChunk { len } => {
+            let w = BinWriter.with_cap(8u64)
+            w.put_u32_le(len)
+            let body = BinWriter.into_vec(move w)
+            cb_frame(cb_TAG_SCENE_CHUNK, body.view_of())
+        },
+    }
+}
+
+pub fn cb_response_decode_body(tag: u8, body: [u8]) -> CBResponse fails { FarmError } {
+    match tag {
+        100u8 => {
+            if body.len() != 0u64 { fail farm_err(.Protocol, "trailing bytes in UploadReady") }
+            CBResponse.UploadReady
+        },
+        101u8 => CBResponse.Catalog { catalog: cb_catalog_decode(body)? },
+        102u8 => {
+            let c = BinCur.new()
+            let job_id = cb_carr16(mut c, body)?
+            let image = cb_cstr(mut c, body, 65536u64)?
+            let pods = cb_cu32(mut c, body)?
+            let reused = cb_cu32(mut c, body)?
+            cb_cfinish(c, body)?
+            CBResponse.Accepted { info: CBAccepted { job_id, image: image.clone(), pods, reused_pods: reused } }
+        },
+        103u8 => {
+            let c = BinCur.new()
+            let ordinal = cb_cu32(mut c, body)?
+            let frame = cb_ci32(mut c, body)?
+            let recipe_index = cb_cu32(mut c, body)?
+            let elapsed = cb_cu64(mut c, body)?
+            let done = cb_cu32(mut c, body)?
+            let total = cb_cu32(mut c, body)?
+            let len = cb_cu64(mut c, body)?
+            let sha = cb_carr32(mut c, body)?
+            cb_cfinish(c, body)?
+            CBResponse.VerifiedFrame { meta: CBVerifiedMeta {
+                unit: Unit { ordinal, frame, recipe_index },
+                elapsed_ms: elapsed, done, total, len, sha256: sha,
+            } }
+        },
+        104u8 => {
+            let c = BinCur.new()
+            let msg = cb_cstr(mut c, body, 16777216u64)?
+            cb_cfinish(c, body)?
+            CBResponse.Diagnostic { message: msg.clone() }
+        },
+        107u8 => {
+            let c = BinCur.new()
+            let phase = cb_cu8(mut c, body)?
+            if phase < 1u8 || phase > 5u8 {
+                fail farm_err(.Protocol, "unknown BCB1 progress phase ${phase.to_u64()}")
+            }
+            let uploaded = cb_cu64(mut c, body)?
+            let peer = cb_cu64(mut c, body)?
+            let done = cb_cu32(mut c, body)?
+            let total = cb_cu32(mut c, body)?
+            cb_cfinish(c, body)?
+            CBResponse.Progress { info: CBProgress {
+                phase, uploaded_bytes: uploaded, peer_bytes: peer, done, total,
+            } }
+        },
+        105u8 => {
+            let c = BinCur.new()
+            let has_dev = cb_cbool(mut c, body)?
+            let mixed: Option<Device> = .None
+            if has_dev {
+                mixed = .Some(cb_read_device(mut c, body)?)
+            }
+            let verified = cb_cu32(mut c, body)?
+            let dcount = cb_cu32(mut c, body)?.to_u64()
+            if dcount * 4u64 > c.rem(body) {
+                fail farm_err(.Protocol, "truncated BCB1 diagnostic list")
+            }
+            let diags = Vec.with_capacity<str>(dcount)
+            for _ in 0..dcount {
+                let d = cb_cstr(mut c, body, 16777216u64)?
+                diags.push(d)
+            }
+            cb_cfinish(c, body)?
+            CBResponse.Complete { info: CBComplete {
+                mixed_device: mixed, verified_frames: verified, diagnostics: diags.clone(),
+            } }
+        },
+        106u8 => {
+            let c = BinCur.new()
+            let code = cb_cu8(mut c, body)?
+            if code < 1u8 || code > 11u8 {
+                fail farm_err(.Protocol, "unknown BCB1 error kind ${code.to_u64()}")
+            }
+            let msg = cb_cstr(mut c, body, 16777216u64)?
+            cb_cfinish(c, body)?
+            CBResponse.Error { err: CBBrokerError { kind: code, message: msg.clone() } }
+        },
+        108u8 => {
+            let c = BinCur.new()
+            let len = cb_cu64(mut c, body)?
+            let sha = cb_carr32(mut c, body)?
+            cb_cfinish(c, body)?
+            CBResponse.RemoteRunDone { len, sha256: sha }
+        },
+        109u8 => {
+            let c = BinCur.new()
+            let len = cb_cu32(mut c, body)?
+            cb_cfinish(c, body)?
+            CBResponse.SceneChunk { len }
+        },
+        _ => fail farm_err(.Protocol, "unknown BCB1 response tag ${tag.to_u64()}"),
+    }
+}
+
+pub fn cb_response_decode(bytes: [u8]) -> CBResponse fails { FarmError } {
+    let (tag, body) = cb_decode_frame_raw(bytes)?
+    cb_response_decode_body(tag, body.view_of())?
+}// ---------------- transport helpers ----------------
+
+priv fn cb_tp_read_exact(stream: u64, mut buf: [u8], timeout_ms: i64) -> () needs { FarmTransport } fails { FarmError } {
+    let done: u64 = 0u64
+    let total = buf.len()
+    while done < total {
+        let r = try { FarmTransport.read(stream, mut buf[done..total], timeout_ms)? } catch { e => fail tp_err_to_farm(e) }
+        if r == 0u64 {
+            fail farm_err(.Closed, "cloud-broker stream closed before the expected bytes arrived")
+        }
+        done = done + r
+    }
+}
+
+priv fn cb_tp_write_all(stream: u64, data: [u8], timeout_ms: i64) -> () needs { FarmTransport } fails { FarmError } {
+    let done: u64 = 0u64
+    while done < data.len() {
+        let r = try { FarmTransport.write(stream, data[done..data.len()], timeout_ms)? } catch { e => fail tp_err_to_farm(e) }
+        if r == 0u64 {
+            fail farm_err(.Closed, "cloud-broker peer stopped accepting stream bytes")
+        }
+        done = done + r
+    }
+}
+
+priv fn cb_tp_finish(stream: u64) -> () needs { FarmTransport } {
+    let z: [u8; 1] = [0u8; 1]
+    let _ = try { FarmTransport.close(stream, 0u32, 0u32, z[0..0])? } catch { _ => () }
+}
+
+priv fn cb_tp_reset(stream: u64, code: u32) -> () needs { FarmTransport } {
+    let z: [u8; 1] = [0u8; 1]
+    let _ = try { FarmTransport.close(stream, 6u32, code, z[0..0])? } catch { _ => () }
+}
+
+priv fn cb_tp_drop(stream: u64) -> () needs { FarmTransport } {
+    let z: [u8; 1] = [0u8; 1]
+    let _ = try { FarmTransport.close(stream, 7u32, 0u32, z[0..0])? } catch { _ => () }
+}
+
+priv fn cb_tp_close_conn(conn: u64, code: u32, reason: str) -> () needs { FarmTransport } {
+    let _ = try { tp_close_conn(conn, code, std.bytes.of_str(reason))? } catch { _ => () }
+}
+
+priv fn cb_tp_open(conn: u64, timeout_ms: i64) -> u64 needs { FarmTransport } fails { FarmError } {
+    let s = try { FarmTransport.open_stream(conn, 0u32, 0i32, timeout_ms)? } catch { e => fail tp_err_to_farm(e) }
+    s
+}
+
+priv fn cb_tp_read_frame(stream: u64, timeout_ms: i64) -> (u8, Vec<u8>) needs { FarmTransport } fails { FarmError } {
+    let hdr = Vec.filled(10u64, 0u8)
+    cb_tp_read_exact(stream, mut hdr, timeout_ms)?
+    let (tag, len) = cb_decode_header(hdr.view_of())?
+    if len > 33554432u32 {
+        fail farm_err(.Protocol, "BCB1 frame body length ${len} exceeds the 32 MiB control limit")
+    }
+    let body = Vec.filled(len.to_u64(), 0u8)
+    if len > 0u32 {
+        cb_tp_read_exact(stream, mut body, timeout_ms)?
+    }
+    (tag, body)
+}
+
+priv fn cb_tp_send_frame(stream: u64, frame: Vec<u8>, timeout_ms: i64) -> () needs { FarmTransport } fails { FarmError } {
+    cb_tp_write_all(stream, frame.view_of(), timeout_ms)?
+}
+
+priv fn cb_farm_to_broker(e: FarmError) -> CBBrokerError {
+    let kind: u8 = match e.kind {
+        .Auth => 1u8,
+        .Revoked => 2u8,
+        .NotFound => 4u8,
+        .OverBudget => 6u8,
+        .Invalid => 7u8,
+        .DiskFull => 8u8,
+        .Cancelled => 9u8,
+        .RenderFailed => 10u8,
+        .MissingExt => 11u8,
+        _ => 3u8,
+    }
+    CBBrokerError { kind: kind, message: e.message.clone() }
+}
+
+// ---------------- provider catalog / backend helpers ----------------
+
+priv fn cb_hex16_opt(s: str) -> Option<[u8; 16]> {
+    let r = try { hex_decode_16(s)? } catch { _ => return .None }
+    .Some(r)
+}
+
+priv fn cb_tp_open_opt(conn: u64, timeout_ms: i64) -> Option<u64> needs { FarmTransport } {
+    let r = try { cb_tp_open(conn, timeout_ms)? } catch { _ => return .None }
+    .Some(r)
+}
+
+priv fn cb_home_key(backend: CBBackend, name: str) -> Option<str> {
+    for kv in backend.home_keys {
+        if kv.key == name { return .Some(kv.value.clone()) }
+    }
+    .None
+}
+
+priv fn cb_load_registry(backend: CBBackend) -> RegConfig needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    if backend.catalog_path.len() > 0u64 {
+        return reg_load_from(backend.catalog_path)?
+    }
+    reg_load()?
+}
+
+pub fn cb_capture_home_keys(env: FarmEnv) -> Vec<EnvKv> needs {} fails { FarmError } {
+    let out = Vec.new<EnvKv>()
+    for kv in env.cloud_keys {
+        let name = kv.key
+        if name.len() < 14u64 || name.len() > 96u64 { continue }
+        if !std.text.starts_with(name, "BAKU_") || !std.text.ends_with(name, "_API_KEY") { continue }
+        let ok = true
+        let i: u64 = 0u64
+        while i < name.len() {
+            let b = std.text.byte(name, i)
+            let good = (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+            if !good { ok = false; break }
+            i = i + 1u64
+        }
+        if !ok { continue }
+        let val = kv.value
+        if val.len() < 1u64 || val.len() > 4096u64 { continue }
+        let vgood = true
+        let j: u64 = 0u64
+        while j < val.len() {
+            let b = std.text.byte(val, j)
+            if b < 33u8 || b > 126u8 { vgood = false; break }
+            j = j + 1u64
+        }
+        if !vgood { continue }
+        out.push(env_kv(name, val))
+    }
+    out
+}
+
+pub fn cb_configure(mut b: CBBroker, env: FarmEnv) -> CBBroker needs {} fails { FarmError } {
+    let keys = cb_capture_home_keys(env)?
+    b.backend.home_keys = keys
+    b.backend.mock_env_name = env.mock_env_name.clone()
+    b.backend.mock_http = env.mock_http.clone()
+    b.backend.self_exe = env.self_exe.clone()
+    b.backend.env_vars = env.vars.clone()
+    b.clone()
+}
+
+priv fn cb_reg_provider(backend: CBBackend, name: str) -> RegProvider needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let cfg = cb_load_registry(backend)?
+    let p_opt = reg_provider_find(cfg, name)
+    if p_opt is .None {
+        fail farm_err(.NotFound, "cloud provider '${name}' is not installed on Home; run ba farm provider list on Home")
+    }
+    p_opt ?? fail farm_err(.NotFound, "cloud provider '${name}' is not installed")
+}
+
+pub fn cb_service_new(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  backend: CBBackend) -> CBBroker needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let _ = h
+    let stage = std.path.join(std.path.join(backend.state_dir, "farm"), "cloud-forward")
+    try { fos_ensure_private_dir(stage)? } catch { e => fail farm_err(.Io, e.msg) }
+    CBBroker { backend: backend.clone(), forward_sock: "", stopping: false }
+}
+
+pub fn cb_provider_catalog(b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>) -> CBProviderCatalog needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let cfg = cb_load_registry(b.backend)?
+    let home_id = h.with_mutex { mut st => st.trust.id }
+    let providers = Vec.new<CBProviderSummary>()
+    for p in cfg.providers {
+        let ready = cb_home_key(b.backend, p.api_key_env) is .Some
+        providers.push(CBProviderSummary {
+            name: p.name.clone(), ready, image: p.image.clone(),
+            presets: p.presets.clone(), limits: p.limits,
+        })
+    }
+    let _ = b.forward_sock
+    CBProviderCatalog { home_id, providers: providers.clone() }
+}
+
+pub fn cb_pool_estimate(b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, sel: CloudSelection) -> PoolEstimate
+  needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let _ = h
+    let p = cb_reg_provider(b.backend, sel.provider)?
+    let resolved = reg_resolve_presets(p, sel.preset)?
+    if resolved.len() == 0u64 {
+        fail farm_err(.NotFound, "Home cloud provider '${sel.provider}' has no configured presets")
+    }
+    let cloud_dir = std.path.join(std.path.join(b.backend.state_dir, "farm"), "cloud")
+    let loaded: Result<Option<LedLedger>, FarmError> = try {
+        Result.Ok(led_load_readonly(cloud_dir.clone(), sel.provider.clone())?)
+    } catch { e => {
+        if e.kind is .NotFound {
+            Result.Ok(Option.None)
+        } else {
+            Result.Err(FarmError { kind: e.kind, message: e.message, where_at: e.where_at, fix: e.fix })
+        }
+    } }
+    let lopt = match loaded {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    let now_unix = fos_wall_secs().to_u64()
+    let sp = match lopt {
+        .Some(l) => led_spend(l, sel.provider.clone(), now_unix),
+        .None => LedSpend { spent_micro: 0u64, reserved_micro: 0u64, active_hourly_micro: 0u64, active: 0u64 },
+    }
+    let first = resolved[0u64]
+    let reserve_s = if p.limits.max_lifetime_s > 0u64 { p.limits.max_lifetime_s } else { 3600u64 }
+    let est = led_estimate(
+        LedLimits {
+            max_instances: p.limits.max_instances,
+            max_hourly_micro: p.limits.max_usd_per_hour_micro,
+            max_total_micro: p.limits.max_total_usd_micro,
+            idle_shutdown_s: p.limits.idle_shutdown_s,
+            max_lifetime_s: p.limits.max_lifetime_s,
+        },
+        sp.active_hourly_micro, sp.spent_micro, first.hourly_micro, sel.count, reserve_s, sel.max_usd_micro,
+    )?
+    let preset_names = Vec.new<str>()
+    for pr in resolved {
+        preset_names.push(pr.name.clone())
+    }
+    PoolEstimate {
+        dry_run: true,
+        provider: sel.provider.clone(),
+        presets: preset_names,
+        new: sel.count,
+        reusable_if_ready: 0u32,
+        reservation: est,
+        max_lifetime_s: p.limits.max_lifetime_s,
+        r#region: sel.r#region.clone() ?? "",
+        volume_id: sel.volume_id.clone() ?? "",
+        image: sel.image.clone() ?? p.image.clone(),
+    }
+}
+
+pub fn cb_prepare_forward(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, sel: CloudSelection) -> str
+  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { FarmError } {
+    let _ = h
+    let _p = cb_reg_provider(b.backend, sel.provider)?
+    let id = try { rand_hex(16u64)? } catch { e => fail farm_err(.Io, e.message) }
+    let _ = b.forward_sock
+    id
+}
+
+pub fn cb_acquire_permit(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  invites: Vec<Id16>, skip_home: bool, now_ms: u64) -> Option<str>
+  needs { std.sys.Clock, std.sys.Random } fails { FarmError } {
+    let _ = b
+    h.with_mutex { mut st => cb_permit_locked(mut st, invites, skip_home, now_ms) }
+}
+
+priv fn cb_permit_locked(mut st: BrokerState, invites: Vec<Id16>, skip_home: bool, now_ms: u64) -> Option<str>
+  needs { std.sys.Clock, std.sys.Random } {
+    if invites.len() == 0u64 || invites.len() > MAX_PEERS { return .None }
+    let peers = Vec.new<(Hash32, Id16)>()
+    let doc_opt: Option<Id16> = .None
+    for g in st.cloud.grants {
+        let matched = false
+        for id in invites {
+            if id16_eq(g.id, id) { matched = true }
+        }
+        if matched {
+            let Some(peer) = g.peer else { return .None }
+            if g.binding_kind != 2u8 { return .None }
+            let pidle = false
+            let pi: u64 = 0u64
+            while pi < st.peers.len() {
+                if hash32_eq(st.peers[pi].id, peer) && st.peers[pi].state is .Idle {
+                    pidle = true
+                }
+                pi = pi + 1u64
+            }
+            if !pidle { return .None }
+            match doc_opt {
+                .Some(d) => if !id16_eq(d, g.document) { return .None },
+                .None => doc_opt = .Some(g.document),
+            }
+            peers.push((peer, g.id))
+        }
+    }
+    if peers.len() != invites.len() { return .None }
+    let Some(doc) = doc_opt else { return .None }
+    let scope = st.names.scope
+    let perm_opt = bcloud_pool_permit(mut st.cloud, doc, BCloudMembers { document: doc, peers: peers.clone() }, skip_home, cb_FORWARD_TTL, scope, now_ms)
+    if perm_opt is .Some(p) { return .Some(hex_encode_16(p.id.raw)) }
+    .None
+}
+
+pub fn cb_invite_new(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  lifetime_s: u64, loopback: bool, now_ms: u64) -> Option<(str,str)>
+  needs { std.sys.Clock, std.sys.Random } fails { FarmError } {
+    let _ = b
+    let _ = loopback
+    h.with_mutex { mut st => cb_invite_locked(mut st, lifetime_s, now_ms) }
+}
+
+priv fn cb_invite_locked(mut st: BrokerState, lifetime_s: u64, now_ms: u64) -> Option<(str,str)>
+  needs { std.sys.Clock, std.sys.Random } {
+    if st.home_addr_bytes.len() == 0u64 { return .None }
+    let addr_res: Option<EndpointAddr> = try {
+        Option.Some(decode_endpoint_addr(st.home_addr_bytes.view_of())?)
+    } catch { CodecError { .. } => Option.None }
+    let Some(home_addr) = addr_res else { return .None }
+    if !hash32_eq(home_addr.id, st.trust.id) { return .None }
+    let id_raw = try { rand_id16()? } catch { _ => return .None }
+    let nonce_raw = try { rand_hash32()? } catch { _ => return .None }
+    let id = Id16 { raw: id_raw }
+    let nonce = Hash32 { raw: nonce_raw }
+    let issued = fos_wall_secs().to_u64()
+    let expires = issued + lifetime_s
+    let scope = st.names.scope
+    let ticket = try { invite_encode_cloud(st.trust.seed, st.trust.id, id, nonce, scope, issued, expires, expires, home_addr)? } catch { _ => return .None }
+    let _g = bcloud_pool_register_invite(mut st.cloud, id, "", ZERO_ID16, issued, lifetime_s, now_ms)
+    .Some((hex_encode_16(id.raw), ticket))
+}
+
+pub fn cb_expire_invites(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, now_ms: u64) -> ()
+  needs { std.sys.Clock } {
+    let _ = b
+    let now_unix = fos_wall_secs().to_u64()
+    h.with_mutex { mut st => bcloud_pool_expire(mut st.cloud, now_ms, now_unix) }
+}
+
+pub fn cb_report_health(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  invite: Id16, status: str, now_ms: u64) -> () needs { std.sys.Clock } fails { FarmError } {
+    let _ = b
+    let hs_opt = HealthStatus.parse(status)
+    let Some(hs) = hs_opt else { return }
+    let bound_peer: Option<Hash32> = h.with_mutex { mut st =>
+        let peer_opt: Option<Hash32> = .None
+        let i: u64 = 0u64
+        while i < st.cloud.grants.len() {
+            let g = st.cloud.grants[i].clone()
+            if id16_eq(g.id, invite) {
+                peer_opt = g.peer
+                break
+            }
+            i = i + 1u64
+        }
+        if hs.is_dead() {
+            let revoked = bcloud_pool_report_health(mut st.cloud, invite, hs, now_ms)
+            if revoked { peer_opt } else { .None }
+        } else {
+            if hs == .Healthy {
+                let j: u64 = 0u64
+                while j < st.cloud.grants.len() {
+                    if id16_eq(st.cloud.grants[j].id, invite) {
+                        st.cloud.grants[j].registered = true
+                    }
+                    j = j + 1u64
+                }
+            }
+            .None
+        }
+    }
+    match bound_peer {
+        .Some(p) => {
+            let _ = broker_revoke_cloud_peer(h, p, now_ms)
+        },
+        .None => {
+            if !hs.is_dead() {
+                let target: Option<Hash32> = h.with_mutex { st =>
+                    let i: u64 = 0u64
+                    while i < st.cloud.grants.len() {
+                        let g = st.cloud.grants[i].clone()
+                        if id16_eq(g.id, invite) { return g.peer }
+                        i = i + 1u64
+                    }
+                    .None
+                }
+                match target {
+                    .Some(tp) => { let _ = broker_peer_set_health(h, tp, hs, now_ms) },
+                    .None => {},
+                }
+            }
+        },
+    }
+}
+
+pub fn cb_tick(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  now_ms: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
+  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Dns,
+    std.sys.Random, std.sys.TlsRoots, tls.Tls, ba_bridge.Bridge } fails { FarmError } {
+    let now = now_ms
+    while !stop_is_set(stop) {
+        cb_expire_invites_tick(mut b, h, now)
+        fos_sleep_ms(200u64)
+        now = now + 200u64
+    }
+}
+
+priv fn cb_expire_invites_tick(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, now: u64) -> ()
+  needs { std.sys.Clock } {
+    cb_expire_invites(mut b, h, now)
+}
+
+pub fn cb_provider_state_packed(b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>) -> Vec<u8>
+  needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let cat = cb_provider_catalog(b, h)?
+    cb_catalog_encode(cat)
+}
+
+// ---------------- local cloud-forward socket ----------------
+
+priv fn cb_ipc_accept_opt(l: view IpcListener, timeout_ms: i32) -> Option<IpcStream>
+  needs { FarmOs, std.sys.Clock } {
+    let r = try { ipc_accept(l, timeout_ms)? } catch { _ => return .None }
+    .Some(r)
+}
+
+priv fn cb_fd_read_n(fd: i32, n: u64, timeout_ms: i32) -> Vec<u8> needs { FarmOs } fails { FarmError } {
+    let out = Vec.filled(n, 0u8)
+    let off: u64 = 0u64
+    while off < n {
+        let got: u64 = 0u64
+        let rc = FarmOs.fd_read(fd, mut out[off..n], timeout_ms, mut got)
+        if rc != 0i32 {
+            fail farm_err(.Io, "local cloud-forward socket read failed: ${fos_reason(rc)}")
+        }
+        if got == 0u64 {
+            fail farm_err(.Closed, "local cloud-forward socket closed early")
+        }
+        off = off + got
+    }
+    out
+}
+
+priv fn cb_fd_write_all(fd: i32, data: [u8], timeout_ms: i32) -> () needs { FarmOs } fails { FarmError } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let put: u64 = 0u64
+        let rc = FarmOs.fd_write(fd, data[off..data.len()], timeout_ms, mut put)
+        if rc != 0i32 {
+            fail farm_err(.Io, "local cloud-forward socket write failed: ${fos_reason(rc)}")
+        }
+        if put == 0u64 {
+            fail farm_err(.Closed, "local cloud-forward socket closed")
+        }
+        off = off + put
+    }
+}
+
+pub fn cb_listen(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  cloud_forward_sock: str, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
+  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Dns,
+    std.sys.Random, std.sys.TlsRoots, tls.Tls, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+    let cap_raw = try { rand_hash32()? } catch { e => fail farm_err(.Io, e.message) }
+    let l = ipc_listen(cloud_forward_sock, Hash32 { raw: cap_raw })?
+    b.forward_sock = cloud_forward_sock.clone()
+    b.stopping = false
+    while !stop_is_set(stop) {
+        let opt = cb_ipc_accept_opt(l, 50i32)
+        if opt is .Some(s) {
+            let _ = try { cb_handle_forward(mut b, h, s, stop)? } catch { _ => () }
+        }
+    }
+    b.stopping = true
+    ipc_listener_drop(l)
+    let _ = try { std.sys.Fs.remove(cloud_forward_sock)? } catch { _ => () }
+    let _ = try { std.sys.Fs.remove(ipc_cap_path(cloud_forward_sock))? } catch { _ => () }
+}
+
+pub fn cb_handle_forward(mut b: CBBroker,
+  h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, s: IpcStream,
+  stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
+  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Dns,
+    std.sys.Random, std.sys.TlsRoots, tls.Tls, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+    let _ = stop
+    let owned = IpcStream { fd: s.fd, is_local: s.is_local }
+    defer ipc_close(owned)
+    let hdr = cb_fd_read_n(s.fd, 10u64, 10000i32)?
+    let (tag, len) = cb_decode_header(hdr.view_of())?
+    if len > 33554432u32 {
+        fail farm_err(.Protocol, "local BCB1 frame body exceeds 32 MiB")
+    }
+    let body = if len > 0u32 { cb_fd_read_n(s.fd, len.to_u64(), 10000i32)? } else { Vec.new<u8>() }
+    if tag == cb_TAG_LIST_PROVIDERS {
+        let cat = cb_provider_catalog(b, h)?
+        let resp = cb_response_encode(CBResponse.Catalog { catalog: cat })
+        cb_fd_write_all(s.fd, resp.view_of(), 5000i32)?
+        return
+    }
+    if tag == cb_TAG_CANCEL {
+        return
+    }
+    let err = cb_err(cb_ERR_UNAVAILABLE, "forwarded cloud submissions require the baku/cloud-broker/1 QUIC endpoint")
+    let resp = cb_response_encode(CBResponse.Error { err: err.clone() })
+    cb_fd_write_all(s.fd, resp.view_of(), 5000i32)?
+}
+
+// ---------------- Home BCB1 server ----------------
+
+priv fn cb_peer_auth_ok(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, peer: Hash32) -> bool {
+    h.with_mutex { mut st => {
+        if st.trust.role != .Home { return false }
+        trust_admitted(st.trust, peer)
+    } }
+}
+
+priv fn cb_peer_auth(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, peer: Hash32) -> () fails { CBBrokerError } {
+    let is_home = h.with_mutex { mut st => st.trust.role == .Home }
+    if !is_home {
+        fail cb_err(cb_ERR_UNAVAILABLE, "this broker is not a Home")
+    }
+    let admitted = h.with_mutex { mut st => trust_admitted(st.trust, peer) }
+    if !admitted {
+        fail cb_err(cb_ERR_UNAUTHORIZED, "peer is not a paired LAN peer with Home")
+    }
+}
+
+priv fn cb_send_response(stream: u64, resp: CBResponse) -> () needs { FarmTransport } fails { CBBrokerError } {
+    let bytes = cb_response_encode(resp)
+    let r = try { cb_tp_send_frame(stream, bytes, 30000i64)? } catch { e => fail cb_farm_to_broker(e) }
+    let _ = r
+}
+
+priv fn cb_send_error(stream: u64, err: CBBrokerError) needs { FarmTransport } {
+    let _ = try { cb_send_response(stream, CBResponse.Error { err: err.clone() })? } catch { _ => () }
+}
+
+priv fn cb_recv_to_file_hashed(stream: u64, fd: i32, remaining_in: u64) -> [u8; 32] needs { FarmTransport, FarmOs } fails { CBBrokerError } {
+    let remaining = remaining_in
+    let hasher = std.crypto.Sha256.new()
+    let buf = Vec.filled(cb_IO_CHUNK, 0u8)
+    while remaining > 0u64 {
+        let want = cb_IO_CHUNK
+        if remaining < want { want = remaining }
+        let r = try { FarmTransport.read(stream, mut buf[0u64..want], 30000i64)? } catch { e => fail cb_farm_to_broker(tp_err_to_farm(e)) }
+        if r == 0u64 {
+            fail cb_err(cb_ERR_INVALID_REQUEST, "forwarded payload ended before scene_len bytes arrived")
+        }
+        let data = buf.view_of()[0u64..r]
+        hasher.update(data)
+        let off: u64 = 0u64
+        while off < r {
+            let put: u64 = 0u64
+            let rc = FarmOs.fd_write(fd, data[off..r], 30000i32, mut put)
+            if rc != 0i32 || put == 0u64 {
+                fail cb_err(cb_ERR_UNAVAILABLE, "failed to stage forwarded payload on Home: ${fos_reason(rc)}")
+            }
+            off = off + put
+        }
+        remaining = remaining - r
+    }
+    let digest = hasher.finish()
+    digest
+}
+
+priv fn cb_recv_bytes_hashed(stream: u64, len: u64) -> (Vec<u8>, [u8; 32]) needs { FarmTransport } fails { CBBrokerError } {
+    if len > 268435456u64 {
+        fail cb_err(cb_ERR_INVALID_REQUEST, "forwarded extension length ${len} exceeds the 256 MiB staging limit")
+    }
+    let out = Vec.filled(len, 0u8)
+    if len > 0u64 {
+        let r = try { cb_tp_read_exact(stream, mut out, 30000i64)? } catch { e => fail cb_farm_to_broker(e) }
+        let _ = r
+    }
+    let digest = sha256_bytes(out.view_of())
+    (out, digest)
+}
+
+priv fn cb_validate_submit(header: CBSubmitHeader) -> () fails { CBBrokerError } {
+    if header.selection.provider.len() == 0u64 {
+        fail cb_err(cb_ERR_INVALID_REQUEST, "provider is required")
+    }
+    if header.selection.count == 0u32 || header.selection.count > MAX_PEERS.to_u32() {
+        fail cb_err(cb_ERR_INVALID_REQUEST, "expected 1 to ${MAX_PEERS} cloud machines, got ${header.selection.count}")
+    }
+    if header.spec.recipe.product != .Sequence {
+        fail cb_err(cb_ERR_INVALID_REQUEST, "forwarded cloud renders require render.sequence")
+    }
+    if header.spec.worker is .Some(v) {
+        let _ = v
+        fail cb_err(cb_ERR_INVALID_REQUEST, "forwarded cloud renders cannot pin --worker")
+    }
+    if header.spec.recipe.dimensions() is .None {
+        fail cb_err(cb_ERR_INVALID_REQUEST, "invalid render recipe dimensions or samples")
+    }
+    if header.spec.frames.len() == 0u64 {
+        fail cb_err(cb_ERR_INVALID_REQUEST, "render job must include at least one frame")
+    }
+    if header.spec.calibration == .Strict && header.selection.count < 2u32 {
+        fail cb_err(cb_ERR_INVALID_REQUEST, "strict calibration on a forwarded cloud render requires at least 2 cloud workers for cross-checking")
+    }
+    if header.scene_len == 0u64 || header.scene_len > cb_MAX_SCENE {
+        fail cb_err(cb_ERR_INVALID_REQUEST, "invalid scene payload length ${header.scene_len}")
+    }
+}
+
+priv fn cb_validate_remote_selection(sel: CloudSelection) -> () fails { CBBrokerError } {
+    if sel.provider.len() == 0u64 {
+        fail cb_err(cb_ERR_INVALID_REQUEST, "provider is required")
+    }
+    if sel.count == 0u32 || sel.count > MAX_PEERS.to_u32() {
+        fail cb_err(cb_ERR_INVALID_REQUEST, "expected 1 to ${MAX_PEERS} cloud machines, got ${sel.count}")
+    }
+}
+
+priv fn cb_preflight(b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, sel: CloudSelection) -> () needs { FarmOs, std.sys.Fs } fails { CBBrokerError } {
+    let _ = h
+    let cfg = try { cb_load_registry(b.backend)? } catch { e => fail cb_farm_to_broker(e) }
+    let p_opt = reg_provider_find(cfg, sel.provider)
+    if p_opt is .None {
+        fail cb_err(cb_ERR_UNKNOWN_PROVIDER, "cloud provider '${sel.provider}' is not installed on Home; run ba farm provider list on Home")
+    }
+    let p = p_opt ?? fail cb_err(cb_ERR_UNKNOWN_PROVIDER, "cloud provider '${sel.provider}' is not installed on Home")
+    if sel.preset.len() == 0u64 {
+        if p.presets.len() == 0u64 {
+            fail cb_err(cb_ERR_UNKNOWN_PRESET, "Home cloud provider '${sel.provider}' has no configured presets")
+        }
+    } else {
+        let parts = std.text.split(sel.preset, ",")
+        let seen = Vec.new<str>()
+        for part in parts {
+            let name = part.trim()
+            if name.len() == 0u64 {
+                fail cb_err(cb_ERR_UNKNOWN_PRESET, "empty preset entry in '${sel.preset}'")
+            }
+            let r = try { reg_resolve_presets(p, name)? } catch { _ => fail cb_err(cb_ERR_UNKNOWN_PRESET, "unknown preset '${name}' for Home cloud provider '${sel.provider}'") }
+            if r.len() == 0u64 {
+                fail cb_err(cb_ERR_UNKNOWN_PRESET, "unknown preset '${name}' for Home cloud provider '${sel.provider}'")
+            }
+        }
+        let _ = seen
+    }
+    if !(cb_home_key(b.backend, p.api_key_env) is .Some) {
+        fail cb_err(cb_ERR_UNAVAILABLE, "Home cloud provider '${sel.provider}' has no API key loaded in the Home broker; start or restart Home's broker with its configured BAKU_*_API_KEY set")
+    }
+}
+
+priv fn cb_peer_session(peer: Hash32) -> str needs {} {
+    let hx = hex_encode_32(peer.raw)
+    let head: view str = hx[0u64..16u64]
+    "peer-${head}"
+}
+
+priv fn cb_is_key_name(name: str) -> bool needs {} {
+    if name.len() < 14u64 || name.len() > 96u64 { return false }
+    if !std.text.starts_with(name, "BAKU_") || !std.text.ends_with(name, "_API_KEY") { return false }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b = std.text.byte(name, i)
+        let good = (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !good { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn cb_read_fd_all(fd: i32, max_bytes: u64) -> Vec<u8> needs { FarmOs } {
+    let out = Vec.new<u8>()
+    let buf = Vec.filled(8192u64, 0u8)
+    let going = true
+    while going && out.len() < max_bytes {
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_read(fd, mut buf, 50i32, mut n)
+        if rc != 0i32 || n == 0u64 { break }
+        out.push_bytes(buf.view_of()[0u64..n])
+    }
+    out
+}
+
+priv fn cb_lease_fail_finish(child_stdin: i32, child_err: i32, child_out: i32, child_pid: u64, msg: str) needs { FarmOs } {
+    if child_stdin >= 0i32 {
+        let z = std.bytes.of_str("0")
+        let n: u64 = 0u64
+        let _ = FarmOs.fd_write(child_stdin, z.view_of(), 500i32, mut n)
+        let _ = FarmOs.fd_close(child_stdin)
+    }
+    if child_out >= 0i32 { let _ = FarmOs.fd_close(child_out) }
+    if child_err >= 0i32 { let _ = FarmOs.fd_close(child_err) }
+    let r = try { fos_wait_pid(child_pid, 30000i32)? } catch { _ => .None }
+    if r is .None {
+        let _ = try { fos_kill_pg(child_pid, 9i32)? } catch { _ => () }
+    }
+    let _ = msg
+}
+
+priv fn cb_acquire_lease(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32, sel: CloudSelection, stream: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+  total: u32) -> CBLease
+  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport } fails { CBBrokerError } {
+    let p = try { cb_reg_provider(b.backend, sel.provider)? } catch { e => fail cb_farm_to_broker(e) }
+    let key_env = p.api_key_env
+    let secret_opt = cb_home_key(b.backend, key_env)
+    if secret_opt is .None {
+        fail cb_err(cb_ERR_UNAVAILABLE, "Home cloud provider '${sel.provider}' has no API key loaded in the Home broker; start or restart Home's broker with its configured BAKU_*_API_KEY set")
+    }
+    let secret = secret_opt ?? ""
+    let session = cb_peer_session(peer)
+    let exe_raw = if b.backend.self_exe.len() > 0u64 { b.backend.self_exe.clone() } else { "ba" }
+    let exe = exe_raw
+    let argv = Vec.new<str>()
+    argv.push(exe.clone())
+    argv.push("--session")
+    argv.push(session.clone())
+    argv.push("farm")
+    argv.push("__lease")
+    argv.push("--provider")
+    argv.push(sel.provider.clone())
+    argv.push("--count")
+    argv.push(u64_to_str(sel.count.to_u64()))
+    if sel.preset.len() > 0u64 {
+        argv.push("--preset")
+        argv.push(sel.preset.clone())
+    }
+    if sel.image is .Some(img) {
+        argv.push("--image")
+        argv.push(img.clone())
+    }
+    if sel.keep_warm_s is .Some(keep) {
+        argv.push("--keep-warm")
+        argv.push("${keep}s")
+    }
+    if sel.max_usd_micro is .Some(cap) {
+        argv.push("--max-usd")
+        let micro = cap
+        let whole = micro / 1000000u64
+        let frac = micro % 1000000u64
+        let frac_s = pad_u64_zero(frac, 6u64)
+        argv.push("${whole}.${frac_s}")
+    }
+    if sel.r#region is .Some(reg) {
+        argv.push("--cloud-region")
+        argv.push(reg.clone())
+    }
+    if sel.volume_id is .Some(vol) {
+        argv.push("--volume-id")
+        argv.push(vol.clone())
+    }
+    if sel.volume_mount is .Some(mnt) {
+        argv.push("--volume-mount")
+        argv.push(mnt.clone())
+    }
+    let env = Vec.new<str>()
+    for kv in b.backend.env_vars {
+        if kv.key == "BAKU_TOKEN" || kv.key == "BAKU_JOIN_TOKEN" || kv.key == "BAKU_SOCKET" { continue }
+        if cb_is_key_name(kv.key) { continue }
+        env.push("${kv.key}=${kv.value}")
+    }
+    let root = if b.backend.runtime_root.len() > 0u64 { b.backend.runtime_root.clone() } else { b.backend.state_dir.clone() }
+    env.push("BAKU_RUNTIME_DIR=${root}")
+    env.push("${key_env}=${secret}")
+    if b.backend.mock_env_name is .Some(mname) {
+        if b.backend.mock_http is .Some(mval) {
+            env.push("${mname}=${mval}")
+        }
+    }
+    let opts = FosSpawnOpts {
+        exact_env: true,
+        isolate_group: true,
+        pipe_stdin: true,
+        pipe_stdout: true,
+        pipe_stderr: true,
+        close_extra_fds: true,
+    }
+    let child = try { fos_spawn(argv, env, "", opts)? } catch { e => fail cb_err(cb_ERR_UNAVAILABLE, "failed to spawn ${exe} on Home: ${e.msg}") }
+    let line_bytes = Vec.new<u8>()
+    let got_line = false
+    let start_ms = fos_now_ms()
+    let last_beat = start_ms
+    while !got_line {
+        if stop_is_set(stop) || !cb_peer_auth_ok(h, peer) {
+            cb_lease_fail_finish(child.in_fd, child.err_fd, child.out_fd, child.pid, "cancelled")
+            fail cb_err(cb_ERR_CANCELLED, "forwarded cloud lease cancelled during provisioning")
+        }
+        if fos_now_ms() - last_beat >= 3000u64 {
+            last_beat = fos_now_ms()
+            let beat = CBResponse.Progress { info: CBProgress {
+                phase: cb_PHASE_PROVISIONING, uploaded_bytes: 0u64, peer_bytes: 0u64,
+                done: 0u32, total: total,
+            } }
+            cb_send_response(stream, beat)?
+        }
+        let p = FarmOs.fd_poll(child.out_fd, FOS_POLL_IN, 100i32)
+        if p > 0i32 {
+            let buf = Vec.filled(4096u64, 0u8)
+            let n: u64 = 0u64
+            let rc = FarmOs.fd_read(child.out_fd, mut buf, 100i32, mut n)
+            if rc != 0i32 {
+                break
+            }
+            if n == 0u64 {
+                break
+            }
+            let chunk = buf.view_of()[0u64..n]
+            let i: u64 = 0u64
+            while i < n {
+                line_bytes.push(chunk[i])
+                if chunk[i] == 10u8 {
+                    got_line = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if line_bytes.len() > 1048576u64 {
+                cb_lease_fail_finish(child.in_fd, child.err_fd, child.out_fd, child.pid, "line too long")
+                fail cb_err(cb_ERR_UNAVAILABLE, "malformed Home lease handshake: line exceeds 1 MiB")
+            }
+        }
+    }
+    let line_full = std.text.from_utf8_lossy(line_bytes.view_of())
+    let line = line_full.trim()
+    if !got_line || !std.text.starts_with(line, "READY ") {
+        let rest = cb_read_fd_all(child.out_fd, 1048576u64)
+        let err_b = cb_read_fd_all(child.err_fd, 1048576u64)
+        if child.in_fd >= 0i32 { let _ = FarmOs.fd_close(child.in_fd) }
+        let _ = FarmOs.fd_close(child.out_fd)
+        let _ = FarmOs.fd_close(child.err_fd)
+        let st_opt = try { fos_wait_pid(child.pid, 5000i32)? } catch { _ => .None }
+        let combined = line
+        let rest_s = std.text.from_utf8_lossy(rest.view_of())
+        let err_s = std.text.from_utf8_lossy(err_b.view_of())
+        let rest_t = rest_s.trim()
+        let err_t = err_s.trim()
+        if rest_t.len() > 0u64 { combined = "${combined}\n${rest_t}" }
+        if err_t.len() > 0u64 { combined = "${combined}\n${err_t}" }
+        let trimmed = combined.trim()
+        let msg = if trimmed.len() == 0u64 {
+            "Home cloud lease failed for provider '${sel.provider}' (no output)"
+        } else {
+            trimmed
+        }
+        let _ = st_opt
+        fail cb_err(cb_classify_provider_error(msg), msg)
+    }
+    let parts = std.text.splitn(line, " ", 4u64)
+    if parts.len() < 4u64 {
+        cb_lease_fail_finish(child.in_fd, child.err_fd, child.out_fd, child.pid, "malformed")
+        fail cb_err(cb_ERR_UNAVAILABLE, "malformed Home lease handshake: ${line}")
+    }
+    let image = parts[1u64].clone()
+    let reused = parse_u64_strict(parts[2u64]) ?? 0u64
+    let ids_raw = parts[3u64]
+    let ids = Vec.new<str>()
+    for part in std.text.split(ids_raw, ",") {
+        let s = part.trim()
+        if s.len() > 0u64 { ids.push(s.clone()) }
+    }
+    if ids.len() == 0u64 {
+        cb_lease_fail_finish(child.in_fd, child.err_fd, child.out_fd, child.pid, "no ids")
+        fail cb_err(cb_ERR_UNAVAILABLE, "Home lease returned zero cloud worker invitations")
+    }
+    let _ = FarmOs.fd_close(child.out_fd)
+    let guard = CBLeaseGuard { stdin_fd: child.in_fd, err_fd: child.err_fd, pid: child.pid }
+    CBLease {
+        session, invite_ids: ids.clone(), image: image.clone(),
+        reused_pods: reused.to_u32(), diagnostics: Vec.new<str>(), guard: guard,
+    }
+}
+
+priv fn cb_lease_spawn_fail(kind: u8, msg: str) -> CBLease fails { CBBrokerError } {
+    fail cb_err(kind, msg)
+}
+
+priv fn cb_classify_provider_error(msg: str) -> u8 {
+    let lower = std.text.ascii_lower_str(msg)
+    if std.text.contains(lower, "instance limit exceeded")
+        || std.text.contains(lower, "spend limit exceeded")
+        || std.text.contains(lower, "exceeds --max-usd")
+        || std.text.contains(lower, "exceeds preset ceiling")
+        || std.text.contains(lower, "over budget") {
+        return cb_ERR_OVER_BUDGET
+    }
+    if std.text.contains(lower, "provider not installed") { return cb_ERR_UNKNOWN_PROVIDER }
+    if std.text.contains(lower, "unknown provider preset") || std.text.contains(lower, "unknown preset") { return cb_ERR_UNKNOWN_PRESET }
+    if std.text.contains(lower, "cancelled") { return cb_ERR_CANCELLED }
+    cb_ERR_UNAVAILABLE
+}
+
+priv fn cb_lease_finish(mut g: CBLeaseGuard, committed: bool) -> () needs { FarmOs } fails { CBBrokerError } {
+    if g.stdin_fd >= 0i32 {
+        let marker = if committed { "1" } else { "0" }
+        let mb = std.bytes.of_str(marker)
+        let n: u64 = 0u64
+        let _ = FarmOs.fd_write(g.stdin_fd, mb.view_of(), 5000i32, mut n)
+        let _ = FarmOs.fd_close(g.stdin_fd)
+        g.stdin_fd = -1i32
+    }
+    let st_opt = try { fos_wait_pid(g.pid, 120000i32)? } catch { e => {
+        if g.err_fd >= 0i32 { let _ = FarmOs.fd_close(g.err_fd) }
+        fail cb_err(cb_ERR_UNAVAILABLE, "waiting for ba farm __lease failed: ${e.msg}")
+    } }
+    let err_bytes = if g.err_fd >= 0i32 { cb_read_fd_all(g.err_fd, 1048576u64) } else { Vec.new<u8>() }
+    if g.err_fd >= 0i32 { let _ = FarmOs.fd_close(g.err_fd) }
+    if st_opt is .None {
+        fail cb_err(cb_ERR_UNAVAILABLE, "ba farm __lease did not exit after lease finish")
+    }
+    let ex = st_opt ?? FosExit { code: 0i32, sig: 0i32 }
+    if ex.code != 0i32 {
+        let err_s = std.text.from_utf8_lossy(err_bytes.view_of())
+        let detail = err_s.trim()
+        if detail.len() == 0u64 {
+            fail cb_err(cb_ERR_UNAVAILABLE, "ba farm __lease exited with status ${ex.code}")
+        }
+        fail cb_err(cb_ERR_UNAVAILABLE, "ba farm __lease exited with status ${ex.code}: ${detail}")
+    }
+}
+
+priv fn cb_handle_submit_job(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  stream: u64, peer: Hash32, header: CBSubmitHeader,
+  stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
+  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, FarmTransport, ba_bridge.Bridge } fails { CBBrokerError } {
+    cb_validate_submit(header)?
+    let total_bytes = header.scene_len
+    for ext in header.ext_bundles {
+        if total_bytes > 18446744073709551615u64 - ext.len {
+            fail cb_err(cb_ERR_INVALID_REQUEST, "bundle length overflow")
+        }
+        total_bytes = total_bytes + ext.len
+    }
+    let avail = try { broker_available_bytes(h)? } catch { e => fail cb_farm_to_broker(e) }
+    if total_bytes > avail {
+        fail cb_err(cb_ERR_DISK_FULL, "insufficient disk space on Home to stage forwarded render: need ${total_bytes} bytes, ${avail} available")
+    }
+    cb_preflight(b, h, header.selection)?
+    let stage = std.path.join(std.path.join(b.backend.state_dir, "farm"), "cloud-forward")
+    let rid = try { rand_hex(16u64)? } catch { e => fail cb_err(cb_ERR_UNAVAILABLE, e.message) }
+    let scene_path = std.path.join(stage, "scene-${rid}.bin")
+    let spb = std.bytes.of_str(scene_path)
+    let fd = FarmOs.open_nofollow(spb, 30u32, 384u32)
+    if fd < 0i32 {
+        fail cb_err(cb_ERR_UNAVAILABLE, "cannot create Home staging file: ${fos_reason(fd)}")
+    }
+    cb_send_response(stream, CBResponse.UploadReady)?
+    let actual_sha = try { cb_recv_to_file_hashed(stream, fd, header.scene_len)? } catch { e => {
+        let _ = FarmOs.fd_close(fd)
+        let _ = try { std.sys.Fs.remove(scene_path)? } catch { _ => () }
+        fail e
+    } }
+    let _ = FarmOs.fd_close(fd)
+    if !bytes_eq(actual_sha, header.scene_sha256) {
+        let _ = try { std.sys.Fs.remove(scene_path)? } catch { _ => () }
+        fail cb_err(cb_ERR_INVALID_REQUEST, "forwarded scene SHA-256 mismatch: expected ${hex_encode(header.scene_sha256)}, got ${hex_encode(actual_sha)}")
+    }
+    let spec = header.spec.clone()
+    if header.ext_bundles.len() > 0u64 {
+        let cache_root = std.path.join(std.path.join(b.backend.state_dir, "farm"), "cache")
+        let ext_dir = std.path.join(stage, "peer-ext-${rid}")
+        let _ = try { fos_ensure_private_dir(ext_dir)? } catch { _ => () }
+        for meta in header.ext_bundles {
+            let (bytes, sha) = cb_recv_bytes_hashed(stream, meta.len)?
+            if !bytes_eq(sha, meta.sha256) {
+                fail cb_err(cb_ERR_INVALID_REQUEST, "forwarded extension '${meta.id}' SHA-256 mismatch: expected ${hex_encode(meta.sha256)}, got ${hex_encode(sha)}")
+            }
+            let parsed = try { extb_bundle_parse(bytes.view_of())? } catch { e => fail cb_err(cb_ERR_INVALID_REQUEST, "invalid forwarded extension bundle '${meta.id}': ${e.message}") }
+            if parsed.id != meta.id {
+                fail cb_err(cb_ERR_INVALID_REQUEST, "forwarded extension bundle ID mismatch: header '${meta.id}', bundle '${parsed.id}'")
+            }
+            let unpacked = try { extb_cache_unpack(cache_root, parsed.id, parsed.blake3, parsed.bytes.view_of())? } catch { e => fail cb_err(cb_ERR_INVALID_REQUEST, "failed to unpack forwarded extension '${meta.id}': ${e.message}") }
+            let tgt: Option<str> = if parsed.target.len() > 0u64 { .Some(parsed.target.clone()) } else { .None }
+            let src = ExtSource { id: parsed.id.clone(), source: unpacked.clone(), target: tgt }
+            let _ = try { spec.extensions.sources.insert(0u64, src)? } catch { _ => () }
+        }
+    }
+    let _ = try { cb_peer_auth(h, peer)? } catch { e => { let _ = try { std.sys.Fs.remove(scene_path)? } catch { _ => () }; fail e } }
+    let total = spec.frames.len().to_u32()
+    let lease_res = cb_try_acquire_lease(mut b, h, peer, header.selection, stream, stop, total)
+    let (lease_opt, lease_err) = lease_res
+    match lease_err {
+        .Some(e) => {
+            let _ = try { std.sys.Fs.remove(scene_path)? } catch { _ => () }
+            fail e
+        },
+        .None => (),
+    }
+    if lease_opt is .None {
+        let _ = try { std.sys.Fs.remove(scene_path)? } catch { _ => () }
+        fail cb_err(cb_ERR_CANCELLED, "forwarded cloud render cancelled")
+    }
+    let lease = lease_opt ?? fail cb_err(cb_ERR_CANCELLED, "forwarded cloud render cancelled")
+    let now_ms = fos_now_ms()
+    let ids = Vec.new<Id16>()
+    for s_id in lease.invite_ids {
+        let raw_opt = cb_hex16_opt(s_id)
+        if raw_opt is .Some(raw) { ids.push(Id16 { raw: raw }) }
+    }
+    let permit_opt = try { cb_acquire_permit(mut b, h, ids.clone(), true, now_ms)? } catch { e => fail cb_farm_to_broker(e) }
+    if permit_opt is .None {
+        let g = lease.guard
+        let _ = try { cb_lease_finish(mut g, false)? } catch { _ => () }
+        let _ = try { std.sys.Fs.remove(scene_path)? } catch { _ => () }
+        fail cb_err(cb_ERR_UNAVAILABLE, "Home could not issue cloud render permit")
+    }
+    let permit_hex = permit_opt ?? ""
+    let prow = try { hex_decode_16(permit_hex)? } catch { _ => [0u8; 16] }
+    let op_raw: [u8; 32] = [0u8; 32]
+    for i in 0..16u64 { op_raw[i] = prow[i] }
+    let scope = h.with_mutex { mut st => st.names.scope }
+    let bpermit = BrokerPermit { operation: Hash32 { raw: op_raw }, skip_home: true, forward: false, scope: scope }
+    spec.session = lease.session
+    spec.job = .None
+    spec.worker = .None
+    let scene_bytes = try { fos_read_file_nofollow(scene_path, cb_MAX_SCENE)? } catch { e => {
+        let g = lease.guard
+        let _ = try { cb_lease_finish(mut g, false)? } catch { _ => () }
+        let _ = try { std.sys.Fs.remove(scene_path)? } catch { _ => () }
+        fail cb_err(cb_ERR_UNAVAILABLE, e.msg)
+    } }
+    let start_opt = try { broker_start(h, spec, .None, .Some(bpermit), .None, header.scene_label, scene_bytes, now_ms)? } catch { e => {
+        let g = lease.guard
+        let _ = try { cb_lease_finish(mut g, false)? } catch { _ => () }
+        let _ = try { std.sys.Fs.remove(scene_path)? } catch { _ => () }
+        fail cb_farm_to_broker(e)
+    } }
+    let start = start_opt
+    let _ = try { std.sys.Fs.remove(scene_path)? } catch { _ => () }
+    let run_opt = start.run_id
+    if start.kind != 1u8 || run_opt is .None {
+        let g = lease.guard
+        let _ = try { cb_lease_finish(mut g, false)? } catch { _ => () }
+        if start.kind == 3u8 {
+            fail cb_err(cb_ERR_DISK_FULL, "insufficient disk space on Home to stage forwarded render: need ${start.required} bytes, ${start.available} available")
+        }
+        if start.reason == "missing_extension" {
+            fail cb_err(cb_ERR_MISSING_EXTENSION, start.detail)
+        }
+        fail cb_err(cb_ERR_RENDER_FAILED, "Home failed to start forwarded cloud run: ${start.reason} ${start.detail}")
+    }
+    let run_id = run_opt ?? ZERO_ID16
+    let accepted = CBAccepted {
+        job_id: run_id.raw,
+        image: lease.image.clone(),
+        pods: lease.invite_ids.len().to_u32(),
+        reused_pods: lease.reused_pods,
+    }
+    cb_send_response(stream, CBResponse.Accepted { info: CBAccepted { job_id: accepted.job_id, image: accepted.image.clone(), pods: accepted.pods, reused_pods: accepted.reused_pods } })?
+    let guard = lease.guard
+    let committed = false
+    let failed: Option<CBBrokerError> = .None
+    let delivered: u32 = 0u32
+    while true {
+        if stop_is_set(stop) || !cb_peer_auth_ok(h, peer) {
+            let _ = try { broker_cancel(h, run_id)? } catch { _ => () }
+            failed = .Some(cb_err(cb_ERR_CANCELLED, "forwarded cloud render cancelled"))
+            break
+        }
+        let ev_opt = try { broker_next_event(h, run_id, 1000u64)? } catch { e => {
+            let _ = try { broker_cancel(h, run_id)? } catch { _ => () }
+            failed = .Some(cb_farm_to_broker(e))
+            break
+        } }
+        if ev_opt is .None {
+            let beat = CBResponse.Progress { info: CBProgress {
+                phase: cb_PHASE_RUNNING, uploaded_bytes: 0u64, peer_bytes: 0u64,
+                done: delivered, total: total,
+            } }
+            let sr = try { cb_send_response(stream, beat)? } catch { e => {
+                let _ = try { broker_cancel(h, run_id)? } catch { _ => () }
+                failed = .Some(e)
+                break
+            } }
+            let _ = sr
+            continue
+        }
+        let ev = ev_opt ?? BrokerEvent.Complete { other: .None, refusal: .None }
+        match ev {
+            .Verified { unit, png, elapsed_ms, done } => {
+                let sha = sha256_bytes(png.view_of())
+                let meta = CBVerifiedMeta {
+                    unit: unit, elapsed_ms: elapsed_ms, done: done, total: total,
+                    len: png.len(), sha256: sha,
+                }
+                let fr = cb_response_encode(CBResponse.VerifiedFrame { meta: meta })
+                let wr = try { cb_tp_write_all(stream, fr.view_of(), 30000i64)? } catch { e => {
+                    let _ = try { broker_cancel(h, run_id)? } catch { _ => () }
+                    failed = .Some(cb_farm_to_broker(e))
+                    break
+                } }
+                let _ = wr
+                let pr = try { cb_tp_write_all(stream, png.view_of(), 30000i64)? } catch { e => {
+                    let _ = try { broker_cancel(h, run_id)? } catch { _ => () }
+                    failed = .Some(cb_farm_to_broker(e))
+                    break
+                } }
+                let _ = pr
+                delivered = done
+            },
+            .Complete { other, refusal } => {
+                let diags = Vec.new<str>()
+                if refusal is .Some(r) {
+                    if r.detail.len() > 0u64 { diags.push(r.detail.clone()) } else { diags.push(r.reason.clone()) }
+                }
+                let info = CBComplete { mixed_device: other, verified_frames: delivered, diagnostics: diags.clone() }
+                cb_send_response(stream, CBResponse.Complete { info: info })?
+                committed = true
+                break
+            },
+            .Rendered { other, refusal } => {
+                let diags = Vec.new<str>()
+                if refusal is .Some(r) {
+                    if r.detail.len() > 0u64 { diags.push(r.detail.clone()) } else { diags.push(r.reason.clone()) }
+                }
+                let fin_res: Result<bool, CBBrokerError> = try {
+                    Result.Ok(broker_finish_publication(h, run_id, true)?)
+                } catch { e => Result.Err(cb_farm_to_broker(FarmError { kind: e.kind, message: e.message, where_at: e.where_at, fix: e.fix })) }
+                let _ = other
+                match fin_res {
+                    .Err(e) => { failed = .Some(e); break },
+                    .Ok(fin_ok) => if !fin_ok {
+                        failed = .Some(cb_err(cb_ERR_RENDER_FAILED, "Home rejected forwarded publication"))
+                        break
+                    },
+                }
+                let _ = diags
+                continue
+            },
+            .Render { attempt, unit } => {
+                let _ = attempt
+                let _ = unit
+                let _ = try { broker_cancel(h, run_id)? } catch { _ => () }
+                failed = .Some(cb_err(cb_ERR_RENDER_FAILED, "unexpected local render request on forwarded cloud-only run"))
+                break
+            },
+            .Heartbeat { uploaded_bytes, peer_bytes, done } => {
+                let beat = CBResponse.Progress { info: CBProgress {
+                    phase: cb_PHASE_RUNNING, uploaded_bytes: uploaded_bytes,
+                    peer_bytes: peer_bytes, done: done, total: total,
+                } }
+                let _ = try { cb_send_response(stream, beat)? } catch { _ => () }
+            },
+        }
+    }
+    if failed is .None {
+        let fin = try { cb_lease_finish(mut guard, committed)? } catch { e => failed = .Some(e) }
+        let _ = fin
+    } else {
+        let _ = try { cb_lease_finish(mut guard, false)? } catch { _ => () }
+    }
+    match failed {
+        .Some(fe) => fail fe,
+        .None => (),
+    }
+}
+
+priv fn cb_try_acquire_lease(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32, sel: CloudSelection, stream: u64,
+  stop: view std.sync.Shared<std.sync.Atomic<bool>>, total: u32) -> (Option<CBLease>, Option<CBBrokerError>)
+  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport } {
+    let r = try {
+        cb_acquire_lease(mut b, h, peer, sel, stream, stop, total)?
+    } catch { e => return (.None, .Some(e)) }
+    (.Some(r), .None)
+}
+
+priv fn cb_serve_endpoint(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  ep: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
+  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } {
+    while !stop_is_set(stop) {
+        let conn_opt = try { FarmTransport.accept(ep, 100i64)? } catch { _ => return }
+        let _ = try { cb_handle_conn(mut b, h, conn_opt, stop)? } catch { _ => () }
+    }
+}
+
+pub fn cb_handle_conn(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  conn: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
+  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+    let info_opt = try { FarmTransport.conn_info(conn)? } catch { _ => return }
+    let peer = info_opt.remote_id
+    if !cb_peer_auth_ok(h, peer) {
+        let is_home = h.with_mutex { mut st => st.trust.role == .Home }
+        if is_home {
+            cb_tp_close_conn(conn, cb_CLOSE_UNPAIRED, "peer is not a paired LAN peer with Home")
+        } else {
+            cb_tp_close_conn(conn, cb_CLOSE_UNAVAILABLE, "this broker is not a Home")
+        }
+        return
+    }
+    let acc_opt = try { FarmTransport.accept_stream(conn, 0u32, 15000i64)? } catch { _ => {
+        cb_tp_close_conn(conn, cb_CLOSE_OK, "end")
+        return
+    } }
+    let stream = acc_opt.0
+    let frame_opt = try { cb_tp_read_frame(stream, 30000i64)? } catch { _ => {
+        cb_tp_drop(stream)
+        cb_tp_close_conn(conn, cb_CLOSE_OK, "end")
+        return
+    } }
+    let (tag, body) = frame_opt
+    let req_opt = try { cb_request_decode_body(tag, body.view_of())? } catch { _ => {
+        let err = cb_err(cb_ERR_INVALID_REQUEST, "invalid BCB1 request frame")
+        cb_send_error(stream, err)
+        cb_tp_finish(stream)
+        return
+    } }
+    if !cb_peer_auth_ok(h, peer) {
+        let err = cb_err(cb_ERR_UNAUTHORIZED, "peer is not paired with Home")
+        cb_send_error(stream, err)
+        cb_tp_finish(stream)
+        cb_tp_close_conn(conn, cb_CLOSE_UNPAIRED, "denied")
+        return
+    }
+    match req_opt {
+        .ListProviders => {
+            let cat_res = try { cb_provider_catalog(b, h)? } catch { e => {
+                cb_send_error(stream, cb_farm_to_broker(e))
+                cb_tp_finish(stream)
+                return
+            } }
+            let cat = cat_res
+            let _ = try { cb_send_response(stream, CBResponse.Catalog { catalog: cat })? } catch { _ => () }
+            cb_tp_finish(stream)
+        },
+        .Cancel => {
+            cb_tp_finish(stream)
+        },
+        .SubmitJob { header } => {
+            let done = try {
+                cb_handle_submit_job(mut b, h, stream, peer, header, stop)?
+            } catch { e => {
+                cb_send_error(stream, e)
+                cb_tp_finish(stream)
+                return
+            } }
+            let _ = done
+            cb_tp_finish(stream)
+        },
+        .SubmitRemoteRun { header } => {
+            let err = cb_handle_unsupported_remote_run(mut b, h, stream, peer, header, stop)
+            match err {
+                .Some(e) => { cb_send_error(stream, e); cb_tp_finish(stream) },
+                .None => cb_tp_finish(stream),
+            }
+        },
+        .SubmitRemoteJob { header } => {
+            let e = cb_validate_remote_job(mut b, h, peer, header)
+            match e {
+                .Some(x) => { cb_send_error(stream, x); cb_tp_finish(stream) },
+                .None => cb_tp_finish(stream),
+            }
+        },
+        .PullScene { header } => {
+            let e = cb_validate_pull_scene(mut b, h, peer, header)
+            match e {
+                .Some(x) => { cb_send_error(stream, x); cb_tp_finish(stream) },
+                .None => cb_tp_finish(stream),
+            }
+        },
+    }
+}
+
+priv fn cb_handle_unsupported_remote_run(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  stream: u64, peer: Hash32, header: CBSubmitRemoteRunHeader,
+  stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Option<CBBrokerError>
+  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, FarmTransport } {
+    let _ = stop
+    let v = try { cb_validate_remote_run_header(mut b, h, stream, peer, header)? } catch { e => return .Some(e) }
+    let _ = v
+    .Some(cb_err(cb_ERR_UNAVAILABLE, "Home broker cannot start remote runs from BCB1 on this build"))
+}
+
+priv fn cb_validate_remote_run_header(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  stream: u64, peer: Hash32, header: CBSubmitRemoteRunHeader) -> ()
+  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, FarmTransport } fails { CBBrokerError } {
+    let _ = h
+    cb_validate_remote_selection(header.selection)?
+    if header.session.len() == 0u64 {
+        fail cb_err(cb_ERR_INVALID_REQUEST, "session is required")
+    }
+    if header.bundle_len == 0u64 {
+        fail cb_err(cb_ERR_INVALID_REQUEST, "remote-run bundle is empty")
+    }
+    cb_preflight(b, h, header.selection)?
+    let stage = std.path.join(std.path.join(b.backend.state_dir, "farm"), "cloud-forward")
+    let rid = try { rand_hex(16u64)? } catch { e => fail cb_err(cb_ERR_UNAVAILABLE, e.message) }
+    let path = std.path.join(stage, "remote-run-${rid}.brrb")
+    let pb = std.bytes.of_str(path)
+    let fd = FarmOs.open_nofollow(pb, 30u32, 384u32)
+    if fd < 0i32 {
+        fail cb_err(cb_ERR_UNAVAILABLE, "cannot create Home staging file: ${fos_reason(fd)}")
+    }
+    cb_send_response(stream, CBResponse.UploadReady)?
+    let sha = try { cb_recv_to_file_hashed(stream, fd, header.bundle_len)? } catch { e => {
+        let _ = FarmOs.fd_close(fd)
+        let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+        fail e
+    } }
+    let _ = FarmOs.fd_close(fd)
+    if !bytes_eq(sha, header.bundle_sha256) {
+        let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+        fail cb_err(cb_ERR_INVALID_REQUEST, "remote-run bundle SHA-256 mismatch: expected ${hex_encode(header.bundle_sha256)}, got ${hex_encode(sha)}")
+    }
+    let _ = try { cb_peer_auth(h, peer)? } catch { e => {
+        let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+        fail e
+    } }
+    let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+}
+
+priv fn cb_validate_remote_job(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32, header: CBSubmitRemoteJobHeader) -> Option<CBBrokerError>
+  needs { FarmOs, std.sys.Fs, std.sys.Clock } {
+    let _ = peer
+    let r = try {
+        cb_validate_remote_selection(header.selection)?
+        if header.spec.recipe.product != .Sequence {
+            fail cb_err(cb_ERR_INVALID_REQUEST, "forwarded cloud renders require render.sequence")
+        }
+        if header.spec.worker is .Some(v) {
+            let _ = v
+            fail cb_err(cb_ERR_INVALID_REQUEST, "forwarded cloud renders cannot pin --worker")
+        }
+        if header.spec.recipe.dimensions() is .None {
+            fail cb_err(cb_ERR_INVALID_REQUEST, "invalid render recipe dimensions or samples")
+        }
+        if header.spec.frames.len() == 0u64 {
+            fail cb_err(cb_ERR_INVALID_REQUEST, "render job must include at least one frame")
+        }
+        if header.spec.calibration == .Strict && header.selection.count < 2u32 {
+            fail cb_err(cb_ERR_INVALID_REQUEST, "strict calibration on a forwarded cloud render requires at least 2 cloud workers for cross-checking")
+        }
+        if header.pin_bytes.len() == 0u64 {
+            fail cb_err(cb_ERR_INVALID_REQUEST, "invalid BRSP0001 scene pin: empty pin payload")
+        }
+        cb_preflight(b, h, header.selection)?
+    } catch { e => return .Some(e) }
+    let _ = r
+    .Some(cb_err(cb_ERR_UNAVAILABLE, "Home broker cannot start remote-seeded renders from BCB1 on this build"))
+}
+
+priv fn cb_validate_pull_scene(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32, header: CBPullSceneHeader) -> Option<CBBrokerError>
+  needs { FarmOs, std.sys.Fs, std.sys.Clock } {
+    let _ = peer
+    let r = try {
+        cb_validate_remote_selection(header.selection)?
+        if header.session.len() == 0u64 {
+            fail cb_err(cb_ERR_INVALID_REQUEST, "session is required")
+        }
+        if header.pin_bytes.len() == 0u64 {
+            fail cb_err(cb_ERR_INVALID_REQUEST, "invalid BRSP0001 scene pin: empty pin payload")
+        }
+        cb_preflight(b, h, header.selection)?
+    } catch { e => return .Some(e) }
+    let _ = r
+    .Some(cb_err(cb_ERR_UNAVAILABLE, "Home broker cannot pull remote scenes from BCB1 on this build"))
+}
+
+// ---------------- BCB1 client ----------------
+
+priv fn cb_client_connect(ep: u64, home_addr: EndpointAddr, timeout_ms: i64) -> u64 needs { FarmTransport } fails { FarmError } {
+    if home_addr.addrs.len() > 16u64 {
+        fail farm_err(.Invalid, "invalid paired Home endpoint address: too many routes")
+    }
+    let ticket = encode_endpoint_ticket(home_addr)
+    let alpns = Vec.new<str>()
+    alpns.push(cb_ALPN.clone())
+    let conn = try { FarmTransport.connect(ep, ticket, alpns, timeout_ms)? } catch { e => fail tp_err_to_farm(e) }
+    let info_opt = try { FarmTransport.conn_info(conn)? } catch { e => {
+        cb_tp_close_conn(conn, cb_CLOSE_UNAVAILABLE, "unavailable")
+        fail tp_err_to_farm(e)
+    } }
+    if !hash32_eq(info_opt.remote_id, home_addr.id) {
+        cb_tp_close_conn(conn, cb_CLOSE_UNPAIRED, "identity mismatch")
+        fail farm_err(.Auth, "paired Home identity mismatch")
+    }
+    conn
+}
+
+priv fn cb_client_check_cancel(cancel: view std.sync.Shared<std.sync.Atomic<bool>>) -> () fails { FarmError } {
+    if stop_is_set(cancel) {
+        fail farm_err(.Cancelled, "cloud-broker request cancelled")
+    }
+}
+
+pub fn cb_list_providers(ep: u64, home_addr: EndpointAddr) -> CBProviderCatalog
+  needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+    let conn = cb_client_connect(ep, home_addr, 15000i64)?
+    let sr = try { cb_tp_open(conn, 15000i64)? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+    let stream = sr
+    let req = cb_request_encode(CBRequest.ListProviders)
+    let w = try { cb_tp_send_frame(stream, req, 15000i64)? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+    let _ = w
+    cb_tp_finish(stream)
+    let fr = try { cb_tp_read_frame(stream, 15000i64)? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+    let (tag, body) = fr
+    let resp = try { cb_response_decode_body(tag, body.view_of())? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+    cb_tp_close_conn(conn, cb_CLOSE_OK, "end")
+    match resp {
+        .Catalog { catalog } => catalog,
+        .Error { err } => fail cb_err_to_farm(err),
+        _ => fail farm_err(.Protocol, "unexpected response to ListProviders"),
+    }
+}
+
+pub fn cb_cancel(ep: u64, home_addr: EndpointAddr) -> () needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+    let conn = cb_client_connect(ep, home_addr, 15000i64)?
+    let sr_opt = cb_tp_open_opt(conn, 15000i64)
+    if sr_opt is .None {
+        cb_tp_close_conn(conn, cb_CLOSE_OK, "cancelled")
+        return
+    }
+    let stream = sr_opt ?? 0u64
+    let req = cb_request_encode(CBRequest.Cancel)
+    let _ = try { cb_tp_send_frame(stream, req, 15000i64)? } catch { _ => () }
+    cb_tp_finish(stream)
+    cb_tp_close_conn(conn, cb_CLOSE_OK, "cancelled")
+}
+
+priv fn cb_upload_file(stream: u64, path: str, cancel: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmTransport, FarmOs, std.sys.Clock } fails { FarmError } {
+    let pb = std.bytes.of_str(path)
+    let fd = FarmOs.open_nofollow(pb, FOS_OPEN_RDONLY, 0u32)
+    if fd < 0i32 {
+        fail farm_err(.Io, "cannot open scene file ${path}: ${fos_reason(fd)}")
+    }
+    let buf = Vec.filled(cb_IO_CHUNK, 0u8)
+    let going = true
+    while going {
+        cb_client_check_cancel(cancel)?
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_read(fd, mut buf, 30000i32, mut n)
+        if rc != 0i32 {
+            let _ = FarmOs.fd_close(fd)
+            fail farm_err(.Io, "cannot read scene file ${path}: ${fos_reason(rc)}")
+        }
+        if n == 0u64 { break }
+        let r = try { cb_tp_write_all(stream, buf.view_of()[0u64..n], 30000i64)? } catch { e => {
+            let _ = FarmOs.fd_close(fd)
+            fail e
+        } }
+        let _ = r
+    }
+    let _ = FarmOs.fd_close(fd)
+}
+
+priv fn cb_upload_bytes(stream: u64, data: [u8], cancel: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        cb_client_check_cancel(cancel)?
+        let want = cb_IO_CHUNK
+        if data.len() - off < want { want = data.len() - off }
+        let r = try { cb_tp_write_all(stream, data[off..off + want], 30000i64)? } catch { e => fail e }
+        let _ = r
+        off = off + want
+    }
+}
+
+priv fn cb_hash_file(path: str) -> (u64, [u8; 32]) needs { FarmOs } fails { FarmError } {
+    let pb = std.bytes.of_str(path)
+    let fd = FarmOs.open_nofollow(pb, FOS_OPEN_RDONLY, 0u32)
+    if fd < 0i32 {
+        fail farm_err(.Io, "cannot open scene file ${path}: ${fos_reason(fd)}")
+    }
+    let hasher = std.crypto.Sha256.new()
+    let buf = Vec.filled(cb_IO_CHUNK, 0u8)
+    let total: u64 = 0u64
+    let going = true
+    while going {
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_read(fd, mut buf, 30000i32, mut n)
+        if rc != 0i32 {
+            let _ = FarmOs.fd_close(fd)
+            fail farm_err(.Io, "cannot read scene file ${path}: ${fos_reason(rc)}")
+        }
+        if n == 0u64 { break }
+        hasher.update(buf.view_of()[0u64..n])
+        total = total + n
+    }
+    let _ = FarmOs.fd_close(fd)
+    let digest = hasher.finish()
+    (total, digest)
+}
+
+priv fn cb_read_exact_stream(stream: u64, n: u64) -> Vec<u8> needs { FarmTransport } fails { FarmError } {
+    if n > 268435456u64 {
+        fail farm_err(.OverBudget, "response payload length ${n} exceeds the 256 MiB client limit")
+    }
+    let out = Vec.filled(n, 0u8)
+    if n > 0u64 {
+        cb_tp_read_exact(stream, mut out, 30000i64)?
+    }
+    out
+}
+
+pub fn cb_submit_job(ep: u64, home_addr: EndpointAddr, selection: CloudSelection,
+  scene_label: Option<str>, spec: RunSpec, scene_path: str, ext: Vec<CBExtUpload>,
+  cancel: view std.sync.Shared<std.sync.Atomic<bool>>) -> CBSubmitOutcome
+  needs { FarmTransport, FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let (scene_len, scene_sha) = cb_hash_file(scene_path)?
+    let ext_meta = Vec.new<CBPackedExt>()
+    for e in ext {
+        let sha = sha256_bytes(e.bytes.view_of())
+        ext_meta.push(CBPackedExt {
+            id: e.id.clone(), target: e.target.clone(), len: e.bytes.len(), sha256: sha,
+        })
+    }
+    let header = CBSubmitHeader {
+        selection: selection.clone(), scene_label: scene_label.clone(), spec: spec.clone(),
+        scene_len, scene_sha256: scene_sha, ext_bundles: ext_meta.clone(),
+    }
+    let conn = cb_client_connect(ep, home_addr, 15000i64)?
+    let sr = try { cb_tp_open(conn, 15000i64)? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+    let stream = sr
+    let req = cb_request_encode(CBRequest.SubmitJob { header: header })
+    let wr = try { cb_tp_send_frame(stream, req, 30000i64)? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+    let _ = wr
+    let fr = try { cb_tp_read_frame(stream, 30000i64)? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+    let (tag, body) = fr
+    let first = try { cb_response_decode_body(tag, body.view_of())? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+    match first {
+        .UploadReady => {},
+        .Error { err } => { cb_tp_close_conn(conn, cb_CLOSE_OK, "end"); fail cb_err_to_farm(err) },
+        _ => { cb_tp_close_conn(conn, cb_CLOSE_OK, "protocol"); fail farm_err(.Protocol, "expected UploadReady from Home") },
+    }
+    let up = try {
+        cb_upload_file(stream, scene_path, cancel)?
+        for e in ext {
+            cb_upload_bytes(stream, e.bytes.view_of(), cancel)?
+        }
+    } catch { e => {
+        cb_tp_close_conn(conn, cb_CLOSE_OK, "cancelled")
+        fail e
+    } }
+    let _ = up
+    let events = Vec.new<CBEvent>()
+    let accepted: Option<CBAccepted> = .None
+    while true {
+        cb_client_check_cancel(cancel)?
+        let fr2 = try { cb_tp_read_frame(stream, 30000i64)? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+        let (t, b) = fr2
+        let resp = try { cb_response_decode_body(t, b.view_of())? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+        match resp {
+            .Accepted { info } => {
+                accepted = .Some(info.clone())
+                events.push(CBEvent.Accepted { info: info })
+            },
+            .Progress { info } => {
+                events.push(CBEvent.Progress { info: info })
+            },
+            .Diagnostic { message } => {
+                events.push(CBEvent.Diagnostic { message: message })
+            },
+            .VerifiedFrame { meta } => {
+                let data = try { cb_read_exact_stream(stream, meta.len)? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+                let actual = sha256_bytes(data.view_of())
+                if !bytes_eq(actual, meta.sha256) {
+                    cb_tp_close_conn(conn, cb_CLOSE_OK, "corrupt frame")
+                    fail farm_err(.RenderFailed, "verified frame ${meta.unit.frame} SHA-256 mismatch: expected ${hex_encode(meta.sha256)}, got ${hex_encode(actual)}")
+                }
+                events.push(CBEvent.VerifiedFrame { meta: meta, data: data })
+            },
+            .Complete { info } => {
+                cb_tp_finish(stream)
+                cb_tp_close_conn(conn, cb_CLOSE_OK, "end")
+                if accepted is .None {
+                    fail farm_err(.Protocol, "Home sent Complete before Accepted")
+                }
+                let acc = accepted ?? CBAccepted { job_id: [0u8; 16], image: "", pods: 0u32, reused_pods: 0u32 }
+                return CBSubmitOutcome { accepted: acc, complete: info, events: events.clone() }
+            },
+            .Error { err } => {
+                cb_tp_close_conn(conn, cb_CLOSE_OK, "end")
+                fail cb_err_to_farm(err)
+            },
+            _ => {
+                cb_tp_close_conn(conn, cb_CLOSE_OK, "protocol")
+                fail farm_err(.Protocol, "unexpected frame from Home for submit_job")
+            },
+        }
+    }
+    CBSubmitOutcome {
+        accepted: CBAccepted { job_id: [0u8; 16], image: "", pods: 0u32, reused_pods: 0u32 },
+        complete: CBComplete { mixed_device: .None, verified_frames: 0u32, diagnostics: Vec.new<str>() },
+        events: events.clone(),
+    }
+}
+
+pub fn cb_submit_remote_run(ep: u64, home_addr: EndpointAddr, selection: CloudSelection,
+  session: str, bundle_path: str, ext: Vec<CBExtUpload>,
+  cancel: view std.sync.Shared<std.sync.Atomic<bool>>) -> CBRemoteRunOutcome
+  needs { FarmTransport, FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let (bundle_len, bundle_sha) = cb_hash_file(bundle_path)?
+    let ext_meta = Vec.new<CBPackedExt>()
+    for e in ext {
+        let sha = sha256_bytes(e.bytes.view_of())
+        ext_meta.push(CBPackedExt {
+            id: e.id.clone(), target: e.target.clone(), len: e.bytes.len(), sha256: sha,
+        })
+    }
+    let header = CBSubmitRemoteRunHeader {
+        selection: selection.clone(), session: session.clone(), bundle_len,
+        bundle_sha256: bundle_sha, ext_bundles: ext_meta.clone(),
+    }
+    let conn = cb_client_connect(ep, home_addr, 15000i64)?
+    let sr = try { cb_tp_open(conn, 15000i64)? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+    let stream = sr
+    let req = cb_request_encode(CBRequest.SubmitRemoteRun { header: header })
+    let wr = try { cb_tp_send_frame(stream, req, 30000i64)? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+    let _ = wr
+    let fr = try { cb_tp_read_frame(stream, 30000i64)? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+    let (tag, body) = fr
+    let first = try { cb_response_decode_body(tag, body.view_of())? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+    match first {
+        .UploadReady => {},
+        .Error { err } => { cb_tp_close_conn(conn, cb_CLOSE_OK, "end"); fail cb_err_to_farm(err) },
+        _ => { cb_tp_close_conn(conn, cb_CLOSE_OK, "protocol"); fail farm_err(.Protocol, "expected UploadReady from Home") },
+    }
+    let up = try {
+        cb_upload_file(stream, bundle_path, cancel)?
+        for e in ext {
+            cb_upload_bytes(stream, e.bytes.view_of(), cancel)?
+        }
+    } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "cancelled"); fail e } }
+    let _ = up
+    let events = Vec.new<CBEvent>()
+    while true {
+        cb_client_check_cancel(cancel)?
+        let fr2 = try { cb_tp_read_frame(stream, 30000i64)? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+        let (t, b) = fr2
+        let resp = try { cb_response_decode_body(t, b.view_of())? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+        match resp {
+            .Accepted { info } => { events.push(CBEvent.Accepted { info: info }) },
+            .Progress { info } => { events.push(CBEvent.Progress { info: info }) },
+            .Diagnostic { message } => { events.push(CBEvent.Diagnostic { message: message }) },
+            .RemoteRunDone { len, sha256 } => {
+                let data = try { cb_read_exact_stream(stream, len)? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+                let actual = sha256_bytes(data.view_of())
+                if !bytes_eq(actual, sha256) {
+                    cb_tp_close_conn(conn, cb_CLOSE_OK, "corrupt result")
+                    fail farm_err(.RenderFailed, "remote run result SHA-256 mismatch: expected ${hex_encode(sha256)}, got ${hex_encode(actual)}")
+                }
+                cb_tp_finish(stream)
+                cb_tp_close_conn(conn, cb_CLOSE_OK, "end")
+                return CBRemoteRunOutcome { result_bytes: data.clone(), events: events.clone() }
+            },
+            .Error { err } => { cb_tp_close_conn(conn, cb_CLOSE_OK, "end"); fail cb_err_to_farm(err) },
+            _ => { cb_tp_close_conn(conn, cb_CLOSE_OK, "protocol"); fail farm_err(.Protocol, "unexpected frame from Home for remote run") },
+        }
+    }
+    CBRemoteRunOutcome { result_bytes: Vec.new<u8>(), events: events.clone() }
+}
+
+pub fn cb_submit_remote_job(ep: u64, home_addr: EndpointAddr, selection: CloudSelection,
+  scene_label: Option<str>, spec: RunSpec, pin_bytes: Vec<u8>,
+  cancel: view std.sync.Shared<std.sync.Atomic<bool>>) -> CBSubmitOutcome
+  needs { FarmTransport, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let header = CBSubmitRemoteJobHeader {
+        selection: selection.clone(), scene_label: scene_label.clone(), spec: spec.clone(),
+        pin_bytes: pin_bytes.clone(),
+    }
+    let conn = cb_client_connect(ep, home_addr, 15000i64)?
+    let sr = try { cb_tp_open(conn, 15000i64)? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+    let stream = sr
+    let req = cb_request_encode(CBRequest.SubmitRemoteJob { header: header })
+    let wr = try { cb_tp_send_frame(stream, req, 30000i64)? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+    let _ = wr
+    let events = Vec.new<CBEvent>()
+    let accepted: Option<CBAccepted> = .None
+    while true {
+        cb_client_check_cancel(cancel)?
+        let fr = try { cb_tp_read_frame(stream, 30000i64)? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+        let (t, b) = fr
+        let resp = try { cb_response_decode_body(t, b.view_of())? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+        match resp {
+            .Accepted { info } => { accepted = .Some(info.clone()); events.push(CBEvent.Accepted { info: info }) },
+            .Progress { info } => { events.push(CBEvent.Progress { info: info }) },
+            .Diagnostic { message } => { events.push(CBEvent.Diagnostic { message: message }) },
+            .VerifiedFrame { meta } => {
+                let data = try { cb_read_exact_stream(stream, meta.len)? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+                let actual = sha256_bytes(data.view_of())
+                if !bytes_eq(actual, meta.sha256) {
+                    cb_tp_close_conn(conn, cb_CLOSE_OK, "corrupt frame")
+                    fail farm_err(.RenderFailed, "verified frame ${meta.unit.frame} SHA-256 mismatch")
+                }
+                events.push(CBEvent.VerifiedFrame { meta: meta, data: data })
+            },
+            .Complete { info } => {
+                cb_tp_finish(stream)
+                cb_tp_close_conn(conn, cb_CLOSE_OK, "end")
+                if accepted is .None { fail farm_err(.Protocol, "Home sent Complete before Accepted") }
+                let acc = accepted ?? CBAccepted { job_id: [0u8; 16], image: "", pods: 0u32, reused_pods: 0u32 }
+                return CBSubmitOutcome { accepted: acc, complete: info, events: events.clone() }
+            },
+            .Error { err } => { cb_tp_close_conn(conn, cb_CLOSE_OK, "end"); fail cb_err_to_farm(err) },
+            _ => { cb_tp_close_conn(conn, cb_CLOSE_OK, "protocol"); fail farm_err(.Protocol, "unexpected frame from Home for remote job") },
+        }
+    }
+    CBSubmitOutcome {
+        accepted: CBAccepted { job_id: [0u8; 16], image: "", pods: 0u32, reused_pods: 0u32 },
+        complete: CBComplete { mixed_device: .None, verified_frames: 0u32, diagnostics: Vec.new<str>() },
+        events: events.clone(),
+    }
+}
+
+pub fn cb_pull_scene(ep: u64, home_addr: EndpointAddr, selection: CloudSelection,
+  session: str, pin_bytes: Vec<u8>, dest_path: str,
+  cancel: view std.sync.Shared<std.sync.Atomic<bool>>) -> CBPullOutcome
+  needs { FarmTransport, FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let _ = session
+    let header = CBPullSceneHeader { selection: selection.clone(), session: session.clone(), pin_bytes: pin_bytes.clone() }
+    let conn = cb_client_connect(ep, home_addr, 15000i64)?
+    let sr = try { cb_tp_open(conn, 15000i64)? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+    let stream = sr
+    let req = cb_request_encode(CBRequest.PullScene { header: header })
+    let wr = try { cb_tp_send_frame(stream, req, 30000i64)? } catch { e => { cb_tp_close_conn(conn, cb_CLOSE_OK, "err"); fail e } }
+    let _ = wr
+    let dpb = std.bytes.of_str(dest_path)
+    let fd = FarmOs.open_nofollow(dpb, 22u32, 384u32)
+    if fd < 0i32 {
+        cb_tp_close_conn(conn, cb_CLOSE_OK, "err")
+        fail farm_err(.Io, "cannot create destination file ${dest_path}: ${fos_reason(fd)}")
+    }
+    let hasher = std.crypto.Sha256.new()
+    let total: u64 = 0u64
+    let events = Vec.new<CBEvent>()
+    while true {
+        cb_client_check_cancel(cancel)?
+        let fr = try { cb_tp_read_frame(stream, 30000i64)? } catch { e => {
+            let _ = FarmOs.fd_close(fd)
+            cb_tp_close_conn(conn, cb_CLOSE_OK, "err")
+            fail e
+        } }
+        let (t, b) = fr
+        let resp = try { cb_response_decode_body(t, b.view_of())? } catch { e => {
+            let _ = FarmOs.fd_close(fd)
+            cb_tp_close_conn(conn, cb_CLOSE_OK, "err")
+            fail e
+        } }
+        match resp {
+            .Progress { info } => { events.push(CBEvent.Progress { info: info }) },
+            .SceneChunk { len } => {
+                if len == 0u32 { continue }
+                let data = try { cb_read_exact_stream(stream, len.to_u64())? } catch { e => {
+                    let _ = FarmOs.fd_close(fd)
+                    cb_tp_close_conn(conn, cb_CLOSE_OK, "err")
+                    fail e
+                } }
+                hasher.update(data.view_of())
+                let off: u64 = 0u64
+                while off < data.len() {
+                    let put: u64 = 0u64
+                    let rc = FarmOs.fd_write(fd, data.view_of()[off..data.len()], 30000i32, mut put)
+                    if rc != 0i32 || put == 0u64 {
+                        let _ = FarmOs.fd_close(fd)
+                        cb_tp_close_conn(conn, cb_CLOSE_OK, "err")
+                        fail farm_err(.Io, "cannot write pulled scene: ${fos_reason(rc)}")
+                    }
+                    off = off + put
+                }
+                total = total + data.len()
+            },
+            .Complete { info } => {
+                let _ = FarmOs.fd_close(fd)
+                cb_tp_finish(stream)
+                cb_tp_close_conn(conn, cb_CLOSE_OK, "end")
+                let _ = info
+                let digest = hasher.finish()
+                return CBPullOutcome { bytes: total, sha256: Hash32 { raw: digest }, events: events.clone() }
+            },
+            .Error { err } => {
+                let _ = FarmOs.fd_close(fd)
+                cb_tp_close_conn(conn, cb_CLOSE_OK, "end")
+                fail cb_err_to_farm(err)
+            },
+            _ => {
+                let _ = FarmOs.fd_close(fd)
+                cb_tp_close_conn(conn, cb_CLOSE_OK, "protocol")
+                fail farm_err(.Protocol, "unexpected frame from Home for pull-scene")
+            },
+        }
+    }
+    let _ = FarmOs.fd_close(fd)
+    CBPullOutcome { bytes: total, sha256: ZERO_HASH32, events: events.clone() }
+}

@@ -1,6 +1,6 @@
 Package {
     name: "test_ext"
     version: "1.0.0"
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     ffi: Ffi { symbols: ["@indirect", "ba_ext_*", "tex_*"] }
 }

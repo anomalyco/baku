@@ -197,8 +197,8 @@ priv fn jq_clamp_f64_bits(bits: u64, max_bits: u64) -> u64 {
     bits
 }
 
-priv fn jq_now_ms() -> u64 needs { Os } {
-    Os.realtime_ns() / 1000000u64
+priv fn jq_now_ms() -> u64 needs { Os, std.sys.Clock } {
+    os_realtime_ns() / 1000000u64
 }
 
 /// Match `ba_commands::handlers::jobs::normalize_state`.
@@ -1020,7 +1020,7 @@ priv fn jq_list_filtered(
     BinWriter.into_vec(move out)
 }
 
-priv fn jq_cancel_inner(job_id: str, reason: str) -> JqCancelInner needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+priv fn jq_cancel_inner(job_id: str, reason: str) -> JqCancelInner needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     let .Some(h) = jq_load_handles() else {
         return JqCancelInner {
             ok: false,
@@ -1195,7 +1195,7 @@ priv fn jq_wait_blocking(job_id: str, timeout_ms: u64) -> (bool, bool, Vec<u8>) 
 
 // --- Public API (frozen in `/tmp/ba-daemon-modules-api.md` section 3) ---
 
-pub fn jobs_init(max_retained: u64) needs { Os } {
+pub fn jobs_init(max_retained: u64) needs { Os, std.sys.Clock, std.sys.Random } {
     if Os.global_get(GSLOT_JOBS_HANDLE) != 0u64 {
         jobs_free()
     }
@@ -1206,7 +1206,7 @@ pub fn jobs_init(max_retained: u64) needs { Os } {
     let records_kv = Os.kv_new()
     let events_kv = Os.kv_new()
 
-    let inc = u64_to_hex(Os.random_u64() ^ Os.realtime_ns())
+    let inc = u64_to_hex(os_random_u64() ^ os_realtime_ns())
     let meta = JqMeta {
         cap: cap,
         incarnation: move inc,
@@ -1330,11 +1330,11 @@ pub fn jobs_running_summary() -> Option<(str, str)> needs { Os } {
     .None
 }
 
-pub fn jobs_submit(cmd: str, kind: u8, params_blob: [u8], req_id: str, requested_id: str) -> JobSubmitResult needs { Os } {
+pub fn jobs_submit(cmd: str, kind: u8, params_blob: [u8], req_id: str, requested_id: str) -> JobSubmitResult needs { Os, std.sys.Clock } {
     jobs_submit_named(cmd, kind, params_blob, req_id, requested_id, "")
 }
 
-pub fn jobs_submit_named(cmd: str, kind: u8, params_blob: [u8], req_id: str, requested_id: str, job_name: str) -> JobSubmitResult needs { Os } {
+pub fn jobs_submit_named(cmd: str, kind: u8, params_blob: [u8], req_id: str, requested_id: str, job_name: str) -> JobSubmitResult needs { Os, std.sys.Clock } {
     jobs_submit_full(cmd, kind, params_blob, req_id, requested_id, job_name, "", 0i32)
 }
 
@@ -1347,7 +1347,7 @@ pub fn jobs_submit_full(
     job_name: str,
     extensions: str,
     total_frames: i32,
-) -> JobSubmitResult needs { Os } {
+) -> JobSubmitResult needs { Os, std.sys.Clock } {
     let .Some(h) = jq_load_handles() else {
         return JobSubmitResult {
             ok: false,
@@ -1442,7 +1442,7 @@ pub fn jobs_submit_full(
     }
 }
 
-pub fn jobs_take_next() -> Option<JobToRun> needs { Os } {
+pub fn jobs_take_next() -> Option<JobToRun> needs { Os, std.sys.Clock } {
     let .Some(h) = jq_load_handles() else {
         return .None
     }
@@ -1502,7 +1502,7 @@ pub fn jobs_take_next() -> Option<JobToRun> needs { Os } {
     }
 }
 
-pub fn jobs_finish(ctx: DaemonCtx, job_id: str, outcome: u8, payload: [u8]) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+pub fn jobs_finish(ctx: DaemonCtx, job_id: str, outcome: u8, payload: [u8]) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     let .Some(h) = jq_load_handles() else {
         return
     }
@@ -1587,7 +1587,7 @@ pub fn jobs_finish(ctx: DaemonCtx, job_id: str, outcome: u8, payload: [u8]) need
     jq_notify_tasks_ended(ctx, job_id, stage)
 }
 
-pub fn jobs_cancel(job_id: str, reason: str) -> JobCancelResult needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+pub fn jobs_cancel(job_id: str, reason: str) -> JobCancelResult needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     let r = jq_cancel_inner(job_id, reason)
     JobCancelResult {
         ok: r.ok,
@@ -1600,13 +1600,13 @@ pub fn jobs_cancel(job_id: str, reason: str) -> JobCancelResult needs { Os, ba_b
 }
 
 /// Request cancellation of the currently running job, if any.
-pub fn jobs_cancel_running(reason: str) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+pub fn jobs_cancel_running(reason: str) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     if jobs_running_summary() is .Some((id, _)) {
         let _ = jq_cancel_inner(id, reason)
     }
 }
 
-pub fn jobs_cancel_all_queued(ctx: DaemonCtx, reason: str) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+pub fn jobs_cancel_all_queued(ctx: DaemonCtx, reason: str) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     let .Some(h) = jq_load_handles() else {
         return
     }
@@ -2188,7 +2188,7 @@ pub fn jobs_on_progress_cb(ctx_id: u64) needs { Os } {
 }
 
 /// Called from `@c_fn("ba_daemon_job_cb")` for in-engine `JobBackend` calls.
-pub fn jobs_on_backend_cb(ctx_id: u64, op: u32) -> i32 needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+pub fn jobs_on_backend_cb(ctx_id: u64, op: u32) -> i32 needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     let _ = ctx_id
     if op == JQ_CB_NOOP {
         return 0

@@ -110,10 +110,18 @@ pub fn exec_subcmd(g: Globals, verb: str, args: Vec<str>) -> i32 needs { ba_brid
 
 /// Dispatch an `Invocation::Run` command (plus direct subcommand verbs) with
 /// exact routing parity with `crates/ba-cli/src/main.rs`.
-pub fn exec_command(g: Globals, cmd: str, args: Vec<str>) -> i32 needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Env } {
+pub fn exec_command(g: Globals, farm_env: ba_farm.FarmEnv, cmd: str, args: Vec<str>) -> i32
+    needs { ba_bridge.Bridge, std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_farm.FarmOs, tls.Tls }
+{
     let route = classify_command(cmd, args.is_empty())
     match route {
         .Subcmd { verb } => {
+            if verb == "farm" {
+                return ba_farm.cfarm_run(farm_env, globals_to_bsl(g), args)
+            }
+            if verb == "worker" {
+                return ba_farm.cworker_run(farm_env, globals_to_bsl(g), args)
+            }
             return exec_subcmd(g, verb, args)
         }
         .Edit => {
@@ -123,10 +131,8 @@ pub fn exec_command(g: Globals, cmd: str, args: Vec<str>) -> i32 needs { ba_brid
             )
         }
         .RenderSequence => {
-            if !g.native_strict
-                && cli_cloud_selected(ba_bridge.encode_bsl(args)) != 0
-            {
-                return exec_subcmd(g, "farm_sequence", args)
+            if !g.native_strict && ba_farm.cfarm_selected(args) {
+                return ba_farm.cfarm_run_render(farm_env, globals_to_bsl(g), cmd, args)
             }
         }
         .StatusEmpty => {
@@ -140,9 +146,9 @@ pub fn exec_command(g: Globals, cmd: str, args: Vec<str>) -> i32 needs { ba_brid
         .Registry => {
             if cmd == "render.frame"
                 && !g.native_strict
-                && cli_cloud_selected(ba_bridge.encode_bsl(args)) != 0
+                && ba_farm.cfarm_selected(args)
             {
-                return exec_subcmd(g, "farm_frame", args)
+                return ba_farm.cfarm_run_render(farm_env, globals_to_bsl(g), cmd, args)
             }
         }
     }

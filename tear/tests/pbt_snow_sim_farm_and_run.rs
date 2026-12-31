@@ -39,7 +39,6 @@ use ba_commands::{
     },
 };
 use ba_core::dom::{Kind, ResetSpec};
-use ba_farm::test_project_sim_bundle;
 use ba_ffi::{
     BA_SNOW_SOLID_PLANE, BaSnowConfig, BaSnowCover, BaSnowLook, BaSnowMaterial, BaSnowSolid,
     BaStatus, EngineOverlay, ba_camera_key_loc, ba_camera_key_target, ba_host_api,
@@ -69,12 +68,9 @@ use ba_imaging::{
     encode_exr_multilayer, encode_exr_single, encode_png_rgba8,
     exr_io::{COLOR_INTEROP_ID_ATTR, LIN_REC709_SCENE, rec709_chromaticities, verify_exr},
 };
-use ba_protocol::{
-    BaConfig, ErrorCode, GpuMode,
-    farm::sim_bundle::{Liquid01Sample, Liquid01Track, SimIndex, SnowChunk, SnowSample, SnowTrack},
-};
+use ba_protocol::{BaConfig, ErrorCode, GpuMode};
 use ba_snow_gpu::{
-    AirKind, AirborneSnow, SnowCollider, SnowConfig, SnowError, SnowFrame, SnowMaterial, SnowMesh,
+    AirKind, AirborneSnow, SnowCollider, SnowConfig, SnowFrame, SnowMaterial, SnowMesh,
     SnowParticle, SnowSolver, cache, solver::sort_batch_plan,
 };
 use ba_ui_rpc::binary::{
@@ -88,7 +84,7 @@ use exr::meta::{
 use glam::{Quat, Vec3};
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     ffi::CString,
     fs,
     io::Cursor,
@@ -2124,179 +2120,6 @@ fn pbt_lazy_gpu_device_admission_vs_gpu_off() {
     .check();
 }
 
-/// P-SFR-13: `BASIM001` packed binary trailer & CAS swarm-shared chunk projection (PR #553).
-#[tear_pbt::test(profile = "pr")]
-fn pbt_basim001_bundle_trailer_and_shared_chunk_projection() {
-    let cases = r#gen::tuple((
-        r#gen::u32_range(3..=5),
-        r#gen::u32_range(64..=512),
-        r#gen::u8_range(0..=4),
-    ));
-    property(cases, |_, (n_frames, extra_verts, pick)| {
-        let tmp = tempfile::tempdir().unwrap();
-        let snow_dir = tmp.path().join("snow");
-        let mut frame_blobs = Vec::new();
-        let mut frame_refs = Vec::new();
-        let mut all_hashes = BTreeSet::new();
-
-        for f in 1..=n_frames {
-            let sf =
-                make_chunked_snow_frame(f, extra_verts as usize, 0.0, 1.0 + f as f32 * 0.4, false);
-            let p = cache::write_frame(&snow_dir, &sf).unwrap();
-            let bytes = fs::read(p).unwrap();
-            let refs = cache::referenced_chunks(&bytes).unwrap();
-            all_hashes.extend(refs.iter().copied());
-            frame_refs.push(refs);
-            frame_blobs.push(bytes);
-        }
-
-        let mut data = b"BLENDER_PBT_SCENE".to_vec();
-        let blend = data.len();
-        let mut push = |payload: &[u8]| {
-            let start = data.len();
-            data.extend_from_slice(payload);
-            start..data.len()
-        };
-
-        let mut snow_chunks = Vec::new();
-        let mut hash_to_idx = BTreeMap::new();
-        for (i, hash) in all_hashes.into_iter().enumerate() {
-            let blob = fs::read(
-                snow_dir
-                    .join(cache::CHUNK_DIR)
-                    .join(cache::chunk_file_name(&hash)),
-            )
-            .unwrap();
-            let span = push(&blob);
-            snow_chunks.push(SnowChunk { hash, span });
-            hash_to_idx.insert(hash, i as u32);
-        }
-
-        let mut snow_frames = BTreeMap::new();
-        let mut liq_frames = BTreeMap::new();
-        let mut expected_liq = BTreeMap::new();
-        for (idx, f) in (1..=n_frames).enumerate() {
-            let span = push(&frame_blobs[idx]);
-            let mut chunk_refs: Vec<u32> = frame_refs[idx].iter().map(|h| hash_to_idx[h]).collect();
-            chunk_refs.sort_unstable();
-            chunk_refs.dedup();
-            snow_frames.insert(
-                f as i32,
-                SnowSample {
-                    number: f,
-                    data: Some(span),
-                    chunk_refs,
-                },
-            );
-            let lb =
-                encode_bfluid01_bytes(f, make_fluid_mesh(2, f as f32 * 0.3), None, None).unwrap();
-            let lspan = push(&lb);
-            expected_liq.insert(f as i32, lb);
-            liq_frames.insert(
-                f as i32,
-                Liquid01Sample {
-                    number: f,
-                    data: Some(lspan),
-                },
-            );
-        }
-        let payload_end = data.len();
-
-        let sim = SimIndex {
-            blend,
-            fluid_tracks: Vec::new(),
-            snow_chunks,
-            snow_tracks: vec![SnowTrack {
-                index: 0,
-                target_object: String::new(),
-                fps: 24.0,
-                show_powder_mesh: false,
-                mist_density: 0.0,
-                mist_cell: 0.0,
-                snow_material: "Snow.0.Mat".into(),
-                flake_material: "Snow.0.Flake".into(),
-                powder_material: String::new(),
-                frames: snow_frames,
-            }],
-            liquid01_tracks: vec![Liquid01Track {
-                index: 0,
-                fps: 24.0,
-                body_material: "Liquid.0.Body".into(),
-                spray_material: String::new(),
-                pool_material: String::new(),
-                frames: liq_frames,
-            }],
-            actor_tracks: Vec::new(),
-        };
-        sim.validate_extents(payload_end, true).unwrap();
-
-        let encoded = sim.encode().unwrap();
-        prop_assert_eq!(SimIndex::decode(&encoded).unwrap(), sim);
-        let mut with_trail = encoded.clone();
-        with_trail.push(0);
-        prop_assert!(SimIndex::decode(&with_trail).is_err());
-
-        // Unsorted snow_chunks and out-of-bounds spans must be rejected.
-        if sim.snow_chunks.len() >= 2 {
-            let mut unsorted = sim.clone();
-            unsorted.snow_chunks.swap(0, 1);
-            prop_assert!(unsorted.encode().is_err());
-        }
-        let mut oob = sim.clone();
-        oob.snow_chunks[0].span = 0..(payload_end + 10);
-        prop_assert!(oob.validate_extents(payload_end, false).is_err());
-
-        let mut bundle = data;
-        bundle.extend(sim.encode_trailer().unwrap());
-        let (parsed, parsed_end) = SimIndex::parse_from_scene(&bundle).unwrap().unwrap();
-        prop_assert_eq!(parsed_end, payload_end);
-        prop_assert_eq!(parsed, sim);
-
-        // Project two distinct frame leases; static chunks must live in shared prefix ONCE.
-        let f_a = 1 + (u32::from(pick) % n_frames) as i32;
-        let f_b = 1 + ((u32::from(pick) + 1) % n_frames) as i32;
-        let pa = test_project_sim_bundle(bundle.clone(), &[f_a]).unwrap();
-        let pb = test_project_sim_bundle(bundle, &[f_b]).unwrap();
-        prop_assert!(pa.shared.0 >= 2, "P-SFR-13: expected blend + shared chunks");
-        prop_assert_eq!(pa.shared.0, pb.shared.0);
-        let shared_n = pa.shared.0 as usize;
-        prop_assert_eq!(&pa.chunk_blake3[..shared_n], &pb.chunk_blake3[..shared_n]);
-
-        let (proj_idx, proj_end) = SimIndex::parse_from_scene(&pa.wire).unwrap().unwrap();
-        proj_idx.validate_extents(proj_end, false).unwrap();
-        prop_assert_eq!(proj_idx.snow_tracks[0].frames.len(), 1);
-        prop_assert!(proj_idx.snow_tracks[0].frames.contains_key(&f_a));
-        let unique_hashes: BTreeSet<[u8; 32]> =
-            proj_idx.snow_chunks.iter().map(|c| c.hash).collect();
-        prop_assert_eq!(unique_hashes.len(), proj_idx.snow_chunks.len());
-
-        // Zero-copy decode_with_chunks directly from projected wire slices.
-        let s_span = proj_idx.snow_tracks[0].frames[&f_a].data.as_ref().unwrap();
-        let decoded = cache::decode_with_chunks(&pa.wire[s_span.clone()], |h| {
-            let sp = proj_idx
-                .find_snow_chunk(h)
-                .ok_or_else(|| SnowError::Corrupt("missing projected chunk".into()))?;
-            Ok(&pa.wire[sp.clone()])
-        })
-        .unwrap();
-        let disk_ref = cache::read_frame(&snow_dir, f_a as u32).unwrap();
-        prop_assert_eq!(decoded.mesh.positions, disk_ref.mesh.positions);
-        prop_assert_eq!(decoded.mesh.indices, disk_ref.mesh.indices);
-
-        let l_span = proj_idx.liquid01_tracks[0].frames[&f_a]
-            .data
-            .as_ref()
-            .unwrap();
-        prop_assert_eq!(&pa.wire[l_span.clone()], expected_liq[&f_a].as_slice());
-        let l_dec = decode_bfluid01(&pa.wire[l_span.clone()], f_a as u32).unwrap();
-        prop_assert_eq!(l_dec.liquid().positions.len(), 6);
-    })
-    .seed(0x5530_000d)
-    .runs(6)
-    .property_id("P-SFR-13")
-    .title("BASIM001 round-trips, rejects bad extents, and projects shared static chunks once")
-    .check();
-}
 
 fn verify_standalone_reopen_binds_frames(
     reopened: &mut NativeEngine,

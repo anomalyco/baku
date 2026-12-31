@@ -589,25 +589,68 @@ impl SlowCyclesRuntime {
         let default_s = format!("{:.3}", default_delay_s.max(0.0));
         let script = format!(
             r#"#!/bin/sh
+PATH="/usr/bin:/bin:${{PATH:-}}"
+export PATH
 case "${{1:-}}" in
-  --version|--help|--list-devices) exec '{real_q}' "$@" ;;
+  --version|--help|--list-devices|--features) exec '{real_q}' "$@" ;;
 esac
-if [ -n "${{BAKU_RUNTIME_DIR:-}}" ] && [ -d "$BAKU_RUNTIME_DIR" ]; then
-  printf '1 %s\n' "$*" >> "$BAKU_RUNTIME_DIR/cycles-invocations" 2>/dev/null || true
-  if [ -f "$BAKU_RUNTIME_DIR/cycles-fail" ]; then
-    printf 'injected cycles worker failure\n' >&2
-    exit 1
+record_inv() {{
+  if [ -n "${{BAKU_RUNTIME_DIR:-}}" ] && [ -d "$BAKU_RUNTIME_DIR" ]; then
+    printf '1 %s\n' "$*" >> "$BAKU_RUNTIME_DIR/cycles-invocations" 2>/dev/null || true
   fi
+}}
+check_fail() {{
+  if [ -n "${{BAKU_RUNTIME_DIR:-}}" ] && [ -f "$BAKU_RUNTIME_DIR/cycles-fail" ]; then
+    printf 'injected cycles worker failure\n' >&2
+    return 1
+  fi
+  return 0
+}}
+apply_delay() {{
+  d='{default_s}'
+  if [ -n "${{BAKU_RUNTIME_DIR:-}}" ] && [ -f "$BAKU_RUNTIME_DIR/cycles-delay-s" ]; then
+    read -r rd < "$BAKU_RUNTIME_DIR/cycles-delay-s" 2>/dev/null || rd=""
+    if [ -n "$rd" ]; then d="$rd"; fi
+  fi
+  case "$d" in
+    ""|0|0.0|0.00|0.000) ;;
+    *) sleep "$d" ;;
+  esac
+}}
+# Warm render children (Linux single-offer pool, macOS Metal) keep one
+# `--serve stdio` process alive across frames; apply delay and failure
+# injection per JSON render request line as well as on startup.
+if [ "${{1:-}}" = "--serve" ] && [ "${{2:-}}" = "stdio" ]; then
+  record_inv "$@"
+  check_fail || exit 1
+  fifo="${{TMPDIR:-/tmp}}/ba-cw-$$.fifo"
+  rm -f "$fifo"
+  mkfifo "$fifo" || exit 1
+  '{real_q}' "$@" < "$fifo" &
+  wpid=$!
+  trap 'exec 3>&- 2>/dev/null || true; kill -9 "$wpid" 2>/dev/null || true; rm -f "$fifo"' EXIT INT TERM HUP
+  exec 3>"$fifo"
+  rm -f "$fifo"
+  while IFS= read -r line; do
+    case "$line" in
+      *'"bsg_path"'*)
+        record_inv "$@"
+        check_fail || exit 1
+        apply_delay
+        check_fail || exit 1
+        ;;
+    esac
+    printf '%s\n' "$line" >&3 || break
+  done
+  exec 3>&-
+  trap - EXIT INT TERM HUP
+  wait "$wpid"
+  exit $?
 fi
-d='{default_s}'
-if [ -n "${{BAKU_RUNTIME_DIR:-}}" ] && [ -f "$BAKU_RUNTIME_DIR/cycles-delay-s" ]; then
-  read -r rd < "$BAKU_RUNTIME_DIR/cycles-delay-s" 2>/dev/null || rd=""
-  if [ -n "$rd" ]; then d="$rd"; fi
-fi
-case "$d" in
-  ""|0|0.0|0.00|0.000) ;;
-  *) sleep "$d" ;;
-esac
+record_inv "$@"
+check_fail || exit 1
+apply_delay
+check_fail || exit 1
 exec '{real_q}' "$@"
 "#
         );
@@ -790,7 +833,12 @@ pub fn assert_no_render_children(node: &FarmNode, timeout: Duration, prop: &str)
             for cpid in cycles_worker_pids(node) {
                 let owned_by_live_session = !live_sessions.is_empty()
                     && pid_command(cpid).contains("--serve")
-                    && pid_ppid(cpid).is_some_and(|ppid| live_sessions.contains(&ppid));
+                    && pid_ppid(cpid).is_some_and(|ppid| {
+                        live_sessions.contains(&ppid)
+                            || (pid_command(ppid).contains("ba-cycles-worker")
+                                && pid_command(ppid).contains("--serve")
+                                && pid_ppid(ppid).is_some_and(|gp| live_sessions.contains(&gp)))
+                    });
                 if !owned_by_live_session {
                     pids.push(cpid);
                 }

@@ -982,7 +982,6 @@ fn p_bb_25d_05_image_ref_and_metadata_injection_boundaries() -> Result<()> {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "known-bug: crates/ba-cli/src/cloud/registry.rs:541-548 provider set-image omits the credential-in-metadata check enforced by provider add (registry.rs:359-365), storing the API key in provider metadata and echoing it"]
 fn p_bb_25d_05_set_image_rejects_embedded_credential() -> Result<()> {
     let prop = "P-BB-25D-05";
     let sb = Sandbox::with_opts(

@@ -19,9 +19,8 @@ if [ "${1:-}" = --blackbox ]; then
   exec tear/run-blackbox.sh "$@"
 fi
 if [ "${1:-}" = --farm-seams ]; then
-  PBT_MAX_RUNS=${FARM_CASES:-500} cargo test --manifest-path tear/Cargo.toml --test pbt_farm_seams
-  PBT_MAX_RUNS=${MBT_RUNS:-100} cargo test --manifest-path tear/Cargo.toml --test mbt_farm_seams
-  exit 0
+  shift
+  exec tear/run-blackbox.sh --track t22_farm_topology --track t23_farm_scheduling --track t24_farm_cas_sync --track t25_farm_cloud_broker --track t26_farm_chaos_monkey "$@"
 fi
 if [ "${1:-}" = --lint ]; then
   # Keep the native history count independent of the property stress budget.
@@ -33,6 +32,5 @@ if [ -z "${BA_TEAR_BIN_DIR:-}" ]; then
   CARGO_LOCKED=true ./tools/build-blood-host.sh --out "$CARGO_TARGET_DIR/blood-host"
   export BA_TEAR_BIN_DIR="$CARGO_TARGET_DIR/blood-host/bin"
 fi
-# Cargo discovers pbt_farm_seams and mbt_farm_seams here, including on the ordinary gate.
 cargo test --manifest-path tear/Cargo.toml -- --test-threads=4
 exec tear/run.sh --bin-dir "$BA_TEAR_BIN_DIR" --runs "${MBT_RUNS:-20}" --time "${MBT_TIME:-4m}"

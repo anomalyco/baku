@@ -1,0 +1,1087 @@
+namespace ba_farm
+
+// Authenticated 1-hop peer-to-peer mesh relay fallback on baku/mesh-relay/1
+// and baku/mesh-upstream/1. Hop count is strictly one; frames are signed with
+// Ed25519 over blake3(payload) bound to (session, direction, seq).
+
+const mesh_VERSION: u8 = 1u8
+const mesh_HOP_COUNT: u8 = 1u8
+const mesh_HELLO_LEN: u64 = 82u64
+pub const mesh_MESH_UPSTREAM_LEN: u64 = 119u64
+const mesh_FRAME_HDR_LEN: u64 = 76u64
+const mesh_FRAME_SIGN_LEN: u64 = 92u64
+const mesh_MAX_FRAME_BYTES: u64 = 1056768u64
+const mesh_CHUNK_BYTES: u64 = 524288u64
+const mesh_MAX_SESSION_BYTES: u64 = 2147483648u64
+const mesh_HALF_SESSION_BYTES: u64 = 1073741824u64
+const mesh_PIPE_BUF: u64 = 65536u64
+const mesh_HANDSHAKE_TIMEOUT_MS: i64 = 5000i64
+const mesh_IDLE_TIMEOUT_MS: i64 = 30000i64
+const mesh_POLL_MS: i64 = 50i64
+const mesh_MAX_UNITS: u64 = 64u64
+const mesh_MAX_RESULT_BYTES: u64 = 9223372036854775807u64
+const mesh_MAX_RELAY_BYTES: u64 = 8589934592u64
+const mesh_DOMAIN_HOME_CHALLENGE: [u8; 28] = b"baku/mesh-home-challenge/v1\x00"
+const mesh_DOMAIN_WORKER_AUTH: [u8; 25] = b"baku/mesh-worker-auth/v1\x00"
+const mesh_DOMAIN_SESSION_ID: [u8; 21] = b"baku/mesh-session/v1\x00"
+const mesh_DOMAIN_FRAME: [u8; 19] = b"baku/mesh-frame/v1\x00"
+const mesh_DIR_HOME_TO_WORKER: u8 = 1u8
+const mesh_DIR_WORKER_TO_HOME: u8 = 2u8
+
+pub struct MeshPeer {
+    pub peer: Hash32,
+    pub run: Id16,
+    pub expires_ms: u64,
+}
+
+pub struct MeshLink {
+    pub run: Id16,
+    pub parent: Hash32,
+    pub children: Vec<Hash32>,
+    pub expires_ms: u64,
+    pub conn: u64,
+}
+
+pub struct MeshUpstream {
+    pub run: Id16,
+    pub parent: Hash32,
+    pub peer: Hash32,
+    pub epoch: u64,
+    pub expires_ms: u64,
+}
+
+pub struct MeshRelay {
+    pub local: Hash32,
+    pub home: Hash32,
+    pub peers: Vec<MeshPeer>,
+    pub revoked_runs: Vec<Id16>,
+    pub budget: Vec<(Hash32, Hash32, Hash32, u32)>,
+    priv links: Vec<MeshLink>,
+    priv relay_used: u64,
+}
+
+priv struct MeshHello {
+    pub version: u8,
+    pub hop_count: u8,
+    pub run: Id16,
+    pub grant_sig: [u8; 64],
+}
+
+priv struct MeshUnit {
+    pub ordinal: u32,
+    pub frame: i32,
+    pub recipe_index: u32,
+}
+
+priv enum MeshMsg {
+    Ping { nonce: u64 },
+    Pong { nonce: u64 },
+    FlushFrame {
+        run: Id16,
+        offer: Id16,
+        attempt: Id16,
+        ordinal: u32,
+        frame: i32,
+        profile: Hash32,
+        w: u32,
+        h: u32,
+        len: u64,
+        sha256: Hash32,
+        timing_ms: u64,
+        outbox_remaining: u32,
+    },
+    NeedChunks { attempt: Id16, ordinal: u32 },
+    Chunk { attempt: Id16, ordinal: u32, offset: u64, data: Vec<u8> },
+    Committed { attempt: Id16, ordinal: u32, sha256: Hash32 },
+    FlushDiscard { attempt: Id16, ordinal: u32, reason_code: u8 },
+    RequestWork { offer: Id16, outbox_frames: u32 },
+    Lease { run: Id16, offer: Id16, attempt: Id16, units: Vec<MeshUnit>, ttl_ms: u32 },
+    Started { attempt: Id16, profile: Hash32 },
+    Renew { attempt: Id16, ttl_ms: u32 },
+    Yield { attempt: Id16, reason_code: u8 },
+    Failed { attempt: Id16, reason_code: u8 },
+    Cancel { run: Id16, attempt: Option<Id16> },
+    Release { offer: Id16 },
+    UpgradeDirect,
+}
+
+priv fn mesh_hash_eq(a: Hash32, b: Hash32) -> bool {
+    hash32_eq(a, b)
+}
+
+priv fn mesh_take(bytes: [u8], off: u64, n: u64) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < n && i < 64u64 {
+        out[i] = bytes[off + i]
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn mesh_take16(bytes: [u8], off: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = bytes[off + i]
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn mesh_take32(bytes: [u8], off: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = bytes[off + i]
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn mesh_take64(bytes: [u8], off: u64) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 64u64 {
+        out[i] = bytes[off + i]
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn mesh_hello_encode(h: MeshHello) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(mesh_HELLO_LEN)
+    out.push_byte(h.version)
+    out.push_byte(h.hop_count)
+    out.push_bytes(h.run.raw)
+    out.push_bytes(h.grant_sig)
+    out
+}
+
+priv fn mesh_hello_decode(bytes: [u8]) -> MeshHello fails { FarmError } {
+    if bytes.len() != mesh_HELLO_LEN {
+        fail farm_err_at(.Protocol, "mesh hello must be ${mesh_HELLO_LEN} bytes, found ${bytes.len()}", "mesh hello", "Send [version][hop_count][run 16][grant_sig 64].")
+    }
+    let version = bytes[0]
+    let hop_count = bytes[1]
+    if version != mesh_VERSION {
+        fail farm_err_at(.Protocol, "unsupported mesh version ${version}; expected ${mesh_VERSION}", "mesh hello", "Use version 1.")
+    }
+    if hop_count != mesh_HOP_COUNT {
+        fail farm_err_at(.Protocol, "invalid mesh hop count ${hop_count}; only 1 hop is allowed", "mesh hello", "Relay peers must never forward to another relay peer.")
+    }
+    let run_bytes = mesh_take16(bytes, 2u64)
+    let grant_sig = mesh_take64(bytes, 18u64)
+    MeshHello {
+        version: version,
+        hop_count: hop_count,
+        run: Id16 { raw: run_bytes },
+        grant_sig: grant_sig,
+    }
+}
+
+pub fn mesh_new(home: Hash32, local: Hash32) -> MeshRelay {
+    MeshRelay {
+        local: local,
+        home: home,
+        peers: Vec.new<MeshPeer>(),
+        revoked_runs: Vec.new<Id16>(),
+        budget: Vec.new<(Hash32, Hash32, Hash32, u32)>(),
+        links: Vec.new<MeshLink>(),
+        relay_used: 0u64,
+    }
+}
+
+priv fn mesh_run_revoked(m: MeshRelay, run: Id16) -> bool {
+    for r in m.revoked_runs {
+        if id16_eq(r, run) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mesh_peer_live(m: MeshRelay, peer: Hash32, run: Id16, now_ms: u64) -> bool {
+    for p in m.peers {
+        if mesh_hash_eq(p.peer, peer) && id16_eq(p.run, run) && p.expires_ms > now_ms {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mesh_upsert_peer(mut m: MeshRelay, peer: Hash32, run: Id16, expires_ms: u64) {
+    let i: u64 = 0u64
+    while i < m.peers.len() {
+        if mesh_hash_eq(m.peers[i].peer, peer) && id16_eq(m.peers[i].run, run) {
+            m.peers[i].expires_ms = expires_ms
+            return
+        }
+        i = i + 1u64
+    }
+    m.peers.push(MeshPeer { peer: peer, run: run, expires_ms: expires_ms })
+}
+
+pub fn mesh_install(mut m: MeshRelay, run: Id16, parent: Hash32, children: Vec<Hash32>, expires_ms: u64, conn: u64) -> () needs { std.sys.Clock } fails { FarmError } {
+    if id16_is_zero(run) {
+        fail farm_err_at(.Invalid, "mesh link run id is zero", "mesh install", "Install the link for the active run id.")
+    }
+    if mesh_run_revoked(m, run) {
+        fail farm_err_at(.Revoked, "run has been revoked and cannot install a mesh link", "mesh install", "Request a fresh grant after revocation.")
+    }
+    if mesh_hash_eq(parent, m.local) {
+        fail farm_err_at(.Protocol, "mesh relay parent must not equal the local peer", "mesh install", "A relay never forwards to itself.")
+    }
+    let now_ns = std.sys.Clock.now()
+    let now_ms = now_ns / 1000000u64
+    if expires_ms <= now_ms {
+        fail farm_err_at(.Timeout, "mesh link expiry ${expires_ms} is not in the future (now ${now_ms})", "mesh install", "Install a grant with a future expiry.")
+    }
+    let clean = Vec.new<Hash32>()
+    for c in children {
+        if mesh_hash_eq(c, m.local) {
+            fail farm_err_at(.Protocol, "mesh relay child must not equal the local peer", "mesh install", "List remote source peers only.")
+        }
+        let dup = false
+        for existing in clean {
+            if mesh_hash_eq(existing, c) {
+                dup = true
+                break
+            }
+        }
+        if !dup {
+            clean.push(c.clone())
+        }
+    }
+    let replaced = false
+    let i: u64 = 0u64
+    while i < m.links.len() {
+        if id16_eq(m.links[i].run, run) {
+            m.links[i].parent = parent.clone()
+            m.links[i].children = clean.clone()
+            m.links[i].expires_ms = expires_ms
+            m.links[i].conn = conn
+            replaced = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !replaced {
+        m.links.push(MeshLink {
+            run: run,
+            parent: parent.clone(),
+            children: clean.clone(),
+            expires_ms: expires_ms,
+            conn: conn,
+        })
+    }
+    mesh_upsert_peer(mut m, parent, run, expires_ms)
+    for c in clean {
+        mesh_upsert_peer(mut m, c, run, expires_ms)
+    }
+}
+
+pub fn mesh_fence_for_run(m: MeshRelay, run: Id16, peer: Hash32, now_ms: u64) -> Option<MeshLink> {
+    if mesh_run_revoked(m, run) {
+        return .None
+    }
+    if !mesh_peer_live(m, peer, run, now_ms) {
+        return .None
+    }
+    for link in m.links {
+        if id16_eq(link.run, run) && link.expires_ms > now_ms {
+            if mesh_hash_eq(link.parent, peer) {
+                return .Some(link.clone())
+            }
+            for c in link.children {
+                if mesh_hash_eq(c, peer) {
+                    return .Some(link.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn mesh_upstream_header_encode(u: MeshUpstream) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(mesh_MESH_UPSTREAM_LEN)
+    out.push_bytes(b"BKMH1")
+    out.push_byte(mesh_VERSION)
+    out.push_byte(mesh_HOP_COUNT)
+    out.push_bytes(u.run.raw)
+    out.push_bytes(u.peer.raw)
+    out.push_bytes(u.parent.raw)
+    out.push_u64_be(u.epoch)
+    out.push_u64_be(u.expires_ms)
+    for _ in 0..16u64 {
+        out.push_byte(0u8)
+    }
+    out
+}
+
+pub fn mesh_upstream_header_decode(bytes: [u8]) -> MeshUpstream fails { FarmError } {
+    if bytes.len() != mesh_MESH_UPSTREAM_LEN {
+        fail farm_err_at(.Protocol, "mesh upstream header must be ${mesh_MESH_UPSTREAM_LEN} bytes, found ${bytes.len()}", "mesh upstream", "Send the fixed BKMH1 upstream header.")
+    }
+    if !bytes_starts_with(bytes, b"BKMH1") {
+        fail farm_err_at(.Protocol, "mesh upstream header tag is not BKMH1", "mesh upstream", "Prefix the upstream header with BKMH1.")
+    }
+    let version = bytes[5]
+    let hop_count = bytes[6]
+    if version != mesh_VERSION {
+        fail farm_err_at(.Protocol, "unsupported mesh version ${version}; expected ${mesh_VERSION}", "mesh upstream", "Use version 1.")
+    }
+    if hop_count != mesh_HOP_COUNT {
+        fail farm_err_at(.Protocol, "invalid mesh hop count ${hop_count}; only 1 hop is allowed", "mesh upstream", "Relay peers must never forward to another relay peer.")
+    }
+    let run_raw = mesh_take16(bytes, 7u64)
+    let peer_raw = mesh_take32(bytes, 23u64)
+    let parent_raw = mesh_take32(bytes, 55u64)
+    let epoch = std.bytes.load_u64_be(bytes, 87u64)
+    let expires_ms = std.bytes.load_u64_be(bytes, 95u64)
+    let i: u64 = 103u64
+    while i < 119u64 {
+        if bytes[i] != 0u8 {
+            fail farm_err_at(.Protocol, "mesh upstream reserved bytes are nonzero at offset ${i}", "mesh upstream", "Zero the reserved tail of the BKMH1 header.")
+        }
+        i = i + 1u64
+    }
+    if mesh_hash_eq(Hash32 { raw: parent_raw }, Hash32 { raw: peer_raw }) {
+        fail farm_err_at(.Protocol, "mesh upstream relay and source must be different peers", "mesh upstream", "A relay never forwards its own stream.")
+    }
+    MeshUpstream {
+        run: Id16 { raw: run_raw },
+        parent: Hash32 { raw: parent_raw },
+        peer: Hash32 { raw: peer_raw },
+        epoch: epoch,
+        expires_ms: expires_ms,
+    }
+}
+
+pub fn mesh_revoke_run(mut m: MeshRelay, run: Id16) -> () {
+    let found = mesh_run_revoked(m, run)
+    if !found {
+        if m.revoked_runs.len() >= 256u64 {
+            m.revoked_runs.drop_front(1u64)
+        }
+        m.revoked_runs.push(run)
+    }
+    let kept_peers = Vec.new<MeshPeer>()
+    for p in m.peers {
+        if !id16_eq(p.run, run) {
+            kept_peers.push(p.clone())
+        }
+    }
+    m.peers = kept_peers
+    let kept_links = Vec.new<MeshLink>()
+    for link in m.links {
+        if !id16_eq(link.run, run) {
+            kept_links.push(link.clone())
+        }
+    }
+    m.links = kept_links
+}
+
+pub fn mesh_reserve_relay(mut m: MeshRelay, sender: Hash32, recipient: Hash32, leaf: Hash32, len: u64) -> bool {
+    if mesh_hash_eq(sender, recipient) {
+        return false
+    }
+    if len == 0u64 {
+        return false
+    }
+    let has_sender = false
+    let has_recipient = false
+    for p in m.peers {
+        if mesh_hash_eq(p.peer, sender) {
+            has_sender = true
+        }
+        if mesh_hash_eq(p.peer, recipient) {
+            has_recipient = true
+        }
+    }
+    if !has_sender || !has_recipient {
+        return false
+    }
+    let next = m.relay_used.saturating_add(len)
+    if next > mesh_MAX_RELAY_BYTES {
+        return false
+    }
+    m.relay_used = next
+    let i: u64 = 0u64
+    while i < m.budget.len() {
+        let entry = m.budget[i]
+        if mesh_hash_eq(entry.0, sender) && mesh_hash_eq(entry.1, recipient) && mesh_hash_eq(entry.2, leaf) {
+            m.budget[i].3 = entry.3 | 1u32
+            return true
+        }
+        i = i + 1u64
+    }
+    m.budget.push((sender, recipient, leaf, 1u32))
+    true
+}
+
+pub fn mesh_tick(mut m: MeshRelay, now_ms: u64) -> () {
+    let kept_peers = Vec.new<MeshPeer>()
+    for p in m.peers {
+        if p.expires_ms > now_ms {
+            kept_peers.push(p.clone())
+        }
+    }
+    m.peers = kept_peers
+    let kept_links = Vec.new<MeshLink>()
+    for link in m.links {
+        if link.expires_ms > now_ms && !mesh_run_revoked(m, link.run) {
+            kept_links.push(link.clone())
+        }
+    }
+    m.links = kept_links
+}
+
+priv fn mesh_home_challenge_msg(run: Id16, source: Hash32, relay: Hash32, epoch: u64, worker_hello_nonce: [u8; 32], home_nonce: [u8; 32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(180u64)
+    out.push_bytes(mesh_DOMAIN_HOME_CHALLENGE)
+    out.push_bytes(run.raw)
+    out.push_bytes(source.raw)
+    out.push_bytes(relay.raw)
+    out.push_u64_be(epoch)
+    out.push_bytes(worker_hello_nonce)
+    out.push_bytes(home_nonce)
+    out
+}
+
+priv fn mesh_compute_session_id(run: Id16, home: Hash32, source: Hash32, relay: Hash32, epoch: u64, worker_hello_nonce: [u8; 32], home_nonce: [u8; 32], worker_nonce: [u8; 32]) -> Hash32 {
+    let buf = Vec.with_capacity<u8>(237u64)
+    buf.push_bytes(mesh_DOMAIN_SESSION_ID)
+    buf.push_bytes(run.raw)
+    buf.push_bytes(home.raw)
+    buf.push_bytes(source.raw)
+    buf.push_bytes(relay.raw)
+    buf.push_u64_be(epoch)
+    buf.push_bytes(worker_hello_nonce)
+    buf.push_bytes(home_nonce)
+    buf.push_bytes(worker_nonce)
+    Hash32 { raw: sha256_bytes(buf.view_of()) }
+}
+
+priv fn mesh_worker_auth_msg(session_id: Hash32, profile: Hash32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(89u64)
+    out.push_bytes(mesh_DOMAIN_WORKER_AUTH)
+    out.push_bytes(session_id.raw)
+    out.push_bytes(profile.raw)
+    out
+}
+
+priv fn mesh_frame_signing_input(session_id: Hash32, direction: u8, seq: u64, payload: [u8]) -> Vec<u8> {
+    let buf = Vec.with_capacity<u8>(mesh_FRAME_SIGN_LEN)
+    buf.push_bytes(mesh_DOMAIN_FRAME)
+    buf.push_bytes(session_id.raw)
+    buf.push_byte(direction)
+    buf.push_u64_be(seq)
+    let payload_hash = blake3_bytes(payload)
+    buf.push_bytes(payload_hash)
+    buf
+}
+
+priv fn mesh_frame_sign(input: [u8], seed: Hash32) -> [u8; 64] {
+    ed25519_sign(seed.raw, input)
+}
+
+priv fn mesh_frame_verify(session_id: Hash32, direction: u8, seq: u64, payload: [u8], pubkey: Hash32, sig: [u8; 64]) -> bool {
+    let input = mesh_frame_signing_input(session_id, direction, seq, payload)
+    ed25519_verify(pubkey.raw, input.view_of(), sig)
+}
+
+priv fn mesh_frame_encode(session_id: Hash32, direction: u8, seq: u64, payload: [u8], seed: Hash32) -> Vec<u8> fails { FarmError } {
+    if payload.len() < 1u64 || payload.len() > mesh_MAX_FRAME_BYTES {
+        fail farm_err_at(.Protocol, "mesh frame payload length ${payload.len()} is outside 1..=${mesh_MAX_FRAME_BYTES}", "mesh frame", "Keep each mesh frame within the frame limit.")
+    }
+    let input = mesh_frame_signing_input(session_id, direction, seq, payload)
+    let sig = mesh_frame_sign(input.view_of(), seed)
+    let out = Vec.with_capacity<u8>(mesh_FRAME_HDR_LEN + payload.len())
+    out.push_u32_be(payload.len().to_u32())
+    out.push_u64_be(seq)
+    out.push_bytes(sig)
+    out.push_bytes(payload)
+    out
+}
+
+priv fn mesh_frame_decode_header(bytes: [u8]) -> (u32, u64, [u8; 64]) fails { FarmError } {
+    if bytes.len() < mesh_FRAME_HDR_LEN {
+        fail farm_err_at(.Protocol, "mesh frame header is truncated: ${bytes.len()} bytes", "mesh frame", "Read the fixed 76-byte frame header first.")
+    }
+    let len = std.bytes.load_u32_be(bytes, 0u64)
+    let seq = std.bytes.load_u64_be(bytes, 4u64)
+    if len < 1u32 || len.to_u64() > mesh_MAX_FRAME_BYTES {
+        fail farm_err_at(.Protocol, "invalid mesh frame length ${len}; limit is ${mesh_MAX_FRAME_BYTES}", "mesh frame", "Reject frames outside 1..=1 MiB + 8 KiB.")
+    }
+    let sig = mesh_take64(bytes, 12u64)
+    (len, seq, sig)
+}
+
+priv fn mesh_msg_put_unit(mut w: BinWriter, u: MeshUnit) {
+    w.put_var_u32(u.ordinal)
+    w.put_var_i32(u.frame)
+    w.put_var_u32(u.recipe_index)
+}
+
+priv fn mesh_msg_encode_raw(msg: MeshMsg) -> Vec<u8> {
+    let w = BinWriter.new()
+    match msg {
+        .Ping { nonce } => {
+            w.put_var_u32(0u32)
+            w.put_var_u64(nonce)
+        },
+        .Pong { nonce } => {
+            w.put_var_u32(1u32)
+            w.put_var_u64(nonce)
+        },
+        .FlushFrame { run, offer, attempt, ordinal, frame, profile, w: fw, h: fh, len, sha256, timing_ms, outbox_remaining } => {
+            w.put_var_u32(2u32)
+            w.put_raw(run.raw)
+            w.put_raw(offer.raw)
+            w.put_raw(attempt.raw)
+            w.put_var_u32(ordinal)
+            w.put_var_i32(frame)
+            w.put_raw(profile.raw)
+            w.put_var_u32(fw)
+            w.put_var_u32(fh)
+            w.put_var_u64(len)
+            w.put_raw(sha256.raw)
+            w.put_var_u64(timing_ms)
+            w.put_var_u32(outbox_remaining)
+        },
+        .NeedChunks { attempt, ordinal } => {
+            w.put_var_u32(3u32)
+            w.put_raw(attempt.raw)
+            w.put_var_u32(ordinal)
+        },
+        .Chunk { attempt, ordinal, offset, data } => {
+            w.put_var_u32(4u32)
+            w.put_raw(attempt.raw)
+            w.put_var_u32(ordinal)
+            w.put_var_u64(offset)
+            w.put_pc_bytes(data)
+        },
+        .Committed { attempt, ordinal, sha256 } => {
+            w.put_var_u32(5u32)
+            w.put_raw(attempt.raw)
+            w.put_var_u32(ordinal)
+            w.put_raw(sha256.raw)
+        },
+        .FlushDiscard { attempt, ordinal, reason_code } => {
+            w.put_var_u32(6u32)
+            w.put_raw(attempt.raw)
+            w.put_var_u32(ordinal)
+            w.put_u8(reason_code)
+        },
+        .RequestWork { offer, outbox_frames } => {
+            w.put_var_u32(7u32)
+            w.put_raw(offer.raw)
+            w.put_var_u32(outbox_frames)
+        },
+        .Lease { run, offer, attempt, units, ttl_ms } => {
+            w.put_var_u32(8u32)
+            w.put_raw(run.raw)
+            w.put_raw(offer.raw)
+            w.put_raw(attempt.raw)
+            w.put_var_u64(units.len())
+            for u in units {
+                mesh_msg_put_unit(mut w, u.clone())
+            }
+            w.put_var_u32(ttl_ms)
+        },
+        .Started { attempt, profile } => {
+            w.put_var_u32(9u32)
+            w.put_raw(attempt.raw)
+            w.put_raw(profile.raw)
+        },
+        .Renew { attempt, ttl_ms } => {
+            w.put_var_u32(10u32)
+            w.put_raw(attempt.raw)
+            w.put_var_u32(ttl_ms)
+        },
+        .Yield { attempt, reason_code } => {
+            w.put_var_u32(11u32)
+            w.put_raw(attempt.raw)
+            w.put_u8(reason_code)
+        },
+        .Failed { attempt, reason_code } => {
+            w.put_var_u32(12u32)
+            w.put_raw(attempt.raw)
+            w.put_u8(reason_code)
+        },
+        .Cancel { run, attempt } => {
+            w.put_var_u32(13u32)
+            w.put_raw(run.raw)
+            match attempt {
+                .Some(a) => {
+                    w.put_u8(1u8)
+                    w.put_raw(a.raw)
+                },
+                .None => {
+                    w.put_u8(0u8)
+                },
+            }
+        },
+        .Release { offer } => {
+            w.put_var_u32(14u32)
+            w.put_raw(offer.raw)
+        },
+        .UpgradeDirect => {
+            w.put_var_u32(15u32)
+        },
+    }
+    BinWriter.into_vec(move w)
+}
+
+priv fn mesh_msg_decode_raw(bytes: [u8]) -> MeshMsg fails { CodecError } {
+    let c = BinCur.new()
+    let tag = c.get_var_u32(bytes)?
+    if tag == 0u32 {
+        let nonce = c.get_var_u64(bytes)?
+        c.finish(bytes)?
+        return .Ping { nonce: nonce }
+    }
+    if tag == 1u32 {
+        let nonce = c.get_var_u64(bytes)?
+        c.finish(bytes)?
+        return .Pong { nonce: nonce }
+    }
+    if tag == 2u32 {
+        let run = Id16 { raw: c.get_arr16(bytes)? }
+        let offer = Id16 { raw: c.get_arr16(bytes)? }
+        let attempt = Id16 { raw: c.get_arr16(bytes)? }
+        let ordinal = c.get_var_u32(bytes)?
+        let frame = c.get_var_i32(bytes)?
+        let profile = Hash32 { raw: c.get_arr32(bytes)? }
+        let fw = c.get_var_u32(bytes)?
+        let fh = c.get_var_u32(bytes)?
+        let len = c.get_var_u64(bytes)?
+        let sha256 = Hash32 { raw: c.get_arr32(bytes)? }
+        let timing_ms = c.get_var_u64(bytes)?
+        let outbox_remaining = c.get_var_u32(bytes)?
+        c.finish(bytes)?
+        return .FlushFrame {
+            run: run,
+            offer: offer,
+            attempt: attempt,
+            ordinal: ordinal,
+            frame: frame,
+            profile: profile,
+            w: fw,
+            h: fh,
+            len: len,
+            sha256: sha256,
+            timing_ms: timing_ms,
+            outbox_remaining: outbox_remaining,
+        }
+    }
+    if tag == 3u32 {
+        let attempt = Id16 { raw: c.get_arr16(bytes)? }
+        let ordinal = c.get_var_u32(bytes)?
+        c.finish(bytes)?
+        return .NeedChunks { attempt: attempt, ordinal: ordinal }
+    }
+    if tag == 4u32 {
+        let attempt = Id16 { raw: c.get_arr16(bytes)? }
+        let ordinal = c.get_var_u32(bytes)?
+        let offset = c.get_var_u64(bytes)?
+        let data = c.get_pc_bytes(bytes, mesh_MAX_FRAME_BYTES)?
+        c.finish(bytes)?
+        return .Chunk { attempt: attempt, ordinal: ordinal, offset: offset, data: data }
+    }
+    if tag == 5u32 {
+        let attempt = Id16 { raw: c.get_arr16(bytes)? }
+        let ordinal = c.get_var_u32(bytes)?
+        let sha256 = Hash32 { raw: c.get_arr32(bytes)? }
+        c.finish(bytes)?
+        return .Committed { attempt: attempt, ordinal: ordinal, sha256: sha256 }
+    }
+    if tag == 6u32 {
+        let attempt = Id16 { raw: c.get_arr16(bytes)? }
+        let ordinal = c.get_var_u32(bytes)?
+        let reason_code = c.get_u8(bytes)?
+        c.finish(bytes)?
+        return .FlushDiscard { attempt: attempt, ordinal: ordinal, reason_code: reason_code }
+    }
+    if tag == 7u32 {
+        let offer = Id16 { raw: c.get_arr16(bytes)? }
+        let outbox_frames = c.get_var_u32(bytes)?
+        c.finish(bytes)?
+        return .RequestWork { offer: offer, outbox_frames: outbox_frames }
+    }
+    if tag == 8u32 {
+        let run = Id16 { raw: c.get_arr16(bytes)? }
+        let offer = Id16 { raw: c.get_arr16(bytes)? }
+        let attempt = Id16 { raw: c.get_arr16(bytes)? }
+        let count = c.get_var_u64(bytes)?
+        if count > mesh_MAX_UNITS {
+            fail CodecError {
+                message: "mesh lease declares ${count} units; the maximum is ${mesh_MAX_UNITS}",
+            }
+        }
+        let units = Vec.with_capacity<MeshUnit>(count)
+        let i: u64 = 0u64
+        while i < count {
+            let u = MeshUnit {
+                ordinal: c.get_var_u32(bytes)?,
+                frame: c.get_var_i32(bytes)?,
+                recipe_index: c.get_var_u32(bytes)?,
+            }
+            units.push(u)
+            i = i + 1u64
+        }
+        let ttl_ms = c.get_var_u32(bytes)?
+        c.finish(bytes)?
+        return .Lease { run: run, offer: offer, attempt: attempt, units: units, ttl_ms: ttl_ms }
+    }
+    if tag == 9u32 {
+        let attempt = Id16 { raw: c.get_arr16(bytes)? }
+        let profile = Hash32 { raw: c.get_arr32(bytes)? }
+        c.finish(bytes)?
+        return .Started { attempt: attempt, profile: profile }
+    }
+    if tag == 10u32 {
+        let attempt = Id16 { raw: c.get_arr16(bytes)? }
+        let ttl_ms = c.get_var_u32(bytes)?
+        c.finish(bytes)?
+        return .Renew { attempt: attempt, ttl_ms: ttl_ms }
+    }
+    if tag == 11u32 {
+        let attempt = Id16 { raw: c.get_arr16(bytes)? }
+        let reason_code = c.get_u8(bytes)?
+        c.finish(bytes)?
+        return .Yield { attempt: attempt, reason_code: reason_code }
+    }
+    if tag == 12u32 {
+        let attempt = Id16 { raw: c.get_arr16(bytes)? }
+        let reason_code = c.get_u8(bytes)?
+        c.finish(bytes)?
+        return .Failed { attempt: attempt, reason_code: reason_code }
+    }
+    if tag == 13u32 {
+        let run = Id16 { raw: c.get_arr16(bytes)? }
+        let opt = c.get_u8(bytes)?
+        let attempt: Option<Id16> = if opt == 0u8 {
+            .None
+        } else if opt == 1u8 {
+            let a = Id16 { raw: c.get_arr16(bytes)? }
+            .Some(a)
+        } else {
+            fail CodecError {
+                message: "invalid cancel attempt option tag ${opt}; expected 0 or 1",
+            }
+        }
+        c.finish(bytes)?
+        return .Cancel { run: run, attempt: attempt }
+    }
+    if tag == 14u32 {
+        let offer = Id16 { raw: c.get_arr16(bytes)? }
+        c.finish(bytes)?
+        return .Release { offer: offer }
+    }
+    if tag == 15u32 {
+        c.finish(bytes)?
+        return .UpgradeDirect
+    }
+    fail CodecError {
+        message: "unknown mesh message tag ${tag}; expected 0..=15",
+    }
+}
+
+priv fn mesh_msg_encode(msg: MeshMsg) -> Vec<u8> {
+    mesh_msg_encode_raw(msg)
+}
+
+priv fn mesh_msg_decode(bytes: [u8]) -> MeshMsg fails { FarmError } {
+    let msg = try { mesh_msg_decode_raw(bytes)? } catch {
+        CodecError { message } => fail farm_err_at(.Protocol, message, "mesh message", "Send a canonical postcard-encoded MeshMsg with no trailing bytes."),
+    }
+    msg
+}
+
+priv fn mesh_msg_validate(msg: MeshMsg) -> () fails { FarmError } {
+    match msg {
+        .FlushFrame { w, h, len, .. } => {
+            if w == 0u32 || h == 0u32 || w > MAX_SIDE || h > MAX_SIDE || len < 1u64 || len > mesh_MAX_RESULT_BYTES {
+                fail farm_err_at(.Invalid, "invalid mesh flush frame metadata", "mesh message", "Send positive dimensions at most MAX_SIDE and a nonzero result length.")
+            }
+        },
+        .Chunk { data, .. } => {
+            if data.len() < 1u64 || data.len() > mesh_CHUNK_BYTES {
+                fail farm_err_at(.Invalid, "invalid mesh chunk size ${data.len()}; expected 1..=${mesh_CHUNK_BYTES}", "mesh message", "Slice PNG chunks at or below the 512 KiB mesh chunk limit.")
+            }
+        },
+        .Lease { units, ttl_ms, .. } => {
+            if units.len() < 1u64 || units.len() > mesh_MAX_UNITS || ttl_ms == 0u32 {
+                fail farm_err_at(.Invalid, "invalid mesh lease: units ${units.len()}, ttl ${ttl_ms}", "mesh message", "Send 1..=64 units and a positive lease ttl.")
+            }
+            let i: u64 = 1u64
+            while i < units.len() {
+                let prev = units[i - 1u64]
+                let cur = units[i]
+                if prev.ordinal == 4294967295u32 || cur.ordinal != prev.ordinal + 1u32 {
+                    fail farm_err_at(.Invalid, "non-contiguous mesh lease ordinals at index ${i}", "mesh message", "Lease units must carry consecutive ordinals.")
+                }
+                i = i + 1u64
+            }
+        },
+        .FlushDiscard { reason_code, .. } | .Yield { reason_code, .. } | .Failed { reason_code, .. } => {
+            match Reason.from_code(reason_code) {
+                .Some(_) => {},
+                .None => fail farm_err_at(.Invalid, "unknown mesh reason code ${reason_code}", "mesh message", "Send a reason code from the wire reason table."),
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn mesh_tp_read_some(stream: u64, mut buf: [u8], timeout_ms: i64) -> i32 needs { FarmTransport } fails { FarmError } {
+    let n = try {
+        FarmTransport.read(stream, mut buf, timeout_ms)?
+    } catch {
+        TransportError { kind, code, message } => {
+            if kind is .Timeout || kind is .Again {
+                return -1
+            }
+            if kind is .Closed || kind is .Reset {
+                return 0
+            }
+            fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message })
+        },
+    }
+    if n == 0u64 {
+        return 0
+    }
+    n.to_i32()
+}
+
+priv fn mesh_read_exact_soft(stream: u64, mut buf: [u8], timeout_ms: i64) -> i32 needs { FarmTransport } fails { FarmError } {
+    let done: u64 = 0u64
+    let total = buf.len()
+    while done < total {
+        let n = mesh_tp_read_some(stream, mut buf[done..total], timeout_ms)?
+        if n < 0i32 {
+            return -1
+        }
+        if n == 0i32 {
+            return 0
+        }
+        done = done + n.to_u64()
+        if done > total {
+            fail farm_err_at(.Protocol, "mesh read exceeded the requested buffer", "mesh stream", "Reset the stream and renegotiate framing.")
+        }
+    }
+    1
+}
+
+priv fn mesh_tp_write_all(stream: u64, buf: [u8], timeout_ms: i64) -> () needs { FarmTransport } fails { FarmError } {
+    let ok = try { tp_write_all(stream, buf, timeout_ms)?; true } catch {
+        TransportError { kind, code, message } => fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message }),
+    }
+    let _ = ok
+}
+
+priv fn mesh_tp_accept_stream(conn: u64, mode: u32, timeout_ms: i64) -> (u64, bool) needs { FarmTransport } fails { FarmError } {
+    let pair = try { FarmTransport.accept_stream(conn, mode, timeout_ms)? } catch {
+        TransportError { kind, code, message } => fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message }),
+    }
+    pair
+}
+
+priv fn mesh_tp_open_stream(conn: u64, mode: u32, priority: i32, timeout_ms: i64) -> u64 needs { FarmTransport } fails { FarmError } {
+    let stream = try { FarmTransport.open_stream(conn, mode, priority, timeout_ms)? } catch {
+        TransportError { kind, code, message } => fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message }),
+    }
+    stream
+}
+
+priv fn mesh_stream_reset_quiet(stream: u64) needs { FarmTransport } {
+    let a = try { tp_reset_send(stream, 1u32)?; true } catch {
+        TransportError { .. } => false,
+    }
+    let _ = a
+    let b = try { tp_stop_recv(stream, 1u32)?; true } catch {
+        TransportError { .. } => false,
+    }
+    let _ = b
+}
+
+priv fn mesh_stream_finish_quiet(stream: u64) needs { FarmTransport } {
+    let a = try { tp_finish_send(stream)?; true } catch {
+        TransportError { .. } => false,
+    }
+    let _ = a
+}
+
+priv fn mesh_frame_read(stream: u64, session_id: Hash32, direction: u8, seq: u64, pubkey: Hash32, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Option<Vec<u8>> needs { FarmTransport } fails { FarmError } {
+    let hdr = Vec.filled<u8>(mesh_FRAME_HDR_LEN, 0u8)
+    let hstatus = mesh_read_exact_soft(stream, mut hdr, mesh_IDLE_TIMEOUT_MS)?
+    if hstatus <= 0i32 {
+        if stop_is_set(stop) {
+            return .None
+        }
+        if hstatus < 0i32 {
+            fail farm_err_at(.Timeout, "mesh frame header timed out after 30 seconds", "mesh stream", "Reconnect if the relay peer is still alive.")
+        }
+        return .None
+    }
+    let parsed = mesh_frame_decode_header(hdr.view_of())?
+    let plen = parsed.0.to_u64()
+    let fseq = parsed.1
+    let sig = parsed.2
+    if fseq != seq {
+        fail farm_err_at(.Protocol, "mesh sequence mismatch: got ${fseq}, expected ${seq}", "mesh stream", "Drop and re-establish the mesh tunnel on sequence drift.")
+    }
+    let payload = Vec.filled<u8>(plen, 0u8)
+    let pstatus = mesh_read_exact_soft(stream, mut payload, mesh_IDLE_TIMEOUT_MS)?
+    if pstatus <= 0i32 {
+        if pstatus < 0i32 {
+            fail farm_err_at(.Timeout, "mesh frame payload timed out after 30 seconds", "mesh stream", "Reconnect if the relay peer is still alive.")
+        }
+        fail farm_err_at(.Closed, "mesh stream closed before the frame payload arrived", "mesh stream", "Reset the tunnel and retry.")
+    }
+    if !mesh_frame_verify(session_id, direction, fseq, payload.view_of(), pubkey, sig) {
+        fail farm_err_at(.Auth, "mesh frame signature verification failed", "mesh stream", "Drop the connection; a relay may have tampered with the frame.")
+    }
+    let msg = mesh_msg_decode(payload.view_of())?
+    mesh_msg_validate(msg)?
+    .Some(payload)
+}
+
+pub fn mesh_handle_upstream(mut m: MeshRelay, conn: u64, header: [u8], stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { std.sys.Clock, std.sys.Poll, FarmTransport } fails { FarmError } {
+    let up = mesh_upstream_header_decode(header)?
+    if mesh_run_revoked(m, up.run) {
+        fail farm_err_at(.Revoked, "mesh upstream run has been revoked", "mesh upstream", "Close the connection; the grant was cancelled.")
+    }
+    let now_ms = std.sys.Clock.now() / 1000000u64
+    if up.expires_ms <= now_ms {
+        fail farm_err_at(.Revoked, "mesh upstream grant has expired", "mesh upstream", "Request a fresh grant before opening a relay tunnel.")
+    }
+    let authorized = mesh_peer_live(m, up.peer, up.run, now_ms) && mesh_peer_live(m, up.parent, up.run, now_ms)
+    if !authorized {
+        fail farm_err_at(.Auth, "mesh upstream names a peer without a live grant for the run", "mesh upstream", "Issue the grant to both relay and source peers.")
+    }
+    let (stream, is_uni) = mesh_tp_accept_stream(conn, 0u32, mesh_HANDSHAKE_TIMEOUT_MS)?
+    if is_uni {
+        mesh_stream_reset_quiet(stream)
+        fail farm_err_at(.Protocol, "mesh upstream stream must be bidirectional", "mesh upstream", "Open a bidirectional stream on baku/mesh-upstream/1.")
+    }
+    let zero_nonce: [u8; 32] = [0u8; 32]
+    let session_id = mesh_compute_session_id(up.run, m.home, up.peer, up.parent, up.epoch, zero_nonce, zero_nonce, zero_nonce)
+    let seq: u64 = 1u64
+    let total: u64 = 0u64
+    loop {
+        if stop_is_set(stop) || mesh_run_revoked(m, up.run) {
+            mesh_stream_reset_quiet(stream)
+            return
+        }
+        let frame_opt = mesh_frame_read(stream, session_id, mesh_DIR_WORKER_TO_HOME, seq, up.peer, stop)?
+        if frame_opt is .None {
+            if stop_is_set(stop) || mesh_run_revoked(m, up.run) {
+                mesh_stream_reset_quiet(stream)
+            } else {
+                mesh_stream_finish_quiet(stream)
+            }
+            return
+        }
+        let payload = match frame_opt {
+            .Some(p) => p,
+            .None => {
+                mesh_stream_finish_quiet(stream)
+                return
+            },
+        }
+        total = total.saturating_add(mesh_FRAME_HDR_LEN + payload.len())
+        if total > mesh_MAX_SESSION_BYTES {
+            mesh_stream_reset_quiet(stream)
+            fail farm_err_at(.OverBudget, "mesh session exceeded ${mesh_MAX_SESSION_BYTES} bytes", "mesh upstream", "Start a fresh tunnel for more traffic.")
+        }
+        seq = seq.saturating_add(1u64)
+    }
+}
+
+priv fn mesh_pump_side(src: u64, dst: u64, mut buf: [u8], eof_out: bool, total: u64, last_ms: u64) -> (bool, u64, u64) needs { std.sys.Clock, FarmTransport } fails { FarmError } {
+    let n = mesh_tp_read_some(src, mut buf, mesh_POLL_MS)?
+    if n < 0i32 {
+        return (eof_out, total, last_ms)
+    }
+    if n == 0i32 {
+        mesh_stream_finish_quiet(dst)
+        return (true, total, last_ms)
+    }
+    let got = n.to_u64()
+    let next = total.saturating_add(got)
+    if next > mesh_HALF_SESSION_BYTES {
+        fail farm_err_at(.OverBudget, "mesh relay direction exceeded ${mesh_HALF_SESSION_BYTES} bytes", "mesh relay", "Reset the tunnel and start a fresh grant.")
+    }
+    mesh_tp_write_all(dst, buf[0..got], mesh_IDLE_TIMEOUT_MS)?
+    (eof_out, next, std.sys.Clock.now() / 1000000u64)
+}
+
+pub fn mesh_serve_stream(mut m: MeshRelay, stream: u64, conn: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { std.sys.Clock, std.sys.Poll, FarmTransport } fails { FarmError } {
+    let now_ms = std.sys.Clock.now() / 1000000u64
+    let any_live = false
+    for p in m.peers {
+        if p.expires_ms > now_ms {
+            any_live = true
+            break
+        }
+    }
+    if !any_live {
+        mesh_stream_reset_quiet(stream)
+        fail farm_err_at(.Auth, "mesh relay has no live authorized peer", "mesh relay", "Install a live Home-signed grant before forwarding streams.")
+    }
+    let home_stream = try { mesh_tp_open_stream(conn, 0u32, 0i32, mesh_HANDSHAKE_TIMEOUT_MS)? } catch {
+        FarmError { kind, message, where_at, fix } => {
+            mesh_stream_reset_quiet(stream)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        },
+    }
+    let buf_a = Vec.filled<u8>(mesh_PIPE_BUF, 0u8)
+    let buf_b = Vec.filled<u8>(mesh_PIPE_BUF, 0u8)
+    let peer_eof = false
+    let home_eof = false
+    let total_a: u64 = 0u64
+    let total_b: u64 = 0u64
+    let last_ms = std.sys.Clock.now() / 1000000u64
+    while !peer_eof || !home_eof {
+        if stop_is_set(stop) {
+            mesh_stream_reset_quiet(stream)
+            mesh_stream_reset_quiet(home_stream)
+            return
+        }
+        let now = std.sys.Clock.now() / 1000000u64
+        if now.saturating_sub(last_ms) > 30000u64 {
+            mesh_stream_reset_quiet(stream)
+            mesh_stream_reset_quiet(home_stream)
+            fail farm_err_at(.Timeout, "mesh relay fell idle for more than 30 seconds", "mesh relay", "Reset the tunnel and establish a fresh mesh session.")
+        }
+        if !peer_eof {
+            let r = try { mesh_pump_side(stream, home_stream, mut buf_a, peer_eof, total_a, last_ms)? } catch {
+                FarmError { kind, message, where_at, fix } => {
+                    mesh_stream_reset_quiet(stream)
+                    mesh_stream_reset_quiet(home_stream)
+                    fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                },
+            }
+            peer_eof = r.0
+            total_a = r.1
+            last_ms = r.2
+        }
+        if !home_eof {
+            let r2 = try { mesh_pump_side(home_stream, stream, mut buf_b, home_eof, total_b, last_ms)? } catch {
+                FarmError { kind, message, where_at, fix } => {
+                    mesh_stream_reset_quiet(stream)
+                    mesh_stream_reset_quiet(home_stream)
+                    fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                },
+            }
+            home_eof = r2.0
+            total_b = r2.1
+            last_ms = r2.2
+        }
+    }
+    mesh_stream_finish_quiet(stream)
+    mesh_stream_finish_quiet(home_stream)
+}

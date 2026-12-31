@@ -109,7 +109,7 @@ fi
 # Resolve the pinned Blood compiler before building so the pure-Blood host build
 # and the black-box tests share the exact same compiler.
 pinned_blood_ver="$(sed -n 's/^version = "\(.*\)"/\1/p' "$repo_root/tools/blood-toolchain.toml" 2>/dev/null | head -n 1)"
-pinned_blood_ver="${pinned_blood_ver:-0.0.26}"
+pinned_blood_ver="${pinned_blood_ver:-0.0.28}"
 if [[ -z "${BA_TEAR_BLOOD_BIN:-}" ]]; then
   if [[ -n "${BLOOD:-}" ]]; then
     export BA_TEAR_BLOOD_BIN="$BLOOD"

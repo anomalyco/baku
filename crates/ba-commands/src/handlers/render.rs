@@ -1412,7 +1412,7 @@ pub fn test_device_override_probe(
 }
 
 /// Test-only wrapper around `preflight_requested_device`.
-#[cfg(feature = "test-hooks")]
+#[cfg(all(feature = "test-hooks", feature = "farm"))]
 pub fn test_preflight_requested_device(device: &str) -> Result<String, CommandError> {
     preflight_requested_device(&json!({ "device": device }))
 }
@@ -9996,7 +9996,10 @@ fn render_sequence_inner(
                 device
             }
         }
-        None => device,
+        None => {
+            farm::clear_resume_sidecar(&out_dir);
+            device
+        }
     };
 
     #[cfg(feature = "farm")]

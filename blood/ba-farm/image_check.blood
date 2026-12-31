@@ -1,0 +1,1777 @@
+namespace ba_farm
+
+// Strict PNG and OpenEXR validation, canonical PNG re-encoding, EXR header
+// parsing, pixel comparison metrics and the RT_VERIFY_EXR bridge wrapper.
+
+pub enum ImgFormat {
+    Png,
+    OpenExr,
+    OpenExrMultilayer,
+    Unknown,
+}
+
+pub struct ImgStats {
+    pub width: u32,
+    pub height: u32,
+    pub mean_luma: f32,
+    pub min_luma: f32,
+    pub max_luma: f32,
+    pub std_luma: f32,
+    pub clipped_pct: f32,
+    pub is_blank: bool,
+}
+
+pub struct ImgVerdict {
+    pub ok: bool,
+    pub format: ImgFormat,
+    pub width: u32,
+    pub height: u32,
+    pub detail: str,
+}
+
+pub struct ImgExrInfo {
+    pub display_w: u32,
+    pub display_h: u32,
+    pub depth: u8,
+    pub alpha: bool,
+    pub has_named_layers: bool,
+    pub channel_count: u32,
+    pub layers: Vec<str>,
+    pub stats: ImgStats,
+    pub pixel_blake3: Hash32,
+}
+
+pub struct ImgMetrics {
+    pub mae_milli: u32,
+    pub max: u8,
+    pub p99_99: u8,
+    pub outliers_gt32: u32,
+}
+
+priv const img_MAE_MILLI_LIMIT: u32 = 2000u32
+priv const img_MAX_SAMPLE_LIMIT: u8 = 32u8
+priv const img_MAX_TEXT_ATTR: u64 = 65536u64
+priv const img_EXR_COORD_LIMIT: i64 = 1073741822i64
+
+priv struct ImgError {
+    message: str,
+}
+
+priv struct ImgPngDecoded {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+    srgb: Option<u8>,
+    pixels: Vec<u8>,
+}
+
+priv struct ImgExrLayer {
+    data_w: u32,
+    data_h: u32,
+    data_x: i64,
+    data_y: i64,
+    display_x: i64,
+    display_y: i64,
+    display_w: u32,
+    display_h: u32,
+    compression: u8,
+    bytes_per_pixel: u64,
+    channel_count: u32,
+    is_tiled: bool,
+    tile_w: u64,
+    tile_h: u64,
+    tile_level_mode: u8,
+    tile_rounding: u8,
+    chunk_count: u64,
+}
+
+priv struct ImgExrParsed {
+    display_w: u32,
+    display_h: u32,
+    layers: Vec<ImgExrLayer>,
+    total_chunks: u64,
+    chunks_start: u64,
+    has_named_layers: bool,
+    multipart: bool,
+}
+
+// ---------------------------------- byte helpers ----------------------------------
+
+priv fn img_read_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1u64].to_u32() << 16u32)
+        | (data[off + 2u64].to_u32() << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+priv fn img_read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn img_read_i32_le(data: [u8], off: u64) -> i32 {
+    img_read_u32_le(data, off).to_i32()
+}
+
+priv fn img_read_u64_le(data: [u8], off: u64) -> u64 {
+    img_read_u32_le(data, off).to_u64() | (img_read_u32_le(data, off + 4u64).to_u64() << 32u64)
+}
+
+priv fn img_read_u16_be(data: [u8], off: u64) -> u16 {
+    (data[off].to_u16() << 8u16) | data[off + 1u64].to_u16()
+}
+
+priv fn img_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn img_kind_eq(kind: [u8], a: u8, b: u8, c: u8, d: u8) -> bool {
+    kind.len() == 4u64 && kind[0u64] == a && kind[1u64] == b && kind[2u64] == c && kind[3u64] == d
+}
+
+priv fn img_contains_byte(data: [u8], needle: u8) -> bool {
+    let i: u64 = 0u64
+    while i < data.len() {
+        if data[i] == needle { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn img_is_alpha_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn img_chunk_crc(kind: [u8], body: [u8]) -> u32 {
+    let buf = Vec.with_capacity<u8>(kind.len() + body.len())
+    buf.push_bytes(kind)
+    buf.push_bytes(body)
+    crc32_ieee(buf.view_of())
+}
+
+priv fn img_push_chunk(mut out: Vec<u8>, kind: [u8], body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(kind)
+    out.push_bytes(body)
+    out.push_u32_be(img_chunk_crc(kind, body))
+}
+
+priv fn img_vec_copy(data: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(data.len())
+    out.push_bytes(data)
+    out
+}
+
+// ---------------------------------- PNG decode ----------------------------------
+
+pub fn img_png_validate(bytes: [u8], expected_w: u32, expected_h: u32) -> ImgVerdict {
+    try {
+        let dec = img_png_decode(bytes, expected_w, expected_h)?
+        ImgVerdict {
+            ok: true,
+            format: .Png,
+            width: dec.width,
+            height: dec.height,
+            detail: "valid PNG",
+        }
+    } catch {
+        ImgError { message } => ImgVerdict {
+            ok: false,
+            format: .Png,
+            width: 0u32,
+            height: 0u32,
+            detail: message,
+        },
+    }
+}
+
+priv fn img_png_decode(bytes: [u8], expected_w: u32, expected_h: u32)
+    -> ImgPngDecoded fails { ImgError }
+{
+    if bytes.len() < 20u64 {
+        fail ImgError { message: "PNG is truncated before its first chunk" }
+    }
+    if bytes[0u64] != 0x89u8 || bytes[1u64] != 80u8 || bytes[2u64] != 78u8 || bytes[3u64] != 71u8
+        || bytes[4u64] != 13u8 || bytes[5u64] != 10u8 || bytes[6u64] != 26u8 || bytes[7u64] != 10u8
+    {
+        fail ImgError { message: "PNG signature is invalid" }
+    }
+    let mut_width: u32 = 0u32
+    let mut_height: u32 = 0u32
+    let mut_depth: u8 = 0u8
+    let mut_color: u8 = 0u8
+    let mut_srgb: Option<u8> = .None
+    let seen_header = false
+    let seen_idat = false
+    let seen_iend = false
+    let icc = false
+    let idat = Vec.new<u8>()
+    let pos: u64 = 8u64
+    while pos < bytes.len() {
+        if bytes.len() - pos < 12u64 {
+            fail ImgError { message: "PNG chunk header or CRC is truncated" }
+        }
+        let clen = img_read_u32_be(bytes, pos)
+        let add = 12u64 + clen.to_u64()
+        if pos > std.u64.MAX - add {
+            fail ImgError { message: "PNG chunk length overflow" }
+        }
+        let end = pos + add
+        if end > bytes.len() {
+            fail ImgError { message: "PNG chunk is truncated" }
+        }
+        let kind = bytes[pos + 4u64..pos + 8u64]
+        if !img_is_alpha_byte(kind[0u64]) || !img_is_alpha_byte(kind[1u64])
+            || !img_is_alpha_byte(kind[2u64]) || !img_is_alpha_byte(kind[3u64])
+        {
+            fail ImgError { message: "PNG chunk type is invalid" }
+        }
+        let body_start = pos + 8u64
+        let body_end = body_start + clen.to_u64()
+        let body = bytes[body_start..body_end]
+        let stored = img_read_u32_be(bytes, body_end)
+        if img_chunk_crc(kind, body) != stored {
+            fail ImgError { message: "PNG chunk CRC mismatch" }
+        }
+        if img_kind_eq(kind, 73u8, 72u8, 68u8, 82u8) {
+            if seen_header {
+                fail ImgError { message: "PNG has more than one IHDR" }
+            }
+            if pos != 8u64 {
+                fail ImgError { message: "PNG IHDR is not the first chunk" }
+            }
+            if clen != 13u32 {
+                fail ImgError { message: "PNG IHDR has the wrong length" }
+            }
+            let w = img_read_u32_be(body, 0u64)
+            let h = img_read_u32_be(body, 4u64)
+            if w == 0u32 || h == 0u32 {
+                fail ImgError { message: "PNG dimensions are zero" }
+            }
+            if w > 2147483647u32 || h > 2147483647u32 || w > MAX_SIDE || h > MAX_SIDE {
+                fail ImgError { message: "invalid PNG dimensions" }
+            }
+            let depth = body[8u64]
+            let color = body[9u64]
+            if depth == 8u8 || depth == 16u8 {
+                if color != 2u8 && color != 6u8 {
+                    fail ImgError { message: "PNG colour type is unsupported" }
+                }
+            } else {
+                fail ImgError { message: "PNG bit depth is unsupported" }
+            }
+            if body[10u64] != 0u8 || body[11u64] != 0u8 || body[12u64] != 0u8 {
+                fail ImgError { message: "PNG compression, filter or interlace method is unsupported" }
+            }
+            mut_width = w
+            mut_height = h
+            mut_depth = depth
+            mut_color = color
+            mut_srgb = .None
+            seen_header = true
+        } else if img_kind_eq(kind, 73u8, 68u8, 65u8, 84u8) {
+            if !seen_header {
+                fail ImgError { message: "PNG IDAT precedes IHDR" }
+            }
+            if seen_iend {
+                fail ImgError { message: "PNG IDAT follows IEND" }
+            }
+            seen_idat = true
+            idat.push_bytes(body)
+        } else if img_kind_eq(kind, 73u8, 69u8, 78u8, 68u8) {
+            if clen != 0u32 {
+                fail ImgError { message: "PNG IEND has a body" }
+            }
+            if !seen_idat {
+                fail ImgError { message: "PNG has no image data" }
+            }
+            if seen_iend {
+                fail ImgError { message: "PNG has more than one IEND" }
+            }
+            if end != bytes.len() {
+                fail ImgError { message: "PNG has trailing bytes after IEND" }
+            }
+            seen_iend = true
+        } else {
+            if !seen_header {
+                fail ImgError { message: "PNG metadata precedes IHDR" }
+            }
+            if seen_idat {
+                fail ImgError { message: "PNG metadata follows image data" }
+            }
+            if seen_iend {
+                fail ImgError { message: "PNG metadata follows IEND" }
+            }
+            if kind[0u64] >= 65u8 && kind[0u64] <= 90u8 {
+                fail ImgError { message: "PNG contains an unknown critical chunk" }
+            }
+            if img_kind_eq(kind, 115u8, 82u8, 71u8, 66u8) {
+                if clen != 1u32 {
+                    fail ImgError { message: "PNG sRGB chunk has the wrong length" }
+                }
+                if mut_srgb is .Some(_) {
+                    fail ImgError { message: "PNG repeats its sRGB chunk" }
+                }
+                if body[0u64] > 3u8 {
+                    fail ImgError { message: "PNG sRGB intent is invalid" }
+                }
+                mut_srgb = .Some(body[0u64])
+            } else if img_kind_eq(kind, 99u8, 73u8, 67u8, 80u8) {
+                if clen != 4u32 || body[0u64] != 1u8 || body[1u64] != 13u8
+                    || body[2u64] != 0u8 || body[3u64] != 1u8
+                {
+                    fail ImgError { message: "unsupported PNG colour space" }
+                }
+            } else if img_kind_eq(kind, 105u8, 67u8, 67u8, 80u8) {
+                let ok_icc = !icc && clen <= 65536u32 && body.len() >= 18u64
+                    && img_bytes_eq(body[0u64..18u64], b"Embedded Profile\x00\x00")
+                if !ok_icc {
+                    fail ImgError { message: "unexpected ICC profile" }
+                }
+                icc = true
+            } else if img_kind_eq(kind, 103u8, 65u8, 77u8, 65u8) {
+                if clen != 4u32 || body[0u64] != 0u8 || body[1u64] != 0u8
+                    || body[2u64] != 0xb1u8 || body[3u64] != 0x8fu8
+                {
+                    fail ImgError { message: "unsupported PNG gamma" }
+                }
+            } else if img_kind_eq(kind, 99u8, 72u8, 82u8, 77u8) {
+                if clen != 32u32 {
+                    fail ImgError { message: "invalid chromaticity chunk" }
+                }
+            } else if img_kind_eq(kind, 101u8, 88u8, 73u8, 102u8) {
+                if clen < 8u32 || clen > 65536u32 {
+                    fail ImgError { message: "invalid Exif size" }
+                }
+            } else if img_kind_eq(kind, 111u8, 70u8, 70u8, 115u8)
+                || img_kind_eq(kind, 112u8, 72u8, 89u8, 115u8)
+            {
+                if clen != 9u32 {
+                    fail ImgError { message: "invalid PNG geometry metadata" }
+                }
+            } else if img_kind_eq(kind, 116u8, 73u8, 77u8, 69u8) {
+                if clen != 7u32 {
+                    fail ImgError { message: "PNG tIME chunk has the wrong length" }
+                }
+            } else if img_kind_eq(kind, 116u8, 69u8, 88u8, 116u8) {
+                if clen < 1u32 {
+                    fail ImgError { message: "PNG tEXt chunk is empty" }
+                }
+            } else {
+                let name = std.text.from_utf8_lossy(kind)
+                fail ImgError { message: "PNG contains unsupported chunk ${name}" }
+            }
+        }
+        pos = end
+    }
+    if !seen_iend {
+        fail ImgError { message: "PNG is missing IEND" }
+    }
+    if !seen_header {
+        fail ImgError { message: "PNG is missing IHDR" }
+    }
+    if icc && mut_srgb is .None {
+        fail ImgError { message: "unsupported non-sRGB profile" }
+    }
+    if mut_width != expected_w || mut_height != expected_h {
+        fail ImgError { message: "PNG dimensions ${mut_width}x${mut_height} do not match the expected ${expected_w}x${expected_h}" }
+    }
+    let channels: u64 = if mut_color == 2u8 { 3u64 } else { 4u64 }
+    let bps: u64 = if mut_depth == 16u8 { 2u64 } else { 1u64 }
+    let bpp = channels * bps
+    let pixels = img_png_inflate_unfilter(idat.view_of(), mut_width, mut_height, bpp)?
+    ImgPngDecoded {
+        width: mut_width,
+        height: mut_height,
+        bit_depth: mut_depth,
+        color_type: mut_color,
+        srgb: mut_srgb,
+        pixels: pixels,
+    }
+}
+
+priv fn img_paeth(a: u32, b: u32, c: u32) -> u32 {
+    let p = a.to_i64() + b.to_i64() - c.to_i64()
+    let pa = img_abs64(p - a.to_i64())
+    let pb = img_abs64(p - b.to_i64())
+    let pc = img_abs64(p - c.to_i64())
+    if pa <= pb && pa <= pc { return a }
+    if pb <= pc { return b }
+    c
+}
+
+priv fn img_abs64(v: i64) -> i64 {
+    if v < 0i64 { -v } else { v }
+}
+
+priv fn img_png_inflate_unfilter(idat: [u8], width: u32, height: u32, bpp: u64)
+    -> Vec<u8> fails { ImgError }
+{
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let row_len = w64 * bpp
+    let scan_row = 1u64 + row_len
+    let scan_size = h64 * scan_row
+    let opts = std.compress.deflate.Options.default()
+    opts.max_out = scan_size
+    opts.size_hint = scan_size
+    let raw = Vec.new<u8>()
+    let inflated = try {
+        std.compress.deflate.inflate_zlib_consumed_into(idat, opts, mut raw)?
+    } catch {
+        _ => fail ImgError { message: "decoding PNG pixels: invalid or corrupt zlib stream" }
+    }
+    if inflated.written != scan_size {
+        fail ImgError { message: "decoding PNG pixels: inflated scanline size is unexpected" }
+    }
+    if inflated.consumed != idat.len() {
+        fail ImgError { message: "decoding PNG pixels: trailing bytes in zlib stream" }
+    }
+    if raw.len() != scan_size {
+        fail ImgError { message: "decoding PNG pixels: inflated buffer size is unexpected" }
+    }
+    let pixels = Vec.with_capacity<u8>(w64 * h64 * bpp)
+    let h: u64 = 0u64
+    while h < h64 {
+        let src_base = h * scan_row
+        let filter = raw[src_base]
+        if filter > 4u8 {
+            fail ImgError { message: "decoding PNG pixels: unsupported row filter ${filter}" }
+        }
+        let row_base = h * row_len
+        let x: u64 = 0u64
+        while x < row_len {
+            let raw_b = raw[src_base + 1u64 + x]
+            let left: u32 = if x >= bpp { pixels[row_base + x - bpp].to_u32() } else { 0u32 }
+            let up: u32 = if h > 0u64 { pixels[row_base - row_len + x].to_u32() } else { 0u32 }
+            let upleft: u32 = if h > 0u64 && x >= bpp { pixels[row_base - row_len + x - bpp].to_u32() } else { 0u32 }
+            let pred: u32 = if filter == 0u8 {
+                0u32
+            } else if filter == 1u8 {
+                left
+            } else if filter == 2u8 {
+                up
+            } else if filter == 3u8 {
+                (left + up) / 2u32
+            } else {
+                img_paeth(left, up, upleft)
+            }
+            let val = (raw_b.to_u32() + pred) & 255u32
+            pixels.push(val.to_u8())
+            x = x + 1u64
+        }
+        h = h + 1u64
+    }
+    if pixels.len() != w64 * h64 * bpp {
+        fail ImgError { message: "decoding PNG pixels: decoded pixel count is unexpected" }
+    }
+    pixels
+}
+
+// ---------------------------------- PNG canonical encode ----------------------------------
+
+pub fn img_png_canonical(bytes: [u8], expected_w: u32, expected_h: u32)
+    -> Vec<u8> fails { FarmError }
+{
+    let dec = try {
+        img_png_decode(bytes, expected_w, expected_h)?
+    } catch {
+        ImgError { message } => fail farm_err(.Corrupt, message)
+    }
+    let encoded = try {
+        img_png_encode_canonical(dec)?
+    } catch {
+        ImgError { message } => fail farm_err(.Corrupt, message)
+    }
+    try {
+        let _check = img_png_decode(encoded.view_of(), expected_w, expected_h)?
+        encoded
+    } catch {
+        ImgError { message } => fail farm_err_at(.Corrupt, "canonical PNG failed its own validation: ${message}", "canonical PNG encode", "fix the PNG encoder")
+    }
+}
+
+pub fn img_canonical(bytes: [u8], expected_w: u32, expected_h: u32)
+    -> Vec<u8> needs { ba_bridge.Bridge } fails { FarmError }
+{
+    if img_exr_is_magic(bytes) {
+        let v = img_validate_exr(bytes, expected_w, expected_h, false)
+        if !v.ok {
+            fail farm_err(.Corrupt, v.detail)
+        }
+        return img_vec_copy(bytes)
+    }
+    img_png_canonical(bytes, expected_w, expected_h)?
+}
+
+priv fn img_filter_byte(f: u8, raw_b: u8, left: u8, up: u8, upleft: u8) -> u8 {
+    let pred: u32 = if f == 0u8 {
+        0u32
+    } else if f == 1u8 {
+        left.to_u32()
+    } else if f == 2u8 {
+        up.to_u32()
+    } else if f == 3u8 {
+        (left.to_u32() + up.to_u32()) / 2u32
+    } else {
+        img_paeth(left.to_u32(), up.to_u32(), upleft.to_u32())
+    }
+    ((raw_b.to_u32() + 256u32 - pred) & 255u32).to_u8()
+}
+
+priv fn img_png_encode_canonical(dec: ImgPngDecoded) -> Vec<u8> fails { ImgError } {
+    let channels: u64 = if dec.color_type == 2u8 { 3u64 } else { 4u64 }
+    let bps: u64 = if dec.bit_depth == 16u8 { 2u64 } else { 1u64 }
+    let bpp = channels * bps
+    let w64 = dec.width.to_u64()
+    let h64 = dec.height.to_u64()
+    let row_len = w64 * bpp
+    if dec.pixels.len() != w64 * h64 * bpp {
+        fail ImgError { message: "PNG pixel buffer size is unexpected" }
+    }
+    let filtered = Vec.with_capacity<u8>(h64 * (1u64 + row_len))
+    let h: u64 = 0u64
+    while h < h64 {
+        let row_base = h * row_len
+        let mut_best: u8 = 0u8
+        let mut_best_score: u64 = 0u64
+        let first = true
+        let f: u8 = 0u8
+        while f < 5u8 {
+            let score: u64 = 0u64
+            let x: u64 = 0u64
+            while x < row_len {
+                let raw_b = dec.pixels[row_base + x]
+                let left: u8 = if x >= bpp { dec.pixels[row_base + x - bpp] } else { 0u8 }
+                let up: u8 = if h > 0u64 { dec.pixels[row_base - row_len + x] } else { 0u8 }
+                let upleft: u8 = if h > 0u64 && x >= bpp { dec.pixels[row_base - row_len + x - bpp] } else { 0u8 }
+                let out_b = img_filter_byte(f, raw_b, left, up, upleft)
+                let signed = out_b.to_i32()
+                let mag = if signed < 128i32 { signed } else { 256i32 - signed }
+                score = score + mag.to_u64()
+                x = x + 1u64
+            }
+            if first || score < mut_best_score {
+                mut_best = f
+                mut_best_score = score
+                first = false
+            }
+            f = f + 1u8
+        }
+        filtered.push(mut_best)
+        let y: u64 = 0u64
+        while y < row_len {
+            let raw_b = dec.pixels[row_base + y]
+            let left: u8 = if y >= bpp { dec.pixels[row_base + y - bpp] } else { 0u8 }
+            let up: u8 = if h > 0u64 { dec.pixels[row_base - row_len + y] } else { 0u8 }
+            let upleft: u8 = if h > 0u64 && y >= bpp { dec.pixels[row_base - row_len + y - bpp] } else { 0u8 }
+            filtered.push(img_filter_byte(mut_best, raw_b, left, up, upleft))
+            y = y + 1u64
+        }
+        h = h + 1u64
+    }
+    let zdata = std.compress.deflate.deflate_zlib_level(filtered.view_of(), 1u8)
+    let out = Vec.new<u8>()
+    out.push_byte(0x89u8)
+    out.push_byte(80u8)
+    out.push_byte(78u8)
+    out.push_byte(71u8)
+    out.push_byte(13u8)
+    out.push_byte(10u8)
+    out.push_byte(26u8)
+    out.push_byte(10u8)
+    let ihdr = Vec.with_capacity<u8>(13u64)
+    ihdr.push_u32_be(dec.width)
+    ihdr.push_u32_be(dec.height)
+    ihdr.push_byte(dec.bit_depth)
+    ihdr.push_byte(dec.color_type)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    img_push_chunk(mut out, b"IHDR", ihdr.view_of())
+    if dec.srgb is .Some(intent) {
+        let sbody = Vec.with_capacity<u8>(1u64)
+        sbody.push_byte(intent)
+        img_push_chunk(mut out, b"sRGB", sbody.view_of())
+    }
+    img_push_chunk(mut out, b"IDAT", zdata.view_of())
+    let empty = Vec.new<u8>()
+    img_push_chunk(mut out, b"IEND", empty.view_of())
+    out
+}
+
+// ---------------------------------- PNG metrics ----------------------------------
+
+pub fn img_metrics_acceptable(m: ImgMetrics) -> bool {
+    m.mae_milli <= img_MAE_MILLI_LIMIT && m.p99_99 <= img_MAX_SAMPLE_LIMIT
+}
+
+pub fn img_metrics_passes(m: ImgMetrics, policy: Calibration) -> bool {
+    match policy {
+        .Default => img_metrics_acceptable(m),
+        .Strict => m.mae_milli <= img_MAE_MILLI_LIMIT && m.max <= img_MAX_SAMPLE_LIMIT,
+        .Off => true,
+    }
+}
+
+pub fn img_png_compare(reference: [u8], candidate: [u8], expected_w: u32,
+    expected_h: u32) -> ImgMetrics fails { FarmError }
+{
+    let r = try {
+        img_png_decode(reference, expected_w, expected_h)?
+    } catch {
+        ImgError { message } => fail farm_err(.Corrupt, "decoding the reference PNG: ${message}")
+    }
+    let c = try {
+        img_png_decode(candidate, expected_w, expected_h)?
+    } catch {
+        ImgError { message } => fail farm_err(.Corrupt, "decoding the candidate PNG: ${message}")
+    }
+    if r.width != c.width || r.height != c.height {
+        fail farm_err(.Invalid, "reference and candidate dimensions differ")
+    }
+    if r.bit_depth != c.bit_depth || r.color_type != c.color_type {
+        fail farm_err(.Invalid, "reference and candidate PNG formats differ; channel layout and bit depth are not interchangeable")
+    }
+    if r.pixels.len() == 0u64 || r.pixels.len() != c.pixels.len() {
+        fail farm_err(.Invalid, "reference and candidate sample counts differ")
+    }
+    let bps: u64 = if r.bit_depth == 16u8 { 2u64 } else { 1u64 }
+    let scale: u64 = if r.bit_depth == 16u8 { 257u64 } else { 1u64 }
+    let samples = r.pixels.len() / bps
+    let hist: [u64; 256] = [0u64; 256]
+    let total: u64 = 0u64
+    if r.bit_depth == 8u8 {
+        let i: u64 = 0u64
+        while i < r.pixels.len() {
+            let a = r.pixels[i].to_u64()
+            let b = c.pixels[i].to_u64()
+            let diff = if a > b { a - b } else { b - a }
+            total = total + diff
+            let bin = if scale == 1u64 { diff } else { (diff + scale - 1u64) / scale }
+            hist[bin] = hist[bin] + 1u64
+            i = i + 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < r.pixels.len() {
+            let a = img_read_u16_be(r.pixels.view_of(), i).to_u64()
+            let b = img_read_u16_be(c.pixels.view_of(), i).to_u64()
+            let diff = if a > b { a - b } else { b - a }
+            total = total + diff
+            let bin = (diff + scale - 1u64) / scale
+            hist[bin] = hist[bin] + 1u64
+            i = i + 2u64
+        }
+    }
+    let max_val: i64 = 255i64
+    let max_idx: i64 = 255i64
+    while max_idx >= 0i64 {
+        if hist[max_idx.to_u64()] != 0u64 {
+            max_val = max_idx
+            break
+        }
+        max_idx = max_idx - 1i64
+    }
+    if max_val < 0i64 {
+        fail farm_err(.Invalid, "empty image")
+    }
+    let max_u32 = max_val.to_u32()
+    let p99 = img_percentile(hist, max_u32, samples)
+    let outliers_u64: u64 = 0u64
+    let oi: u64 = 33u64
+    while oi < 256u64 {
+        outliers_u64 = outliers_u64 + hist[oi]
+        oi = oi + 1u64
+    }
+    if outliers_u64 > std.u32.MAX.to_u64() {
+        fail farm_err(.OverBudget, "outlier count overflow")
+    }
+    let denom = samples * scale
+    let mae_num = total * 1000u64
+    let mae = (mae_num + denom - 1u64) / denom
+    ImgMetrics {
+        mae_milli: mae.to_u32(),
+        max: max_u32.to_u8(),
+        p99_99: p99.to_u8(),
+        outliers_gt32: outliers_u64.to_u32(),
+    }
+}
+
+priv fn img_percentile(hist: [u64; 256], max: u32, samples: u64) -> u32 {
+    let tail = samples / 10000u64
+    let value = max
+    while value > 0u32 && hist[value.to_u64()] <= tail {
+        tail = tail - hist[value.to_u64()]
+        value = value - 1u32
+    }
+    value
+}
+
+pub fn img_compare(reference: [u8], candidate: [u8], expected_w: u32,
+    expected_h: u32) -> ImgMetrics needs { ba_bridge.Bridge } fails { FarmError }
+{
+    let r_exr = img_exr_is_magic(reference)
+    let c_exr = img_exr_is_magic(candidate)
+    if r_exr != c_exr {
+        fail farm_err(.Invalid, "reference and candidate image formats differ (EXR vs PNG)")
+    }
+    if r_exr {
+        let r = img_exr_full(reference, expected_w, expected_h)?
+        let c = img_exr_full(candidate, expected_w, expected_h)?
+        if hash32_eq(r.pixel_blake3, c.pixel_blake3) {
+            return ImgMetrics {
+                mae_milli: 0u32,
+                max: 0u8,
+                p99_99: 0u8,
+                outliers_gt32: 0u32,
+            }
+        }
+        fail farm_err(.Invalid, "reference and candidate EXR sample streams differ; EXR calibration comparison requires decoded sample access")
+    }
+    img_png_compare(reference, candidate, expected_w, expected_h)?
+}
+
+// ---------------------------------- OpenEXR header parser ----------------------------------
+
+pub fn img_exr_header_validate(bytes: [u8], expected_w: u32, expected_h: u32,
+    multilayer: bool) -> ImgVerdict
+{
+    try {
+        let parsed = img_exr_parse(bytes, expected_w, expected_h, multilayer)?
+        ImgVerdict {
+            ok: true,
+            format: if multilayer { .OpenExrMultilayer } else { .OpenExr },
+            width: parsed.display_w,
+            height: parsed.display_h,
+            detail: "valid OpenEXR",
+        }
+    } catch {
+        ImgError { message } => ImgVerdict {
+            ok: false,
+            format: if multilayer { .OpenExrMultilayer } else { .OpenExr },
+            width: 0u32,
+            height: 0u32,
+            detail: message,
+        },
+    }
+}
+
+pub fn img_exr_codec_needs_bridge(codec: u8) -> bool {
+    codec > 3u8
+}
+
+priv fn img_exr_is_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 4u64 && bytes[0u64] == 0x76u8 && bytes[1u64] == 0x2fu8
+        && bytes[2u64] == 0x31u8 && bytes[3u64] == 0x01u8
+}
+
+priv fn img_exr_read_cstr(data: [u8], start: u64, max_len: u64)
+    -> (Vec<u8>, u64) fails { ImgError }
+{
+    if start >= data.len() {
+        fail ImgError { message: "malformed EXR header: unterminated string" }
+    }
+    let out = Vec.new<u8>()
+    let i = start
+    while i < data.len() {
+        let b = data[i]
+        if b == 0u8 {
+            return (out, i + 1u64)
+        }
+        out.push_byte(b)
+        if out.len() > max_len {
+            fail ImgError { message: "malformed EXR header: text too long" }
+        }
+        i = i + 1u64
+    }
+    fail ImgError { message: "malformed EXR header: unterminated string" }
+}
+
+priv fn img_exr_read_box(data: [u8], start: u64, end: u64, what: str)
+    -> (i64, i64, u32, u32) fails { ImgError }
+{
+    if end - start != 16u64 {
+        fail ImgError { message: "malformed EXR header: ${what} has the wrong length" }
+    }
+    let x0 = img_read_i32_le(data, start).to_i64()
+    let y0 = img_read_i32_le(data, start + 4u64).to_i64()
+    let x1 = img_read_i32_le(data, start + 8u64).to_i64()
+    let y1 = img_read_i32_le(data, start + 12u64).to_i64()
+    let xmin = if x0 < x1 { x0 } else { x1 }
+    let xmax = if x0 < x1 { x1 } else { x0 }
+    let ymin = if y0 < y1 { y0 } else { y1 }
+    let ymax = if y0 < y1 { y1 } else { y0 }
+    if xmax >= img_EXR_COORD_LIMIT || ymax >= img_EXR_COORD_LIMIT
+        || xmin <= -img_EXR_COORD_LIMIT || ymin <= -img_EXR_COORD_LIMIT
+    {
+        fail ImgError { message: "malformed EXR header: window size exceeding integer maximum" }
+    }
+    let w = (xmax - xmin + 1i64).to_u64()
+    let h = (ymax - ymin + 1i64).to_u64()
+    if w > std.u32.MAX.to_u64() || h > std.u32.MAX.to_u64() {
+        fail ImgError { message: "malformed EXR header: ${what} dimension overflow" }
+    }
+    (xmin, ymin, w.to_u32(), h.to_u32())
+}
+
+priv fn img_exr_parse(data: [u8], expected_w: u32, expected_h: u32, multilayer: bool)
+    -> ImgExrParsed fails { ImgError }
+{
+    if !(data.len() >= 8u64 && img_exr_is_magic(data) && data[4u64] == 2u8) {
+        fail ImgError { message: "invalid EXR header magic or version" }
+    }
+    let vf = img_read_u32_le(data, 4u64)
+    // Only version 2 (low byte 2) plus tile (bit 9), long names (bit 10) and
+    // multipart (bit 12) flags are accepted; bit 11 is deep data and every
+    // other bit is reserved.
+    let flags_ok = (vf & 0xffffe1ffu32) == 2u32
+    let deep_flag = (vf & 0x800u32) != 0u32
+    if deep_flag {
+        fail ImgError { message: "deep EXR layer 0 is not supported" }
+    }
+    if !flags_ok {
+        fail ImgError { message: "malformed EXR header: too new file feature flags" }
+    }
+    let long_names = (vf & 0x400u32) != 0u32
+    let single_tile = (vf & 0x200u32) != 0u32
+    let multipart = (vf & 0x1000u32) != 0u32
+    let max_name: u64 = if long_names { 256u64 } else { 32u64 }
+    let has_expected = !(expected_w == 0u32 && expected_h == 0u32)
+    let layers = Vec.new<ImgExrLayer>()
+    let has_named = false
+    let pos: u64 = 8u64
+    let first_display_x: i64 = 0i64
+    let first_display_y: i64 = 0i64
+    let first_display_w: u32 = 0u32
+    let first_display_h: u32 = 0u32
+    let first_valid = false
+    let parsing = true
+    let parsed_headers: u64 = 0u64
+    if multipart && pos < data.len() && data[pos] == 0u8 {
+        fail ImgError { message: "EXR contains no headers" }
+    }
+    while parsing {
+        let idx = parsed_headers
+        let seen_channels = false
+        let seen_compression = false
+        let seen_data_window = false
+        let seen_display_window = false
+        let seen_line_order = false
+        let seen_aspect = false
+        let seen_center = false
+        let seen_width = false
+        let seen_tiles = false
+        let seen_block = false
+        let block_tile = false
+        let compression: u8 = 0u8
+        let bytes_per_pixel: u64 = 0u64
+        let channel_count: u32 = 0u32
+        let channel_dotted = false
+        let data_x: i64 = 0i64
+        let data_y: i64 = 0i64
+        let data_w: u32 = 0u32
+        let data_h: u32 = 0u32
+        let display_x: i64 = 0i64
+        let display_y: i64 = 0i64
+        let display_w: u32 = 0u32
+        let display_h: u32 = 0u32
+        let tile_w: u64 = 0u64
+        let tile_h: u64 = 0u64
+        let tile_level: u8 = 0u8
+        let tile_round: u8 = 0u8
+        let layer_named = false
+        let declared_chunks: Option<u64> = .None
+        let header_done = false
+        while !header_done {
+            if pos >= data.len() {
+                fail ImgError { message: "malformed EXR header: truncated header" }
+            }
+            if data[pos] == 0u8 {
+                pos = pos + 1u64
+                break
+            }
+            let name_pair = img_exr_read_cstr(data, pos, max_name)?
+            let name = name_pair.0
+            pos = name_pair.1
+            let type_pair = img_exr_read_cstr(data, pos, max_name)?
+            let typ = type_pair.0
+            pos = type_pair.1
+            if pos + 4u64 > data.len() {
+                fail ImgError { message: "malformed EXR header: truncated attribute size" }
+            }
+            let size_i = img_read_i32_le(data, pos)
+            if size_i < 0i32 {
+                fail ImgError { message: "malformed EXR header: negative attribute size" }
+            }
+            let size = size_i.to_u32().to_u64()
+            let val_start = pos + 4u64
+            if val_start + size > data.len() {
+                fail ImgError { message: "malformed EXR header: attribute value is truncated" }
+            }
+            let val_end = val_start + size
+            if img_bytes_eq(name.view_of(), b"channels") && img_bytes_eq(typ.view_of(), b"chlist") {
+                // parse channel list
+                let cp = val_start
+                let ccount: u32 = 0u32
+                let cbytes: u64 = 0u64
+                let cdotted = false
+                let ch_done = false
+                while !ch_done {
+                    if cp >= val_end {
+                        fail ImgError { message: "malformed EXR header: channel list is truncated" }
+                    }
+                    if data[cp] == 0u8 {
+                        cp = cp + 1u64
+                        break
+                    }
+                    let ch_pair = img_exr_read_cstr(data, cp, 256u64)?
+                    let ch_name = ch_pair.0
+                    cp = ch_pair.1
+                    if cp + 16u64 > val_end {
+                        fail ImgError { message: "malformed EXR header: channel entry is truncated" }
+                    }
+                    let stype = img_read_i32_le(data, cp)
+                    cp = cp + 4u64
+                    if stype == 0i32 {
+                        cbytes = cbytes + 4u64
+                    } else if stype == 1i32 {
+                        cbytes = cbytes + 2u64
+                    } else if stype == 2i32 {
+                        cbytes = cbytes + 4u64
+                    } else {
+                        fail ImgError { message: "malformed EXR header: pixel type attribute value" }
+                    }
+                    let plin = data[cp]
+                    cp = cp + 1u64
+                    if plin != 0u8 && plin != 1u8 {
+                        fail ImgError { message: "malformed EXR header: channel linearity attribute value" }
+                    }
+                    cp = cp + 3u64
+                    let xs = img_read_i32_le(data, cp)
+                    cp = cp + 4u64
+                    let ys = img_read_i32_le(data, cp)
+                    cp = cp + 4u64
+                    if xs < 0i32 || ys < 0i32 {
+                        fail ImgError { message: "malformed EXR header: negative channel sampling" }
+                    }
+                    if img_contains_byte(ch_name.view_of(), 46u8) {
+                        cdotted = true
+                    }
+                    ccount = ccount + 1u32
+                }
+                if cp != val_end {
+                    fail ImgError { message: "malformed EXR header: channel list has trailing bytes" }
+                }
+                seen_channels = true
+                channel_count = ccount
+                bytes_per_pixel = cbytes
+                channel_dotted = cdotted
+            } else if img_bytes_eq(name.view_of(), b"compression")
+                && img_bytes_eq(typ.view_of(), b"compression")
+            {
+                if size != 1u64 {
+                    fail ImgError { message: "malformed EXR header: compression attribute has the wrong length" }
+                }
+                let code = data[val_start]
+                if code > 11u8 {
+                    fail ImgError { message: "malformed EXR header: unknown compression method" }
+                }
+                compression = code
+                seen_compression = true
+            } else if img_bytes_eq(name.view_of(), b"dataWindow")
+                && img_bytes_eq(typ.view_of(), b"box2i")
+            {
+                let b = img_exr_read_box(data, val_start, val_end, "dataWindow")?
+                data_x = b.0
+                data_y = b.1
+                data_w = b.2
+                data_h = b.3
+                seen_data_window = true
+            } else if img_bytes_eq(name.view_of(), b"displayWindow")
+                && img_bytes_eq(typ.view_of(), b"box2i")
+            {
+                let b = img_exr_read_box(data, val_start, val_end, "displayWindow")?
+                display_x = b.0
+                display_y = b.1
+                display_w = b.2
+                display_h = b.3
+                seen_display_window = true
+            } else if img_bytes_eq(name.view_of(), b"lineOrder")
+                && img_bytes_eq(typ.view_of(), b"lineOrder")
+            {
+                if size != 1u64 {
+                    fail ImgError { message: "malformed EXR header: lineOrder attribute has the wrong length" }
+                }
+                let lo = data[val_start]
+                if lo > 2u8 {
+                    fail ImgError { message: "malformed EXR header: line order attribute value" }
+                }
+                seen_line_order = true
+            } else if img_bytes_eq(name.view_of(), b"pixelAspectRatio")
+                && img_bytes_eq(typ.view_of(), b"float")
+            {
+                if size != 4u64 {
+                    fail ImgError { message: "malformed EXR header: pixelAspectRatio has the wrong length" }
+                }
+                seen_aspect = true
+            } else if img_bytes_eq(name.view_of(), b"screenWindowCenter")
+                && img_bytes_eq(typ.view_of(), b"v2f")
+            {
+                if size != 8u64 {
+                    fail ImgError { message: "malformed EXR header: screenWindowCenter has the wrong length" }
+                }
+                seen_center = true
+            } else if img_bytes_eq(name.view_of(), b"screenWindowWidth")
+                && img_bytes_eq(typ.view_of(), b"float")
+            {
+                if size != 4u64 {
+                    fail ImgError { message: "malformed EXR header: screenWindowWidth has the wrong length" }
+                }
+                seen_width = true
+            } else if img_bytes_eq(name.view_of(), b"name")
+                && img_bytes_eq(typ.view_of(), b"string")
+            {
+                if size > 0u64 {
+                    layer_named = true
+                }
+            } else if img_bytes_eq(name.view_of(), b"tiles")
+                && img_bytes_eq(typ.view_of(), b"tiledesc")
+            {
+                if size != 9u64 {
+                    fail ImgError { message: "malformed EXR header: tiles attribute has the wrong length" }
+                }
+                let tw = img_read_u32_le(data, val_start).to_u64()
+                let th = img_read_u32_le(data, val_start + 4u64).to_u64()
+                let mode = data[val_start + 8u64]
+                let lm = mode & 15u8
+                let rm = mode >> 4u8
+                if lm > 2u8 {
+                    fail ImgError { message: "malformed EXR header: tile description level mode" }
+                }
+                if rm > 1u8 {
+                    fail ImgError { message: "malformed EXR header: tile description rounding mode" }
+                }
+                let max_tile = 1073741823u64
+                if tw == 0u64 || th == 0u64 || tw >= max_tile || th >= max_tile {
+                    fail ImgError { message: "malformed EXR header: tile size" }
+                }
+                tile_w = tw
+                tile_h = th
+                tile_level = lm
+                tile_round = rm
+                seen_tiles = true
+            } else if img_bytes_eq(name.view_of(), b"type")
+                && img_bytes_eq(typ.view_of(), b"string")
+            {
+                let bv = data[val_start..val_end]
+                if img_bytes_eq(bv, b"scanlineimage") {
+                    block_tile = false
+                } else if img_bytes_eq(bv, b"tiledimage") {
+                    block_tile = true
+                } else if img_bytes_eq(bv, b"deepscanline") || img_bytes_eq(bv, b"deeptile") {
+                    fail ImgError { message: "deep EXR layer ${idx} is not supported" }
+                } else {
+                    fail ImgError { message: "malformed EXR header: block type attribute value" }
+                }
+                seen_block = true
+            } else if img_bytes_eq(name.view_of(), b"chunkCount")
+                && img_bytes_eq(typ.view_of(), b"int")
+            {
+                if size != 4u64 {
+                    fail ImgError { message: "malformed EXR header: chunkCount has the wrong length" }
+                }
+                let cc = img_read_i32_le(data, val_start)
+                if cc < 0i32 {
+                    fail ImgError { message: "malformed EXR header: negative chunk count" }
+                }
+                declared_chunks = .Some(cc.to_u32().to_u64())
+            }
+            pos = val_end
+        }
+        if !seen_channels {
+            fail ImgError { message: "malformed EXR header: missing channels attribute" }
+        }
+        if !seen_compression {
+            fail ImgError { message: "malformed EXR header: missing compression attribute" }
+        }
+        if !seen_data_window {
+            fail ImgError { message: "malformed EXR header: missing dataWindow attribute" }
+        }
+        if !seen_display_window {
+            fail ImgError { message: "malformed EXR header: missing displayWindow attribute" }
+        }
+        if !seen_line_order {
+            fail ImgError { message: "malformed EXR header: missing lineOrder attribute" }
+        }
+        if !seen_aspect {
+            fail ImgError { message: "malformed EXR header: missing pixelAspectRatio attribute" }
+        }
+        if !seen_center {
+            fail ImgError { message: "malformed EXR header: missing screenWindowCenter attribute" }
+        }
+        if !seen_width {
+            fail ImgError { message: "malformed EXR header: missing screenWindowWidth attribute" }
+        }
+        if data_w == 0u32 || data_h == 0u32 {
+            fail ImgError { message: "EXR layer ${idx} has empty dataWindow" }
+        }
+        if channel_count == 0u32 {
+            fail ImgError { message: "EXR layer ${idx} has no channels" }
+        }
+        let is_tiled = block_tile || (!seen_block && single_tile)
+        if is_tiled && !seen_tiles {
+            fail ImgError { message: "malformed EXR header: missing tiles attribute" }
+        }
+        let spb: u64 = if compression == 0u8 || compression == 1u8 || compression == 2u8 {
+            1u64
+        } else if compression == 3u8 || compression == 5u8 {
+            16u64
+        } else if compression == 4u8 || compression == 6u8 || compression == 7u8
+            || compression == 8u8 || compression == 11u8
+        {
+            32u64
+        } else {
+            256u64
+        }
+        let chunks: u64 = if is_tiled {
+            img_exr_tile_chunk_count(data_w, data_h, tile_w, tile_h, tile_level, tile_round)
+        } else {
+            (data_h.to_u64() + spb - 1u64) / spb
+        }
+        if declared_chunks is .Some(dc) {
+            if dc != chunks {
+                fail ImgError { message: "malformed EXR header: chunk count not matching data size" }
+            }
+        }
+        if !first_valid {
+            if display_w == 0u32 || display_h == 0u32 {
+                fail ImgError { message: "EXR dimensions must be non-zero" }
+            }
+            if has_expected && (display_w != expected_w || display_h != expected_h) {
+                fail ImgError { message: "EXR dimensions mismatch: got ${display_w}x${display_h}, expected ${expected_w}x${expected_h}" }
+            }
+            first_display_x = display_x
+            first_display_y = display_y
+            first_display_w = display_w
+            first_display_h = display_h
+            first_valid = true
+        } else {
+            if display_x != first_display_x || display_y != first_display_y
+                || display_w != first_display_w || display_h != first_display_h
+            {
+                fail ImgError { message: "EXR layer ${idx} displayWindow mismatch" }
+            }
+        }
+        if has_expected && (data_w != expected_w || data_h != expected_h) {
+            fail ImgError { message: "EXR layer ${idx} dataWindow mismatch: got ${data_w}x${data_h}, expected ${expected_w}x${expected_h}" }
+        }
+        if layer_named || channel_dotted || parsed_headers > 0u64 {
+            has_named = true
+        }
+        layers.push(ImgExrLayer {
+            data_w: data_w,
+            data_h: data_h,
+            data_x: data_x,
+            data_y: data_y,
+            display_x: display_x,
+            display_y: display_y,
+            display_w: display_w,
+            display_h: display_h,
+            compression: compression,
+            bytes_per_pixel: bytes_per_pixel,
+            channel_count: channel_count,
+            is_tiled: is_tiled,
+            tile_w: tile_w,
+            tile_h: tile_h,
+            tile_level_mode: tile_level,
+            tile_rounding: tile_round,
+            chunk_count: chunks,
+        })
+        parsed_headers = parsed_headers + 1u64
+        if multipart {
+            if pos >= data.len() {
+                fail ImgError { message: "malformed EXR header: truncated multipart header list" }
+            }
+            if data[pos] == 0u8 {
+                pos = pos + 1u64
+                break
+            }
+        } else {
+            break
+        }
+    }
+    if layers.len() == 0u64 {
+        fail ImgError { message: "EXR contains no headers" }
+    }
+    if multilayer && !has_named {
+        fail ImgError { message: "EXR is not a multi-layer or named-layer image" }
+    }
+    let total_chunks: u64 = 0u64
+    let i: u64 = 0u64
+    while i < layers.len() {
+        total_chunks = total_chunks + layers[i].chunk_count
+        i = i + 1u64
+    }
+    let table_bytes = total_chunks * 8u64
+    if pos > data.len() || data.len() - pos < table_bytes {
+        fail ImgError { message: "malformed EXR header: truncated offset table" }
+    }
+    let chunks_start = pos + table_bytes
+    if chunks_start > data.len() {
+        fail ImgError { message: "malformed EXR header: truncated offset table" }
+    }
+    // Parse each layer's offset table and validate chunk bounds and payload
+    // decodability for the pure-Blood codecs (none/RLE/ZIPS/ZIP).
+    let pairs = Vec.new<(u64, u64)>()
+    let mut_table: u64 = pos
+    let li2: u64 = 0u64
+    while li2 < layers.len() {
+        let layer = layers[li2]
+        let ci: u64 = 0u64
+        while ci < layer.chunk_count {
+            let off = img_read_u64_le(data, mut_table)
+            mut_table = mut_table + 8u64
+            if off < chunks_start || off >= data.len() {
+                fail ImgError { message: "invalid EXR offset table" }
+            }
+            let hdr_size: u64 = if layer.is_tiled {
+                if multipart { 24u64 } else { 20u64 }
+            } else {
+                if multipart { 12u64 } else { 8u64 }
+            }
+            if off + hdr_size > data.len() {
+                fail ImgError { message: "EXR chunk is truncated" }
+            }
+            if multipart {
+                let part = img_read_i32_le(data, off)
+                if part < 0i32 || part.to_u64() != li2 {
+                    fail ImgError { message: "invalid EXR chunk part number" }
+                }
+            }
+            let mut_cursor = off
+            if layer.is_tiled {
+                mut_cursor = if multipart { off + 4u64 } else { off }
+                let tile_x = img_read_i32_le(data, mut_cursor)
+                let tile_y = img_read_i32_le(data, mut_cursor + 4u64)
+                let lev_x = img_read_i32_le(data, mut_cursor + 8u64)
+                let lev_y = img_read_i32_le(data, mut_cursor + 12u64)
+                if tile_x < 0i32 || tile_y < 0i32 || lev_x < 0i32 || lev_y < 0i32 {
+                    fail ImgError { message: "invalid EXR tile coordinates" }
+                }
+                let dsize = img_read_i32_le(data, mut_cursor + 16u64)
+                if dsize < 0i32 {
+                    fail ImgError { message: "invalid EXR chunk data size" }
+                }
+                let dlen = dsize.to_u32().to_u64()
+                let data_pos = off + hdr_size
+                if data_pos + dlen > data.len() {
+                    fail ImgError { message: "EXR chunk is truncated" }
+                }
+                if layer.compression <= 3u8 {
+                    let lw: u64 = if layer.tile_level_mode == 0u8 {
+                        layer.data_w.to_u64()
+                    } else {
+                        img_exr_level_size(layer.data_w.to_u64(), lev_x.to_u64(), layer.tile_rounding)
+                    }
+                    let lev_h: i32 = if layer.tile_level_mode == 1u8 && lev_x > lev_y { lev_x } else { lev_y }
+                    let lh: u64 = if layer.tile_level_mode == 0u8 {
+                        layer.data_h.to_u64()
+                    } else {
+                        img_exr_level_size(layer.data_h.to_u64(), lev_h.to_u64(), layer.tile_rounding)
+                    }
+                    let tx = tile_x.to_u64()
+                    let ty = tile_y.to_u64()
+                    let start_x = tx * layer.tile_w
+                    let start_y = ty * layer.tile_h
+                    if start_x >= lw || start_y >= lh {
+                        fail ImgError { message: "invalid EXR tile coordinates" }
+                    }
+                    let tw_act = if lw - start_x < layer.tile_w { lw - start_x } else { layer.tile_w }
+                    let th_act = if lh - start_y < layer.tile_h { lh - start_y } else { layer.tile_h }
+                    let expected = tw_act * th_act * layer.bytes_per_pixel
+                    if layer.compression == 0u8 {
+                        if dlen != expected {
+                            fail ImgError { message: "EXR uncompressed chunk size does not match its block" }
+                        }
+                    } else if dlen != expected {
+                        img_exr_check_compressed_chunk(data, data_pos, dlen, expected, layer.compression)?
+                    }
+                }
+                pairs.push((off, data_pos + dlen))
+            } else {
+                mut_cursor = off
+                if multipart {
+                    mut_cursor = off + 4u64
+                }
+                let chunk_y = img_read_i32_le(data, mut_cursor)
+                let dsize = img_read_i32_le(data, mut_cursor + 4u64)
+                if dsize < 0i32 {
+                    fail ImgError { message: "invalid EXR chunk data size" }
+                }
+                let dlen = dsize.to_u32().to_u64()
+                let data_pos = off + hdr_size
+                if data_pos + dlen > data.len() {
+                    fail ImgError { message: "EXR chunk is truncated" }
+                }
+                let y_abs = chunk_y.to_i64()
+                let y_off = y_abs - layer.data_y
+                if y_off < 0i64 || y_off >= layer.data_h.to_i64() {
+                    fail ImgError { message: "invalid EXR scanline chunk row" }
+                }
+                if layer.compression <= 3u8 {
+                    let lines: u64 = if y_off + 1i64 > layer.data_h.to_i64() { 0u64 } else {
+                        let avail = layer.data_h.to_i64() - y_off
+                        let spb2 = img_exr_scan_lines_per_block(layer.compression).to_i64()
+                        let n = if avail < spb2 { avail } else { spb2 }
+                        n.to_u64()
+                    }
+                    let expected = lines * layer.data_w.to_u64() * layer.bytes_per_pixel
+                    if layer.compression == 0u8 {
+                        if dlen != expected {
+                            fail ImgError { message: "EXR uncompressed chunk size does not match its block" }
+                        }
+                    } else if dlen != expected {
+                        img_exr_check_compressed_chunk(data, data_pos, dlen, expected, layer.compression)?
+                    }
+                }
+                pairs.push((off, data_pos + dlen))
+            }
+            ci = ci + 1u64
+        }
+        li2 = li2 + 1u64
+    }
+    if pairs.len() != total_chunks {
+        fail ImgError { message: "invalid EXR offset table" }
+    }
+    pairs.sort()
+    if pairs.len() == 0u64 {
+        if chunks_start != data.len() {
+            fail ImgError { message: "EXR has trailing bytes after its final chunk" }
+        }
+    } else {
+        if pairs[0u64].0 != chunks_start {
+            fail ImgError { message: "EXR has a gap or overlap before its first chunk" }
+        }
+        let k: u64 = 1u64
+        while k < pairs.len() {
+            if pairs[k].0 != pairs[k - 1u64].1 {
+                fail ImgError { message: "EXR chunk layout is not contiguous" }
+            }
+            k = k + 1u64
+        }
+        if pairs[pairs.len() - 1u64].1 != data.len() {
+            fail ImgError { message: "EXR has trailing bytes after its final chunk" }
+        }
+    }
+    ImgExrParsed {
+        display_w: first_display_w,
+        display_h: first_display_h,
+        layers: layers,
+        total_chunks: total_chunks,
+        chunks_start: chunks_start,
+        has_named_layers: has_named,
+        multipart: multipart,
+    }
+}
+
+priv fn img_exr_scan_lines_per_block(compression: u8) -> u64 {
+    if compression == 0u8 || compression == 1u8 || compression == 2u8 { return 1u64 }
+    if compression == 3u8 || compression == 5u8 { return 16u64 }
+    if compression == 4u8 || compression == 6u8 || compression == 7u8
+        || compression == 8u8 || compression == 11u8
+    {
+        return 32u64
+    }
+    256u64
+}
+
+priv fn img_exr_level_div(value: u64, divisor: u64, rounding: u8) -> u64 {
+    if divisor <= 1u64 { return value }
+    if value == 0u64 { return 1u64 }
+    let q = if rounding == 1u8 {
+        (value + divisor - 1u64) / divisor
+    } else {
+        value / divisor
+    }
+    if q < 1u64 { 1u64 } else { q }
+}
+
+priv fn img_exr_level_size(full: u64, level: u64, rounding: u8) -> u64 {
+    if level >= 63u64 { return 1u64 }
+    let divisor = 1u64 << level
+    img_exr_level_div(full, divisor, rounding)
+}
+
+priv fn img_exr_level_count(full: u64, rounding: u8) -> u64 {
+    let x = if full < 1u64 { 1u64 } else { full }
+    let l: u64 = 0u64
+    let v = x
+    while v > 1u64 {
+        v = img_exr_level_div(v, 2u64, rounding)
+        l = l + 1u64
+    }
+    l + 1u64
+}
+
+priv fn img_exr_tile_chunk_count(data_w: u32, data_h: u32, tile_w: u64, tile_h: u64,
+    level_mode: u8, rounding: u8) -> u64
+{
+    let w = data_w.to_u64()
+    let h = data_h.to_u64()
+    let blocks_x = (w + tile_w - 1u64) / tile_w
+    let blocks_y = (h + tile_h - 1u64) / tile_h
+    if level_mode == 0u8 {
+        return blocks_x * blocks_y
+    }
+    if level_mode == 1u8 {
+        let levels = img_exr_level_count(if w > h { w } else { h }, rounding)
+        let total: u64 = 0u64
+        let l: u64 = 0u64
+        while l < levels {
+            let lw = img_exr_level_size(w, l, rounding)
+            let lh = img_exr_level_size(h, l, rounding)
+            total = total + ((lw + tile_w - 1u64) / tile_w) * ((lh + tile_h - 1u64) / tile_h)
+            l = l + 1u64
+        }
+        return total
+    }
+    let levels_x = img_exr_level_count(w, rounding)
+    let levels_y = img_exr_level_count(h, rounding)
+    let total: u64 = 0u64
+    let ly: u64 = 0u64
+    while ly < levels_y {
+        let lh = img_exr_level_size(h, ly, rounding)
+        let lx: u64 = 0u64
+        while lx < levels_x {
+            let lw = img_exr_level_size(w, lx, rounding)
+            total = total + ((lw + tile_w - 1u64) / tile_w) * ((lh + tile_h - 1u64) / tile_h)
+            lx = lx + 1u64
+        }
+        ly = ly + 1u64
+    }
+    total
+}
+
+priv fn img_exr_check_compressed_chunk(data: [u8], pos: u64, dlen: u64,
+    expected: u64, compression: u8) fails { ImgError }
+{
+    let payload = data[pos..pos + dlen]
+    if compression == 1u8 {
+        // OpenEXR RLE token stream: signed count byte; negative literal run,
+        // non-negative repeat run of count+1 copies of the next byte.
+        let out_len: u64 = 0u64
+        let i: u64 = 0u64
+        while i < payload.len() && out_len < expected {
+            let count = payload[i].to_i8().to_i32()
+            i = i + 1u64
+            if count < 0i32 {
+                let n = (-count).to_u64()
+                if i + n > payload.len() {
+                    fail ImgError { message: "EXR RLE-compressed data malformed" }
+                }
+                out_len = out_len + n
+                i = i + n
+            } else {
+                if i >= payload.len() {
+                    fail ImgError { message: "EXR RLE-compressed data malformed" }
+                }
+                out_len = out_len + count.to_u64() + 1u64
+                i = i + 1u64
+            }
+        }
+        if out_len != expected || i != payload.len() {
+            fail ImgError { message: "EXR RLE-compressed data malformed" }
+        }
+        return
+    }
+    let opts = std.compress.deflate.Options.default()
+    opts.max_out = expected
+    opts.size_hint = expected
+    let out = Vec.new<u8>()
+    let res = try {
+        std.compress.deflate.inflate_zlib_consumed_into(payload, opts, mut out)?
+    } catch {
+        _ => fail ImgError { message: "EXR zlib-compressed data malformed" }
+    }
+    if res.written != expected || res.consumed != dlen || out.len() != expected {
+        fail ImgError { message: "EXR zlib-compressed data malformed" }
+    }
+}
+
+// ---------------------------------- OpenEXR bridge full decode ----------------------------------
+
+pub fn img_exr_full(bytes: [u8], expected_w: u32, expected_h: u32) -> ImgExrInfo
+    needs { ba_bridge.Bridge } fails { FarmError }
+{
+    let payload = Vec.with_capacity<u8>(bytes.len() + 16u64)
+    payload.push_byte(1u8)
+    payload.push_byte(1u8)
+    payload.push_u32_le(expected_w)
+    payload.push_u32_le(expected_h)
+    payload.push_u32_le(bytes.len().to_u32())
+    payload.push_bytes(bytes)
+    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_VERIFY_EXR, payload.view_of())
+    if rc != 0i32 {
+        let err_text = ba_bridge.take_err_str()
+        let detail = if err_text.len() == 0u64 {
+            "OpenEXR verification failed without a diagnostic"
+        } else {
+            err_text
+        }
+        if rc == 1i32 {
+            fail farm_err(.Corrupt, detail)
+        }
+        fail farm_err(.Protocol, detail)
+    }
+    let out = ba_bridge.take_out_bytes()
+    if out.len() < 4u64 * 4u64 + 3u64 {
+        fail farm_err(.Protocol, "RT_VERIFY_EXR returned a truncated result header")
+    }
+    let display_w = img_out_u32(out.view_of(), 0u64)?
+    let display_h = img_out_u32(out.view_of(), 4u64)?
+    let depth = out[8u64]
+    let alpha = out[9u64] != 0u8
+    let has_named_layers = out[10u64] != 0u8
+    let channel_count = img_out_u32(out.view_of(), 11u64)?
+    let layers_count = img_out_u32(out.view_of(), 15u64)?
+    let off: u64 = 19u64
+    let layer_off = off
+    let layers = Vec.with_capacity<str>(layers_count.to_u64())
+    let li: u64 = 0u64
+    while li < layers_count.to_u64() {
+        if layer_off + 4u64 > out.len() {
+            fail farm_err(.Protocol, "RT_VERIFY_EXR returned a truncated layer list")
+        }
+        let n = img_out_u32(out.view_of(), layer_off)?
+        let start = layer_off + 4u64
+        let end = start + n.to_u64()
+        if end > out.len() {
+            fail farm_err(.Protocol, "RT_VERIFY_EXR returned a truncated layer name")
+        }
+        let name = std.text.from_utf8_lossy(out.view_of()[start..end])
+        layers.push(name)
+        layer_off = end
+        li = li + 1u64
+    }
+    let soff = layer_off
+    if soff + 4u64 * 7u64 + 1u64 + 32u64 > out.len() {
+        fail farm_err(.Protocol, "RT_VERIFY_EXR returned truncated statistics or hash")
+    }
+    let stats_w = img_out_u32(out.view_of(), soff)?
+    let stats_h = img_out_u32(out.view_of(), soff + 4u64)?
+    let mean_luma = img_out_f32(out.view_of(), soff + 8u64)?
+    let min_luma = img_out_f32(out.view_of(), soff + 12u64)?
+    let max_luma = img_out_f32(out.view_of(), soff + 16u64)?
+    let std_luma = img_out_f32(out.view_of(), soff + 20u64)?
+    let clipped_pct = img_out_f32(out.view_of(), soff + 24u64)?
+    let is_blank = out[soff + 28u64] != 0u8
+    let hash_off = soff + 29u64
+    if hash_off + 32u64 != out.len() {
+        fail farm_err(.Protocol, "RT_VERIFY_EXR returned a result with an unexpected length")
+    }
+    let raw_hash: [u8; 32] = [0u8; 32]
+    let hi: u64 = 0u64
+    while hi < 32u64 {
+        raw_hash[hi] = out[hash_off + hi]
+        hi = hi + 1u64
+    }
+    ImgExrInfo {
+        display_w: display_w,
+        display_h: display_h,
+        depth: depth,
+        alpha: alpha,
+        has_named_layers: has_named_layers,
+        channel_count: channel_count,
+        layers: layers,
+        stats: ImgStats {
+            width: stats_w,
+            height: stats_h,
+            mean_luma: mean_luma,
+            min_luma: min_luma,
+            max_luma: max_luma,
+            std_luma: std_luma,
+            clipped_pct: clipped_pct,
+            is_blank: is_blank,
+        },
+        pixel_blake3: Hash32 { raw: raw_hash },
+    }
+}
+
+priv fn img_out_u32(out: [u8], off: u64) -> u32 fails { FarmError } {
+    if off + 4u64 > out.len() {
+        fail farm_err(.Protocol, "RT_VERIFY_EXR returned a truncated result field")
+    }
+    img_read_u32_le(out, off)
+}
+
+priv fn img_out_f32(out: [u8], off: u64) -> f32 fails { FarmError } {
+    if off + 4u64 > out.len() {
+        fail farm_err(.Protocol, "RT_VERIFY_EXR returned a truncated result field")
+    }
+    std.f32.from_bits(img_read_u32_le(out, off))
+}
+
+pub fn img_extract_exr_stats(info: ImgExrInfo) -> ImgStats {
+    ImgStats {
+        width: info.stats.width,
+        height: info.stats.height,
+        mean_luma: info.stats.mean_luma,
+        min_luma: info.stats.min_luma,
+        max_luma: info.stats.max_luma,
+        std_luma: info.stats.std_luma,
+        clipped_pct: info.stats.clipped_pct,
+        is_blank: info.stats.is_blank,
+    }
+}
+
+pub fn img_validate_exr(bytes: [u8], expected_w: u32, expected_h: u32,
+    multilayer: bool) -> ImgVerdict needs { ba_bridge.Bridge }
+{
+    let header = img_exr_header_validate(bytes, expected_w, expected_h, multilayer)
+    if !header.ok {
+        return header
+    }
+    let detail = ""
+    let ok = try {
+        let info = img_exr_full(bytes, expected_w, expected_h)?
+        detail = ""
+        let _ = info
+        true
+    } catch {
+        FarmError { message, .. } => {
+            detail = message
+            false
+        },
+    }
+    if ok {
+        ImgVerdict {
+            ok: true,
+            format: if multilayer { .OpenExrMultilayer } else { .OpenExr },
+            width: header.width,
+            height: header.height,
+            detail: "valid OpenEXR",
+        }
+    } else {
+        ImgVerdict {
+            ok: false,
+            format: if multilayer { .OpenExrMultilayer } else { .OpenExr },
+            width: 0u32,
+            height: 0u32,
+            detail: detail,
+        }
+    }
+}
+
+// ---------------------------------- frame dispatch ----------------------------------
+
+pub fn img_validate_frame(bytes: [u8], format: OutputFormat, expected_w: u32,
+    expected_h: u32) -> ImgVerdict needs { ba_bridge.Bridge }
+{
+    let fmt = img_format_of_output(format)
+    if bytes.len() == 0u64 {
+        return ImgVerdict {
+            ok: false,
+            format: fmt,
+            width: 0u32,
+            height: 0u32,
+            detail: "render produced an empty frame",
+        }
+    }
+    match format {
+        .Png => {
+            if bytes.len() < 24u64
+                || bytes[0u64] != 0x89u8 || bytes[1u64] != 80u8 || bytes[2u64] != 78u8
+                || bytes[3u64] != 71u8 || bytes[4u64] != 13u8 || bytes[5u64] != 10u8
+                || bytes[6u64] != 26u8 || bytes[7u64] != 10u8
+                || !img_bytes_eq(bytes[12u64..16u64], b"IHDR")
+            {
+                return ImgVerdict {
+                    ok: false,
+                    format: fmt,
+                    width: 0u32,
+                    height: 0u32,
+                    detail: "render did not return a PNG frame",
+                }
+            }
+            let chunk_length = img_read_u32_be(bytes, 8u64)
+            if chunk_length != 13u32 {
+                return ImgVerdict {
+                    ok: false,
+                    format: fmt,
+                    width: 0u32,
+                    height: 0u32,
+                    detail: "PNG IHDR chunk has length ${chunk_length}, expected 13",
+                }
+            }
+            let w = img_read_u32_be(bytes, 16u64)
+            let h = img_read_u32_be(bytes, 20u64)
+            if w != expected_w || h != expected_h {
+                return ImgVerdict {
+                    ok: false,
+                    format: fmt,
+                    width: w,
+                    height: h,
+                    detail: "render produced ${w}x${h}, expected ${expected_w}x${expected_h}",
+                }
+            }
+            img_png_validate(bytes, expected_w, expected_h)
+        }
+        .OpenExr => {
+            if !img_exr_is_magic(bytes) {
+                return ImgVerdict {
+                    ok: false,
+                    format: fmt,
+                    width: 0u32,
+                    height: 0u32,
+                    detail: "render did not return an OpenEXR frame",
+                }
+            }
+            img_validate_exr(bytes, expected_w, expected_h, false)
+        }
+        .OpenExrMultilayer => {
+            if !img_exr_is_magic(bytes) {
+                return ImgVerdict {
+                    ok: false,
+                    format: fmt,
+                    width: 0u32,
+                    height: 0u32,
+                    detail: "render did not return an OpenEXR frame",
+                }
+            }
+            img_validate_exr(bytes, expected_w, expected_h, true)
+        }
+    }
+}
+
+priv fn img_format_of_output(format: OutputFormat) -> ImgFormat {
+    match format {
+        .Png => .Png,
+        .OpenExr => .OpenExr,
+        .OpenExrMultilayer => .OpenExrMultilayer,
+    }
+}
+
+pub fn img_frame_format_from_name(name: str) -> Option<OutputFormat> {
+    let upper = std.text.ascii_upper_str(std.text.trim(name))
+    match upper {
+        "PNG" => .Some(.Png),
+        "OPEN_EXR" => .Some(.OpenExr),
+        "OPEN_EXR_MULTILAYER" => .Some(.OpenExrMultilayer),
+        "EXR" => .Some(.OpenExr),
+        _ => .None,
+    }
+}
+
+pub fn img_blake3_pixel_stream(callback_bytes: [u8]) -> Hash32 {
+    Hash32 { raw: blake3_bytes(callback_bytes) }
+}

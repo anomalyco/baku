@@ -976,7 +976,7 @@ fn snow_blood_bins() -> Option<(
         .or_else(|| {
             std::env::var_os("HOME")
                 .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".local/share/blood-0.0.26/blood"))
+                .map(|h| PathBuf::from(h).join(".local/share/blood-0.0.28/blood"))
                 .filter(|p| p.is_file())
         })
         .or_else(|| {

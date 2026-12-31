@@ -207,7 +207,7 @@ if [ "$PLATFORM" = darwin-arm64 ]; then
     case "$dep" in /usr/lib/* | /System/* | "@rpath/$lib") ;; *) die "Unexpected dependency $dep" ;; esac
   done <<< "$(awk 'NR > 1 {print $1}' <<< "$deps")"
 fi
-for symbol in ba_last_error ba_bytes_free ba_scene_new ba_fluid_step_ns ba_render_bsg1_with_options ba_farm_start_home ba_farm_cas_put; do
+for symbol in ba_last_error ba_bytes_free ba_scene_new ba_fluid_step_ns ba_render_bsg1_with_options; do
   grep -Eq " T _?$symbol$" <<< "$syms" || die "Missing export $symbol"
 done
 if [ -n "$cycles" ]; then check_cycles; fi

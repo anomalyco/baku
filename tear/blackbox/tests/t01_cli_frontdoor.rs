@@ -1329,6 +1329,90 @@ const ARGV_ATOMS: &[&str] = &[
     "nosuch.cmd",
 ];
 
+/// Mirrors the global-flag parsing enough to tell whether argv invokes `ba search`
+/// and whether that command saw `--json`. Returns None for any other command/parse path.
+fn search_argv_shape(argv: &[&str]) -> Option<bool> {
+    let mut command: Option<&str> = None;
+    let mut rest: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < argv.len() {
+        let arg = argv[i];
+        if arg == "--" {
+            if command.is_some() {
+                rest.push("--");
+                rest.extend_from_slice(&argv[i + 1..]);
+            } else if let Some(&cmd) = argv.get(i + 1) {
+                command = Some(cmd);
+                rest.extend_from_slice(&argv[i + 2..]);
+            }
+            break;
+        }
+        if command.is_none() && matches!(arg, "-h" | "--help" | "-V" | "--version") {
+            return None;
+        }
+        if let Some((name, _)) = arg.split_once('=') {
+            if matches!(
+                name,
+                "--session"
+                    | "--socket"
+                    | "--token"
+                    | "--runtime-dir"
+                    | "--request-key"
+                    | "--idle-shutdown"
+            ) {
+                i += 1;
+                continue;
+            }
+            command?;
+            rest.push(arg);
+            i += 1;
+            continue;
+        }
+        match arg {
+            "--pretty" | "-p" | "--native" | "--native-strict" | "--daemon" | "--no-start" => {
+                i += 1;
+                continue;
+            }
+            "--session"
+            | "--socket"
+            | "--token"
+            | "--runtime-dir"
+            | "--request-key"
+            | "--idle-shutdown" => {
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        if command.is_none() {
+            if arg.starts_with('-') && arg != "-" {
+                return None;
+            }
+            command = Some(arg);
+            i += 1;
+            continue;
+        }
+        let json_switch = matches!(command, Some("changelog" | "update" | "session.list"))
+            || (command == Some("session") && rest.first().copied() == Some("list"));
+        if matches!(arg, "--file" | "-f") || (arg == "--json" && !json_switch) {
+            rest.push(arg);
+            if let Some(&next) = argv.get(i + 1) {
+                rest.push(next);
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        rest.push(arg);
+        i += 1;
+    }
+    if command != Some("search") {
+        return None;
+    }
+    Some(rest.contains(&"--json"))
+}
+
 #[test]
 fn p_bb_01_4_arbitrary_argv_never_panics() {
     let sb = Sandbox::new("t01-argv").expect("sandbox");
@@ -1361,11 +1445,56 @@ fn p_bb_01_4_arbitrary_argv_never_panics() {
                 "undocumented exit {code} for argv {argv:?}\n{}",
                 out.summary()
             );
+            let search_json = search_argv_shape(&argv);
             if code == 0 {
                 prop_assert!(
                     !out.stdout.trim().is_empty(),
                     "empty success output for argv {argv:?}"
                 );
+            } else if code == 3 && search_json.is_some() {
+                // `ba search <words>` documents a no-match result (exit 3) on stdout with
+                // an empty stderr: nearest names as text, or a JSON result with `--json`.
+                prop_assert!(
+                    out.stderr.trim().is_empty(),
+                    "search no-match wrote stderr for argv {argv:?}\n{}",
+                    out.summary()
+                );
+                prop_assert!(
+                    !out.stdout.trim().is_empty(),
+                    "search no-match wrote empty stdout for argv {argv:?}\n{}",
+                    out.summary()
+                );
+                if search_json == Some(true) {
+                    let parsed = serde_json::from_str::<Value>(out.stdout.trim());
+                    prop_assert!(
+                        parsed.is_ok(),
+                        "search no-match stdout is not JSON for argv {argv:?}\n{}",
+                        out.summary()
+                    );
+                    if let Ok(v) = parsed {
+                        prop_assert_eq!(
+                            v["count"].as_u64(),
+                            Some(0),
+                            "search no-match count for argv {argv:?}: {v}"
+                        );
+                        prop_assert!(
+                            v["matches"].as_array().is_some_and(|m| m.is_empty()),
+                            "search no-match matches for argv {argv:?}: {v}"
+                        );
+                        prop_assert!(
+                            v["nearest"]
+                                .as_array()
+                                .is_some_and(|n| !n.is_empty() && n.len() <= 5),
+                            "search no-match nearest for argv {argv:?}: {v}"
+                        );
+                    }
+                } else {
+                    let text = out.stdout.trim();
+                    prop_assert!(
+                        text.starts_with("no match for '") && text.contains("; nearest: "),
+                        "search no-match text for argv {argv:?}: {text:?}"
+                    );
+                }
             } else {
                 prop_assert!(
                     out.stdout.trim().is_empty(),

@@ -853,7 +853,6 @@ fn p_bb_22d_05_abi_mismatch_worker_cannot_render() {
 /// Joining with an incompatible runtime ABI cohort must fail closed before
 /// redeeming the single-use invitation or persisting pairing/grant state.
 #[test]
-#[ignore = "known-bug: crates/ba-farm/src/home.rs:466-548,644-648 redeems the invitation and persists the peer grant before checking worker Caps/ABI cohort (and crates/ba-farm/src/worker.rs:886-905 persists pairing), so ba worker join exits 0 and consumes the invite on an ABI-mismatched worker"]
 fn p_bb_22d_05_abi_mismatch_join_does_not_consume_invite() {
     let Some(real) = require_cycles(PROP) else {
         return;

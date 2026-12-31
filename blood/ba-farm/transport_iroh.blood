@@ -1,0 +1,393 @@
+namespace ba_farm
+
+// Drop-in native transport backend over the C ABI in libba_iroh.
+// Only this file knows the C ABI, receive codes, and packed BAI1 wire shapes.
+
+pub const BAI_OK: i32 = 0i32
+pub const BAI_ERR: i32 = -1i32
+pub const BAI_ERR_INVALID: i32 = -2i32
+pub const BAI_ERR_CLOSED: i32 = -3i32
+pub const BAI_ERR_TIMEOUT: i32 = -4i32
+pub const BAI_ERR_AGAIN: i32 = -5i32
+pub const BAI_ERR_BUFFER: i32 = -6i32
+pub const BAI_ERR_HANDLE: i32 = -7i32
+pub const BAI_ERR_ROUTE: i32 = -8i32
+pub const BAI_ERR_ALPN: i32 = -9i32
+pub const BAI_ERR_RESET: i32 = -10i32
+pub const BAI_ERR_PANIC: i32 = -11i32
+
+pub shareable extern service Iroh {
+    fn ba_iroh_bind(cfg: [u8], mut out_ep: u64) -> i32 = "ba_iroh_bind"
+    fn ba_iroh_peer_id(ep: u64, mut out_id: [u8]) -> i32 = "ba_iroh_peer_id"
+    fn ba_iroh_addr(ep: u64, fmt: u32, mut out: [u8], mut out_len: u64) -> i32 = "ba_iroh_addr"
+    fn ba_iroh_connect(ep: u64, addr: [u8], alpns: [u8], timeout_ms: i64, mut out_conn: u64) -> i32 = "ba_iroh_connect"
+    fn ba_iroh_accept(ep: u64, timeout_ms: i64, mut out_conn: u64) -> i32 = "ba_iroh_accept"
+    fn ba_iroh_conn_info(conn: u64, mut out: [u8], mut out_len: u64) -> i32 = "ba_iroh_conn_info"
+    fn ba_iroh_open_stream(conn: u64, mode: u32, priority: i32, timeout_ms: i64, mut out_stream: u64) -> i32 = "ba_iroh_open_stream"
+    fn ba_iroh_accept_stream(conn: u64, mode: u32, timeout_ms: i64, mut out_stream: u64, mut out_is_uni: u32) -> i32 = "ba_iroh_accept_stream"
+    fn ba_iroh_read(stream: u64, mut buf: [u8], timeout_ms: i64, mut out_n: u64) -> i32 = "ba_iroh_read"
+    fn ba_iroh_write(stream: u64, buf: [u8], timeout_ms: i64, mut out_n: u64) -> i32 = "ba_iroh_write"
+    fn ba_iroh_close(handle: u64, kind: u32, code: u32, reason: [u8]) -> i32 = "ba_iroh_close"
+    fn ba_iroh_shutdown(ep: u64) -> i32 = "ba_iroh_shutdown"
+    fn ba_iroh_last_error(mut out_code: u64, mut buf: [u8], mut out_len: u64) -> i32 = "ba_iroh_last_error"
+}
+
+priv fn rc_kind(rc: i32) -> TransportErrKind {
+    if rc == BAI_ERR_INVALID { return .Invalid }
+    if rc == BAI_ERR_CLOSED { return .Closed }
+    if rc == BAI_ERR_TIMEOUT { return .Timeout }
+    if rc == BAI_ERR_AGAIN { return .Again }
+    if rc == BAI_ERR_BUFFER { return .Buffer }
+    if rc == BAI_ERR_HANDLE { return .Handle }
+    if rc == BAI_ERR_ROUTE { return .Route }
+    if rc == BAI_ERR_ALPN { return .Alpn }
+    if rc == BAI_ERR_RESET { return .Reset }
+    if rc == BAI_ERR_PANIC { return .Panic }
+    .Other
+}
+
+priv fn rc_message(rc: i32) -> str {
+    if rc == BAI_ERR_INVALID { return "transport rejected an argument or encoded payload" }
+    if rc == BAI_ERR_CLOSED { return "connection or endpoint is closed" }
+    if rc == BAI_ERR_TIMEOUT { return "transport operation timed out" }
+    if rc == BAI_ERR_AGAIN { return "transport operation is not ready yet" }
+    if rc == BAI_ERR_BUFFER { return "buffer too small" }
+    if rc == BAI_ERR_HANDLE { return "unknown or stale transport handle" }
+    if rc == BAI_ERR_ROUTE { return "no permitted route" }
+    if rc == BAI_ERR_ALPN { return "ALPN negotiation failed" }
+    if rc == BAI_ERR_RESET { return "stream reset by peer" }
+    if rc == BAI_ERR_PANIC { return "transport backend panicked" }
+    "transport operation failed"
+}
+
+priv fn iroh_last_error() -> (u64, str) needs { Iroh } {
+    let code_a: u64 = 0u64
+    let len_a: u64 = 0u64
+    let probe = Vec.filled<u8>(1u64, 0u8)
+    let probe_view = probe.slice_mut(0, 1u64)
+    let rc_a = Iroh.ba_iroh_last_error(mut code_a, mut probe_view, mut len_a)
+    if rc_a != BAI_OK { return (code_a, "") }
+    if len_a == 0u64 { return (code_a, "") }
+    if len_a == 1u64 { return (code_a, std.text.from_utf8_lossy(probe.view_of()[0..1u64])) }
+    let buf = Vec.filled<u8>(len_a, 0u8)
+    let code_b: u64 = 0u64
+    let len_b: u64 = 0u64
+    let view = buf.slice_mut(0, len_a)
+    let rc_b = Iroh.ba_iroh_last_error(mut code_b, mut view, mut len_b)
+    if rc_b != BAI_OK { return (code_b, "") }
+    if len_b == 0u64 { return (code_b, "") }
+    let copy_len = len_b
+    if copy_len > len_a { copy_len = len_a }
+    (code_b, std.text.from_utf8_lossy(buf.view_of()[0..copy_len]))
+}
+
+priv fn iroh_error(rc: i32) -> TransportError needs { Iroh } {
+    let info = iroh_last_error()
+    let code = info.0
+    let detail = info.1
+    let msg = if detail.len() == 0u64 { rc_message(rc) } else { detail }
+    TransportError { kind: rc_kind(rc), code, message: msg }
+}
+
+priv fn encode_bind(cfg: BindConfig) -> Vec<u8> fails { TransportError } {
+    if !cfg.is_valid() {
+        fail tp_error(.Route, "invalid route policy")
+    }
+    if cfg.alpns.len() > 32u64 {
+        fail tp_error(.Invalid, "bind config accepts at most 32 ALPNs")
+    }
+    if cfg.relay_url.len() > 65535u64 {
+        fail tp_error(.Invalid, "relay URL is too long for the bind config")
+    }
+    let out = Vec.new<u8>()
+    out.push_byte(66u8)
+    out.push_byte(65u8)
+    out.push_byte(73u8)
+    out.push_byte(49u8)
+    out.push_byte(1u8)
+    let flags: u8 = 0u8
+    if cfg.relay { flags = flags | 1u8 }
+    if cfg.mdns { flags = flags | 2u8 }
+    if cfg.loopback { flags = flags | 4u8 }
+    if cfg.relay_only { flags = flags | 8u8 }
+    if cfg.seed is .Some {
+        flags = flags | 16u8
+    }
+    out.push_byte(flags)
+    out.push_u16_le(cfg.port)
+    out.push_u16_le(cfg.relay_url.len().to_u16())
+    out.push_str(cfg.relay_url)
+    out.push_u16_le(cfg.alpns.len().to_u16())
+    for a in cfg.alpns {
+        if a.len() < 1u64 || a.len() > 255u64 {
+            fail tp_error(.Invalid, "each configured ALPN must be 1..=255 bytes")
+        }
+        out.push_u16_le(a.len().to_u16())
+        out.push_str(a)
+    }
+    if cfg.seed is .Some(seed) {
+        let i: u64 = 0u64
+        while i < 32u64 {
+            out.push_byte(seed.raw[i])
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn encode_alpns(alpns: Vec<str>) -> Vec<u8> fails { TransportError } {
+    if alpns.len() < 1u64 || alpns.len() > 65535u64 {
+        fail tp_error(.Invalid, "connect requires between 1 and 65535 ALPN entries")
+    }
+    let out = Vec.new<u8>()
+    out.push_u16_le(alpns.len().to_u16())
+    for a in alpns {
+        if a.len() < 1u64 || a.len() > 65535u64 {
+            fail tp_error(.Invalid, "each connect ALPN must be 1..=65535 bytes")
+        }
+        out.push_u16_le(a.len().to_u16())
+        out.push_str(a)
+    }
+    out
+}
+
+priv fn read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u64_le(b: [u8], off: u64) -> u64 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let shift = i * 8u64
+        v = v | (b[off + i].to_u64() << shift)
+        i = i + 1u64
+    }
+    v
+}
+
+priv fn read_hash32_at(b: [u8], off: u64) -> Hash32 {
+    let raw: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        raw[i] = b[off + i]
+        i = i + 1u64
+    }
+    Hash32 { raw }
+}
+
+priv fn decode_conn_info(b: [u8]) -> ConnInfo fails { TransportError } {
+    if b.len() < 50u64 {
+        fail tp_error(.Invalid, "connection info reply is truncated")
+    }
+    let remote_id = read_hash32_at(b, 0u64)
+    let stable_id = read_u64_le(b, 32u64)
+    let path: PathKind = match PathKind.from_u8(b[40u64]) {
+        .Some(v) => v,
+        .None => PathKind.Unknown,
+    }
+    let rtt_us = read_u64_le(b, 41u64)
+    let alpn_len = b[49u64].to_u64()
+    if b.len() < 50u64 + alpn_len {
+        fail tp_error(.Invalid, "connection info ALPN slice is truncated")
+    }
+    let alpn = std.text.from_utf8_lossy(b[50u64..50u64 + alpn_len])
+    let off = 50u64 + alpn_len
+    if b.len() < off + 1u64 {
+        fail tp_error(.Invalid, "connection info is missing the closed flag")
+    }
+    let closed_byte = b[off]
+    let off2 = off + 1u64
+    if closed_byte == 0u8 {
+        return ConnInfo {
+            remote_id,
+            stable_id,
+            path,
+            rtt_us,
+            alpn,
+            closed: false,
+            close_kind: .ApplicationClosed,
+            close_code: 0u64,
+            reason: "",
+        }
+    }
+    if b.len() < off2 + 11u64 {
+        fail tp_error(.Invalid, "connection info is missing close details")
+    }
+    let close_kind: CloseKind = match CloseKind.from_u8(b[off2]) {
+        .Some(v) => v,
+        .None => CloseKind.Other,
+    }
+    let close_code = read_u64_le(b, off2 + 1u64)
+    let reason_len = read_u16_le(b, off2 + 9u64).to_u64()
+    let reason_start = off2 + 11u64
+    if b.len() < reason_start + reason_len {
+        fail tp_error(.Invalid, "connection info close reason is truncated")
+    }
+    let reason = std.text.from_utf8_lossy(b[reason_start..reason_start + reason_len])
+    ConnInfo {
+        remote_id,
+        stable_id,
+        path,
+        rtt_us,
+        alpn,
+        closed: true,
+        close_kind,
+        close_code,
+        reason,
+    }
+}
+
+pub layer FarmTransport.Iroh: FarmTransport needs { Iroh } {
+    fn bind(cfg: BindConfig) -> u64 fails { TransportError } {
+        let encoded = encode_bind(cfg)?
+        let ep: u64 = 0u64
+        let rc = Iroh.ba_iroh_bind(encoded, mut ep)
+        if rc != BAI_OK {
+            let e = iroh_error(rc)
+            fail e
+        }
+        ep
+    }
+
+    fn peer_id(ep: u64) -> Hash32 fails { TransportError } {
+        let out: [u8; 32] = [0u8; 32]
+        let rc = Iroh.ba_iroh_peer_id(ep, mut out)
+        if rc != BAI_OK {
+            let e = iroh_error(rc)
+            fail e
+        }
+        Hash32 { raw: out }
+    }
+
+    fn addr_bytes(ep: u64, fmt: u32) -> Vec<u8> fails { TransportError } {
+        let cap: u64 = 512u64
+        let tries: u64 = 0u64
+        while tries < 8u64 {
+            let buf = Vec.filled<u8>(cap, 0u8)
+            let out_len: u64 = 0u64
+            let view = buf.slice_mut(0, cap)
+            let rc = Iroh.ba_iroh_addr(ep, fmt, mut view, mut out_len)
+            if rc == BAI_OK {
+                if out_len > cap {
+                    fail tp_error(.Buffer, "address length exceeds the allocated buffer")
+                }
+                buf.truncate(out_len)
+                return buf
+            }
+            if rc == BAI_ERR_BUFFER && out_len > 0u64 {
+                cap = out_len
+                tries = tries + 1u64
+                continue
+            }
+            let e = iroh_error(rc)
+            fail e
+        }
+        fail tp_error(.Buffer, "address did not fit after repeated buffer growth")
+    }
+
+    fn connect(ep: u64, ticket: [u8], alpns: Vec<str>, timeout_ms: i64) -> u64 fails { TransportError } {
+        let encoded = encode_alpns(alpns)?
+        let conn: u64 = 0u64
+        let rc = Iroh.ba_iroh_connect(ep, ticket, encoded, timeout_ms, mut conn)
+        if rc != BAI_OK {
+            let e = iroh_error(rc)
+            fail e
+        }
+        conn
+    }
+
+    fn accept(ep: u64, timeout_ms: i64) -> u64 fails { TransportError } {
+        let conn: u64 = 0u64
+        let rc = Iroh.ba_iroh_accept(ep, timeout_ms, mut conn)
+        if rc != BAI_OK {
+            let e = iroh_error(rc)
+            fail e
+        }
+        conn
+    }
+
+    fn conn_info(conn: u64) -> ConnInfo fails { TransportError } {
+        let cap: u64 = 256u64
+        let tries: u64 = 0u64
+        while tries < 8u64 {
+            let buf = Vec.filled<u8>(cap, 0u8)
+            let out_len: u64 = 0u64
+            let view = buf.slice_mut(0, cap)
+            let rc = Iroh.ba_iroh_conn_info(conn, mut view, mut out_len)
+            if rc == BAI_OK {
+                if out_len > cap {
+                    fail tp_error(.Buffer, "connection info length exceeds the allocated buffer")
+                }
+                buf.truncate(out_len)
+                let info = decode_conn_info(buf.view_of())?
+                return info
+            }
+            if rc == BAI_ERR_BUFFER && out_len > 0u64 {
+                cap = out_len
+                tries = tries + 1u64
+                continue
+            }
+            let e = iroh_error(rc)
+            fail e
+        }
+        fail tp_error(.Buffer, "connection info did not fit after repeated buffer growth")
+    }
+
+    fn open_stream(conn: u64, mode: u32, priority: i32, timeout_ms: i64) -> u64 fails { TransportError } {
+        let stream: u64 = 0u64
+        let rc = Iroh.ba_iroh_open_stream(conn, mode, priority, timeout_ms, mut stream)
+        if rc != BAI_OK {
+            let e = iroh_error(rc)
+            fail e
+        }
+        stream
+    }
+
+    fn accept_stream(conn: u64, mode: u32, timeout_ms: i64) -> (u64, bool) fails { TransportError } {
+        let stream: u64 = 0u64
+        let is_uni: u32 = 0u32
+        let rc = Iroh.ba_iroh_accept_stream(conn, mode, timeout_ms, mut stream, mut is_uni)
+        if rc != BAI_OK {
+            let e = iroh_error(rc)
+            fail e
+        }
+        (stream, is_uni != 0u32)
+    }
+
+    fn read(stream: u64, mut buf: [u8], timeout_ms: i64) -> u64 fails { TransportError } {
+        let n: u64 = 0u64
+        let rc = Iroh.ba_iroh_read(stream, mut buf, timeout_ms, mut n)
+        if rc != BAI_OK {
+            let e = iroh_error(rc)
+            fail e
+        }
+        n
+    }
+
+    fn write(stream: u64, buf: [u8], timeout_ms: i64) -> u64 fails { TransportError } {
+        let n: u64 = 0u64
+        let rc = Iroh.ba_iroh_write(stream, buf, timeout_ms, mut n)
+        if rc != BAI_OK {
+            let e = iroh_error(rc)
+            fail e
+        }
+        n
+    }
+
+    fn close(handle: u64, kind: u32, code: u32, reason: [u8]) -> () fails { TransportError } {
+        let rc = Iroh.ba_iroh_close(handle, kind, code, reason)
+        if rc != BAI_OK {
+            let e = iroh_error(rc)
+            fail e
+        }
+    }
+
+    fn shutdown(ep: u64) -> () fails { TransportError } {
+        let rc = Iroh.ba_iroh_shutdown(ep)
+        if rc != BAI_OK {
+            let e = iroh_error(rc)
+            fail e
+        }
+    }
+}

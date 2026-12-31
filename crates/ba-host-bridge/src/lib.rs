@@ -1,6 +1,6 @@
 //! Unified shared engine library (`libba_host_ffi` -> staged as `libba_ffi.{so,dylib}`).
 //!
-//! Re-exports the entire `ba-ffi` C ABI alongside the 21 stateless, packed-LE
+//! Re-exports the entire `ba-ffi` C ABI alongside the 20 stateless, packed-LE
 //! binary `extern "C"` entrypoints declared in `blood/ba_bridge/bridge.blood`.
 //! Every entry point wraps its body in `catch_unwind` so no panic can cross FFI.
 
@@ -10,10 +10,28 @@
 // functions) from `ba-ffi` so rustc's cdylib export list keeps them visible.
 pub use ba_ffi::*;
 
+pub(crate) mod actor_support;
+pub(crate) mod bku2_ext;
+pub(crate) mod bku2_session;
 mod cli;
 mod common;
+pub(crate) mod engine_ops;
+#[cfg(feature = "farm")]
+pub(crate) mod farm_client;
+#[cfg(feature = "farm")]
+pub(crate) mod farm_engine;
+#[cfg(feature = "farm")]
+pub(crate) mod gpu_probe;
+mod renderer;
+#[cfg(feature = "farm")]
+pub(crate) mod service_ops;
+pub(crate) mod server_support;
+pub(crate) mod support;
 
-use ba_daemon::engine_ops;
+pub(crate) use support::{
+    ServerOptions, cycles_runtime, daemon_diag_path, install_build_identity, runtime_dir_error,
+    shader_cache_env, write_daemon_diag,
+};
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -660,37 +678,7 @@ pub unsafe extern "C" fn ba_eng_render_worker() -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// 20: Single isolated farm entrypoint
-// ---------------------------------------------------------------------------
-
-/// Run the isolated farm broker / worker / render-child entrypoint.
-/// Shares zero mutable state with `EngineBox`.
-///
-/// # Safety
-/// Non-empty `(argv_ptr, argv_len)` must be readable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ba_farm_run(argv_ptr: *const u8, argv_len: usize) -> i32 {
-    guard_i32(|| {
-        clear_tls();
-        let args = match unsafe { bytes_arg(argv_ptr, argv_len) }.and_then(decode_bsl) {
-            Ok(v) => v,
-            Err(e) => {
-                set_err(e);
-                return 1;
-            }
-        };
-        match engine_ops::farm_run(&args) {
-            Ok(()) => 0,
-            Err(e) => {
-                set_err(e);
-                1
-            }
-        }
-    })
-}
-
-// ---------------------------------------------------------------------------
-// 21: Stateless CLI dispatch entrypoint for pure-Blood `ba`
+// 20: Stateless CLI dispatch entrypoint for pure-Blood `ba`
 // ---------------------------------------------------------------------------
 
 /// Dispatch a stateless CLI helper (`CLI_*`, 1..=16) for pure-Blood `ba`.

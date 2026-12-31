@@ -1,0 +1,700 @@
+namespace ba_farm
+
+// Pure-Blood streaming CAS blob sync over FarmTransport bi-streams (ALPN_CAS).
+// Request (54 bytes + optional op4 batch tail):
+//   magic "BCAS" | version 1 | op u8 | blake3 [32] | offset u64le | max_len u64le
+// Response (22 bytes + body):
+//   magic "BCAS" | version 1 | status u8 | total_len u64le | chunk_len u64le
+
+pub struct CSyncReq {
+    pub token: Vec<u8>,
+    pub caller_epoch: u64,
+    pub hash: Hash32,
+}
+
+pub struct CSyncResult {
+    pub chunks: Vec<CasChunk>,
+    pub bytes: u64,
+}
+
+@derive(Copy, Eq) priv struct CSyncWireReq {
+    pub op: u8,
+    pub hash: Hash32,
+    pub offset: u64,
+    pub max_len: u64,
+}
+
+@derive(Copy, Eq) priv struct CSyncWireResp {
+    pub status: u8,
+    pub total_len: u64,
+    pub chunk_len: u64,
+}
+
+const csync_VERSION: u8 = 1u8
+const csync_OP_GET: u8 = 1u8
+const csync_OP_HAS: u8 = 2u8
+const csync_OP_GET_RANGE: u8 = 3u8
+const csync_OP_GET_MANY: u8 = 4u8
+const csync_STATUS_OK: u8 = 0u8
+const csync_STATUS_NOT_FOUND: u8 = 1u8
+const csync_STATUS_UNAUTHORIZED: u8 = 2u8
+const csync_STATUS_CORRUPT: u8 = 3u8
+const csync_STATUS_INVALID: u8 = 4u8
+const csync_MAX_TOKEN: u64 = 40960u64
+const csync_SLICE_BYTES: u64 = 65536u64
+const csync_READ_BLOCK: u64 = 262144u64
+const csync_MAX_REQUEST_TAIL: u64 = 1048576u64
+const csync_BAO_LEAF: u64 = 65536u64
+const csync_BAO_HEADER: u64 = 49u64
+const csync_BAO_LEAF_HEADER: u64 = 36u64
+const csync_BCAS_REQUEST_LEN: u64 = 54u64
+const csync_BCAS_RESPONSE_LEN: u64 = 22u64
+
+priv fn csync_magic_request() -> [u8; 4] {
+    [66u8, 67u8, 65u8, 83u8]
+}
+
+priv fn csync_magic_response() -> [u8; 4] {
+    [66u8, 67u8, 65u8, 83u8]
+}
+
+priv fn csync_magic_bao() -> [u8; 4] {
+    [66u8, 67u8, 65u8, 79u8]
+}
+
+priv fn csync_eq32(a: [u8], b: [u8]) -> bool {
+    if a.len() < 32u64 || b.len() < 32u64 { return false }
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn csync_eq4(a: [u8], b: [u8; 4]) -> bool {
+    if a.len() < 4u64 { return false }
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn csync_timeout_ms() -> i64 {
+    TRANSFER_IDLE_MS.to_i64()
+}
+
+pub fn csync_bao_encode(data: [u8]) -> Vec<u8> needs {} {
+    let magic = csync_magic_bao()
+    let leaf_count = if data.len() == 0u64 { 0u64 } else { (data.len() + csync_BAO_LEAF - 1u64) / csync_BAO_LEAF }
+    let cap = csync_BAO_HEADER + data.len() + leaf_count * csync_BAO_LEAF_HEADER
+    let out = Vec.with_capacity<u8>(cap)
+    out.push_bytes(magic)
+    out.push_byte(1u8)
+    out.push_u64_le(data.len())
+    out.push_bytes(blake3_bytes(data))
+    out.push_u32_le(leaf_count.to_u32())
+    let off: u64 = 0u64
+    while off < data.len() {
+        let remain = data.len() - off
+        let take = if remain > csync_BAO_LEAF { csync_BAO_LEAF } else { remain }
+        let slice = data[off..off + take]
+        out.push_u32_le(take.to_u32())
+        out.push_bytes(blake3_bytes(slice))
+        out.push_bytes(slice)
+        off = off + take
+    }
+    out
+}
+
+pub fn csync_bao_decode(encoded: [u8], expected_hash: Hash32, expected_len: u32) -> Vec<u8> fails { FarmError } {
+    if encoded.len() < csync_BAO_HEADER {
+        fail farm_err(.Corrupt, "encoded CAS payload is shorter than its ${csync_BAO_HEADER} byte header")
+    }
+    if !csync_eq4(encoded[0u64..4u64], csync_magic_bao()) {
+        fail farm_err(.Corrupt, "encoded CAS payload has an invalid magic header")
+    }
+    if encoded[4u64] != 1u8 {
+        fail farm_err(.Protocol, "encoded CAS payload version ${encoded[4u64].to_u64()} is not supported")
+    }
+    let total_len = std.bytes.load_u64_le(encoded, 5u64)
+    if total_len != expected_len.to_u64() {
+        fail farm_err(.Corrupt, "encoded CAS payload declares ${total_len} bytes but ${expected_len.to_u64()} were expected")
+    }
+    let .Some(root) = hash32_from_slice(encoded[13u64..45u64]) else {
+        fail farm_err(.Corrupt, "encoded CAS payload has a truncated root hash")
+    }
+    if !hash32_eq(root, expected_hash) {
+        fail farm_err(.Corrupt, "encoded CAS payload root hash does not match the expected BLAKE3 digest")
+    }
+    let count = std.bytes.load_u32_le(encoded, 45u64).to_u64()
+    if count > (encoded.len() - csync_BAO_HEADER) / csync_BAO_LEAF_HEADER {
+        fail farm_err(.Corrupt, "encoded CAS payload declares more leaves than its bytes can contain")
+    }
+    let out = Vec.with_capacity<u8>(expected_len.to_u64())
+    let pos: u64 = csync_BAO_HEADER
+    let i: u64 = 0u64
+    while i < count {
+        if encoded.len() - pos < csync_BAO_LEAF_HEADER {
+            fail farm_err(.Corrupt, "encoded CAS payload is truncated inside a leaf header")
+        }
+        let leaf_len = std.bytes.load_u32_le(encoded, pos).to_u64()
+        if leaf_len == 0u64 || leaf_len > csync_BAO_LEAF {
+            fail farm_err(.Corrupt, "encoded CAS leaf length ${leaf_len} is invalid")
+        }
+        let leaf_hash = encoded[pos + 4u64..pos + 36u64]
+        let data_at = pos + csync_BAO_LEAF_HEADER
+        if encoded.len() - data_at < leaf_len {
+            fail farm_err(.Corrupt, "encoded CAS payload is truncated inside a leaf")
+        }
+        let leaf = encoded[data_at..data_at + leaf_len]
+        let actual = blake3_bytes(leaf)
+        if !csync_eq32(actual, leaf_hash) {
+            fail farm_err(.Corrupt, "encoded CAS leaf ${i} failed BLAKE3 verification")
+        }
+        if out.len() + leaf_len > expected_len.to_u64() {
+            fail farm_err(.Corrupt, "encoded CAS leaves exceed the expected payload length")
+        }
+        out.push_bytes(leaf)
+        pos = data_at + leaf_len
+        i = i + 1u64
+    }
+    if pos != encoded.len() {
+        fail farm_err(.Corrupt, "encoded CAS payload has trailing bytes after its final leaf")
+    }
+    if out.len() != expected_len.to_u64() {
+        fail farm_err(.Corrupt, "encoded CAS payload produced ${out.len()} bytes but ${expected_len.to_u64()} were expected")
+    }
+    let root_check = blake3_bytes(out.view_of())
+    if !csync_eq32(root_check, expected_hash.raw) {
+        fail farm_err(.Corrupt, "encoded CAS payload failed final BLAKE3 verification")
+    }
+    out
+}
+
+pub fn csync_seed_header_encode(token: [u8], caller_epoch: u64, hash: Hash32) -> Vec<u8> needs {} {
+    let out = Vec.with_capacity<u8>(4u64 + token.len() + 40u64)
+    out.push_u32_le(token.len().to_u32())
+    out.push_bytes(token)
+    out.push_u64_le(caller_epoch)
+    out.push_bytes(hash.raw)
+    out
+}
+
+pub fn csync_seed_header_decode(bytes: [u8]) -> CSyncReq fails { FarmError } {
+    if bytes.len() < 4u64 {
+        fail farm_err(.Protocol, "seed header is shorter than its 4-byte token length")
+    }
+    let token_len = std.bytes.load_u32_le(bytes, 0u64).to_u64()
+    if token_len == 0u64 || token_len > csync_MAX_TOKEN {
+        fail farm_err(.Protocol, "seed header token length ${token_len} is outside 1..=${csync_MAX_TOKEN}")
+    }
+    let need = 4u64 + token_len + 40u64
+    if bytes.len() != need {
+        fail farm_err(.Protocol, "seed header is ${bytes.len()} bytes but ${need} were expected")
+    }
+    let token = bytes_slice_vec(bytes, 4u64, 4u64 + token_len)
+    let epoch = std.bytes.load_u64_le(bytes, 4u64 + token_len)
+    let hash_at = 4u64 + token_len + 8u64
+    let .Some(hash) = hash32_from_slice(bytes[hash_at..hash_at + 32u64]) else {
+        fail farm_err(.Protocol, "seed header has a truncated BLAKE3 digest")
+    }
+    CSyncReq { token: token, caller_epoch: epoch, hash: hash }
+}
+
+priv fn csync_bcas_req_encode(op: u8, hash: Hash32, offset: u64, max_len: u64) -> Vec<u8> needs {} {
+    let out = Vec.with_capacity<u8>(csync_BCAS_REQUEST_LEN)
+    out.push_bytes(csync_magic_request())
+    out.push_byte(csync_VERSION)
+    out.push_byte(op)
+    out.push_bytes(hash.raw)
+    out.push_u64_le(offset)
+    out.push_u64_le(max_len)
+    out
+}
+
+priv fn csync_bcas_req_decode(bytes: [u8]) -> CSyncWireReq fails { FarmError } {
+    if bytes.len() < csync_BCAS_REQUEST_LEN {
+        fail farm_err(.Protocol, "CAS request header is shorter than ${csync_BCAS_REQUEST_LEN} bytes")
+    }
+    if !csync_eq4(bytes[0u64..4u64], csync_magic_request()) {
+        fail farm_err(.Protocol, "CAS request header has an invalid magic value")
+    }
+    if bytes[4u64] != csync_VERSION {
+        fail farm_err(.Protocol, "CAS request version ${bytes[4u64].to_u64()} is not supported")
+    }
+    let op = bytes[5u64]
+    if op < csync_OP_GET || op > csync_OP_GET_MANY {
+        fail farm_err(.Protocol, "CAS request op ${op.to_u64()} is not recognized")
+    }
+    let .Some(hash) = hash32_from_slice(bytes[6u64..38u64]) else {
+        fail farm_err(.Protocol, "CAS request has a truncated BLAKE3 digest")
+    }
+    let offset = std.bytes.load_u64_le(bytes, 38u64)
+    let max_len = std.bytes.load_u64_le(bytes, 46u64)
+    CSyncWireReq { op: op, hash: hash, offset: offset, max_len: max_len }
+}
+
+priv fn csync_bcas_resp_encode(status: u8, total_len: u64, chunk_len: u64) -> Vec<u8> needs {} {
+    let out = Vec.with_capacity<u8>(csync_BCAS_RESPONSE_LEN)
+    out.push_bytes(csync_magic_response())
+    out.push_byte(csync_VERSION)
+    out.push_byte(status)
+    out.push_u64_le(total_len)
+    out.push_u64_le(chunk_len)
+    out
+}
+
+priv fn csync_bcas_resp_decode(bytes: [u8]) -> CSyncWireResp fails { FarmError } {
+    if bytes.len() < csync_BCAS_RESPONSE_LEN {
+        fail farm_err(.Protocol, "CAS response header is shorter than ${csync_BCAS_RESPONSE_LEN} bytes")
+    }
+    if !csync_eq4(bytes[0u64..4u64], csync_magic_response()) {
+        fail farm_err(.Protocol, "CAS response header has an invalid magic value")
+    }
+    if bytes[4u64] != csync_VERSION {
+        fail farm_err(.Protocol, "CAS response version ${bytes[4u64].to_u64()} is not supported")
+    }
+    let status = bytes[5u64]
+    if status > csync_STATUS_INVALID {
+        fail farm_err(.Protocol, "CAS response status ${status.to_u64()} is not recognized")
+    }
+    let total_len = std.bytes.load_u64_le(bytes, 6u64)
+    let chunk_len = std.bytes.load_u64_le(bytes, 14u64)
+    CSyncWireResp { status: status, total_len: total_len, chunk_len: chunk_len }
+}
+
+priv fn csync_write_all(stream: u64, bytes: [u8]) -> () needs { FarmTransport } fails { FarmError } {
+    try {
+        let _ = tp_write_all(stream, bytes, csync_timeout_ms())?
+        ()
+    } catch {
+        TransportError{kind, code, message} => fail tp_err_to_farm(TransportError.new(kind, code, message))
+    }
+}
+
+priv fn csync_read_exact(stream: u64, mut buf: [u8]) -> () needs { FarmTransport } fails { FarmError } {
+    try {
+        let _ = tp_read_exact(stream, mut buf, csync_timeout_ms())?
+        ()
+    } catch {
+        TransportError{kind, code, message} => fail tp_err_to_farm(TransportError.new(kind, code, message))
+    }
+}
+
+priv fn csync_read_to_end(stream: u64, max_len: u64) -> Vec<u8> needs { FarmTransport } fails { FarmError } {
+    try {
+        tp_read_to_end(stream, max_len, csync_timeout_ms())?
+    } catch {
+        TransportError{kind, code, message} => fail tp_err_to_farm(TransportError.new(kind, code, message))
+    }
+}
+
+priv fn csync_finish(stream: u64) -> () needs { FarmTransport } fails { FarmError } {
+    try {
+        tp_finish_send(stream)?
+        ()
+    } catch {
+        TransportError{kind, code, message} => fail tp_err_to_farm(TransportError.new(kind, code, message))
+    }
+}
+
+priv fn csync_reset(stream: u64, code: u32) -> () needs { FarmTransport } {
+    let _: u64 = try { tp_reset_send(stream, code)?; 0u64 } catch { _ => 0u64 }
+}
+
+priv fn csync_status_error(hash: Hash32, status: u8) -> FarmError {
+    if status == csync_STATUS_NOT_FOUND {
+        return farm_err_at(.NotFound, "peer does not have chunk ${cas_hash_hex(hash)}", "CAS sync", "Fetch the chunk from another peer or the shared cache.")
+    }
+    if status == csync_STATUS_UNAUTHORIZED {
+        return farm_err_at(.Auth, "peer refused chunk ${cas_hash_hex(hash)}: request is not authorized", "CAS sync", "Pin or allow the chunk on the serving peer for this run.")
+    }
+    if status == csync_STATUS_CORRUPT {
+        return farm_err_at(.Corrupt, "peer reported its stored chunk ${cas_hash_hex(hash)} is corrupt", "CAS sync", "Retry the chunk from a different peer or the shared cache.")
+    }
+    if status == csync_STATUS_INVALID {
+        return farm_err_at(.Protocol, "peer rejected the CAS request for chunk ${cas_hash_hex(hash)} as invalid", "CAS sync", "Check the request descriptor and retry on a fresh stream.")
+    }
+    farm_err_at(.Protocol, "peer replied with unknown CAS status ${status.to_u64()}", "CAS sync", "Retry against a compatible farm runtime.")
+}
+
+pub fn csync_allow_hash(h: view std.sync.Shared<std.sync.Mutex<CasState>>, hash: Hash32) -> () needs {} {
+    h.with_mutex { mut st => {
+        if !cas_hash_list_has(st.allowed.view_of(), hash) {
+            st.allowed.push(hash)
+        }
+    } }
+}
+
+pub fn csync_allow_clear(h: view std.sync.Shared<std.sync.Mutex<CasState>>) -> () needs {} {
+    h.with_mutex { mut st => { st.allowed.clear() } }
+}
+
+pub fn csync_allow_all(h: view std.sync.Shared<std.sync.Mutex<CasState>>, enabled: bool) -> () needs {} {
+    h.with_mutex { mut st => { st.allow_all = enabled } }
+}
+
+priv fn csync_is_authorized(h: view std.sync.Shared<std.sync.Mutex<CasState>>, hash: Hash32) -> bool {
+    h.with_mutex { mut st => {
+        if st.allow_all { return true }
+        if cas_hash_list_has(st.allowed.view_of(), hash) { return true }
+        st.cas_pinned(hash)
+    } }
+}
+
+pub fn csync_fetch_one(h: view std.sync.Shared<std.sync.Mutex<CasState>>, stream: u64,
+    c: CasChunk, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<u8>
+    needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } fails { FarmError } {
+    if c.len == 0u32 || c.len.to_u64() > CHUNK_SIZE {
+        fail farm_err_at(.Invalid, "invalid chunk length ${c.len.to_u64()}; expected 1..=${CHUNK_SIZE}", "CAS fetch", "Pass a valid CasChunk descriptor.")
+    }
+    let local: Option<Vec<u8>> = try {
+        .Some(cas_get_verified_chunk(h, c)?)
+    } catch {
+        _ => .None
+    }
+    if local is .Some(_) {
+        let .Some(data) = local else { return Vec.new<u8>() }
+        h.with_mutex { mut st => { st.cache_hit_bytes = st.cache_hit_bytes.saturating_add(c.len.to_u64()) } }
+        return data
+    }
+    let claimed = false
+    while !claimed {
+        if stop_is_set(stop) {
+            fail farm_err(.Cancelled, "chunk fetch for ${cas_hash_hex(c.hash)} was cancelled before it started")
+        }
+        let busy = h.with_mutex { mut st => cas_hash_list_has(st.inflight.view_of(), c.hash) }
+        if busy {
+            let waited: Option<Vec<u8>> = try {
+                .Some(cas_get_verified_chunk(h, c)?)
+            } catch {
+                _ => .None
+            }
+            if waited is .Some(_) {
+                let .Some(data) = waited else { return Vec.new<u8>() }
+                h.with_mutex { mut st => { st.cache_hit_bytes = st.cache_hit_bytes.saturating_add(c.len.to_u64()) } }
+                return data
+            }
+            fos_sleep_ms(10u64)
+        } else {
+            h.with_mutex { mut st => { st.inflight.push(c.hash) } }
+            claimed = true
+        }
+    }
+    defer {
+        h.with_mutex { mut st => {
+            let i: u64 = 0u64
+            while i < st.inflight.len() {
+                if hash32_eq(st.inflight[i], c.hash) {
+                    let _ = st.inflight.try_remove(i)
+                } else {
+                    i = i + 1u64
+                }
+            }
+        } }
+    }
+    let again: Option<Vec<u8>> = try {
+        .Some(cas_get_verified_chunk(h, c)?)
+    } catch {
+        _ => .None
+    }
+    if again is .Some(_) {
+        let .Some(data) = again else { return Vec.new<u8>() }
+        h.with_mutex { mut st => { st.cache_hit_bytes = st.cache_hit_bytes.saturating_add(c.len.to_u64()) } }
+        return data
+    }
+    let request = csync_bcas_req_encode(csync_OP_GET, c.hash, 0u64, c.len.to_u64())
+    csync_write_all(stream, request.view_of())?
+    csync_finish(stream)?
+    let hdr = Vec.filled(csync_BCAS_RESPONSE_LEN, 0u8)
+    csync_read_exact(stream, mut hdr)?
+    let resp = csync_bcas_resp_decode(hdr.view_of())?
+    if resp.status != csync_STATUS_OK {
+        fail csync_status_error(c.hash, resp.status)
+    }
+    if resp.total_len != c.len.to_u64() || resp.chunk_len != c.len.to_u64() {
+        fail farm_err_at(.Corrupt, "peer returned ${resp.chunk_len} of ${resp.total_len} bytes for chunk ${cas_hash_hex(c.hash)}, expected ${c.len.to_u64()}", "CAS fetch", "Retry the chunk from another peer or the shared cache.")
+    }
+    let data = Vec.with_capacity<u8>(resp.chunk_len)
+    let off: u64 = 0u64
+    while off < resp.chunk_len {
+        if stop_is_set(stop) {
+            fail farm_err(.Cancelled, "chunk fetch for ${cas_hash_hex(c.hash)} was cancelled while streaming")
+        }
+        let remain = resp.chunk_len - off
+        let want = if remain > csync_READ_BLOCK { csync_READ_BLOCK } else { remain }
+        let part = Vec.filled(want, 0u8)
+        csync_read_exact(stream, mut part)?
+        data.push_bytes(part.view_of())
+        off = off + want
+    }
+    if !cas_chunk_check(c, data.view_of()) {
+        fail farm_err_at(.Corrupt, "streamed chunk ${cas_hash_hex(c.hash)} failed BLAKE3/SHA-256 verification", "CAS fetch", "Retry the chunk from a different peer or the shared cache.")
+    }
+    h.with_mutex { mut st => { st.net_in_bytes = st.net_in_bytes.saturating_add(resp.chunk_len) } }
+    csync_verified_put(h, c, data.view_of())?
+    data
+}
+
+priv fn csync_send_response(stream: u64, status: u8, total_len: u64, chunk_len: u64)
+    -> () needs { FarmTransport } fails { FarmError } {
+    let out = csync_bcas_resp_encode(status, total_len, chunk_len)
+    csync_write_all(stream, out.view_of())?
+}
+
+priv fn csync_reply_status_only(stream: u64, status: u8) -> i32 needs { FarmTransport } {
+    let ok: u64 = try {
+        csync_send_response(stream, status, 0u64, 0u64)?
+        csync_finish(stream)?
+        0u64
+    } catch {
+        _ => 1u64
+    }
+    let _ = ok
+    status.to_i32()
+}
+
+priv fn csync_serve_load(h: view std.sync.Shared<std.sync.Mutex<CasState>>, hash: Hash32)
+    -> (Option<Vec<u8>>, u8) needs { FarmOs } {
+    try {
+        let data = cas_get(h, hash)?
+        (.Some(data), csync_STATUS_OK)
+    } catch {
+        FarmError{kind, message, where_at, fix} => {
+            if kind == FarmErrKind.NotFound {
+                (.None, csync_STATUS_NOT_FOUND)
+            } else if kind == FarmErrKind.Corrupt {
+                (.None, csync_STATUS_CORRUPT)
+            } else {
+                (.None, csync_STATUS_INVALID)
+            }
+        }
+    }
+}
+
+pub fn csync_serve_one(h: view std.sync.Shared<std.sync.Mutex<CasState>>, stream: u64,
+    req: CSyncReq, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> i32
+    needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } fails { FarmError } {
+    let hdr = Vec.filled(csync_BCAS_REQUEST_LEN, 0u8)
+    let rerr: Option<FarmError> = try {
+        csync_read_exact(stream, mut hdr)?
+        .None
+    } catch {
+        FarmError{kind, message, where_at, fix} => .Some(FarmError{kind, message, where_at, fix})
+    }
+    if rerr is .Some(_) {
+        return csync_STATUS_INVALID.to_i32()
+    }
+    let wd: Option<CSyncWireReq> = try {
+        .Some(csync_bcas_req_decode(hdr.view_of())?)
+    } catch {
+        _ => .None
+    }
+    if wd is .None {
+        return csync_reply_status_only(stream, csync_STATUS_INVALID)
+    }
+    let .Some(w) = wd else { return csync_reply_status_only(stream, csync_STATUS_INVALID) }
+    if !hash32_is_zero(req.hash) && !hash32_eq(req.hash, w.hash) {
+        return csync_reply_status_only(stream, csync_STATUS_UNAUTHORIZED)
+    }
+    if !csync_is_authorized(h, w.hash) {
+        return csync_reply_status_only(stream, csync_STATUS_UNAUTHORIZED)
+    }
+    let req_tail = Vec.new<u8>()
+    if w.op == csync_OP_GET_MANY {
+        let tail_err: Option<FarmError> = try {
+            req_tail = csync_read_to_end(stream, csync_MAX_REQUEST_TAIL)?
+            .None
+        } catch {
+            FarmError{kind, message, where_at, fix} => .Some(FarmError{kind, message, where_at, fix})
+        }
+        if tail_err is .Some(_) {
+            return csync_reply_status_only(stream, csync_STATUS_INVALID)
+        }
+        if req_tail.len() < 4u64 {
+            return csync_reply_status_only(stream, csync_STATUS_INVALID)
+        }
+        let count = std.bytes.load_u32_le(req_tail.view_of(), 0u64).to_u64()
+        if req_tail.len() != 4u64 + count * 4u64 {
+            return csync_reply_status_only(stream, csync_STATUS_INVALID)
+        }
+    }
+    let loaded = csync_serve_load(h, w.hash)
+    let (odata, ostatus) = loaded
+    let .Some(data) = odata else {
+        let _ = csync_reply_status_only(stream, ostatus)
+        return ostatus.to_i32()
+    }
+    if w.op == csync_OP_HAS {
+        let resp = csync_bcas_resp_encode(csync_STATUS_OK, data.len(), 0u64)
+        csync_write_all(stream, resp.view_of())?
+        csync_finish(stream)?
+        return csync_STATUS_OK.to_i32()
+    }
+    if w.op == csync_OP_GET_MANY {
+        let total_len = data.len()
+        if total_len == 0u64 || total_len > CHUNK_SIZE {
+            return csync_reply_status_only(stream, csync_STATUS_INVALID)
+        }
+        let count = std.bytes.load_u32_le(req_tail.view_of(), 0u64).to_u64()
+        let body = Vec.new<u8>()
+        let bi: u64 = 0u64
+        while bi < count {
+            let idx = std.bytes.load_u32_le(req_tail.view_of(), 4u64 + bi * 4u64).to_u64()
+            let start = idx * csync_SLICE_BYTES
+            if start >= total_len {
+                return csync_reply_status_only(stream, csync_STATUS_INVALID)
+            }
+            let end0 = start.saturating_add(csync_SLICE_BYTES)
+            let end = if end0 > total_len { total_len } else { end0 }
+            body.push_bytes(data.view_of()[start..end])
+            bi = bi + 1u64
+        }
+        let resp = csync_bcas_resp_encode(csync_STATUS_OK, total_len, body.len())
+        csync_write_all(stream, resp.view_of())?
+        let boff: u64 = 0u64
+        while boff < body.len() {
+            if stop_is_set(stop) {
+                csync_reset(stream, 0u32)
+                return csync_STATUS_INVALID.to_i32()
+            }
+            let remain = body.len() - boff
+            let take = if remain > csync_SLICE_BYTES { csync_SLICE_BYTES } else { remain }
+            csync_write_all(stream, body.view_of()[boff..boff + take])?
+            boff = boff + take
+        }
+        h.with_mutex { mut st => { st.net_out_bytes = st.net_out_bytes.saturating_add(body.len()) } }
+        csync_finish(stream)?
+        return csync_STATUS_OK.to_i32()
+    }
+    let total_len = data.len()
+    if total_len == 0u64 || total_len > CHUNK_SIZE {
+        return csync_reply_status_only(stream, csync_STATUS_INVALID)
+    }
+    if w.offset > total_len {
+        return csync_reply_status_only(stream, csync_STATUS_INVALID)
+    }
+    let avail = total_len - w.offset
+    let take = if w.max_len == 0u64 || w.max_len > avail { avail } else { w.max_len }
+    let resp = csync_bcas_resp_encode(csync_STATUS_OK, total_len, take)
+    csync_write_all(stream, resp.view_of())?
+    let sent: u64 = 0u64
+    while sent < take {
+        if stop_is_set(stop) {
+            csync_reset(stream, 0u32)
+            return csync_STATUS_INVALID.to_i32()
+        }
+        let remain = take - sent
+        let part = if remain > csync_SLICE_BYTES { csync_SLICE_BYTES } else { remain }
+        let from = w.offset + sent
+        csync_write_all(stream, data.view_of()[from..from + part])?
+        sent = sent + part
+    }
+    h.with_mutex { mut st => { st.net_out_bytes = st.net_out_bytes.saturating_add(take) } }
+    csync_finish(stream)?
+    csync_STATUS_OK.to_i32()
+}
+
+pub fn csync_send_need(stream: u64, need: Vec<u32>, c: CasChunk) -> ()
+    needs { std.sys.Clock, FarmTransport } fails { FarmError } {
+    let out = csync_bcas_req_encode(csync_OP_GET_MANY, c.hash, 0u64, c.len.to_u64())
+    out.push_u32_le(need.len().to_u32())
+    for n in need {
+        out.push_u32_le(n)
+    }
+    csync_write_all(stream, out.view_of())?
+    csync_finish(stream)?
+}
+
+pub fn csync_has_all(h: view std.sync.Shared<std.sync.Mutex<CasState>>,
+    chunks: Vec<CasChunk>) -> bool needs { FarmOs } fails { FarmError } {
+    let ok = true
+    for c in chunks {
+        if ok {
+            let got: Option<Vec<u8>> = try {
+                .Some(cas_get_verified_chunk(h, c)?)
+            } catch {
+                _ => .None
+            }
+            if got is .None { ok = false }
+        }
+    }
+    ok
+}
+
+pub fn csync_verified_put(h: view std.sync.Shared<std.sync.Mutex<CasState>>,
+    c: CasChunk, bytes: [u8]) -> ()
+    needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    if !cas_chunk_check(c, bytes) {
+        fail farm_err_at(.Corrupt, "chunk ${cas_hash_hex(c.hash)} failed verification before store", "CAS verified put", "Recompute the chunk descriptor from the exact bytes before storing.")
+    }
+    cas_put(h, c, bytes)?
+}
+
+pub fn csync_verify_and_slice(manifest: ManManifest, bytes: [u8]) -> Vec<CasChunk>
+    fails { FarmError } {
+    if manifest.len != bytes.len() {
+        fail farm_err(.Corrupt, "manifest declares ${manifest.len} bytes but the payload has ${bytes.len()}")
+    }
+    let root = Hash32 { raw: sha256_bytes(bytes) }
+    if !hash32_eq(root, manifest.sha256) {
+        fail farm_err(.Corrupt, "payload SHA-256 does not match the manifest root digest")
+    }
+    let out = Vec.with_capacity<CasChunk>(manifest.chunks.len())
+    let off: u64 = 0u64
+    for ch in manifest.chunks {
+        let n = ch.len.to_u64()
+        if ch.len == 0u32 || n > CHUNK_SIZE {
+            fail farm_err(.Corrupt, "manifest chunk length ${n} is outside 1..=${CHUNK_SIZE}")
+        }
+        if off + n > bytes.len() {
+            fail farm_err(.Corrupt, "manifest chunk extends past the payload end")
+        }
+        let slice = bytes[off..off + n]
+        let bl = Hash32 { raw: blake3_bytes(slice) }
+        let sh = Hash32 { raw: sha256_bytes(slice) }
+        if !hash32_eq(bl, ch.blake3) || !hash32_eq(sh, ch.sha256) {
+            fail farm_err(.Corrupt, "payload chunk at offset ${off} does not match its manifest BLAKE3/SHA-256 digests")
+        }
+        let cas_hash = if hash32_is_zero(ch.blake3) { ch.hash } else { ch.blake3 }
+        out.push(CasChunk { hash: cas_hash, len: ch.len, sha256: sh })
+        off = off + n
+    }
+    if off != bytes.len() {
+        fail farm_err(.Corrupt, "manifest chunks cover ${off} bytes but the payload has ${bytes.len()}")
+    }
+    out
+}
+
+pub fn csync_dial(ep: u64, ticket: [u8], timeout_ms: i64) -> u64
+    needs { FarmTransport } fails { FarmError } {
+    let alpns = Vec.new<str>()
+    alpns.push(ALPN_CAS.clone())
+    try {
+        FarmTransport.connect(ep, ticket, alpns, timeout_ms)?
+    } catch {
+        TransportError{kind, code, message} => fail tp_err_to_farm(TransportError.new(kind, code, message))
+    }
+}
+
+pub fn csync_fetch_conn(h: view std.sync.Shared<std.sync.Mutex<CasState>>, conn: u64,
+    c: CasChunk, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<u8>
+    needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } fails { FarmError } {
+    let stream: u64 = try {
+        FarmTransport.open_stream(conn, StreamMode.Bidi.to_u8().to_u32(), 0i32, csync_timeout_ms())?
+    } catch {
+        TransportError{kind, code, message} => fail tp_err_to_farm(TransportError.new(kind, code, message))
+    }
+    defer {
+        let _: u64 = try {
+            tp_close_stream(stream)?
+            0u64
+        } catch {
+            _ => 0u64
+        }
+    }
+    csync_fetch_one(h, stream, c, stop)?
+}

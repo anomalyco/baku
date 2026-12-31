@@ -272,6 +272,16 @@ pub fn uninstall(role: &str) -> io::Result<()> {
     uninstall_at(&layout.definition(role))
 }
 
+/// Whether the per-user supervision definition for `role` currently exists.
+///
+/// Read-only: it only checks the definition file for `"home"` or `"worker"`.
+pub fn status(role: &str) -> io::Result<bool> {
+    let role = Role::parse(role)?;
+    let home = user_home()?;
+    let layout = Layout::new(&home, current_kind(), None);
+    Ok(layout.definition(role).is_file())
+}
+
 fn current_kind() -> Kind {
     #[cfg(target_os = "macos")]
     {

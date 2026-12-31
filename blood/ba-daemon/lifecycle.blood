@@ -199,7 +199,7 @@ priv fn lc_same_stat(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> bool {
     ad == bd && ai == bi
 }
 
-priv fn lc_request_actor_stop(ctx: DaemonCtx) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+priv fn lc_request_actor_stop(ctx: DaemonCtx) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     Os.atomic_store(ctx.stop_requested, 1u64)
     Os.atomic_store(ctx.shutdown, 1u64)
     jobs_cancel_running("Daemon interrupted by signal")
@@ -219,7 +219,7 @@ priv fn lc_abort_startup(
     initial_rss: u64,
     lock_fd: i32,
     lock_path: str,
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     renderer_shutdown()
     if eng != 0u64 {
         ba_bridge.Bridge.eng_free(eng)
@@ -238,7 +238,7 @@ priv fn lc_abort_startup(
 }
 
 /// Watch signals, the session `LifeLock`, and the bound socket's `(dev, ino)`.
-pub fn lifecycle_watcher_thread() needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+pub fn lifecycle_watcher_thread() needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     let ctx = ctx_load()
     let meta = ctx_get_meta(ctx)
     let socket_path = meta.socket_path
@@ -250,7 +250,7 @@ pub fn lifecycle_watcher_thread() needs { Os, ba_bridge.Bridge, std.sys.Stdio } 
     let bound_id = os_stat_pair(socket_path)
 
     loop {
-        Os.sleep_ms(LC_WATCH_TICK_MS)
+        os_sleep_ms(LC_WATCH_TICK_MS)
 
         if Os.atomic_load(ctx.watcher_stop) != 0u64 || ctx_is_shutdown(ctx) {
             break
@@ -323,7 +323,7 @@ pub fn lifecycle_watcher_thread() needs { Os, ba_bridge.Bridge, std.sys.Stdio } 
 }
 
 /// Run the full `ba-daemon` lifecycle on the main OS thread.
-pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge, std.sys.Env, std.sys.Stdio } {
+pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
     let root = opts.runtime_root.clone()
     let session = opts.session_id.clone()
     let socket_path = opts.socket_path.clone()
@@ -373,7 +373,7 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
             if Os.signal_received() != 0i32 {
                 return 0
             }
-            Os.sleep_ms(25u64)
+            os_sleep_ms(25u64)
             continue
         }
         if Os.signal_received() != 0i32 {
@@ -384,7 +384,7 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
         return 1
     }
 
-    let pid = Os.getpid()
+    let pid = os_getpid()
     let pid_bytes = ba_bridge.u32_le_bytes(pid)
     if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_LIFE_LOCK_RECORD, pid_bytes) != 0 {
         let err = lc_err_or("failed to build session lock record")

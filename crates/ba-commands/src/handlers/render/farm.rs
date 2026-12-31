@@ -1119,7 +1119,7 @@ fn load_resume_sidecar(out_dir: &Path, expected_key: &[u8; 32]) -> std::collecti
     out
 }
 
-fn clear_resume_sidecar(out_dir: &Path) {
+pub(super) fn clear_resume_sidecar(out_dir: &Path) {
     let _ = std::fs::remove_file(out_dir.join(RESUME_SIDECAR));
 }
 

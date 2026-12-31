@@ -2000,7 +2000,6 @@ fn p_bb_26_04_pbt_post_crash_corrupt_frames_and_sidecar_repair() {
 /// `--cloud-only --invite` must never dispatch frames to a paired LAN worker
 /// when the cloud worker dies/is revoked (or while it runs).
 #[test]
-#[ignore = "known-bug: crates/ba-daemon/src/farm/ipc.rs:819 passes the session's LAN generation to start_cloud_stream and crates/ba-farm/src/broker/cloud.rs:774-778,805-809 stores Access { lan: generation, skip_home: true }, so Access::includes (broker.rs:482-487) still admits paired LAN workers on --cloud-only renders and silently finishes on LAN when the cloud worker is killed and revoked"]
 fn p_bb_26_04_cloud_only_must_not_use_paired_lan_worker() {
     let prop = "P-BB-26-04-CLOUD-LAN";
     let Some(real) = require_cycles(prop) else {
@@ -2065,7 +2064,6 @@ fn p_bb_26_04_cloud_only_must_not_use_paired_lan_worker() {
 /// session daemon must still classify the disconnect as `broker_offline` in
 /// `error.details.reason` rather than returning a bare `BLENDER_ERROR`.
 #[test]
-#[ignore = "known-bug: crates/ba-daemon/src/farm/ipc.rs:1585-1586 maps local Pixels write errors with failed() instead of broker_failed(), and ipc.rs:1009 (plus ipc_bin.rs:111) calls set_read_timeout on every reply iteration where macOS returns EINVAL (os error 22) on a peer-closed AF_UNIX socket which is_broker_disconnect (ipc.rs:1123-1141) omits, dropping error.details.reason = 'broker_offline'"]
 fn p_bb_26_04_home_sigkill_hybrid_tags_broker_offline() {
     let prop = "P-BB-26-04-BROKER-OFFLINE";
     let Some(real) = require_cycles(prop) else {
