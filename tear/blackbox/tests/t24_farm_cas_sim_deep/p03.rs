@@ -445,9 +445,9 @@ fn build_linked_fixture(cluster: &mut FarmCluster, prop: &str) -> Vec<u8> {
     fs::create_dir_all(&assets).expect("create linked assets dir");
     let green_path = assets.join("green.png");
     let blue_path = assets.join("blue.png");
-    write_noise_png(&green_path, 512, 512, 0x51ee_d001, [10, 240, 20])
+    write_noise_png(&green_path, 1024, 1024, 0x51ee_d001, [10, 240, 20])
         .expect("write green noise png");
-    write_noise_png(&blue_path, 512, 512, 0x51ee_d002, [20, 50, 240])
+    write_noise_png(&blue_path, 1024, 1024, 0x51ee_d002, [20, 50, 240])
         .expect("write blue noise png");
     let green = fs::read(&green_path).expect("read green png");
     let blue = fs::read(&blue_path).expect("read blue png");
