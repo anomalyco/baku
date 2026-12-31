@@ -2356,11 +2356,30 @@ priv fn dentry_write_home_port(path: str, port: u16) needs { std.sys.Fs, std.sys
 }
 
 priv fn dentry_trust_open_checked(dir: str, role: Role, tpaths: TrustPaths) -> TrustStore needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { FarmError } {
-    try {
-        trust_open(dir, role, tpaths)?
-    } catch {
-        FarmError { message, .. } => { fail dentry_err(.Permanent, "cannot open farm trust: ${message}", "farm trust", "check the trust directory, identity.key and workers.json") }
+    // broker.lock is already held here; briefly retry .Conflict in case a
+    // short-lived offline `--farm-admin id` probe holds the trust lock before
+    // admin.sock is bound.
+    let deadline = fos_now_ms() + 500u64
+    let last_msg = ""
+    while true {
+        let opened: Option<TrustStore> = try {
+            Option.Some(trust_open(dir.clone(), role, tpaths.clone())?)
+        } catch {
+            FarmError { kind, message, .. } => {
+                if kind is .Conflict && fos_now_ms() < deadline {
+                    last_msg = message
+                    fos_sleep_ms(10u64)
+                    Option.None
+                } else {
+                    fail dentry_err(.Permanent, "cannot open farm trust: ${message}", "farm trust", "check the trust directory, identity.key and workers.json")
+                }
+            }
+        }
+        if opened is .Some(store) {
+            return store
+        }
     }
+    fail dentry_err(.Permanent, "cannot open farm trust: ${last_msg}", "farm trust", "check the trust directory, identity.key and workers.json")
 }
 // ---------------- home broker ----------------
 
