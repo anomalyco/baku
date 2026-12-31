@@ -1,5 +1,10 @@
 # Baku Contributor & Agent Rules
 
+## NO ARBITRARY TIMEOUTS, CAPS, OR LIMITS — EVER
+- **DO NOT ADD ANY ARBITRARY TIMEOUTS, CAPS, OR LIMITS ANYWHERE IN BAKU — NO HARDCODED WALL-CLOCK DEADLINES, NO ARTIFICIAL FRAME/PARTICLE/RESOLUTION/SIZE/MEMORY/COUNT CEILINGS, NO SILENT CLAMPS OR TRUNCATIONS!**
+- **LONG-RUNNING LIVE OPERATIONS (REMOTE BAKES, FLUID/CLOTH/SNOW/HAIR SIMS, MULTI-GIGABYTE TRANSFERS, HEAVY CYCLES RENDERS, CLOUD PROVISIONING) MUST NEVER BE KILLED BY AN ARBITRARY WALL-CLOCK TIMEOUT WHILE ACTIVELY MAKING PROGRESS OR HEARTBEATING!**
+- **USE REAL LIVENESS HEARTBEATS, EXPLICIT CANCELLATION, USER-CONFIGURED BUDGETS, AND REAL SAFETY INVARIANTS ONLY (INTEGER OVERFLOW, SLICE/FILE BOUNDS, POINTER CYCLE DETECTION, PATH CONFINEMENT, REAL HARDWARE/DRIVER LIMITS) — NEVER INVENTED LIMITS!**
+
 ## Zero JSON — Forbidden Everywhere
 - **JSON is forbidden in Baku — everywhere.** Do not introduce JSON on the wire, in IPC/RPC protocols, in frame/plate/render/sim caches, in receipts or manifests, in scene/motion/physics/mesh/hair/cloth/snow/fluid data, or in new configs or internal APIs.
 - Use **packed, versioned, little-endian binary formats** for all wire protocols, caches, manifests, receipts, and data (`baku.bin-rpc/1` `BKU1`/`BKU2`, `BSG1`, `BAHAIR03`, `BSC1`, `BEV2`, `.bmot`, `.bfluid`, `.bsnow`, `BPRF`, etc.).
@@ -19,10 +24,11 @@
 
 ## Parity & Correctness
 - **Blender >= 5.0 parity only:** target strict Blender / Cycles 5.3 parity. Do not add legacy pre-5.0 shims.
-- **No arbitrary caps or workarounds:** never invent artificial size, dimension, resolution, count, or budget ceilings that do not exist in stock Blender/Cycles. Keep only real safety checks (integer overflow, slice/file bounds, pointer cycle detection, path confinement).
+- **NO ARBITRARY TIMEOUTS, CAPS, LIMITS, OR WORKAROUNDS:** NEVER invent artificial wall-clock timeouts or size, dimension, resolution, count, or budget ceilings that do not exist in stock Blender/Cycles. Keep only real safety checks (integer overflow, slice/file bounds, pointer cycle detection, path confinement) and real liveness heartbeats.
 - **Generic engine core:** keep domain/character logic out of Baku core; expose generic extension hooks (`ba-ext` v2 / `BEV2`) instead.
 - **C ABI stability:** never reorder, remove, or repurpose existing `BaHostApi` slots; append new slots only.
 - **Never weaken existing test assertions** to make a test pass; fix the root cause.
+
 ## Skill & Guide Hygiene (Eval-Gated)
-- **Keep `SKILL.md` and `ba guide` terse and zero-bloat.** Treat every edit to `.opencode/skills/baku/SKILL.md`, `crates/ba-cli/src/shape_guide.rs`, or guide references with extreme care—never pile on prose, repetition, or negative "don't do X" rules.
+- **Keep `SKILL.md` and `ba guide` terse and zero-bloat.** Treat every edit to `.opencode/skills/baku/SKILL.md`, `blood/ba-spec/guide.md`, or guide references with extreme care—never pile on prose, repetition, or negative "don't do X" rules.
 - **Every skill or guide change must be backed by evals:** cover any addition or modification with a new or extended real end-to-end eval scenario in `crates/ba-bench`, and verify existing evals do not regress.
