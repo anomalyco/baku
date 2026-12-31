@@ -78,7 +78,7 @@ impl LeaseDescriptor {
         let revision = u64::read(&mut b)?;
         let root = H::read(&mut b)?;
         let n = u32::read(&mut b)? as usize;
-        if n > wire::MAX_ENTRIES || b.len() != 56 * n {
+        if 56usize.checked_mul(n) != Some(b.len()) {
             return Err(Error::Size);
         }
         let mut entries = Vec::with_capacity(n);

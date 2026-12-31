@@ -5,7 +5,7 @@
 //! Only what reports progress is timed: once a render has written its first frame, every later
 //! frame, and each frame's stats after the last, must come within
 //! `max(floor, MULTIPLE x the slowest frame of this render)`, the floor being
-//! config.render_stall_secs (default 300 s). What reports nothing until it ends is not timed:
+//! config.render_stall_secs (default 0, disabled; opt-in). What reports nothing until it ends is not timed:
 //! everything before the first frame (loading, kernel compiles, the frame itself, so a single
 //! frame never is: a slow 8K still and a hang look the same) and the MP4 encode. Time queued for
 //! GPU admission or waiting for farm commits never counts. Heartbeats and cancel still apply throughout.
@@ -376,6 +376,14 @@ mod tests {
         assert!(w.expired(secs(86_706)));
         w.progress(secs(86_445), &written(2, 2), false);
         assert_eq!(w.limit(), secs(400));
+    }
+
+    #[test]
+    fn zero_floor_never_expires() {
+        let mut w = Watch::new(Duration::ZERO, None);
+        w.begin(secs(0));
+        w.progress(secs(1), &written(1, 1), false);
+        assert!(!w.expired(secs(1_000_000)));
     }
 
     #[test]

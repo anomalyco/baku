@@ -215,6 +215,15 @@ fn push_text(
     }
 }
 
+fn minor_tick_count(span: f32, minor: f32) -> Result<i32> {
+    let count = (span / minor).round();
+    ensure!(
+        count.is_finite() && (0.0..=i32::MAX as f32).contains(&count),
+        "invalid ruler tick count"
+    );
+    Ok((count as i32).max(1))
+}
+
 fn choose_steps(max_span: f32) -> (f32, f32, usize) {
     if max_span <= 0.16 {
         (0.02, 0.005, 2)
@@ -357,7 +366,7 @@ pub fn build_ortho_rulers(opts: &Value) -> Result<(Geometry, Geometry)> {
     );
 
     // Horizontal ticks (pointing UP above top spine), labels & vertical grid lines
-    let n_minor_h = (((h1 - h0) / minor).round() as i32).clamp(1, 400);
+    let n_minor_h = minor_tick_count(h1 - h0, minor)?;
     let major_ratio = (major / minor).round().max(1.0) as i32;
     let base_idx_h = (h0 / minor).round() as i32;
     for step in 0..=n_minor_h {
@@ -403,7 +412,7 @@ pub fn build_ortho_rulers(opts: &Value) -> Result<(Geometry, Geometry)> {
     }
 
     // Vertical ticks, labels & horizontal grid lines
-    let n_minor_v = (((v1 - v0) / minor).round() as i32).clamp(1, 400);
+    let n_minor_v = minor_tick_count(v1 - v0, minor)?;
     let base_idx_v = (v0 / minor).round() as i32;
     for step in 0..=n_minor_v {
         let idx = base_idx_v + step;
@@ -602,6 +611,29 @@ mod tests {
         assert_eq!(format_coord(-0.000_001, 2), "0");
         assert_eq!(format_coord(0.25, 2), "0.25");
         assert_eq!(format_coord(-0.10, 2), "-0.1");
+        Ok(())
+    }
+
+    #[test]
+    fn ruler_ticks_scale_beyond_previous_cap() -> Result<()> {
+        let (ax, gr) = build_ortho_rulers(&json!({
+            "min": [0.0, 0.0, 0.0],
+            "max": [60.0, 60.0, 60.0],
+            "view": "front",
+        }))?;
+        assert_valid_mesh(&ax, "wide.axes");
+        assert_valid_mesh(&gr, "wide.grid");
+        assert!(
+            gr.positions.len() > 1_500,
+            "grid should span more than 400 minor ticks: {}",
+            gr.positions.len()
+        );
+        assert!(build_ortho_rulers(&json!({
+            "min": [-1.0e38, 0.0, 0.0],
+            "max": [1.0e38, 0.0, 0.0],
+            "view": "front",
+        }))
+        .is_err());
         Ok(())
     }
 

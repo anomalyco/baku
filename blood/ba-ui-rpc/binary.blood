@@ -1901,7 +1901,7 @@ priv fn b1_payloads_inner(r: Response, n: u64, metadata: u64) -> u64 fails { B1E
             0u64
         },
         .EditListProjects { projects } => {
-            if n != 0u64 || projects.len() > 64u64 { return b1_bad()? }
+            if n != 0u64 { return b1_bad()? }
             let i: u64 = 0
             while i < projects.len() {
                 let p = projects[i]

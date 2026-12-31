@@ -317,7 +317,7 @@ pub fn import_bvh_str(
 
             if update_scene_fps && bvh.frame_time > 1e-6 {
                 let scene = engine.active_scene()?;
-                let fps = (1.0 / bvh.frame_time).round().clamp(1.0, 240.0) as i64;
+                let fps = (1.0 / bvh.frame_time).round().clamp(1.0, 32767.0) as i64;
                 let _ = engine.set_json(scene, "render.fps", json!(fps));
             }
             if update_scene_duration && !bvh.frames.is_empty() {

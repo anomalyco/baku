@@ -12,8 +12,6 @@ use ba_core::dom::ShimError;
 use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 
-const MAX_BMESH_OPS: usize = 128;
-
 fn validation(message: impl Into<String>) -> CommandError {
     CommandError::new(ErrorCode::ValidationError, message)
         .with_hint("Run `ba describe <command>` to inspect the expected mesh fields.")
@@ -27,13 +25,6 @@ fn validate_ops(params: &Value) -> Result<&[Value], CommandError> {
         .ok_or_else(|| validation("mesh.bmesh_ops requires an 'ops' array"))?;
     if ops.is_empty() {
         return Err(validation("'ops' must contain at least one operation"));
-    }
-    if ops.len() > MAX_BMESH_OPS {
-        return Err(validation(format!(
-            "Too many ops ({}); maximum is {MAX_BMESH_OPS}",
-            ops.len()
-        ))
-        .with_details(json!({"count": ops.len(), "max": MAX_BMESH_OPS})));
     }
     for (index, op) in ops.iter().enumerate() {
         let map = op
@@ -1672,7 +1663,6 @@ mod tests {
             json!([{"op": 3}]),
             json!([{"cuts": 2}]),
             json!([]),
-            Value::Array(vec![json!({"op": "recalc_normals"}); 129]),
         ] {
             let error = fail(&mut h, "Cube", bad.clone());
             assert_eq!(error.code, ErrorCode::ValidationError, "{bad}: {error:?}");

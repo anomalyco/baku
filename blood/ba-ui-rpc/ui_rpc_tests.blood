@@ -1218,3 +1218,25 @@ test "t_daemon_codec_bku1_sample_and_session_list" {
     std.test.assert_eq("session rpc id", std.bytes.load_u32_le(lframe, 4u64), 31u32)
 }
 
+test "t_removed_arbitrary_caps_accept_large_valid_inputs" {
+    std.test.assert_eq("preview 4096", Call.valid(.Preview { session: "s".clone(), width: 4096u32, height: 4096u32, camera: Option<str>.None }), true)
+    std.test.assert_eq("preview 65536", Call.valid(.Preview { session: "s".clone(), width: 65536u32, height: 65536u32, camera: Option<str>.None }), true)
+    std.test.assert_eq("preview too large", Call.valid(.Preview { session: "s".clone(), width: 65537u32, height: 4u32, camera: Option<str>.None }), false)
+    std.test.assert_eq("lint top", Call.valid(.Lint { session: "s".clone(), include_static: false, top: 5000u32, rig: false }), true)
+    std.test.assert_eq("edit frame max", Call.valid(.EditFrame {
+        project_id: "0123456789abcdef0123456789abcdef".clone(), shot: "s".clone(), take: "t".clone(),
+        source_frame: 0i32, max_width: 16384u32, max_height: 16384u32, format: 0u8, slot: 0u8,
+        generation: 0u64, prefetch: false, client_id: 0u64,
+    }), true)
+    std.test.assert_eq("raw frame 4096", be_frame_size(4096u32, 4096u32, 0u8, 50331648u64), true)
+    std.test.assert_eq("raw frame overflow", be_frame_size(4294967295u32, 4294967295u32, 0u8, 1u64), false)
+    std.test.assert_eq("raw frame wire bound", be_frame_size(4096u32, 4096u32, 0u8, 67108865u64), false)
+    std.test.assert_eq("playback range >4096", b1_playback_range_valid(Option<i32>.Some(0i32), Option<i32>.Some(5000i32), Option<bool>.None), true)
+    std.test.assert_eq("playback range inverted", b1_playback_range_valid(Option<i32>.Some(4i32), Option<i32>.Some(3i32), Option<bool>.None), false)
+    match playback_layout_new(5000u64, 1u64, 0u64, 0u64, 0u64) {
+        .Some(v) => std.test.assert_eq("playback layout bytes", v.bytes, 325000u64),
+        .None => std.test.assert_msg(false, "playback layout >4096 failed"),
+    }
+    std.test.assert_eq("playback layout total", (playback_layout_new(5000u64, 100000u64, 0u64, 0u64, 0u64) is .None), true)
+}
+

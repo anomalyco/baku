@@ -4,7 +4,6 @@ namespace ba_remote_edit
 // Content is resolved at registration; a changed head invalidates the entire
 // index. An in-flight read owns one immutable revision for its lifetime.
 
-pub const REGISTRY_MAX_ROOTS: u64 = 64u64
 pub const REGISTRY_CACHE_BUDGET: u64 = 268435456u64
 pub const REGISTRY_DECODE_LIMIT: u64 = 4u64
 pub const REGISTRY_OUTPUT_LIMIT: u64 = 1u64
@@ -271,9 +270,6 @@ pub struct Registry {
 }
 
 pub fn Registry.open(roots: Vec<str>, read_only: bool, host: str) -> Registry needs { std.sys.Fs, ba_bridge.Bridge } fails { RemoteEditError } {
-    if roots.len() > REGISTRY_MAX_ROOTS {
-        fail edit_error("too many projects")
-    }
     let projects = std.BTreeMap.new<str, Binding>()
     for root in roots {
         let dir = try { std.sys.Fs.resolve(root)? } catch { _ => fail edit_error("cannot open project") }

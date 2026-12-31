@@ -232,19 +232,13 @@ impl BloodRenderer {
             denoise,
             need_linear,
         )?;
-        let started = Instant::now();
-        let timeout = Duration::from_secs(600);
         let result = {
             let live = self.live.as_ref().unwrap();
             loop {
                 if super::jobs::is_cancelled() {
                     break Err(anyhow::anyhow!("The render was cancelled"));
                 }
-                let left = timeout.saturating_sub(started.elapsed());
-                if left.is_zero() {
-                    break Err(anyhow::anyhow!("live Cycles frame timed out"));
-                }
-                match live.recv_request_timeout(request_id, left.min(Duration::from_millis(50))) {
+                match live.recv_request_timeout(request_id, Duration::from_millis(50)) {
                     Ok(frame) => {
                         if frame.samples_done >= target {
                             break Ok(frame);

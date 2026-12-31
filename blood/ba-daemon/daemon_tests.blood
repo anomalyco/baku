@@ -384,7 +384,7 @@ test "observe encoding and integer parsing helpers" {
     assert obs_parse_i32("-") is .None
 }
 
-test "observe mailbox init, FIFO push/pop, retain, limit, and free drain" {
+test "observe mailbox init, FIFO push/pop, retain, many observers, and free drain" {
     provide { Os } {
         let ctx = ctx_new(DaemonMeta.empty(), 0u8, 0u64)
         observe_free()
@@ -443,11 +443,11 @@ test "observe mailbox init, FIFO push/pop, retain, limit, and free drain" {
         assert observe_is_empty()
         assert observe_pop() is .None
 
-        // Fill to OBS_MAX_OBSERVERS and verify the next push is rejected.
+        // Twelve concurrent observers must all be admitted (no fixed cap).
         let held_ch = Vec.new<u64>()
         let held_c = Vec.new<u64>()
         let i: u64 = 0u64
-        while i < OBS_MAX_OBSERVERS {
+        while i < 12u64 {
             let hc = Os.chan_new()
             let ha = Os.atomic32_new(0u32)
             assert observe_push(ctx, r_scene, hc, ha)
@@ -455,11 +455,8 @@ test "observe mailbox init, FIFO push/pop, retain, limit, and free drain" {
             held_c.push(ha)
             i = i + 1u64
         }
-        let extra_ch = Os.chan_new()
-        let extra_c = Os.atomic32_new(0u32)
-        assert !observe_push(ctx, r_scene, extra_ch, extra_c)
-        Os.chan_release(extra_ch)
-        Os.atomic32_release(extra_c)
+        assert held_ch.len() == 12u64
+        assert !observe_is_empty()
 
         // observe_free drains queued items and closes their reply channels.
         observe_free()
@@ -497,9 +494,15 @@ test "lifecycle_unclaimed_lease_ns parses BAKU_UNCLAIMED" {
         test_setenv("BAKU_UNCLAIMED", "45")
         assert lifecycle_unclaimed_lease_ns() == 45u64 * sec
 
-        // Clamped to MAX_UNCLAIMED_SECS (24h = 86400s).
+        // Large leases are honored without a 24h cap; overflow saturates.
         test_setenv("BAKU_UNCLAIMED", "999999")
-        assert lifecycle_unclaimed_lease_ns() == 86400u64 * sec
+        assert lifecycle_unclaimed_lease_ns() == 999999u64 * sec
+
+        test_setenv("BAKU_UNCLAIMED", "18446744074")
+        assert lifecycle_unclaimed_lease_ns() == std.u64.MAX
+
+        test_setenv("BAKU_UNCLAIMED", "18446744073709551615")
+        assert lifecycle_unclaimed_lease_ns() == std.u64.MAX
 
         test_setenv("BAKU_UNCLAIMED", "not-a-lease")
         assert lifecycle_unclaimed_lease_ns() == 0u64
@@ -574,5 +577,47 @@ test "jobs submit, take_next, finish, cancel, checkpoint, and restore" {
 
         jobs_free()
         ctx_free(ctx)
+    }
+}
+
+test "jobs event backlog retains every progress event" {
+    provide { std.sys.Host, Os } {
+        jobs_init(16u64)
+        let sub = jobs_submit("render.sequence", 0u8, str_to_bytes("params"), "req-ev", "")
+        assert sub.ok
+        let id = sub.job_id.clone()
+        let .Some(h) = jq_load_handles() else {
+            assert false
+            return
+        }
+        let events = Vec.new<JqEvent>()
+        let i: u64 = 0u64
+        while i < 2400u64 {
+            events.push(JqEvent {
+                seq: i + 1u64,
+                frame: 0i32,
+                frames_done: 0i32,
+                total_frames: 0i32,
+                progress_bits: 0u64,
+                stage: "running",
+                raw_blob: Vec.new<u8>(),
+            })
+            i = i + 1u64
+        }
+        jq_save_events(h, id, events)
+        let loaded = jq_load_events(h, id)
+        assert loaded.len() == 2400u64
+        assert loaded[0u64].seq == 1u64
+        assert loaded[0u64].stage == "running"
+        assert loaded[2399u64].seq == 2400u64
+
+        let w = jobs_subscribe(id, 0u64)
+        assert w.found
+        assert !w.terminal
+        assert w.initial_events.len() == 2400u64
+        jobs_unsubscribe(id, w.sub_id)
+        Os.chan_release(w.chan)
+
+        jobs_free()
     }
 }

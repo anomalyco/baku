@@ -403,7 +403,6 @@ fn solve(
         let mut settings = s;
         settings.budget_mb = settings
             .budget_mb
-            .min(2048)
             .saturating_sub(bytes.div_ceil(1 << 20) as u32);
         let mut solver = if contact {
             Solver::new(topology, settings, &positions, &faces)

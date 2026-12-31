@@ -19,7 +19,6 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 type Result<T> = std::result::Result<T, CommandError>;
-const MAX_TRIANGLES: usize = 2_000_000;
 
 enum Input {
     Mesh(MeshGL),
@@ -119,12 +118,10 @@ impl Input {
         p: &Value,
         remaining: &mut usize,
     ) -> Result<Self> {
-        // Bound aggregate work before expanding high resolution primitives.
+        // Check the aggregate triangle count without imposing an arbitrary ceiling.
         let mut charge = |n: usize| {
-            *remaining = remaining.checked_sub(n).ok_or_else(|| {
-                validation(format!(
-                    "mesh.boolean: at most {MAX_TRIANGLES} input triangles"
-                ))
+            *remaining = remaining.checked_add(n).ok_or_else(|| {
+                validation("mesh.boolean: input triangle count overflows")
             })?;
             Ok::<_, CommandError>(())
         };
@@ -348,7 +345,7 @@ fn read_inputs(
 ) -> Result<(Input, Vec<Input>)> {
     let read = |shown: &NativeEngine| {
         let objects = capture::objects(shown)?;
-        let mut remaining = MAX_TRIANGLES;
+        let mut remaining = 0usize;
         let base = Input::read(shown, &objects, base, &mut remaining)?;
         let cutters = cutters
             .iter()

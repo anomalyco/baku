@@ -843,7 +843,7 @@ fn unpack(packed: &[PackedVertex], indices: &[u8], with_stain: bool) -> SnowMesh
     };
     let workers = std::thread::available_parallelism()
         .map_or(4, usize::from)
-        .min(12);
+        .max(1);
     let chunk = n.div_ceil(workers).max(1 << 15);
     let SnowMesh {
         positions,

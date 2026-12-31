@@ -4,7 +4,6 @@ use bytemuck::Pod;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, mpsc},
-    time::Duration,
 };
 use wgpu::{BufferUsages as Usage, util::DeviceExt};
 
@@ -315,7 +314,7 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
         if let Some(gpu) = &self.0 {
             gpu.context.device.poll(wgpu::PollType::Wait {
                 submission_index: None,
-                timeout: Some(Duration::from_secs(120)),
+                timeout: None,
             })?;
         }
         Ok(())
@@ -349,7 +348,7 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
             let _ = tx.send(r);
         });
         self.wait()?;
-        rx.recv_timeout(Duration::from_secs(5))??;
+        rx.recv()??;
         let mut out = vec![T::zeroed(); data.len()];
         bytemuck::cast_slice_mut(&mut out).copy_from_slice(&slice.get_mapped_range()?);
         stage.unmap();

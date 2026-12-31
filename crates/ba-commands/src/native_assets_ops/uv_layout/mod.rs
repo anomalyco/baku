@@ -14,10 +14,6 @@ use std::path::{Path, PathBuf};
 pub(super) type Result<T> = std::result::Result<T, String>;
 
 const BLENDER_VERSION: &str = "5.3.0";
-const MAX_TILE_PIXELS: u64 = 64 * 1024 * 1024;
-const MAX_EXPORT_PIXELS: u64 = 256 * 1024 * 1024;
-const MAX_LAYOUT_TILES: usize = 1024;
-const MAX_LAYOUT_SHAPES: usize = 4_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tiles {
@@ -93,8 +89,8 @@ impl Params {
         };
         let (width, height) = match kwargs.get("size").and_then(Value::as_array) {
             Some(arr) if arr.len() >= 2 => (
-                arr[0].as_i64().unwrap_or(1024).clamp(8, 32768) as i32,
-                arr[1].as_i64().unwrap_or(1024).clamp(8, 32768) as i32,
+                arr[0].as_i64().unwrap_or(1024).clamp(8, i64::from(i32::MAX)) as i32,
+                arr[1].as_i64().unwrap_or(1024).clamp(8, i64::from(i32::MAX)) as i32,
             ),
             _ => (1024, 1024),
         };
@@ -278,23 +274,6 @@ pub fn export_direct(engine: &NativeEngine, params: &Params) -> Result<Vec<PathB
                 tiles.insert([0, 0], Vec::new());
             }
         }
-    }
-    if tiles.len() > MAX_LAYOUT_TILES {
-        return Err(format!(
-            "uv.export_layout exceeds {MAX_LAYOUT_TILES} tile limit"
-        ));
-    }
-    let tile_pixels = u64::from(params.width.max(1) as u32)
-        .saturating_mul(u64::from(params.height.max(1) as u32));
-    if params.mode == Mode::Png
-        && (tile_pixels > MAX_TILE_PIXELS
-            || tile_pixels.saturating_mul(tiles.len() as u64) > MAX_EXPORT_PIXELS)
-    {
-        return Err("uv.export_layout PNG pixel budget exceeded".into());
-    }
-    let total_shapes: usize = tiles.values().map(Vec::len).sum();
-    if params.mode != Mode::Png && total_shapes > MAX_LAYOUT_SHAPES {
-        return Err("uv.export_layout shape budget exceeded".into());
     }
     let base = PathBuf::from(&params.filepath);
     let blend_path = engine.file_path();

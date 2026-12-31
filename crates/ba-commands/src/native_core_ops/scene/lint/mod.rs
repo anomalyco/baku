@@ -22,7 +22,7 @@ use crate::native_core_ops::geom::{
     bvh::intersection_segments,
     capture,
     math::M4,
-    select::{Hierarchy, MAX_FRAMES},
+    select::Hierarchy,
 };
 use crate::native_core_ops::spatial::clearance::at_frames_shown;
 use crate::native_core_ops::support::validation;
@@ -48,7 +48,7 @@ fn matrix(m: &M4) -> DMat4 {
 fn frames(params: &Value) -> Result<Option<Vec<i64>>, CommandError> {
     let bad = || {
         validation(
-            "Use --frames START:END [--step N], one frame or a JSON frame array (-1048574..1048574; max 10000 samples)",
+            "Use --frames START:END [--step N], one frame or a JSON frame array (-1048574..1048574)",
         )
     };
     let check = |n: i64| {
@@ -62,7 +62,7 @@ fn frames(params: &Value) -> Result<Option<Vec<i64>>, CommandError> {
     if let Some((a, b)) = params["frames"].as_str().and_then(|s| s.split_once(':')) {
         let a = check(a.parse().map_err(|_| bad())?)?;
         let b = check(b.parse().map_err(|_| bad())?)?;
-        if step < 1 || b < a || (b - a) / step >= MAX_FRAMES as i64 {
+        if step < 1 || b < a {
             return Err(bad());
         }
         return Ok(Some((a..=b).step_by(step as usize).collect()));
@@ -79,7 +79,7 @@ fn frames(params: &Value) -> Result<Option<Vec<i64>>, CommandError> {
         Value::String(s) => vec![check(s.parse().map_err(|_| bad())?)?],
         v => vec![check(v.as_i64().ok_or_else(bad)?)?],
     };
-    if list.is_empty() || list.len() > MAX_FRAMES {
+    if list.is_empty() {
         return Err(bad());
     }
     list.sort_unstable();

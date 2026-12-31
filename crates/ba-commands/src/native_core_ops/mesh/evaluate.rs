@@ -23,9 +23,6 @@ use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-/// The most vertices, normals and face corners one request may read or return.
-const MAX_ELEMENTS: usize = 8_000_000;
-
 /// `ModifierData.mode`: shown in viewports, shown in renders.
 const MODE_VIEWPORT: i64 = 1;
 const MODE_RENDER: i64 = 2;
@@ -629,9 +626,11 @@ fn gpu_inputs(
 ) -> Result<(Mesh, Vec<Modifier>, Vec<ArmatureBinding>), String> {
     let object = mesh_object(engine, name).map_err(|e| e.message)?;
     let base = engine.mesh_read(object).map_err(|e| e.to_string())?;
-    if base.positions.len() * 2 + base.corner_verts.len() > MAX_ELEMENTS {
-        return Err("mesh exceeds evaluation limit".into());
-    }
+    base.positions
+        .len()
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(base.corner_verts.len()))
+        .ok_or("mesh element count overflows")?;
     if base.custom_normals.is_some() {
         return Err("existing custom normals require Blender".into());
     }
@@ -843,11 +842,11 @@ fn gpu_inputs(
                     3 => None,
                     _ => return Err("unsupported DISPLACE direction".into()),
                 };
-                Modifier::Displace {
-                    axis,
-                    distance: ((1.0 - m.float("midlevel")) * m.float("strength"))
-                        .clamp(-10000.0, 10000.0),
+                let distance = (1.0 - m.float("midlevel")) * m.float("strength");
+                if !distance.is_finite() {
+                    return Err("DISPLACE strength is out of range".into());
                 }
+                Modifier::Displace { axis, distance }
             }
             "SHRINKWRAP" => {
                 let Some(modifier) = shrinkwrap(engine, name, m)? else {
@@ -1338,10 +1337,10 @@ fn evaluate(
     solver: &str,
 ) -> Result<Vec<Row>, CommandError> {
     let mut rows = Vec::new();
-    let mut remaining = MAX_ELEMENTS;
+    let mut elements: usize = 0;
     let mut charge = |row: &Row| {
-        remaining = remaining.checked_sub(row.elements()).ok_or_else(|| {
-            validation("mesh.evaluate result too large; request fewer objects or frames")
+        elements = elements.checked_add(row.elements()).ok_or_else(|| {
+            validation("mesh.evaluate result element count overflows")
         })?;
         Ok::<(), CommandError>(())
     };

@@ -163,7 +163,7 @@ impl Clock {
             self_distance: if sim.self_collide { thickness } else { 0. },
             pin_compliance: PIN_COMPLIANCE,
             speed_limit: 50.,
-            budget_mb: 2048,
+            budget_mb: u32::MAX,
             ..Settings::default()
         })
     }
@@ -436,7 +436,7 @@ impl StrandPart {
             wanted.unwrap_or(DEFAULT_GUIDES) as usize,
         );
         let most = offsets.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(2);
-        let keys = most.clamp(8, 32) as usize;
+        let keys = most.max(8) as usize;
         let centres = Self::centres(&base, offsets, &guides, keys);
 
         let mut g_offsets = Vec::with_capacity(guides.len() + 1);
@@ -864,7 +864,7 @@ impl SolidPart {
             self_distance: 0.0,
             pin_compliance: PIN_COMPLIANCE,
             speed_limit: 50.0,
-            budget_mb: 2048,
+            budget_mb: u32::MAX,
             relax_pins: false,
         };
         let res = if sld.resolution == 0 { 12 } else { sld.resolution };

@@ -357,7 +357,6 @@ impl WarmCycles {
         denoise: bool,
     ) -> Result<RenderedFrame> {
         use ba_core::cycles_live::{LiveConfig, LiveRenderer};
-        use std::time::{Duration, Instant};
 
         let target = samples.max(1);
         let binary = resolve(None)?;
@@ -377,22 +376,12 @@ impl WarmCycles {
             .unwrap()
             .submit_render(snapshot.clone(), width, height, vec![target], denoise)
             .map_err(crate::engine)?;
-        let started = Instant::now();
-        let timeout = Duration::from_secs(600);
         let res = {
             let live = self.live.as_ref().unwrap();
             loop {
-                let left = timeout.saturating_sub(started.elapsed());
-                if left.is_zero() {
-                    break Err(anyhow::anyhow!("warm Cycles worker timed out"));
-                }
-                match live.recv_request_timeout(request_id, left.min(Duration::from_millis(100))) {
-                    Ok(frame) => {
-                        if frame.samples_done >= target {
-                            break Ok(frame);
-                        }
-                    }
-                    Err(e) if e.to_string() == "timed out waiting for live frame" => continue,
+                match live.recv_request(request_id) {
+                    Ok(frame) if frame.samples_done >= target => break Ok(frame),
+                    Ok(_) => continue,
                     Err(e) => break Err(e),
                 }
             }

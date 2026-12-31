@@ -1,7 +1,7 @@
 use crate::{Mesh, Mode, Op, Settings, check_closed, scene::Scene};
 use anyhow::{Context, Result, ensure};
 use glam::{IVec3, Vec3};
-use std::{collections::HashMap, sync::mpsc, time::Duration};
+use std::{collections::HashMap, sync::mpsc};
 use wgpu::{BufferUsages as Usage, util::DeviceExt};
 
 #[repr(C)]
@@ -146,9 +146,9 @@ fn dispatch_batch(
         });
         device.poll(wgpu::PollType::Wait {
             submission_index: Some(submission),
-            timeout: Some(Duration::from_secs(120)),
+            timeout: None,
         })?;
-        rx.recv_timeout(Duration::from_secs(5))??;
+        rx.recv()??;
         let mapped = slice.get_mapped_range()?;
         let used = u64::from(bytemuck::pod_read_unaligned::<u32>(&mapped[..4]));
         ensure!(used <= u64::from(count) * 512, "invalid GPU cell count");

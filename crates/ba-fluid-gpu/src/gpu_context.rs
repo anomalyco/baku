@@ -80,12 +80,8 @@ pub(crate) fn timing_features() -> Option<wgpu::Features> {
         .then_some(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
 }
 
-/// Upper bound on how long a blocking read-back waits for the GPU.
-///
-/// A compute submission that has not completed within half a minute is either
-/// wedged or far beyond the crate's documented memory budget, so reporting a
-/// [`FluidError::GpuExecution`] is better than hanging a render-farm node.
-pub const DEFAULT_READBACK_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default blocking read-back timeout (`None` waits without a deadline).
+pub const DEFAULT_READBACK_TIMEOUT: Option<Duration> = None;
 const CANCEL_POLL_SLICE: Duration = Duration::from_millis(50);
 
 /// Returns `true` once a `wgpu` device has been created by [`GpuContext::acquire`].
@@ -556,7 +552,7 @@ impl GpuContext {
             &staging,
             copy_size,
             output_len,
-            Some(DEFAULT_READBACK_TIMEOUT),
+            DEFAULT_READBACK_TIMEOUT,
             None,
             decode,
         ) {
@@ -580,7 +576,7 @@ impl GpuContext {
             staging,
             copy_size,
             usize::MAX,
-            Some(DEFAULT_READBACK_TIMEOUT),
+            DEFAULT_READBACK_TIMEOUT,
             None,
             decode,
         )?
@@ -605,7 +601,7 @@ impl GpuContext {
                 "cancelled {copy_size}-byte GPU read-back"
             )));
         }
-        let deadline = timeout.map(|limit| std::time::Instant::now() + limit);
+        let deadline = timeout.and_then(|limit| std::time::Instant::now().checked_add(limit));
         let remaining = || -> Result<Option<Duration>, FluidError> {
             let Some(end) = deadline else {
                 return Ok(None);
@@ -655,10 +651,13 @@ impl GpuContext {
                         )));
                     }
                     if cancel.is_none() {
-                        return Err(FluidError::GpuExecution(format!(
-                            "timed out after {:?} waiting for the GPU to finish a {copy_size}-byte read-back",
-                            timeout.unwrap_or_default()
-                        )));
+                        if deadline.is_some() {
+                            return Err(FluidError::GpuExecution(format!(
+                                "timed out after {:?} waiting for the GPU to finish a {copy_size}-byte read-back",
+                                timeout.unwrap_or_default()
+                            )));
+                        }
+                        continue;
                     }
                     let _ = remaining()?;
                 }
@@ -694,10 +693,13 @@ impl GpuContext {
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if cancel.is_none() {
-                        return Err(FluidError::GpuExecution(format!(
-                            "timed out after {:?} waiting for a {copy_size}-byte GPU read-back",
-                            timeout.unwrap_or_default()
-                        )));
+                        if deadline.is_some() {
+                            return Err(FluidError::GpuExecution(format!(
+                                "timed out after {:?} waiting for a {copy_size}-byte GPU read-back",
+                                timeout.unwrap_or_default()
+                            )));
+                        }
+                        continue;
                     }
                     let _ = remaining()?;
                 }
@@ -793,7 +795,7 @@ impl GpuContext {
         staging: &wgpu::Buffer,
         count: usize,
     ) -> FluidResult<Vec<T>> {
-        self.map_read_typed_with(staging, count, Some(DEFAULT_READBACK_TIMEOUT), None)
+        self.map_read_typed_with(staging, count, DEFAULT_READBACK_TIMEOUT, None)
     }
 
     /// Blocking, type-checked read-back with a caller-configured timeout
@@ -949,7 +951,12 @@ fn negotiate_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
     limits.max_storage_buffer_binding_size = adapter_limits.max_storage_buffer_binding_size;
     limits.max_storage_buffers_per_shader_stage =
         adapter_limits.max_storage_buffers_per_shader_stage;
+    limits.max_texture_dimension_1d = adapter_limits.max_texture_dimension_1d;
     limits.max_texture_dimension_2d = adapter_limits.max_texture_dimension_2d;
+    limits.max_texture_dimension_3d = adapter_limits.max_texture_dimension_3d;
+    limits.max_compute_workgroups_per_dimension =
+        adapter_limits.max_compute_workgroups_per_dimension;
+    limits.max_uniform_buffer_binding_size = adapter_limits.max_uniform_buffer_binding_size;
     if limits.check_limits(adapter_limits) {
         limits
     } else {

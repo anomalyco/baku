@@ -4,7 +4,6 @@ namespace ba_supervisor
 // name, build, producer recipe (settings, engine/device) and the bytes of each named
 // input. Plain puts still just publish a path. No stat-based cache hits.
 
-pub const TSKA_LIMIT: u64 = 536870912
 pub const TSKA_MAX_BLOBS: u64 = 256
 
 pub struct Producer {
@@ -533,9 +532,6 @@ priv fn tska_stage_tmp_core(source: str, temp_path: str, mode: u32, is_record: b
             break
         }
         size += n
-        if size > TSKA_LIMIT {
-            fail tsk_invalid("cache limit is 512 MiB; omit recipe to publish larger files")
-        }
         h.update(buf.view_of())
         try { std.sys.Fs.write_all(out, buf.view_of())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot stage", source.clone(), kind) }
     }
@@ -678,7 +674,7 @@ priv fn tska_touch(blob: str) needs { std.sys.Fs } fails { ba_protocol.CommandEr
     }
 }
 
-priv fn tska_prune(dir: str, published: str, limit: u64, max: u64) needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+priv fn tska_prune(dir: str, published: str, max: u64) needs { std.sys.Fs } fails { ba_protocol.CommandError } {
     let entries = try { std.sys.Fs.list(dir.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot prune", published.clone(), kind) }
     let blobs = Vec.new<(bool, i64, str, u64)>()
     for e in entries {
@@ -703,14 +699,12 @@ priv fn tska_prune(dir: str, published: str, limit: u64, max: u64) needs { std.s
         else if a.1 != b.1 { if a.1 < b.1 { std.Ordering.Less } else { std.Ordering.Greater } }
         else { let c = std.text.cmp(a.2.clone(), b.2.clone()); if c is std.Ordering.Equal { if a.3 < b.3 { std.Ordering.Less } else if a.3 > b.3 { std.Ordering.Greater } else { std.Ordering.Equal } } else { c } }
     } }
-    let bytes: u64 = 0
     let kept: u64 = 0
     let idx = blobs.len()
     while idx > 0 {
         idx -= 1
         let b = blobs[idx].clone()
-        bytes += b.3
-        if bytes > limit || kept >= max {
+        if kept >= max {
             try { std.sys.Fs.remove(b.2.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot prune", published.clone(), kind) }
         }
         kept += 1
@@ -739,7 +733,7 @@ priv fn tska_publish_impl(plan: TskaPrepared, name: str, state: State, inputs: V
         }
         tska_sync_parent(plan.destination.clone())?
         let dir = match std.path.parent_view_in(std.path.host_flavor(), plan.destination.clone()) { .Some(p) => p.to_owned(), .None => fail tsk_internal("store has no parent") }
-        tska_prune(dir, plan.destination.clone(), TSKA_LIMIT, TSKA_MAX_BLOBS)?
+        tska_prune(dir, plan.destination.clone(), TSKA_MAX_BLOBS)?
         return (plan.entry.clone(), .None)
     }
     let current: Option<CacheEntry> = match tska_lookup(state.clone(), name.clone(), plan.entry.key.clone()) {

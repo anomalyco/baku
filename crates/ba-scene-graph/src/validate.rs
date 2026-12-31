@@ -491,9 +491,6 @@ impl<'a> Walk<'_, 'a> {
 }
 
 fn directory(mut c: &[u8]) -> Result<Directory, Error> {
-    if c.len() / 48 > wire::MAX_ENTRIES {
-        return Err(Error::Size);
-    }
     let mut prev = [0; 16];
     let mut d = Directory::new();
     while !c.is_empty() {
@@ -550,15 +547,9 @@ fn check(
     trusted_meshes: Option<&HashSet<H>>,
     trusted_topo: Option<&TrustedMeshTopo>,
 ) -> Result<HashSet<H>, Error> {
-    if blocks.len() > wire::MAX_ENTRIES {
-        return Err(Error::Size);
-    }
     let mut total = 0u64;
     for (e, _) in blocks.values() {
-        total = total
-            .checked_add(e.byte_len)
-            .filter(|&n| n <= wire::MAX_BYTES)
-            .ok_or(Error::Size)?;
+        total = total.checked_add(e.byte_len).ok_or(Error::Size)?;
     }
     let mut v = Walk {
         blocks,
@@ -566,7 +557,7 @@ fn check(
         trusted_meshes,
         trusted_topo,
         live: HashSet::with_capacity(blocks.len()),
-        budget: total * 64,
+        budget: total.saturating_mul(64),
         materials: Directory::new(),
         assets: HashSet::new(),
         meshes: HashMap::new(),

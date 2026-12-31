@@ -10,11 +10,15 @@ fn bricks(domain: &DomainConfig) -> [u32; 3] {
 
 fn schedule_bytes(domain: &DomainConfig) -> u64 {
     // Seven scalar words, one origin and two half-brick sums per brick.
-    28 + 12 * bricks(domain).map(u64::from).into_iter().product::<u64>()
+    let count = bricks(domain)
+        .map(u64::from)
+        .into_iter()
+        .fold(1_u64, |acc, n| acc.saturating_mul(n));
+    (12_u64).saturating_mul(count).saturating_add(28)
 }
 
 pub(super) fn bytes(domain: &DomainConfig) -> u64 {
-    schedule_bytes(domain) + 12
+    schedule_bytes(domain).saturating_add(12)
 }
 
 pub(super) struct Viscous {

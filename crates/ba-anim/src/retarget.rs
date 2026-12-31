@@ -1023,7 +1023,11 @@ pub fn bvh_to_bmot(bvh_text: &str, opts: BvhImportOptions) -> Result<BmotClip> {
     }
 
     ensure!(!raw_frames.is_empty(), "BVH MOTION contains 0 frames");
-    let fps = (1.0 / frame_time).clamp(1.0, 1000.0);
+    let fps = 1.0 / frame_time;
+    ensure!(
+        fps.is_finite() && fps > 0.0,
+        "invalid BVH Frame Time {frame_time}"
+    );
 
     let mut seen_names = HashMap::<String, usize>::new();
     for j in &mut joints {
@@ -2713,10 +2717,11 @@ pub fn retarget_bmot_to_mhr(
     source.validate()?;
     ensure!(!target.bones.is_empty(), "target MHR skeleton has 0 bones");
 
-    let desired_fps = opts
-        .target_fps
-        .unwrap_or(source.fps)
-        .clamp(1.0, 1000.0);
+    let desired_fps = opts.target_fps.unwrap_or(source.fps);
+    ensure!(
+        desired_fps.is_finite() && desired_fps > 0.0,
+        "target fps {desired_fps} must be finite and positive"
+    );
     let (fps, src_roots, src_rots, foot_contacts, key_author) =
         resample_source_clip(source, desired_fps);
     let frames = src_roots.len();
@@ -2993,8 +2998,11 @@ pub fn retarget_bmot_to_mhr(
     };
     let root_scale = opts
         .scale_override
-        .unwrap_or(tgt_leg_len / src_leg_len)
-        .clamp(0.05, 20.0);
+        .unwrap_or(tgt_leg_len / src_leg_len);
+    ensure!(
+        root_scale.is_finite() && root_scale > 0.0,
+        "root scale {root_scale} must be finite and positive"
+    );
 
     // Compute source anatomical rest directions (with explicit virtual leaf directions!).
     let mut src_dir = vec![Vec3::Z; src_j];
@@ -4678,5 +4686,37 @@ MOTION
             .mhr_clip
             .write_to_file(out_path.join("turn.bmot"))
             .unwrap();
+    }
+
+    #[test]
+    fn bvh_import_preserves_frame_rate_above_previous_clamp() {
+        let bvh = synthetic_walk_bvh(4, false).replace("Frame Time: 0.0333333", "Frame Time: 0.0004");
+        let clip = bvh_to_bmot(&bvh, BvhImportOptions::default()).expect("parse high-fps BVH");
+        assert!((clip.fps - 2500.0).abs() < 1.0, "fps {}", clip.fps);
+    }
+
+    #[test]
+    fn retarget_preserves_target_fps_and_scale_override_above_previous_clamps() {
+        let bvh = synthetic_walk_bvh(8, false);
+        let src = bvh_to_bmot(&bvh, BvhImportOptions::default()).expect("parse BVH");
+        let mhr = TargetSkeleton::canonical_mhr(false);
+        let opts = RetargetOptions {
+            target_fps: Some(1500.0),
+            scale_override: Some(100.0),
+            smooth: false,
+            pin_contacts: false,
+            ..Default::default()
+        };
+        let res = retarget_bmot_to_mhr(&src, &mhr, opts).expect("retarget");
+        assert!(
+            (res.mhr_clip.fps - 1500.0).abs() < 1e-3,
+            "fps {}",
+            res.mhr_clip.fps
+        );
+        assert!(
+            (res.root_scale - 100.0).abs() < 1e-3,
+            "root_scale {}",
+            res.root_scale
+        );
     }
 }

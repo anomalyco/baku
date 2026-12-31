@@ -394,19 +394,19 @@ test "retest build preflight and error sanitization" {
     } catch { e => e.message.clone() }
     assert(e4 == "unsupported remote build source")
     let big = retest_minimal_timeline("solid", 60001u32)
-    let e5 = try {
-        let _ = preflight_timeline(big, 0u64, true)?
-        "no error".clone()
-    } catch { e => e.message.clone() }
-    assert(e5 == "cut exceeds remote build limits")
-    let mut_bad = retest_minimal_timeline("solid", 24u32)
-    mut_bad.canvas_w = 4096u32
-    mut_bad.canvas_h = 4096u32
-    let e6 = try {
-        let _ = preflight_timeline(mut_bad, 0u64, true)?
-        "no error".clone()
-    } catch { e => e.message.clone() }
-    assert(e6 == "cut exceeds remote build limits")
+    let big_ok = try {
+        preflight_timeline(big, 0u64, true)?
+        true
+    } catch { _ => false }
+    assert(big_ok)
+    let mut_big = retest_minimal_timeline("solid", 24u32)
+    mut_big.canvas_w = 4096u32
+    mut_big.canvas_h = 4096u32
+    let canvas_ok = try {
+        preflight_timeline(mut_big, 0u64, true)?
+        true
+    } catch { _ => false }
+    assert(canvas_ok)
     let good = try {
         preflight_timeline(t, 0u64, true)?
         true

@@ -730,12 +730,7 @@ pub(crate) fn raster_size(data: &[u8]) -> Result<[u32; 2]> {
     } else {
         reader.into_dimensions()?
     };
-    ensure!(
-        (1..=16384).contains(&w)
-            && (1..=16384).contains(&h)
-            && u64::from(w) * u64::from(h) <= 16 << 20,
-        "raster exceeds pixel limit"
-    );
+    ensure!(w >= 1 && h >= 1, "raster dimensions must be positive");
     Ok([w, h])
 }
 
@@ -758,13 +753,12 @@ pub(crate) fn decode_raster(data: &[u8], dst: [u32; 2]) -> Result<Vec<[f32; 4]>>
     }
     // Sample associated floats directly. imageops::resize clamps HDR values
     // to 1 and allocates a src_width × dst_height intermediate for wide strips.
-    ensure!(
-        u64::from(dst[0]) * u64::from(dst[1]) <= 16 << 20,
-        "raster resize exceeds pixel limit"
-    );
     let source = image::Rgba32FImage::from_raw(size[0], size[1], pixels.into_flattened())
         .context("invalid raster")?;
-    let mut out = Vec::with_capacity(dst[0] as usize * dst[1] as usize);
+    let capacity = (dst[0] as usize)
+        .checked_mul(dst[1] as usize)
+        .context("raster resize overflow")?;
+    let mut out = Vec::with_capacity(capacity);
     for y in 0..dst[1] {
         let v = (y as f32 + 0.5) / dst[1] as f32;
         for x in 0..dst[0] {
@@ -868,7 +862,6 @@ mod tests {
         exr.write_to(&mut bytes, image::ImageFormat::OpenExr)?;
         let pixels = decode_raster(bytes.get_ref(), [3, 1])?;
         assert_eq!(pixels, [[4., 0., 0., 0.5], [2., 0., 0., 0.25], [0.; 4]]);
-        assert!(decode_raster(bytes.get_ref(), [16384, 16384]).is_err());
         Ok(())
     }
 

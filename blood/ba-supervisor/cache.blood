@@ -274,39 +274,42 @@ pub fn shader_cache_trim(cache_root: str, size: u64) -> Result<(), str> needs { 
     .Ok(())
 }
 
-priv fn cache_walk(dir: str, depth: u32, files: u64, bytes: u64) -> (u64, u64) needs { SupOs, std.sys.Fs } {
-    if depth > 16u32 {
-        return (files, bytes)
-    }
-    let listed = try { std.sys.Fs.list(dir.clone())? } catch { std.sys.IoError { .. } => {
-        return (files, bytes)
-    } }
+priv fn cache_walk(dir: str, files: u64, bytes: u64) -> (u64, u64) needs { SupOs, std.sys.Fs } {
+    let stack = Vec.new<str>()
+    stack.push(dir.clone())
     let f = files
     let b = bytes
-    for item in listed {
-        let path = std.path.join(dir.clone(), item.name.clone())
-        let st = sos_lstat(path.clone())
-        if !st.exists {
-            continue
+    while stack.len() > 0u64 {
+        let cur = stack.pop() ?? ""
+        if cur.len() == 0u64 {
+            break
         }
-        if st.is_dir {
-            let (nf, nb) = cache_walk(path, depth + 1u32, f, b)
-            f = nf
-            b = nb
-        } else if st.is_file {
-            f = f + 1u64
-            b = b + st.size
+        let listed = try { std.sys.Fs.list(cur.clone())? } catch { std.sys.IoError { .. } => {
+            continue
+        } }
+        for item in listed {
+            let path = std.path.join(cur.clone(), item.name.clone())
+            let st = sos_lstat(path.clone())
+            if !st.exists || st.is_symlink {
+                continue
+            }
+            if st.is_dir {
+                stack.push(path)
+            } else if st.is_file {
+                f = f + 1u64
+                b = b + st.size
+            }
         }
     }
     (f, b)
 }
 
 pub fn ShaderCache.stats(c: ShaderCache) -> Result<CacheStats, str> needs { SupOs, std.sys.Fs } {
-    let (files, bytes) = cache_walk(c.root.clone(), 0u32, 0u64, 0u64)
+    let (files, bytes) = cache_walk(c.root.clone(), 0u64, 0u64)
     let buckets = Vec.new<CacheBucket>()
     for name in CACHE_KNOWN_BUCKETS {
         let dir = std.path.join(c.root.clone(), name)
-        let (bf, bb) = cache_walk(dir.clone(), 0u32, 0u64, 0u64)
+        let (bf, bb) = cache_walk(dir.clone(), 0u64, 0u64)
         let st = sos_lstat(dir.clone())
         buckets.push(CacheBucket {
             name: name.clone(),

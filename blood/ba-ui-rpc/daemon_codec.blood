@@ -373,19 +373,27 @@ priv fn dc_hash32_bytes(h: [u8; 32]) -> Vec<u8> {
 }
 
 priv fn dc_playback_layout_new(frames: u64, objects: u64, cameras: u64, bones: u64, vertices: u64) -> Option<u64> {
-    if frames < 1u64 || frames > 4096u64 || cameras > objects {
+    if frames < 1u64 || cameras > objects {
         return .None
     }
-    let rows = frames * objects
-    let visibility = rows * 64u64
-    let camera_lenses = visibility + rows
-    let cl = if camera_lenses % 4u64 == 0u64 { camera_lenses } else { camera_lenses + (4u64 - camera_lenses % 4u64) }
-    let bone_palettes = cl + frames * cameras * 8u64
-    let skin_joints = bone_palettes + frames * bones * 64u64
-    let skin_weights = skin_joints + vertices * 8u64
-    let rest_positions = skin_weights + vertices * 16u64
-    let rest_normals = rest_positions + vertices * 12u64
-    let bytes = rest_normals + vertices * 12u64
+    let rows = bs_checked_mul(frames, objects) ?? { return .None }
+    let visibility = bs_checked_mul(rows, 64u64) ?? { return .None }
+    let v2 = bs_checked_add(visibility, rows) ?? { return .None }
+    if v2 > std.u64.MAX - 3u64 { return .None }
+    let cl = (v2 + 3u64) & (~3u64)
+    let fc = bs_checked_mul(frames, cameras) ?? { return .None }
+    let fc8 = bs_checked_mul(fc, 8u64) ?? { return .None }
+    let bone_palettes = bs_checked_add(cl, fc8) ?? { return .None }
+    let fb = bs_checked_mul(frames, bones) ?? { return .None }
+    let fb64 = bs_checked_mul(fb, 64u64) ?? { return .None }
+    let skin_joints = bs_checked_add(bone_palettes, fb64) ?? { return .None }
+    let v8 = bs_checked_mul(vertices, 8u64) ?? { return .None }
+    let skin_weights = bs_checked_add(skin_joints, v8) ?? { return .None }
+    let v16 = bs_checked_mul(vertices, 16u64) ?? { return .None }
+    let rest_positions = bs_checked_add(skin_weights, v16) ?? { return .None }
+    let v12 = bs_checked_mul(vertices, 12u64) ?? { return .None }
+    let rest_normals = bs_checked_add(rest_positions, v12) ?? { return .None }
+    let bytes = bs_checked_add(rest_normals, v12) ?? { return .None }
     if bytes > 134217728u64 { return .None }
     .Some(bytes)
 }
@@ -415,7 +423,7 @@ priv fn dc_playback_layout_from_header(h: std.json.Value) -> Option<u64> {
     let fs = match dc_json_i64(h.clone(), "frame_start") { .Some(x) => x, .None => return .None }
     let fe = match dc_json_i64(h.clone(), "frame_end") { .Some(x) => x, .None => return .None }
     let diff = fe - fs + 1i64
-    if diff < 1i64 || diff > 4096i64 { return .None }
+    if diff < 1i64 { return .None }
     let frames = diff.to_u64()
     let objects = match dc_json_arr_len(h.clone(), "animated_objects") { .Some(n) => n, .None => return .None }
     let cameras = match dc_json_arr_len(h.clone(), "animated_cameras") { .Some(n) => n, .None => return .None }
@@ -544,7 +552,7 @@ priv fn dc_watch_lengths(header: std.json.Value) -> u64 fails { DcErr } {
             .Some(v) => v,
             .None => fail DcErr { msg: "invalid session frame" },
         }
-        if n == 0u64 || n > 4194304u64 {
+        if n == 0u64 || n > 134217728u64 {
             fail DcErr { msg: "invalid session frame" }
         }
         total = total + n

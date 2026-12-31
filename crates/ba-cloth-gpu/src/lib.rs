@@ -11,6 +11,10 @@ pub type Point = [f32; 3];
 pub type Face = [u32; 3];
 pub type Result<T> = std::result::Result<T, String>;
 
+pub(crate) fn budget_bytes(budget_mb: u32) -> u64 {
+    u64::from(budget_mb) << 20
+}
+
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Fabric {
     pub name: &'static str,
@@ -132,4 +136,17 @@ fn faces(faces: &[Face], count: usize) -> Result<()> {
         return Err("triangle index out of range".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_is_not_clamped_to_two_gigabytes() {
+        let budget = budget_bytes(2049);
+        assert_eq!(budget, 2049u64 << 20);
+        assert_eq!(budget_bytes(0), 0);
+        assert_eq!(budget_bytes(u32::MAX), u64::from(u32::MAX) << 20);
+    }
 }

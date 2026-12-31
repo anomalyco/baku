@@ -28,8 +28,6 @@ const MAX_EXTENT_M: f32 = 1.0e4;
 const MAX_COORD_M: f32 = 1.0e6;
 /// Largest accepted emitter speed tunable in m/s.
 const MAX_SPEED_MPS: f32 = 1.0e4;
-/// Upper bound of [`LiquidEmitter::particles_per_cell`].
-const MAX_PARTICLES_PER_CELL: u32 = 4096;
 /// Active bit written into `GpuParticle::c2_flags.w` (bitcast `u32`, bit 0 = active).
 const PARTICLE_FLAG_ACTIVE: u32 = 1;
 /// Liquid jet seeding stub length measured in nozzle radii.
@@ -489,11 +487,10 @@ impl LiquidEmitter {
                 "initial_velocity magnitude {speed} m/s exceeds {MAX_SPEED_MPS} m/s"
             )));
         }
-        if self.particles_per_cell == 0 || self.particles_per_cell > MAX_PARTICLES_PER_CELL {
-            return Err(FluidError::InvalidConfig(format!(
-                "particles_per_cell = {} must be in 1..={MAX_PARTICLES_PER_CELL}",
-                self.particles_per_cell
-            )));
+        if self.particles_per_cell == 0 {
+            return Err(FluidError::InvalidConfig(
+                "particles_per_cell must be >= 1".into(),
+            ));
         }
         check_range("jitter", self.jitter, 0.0, 1.0)?;
         self.validate_keys()?;
@@ -3111,10 +3108,6 @@ mod tests {
         case.particles_per_cell = 0;
         cases.push(case);
 
-        let mut case = base.clone();
-        case.particles_per_cell = MAX_PARTICLES_PER_CELL + 1;
-        cases.push(case);
-
         for jitter in [-0.01f32, 1.5, f32::NAN] {
             let mut case = base.clone();
             case.jitter = jitter;
@@ -3139,6 +3132,26 @@ mod tests {
                 case.validate().is_err(),
                 "invalid liquid case {index} was accepted"
             );
+        }
+    }
+
+    #[test]
+    fn high_particles_per_cell_seeds_matching_rest_volume() {
+        let domain = test_domain();
+        let mut emitter = emitter(LiquidEmitterShape::Box {
+            min: [-0.5, -0.5, -0.5],
+            max: [0.5, 0.5, 0.5],
+        });
+        emitter.particles_per_cell = 10_000;
+        emitter.validate().expect("particles_per_cell above the old cap");
+        let particles = emitter
+            .emit_particles(&domain, 0, 7, 64)
+            .expect("emit");
+        assert!(!particles.is_empty());
+        let expected_volume = domain.voxel_size().powi(3) / 10_000.0;
+        for particle in &particles {
+            assert_finite(particle);
+            assert!((particle.vel_vol[3] - expected_volume).abs() <= expected_volume * 1e-5);
         }
     }
 

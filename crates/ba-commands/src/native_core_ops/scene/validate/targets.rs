@@ -29,11 +29,6 @@ const GRID: usize = 9;
 /// Rays cast down from the subject's lowest geometry (vertices within the band of its minimum
 /// world z, and the centres of triangles wholly inside it), sampled evenly beyond this count.
 const LOW_RAYS: usize = 256;
-/// Triangles read per object per call. A read costs about 80 bytes per triangle while the call
-/// runs (vertices, indices, BVH order and nodes), so 4M is about 320 MB for one object,
-/// released when the call returns; a larger mesh is `unknown` (too_many_triangles) rather than
-/// an unbounded allocation.
-const MAX_TRIANGLES: usize = 4_000_000;
 /// Geometry-nodes node types whose output can hold instances made from geometry that held
 /// none: every node that builds instances, less the ones that only reorder, transform or
 /// duplicate instances already in their input (a producer upstream is found), plus Bake and
@@ -532,7 +527,7 @@ fn read_mesh(evaluated: EvaluatedMesh) -> Result<Mesh, &'static str> {
     let world = Affine::from_rows(m).ok_or("not_evaluated")?;
     let count = evaluated.positions.len();
     // Triangles index vertices with 32 bits.
-    if evaluated.triangles.len() > MAX_TRIANGLES || u32::try_from(count).is_err() {
+    if u32::try_from(count).is_err() {
         return Err("too_many_triangles");
     }
     let tris: Vec<[u32; 3]> = evaluated

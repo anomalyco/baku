@@ -103,7 +103,7 @@ priv fn bs_checked_mul(a: u64, b: u64) -> Option<u64> {
 }
 
 pub fn playback_layout_new(frames: u64, objects: u64, cameras: u64, bones: u64, vertices: u64) -> Option<PlaybackLayout> {
-    if frames < 1u64 || frames > 4096u64 || cameras > objects {
+    if frames < 1u64 || cameras > objects {
         return .None
     }
     let rows = bs_checked_mul(frames, objects) ?? { return .None }

@@ -14,7 +14,7 @@ pub use space::TargetSpace;
 mod smooth;
 mod subdiv;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 use glam::Mat4;
 use std::collections::HashSet;
 
@@ -97,10 +97,7 @@ impl Mesh {
             );
         }
         for face in &self.faces {
-            ensure!(
-                (3..=1024).contains(&face.len()),
-                "invalid or oversized face"
-            );
+            ensure!(face.len() >= 3, "invalid face with fewer than 3 corners");
             for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
                 ensure!(edges.contains(&(a.min(b), a.max(b))), "missing face edge");
             }
@@ -142,16 +139,14 @@ impl Plan {
     fn compile(mesh: &Mesh, stack: &[Modifier], mode: Mode, budget: u64) -> Result<Self> {
         let frames = mode.frames();
         let mut streams = resident::Streams::default();
-        ensure!(
-            (1..=256).contains(&frames) && stack.len() <= 64,
-            "invalid frame or modifier count"
-        );
+        ensure!(frames >= 1, "invalid frame count");
         let min_bytes = if mode == Mode::Resident { 16 } else { 64 };
         let check_size = |n: usize| -> Result<()> {
-            ensure!(
-                n <= (128 << 20) / 16 / frames && (n as u64) * min_bytes * frames as u64 <= budget,
-                "vertex batch exceeds storage or VRAM budget"
-            );
+            let bytes = (n as u64)
+                .checked_mul(min_bytes)
+                .and_then(|b| b.checked_mul(frames as u64))
+                .ok_or_else(|| anyhow!("vertex batch size overflow"))?;
+            ensure!(bytes <= budget, "vertex batch exceeds VRAM budget");
             Ok(())
         };
         check_size(mesh.positions.len())?;
@@ -160,7 +155,6 @@ impl Plan {
         let mut passes = Vec::new();
         let mut weighted = None;
         let mut storage = 0_u64;
-        let mut dispatches = 0;
         for modifier in stack {
             ensure!(weighted.is_none(), "weighted normals must be last");
             let current = topology.as_ref().unwrap_or(mesh);
@@ -190,22 +184,36 @@ impl Plan {
                     limit,
                 } => {
                     ensure!(
-                        topology.is_none() && (1..=3).contains(levels),
-                        "expected one level 1-3 Subsurf"
+                        topology.is_none() && (1..=11).contains(levels),
+                        "expected one level 1-11 Subsurf"
                     );
-                    let corners: usize = current.faces.iter().map(Vec::len).sum();
-                    check_size(
-                        current.positions.len()
-                            + current.edges.len()
-                            + current.faces.len()
-                            + (0..levels - 1)
-                                .map(|i| corners * 3 * 4usize.pow(i))
-                                .sum::<usize>(),
-                    )?;
-                    ensure!(
-                        corners * 4usize.pow(levels - 1) <= 1_000_000,
-                        "Subsurf exceeds topology work budget"
-                    );
+                    let mut corners = 0usize;
+                    for face in &current.faces {
+                        corners = corners
+                            .checked_add(face.len())
+                            .ok_or_else(|| anyhow!("Subsurf corner count overflow"))?;
+                    }
+                    let mut estimated = current
+                        .positions
+                        .len()
+                        .checked_add(current.edges.len())
+                        .and_then(|v| v.checked_add(current.faces.len()))
+                        .ok_or_else(|| anyhow!("Subsurf topology size overflow"))?;
+                    for i in 0..*levels - 1 {
+                        let layer = 4usize
+                            .checked_pow(i)
+                            .and_then(|p| p.checked_mul(corners))
+                            .and_then(|v| v.checked_mul(3))
+                            .ok_or_else(|| anyhow!("Subsurf topology size overflow"))?;
+                        estimated = estimated
+                            .checked_add(layer)
+                            .ok_or_else(|| anyhow!("Subsurf topology size overflow"))?;
+                    }
+                    let refined_corners = 4usize
+                        .checked_pow(*levels - 1)
+                        .and_then(|p| corners.checked_mul(p))
+                        .ok_or_else(|| anyhow!("Subsurf corner count overflow"))?;
+                    check_size(estimated.max(refined_corners))?;
                     let (pass, next) = subdiv::build(current, *levels, *keep_corners, *limit)?;
                     check_size(next.positions.len())?;
                     topology = Some(next);
@@ -238,10 +246,7 @@ impl Plan {
                     corrective,
                     only_smooth,
                 } => {
-                    ensure!(
-                        *iterations <= 1024 && factor.is_finite(),
-                        "invalid smoothing parameters"
-                    );
+                    ensure!(factor.is_finite(), "invalid smoothing parameters");
                     ensure!(
                         !corrective || *only_smooth || topology.is_none(),
                         "corrective rest mesh changes topology"
@@ -262,11 +267,15 @@ impl Plan {
                 } => weighted = Some((*weight, *threshold, *mode)),
             }
             for pass in &passes[first..] {
-                storage += pass.data.len() as u64 * 4;
-                dispatches += pass.repeats;
+                let bytes = (pass.data.len() as u64)
+                    .checked_mul(4)
+                    .ok_or_else(|| anyhow!("modifier stack storage overflow"))?;
+                storage = storage
+                    .checked_add(bytes)
+                    .ok_or_else(|| anyhow!("modifier stack storage overflow"))?;
                 ensure!(
-                    storage <= budget && dispatches <= 2048,
-                    "modifier stack exceeds storage or dispatch budget"
+                    storage <= budget,
+                    "modifier stack exceeds storage budget"
                 );
             }
         }
@@ -321,4 +330,126 @@ impl Evaluator {
 
 pub fn evaluate(mesh: &Mesh, stack: &[Modifier], frames: usize, budget: u64) -> Result<Output> {
     Evaluator::new(mesh, stack, frames, budget)?.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quad() -> Mesh {
+        Mesh {
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            faces: vec![vec![0, 1, 2, 3]],
+            edges: vec![[0, 1], [1, 2], [2, 3], [3, 0]],
+        }
+    }
+
+    #[test]
+    fn plan_accepts_long_batches_high_subdiv_and_many_smooth_iterations() {
+        let mesh = quad();
+        let budget = 64 << 20;
+        let long = Plan::compile(&mesh, &[], Mode::Batch(300), budget).unwrap();
+        assert_eq!(long.mode.frames(), 300);
+        let subdiv = Plan::compile(
+            &mesh,
+            &[Modifier::Subsurf {
+                levels: 4,
+                keep_corners: false,
+                limit: false,
+            }],
+            Mode::Batch(1),
+            budget,
+        )
+        .unwrap();
+        let topology = subdiv.topology.as_ref().unwrap();
+        assert_eq!(topology.faces.len(), 256);
+        let smooth = Plan::compile(
+            &mesh,
+            &[Modifier::Smooth {
+                factor: 0.5,
+                iterations: 1500,
+                axes: [true; 3],
+                corrective: false,
+                only_smooth: false,
+            }],
+            Mode::Batch(1),
+            budget,
+        )
+        .unwrap();
+        // 1500 smooth repeats plus the terminal normal pass in Batch mode.
+        assert_eq!(
+            smooth.passes.iter().map(|p| p.repeats).sum::<usize>(),
+            1501
+        );
+        assert!(
+            Plan::compile(
+                &mesh,
+                &[Modifier::Subsurf {
+                    levels: 12,
+                    keep_corners: false,
+                    limit: false,
+                }],
+                Mode::Batch(1),
+                budget,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn plan_accepts_large_faces_and_high_valence_weighted_fans() {
+        let budget = 64 << 20;
+        let n = 1025u32;
+        let positions = (0..n)
+            .map(|i| {
+                let a = i as f32 * std::f32::consts::TAU / n as f32;
+                [a.cos(), a.sin(), 0.0]
+            })
+            .collect();
+        let faces = vec![(0..n).collect()];
+        let edges = (0..n).map(|i| [i, (i + 1) % n]).collect();
+        let polygon = Mesh {
+            positions,
+            faces,
+            edges,
+        };
+        Plan::compile(&polygon, &[], Mode::Batch(1), budget).unwrap();
+
+        let fan_n = 300u32;
+        let mut positions = vec![[0.0, 0.0, 0.0]];
+        for i in 0..fan_n {
+            let a = i as f32 * std::f32::consts::TAU / fan_n as f32;
+            positions.push([a.cos(), a.sin(), 0.0]);
+        }
+        let mut faces = Vec::new();
+        let mut edges = Vec::new();
+        for i in 0..fan_n {
+            let a = i + 1;
+            let b = (i + 1) % fan_n + 1;
+            faces.push(vec![0, a, b]);
+            edges.push([0, a]);
+            edges.push([a, b]);
+        }
+        let fan = Mesh {
+            positions,
+            faces,
+            edges,
+        };
+        Plan::compile(
+            &fan,
+            &[Modifier::WeightedNormal {
+                weight: 50,
+                threshold: 0.01,
+                mode: 0,
+            }],
+            Mode::Batch(1),
+            budget,
+        )
+        .unwrap();
+    }
 }

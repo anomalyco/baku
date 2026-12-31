@@ -551,29 +551,24 @@ struct Scratch {
 
 impl Scratch {
     fn include(&mut self, layer: Layer, index: Option<&Span>, sample: &Sample) -> Result<()> {
-        use crate::farm_abi::{WORKER_FILE_BYTES, WORKER_SCRATCH_BYTES};
         if index.is_none() && layer != Layer::Vdb {
             return Ok(());
         }
-        let mut bytes = 0;
+        let mut bytes = 0u64;
         for span in index
             .into_iter()
             .chain(sample.data.iter())
             .chain(sample.scalars.iter())
         {
             let size = span.len() as u64;
-            ensure!(size <= WORKER_FILE_BYTES, STAGING);
-            bytes += size;
+            bytes = bytes.checked_add(size).context(TOO_LARGE)?;
         }
         if layer == Layer::Vdb {
-            self.volumes += bytes;
+            self.volumes = self.volumes.checked_add(bytes).context(TOO_LARGE)?;
         } else {
             self.proxy = self.proxy.max(bytes);
         }
-        ensure!(
-            self.volumes + self.proxy <= WORKER_SCRATCH_BYTES * 3 / 4,
-            STAGING
-        );
+        self.volumes.checked_add(self.proxy).context(TOO_LARGE)?;
         Ok(())
     }
 }
@@ -2364,56 +2359,57 @@ fn proxy_layers_are_typed() {
 }
 
 #[test]
-fn staging_limits_count_retained_volumes_and_only_one_proxy() {
+fn staging_accounting_accepts_worker_sized_payloads() {
     let sample = |bytes| Sample {
         number: 1,
         data: Some(0..bytes),
         scalars: None,
     };
     let file = crate::farm_abi::WORKER_FILE_BYTES as usize;
+    let scratch = crate::farm_abi::WORKER_SCRATCH_BYTES as usize;
     let mut peak = Scratch::default();
-    assert!(peak.include(Layer::Vdb, None, &sample(file + 1)).is_err());
+    // The farm ABI only defines the worker capacities; local accounting accepts larger payloads.
+    peak.include(Layer::Vdb, None, &sample(file + 1)).unwrap();
     let index = 0..200;
     let mut fields = sample(file);
     fields.scalars = Some(0..file + 1);
-    assert!(peak.include(Layer::Liquid, Some(&index), &fields).is_err());
+    peak.include(Layer::Liquid, Some(&index), &fields).unwrap();
     fields.scalars = Some(0..100);
     for _ in 0..10 {
         peak.include(Layer::Liquid, Some(&index), &fields).unwrap();
     }
+    let big = scratch / 4 + 1;
+    let mut volumes = Scratch::default();
     for _ in 0..4 {
-        peak.include(Layer::Vdb, None, &sample(file)).unwrap();
+        volumes.include(Layer::Vdb, None, &sample(big)).unwrap();
     }
+    // Overflowing the sample byte totals is still refused.
+    let huge = || Sample {
+        number: 1,
+        data: Some(0..usize::MAX),
+        scalars: None,
+    };
+    let mut overflow = Scratch::default();
+    overflow.include(Layer::Vdb, None, &huge()).unwrap();
     assert_eq!(
-        peak.include(Layer::Vdb, None, &sample(file))
+        overflow.include(Layer::Vdb, None, &huge())
             .unwrap_err()
             .to_string(),
-        STAGING
-    );
-    assert!(
-        Scratch::default()
-            .include(Layer::Liquid, None, &sample(file + 1))
-            .is_ok()
+        TOO_LARGE
     );
 }
 
 #[test]
-fn oversized_vdb_is_refused_before_payload_copy() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    let file = File::create(root.join("smoke.vdb")).unwrap();
-    file.set_len(crate::farm_abi::WORKER_FILE_BYTES + 1)
-        .unwrap();
-    let source = Source {
-        managed: false,
-        name: "Mist".into(),
-        raw: "//smoke.vdb".into(),
-        layer: Layer::Vdb,
-        timing: None,
-        frames: None,
+fn oversized_vdb_accounting_is_accepted() {
+    let file = crate::farm_abi::WORKER_FILE_BYTES as usize;
+    let sample = Sample {
+        number: 1,
+        data: Some(0..file + 1),
+        scalars: None,
     };
-    let result = Bundle::pack(b"BLENDER", &root, &root, vec![source], vec![], vec![], vec![], &[1]);
-    assert_eq!(result.err().unwrap().to_string(), STAGING);
+    let mut peak = Scratch::default();
+    peak.include(Layer::Vdb, None, &sample).unwrap();
+    assert_eq!(peak.volumes, (file + 1) as u64);
 }
 
 #[test]

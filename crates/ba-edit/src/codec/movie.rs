@@ -529,8 +529,7 @@ fn movie_frames(
         ensure!(
             [p.w, p.h]
                 .iter()
-                .all(|n| (2..=16384).contains(n) && n % 2 == 0)
-                && p.w * p.h <= 64 * 1024 * 1024,
+                .all(|n| (2..).contains(n) && n % 2 == 0),
             "unsupported video raster {}x{}",
             p.w,
             p.h

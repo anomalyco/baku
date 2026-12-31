@@ -88,10 +88,14 @@ impl Topology {
         fabric: Fabric,
     ) -> Result<Self> {
         let n = rest.len();
+        let incident_words = n
+            .checked_add(1)
+            .and_then(|v| triangles.len().checked_mul(6).and_then(|t| v.checked_add(t)));
         if n == 0
-            || n > 1_000_000
             || triangles.is_empty()
-            || triangles.len() > 3_000_000
+            || u32::try_from(n).is_err()
+            || u32::try_from(triangles.len()).is_err()
+            || incident_words.is_none_or(|words| u32::try_from(words).is_err())
             || pins.len() != n
             || !pins.iter().all(|v| (0.0..=1.).contains(v))
             || !(1e-6..=1e5).contains(&fabric.kg_m2)

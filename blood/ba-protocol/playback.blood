@@ -3,7 +3,6 @@ namespace ba_protocol
 // baku.playback-pack/1 contiguous little-endian playback buffer layout.
 
 pub const PLAYBACK_SCHEMA: str = "baku.playback-pack/1"
-pub const MAX_PLAYBACK_FRAMES: u64 = 4096
 
 @derive(Copy, Eq)
 pub struct Range {
@@ -51,7 +50,7 @@ pub fn playback_count(a: i32, b: i32) -> Option<u64> {
         return .None
     }
     let n: u64 = diff.to_u64()
-    if n < 1u64 || n > MAX_PLAYBACK_FRAMES {
+    if n < 1u64 {
         return .None
     }
     .Some(n)
@@ -71,7 +70,7 @@ pub struct Layout {
 }
 
 pub fn Layout.new(frames: u64, objects: u64, cameras: u64, bones: u64, vertices: u64) -> Option<Layout> {
-    if frames < 1u64 || frames > MAX_PLAYBACK_FRAMES || cameras > objects {
+    if frames < 1u64 || cameras > objects {
         return .None
     }
     let rows = pl_mul(frames, objects) ?? return .None

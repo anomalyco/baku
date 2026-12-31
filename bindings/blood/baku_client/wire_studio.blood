@@ -15,8 +15,6 @@ pub const OP_DELTA: u8 = 131
 pub const WIRE_ID: u32 = 1
 pub const ENVELOPE: u64 = 12
 
-pub const MAX_BONES: u64 = 512
-pub const MAX_HANDLES: u64 = 256
 pub const GIZMO_NONE: u8 = 0
 pub const GIZMO_TRANSLATE: u8 = 1
 pub const GIZMO_ROTATE: u8 = 2
@@ -788,7 +786,7 @@ pub fn WireReader.overlay(mut r: WireReader) -> OverlayPage fails { WireError } 
     page.show_joints = r.flag()?
     page.studio_floor = r.flag()?
     let bones = r.count()?
-    if bones > MAX_BONES { fail WireError.Invalid }
+    if bones > (r.data.len - r.at) / 32 { fail WireError.Invalid }
     for _i in 0..bones {
         let a = r.triple()?
         let b = r.triple()?
@@ -798,7 +796,7 @@ pub fn WireReader.overlay(mut r: WireReader) -> OverlayPage fails { WireError } 
         page.bones.push(OverlayBone { a, b, color, width })
     }
     let handles = r.count()?
-    if handles > MAX_HANDLES { fail WireError.Invalid }
+    if handles > (r.data.len - r.at) / 47 { fail WireError.Invalid }
     let ids = std.Set.new<str>()
     for _i in 0..handles {
         let id = r.string()?

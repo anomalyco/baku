@@ -460,7 +460,7 @@ fn splat_particles_sdf(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(n
   let requested = clamp(params.kernel.x, MIN_KERNEL_RADIUS_VOXELS, MAX_SPLAT_EXTENT_VOXELS);
   let filter_variance = select(0.0, 0.75 * (1.0 - smoothstep(1.0, 2.0, requested)), v6);
   let base_radius = sqrt(requested * requested + filter_variance);
-  let kr = clamp(params.kernel.z, 1.0, 8.0);
+  let kr = clamp(params.kernel.z, 1.0, 16.0);
   let pvel = sanitize_vel(p.vel_vol.xyz) / velocity_unit();
   let vr = particle_vol_ratio(p, dx);
   // Only active primary parcels own bulk volume. A carry extends this

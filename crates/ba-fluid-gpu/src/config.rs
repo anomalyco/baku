@@ -449,7 +449,7 @@ pub struct LiquidConfig {
     pub surface_tension: f32,
     /// APIC/FLIP blend factor (0.0 = pure APIC, 0.95 = FLIP-dominant; 1.0 = FLIP velocity increments).
     pub flip_ratio: f32,
-    /// SOR sweep budget. V6 maps this to at most 4–6 V-cycles; 0 disables projection.
+    /// SOR sweep budget. V6 maps this to multigrid V-cycles; 0 disables projection.
     pub pressure_iters: u32,
     /// SOR relaxation factor `omega` in (1.0, 1.95).
     pub sor_omega: f32,
@@ -798,24 +798,14 @@ impl LiquidConfig {
         check_finite_range("liquid.surface_tension", self.surface_tension, 0.0, 10.0)?;
         check_finite_range("liquid.flip_ratio", self.flip_ratio, 0.0, 1.0)?;
         check_finite_range("liquid.sor_omega", self.sor_omega, 0.5, 1.98)?;
-        if self.pressure_iters > 512 {
+        if self.surface_particles_per_cell == 0 {
             return Err(FluidError::InvalidConfig(
-                "liquid.pressure_iters must be <= 512".into(),
+                "surface_particles_per_cell must be >= 1".into(),
             ));
         }
-        if self.viscosity_iters > 128 {
+        if self.max_particles == 0 {
             return Err(FluidError::InvalidConfig(
-                "liquid.viscosity_iters must be <= 128".into(),
-            ));
-        }
-        if !(1..=32).contains(&self.surface_particles_per_cell) {
-            return Err(FluidError::InvalidConfig(
-                "surface_particles_per_cell must be in 1..=32".into(),
-            ));
-        }
-        if self.max_particles == 0 || self.max_particles > 20_000_000 {
-            return Err(FluidError::InvalidConfig(
-                "liquid.max_particles must be in 1..=20_000_000".into(),
+                "liquid.max_particles must be >= 1".into(),
             ));
         }
         self.adhesion.validate()?;
@@ -917,11 +907,6 @@ impl WhitewaterConfig {
             self.radius_min_m,
             0.1,
         )?;
-        if self.max_particles > 10_000_000 {
-            return Err(FluidError::InvalidConfig(
-                "whitewater.max_particles must be <= 10_000_000".into(),
-            ));
-        }
         check_finite_range(
             "whitewater.velocity_threshold",
             self.velocity_threshold,
@@ -1105,11 +1090,6 @@ impl GasConfig {
         check_finite_range("gas.expansion_rate", self.expansion_rate, 0.0, 100.0)?;
         check_finite_range("gas.velocity_damping", self.velocity_damping, 0.0, 100.0)?;
         check_finite_range("gas.sor_omega", self.sor_omega, 0.5, 1.98)?;
-        if self.pressure_iters > 512 {
-            return Err(FluidError::InvalidConfig(
-                "gas.pressure_iters must be <= 512".into(),
-            ));
-        }
         Ok(())
     }
 }
@@ -1174,24 +1154,14 @@ impl MeshingConfig {
             6.0,
         )?;
         check_finite_range("meshing.iso_level", self.iso_level, 0.01, 10.0)?;
-        if self.sdf_smoothing_iters > 16 {
+        if self.max_vertices == 0 {
             return Err(FluidError::InvalidConfig(
-                "meshing.sdf_smoothing_iters must be <= 16".into(),
+                "meshing.max_vertices must be >= 1".into(),
             ));
         }
-        if self.taubin_iters > 16 {
+        if self.max_triangles == 0 {
             return Err(FluidError::InvalidConfig(
-                "meshing.taubin_iters must be <= 16".into(),
-            ));
-        }
-        if self.max_vertices == 0 || self.max_vertices > 20_000_000 {
-            return Err(FluidError::InvalidConfig(
-                "meshing.max_vertices must be in 1..=20_000_000".into(),
-            ));
-        }
-        if self.max_triangles == 0 || self.max_triangles > 20_000_000 {
-            return Err(FluidError::InvalidConfig(
-                "meshing.max_triangles must be in 1..=20_000_000".into(),
+                "meshing.max_triangles must be >= 1".into(),
             ));
         }
         Ok(())
@@ -1840,14 +1810,15 @@ impl DomainConfig {
             let p = if self.liquid.uses_narrow_band() {
                 // In-place compact/reseed: two indices per particle replace the
                 // entire second particle array and power-of-two Morton padding.
-                (cap * 88)
+                cap.saturating_mul(88)
                     .saturating_add(cells.saturating_mul(16))
                     .saturating_add(cells.max(cap).div_ceil(128).saturating_mul(16))
                     .saturating_add(64)
             } else if self.liquid.enable_morton_sort {
-                cap * 160 + cap.max(1).next_power_of_two() * 8
+                cap.saturating_mul(160)
+                    .saturating_add(cap.max(1).next_power_of_two().saturating_mul(8))
             } else {
-                cap * 80
+                cap.saturating_mul(80)
             };
             let ww = if self.liquid.uses_whitewater() {
                 (self.liquid.whitewater.max_particles as u64)
@@ -1868,10 +1839,10 @@ impl DomainConfig {
         let mesh_bytes = if self.meshing.enabled
             && matches!(self.mode, SolverMode::Liquid | SolverMode::Coupled)
         {
-            let v = u64::from(self.meshing.max_vertices) * 32;
-            let t = u64::from(self.meshing.max_triangles) * 12;
+            let v = u64::from(self.meshing.max_vertices).saturating_mul(32);
+            let t = u64::from(self.meshing.max_triangles).saturating_mul(12);
             let samples = if scale == 2 {
-                (self.surface_pages() + 1) * 512
+                self.surface_pages().saturating_add(1).saturating_mul(512)
             } else {
                 cells
             };
@@ -1879,7 +1850,7 @@ impl DomainConfig {
             // 16 B weighted velocity and 8 B active cells.
             samples
                 .saturating_mul(48)
-                .saturating_add(2 * (v + t))
+                .saturating_add(v.saturating_add(t).saturating_mul(2))
                 .saturating_add(if scale == 2 {
                     self.page_header_bytes()
                 } else {
@@ -1962,11 +1933,6 @@ impl DomainConfig {
                 self.min_substeps, self.max_substeps
             )));
         }
-        if self.max_substeps > 64 {
-            return Err(FluidError::InvalidConfig(
-                "max_substeps must be <= 64".into(),
-            ));
-        }
         if !self.memory_budget.is_auto() && self.memory_budget.max_vram_bytes < 16 * 1024 * 1024 {
             return Err(FluidError::InvalidConfig(
                 "memory_budget.max_vram_bytes must be 0 (auto) or >= 16 MiB".into(),
@@ -2029,4 +1995,81 @@ pub(crate) fn check_finite_range(name: &str, v: f32, min: f32, max: f32) -> Flui
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validation_accepts_large_finite_budgets() {
+        let mut cfg = DomainConfig::default();
+        cfg.liquid.max_particles = 50_000_000;
+        cfg.liquid.whitewater.max_particles = 25_000_000;
+        cfg.meshing.max_vertices = 50_000_000;
+        cfg.meshing.max_triangles = 50_000_000;
+        cfg.max_substeps = 256;
+        cfg.liquid.pressure_iters = 1024;
+        cfg.liquid.viscosity_iters = 512;
+        cfg.gas.pressure_iters = 1024;
+        cfg.meshing.sdf_smoothing_iters = 32;
+        cfg.meshing.taubin_iters = 32;
+        cfg.liquid.surface_particles_per_cell = 64;
+        cfg.validate().expect("large finite budgets must validate");
+    }
+
+    #[test]
+    fn validation_rejects_zero_sizes_and_inverted_substeps() {
+        let mut cfg = DomainConfig::default();
+        cfg.liquid.max_particles = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = DomainConfig::default();
+        cfg.liquid.surface_particles_per_cell = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = DomainConfig::default();
+        cfg.meshing.max_vertices = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = DomainConfig::default();
+        cfg.meshing.max_triangles = 0;
+        assert!(cfg.validate().is_err());
+
+        let cfg = DomainConfig {
+            max_substeps: 0,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+
+        let cfg = DomainConfig {
+            min_substeps: 4,
+            max_substeps: 2,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn vram_estimate_saturates_with_u32_max_budgets() {
+        let mut cfg = DomainConfig::default();
+        cfg.liquid.max_particles = u32::MAX;
+        cfg.liquid.whitewater.max_particles = u32::MAX;
+        cfg.meshing.max_vertices = u32::MAX;
+        cfg.meshing.max_triangles = u32::MAX;
+        cfg.liquid.pressure_iters = u32::MAX;
+        cfg.liquid.viscosity_iters = u32::MAX;
+
+        let narrow = cfg.estimate_vram_bytes();
+        assert!(narrow >= u64::from(u32::MAX).saturating_mul(80));
+
+        cfg.liquid.narrow_band = Some(false);
+        cfg.liquid.enable_morton_sort = true;
+        let morton = cfg.estimate_vram_bytes();
+        assert!(morton >= u64::from(u32::MAX).saturating_mul(160));
+
+        cfg.liquid.enable_morton_sort = false;
+        let plain = cfg.estimate_vram_bytes();
+        assert!(plain >= u64::from(u32::MAX).saturating_mul(80));
+    }
 }

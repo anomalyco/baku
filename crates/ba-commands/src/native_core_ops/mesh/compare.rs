@@ -32,14 +32,36 @@ const TYPE_FLOAT: i64 = 5;
 /// `Attribute.domain`: vertices, faces.
 const DOMAIN_POINT: i64 = 0;
 const DOMAIN_FACE: i64 = 2;
-/// The most frames and views one request compares.
-const MAX_FRAMES: usize = 256;
-const MAX_VIEWS: usize = 16;
-/// The most pixels a heatmap holds.
-const MAX_HEATMAP_PIXELS: u64 = 64 * 1024 * 1024;
 
 pub fn register(reg: &mut NativeRegistry) {
     reg.register("mesh.compare", handle);
+}
+
+fn heatmap_dimensions(
+    frames: usize,
+    views: usize,
+    resolution: usize,
+) -> Result<(u32, u32), CommandError> {
+    let width = views
+        .checked_mul(resolution)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| validation("heatmap dimensions overflow"))?;
+    let height = frames
+        .checked_mul(resolution)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| validation("heatmap dimensions overflow"))?;
+    let pixels = usize::try_from(width)
+        .ok()
+        .and_then(|w| {
+            usize::try_from(height)
+                .ok()
+                .and_then(|h| w.checked_mul(h))
+        })
+        .ok_or_else(|| validation("heatmap dimensions overflow"))?;
+    pixels
+        .checked_mul(3)
+        .ok_or_else(|| validation("heatmap dimensions overflow"))?;
+    Ok((width, height))
 }
 
 type Face = [u32; 3];
@@ -578,16 +600,14 @@ fn handle(ctx: &mut NativeCommandContext<'_>, p: &Value) -> Result<Value, Comman
     scene_meshes(ctx.engine, &names, None)?;
     let listed = p["frames"].as_array();
     let frames = match listed {
-        Some(list) if list.len() <= MAX_FRAMES => list
+        Some(list) => list
             .iter()
             .map(|x| frame_number(x).ok_or_else(|| validation("expected integer frame")))
             .collect::<Result<Vec<_>, _>>()?,
-        Some(_) => return Err(validation(format!("at most {MAX_FRAMES} frames"))),
         None => vec![ctx.engine.frame()],
     };
     let requested = match p["views"].as_array() {
-        Some(views) if views.len() <= MAX_VIEWS => Some(raster::requested(views)?),
-        Some(_) => return Err(validation(format!("at most {MAX_VIEWS} views"))),
+        Some(views) => Some(raster::requested(views)?),
         None => None,
     };
     let views = requested.as_ref().map_or(3, Vec::len);
@@ -596,14 +616,8 @@ fn handle(ctx: &mut NativeCommandContext<'_>, p: &Value) -> Result<Value, Comman
     }
     let mut heat = None;
     if path.is_some() {
-        // Each factor is bounded above, so the product fits.
-        if (frames.len() * views) as u64 * (n * n) as u64 > MAX_HEATMAP_PIXELS {
-            return Err(validation("heatmap exceeds 64 megapixels"));
-        }
-        heat = Some(image::RgbImage::new(
-            (views * n) as u32,
-            (frames.len() * n) as u32,
-        ))
+        let (width, height) = heatmap_dimensions(frames.len(), views, n)?;
+        heat = Some(image::RgbImage::new(width, height));
     }
     let scale = unit_scale_mm(ctx.engine);
     let mut scratch = raster::Scratch::default();
@@ -858,13 +872,15 @@ mod tests {
             json!({"a": "Cube", "b": "Twin", "heatmap_out": h.path("maps")}),
         );
         assert_eq!(folder.code, ErrorCode::ValidationError);
-        let huge = h.err(
-            "mesh.compare",
-            json!({"a": "Cube", "b": "Twin", "resolution": 4096, "frames": [1, 2],
-                "heatmap_out": h.path("huge.png")}),
-        );
-        assert_eq!(huge.code, ErrorCode::ValidationError);
-        assert!(!Path::new(&h.path("huge.png")).exists());
+    }
+
+    #[test]
+    fn heatmap_dimensions_are_unbounded_but_checked() {
+        assert_eq!(heatmap_dimensions(2, 3, 4096).unwrap(), (12288, 8192));
+        let overflow = heatmap_dimensions(usize::MAX, 1, 8).unwrap_err();
+        assert_eq!(overflow.code, ErrorCode::ValidationError);
+        let overflow = heatmap_dimensions(1, usize::MAX / 4, 16).unwrap_err();
+        assert_eq!(overflow.code, ErrorCode::ValidationError);
     }
 
     #[test]
@@ -1271,11 +1287,9 @@ mod tests {
         twin(&mut h, "Twin", [0.5, 0.0, 0.0]);
         let view = json!({"location": [0, -5, 0], "target": [0, 0, 0]});
         for (key, value) in [
-            ("frames", json!(vec![1; 257])),
             ("frames", json!([])),
             ("frames", json!([1.5])),
             ("frames", json!([2_000_000])),
-            ("views", json!(vec![view; 17])),
             ("views", json!([])),
             ("resolution", json!(4097)),
             ("resolution", json!(7)),
@@ -1297,6 +1311,19 @@ mod tests {
                 .unwrap_err();
             assert_eq!(refused.code, ErrorCode::ValidationError, "{key}");
         }
+        let many_frames = h.ok(
+            "mesh.compare",
+            json!({"a": "Cube", "b": "Twin", "frames": vec![1; 257], "resolution": 8}),
+        );
+        assert_eq!(many_frames["frames"].as_array().unwrap().len(), 257);
+        let many_views = h.ok(
+            "mesh.compare",
+            json!({"a": "Cube", "b": "Twin", "resolution": 8, "views": vec![view; 17]}),
+        );
+        assert_eq!(
+            many_views["frames"][0]["views"].as_array().unwrap().len(),
+            17
+        );
     }
 
     #[test]

@@ -5,11 +5,6 @@ namespace ba_remote_edit
 
 pub const AUDIO_MAX_BINS: u64 = 512u64
 pub const AUDIO_MAX_TOTAL_BINS: u64 = 127999u64
-pub const AUDIO_MAX_DECODE_SAMPLES: u64 = 67108864u64
-pub const AUDIO_MAX_FILES: u64 = 256u64
-pub const AUDIO_MAX_FILE_BYTES: u64 = 16777216u64
-pub const AUDIO_MAX_READ_BYTES: u64 = 134217728u64
-pub const AUDIO_MAX_SCAN_FRAMES: u64 = 33554432u64
 pub const AUDIO_SAMPLE_RATE: u64 = 48000u64
 
 pub struct WavInfo {
@@ -205,22 +200,10 @@ pub fn stems(dir: str, t: Timeline) -> Vec<EditStem> needs { std.sys.Fs, ba_brid
         i = i + 1u64
     }
     let bins = audio_bins(out.len())
-    let bytes_left: u64 = AUDIO_MAX_READ_BYTES
-    let samples_left: u64 = AUDIO_MAX_DECODE_SAMPLES
-    let frames_left: u64 = AUDIO_MAX_SCAN_FRAMES
     let source_keys = sources.keys_cloned()
-    let files: u64 = 0u64
     for path in source_keys {
-        if files >= AUDIO_MAX_FILES {
-            break
-        }
-        if bytes_left == 0u64 || samples_left == 0u64 || frames_left == 0u64 {
-            break
-        }
-        files = files + 1u64
-        let limit = if bytes_left < AUDIO_MAX_FILE_BYTES { bytes_left } else { AUDIO_MAX_FILE_BYTES }
         let bytes_opt: Option<Vec<u8>> = try {
-            Option<Vec<u8>>.Some(read_scoped(dir.clone(), path.clone(), limit)?)
+            Option<Vec<u8>>.Some(read_scoped(dir.clone(), path.clone(), std.u64.MAX)?)
         } catch {
             _ => Option<Vec<u8>>.None
         }
@@ -228,7 +211,6 @@ pub fn stems(dir: str, t: Timeline) -> Vec<EditStem> needs { std.sys.Fs, ba_brid
             .Some(b) => b,
             .None => continue,
         }
-        bytes_left = bytes_left - bytes.len()
         let ext = "wav".clone()
         if bytes.len() >= 3u64 && bytes[0u64] == 73u8 && bytes[1u64] == 68u8 && bytes[2u64] == 51u8 {
             ext = "mp3".clone()
@@ -236,23 +218,14 @@ pub fn stems(dir: str, t: Timeline) -> Vec<EditStem> needs { std.sys.Fs, ba_brid
             ext = "mp3".clone()
         }
         let wav_ok: bool = true
-        let wav_rate: u32 = 0u32
         let wav_levels: u64 = 0u64
-        let debited: bool = false
         if ext == "wav" {
             match wav_info(bytes.view_of()) {
                 .Some(info) => {
                     if !wav_valid(info) {
                         wav_ok = false
                     } else {
-                        wav_rate = info.sample_rate
                         wav_levels = info.frames
-                        if info.total_samples > samples_left {
-                            wav_ok = false
-                        } else {
-                            samples_left = samples_left - info.total_samples
-                            debited = true
-                        }
                     }
                 },
                 .None => wav_ok = false,
@@ -263,9 +236,6 @@ pub fn stems(dir: str, t: Timeline) -> Vec<EditStem> needs { std.sys.Fs, ba_brid
         }
         let placements = match sources.get_cloned(path.clone()) { .Some(v) => v, .None => continue }
         for pi in placements {
-            if frames_left == 0u64 {
-                break
-            }
             let stem = t.stems[pi].clone()
             if stem.samples == 0u64 {
                 continue
@@ -294,29 +264,15 @@ pub fn stems(dir: str, t: Timeline) -> Vec<EditStem> needs { std.sys.Fs, ba_brid
             if rate == 0u32 || ch == 0u32 || ch > 2u32 {
                 continue
             }
-            if !debited {
-                let est_frames = (dur_ms * rate.to_u64()) / 1000u64
-                let total = est_frames * ch.to_u64()
-                if total > samples_left {
-                    continue
-                }
-                samples_left = samples_left - total
-                debited = true
-            }
             let levels_len = if ext == "wav" && wav_levels > 0u64 {
                 wav_levels
             } else {
                 (dur_ms * rate.to_u64()) / 1000u64
             };
-            let bounds = stem_window_bounds(rate, stem.source_in, stem.samples, levels_len)
-            let window_len = match bounds {
-                .Some(b) => b.1 - b.0,
+            match stem_window_bounds(rate, stem.source_in, stem.samples, levels_len) {
+                .Some(_) => {},
                 .None => continue,
             }
-            if window_len > frames_left {
-                continue
-            }
-            frames_left = frames_left - window_len
             let peaks = decoded[16u64..].to_vec()
             if peaks.len() <= AUDIO_MAX_BINS {
                 out[pi].peaks = peaks

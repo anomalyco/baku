@@ -14,13 +14,11 @@ use std::{
 
 /// Longest edge of the refined copy, in receiver texel pitches.
 pub(super) const EDGE_PER_PITCH: f32 = 1.5;
-const MAX_TRIANGLES: usize = 6_000_000;
 const ISO: f32 = 0.05;
 const EMPTY: u32 = u32::MAX;
 const MAX_FILM: f32 = 0.0010;
 /// Low-shear thin-film wall viscosity floor (Pa·s), matching collider_sdf.wgsl.
 const MIN_WALL_VISCOSITY: f32 = 0.045;
-const MAX_RUNOFF_STEPS: u32 = 4096;
 
 // Both triangles of an edge must cut it at the same point.
 fn cut(a: Vec3, b: Vec3, axis: usize, limit: f32) -> Vec3 {
@@ -147,10 +145,17 @@ pub(super) fn refine(m: &TriangleMeshData, d: &DomainConfig, edge: f32) -> Optio
                 let (p, q) = (i.min(j), i.max(j));
                 let (a, b) = (verts[p as usize], verts[q as usize]);
                 if a.distance_squared(b) > limit {
-                    let id = *mids.entry((p, q)).or_insert_with(|| {
+                    let id = if let Some(&id) = mids.get(&(p, q)) {
+                        id
+                    } else {
+                        if verts.len() >= u32::MAX as usize {
+                            return None;
+                        }
+                        let id = verts.len() as u32;
                         verts.push((a + b) * 0.5);
-                        (verts.len() - 1) as u32
-                    });
+                        mids.insert((p, q), id);
+                        id
+                    };
                     let normal = (t[k].1 + t[(k + 1) % 3].1)
                         .try_normalize()
                         .unwrap_or(t[k].1);
@@ -189,9 +194,6 @@ pub(super) fn refine(m: &TriangleMeshData, d: &DomainConfig, edge: f32) -> Optio
             break;
         }
         tris = next;
-        if tris.len() > MAX_TRIANGLES {
-            break;
-        }
     }
     tris.retain(|t| {
         let [a, b, c] = t.map(|v| verts[v.0 as usize]);
@@ -469,7 +471,6 @@ impl Part {
         // distance to a fixed number of edges per frame. Saturated sinks
         // cannot accept volume and must not force tiny idle steps.
         let mut remaining = f64::from(dt);
-        let mut steps = 0;
         while remaining > 0. {
             let mut fastest = 0.0_f32;
             for (i, &h) in self.h.iter().enumerate() {
@@ -488,15 +489,13 @@ impl Part {
             }
             let sub = remaining.min(0.3 / f64::from(fastest));
             let next = remaining - sub;
-            if !next.is_finite() || next >= remaining {
+            if !sub.is_finite()
+                || sub <= 0.
+                || !next.is_finite()
+                || next >= remaining
+            {
                 return Err(FluidError::InvalidConfig("wetting runoff CFL cannot make time progress; check clipped edges and fluid parameters".into()));
             }
-            if steps == MAX_RUNOFF_STEPS {
-                return Err(FluidError::InvalidConfig(format!(
-                    "wetting runoff exceeded {MAX_RUNOFF_STEPS} CFL steps; increase fps or coarsen the receiver"
-                )));
-            }
-            steps += 1;
             remaining = next;
             self.incoming.fill(0.);
             for (i, &h) in self.h.iter().enumerate() {
@@ -949,8 +948,8 @@ mod tests {
         fluid.rest_density = 1e5;
         part.pull.fill(1e4);
         part.reach.fill(50e-6);
-        let err = part.step(&cells, 1. / 24., &fluid).unwrap_err();
-        assert!(err.to_string().contains("4096"), "{err}");
+        part.step(&cells, 1. / 24., &fluid)
+            .expect("stiff runoff completes without an arbitrary 4096-step cap");
         // Even the first CFL interval is below the ULP of elapsed time.
         part.h.fill(0.0009);
         part.reach.fill(1e-12);

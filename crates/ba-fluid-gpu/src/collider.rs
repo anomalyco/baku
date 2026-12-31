@@ -69,12 +69,6 @@ pub const SDF_FAR: f32 = 1.0e6;
 /// same epsilon so a zero-thickness wall can never produce a NaN gradient).
 pub const RADIUS_EPS: f32 = 1.0e-6;
 
-/// Hard cap on mesh vertices accepted by [`TriangleMeshData::validate`].
-pub const MAX_MESH_VERTICES: usize = 8_000_000;
-
-/// Hard cap on mesh triangles accepted by [`TriangleMeshData::validate`].
-pub const MAX_MESH_TRIANGLES: usize = 8_000_000;
-
 /// Largest allowed coordinate magnitude in a collider mesh (metres).
 const MAX_WORLD_COORD: f32 = 1.0e7;
 
@@ -83,9 +77,6 @@ const MIN_TRI_AREA2_REL: f32 = 1.0e-12;
 
 /// Squared-length threshold below which a direction has no usable orientation.
 const NORMAL_EPS2: f32 = 1.0e-20;
-
-/// Maximum collider identifier length.
-const MAX_ID_LEN: usize = 512;
 
 /// Maximum accepted absolute linear velocity (m/s) of a collider.
 const MAX_COLLIDER_LIN_VEL: f32 = 1.0e4;
@@ -256,9 +247,9 @@ pub(crate) mod packed {
 impl TriangleMeshData {
     /// Strictly validates this mesh before it is uploaded or voxelized.
     ///
-    /// Rejects: empty vertex/triangle lists, oversized meshes, non-finite or
-    /// absurdly large coordinates, out-of-bounds indices, repeated indices, and
-    /// meshes whose triangles are all degenerate (zero area).
+    /// Rejects: empty vertex/triangle lists, non-finite or absurdly large
+    /// coordinates, out-of-bounds indices, repeated indices, and meshes whose
+    /// triangles are all degenerate (zero area).
     pub fn validate(&self) -> FluidResult<()> {
         if self.vertices.is_empty() {
             return Err(FluidError::InvalidGeometry(
@@ -270,19 +261,6 @@ impl TriangleMeshData {
                 "triangle mesh has no triangles".to_string(),
             ));
         }
-        if self.vertices.len() > MAX_MESH_VERTICES {
-            return Err(FluidError::InvalidGeometry(format!(
-                "triangle mesh has {} vertices (max {MAX_MESH_VERTICES})",
-                self.vertices.len()
-            )));
-        }
-        if self.triangles.len() > MAX_MESH_TRIANGLES {
-            return Err(FluidError::InvalidGeometry(format!(
-                "triangle mesh has {} triangles (max {MAX_MESH_TRIANGLES})",
-                self.triangles.len()
-            )));
-        }
-
         for (i, vertex) in self.vertices.iter().enumerate() {
             for (axis, component) in vertex.iter().enumerate() {
                 if !component.is_finite() {
@@ -759,12 +737,6 @@ impl Collider {
             return Err(FluidError::InvalidGeometry(
                 "collider.id must not be empty".to_string(),
             ));
-        }
-        if self.id.len() > MAX_ID_LEN {
-            return Err(FluidError::InvalidGeometry(format!(
-                "collider.id is {} bytes (max {MAX_ID_LEN})",
-                self.id.len()
-            )));
         }
         if self.id.chars().any(char::is_control) {
             return Err(FluidError::InvalidGeometry(
@@ -2629,9 +2601,15 @@ mod tests {
         bad_friction.friction_override = Some(-0.1);
         assert!(bad_friction.validate().is_err());
 
-        let mut bad_adhesion = collider;
+        let mut bad_adhesion = collider.clone();
         bad_adhesion.adhesion_override = Some(f32::INFINITY);
         assert!(bad_adhesion.validate().is_err());
+
+        let mut long_id = collider;
+        long_id.id = "i".repeat(600);
+        long_id
+            .validate()
+            .expect("identifiers longer than 512 bytes must be accepted");
     }
 
     #[test]

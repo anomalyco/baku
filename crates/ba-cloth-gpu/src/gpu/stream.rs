@@ -30,11 +30,19 @@ impl Solver {
         let n = self.model.inv.len();
         faces(triangles, n)?;
         let indices = std::mem::size_of_val(triangles) as u64;
-        let bytes = 16 * n as u64 + indices;
+        let bytes = (n as u64).saturating_mul(16).saturating_add(indices);
         let ctx = &self.context;
-        if triangles.len() > 3_000_000
-            || bytes > ctx.summary.max_storage_buffer_binding_size
-            || self.bytes + bytes + indices + 4 > u64::from(self.settings.budget_mb.min(2048)) << 20
+        let max_binding = ctx.summary.max_storage_buffer_binding_size;
+        if u32::try_from(n).is_err()
+            || u32::try_from(triangles.len()).is_err()
+            || bytes > max_binding
+            || indices > ctx.device.limits().max_buffer_size
+            || self
+                .bytes
+                .saturating_add(bytes)
+                .saturating_add(indices)
+                .saturating_add(4)
+                > crate::budget_bytes(self.settings.budget_mb)
         {
             return Ok(None);
         }

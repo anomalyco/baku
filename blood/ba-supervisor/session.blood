@@ -2097,7 +2097,7 @@ priv fn sess_ensure_running_unlocked(mut m: SessionManager, session_id: str) -> 
         let stopped_as_asked = false
         let clean_exit = false
         if sess_liveness_alive(liveness) {
-            let pong = sess_probe(record.clone(), 2000u64, .Some(session_id.clone()))
+            let pong = sess_probe(record.clone(), ba_protocol.SILENCE_LIMIT_MS, .Some(session_id.clone()))
             let stopping = match pong {
                 .Some(p) => ba_protocol.json_bool(p, "stopping") == .Some(true)
                 .None => false

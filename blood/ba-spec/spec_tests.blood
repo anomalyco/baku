@@ -319,6 +319,10 @@ test "all commands script functions and mesh ops parse and validate" {
     assert validate_params(st_parse(r#"{"op":"bevel","segments":3}"#), bevel).len() == 0u64
     assert validate_params(st_parse(r#"{"op":"bevel","segments":0}"#), bevel).len() > 0u64
     assert validate_params(st_parse(r#"{"op":"bevel","segments":33}"#), bevel).len() > 0u64
+    let smooth = mesh_op_schema("smooth") ?? std.json.Value.Null
+    assert validate_params(st_parse(r#"{"op":"smooth","iterations":100}"#), smooth).len() == 0u64
+    let subdivide = mesh_op_schema("subdivide") ?? std.json.Value.Null
+    assert validate_params(st_parse(r#"{"op":"subdivide","cuts":100}"#), subdivide).len() == 0u64
     // mutating / returns_image contract
     let img = st_v(["render.frame", "render.contact_sheet", "program.run"])
     for i in 0..all.len() {

@@ -157,26 +157,24 @@ fn cubic(t: f32) -> [f32; 4] {
 fn resolve_size(span: [f64; 2], size: (u32, u32), keep_aspect: bool) -> Result<(u32, u32)> {
     if keep_aspect {
         let long = size.0.max(size.1);
-        ensure!((2..=4096).contains(&long), "size must be 2..4096");
+        ensure!(long >= 2, "size must be at least 2");
         let [sx, sy] = span;
         ensure!(sx > 0.0 && sy > 0.0, "degenerate extraction region");
+        let limit = f64::from(long);
         let (w, h) = if sx >= sy {
             (
                 long,
-                ((long as f64) * (sy / sx)).round().clamp(2.0, 4096.0) as u32,
+                ((long as f64) * (sy / sx)).round().clamp(2.0, limit) as u32,
             )
         } else {
             (
-                ((long as f64) * (sx / sy)).round().clamp(2.0, 4096.0) as u32,
+                ((long as f64) * (sx / sy)).round().clamp(2.0, limit) as u32,
                 long,
             )
         };
         Ok((w, h))
     } else {
-        ensure!(
-            (2..=4096).contains(&size.0) && (2..=4096).contains(&size.1),
-            "size must be 2..4096"
-        );
+        ensure!(size.0 >= 2 && size.1 >= 2, "size must be at least 2");
         Ok(size)
     }
 }
@@ -540,4 +538,23 @@ pub fn tile_with(img: &mut RgbaImage, hint: PeriodHint) -> TileMetrics {
 
 pub fn tile(img: &mut RgbaImage) {
     let _ = tile_with(img, PeriodHint::Auto);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_size_accepts_large_dimensions_and_rejects_degenerate_ones() {
+        assert_eq!(
+            resolve_size([2.0, 1.0], (8192, 8192), false).unwrap(),
+            (8192, 8192)
+        );
+        assert_eq!(
+            resolve_size([2.0, 1.0], (8192, 8192), true).unwrap(),
+            (8192, 4096)
+        );
+        assert!(resolve_size([2.0, 1.0], (1, 1), false).is_err());
+        assert!(resolve_size([0.0, 1.0], (8192, 8192), true).is_err());
+    }
 }

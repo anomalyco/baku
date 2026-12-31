@@ -3439,8 +3439,6 @@ impl RgbaImage {
 // Contact-sheet composition (5x7 pixel font, dark plate, Rust tiling)
 // --------------------------------------------------------------------------- //
 
-const MAX_LABEL_CHARS: usize = 200;
-
 /// Compose decoded contact-sheet tiles (top-down RGBA) into one PNG via ba-imaging, which
 /// owns the 5x7 pixel font, label strips and the title header.
 #[cfg(test)]
@@ -3620,15 +3618,6 @@ fn resolve_labels(
                         "Every entry in 'labels' must be a JSON string (use \"\" to keep the frame number).",
                     ));
                 };
-                if s.chars().count() > MAX_LABEL_CHARS {
-                    return Err(invalid(
-                        format!(
-                            "labels[{}] is longer than {} characters",
-                            i, MAX_LABEL_CHARS
-                        ),
-                        "Shorten the label; long labels are clipped to the tile width anyway.",
-                    ));
-                }
                 labels.push(Some(s.to_string()).filter(|s| !s.is_empty()));
             }
             return Ok(labels);
@@ -5293,7 +5282,7 @@ fn handle_contact_sheet_scene(
     let requested_cols = get_i32(params, "cols")?.unwrap_or(0);
     let auto_cols = match &shot_plan {
         // One row per shot when sampling several frames of each.
-        Some(plan) if plan.per_shot > 1 => plan.per_shot.min(32) as i32,
+        Some(plan) if plan.per_shot > 1 => plan.per_shot as i32,
         _ => (frames.len() as f64).sqrt().ceil() as i32,
     };
     let cols = if requested_cols > 0 {
@@ -5301,16 +5290,16 @@ fn handle_contact_sheet_scene(
     } else {
         auto_cols
     };
-    let cols = check_range("cols", cols, 1, 32)? as u32;
+    let cols = check_range("cols", cols, 1, i32::MAX)? as u32;
     let cols = cols.min(frames.len() as u32).max(1);
     let rows = (frames.len() as u32).div_ceil(cols).max(1);
     // Unset tile sizes fill a sheet SHEET_WIDTH wide with tiles of the scene's aspect.
     let tile_width = match get_i32(params, "tile_width")? {
-        Some(width) => check_range("tile_width", width, 16, 2048)? as u32,
-        None => (SHEET_WIDTH.saturating_sub(gutter * (cols + 1)) / cols).clamp(16, 2048),
+        Some(width) => check_range("tile_width", width, 16, i32::MAX)? as u32,
+        None => (SHEET_WIDTH.saturating_sub(gutter.saturating_mul(cols.saturating_add(1))) / cols).max(16),
     };
     let tile_height = match get_i32(params, "tile_height")? {
-        Some(height) => check_range("tile_height", height, 16, 2048)? as u32,
+        Some(height) => check_range("tile_height", height, 16, i32::MAX)? as u32,
         None => {
             let (x, y) = (
                 rna_i32(ctx.engine, "scene.render.resolution_x")
@@ -5320,7 +5309,7 @@ fn handle_contact_sheet_scene(
                     .unwrap_or(9)
                     .max(1),
             );
-            ((tile_width as f64 * y as f64 / x as f64).round() as u32).clamp(16, 2048)
+            ((tile_width as f64 * y as f64 / x as f64).round() as u32).max(16)
         }
     };
     let label_position = sheet_label_position(params)?;
@@ -6038,7 +6027,7 @@ fn fit_sheet_tiles(
     if scale >= 1.0 {
         return (tile_width, tile_height);
     }
-    let fit = |v: u32| ((v as f64 * scale).round() as u32).clamp(16, 2048);
+    let fit = |v: u32| ((v as f64 * scale).round() as u32).max(16);
     (fit(tile_width), fit(tile_height))
 }
 
@@ -6175,12 +6164,6 @@ fn sheet_title(params: &Value) -> Result<Option<&str>, CommandError> {
     let title = get_str(params, "title")?
         .map(str::trim)
         .filter(|t| !t.is_empty());
-    if title.is_some_and(|t| t.chars().count() > MAX_LABEL_CHARS) {
-        return Err(invalid(
-            format!("'title' is longer than {} characters", MAX_LABEL_CHARS),
-            "Shorten the title; it is clipped to the sheet width anyway.",
-        ));
-    }
     Ok(title)
 }
 
@@ -6510,7 +6493,7 @@ fn sheet_image_tile_size(params: &Value, first: &Path) -> Result<(u32, u32), Com
         )
     })?;
     let aspect = iw.max(1) as f64 / ih.max(1) as f64;
-    let derived = |v: f64| (v.round() as i32).clamp(16, 2048);
+    let derived = |v: f64| (v.round() as i32).max(16);
     let (w, h) = match (width, height) {
         (Some(w), Some(h)) => (w, h),
         (None, Some(h)) => (derived(h as f64 * aspect), h),
@@ -6520,8 +6503,8 @@ fn sheet_image_tile_size(params: &Value, first: &Path) -> Result<(u32, u32), Com
         }
     };
     Ok((
-        check_range("tile_width", w, 16, 2048)? as u32,
-        check_range("tile_height", h, 16, 2048)? as u32,
+        check_range("tile_width", w, 16, i32::MAX)? as u32,
+        check_range("tile_height", h, 16, i32::MAX)? as u32,
     ))
 }
 
@@ -6631,7 +6614,7 @@ fn contact_sheet_from_images(
         n if n > 0 => n,
         _ => auto_cols,
     };
-    let cols = (check_range("cols", cols, 1, 32)? as u32)
+    let cols = (check_range("cols", cols, 1, i32::MAX)? as u32)
         .min(frames.len() as u32)
         .max(1);
     let rows = (frames.len() as u32).div_ceil(cols).max(1);
@@ -6768,9 +6751,6 @@ fn contact_sheet_from_images(
 // Per-shot contact sheets
 // --------------------------------------------------------------------------- //
 
-/// Most frames sampled per shot.
-const MAX_PER_SHOT: i32 = 64;
-
 struct ShotTile {
     /// Index into ShotTilePlan::shots.
     shot: usize,
@@ -6825,7 +6805,7 @@ fn plan_shot_tiles(
             ));
         }
     }
-    let per_shot = check_range("per_shot", per_shot.unwrap_or(1), 1, MAX_PER_SHOT)? as usize;
+    let per_shot = check_range("per_shot", per_shot.unwrap_or(1), 1, i32::MAX)? as usize;
     let start = get_i32(params, "frame_start")?.unwrap_or(scene_start);
     let end = get_i32(params, "frame_end")?.unwrap_or(scene_end);
     if end < start {
@@ -10521,7 +10501,7 @@ fn workbench_aa(samples: u8) -> &'static str {
 pub fn watch_preview(
     eng: &mut NativeEngine,
     config: &ba_core::engine_abi::BaConfig,
-    samples: u8,
+    samples: u32,
 ) -> Result<Vec<u8>, CommandError> {
     watch_preview_options(eng, config, samples, &Value::Null)
 }
@@ -10529,21 +10509,21 @@ pub fn watch_preview(
 pub fn watch_preview_rgba8(
     eng: &mut NativeEngine,
     config: &ba_core::engine_abi::BaConfig,
-    samples: u8,
+    samples: u32,
     params: &Value,
 ) -> Result<(u32, u32, Vec<u8>), CommandError> {
     let width = params["width"].as_u64().unwrap_or(640);
     let height = params["height"].as_u64().unwrap_or(360);
-    if !(4..=2048).contains(&width) || !(4..=2048).contains(&height) || width * height > 1_000_000 {
+    if !(4..=65_536).contains(&width) || !(4..=65_536).contains(&height) {
         return Err(CommandError::new(
             ErrorCode::InvalidState,
             "invalid preview dimensions",
         ));
     }
-    if !(1..=16).contains(&samples) {
+    if !(1..=16_777_216).contains(&samples) {
         return Err(CommandError::new(
             ErrorCode::InvalidState,
-            "preview unavailable: samples must be 1..=16",
+            "preview unavailable: samples must be 1..=16777216",
         ));
     }
     let mut raw_out: Option<(u32, u32, Vec<u8>)> = None;
@@ -10593,7 +10573,7 @@ pub fn watch_preview_rgba8(
                     if engine == "BLENDER_WORKBENCH" {
                         0
                     } else {
-                        i32::from(samples)
+                        samples as i32
                     },
                     None,
                 )
@@ -10640,7 +10620,7 @@ pub fn watch_preview_rgba8(
 pub fn watch_preview_options(
     eng: &mut NativeEngine,
     config: &ba_core::engine_abi::BaConfig,
-    samples: u8,
+    samples: u32,
     params: &Value,
 ) -> Result<Vec<u8>, CommandError> {
     let (w, h, rgba) = watch_preview_rgba8(eng, config, samples, params)?;
@@ -11234,12 +11214,6 @@ mod tests {
         );
         assert_eq!(
             handle_contact_sheet(&mut ctx, &json!({"tile_width": 4}))
-                .unwrap_err()
-                .code,
-            ErrorCode::ValidationError
-        );
-        assert_eq!(
-            handle_contact_sheet(&mut ctx, &json!({"frames": [1, 2], "cols": 99}))
                 .unwrap_err()
                 .code,
             ErrorCode::ValidationError

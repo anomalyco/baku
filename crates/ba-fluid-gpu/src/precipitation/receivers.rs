@@ -1,7 +1,7 @@
 //! Authored, resolution-independent rain receivers. World distances are in
 //! metres except where a name explicitly specifies millimetres.
 use super::config::{bounded, orthonormal, require};
-use crate::FluidResult;
+use crate::{FluidError, FluidResult};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -103,9 +103,9 @@ impl Puddle {
             "puddle.resolution must be in 32..=1024",
         )?;
         require(
-            (1..=240).contains(&self.preroll_frames)
-                && (self.loop_frames == 0 || (8..=240).contains(&self.loop_frames)),
-            "puddle needs preroll_frames 1..=240 and loop_frames 0 or 8..=240",
+            self.preroll_frames >= 1
+                && (self.loop_frames == 0 || self.loop_frames >= 8),
+            "puddle needs preroll_frames >= 1 and loop_frames 0 or >= 8",
         )
     }
 }
@@ -131,16 +131,34 @@ pub struct SurfaceChart {
 }
 
 impl SurfaceChart {
-    const MAX_SIDE: usize = 65;
-    pub(super) const MAX_POINTS: usize = Self::MAX_SIDE * Self::MAX_SIDE;
+    /// Upper bound on sampled points for the f32-exact BVH row addresses
+    /// (1 + 5 * nodes <= 2^24) used by the contact shader.
+    pub(super) const MAX_POINTS: usize = 1 << 21;
 
     pub fn validate(&self) -> FluidResult<()> {
         let [nx, ny] = self.resolution.map(|n| n as usize);
+        let points = nx.checked_mul(ny);
         require(
-            (2..=Self::MAX_SIDE).contains(&nx)
-                && (2..=Self::MAX_SIDE).contains(&ny)
-                && self.points.len() == nx * ny,
-            "surface_drops.chart needs 2..=65 samples per axis and exactly nx × ny points",
+            nx >= 2
+                && ny >= 2
+                && nx <= 1 << 24
+                && ny <= 1 << 24
+                && points.is_some_and(|n| n == self.points.len()),
+            "surface_drops.chart needs at least 2 samples per axis and exactly nx × ny points",
+        )?;
+        let triangles = 2u64
+            .checked_mul((nx - 1) as u64)
+            .and_then(|n| n.checked_mul((ny - 1) as u64))
+            .ok_or_else(|| {
+                FluidError::InvalidConfig(
+                    "surface_drops.chart triangle count overflows u64".into(),
+                )
+            })?;
+        let nodes = triangles.saturating_mul(2).saturating_sub(1);
+        require(
+            1u64.checked_add(nodes.saturating_mul(5))
+                .is_some_and(|end| end <= (1 << 24)),
+            "surface_drops.chart indices exceed f32-exact addressing",
         )?;
         require(
             bounded(self.points.iter().flatten().copied()),
@@ -159,10 +177,10 @@ impl SurfaceChart {
             )?;
             Ok(n.normalize())
         };
-        let mut above = [None; Self::MAX_SIDE - 1];
+        let mut above: Vec<Option<Vec3>> = vec![None; nx - 1];
         for y in 0..ny - 1 {
             let mut left = None;
-            for (x, below) in above[..nx - 1].iter_mut().enumerate() {
+            for (x, below) in above.iter_mut().enumerate() {
                 let i = x + y * nx;
                 let [a, b, c, d] =
                     [i, i + 1, i + nx, i + nx + 1].map(|j| Vec3::from(self.points[j]));
@@ -379,8 +397,10 @@ impl SurfaceDrops {
 
     pub fn validate(&self) -> FluidResult<()> {
         require(
-            (1..=65_536).contains(&self.count) && self.sliding <= self.count,
-            "surface_drops needs count 1..=65536 and sliding 0..=count",
+            self.count >= 1
+                && self.sliding <= self.count
+                && self.count <= 1 << 30,
+            "surface_drops needs count >= 1, sliding <= count and a u32-addressable hash table",
         )?;
         require(
             (0.03..=6.).contains(&self.min_mm) && (self.min_mm..=6.).contains(&self.max_mm),
@@ -405,31 +425,19 @@ impl SurfaceDrops {
             "surface_drops needs roughness 0.001..=0.5 and mist 0..=1",
         )?;
         require(
-            self.preroll_frames <= 240 && (8..=64).contains(&self.subdivisions),
-            "surface_drops needs preroll_frames 0..=240 and subdivisions 8..=64",
+            self.subdivisions >= 8
+                && super::surface_mesh::cap_vertices(self.subdivisions)
+                    .and_then(|v| v.checked_add(50))
+                    .is_some()
+                && super::surface_mesh::cap_triangles(self.subdivisions)
+                    .and_then(|t| t.checked_add(72))
+                    .is_some(),
+            "surface_drops needs subdivisions >= 8 whose lens layout fits u32 addressing",
         )?;
-        // The back contact rim has its own normals. Any slot can retain a
-        // trail after a merge, even if it wasn't mobile at initialization.
-        let s = self.subdivisions;
-        let cap = 2 + s * (s.div_ceil(4) + 1);
-        // Match surface_mesh::Patch at full detail, reserving the maximum
-        // mist pane even if the chosen chart needs fewer samples.
-        let cols = if s >= 32 { 5 } else { 3 };
-        let trail = 2 + (s.div_ceil(2).max(6) - 1) * cols;
         self.validate_geometry()?;
-        let pane = if let Some(weather) = &self.weather {
+        if let Some(weather) = &self.weather {
             weather.validate(self.chart.as_ref())?;
-            let micro = super::surface_mesh::condensate_vertices(weather.condensation, s);
-            weather.resolution[0] * weather.resolution[1] + micro * weather.condensation
-        } else if self.mist > 0. {
-            512 * 512
-        } else {
-            0
-        };
-        require(
-            self.count * (cap + trail) + pane <= 6_000_000,
-            "surface_drops mesh exceeds 6000000 vertices; lower count or subdivisions",
-        )?;
+        }
         for name in [&self.caustic_light, &self.caustic_receiver]
             .into_iter()
             .flatten()
@@ -487,4 +495,66 @@ pub fn receiver_presets_json() -> Value {
         "puddles": PuddlePreset::ALL.map(|preset| json!({"preset": preset, "config": preset.config()})),
         "surface_drops": SurfacePreset::ALL.map(|preset| json!({"preset": preset, "config": preset.config()})),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::precipitation::SurfaceWeather;
+
+    #[test]
+    fn receiver_populations_and_chart_above_old_caps_validate() {
+        let drops = SurfaceDrops {
+            count: 70_000,
+            sliding: 0,
+            ..Default::default()
+        };
+        drops.validate().expect("count above the old 65536 cap");
+
+        let puddle = Puddle {
+            preroll_frames: 500,
+            loop_frames: 500,
+            ..Default::default()
+        };
+        puddle.validate().expect("puddle frame counts above 240");
+
+        let weather = SurfaceWeather {
+            resolution: [1025, 16],
+            ..Default::default()
+        };
+        weather
+            .validate(None)
+            .expect("weather resolution above the old 1024 cap");
+
+        let side = 66usize;
+        let points = (0..side)
+            .flat_map(|y| (0..side).map(move |x| [x as f32, y as f32, 0.]))
+            .collect();
+        let chart = SurfaceChart {
+            resolution: [side as u32, side as u32],
+            points,
+        };
+        chart.validate().expect("chart above the old 65-sample cap");
+    }
+
+    #[test]
+    fn receiver_lower_bounds_and_overflow_still_fail_closed() {
+        let zero = SurfaceDrops {
+            count: 0,
+            sliding: 0,
+            ..Default::default()
+        };
+        assert!(zero.validate().is_err());
+        let huge = SurfaceDrops {
+            count: (1 << 30) + 1,
+            sliding: 0,
+            ..Default::default()
+        };
+        assert!(huge.validate().is_err());
+        let bad_weather = SurfaceWeather {
+            resolution: [u32::MAX, 16],
+            ..Default::default()
+        };
+        assert!(bad_weather.validate(None).is_err());
+    }
 }

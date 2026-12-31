@@ -404,7 +404,7 @@ impl RainConfig {
                     && chart["points"]
                         .as_array()
                         .is_some_and(|p| p.len() <= SurfaceChart::MAX_POINTS),
-                "surface_drops.chart needs an object with at most 65 × 65 points",
+                "surface_drops.chart needs an object with a point array within the f32-exact index bound",
             )?;
         }
         let mut resolved = serde_json::to_value(base).map_err(invalid)?;
@@ -493,8 +493,8 @@ impl RainConfig {
                 && (hi - lo)
                     .to_array()
                     .iter()
-                    .all(|v| (1.0..=500.).contains(v)),
-            "domain_min and domain_max need coordinates within ±10000 m and spans of 1..=500 m",
+                    .all(|v| v.is_finite() && *v > 0.),
+            "domain_min and domain_max need coordinates within ±10000 m and positive finite spans",
         )?;
         if let Some(c) = self.camera {
             require(
@@ -518,7 +518,10 @@ impl RainConfig {
                 "camera needs a valid FOV, aspect, 0 < near < far and fade_m within the clip range",
             )?;
         }
-        require(self.canopies.len() <= 64, "canopies exceeds 64 roofs")?;
+        require(
+            u32::try_from(self.canopies.len()).is_ok(),
+            "canopies exceeds u32 roof addressing",
+        )?;
         for roof in &self.canopies {
             require(
                 bounded(roof.min)
@@ -649,4 +652,33 @@ fn validate_sheet(sheet: Option<&CapillaryConfig>) -> FluidResult<()> {
                 .is_none_or(|g| bounded(g.spacing) && bounded(g.offset)),
         "capillary depth, terrain or pool exceeds receiver bounds",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn domain_span_and_canopies_above_old_caps_resolve() {
+        let canopies: Vec<_> = (0..65)
+            .map(|_| json!({"min":[0,0],"max":[1,1],"height":1}))
+            .collect();
+        let request = json!({
+            "domain_min": [0, 0, 0],
+            "domain_max": [2000, 1000, 1000],
+            "canopies": canopies,
+        });
+        let cfg = RainConfig::resolve(&request).expect("lifted caps");
+        assert_eq!(cfg.domain_max, [2000., 1000., 1000.]);
+        assert_eq!(cfg.canopies.len(), 65);
+        assert!(RainConfig::resolve(&json!({"fps": 11})).is_err());
+        assert!(RainConfig::resolve(&json!({"fps": 241})).is_err());
+        assert!(
+            RainConfig::resolve(&json!({
+                "domain_min":[0,0,0], "domain_max":[0,1,1]
+            }))
+            .is_err()
+        );
+    }
 }

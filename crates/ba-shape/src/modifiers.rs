@@ -994,7 +994,7 @@ fn parse_bevel(m: &Value, geometry: &Geometry, bounds: Bounds) -> Result<Plan> {
     check_keys(m, "BEVEL", BEVEL_KEYS)?;
     let width = float_prop(m, "width", 0.1)?;
     ensure!(width > 0.0, "modifier: BEVEL width must be positive");
-    let segments = uint_prop(m, "segments", 1, 1, 64)?;
+    let segments = uint_prop(m, "segments", 1, 1, u32::MAX)?;
     let affect = string_prop(m, "affect", "EDGES")?.to_ascii_uppercase();
     let mode = match affect.as_str() {
         "EDGES" => BevelMode::Edges,
@@ -1356,10 +1356,6 @@ fn build_texture(kind: &str, desc: &Value, outer: &Value) -> Result<(Texture, f6
             let count = width
                 .checked_mul(height)
                 .ok_or_else(|| anyhow!("modifier: texture size overflow"))?;
-            ensure!(
-                count <= 16_777_216,
-                "modifier: texture exceeds maximum pixel count"
-            );
             let pixels = desc
                 .get("pixels")
                 .or_else(|| outer.get("pixels"))
@@ -1449,7 +1445,7 @@ fn parse_triangulate(m: &Value, geometry: &Geometry, bounds: Bounds) -> Result<P
             "TRIANGULATE ngon_method '{ngon}' is not supported"
         )));
     }
-    let _min_vertices = uint_prop(m, "min_vertices", 4, 3, 1000)?;
+    let _min_vertices = uint_prop(m, "min_vertices", 4, 3, u32::MAX)?;
     if bool_prop(m, "keep_custom_normals", false)? {
         return Err(fallback("TRIANGULATE keep_custom_normals is not supported"));
     }
@@ -2125,6 +2121,31 @@ mod tests {
         )
         .expect_err("unknown property must fall back");
         assert!(error.downcast_ref::<crate::FallbackRequired>().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn bevel_segments_and_triangulate_min_vertices_accept_high_values() -> Result<()> {
+        let mut doc = document("Cube", Transform::default(), cube(2.0));
+        apply(
+            &mut doc,
+            "Cube",
+            &json!({
+                "type": "BEVEL",
+                "width": 0.05,
+                "segments": 65,
+                "limit_method": "NONE",
+                "affect": "EDGES",
+            }),
+        )?;
+        assert!(doc.meshes[0].geometry.indices.len() > 12);
+        let mut tri = document("TriCube", Transform::default(), cube(2.0));
+        apply(
+            &mut tri,
+            "TriCube",
+            &json!({"type": "TRIANGULATE", "min_vertices": 5000}),
+        )?;
+        assert_eq!(tri.meshes[0].geometry.indices.len(), 12);
         Ok(())
     }
 }

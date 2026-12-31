@@ -4,11 +4,9 @@ namespace ba_supervisor
 // policy and the two-regime memory/VRAM retire decision. Port of
 // crates/ba-supervisor/src/residency.rs, residency/farm.rs and residency/memory.rs.
 
-priv const res_PARK_WAIT_MS: u64 = 120000
 priv const res_RECHECK_MS: u64 = 1000
 priv const res_FORMAT: u64 = 1
 priv const res_CAPACITY: str = "SESSION_CAPACITY"
-priv const res_MAX_CEILING: u64 = 64
 priv const res_ALLOC_FILE: str = "alloc.lock"
 priv const res_WAKE_PREFIX: str = "wake-"
 priv const res_WAKE_SUFFIX: str = ".sock"
@@ -443,9 +441,6 @@ priv fn res_request_record(dir: str, slot: u64) -> Option<ResRequest> needs { st
 }
 
 priv fn res_request_live(dir: str, request: ResRequest) -> bool needs { SupOs } {
-    if res_now_ms().saturating_sub(request.at_ms) > res_PARK_WAIT_MS {
-        return false
-    }
     res_waiter_alive(dir, request.requester_pid, request.requester_epoch)
 }
 
@@ -881,8 +876,8 @@ priv fn res_prepare_dir(dir: str) -> Result<(), str> needs { SupOs, std.sys.Fs }
 
 pub fn res_acquire(is_renderer: bool, limit: u32, prefix: str, author_rss: u64) -> Result<u64, str>
     needs { SupOs, std.sys.Fs, std.sys.Env } {
-    if limit == 0u32 || limit.to_u64() > res_MAX_CEILING {
-        return .Err("${res_CAPACITY}: GPU residency limit ${limit} is outside 1..=${res_MAX_CEILING}")
+    if limit == 0u32 {
+        return .Err("${res_CAPACITY}: GPU residency limit 0 must be at least 1")
     }
     let lim = limit.to_u64()
     let dir = res_dir(prefix)
@@ -893,7 +888,6 @@ pub fn res_acquire(is_renderer: bool, limit: u32, prefix: str, author_rss: u64) 
         .Ok(pair) => pair
         .Err(e) => return .Err("${res_CAPACITY}: cannot register residency waiter: ${e}"),
     }
-    let deadline = sos_mono_ms().saturating_add(res_PARK_WAIT_MS)
     let pressure = is_renderer && res_memory_pressure(author_rss)
     let own_has = false
     let own_slot = 0u64
@@ -923,14 +917,7 @@ pub fn res_acquire(is_renderer: bool, limit: u32, prefix: str, author_rss: u64) 
                 }
             }
         }
-        let left = deadline.saturating_sub(sos_mono_ms())
-        if left == 0u64 {
-            break .Err("${res_CAPACITY}: all ${limit} GPU residency slots are held and none was freed before the deadline")
-        }
-        let slice = if left < res_RECHECK_MS { left } else { res_RECHECK_MS }
-        if left > 0u64 {
-            let _ = sos_wake_wait(wake_fd, slice)
-        }
+        let _ = sos_wake_wait(wake_fd, res_RECHECK_MS)
     }
     if own_has {
         let cleaned = res_cleanup_own_request(dir.clone(), own_slot, epoch.clone())
@@ -1191,7 +1178,7 @@ pub fn res_reap_waiter(prefix: str, pid: u32)
 
 pub fn res_has_idle_capacity(limit: u32, prefix: str) -> Result<bool, str>
     needs { SupOs, std.sys.Fs } {
-    if limit == 0u32 || limit.to_u64() > res_MAX_CEILING {
+    if limit == 0u32 {
         return .Ok(false)
     }
     let dir = res_dir(prefix)
@@ -1222,8 +1209,8 @@ pub fn res_has_idle_capacity(limit: u32, prefix: str) -> Result<bool, str>
 
 pub fn res_try_acquire_idle_capacity(limit: u32, prefix: str) -> Result<Option<u64>, str>
     needs { SupOs, std.sys.Fs } {
-    if limit == 0u32 || limit.to_u64() > res_MAX_CEILING {
-        return .Err("${res_CAPACITY}: GPU residency limit ${limit} is outside 1..=${res_MAX_CEILING}")
+    if limit == 0u32 {
+        return .Err("${res_CAPACITY}: GPU residency limit 0 must be at least 1")
     }
     let dir = res_dir(prefix)
     res_prepare_dir(dir.clone())?
@@ -1405,9 +1392,11 @@ test "residency pinned full capacity error and limit validation" {
         defer { let _ = sos_remove_tree(root.clone()) }
         let prefix = std.path.join(root, "slot")
         let bad0 = res_acquire(false, 0u32, prefix.clone(), 0u64)
-        assert bad0 is .Err(m0) && m0 == "SESSION_CAPACITY: GPU residency limit 0 is outside 1..=64"
-        let bad65 = res_acquire(false, 65u32, prefix.clone(), 0u64)
-        assert bad65 is .Err(m65) && m65 == "SESSION_CAPACITY: GPU residency limit 65 is outside 1..=64"
+        assert bad0 is .Err(m0) && m0 == "SESSION_CAPACITY: GPU residency limit 0 must be at least 1"
+        let h65 = res_test_u64(res_acquire(false, 65u32, prefix.clone(), 0u64))
+        assert h65 != 0u64
+        assert res_slot_index(h65) == 1u32
+        res_release(h65)
         let h = res_test_u64(res_acquire(false, 1u32, prefix.clone(), 0u64))
         assert h != 0u64
         res_decline(h)
@@ -1463,8 +1452,11 @@ test "residency farm idle capacity probes without parking" {
         res_release(hh)
         assert !res_test_bool(res_has_idle_capacity(0u32, prefix.clone()))
         let e0 = res_try_acquire_idle_capacity(0u32, prefix.clone())
-        assert e0 is .Err(em0) && em0 == "SESSION_CAPACITY: GPU residency limit 0 is outside 1..=64"
-        let e65 = res_try_acquire_idle_capacity(65u32, prefix.clone())
-        assert e65 is .Err(em65) && em65 == "SESSION_CAPACITY: GPU residency limit 65 is outside 1..=64"
+        assert e0 is .Err(em0) && em0 == "SESSION_CAPACITY: GPU residency limit 0 must be at least 1"
+        assert res_test_bool(res_has_idle_capacity(80u32, prefix.clone()))
+        let h80: Option<u64> = res_test_opt_u64(res_try_acquire_idle_capacity(80u32, prefix.clone()))
+        let .Some(hh80) = h80 else { return }
+        assert res_slot_index(hh80) == 1u32
+        res_release(hh80)
     }
 }

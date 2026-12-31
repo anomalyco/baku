@@ -1328,7 +1328,7 @@ typedef struct {
   uint32_t self_collision;
   uint32_t settle_frames; /* solved before frame 0 with everything held still */
   uint32_t last_frame;
-  uint32_t timeout_ms; /* 0 = default (30 s), UINT32_MAX = no deadline */
+  uint32_t timeout_ms; /* 0 = no deadline (default), UINT32_MAX = no deadline */
 } BaGarmentConfig;
 typedef struct {
   uint32_t struct_size; /* sizeof(BaGarment) */

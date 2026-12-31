@@ -306,14 +306,15 @@ priv fn tskh_transition_locked(store_dir: str, args: std.json.Value, by: str, op
                 .Some(900)
             }
             let ttl_ok = match ttl_raw {
-                .Some(n) => n >= 1 && n <= 86400,
+                .Some(n) => n >= 1,
                 .None => false,
             }
             if !ttl_ok {
-                fail tsk_invalid("seconds must be 1..86400")
+                fail tsk_invalid("seconds must be at least 1")
             }
             let ttl = match ttl_raw { .Some(n) => n, .None => 900 }
-            h.expires = .Some(tsk_now_f64() + ttl.to_f64())
+            let exp_f = tsk_now_f64() + ttl.to_f64()
+            h.expires = .Some(if std.f64.is_finite(exp_f) { exp_f } else { std.f64.MAX })
             "doing"
         }
     } else if op == "review" || op == "reopen" {

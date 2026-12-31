@@ -24,8 +24,9 @@ const REND_REAP_GRACE_NS: u64 = 4000000000
 const REND_TERM_GRACE_NS: u64 = 200000000
 const REND_KILL_WAIT_NS: u64 = 5000000000
 const REND_REAP_POLL_MS: u64 = 5
-const REND_IO_TIMEOUT_MS: i32 = 60000
-const REND_IDLE_WRITE_TIMEOUT_MS: i32 = 5000
+// -1 = unbounded poll; wakes on EOF/EPIPE or stop signal, never on a fixed timer.
+const REND_IO_TIMEOUT_MS: i32 = -1
+const REND_IDLE_WRITE_TIMEOUT_MS: i32 = -1
 const REND_I32_MAX_U32: u32 = 2147483647
 
 @derive(Copy)

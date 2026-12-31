@@ -7,7 +7,6 @@ namespace ba_supervisor
 priv const fupg_READY_FILE: str = "broker-ready.json"
 priv const fupg_WAIT_MS: u64 = 12000u64
 priv const fupg_POLL_MS: u64 = 50u64
-priv const fupg_MAX_READY_BYTES: u64 = 65536u64
 
 priv struct FupgBroker {
     exe: str
@@ -191,12 +190,7 @@ priv fn fupg_read(runtime: str) -> Result<FupgBroker, str> needs { std.sys.Fs } 
         .Ok(b) => b,
         .Err(e) => { return .Err("${e}") }
     }
-    let truncated = if bytes.len() > fupg_MAX_READY_BYTES {
-        bytes[0u64..fupg_MAX_READY_BYTES].to_vec()
-    } else {
-        bytes
-    }
-    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(truncated)
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(bytes)
     let v = match parsed {
         .Ok(val) => val,
         .Err(_) => { return .Err("invalid broker ready record") }

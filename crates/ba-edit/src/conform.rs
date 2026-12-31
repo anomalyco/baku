@@ -84,12 +84,8 @@ impl PngImages {
                     primary.display()
                 );
             }
-            anyhow::bail!("expected 1..=1000000 image files");
+            anyhow::bail!("expected at least one image file");
         }
-        ensure!(
-            paths.len() <= 1_000_000,
-            "expected 1..=1000000 image files"
-        );
         for path in &paths {
             ensure!(supported(Path::new(path)), "expected image path: {path}");
         }
@@ -148,7 +144,6 @@ fn scan_dir(root: &Path, dir: &str, pattern: &str, range: Option<Range>) -> Resu
         {
             continue;
         }
-        ensure!(all.len() < 1_000_000, "too many image files");
         all.push((
             frame,
             png(&path),
@@ -274,6 +269,7 @@ impl Placement {
             _ => anyhow::bail!("choose images (optional range and frames_per_image) or still"),
         };
         let n = u32::try_from(images.len())?;
+        let n_i32 = i32::try_from(n).context("too many images")?;
         let each = self.frames_per_image.unwrap_or(1);
         ensure!(
             each > 0 && !(self.duration.is_some() && self.hold_frames.is_some()),
@@ -295,7 +291,6 @@ impl Placement {
             .checked_add(duration)
             .context("cut overflow")?
             .max(min_end);
-        ensure!(end <= 1_000_000, "timeline exceeds build limits");
         let length = end - start;
         // The last source sample owns every remaining record frame. A flat
         // final segment works even for a single still or a hold on twos.
@@ -303,9 +298,18 @@ impl Placement {
         if each != 1 || length != natural {
             ramp.push([0, 0]);
             if n > 1 {
-                ramp.push([((n - 1) * each) as i32, (n - 1) as i32]);
+                let last = (n - 1)
+                    .checked_mul(each)
+                    .context("clip duration overflow")?;
+                ramp.push([
+                    i32::try_from(last).context("clip duration overflow")?,
+                    i32::try_from(n - 1).context("too many images")?,
+                ]);
             }
-            ramp.push([length as i32, (n - 1) as i32]);
+            ramp.push([
+                i32::try_from(length).context("clip duration overflow")?,
+                i32::try_from(n - 1).context("too many images")?,
+            ]);
         }
         let id = format!("clip{}", cut.clips.len() + 1);
         let all_png = images.iter().all(|p| png(Path::new(p)));
@@ -321,7 +325,7 @@ impl Placement {
             }
         };
         let take = Take {
-            available: [0, n as i32],
+            available: [0, n_i32],
             source,
             scene: None,
             scene_hash: None,

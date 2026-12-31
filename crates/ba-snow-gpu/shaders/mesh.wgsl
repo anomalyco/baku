@@ -105,18 +105,21 @@ fn claim(@builtin(global_invocation_id) id: vec3<u32>) {
   }
 }
 @compute @workgroup_size(64)
-fn number(@builtin(global_invocation_id) id: vec3<u32>) {
-  if (id.x == 0u) { keys[brick_capacity()] = brick_count(); }
-  if (id.x < brick_count()) { atomicStore(&bricks[keys[id.x]], id.x + 1u); }
+fn number(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let i = (wg.x + wg.y * ROW) * 64u + li;
+  if (i == 0u) { keys[brick_capacity()] = brick_count(); }
+  if (i < brick_count()) { atomicStore(&bricks[keys[i]], i + 1u); }
 }
+fn ceil_div(n: u32, size: u32) -> u32 { return n / size + select(0u, 1u, n % size != 0u); }
+fn rows(n: u32) -> vec4<u32> { return vec4(min(n, ROW), ceil_div(n, ROW), 1u, 0u); }
 @compute @workgroup_size(1)
 fn plan() {
   let n = max(brick_count(), 1u);
   let nr = max(refine_count(), 1u);
-  args[0] = vec4(min(n, ROW), (n + ROW - 1u) / ROW, 1u, 0u);
-  args[1] = vec4((n + 63u) / 64u, 1u, 1u, 0u);
-  args[2] = vec4((n + 255u) / 256u, 1u, 1u, 0u);
-  args[3] = vec4(min(nr, ROW), (nr + ROW - 1u) / ROW, 1u, 0u);
+  args[0] = rows(n);
+  args[1] = rows(ceil_div(n, 64u));
+  args[2] = rows(ceil_div(n, 256u));
+  args[3] = rows(nr);
 }
 
 // Cell (relative to the brick's block, -1..4 each way) to its particle range.
@@ -300,7 +303,8 @@ fn classify(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
 var<workgroup> lane: array<vec2<u32>, 256>;
 @compute @workgroup_size(256)
 fn scan_chunk(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-  let i = wg.x * 256u + li;
+  let row = wg.x + wg.y * ROW;
+  let i = row * 256u + li;
   let live = i < brick_count();
   var own = vec2(0u);
   if (live) { own = vec2(info[i].vertex, info[i].quad); }
@@ -314,7 +318,7 @@ fn scan_chunk(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
     info[i].vertex = lane[li].x - own.x;
     info[i].quad = lane[li].y - own.y;
   }
-  if (li == 255u) { chunks[wg.x] = lane[255]; }
+  if (li == 255u && row < ceil_div(brick_count(), 256u)) { chunks[row] = lane[255]; }
 }
 @compute @workgroup_size(1)
 fn scan_top() {
@@ -333,14 +337,15 @@ fn scan_top() {
   }
 }
 @compute @workgroup_size(64)
-fn scan_finish(@builtin(global_invocation_id) id: vec3<u32>) {
-  if (id.x >= brick_count()) { return; }
-  let base = chunks[id.x / 256u];
-  let v = info[id.x].vertex + base.x;
-  let q = info[id.x].quad + base.y;
-  info[id.x].vertex = v;
-  info[id.x].quad = q;
-  if (id.x == commit_count()) {
+fn scan_finish(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let i = (wg.x + wg.y * ROW) * 64u + li;
+  if (i >= brick_count()) { return; }
+  let base = chunks[i / 256u];
+  let v = info[i].vertex + base.x;
+  let q = info[i].quad + base.y;
+  info[i].vertex = v;
+  info[i].quad = q;
+  if (i == commit_count()) {
     atomicStore(&totals[6], v);
     atomicStore(&totals[7], q);
   }

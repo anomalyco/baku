@@ -45,7 +45,7 @@ impl Mesh {
             "smooth" => self.relax(
                 ids,
                 number(op, "factor", 0.5),
-                count(op, "iterations", 1, 64)?,
+                positive_count(op, "iterations", 1)?,
             ),
             "transform" | "scale_verts" => {
                 let mut scale = vector(op, "scale", Vec3::ONE)?;

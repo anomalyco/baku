@@ -877,3 +877,88 @@ test "bmot multi-chunk loop (300 frames) pins all active_clip chunks and trigger
         srv.close()
     }
 }
+
+test "bmot v1 codec supports 4097 frames at 1200 fps and 513 joints while rejecting oversized frame counts" {
+    let frames = 4097u64
+    let root_pos = Vec.with_capacity<f32>(frames * 3)
+    let joint_rot = Vec.with_capacity<f32>(frames * 4)
+    for i in 0..frames {
+        root_pos.push(0.0f32); root_pos.push(0.0f32); root_pos.push(i.to_f32())
+        joint_rot.push(0.0f32); joint_rot.push(0.0f32); joint_rot.push(0.0f32); joint_rot.push(1.0f32)
+    }
+    let .Some(encoded) = encode_bmot_v1(BmotClip {
+        fps: 1200.0,
+        frame_count: frames,
+        joint_count: 1,
+        blendshape_count: 0,
+        joint_names: ["root"],
+        parent_indices: [-1],
+        rest_offsets: [0.0f32, 0.0, 0.0],
+        root_pos,
+        joint_rot,
+    }) else { assert false; return }
+    let .Some(decoded) = decode_bmot_v1(encoded.view_of()) else { assert false; return }
+    assert decoded.frame_count == 4097 && decoded.joint_count == 1 && decoded.fps == 1200.0
+    assert decoded.root_pos.len() == 4097 * 3
+
+    let names = Vec.with_capacity<str>(513)
+    let parents = Vec.with_capacity<i64>(513)
+    let rest = Vec.with_capacity<f32>(513 * 3)
+    let rot = Vec.with_capacity<f32>(513 * 4)
+    parents.push(-1i64)
+    for j in 0..513u64 {
+        names.push("joint_${j}")
+        rest.push(0.0f32); rest.push(0.0f32); rest.push(0.0f32)
+        rot.push(0.0f32); rot.push(0.0f32); rot.push(0.0f32); rot.push(1.0f32)
+        if j > 0u64 { parents.push((j - 1u64).to_i64()) }
+    }
+    let .Some(wide) = encode_bmot_v1(BmotClip {
+        fps: 24.0,
+        frame_count: 1,
+        joint_count: 513,
+        blendshape_count: 0,
+        joint_names: names,
+        parent_indices: parents,
+        rest_offsets: rest,
+        root_pos: [0.0f32, 0.0, 0.0],
+        joint_rot: rot,
+    }) else { assert false; return }
+    let .Some(wdec) = decode_bmot_v1(wide.view_of()) else { assert false; return }
+    assert wdec.joint_count == 513 && wdec.joint_names.len() == 513 && wdec.parent_indices[512] == 511
+
+    let truncated = encoded.clone()
+    truncated.put_u32_le(16, 1000000000u32)
+    assert decode_bmot_v1(truncated.view_of()).is_none()
+}
+
+test "WireReader.overlay decodes 513 bones and 257 handles via remaining-byte validation" {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0); b.push_byte(0)
+    b.push_u32_le(513)
+    for _i in 0..513u64 {
+        for v in [0.0f32, 0.0, 0.0, 0.0, 0.0, 1.0] { bc_test_f32(mut b, v) }
+        b.push_u32_le(0x46c97f)
+        bc_test_f32(mut b, 1.0)
+    }
+    b.push_u32_le(257)
+    for i in 0..257u64 {
+        bc_test_str(mut b, "h${i}")
+        bc_test_str(mut b, "Handle ${i}")
+        for v in [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] { bc_test_f32(mut b, v) }
+        b.push_u32_le(0x46c97f)
+        bc_test_f32(mut b, 4.0)
+        b.push_byte(0); b.push_byte(0); b.push_byte(GIZMO_NONE)
+    }
+    let r = WireReader { data: b.view_of() }
+    let .Ok(page) = (try r.overlay()) else { assert false; return }
+    assert page.bones.len() == 513 && page.handles.len() == 257
+    assert page.handles[256].id == "h256"
+}
+
+test "qoi_decode_rgba8 rejects impossible pixel counts beyond the 62-pixel-per-byte run bound" {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0x71u8, 0x6f, 0x69, 0x66, 0x00, 0x00, 0x03, 0xe8, 0x00, 0x00, 0x03, 0xe8, 4, 0])
+    b.push_byte(0)
+    b.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 1])
+    assert qoi_decode_rgba8(b.view_of()).is_none()
+}

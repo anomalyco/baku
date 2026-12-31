@@ -18,7 +18,7 @@ impl Project {
     pub(super) fn seal_disk(&self, d: &DiskTake, size: [u32; 2]) -> Result<Take> {
         let [a, b] = d.available;
         ensure!(
-            d.contiguous && a < b && b.abs_diff(a) <= 1_000_000,
+            d.contiguous && a < b,
             "gapped or invalid take {}",
             d.path
         );
@@ -65,7 +65,7 @@ impl Project {
             for hint in &d.files {
                 let file = self.media(hint)?;
                 ensure!(file.is_file(), "expected regular file");
-                let bytes = self.read_local(&file, 128 << 20)?;
+                let bytes = self.read_local(&file, usize::MAX)?;
                 let format = ImageFormat::from_path(hint)?;
                 if format == ImageFormat::Png
                     && bytes.get(16..24)

@@ -2710,6 +2710,14 @@ test "tasks scoped handoff fencing receipts and manifest" {
         let hb_bad = store.task(tsk_jobj([("as", tsk_js("ink")), ("op", tsk_js("heartbeat")), ("id", tsk_js("t1")), ("lease", tsk_ju(1))].to_vec()))
         assert hb_bad.is_err()
         let _ = store.task(tsk_jobj([("as", tsk_js("ink")), ("op", tsk_js("heartbeat")), ("id", tsk_js("t1")), ("lease", tsk_ju(lease)), ("seconds", tsk_ju(60))].to_vec()))?
+        // Long explicit leases are accepted without the old 24h ceiling.
+        let long_hb = store.task(tsk_jobj([("as", tsk_js("ink")), ("op", tsk_js("heartbeat")), ("id", tsk_js("t1")), ("lease", tsk_ju(lease)), ("seconds", tsk_ju(100000u64))].to_vec()))?
+        let lh = match tsk_vget(long_hb, "handoff") {
+            .Some(hv) => hv,
+            .None => { assert false; return }
+        }
+        let lh_exp = tsk_vget(lh, "expires") ?? .Null
+        assert (lh_exp.as_f64() ?? 0.0) > tsk_now_f64() + 90000.0
         // Submitting the wrong extension is rejected before publishing.
         let wrong = std.path.join(base.clone(), "Shell.obj")
         std.sys.Fs.write(wrong.clone(), std.bytes.of_str("x"))?

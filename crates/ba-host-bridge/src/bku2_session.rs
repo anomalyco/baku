@@ -2317,7 +2317,7 @@ pub(crate) fn handle_actor_req_with(
             let mut params = json!({
                 "width": width,
                 "height": height,
-                "samples": max_spp.clamp(1, 16),
+                "samples": max_spp.max(1),
             });
             if let Some(cam) = camera {
                 params["camera"] = Value::String(cam);
@@ -2349,7 +2349,7 @@ fn render_preview_rgba8(
     if engine.gpu_enabled() && !render_executor::enabled() {
         let samples = params["samples"]
             .as_u64()
-            .and_then(|n| u8::try_from(n).ok())
+            .and_then(|n| u32::try_from(n).ok())
             .unwrap_or(4);
         return handlers::render::watch_preview_rgba8(engine, config, samples, params)
             .map_err(|e| e.to_string());

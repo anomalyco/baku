@@ -599,8 +599,6 @@ struct SessionBinding {
     documents: BTreeMap<String, [u8; 16]>,
 }
 
-const MAX_STATE_BYTES: usize = 256 * 1024;
-
 fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -625,9 +623,6 @@ fn offline_lookup_generation(scope: &[u8; 32], session_name: &str) -> Option<[u8
         return None;
     }
     let bytes = fs::read(&path).ok()?;
-    if bytes.len() > MAX_STATE_BYTES {
-        return None;
-    }
     let index = serde_json::from_slice::<BTreeMap<String, SessionBinding>>(&bytes).ok()?;
     let binding = index.get(session_name)?;
     let mut hasher = Sha256::new();

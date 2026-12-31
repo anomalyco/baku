@@ -217,36 +217,66 @@ impl Solver {
         let solid = model.embedded != 0;
         settings.validate(solid)?;
         let output = model.output_len();
-        if body.len() > 2_000_000 || triangles.len() > 4_000_000 {
-            return Err("collider too large".into());
-        }
         points(body, body.len())?;
         faces(triangles, body.len())?;
         let n = model.inv.len();
         let m = triangles.len();
-        let buckets = (n.max(m) * 2).next_power_of_two();
-        let grid_words = 3 * buckets + n + 8 * m;
-        let steps = settings.substeps as usize
-            * (1 + settings.iterations.min(2) as usize * model.batches.len());
-        let sizes = [
-            n * 48,
-            input.rules.len(),
-            (n + body.len()) * 32,
-            input.incident.len(),
-            m.max(1) * 16,
-            grid_words * 4,
-            n.max(output) * 16,
-            n * if solid { 16 } else { 48 },
-        ];
-        let budget = u64::from(settings.budget_mb.min(2048)) << 20;
+        if u32::try_from(n).is_err()
+            || u32::try_from(m).is_err()
+            || u32::try_from(body.len()).is_err()
+            || u32::try_from(output).is_err()
+        {
+            return Err("collider too large".into());
+        }
+        let layout = || -> Option<(usize, [usize; 8], usize)> {
+            let buckets = n.max(m).checked_mul(2)?.checked_next_power_of_two()?;
+            u32::try_from(buckets).ok()?;
+            let grid_words = buckets
+                .checked_mul(3)?
+                .checked_add(n)?
+                .checked_add(m.checked_mul(8)?)?;
+            let steps = usize::try_from(settings.substeps)
+                .ok()?
+                .checked_mul(
+                    usize::try_from(settings.iterations.min(2))
+                        .ok()?
+                        .checked_mul(model.batches.len())?
+                        .checked_add(1)?,
+                )?;
+            let sizes = [
+                n.checked_mul(48)?,
+                input.rules.len(),
+                n.checked_add(body.len())?.checked_mul(32)?,
+                input.incident.len(),
+                m.max(1).checked_mul(16)?,
+                grid_words.checked_mul(4)?,
+                n.max(output).checked_mul(16)?,
+                n.checked_mul(if solid { 16 } else { 48 })?,
+            ];
+            Some((buckets, sizes, steps))
+        };
+        let (buckets, sizes, steps) = layout().ok_or("collider too large")?;
+        let budget = crate::budget_bytes(settings.budget_mb);
         // Stage compact positions plus the validity flag. Limit any single
         // readback to 16 MiB and account for both GPU and staging copies.
-        let capacity = (16 * 1024 * 1024 / (16 * output)).clamp(1, 16);
-        let capture_bytes = capacity * 16 * output;
-        let required = |stride: usize| {
-            (sizes.iter().sum::<usize>() + steps * stride + 2 * capture_bytes) as u64
+        let capacity = (16 * 1024 * 1024 / (16 * output.max(1))).clamp(1, 16);
+        let capture_bytes = capacity
+            .checked_mul(16)
+            .and_then(|v| v.checked_mul(output))
+            .ok_or("collider too large")?;
+        let required = |stride: usize| -> Option<(u64, usize)> {
+            let base = sizes
+                .iter()
+                .try_fold(0u64, |acc, &s| acc.checked_add(s as u64))?;
+            let uniform = steps.checked_mul(stride)?;
+            let uniform_bytes = u64::try_from(uniform).ok()?;
+            let capture = (capture_bytes as u64).checked_mul(2)?;
+            Some((
+                base.checked_add(uniform_bytes)?.checked_add(capture)?,
+                uniform,
+            ))
         };
-        if required(256) > budget {
+        if required(256).ok_or("collider too large")?.0 > budget {
             return Err("XPBD VRAM budget exceeded".into());
         }
         let shared_context = context.is_none();
@@ -258,7 +288,8 @@ impl Solver {
         let limit = device.limits();
         let stride =
             size_of::<Step>().next_multiple_of(limit.min_uniform_buffer_offset_alignment as usize);
-        let bytes = required(stride);
+        let (bytes, uniform_len) = required(stride).ok_or("collider too large")?;
+        let uniform_bytes = u64::try_from(uniform_len).map_err(|_| "collider too large")?;
         if n.max(m).max(output).div_ceil(128) > limit.max_compute_workgroups_per_dimension as usize
             || bytes > budget
             || limit.max_storage_buffers_per_shader_stage < 8
@@ -268,7 +299,7 @@ impl Solver {
                         .max_storage_buffer_binding_size
                         .min(limit.max_buffer_size)
             })
-            || (steps * stride) as u64 > limit.max_buffer_size
+            || uniform_bytes > limit.max_buffer_size
         {
             return Err("XPBD allocation exceeds GPU limits".into());
         }
@@ -298,19 +329,19 @@ impl Solver {
         let animation = init("cloth motion", cast_slice(&motion));
         let incident = init("mesh connectivity", input.incident);
         let collider = init("body triangles", cast_slice(&indices));
-        let alloc = |size, usage| {
+        let alloc = |size: u64, usage| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("cloth scratch"),
-                size: size as u64,
+                size,
                 usage: usage | Usage::COPY_DST,
                 mapped_at_creation: false,
             })
         };
-        let capture = alloc(capture_bytes, Usage::COPY_SRC);
-        let grid = alloc(sizes[5], Usage::STORAGE);
-        let snap = alloc(sizes[6], Usage::STORAGE | Usage::COPY_SRC);
-        let planes = alloc(sizes[7], Usage::STORAGE);
-        let uniform = alloc(steps * stride, Usage::UNIFORM | Usage::STORAGE);
+        let capture = alloc(capture_bytes as u64, Usage::COPY_SRC);
+        let grid = alloc(sizes[5] as u64, Usage::STORAGE);
+        let snap = alloc(sizes[6] as u64, Usage::STORAGE | Usage::COPY_SRC);
+        let planes = alloc(sizes[7] as u64, Usage::STORAGE);
+        let uniform = alloc(uniform_bytes, Usage::UNIFORM | Usage::STORAGE);
         let buffers = [
             &uniform, &particles, &rules, &animation, &incident, &collider, &grid, &snap, &planes,
         ];
@@ -425,7 +456,7 @@ impl Solver {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             incident,
             animation,
-            uniform_scratch: vec![0u8; steps * stride],
+            uniform_scratch: vec![0u8; uniform_len],
             uniform,
             grid,
             bindings,

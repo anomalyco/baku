@@ -18,7 +18,7 @@ pub(super) fn append(
     let mut objects: Vec<_> = file.objects().collect();
     animation::sample(file, &mut objects, scene.frame as f32 + scene.subframe);
     let mut roots = HashSet::new();
-    let mut budget = 2_000_000usize;
+    let mut budget = usize::MAX;
     let mut surfaces = HashMap::new();
     for o in &objects {
         let id = key(namespace, b"OB", o.old);
@@ -88,9 +88,9 @@ pub(super) fn append(
     // The instance path, not the name or the shared mesh, identifies a
     // drawn occurrence. Reuse the already evaluated prototype and slots.
     let limits = InstanceLimits {
-        max_instances: 16384,
+        max_instances: usize::MAX,
         max_depth: 8,
-        max_work: 250000,
+        max_work: usize::MAX,
     };
     let files = file.open_linked_files(path);
     let mut prototypes = HashMap::new();

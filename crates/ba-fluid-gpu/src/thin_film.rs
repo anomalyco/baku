@@ -162,8 +162,8 @@ impl ThinFilmConfig {
             }
         }
         for (i, &r) in self.resolution.iter().enumerate() {
-            if !(8..=4096).contains(&r) {
-                errors.push(format!("thin_film.resolution[{i}]={r} must be in 8..=4096"));
+            if r < 8 {
+                errors.push(format!("thin_film.resolution[{i}]={r} must be at least 8"));
             }
         }
         for (key, x, min) in [
@@ -182,8 +182,8 @@ impl ThinFilmConfig {
         if !(0.0..=0.95).contains(&self.heterogeneity) {
             errors.push("thin_film.heterogeneity must be in [0, 0.95]".into());
         }
-        if !(1..=256).contains(&self.substeps_per_frame) {
-            errors.push("thin_film.substeps_per_frame must be in 1..=256".into());
+        if self.substeps_per_frame < 1 {
+            errors.push("thin_film.substeps_per_frame must be >= 1".into());
         }
         errors
     }
@@ -248,6 +248,17 @@ impl ThinFilmSolver {
         let uniform = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
 
         let vec4_bytes = u64::from(total_cells) * 16;
+        let limits = device.limits();
+        let binding_limit = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        if vec4_bytes > binding_limit {
+            return Err(FluidError::BufferOverflow {
+                kind: "thin-film state buffer",
+                needed: vec4_bytes,
+                capacity: binding_limit,
+            });
+        }
         let make = |label: &str, size: u64, usage: wgpu::BufferUsages| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -870,5 +881,24 @@ mod tests {
         );
         assert!(arc > 100.0 && arc < 117.0 && axial < 0.02 * arc);
         assert!(off_grid * 2 > edge_count && fractional > 100);
+    }
+
+    #[test]
+    fn large_grids_and_deep_substep_counts_validate() {
+        let cfg = ThinFilmConfig {
+            resolution: [8192, 8192],
+            substeps_per_frame: 512,
+            ..Default::default()
+        };
+        assert!(cfg.issues().is_empty(), "{:?}", cfg.issues());
+        cfg.validate().unwrap();
+        let too_small = ThinFilmConfig {
+            resolution: [7, 8],
+            substeps_per_frame: 0,
+            ..Default::default()
+        };
+        let errors = too_small.issues();
+        assert!(errors.iter().any(|e| e.contains("resolution[0]")));
+        assert!(errors.iter().any(|e| e.contains("substeps_per_frame")));
     }
 }

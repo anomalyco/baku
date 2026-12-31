@@ -9,8 +9,6 @@ use crate::{
 use std::sync::{Arc, Mutex};
 use wgpu::{BufferUsages as Usage, util::DeviceExt as _};
 
-const MAX_VERTICES: u32 = 6_000_000;
-
 /// World-space mesh. `materials` is per triangle (water, contact, trail,
 /// mist); `clear` is the point-domain fraction of condensation swept away.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -68,29 +66,29 @@ struct Patch {
     cols: u32, // For a condensate (no trail), the site index instead.
 }
 
-// Choose detail from the configured population, not the number surviving a
-// wipe. This keeps each site's topology stable during drying and regrowth.
-fn condensate_sides(sites: u32, detail: u32) -> u32 {
-    let mut sides = detail;
-    while sides > 6 && sites * cap_vertices(sides) > 2_000_000 {
-        sides -= 1;
-    }
-    sides
-}
-
-/// Per-site bound for SurfaceDrops::validate. Six sides and two rings at
-/// 100k sites (20 vertices); full requested detail on sparse macro panes.
-pub(super) fn condensate_vertices(sites: u32, detail: u32) -> u32 {
-    cap_vertices(condensate_sides(sites, detail))
-}
-
-fn cap_vertices(sides: u32) -> u32 {
+pub(super) fn cap_vertices(sides: u32) -> Option<u32> {
     if sides == 0 {
-        return 0;
+        return Some(0);
     }
     // Front pole and rings; coincident contact rim with its own normals
     // and a separate back centre for the reverse-facing fan.
-    2 + sides * (sides.div_ceil(4) + 1)
+    let rings = sides.div_ceil(4).checked_add(1)?;
+    sides.checked_mul(rings)?.checked_add(2)
+}
+
+pub(super) fn cap_triangles(sides: u32) -> Option<u32> {
+    if sides == 0 {
+        return Some(0);
+    }
+    sides.checked_mul(sides.div_ceil(4))?.checked_mul(2)
+}
+
+fn cap_vertices_unchecked(sides: u32) -> u32 {
+    if sides == 0 {
+        0
+    } else {
+        2 + sides * (sides.div_ceil(4) + 1)
+    }
 }
 
 impl Patch {
@@ -121,7 +119,7 @@ impl Patch {
     }
 
     fn vertices(self) -> u32 {
-        cap_vertices(self.sides)
+        cap_vertices_unchecked(self.sides)
             + if self.spans > 0 {
                 2 + (self.spans - 1) * self.cols
             } else {
@@ -144,7 +142,7 @@ impl Patch {
             spans,
             cols,
         } = self;
-        let trail = first + cap_vertices(sides);
+        let trail = first + cap_vertices_unchecked(sides);
         for i in 0..sides {
             let j = (i + 1) % sides;
             let mut a = first + 1 + i;
@@ -314,7 +312,11 @@ impl DropletMesher {
             ));
         }
         let [nx, ny] = self.pane;
-        let pane_vertices = nx * ny;
+        let pane_vertices = nx.checked_mul(ny).ok_or(FluidError::BufferOverflow {
+            kind: "surface mesh pane vertices",
+            needed: u64::from(nx) * u64::from(ny),
+            capacity: u64::from(u32::MAX),
+        })?;
         let sites = self.weather.map_or(0, |w| w.condensation);
         let pixels = if self.weather.is_some() {
             pane_vertices
@@ -338,7 +340,14 @@ impl DropletMesher {
         }
         let mut vertices = pane_vertices;
         let mut patches = Vec::with_capacity(beads.len() + condensation.len());
-        let mut triangles = 2 * nx.saturating_sub(1) * ny.saturating_sub(1);
+        let mut triangles = 2u32
+            .checked_mul(nx.saturating_sub(1))
+            .and_then(|n| n.checked_mul(ny.saturating_sub(1)))
+            .ok_or(FluidError::BufferOverflow {
+                kind: "surface mesh pane triangles",
+                needed: 2 * u64::from(nx) * u64::from(ny),
+                capacity: u64::from(u32::MAX),
+            })?;
         // Weather heads shrink as they shed water. Keep their closed rims
         // at fixed detail through radius thresholds, especially in macros.
         let dense = self.weather.is_none() && self.capacity >= 2048;
@@ -358,11 +367,21 @@ impl DropletMesher {
                 ));
             }
             let p = patch(vertices - pane_vertices, bead);
-            vertices += p.vertices();
-            triangles += p.triangles();
+            let added_vertices = p.vertices();
+            vertices = vertices.checked_add(added_vertices).ok_or(FluidError::BufferOverflow {
+                kind: "surface mesh vertices",
+                needed: u64::from(vertices) + u64::from(added_vertices),
+                capacity: u64::from(u32::MAX),
+            })?;
+            let added_triangles = p.triangles();
+            triangles = triangles.checked_add(added_triangles).ok_or(FluidError::BufferOverflow {
+                kind: "surface mesh triangles",
+                needed: u64::from(triangles) + u64::from(added_triangles),
+                capacity: u64::from(u32::MAX),
+            })?;
             patches.push(p);
         }
-        let sides = condensate_sides(sites, self.detail);
+        let sides = self.detail;
         // Use a shot-wide lower bound, never a per-frame visibility test.
         // Keep full cap geometry for macro shots (the zero default).
         let cutoff = self.weather.map_or(0., |w| 0.5 * w.pixel_size_m);
@@ -394,16 +413,19 @@ impl DropletMesher {
                 spans: 0,
                 cols: site as u32,
             };
-            vertices += p.vertices();
-            triangles += p.triangles();
-            patches.push(p);
-        }
-        if vertices > MAX_VERTICES {
-            return Err(FluidError::BufferOverflow {
+            let added_vertices = p.vertices();
+            vertices = vertices.checked_add(added_vertices).ok_or(FluidError::BufferOverflow {
                 kind: "surface mesh vertices",
-                needed: vertices.into(),
-                capacity: MAX_VERTICES.into(),
-            });
+                needed: u64::from(vertices) + u64::from(added_vertices),
+                capacity: u64::from(u32::MAX),
+            })?;
+            let added_triangles = p.triangles();
+            triangles = triangles.checked_add(added_triangles).ok_or(FluidError::BufferOverflow {
+                kind: "surface mesh triangles",
+                needed: u64::from(triangles) + u64::from(added_triangles),
+                capacity: u64::from(u32::MAX),
+            })?;
+            patches.push(p);
         }
         if vertices == 0 {
             return Ok(DropMesh::default());
@@ -429,7 +451,11 @@ impl DropletMesher {
         }
 
         let offset = vertices - pane_vertices;
-        let slots = patches.len() as u32;
+        let slots = u32::try_from(patches.len()).map_err(|_| FluidError::BufferOverflow {
+            kind: "surface mesh patches",
+            needed: patches.len() as u64,
+            capacity: u64::from(u32::MAX),
+        })?;
         let device = &self.ctx.device;
         let upload = |name, contents: &[u8], usage| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -625,5 +651,18 @@ impl DropletMesher {
             return Err(e);
         }
         Ok(mesh)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lens_layout_overflow_is_checked_without_silent_detail_downgrade() {
+        assert_eq!(cap_vertices(64), Some(2 + 64 * 17));
+        assert_eq!(cap_triangles(64), Some(2 * 64 * 16));
+        assert!(cap_vertices(u32::MAX).is_none());
+        assert!(cap_triangles(u32::MAX).is_none());
     }
 }

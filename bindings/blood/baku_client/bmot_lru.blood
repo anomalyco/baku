@@ -145,7 +145,7 @@ pub fn BsgSlabCache.evict_handle(mut c: BsgSlabCache, h: SlotHandle) -> bool {
 pub fn BsgSlabCache.insert(mut c: BsgSlabCache, hash: MeshKey, v: u64, t: u64, pos: [u8], norm: [u8], idx: [u8], edge: [u8],
     referenced: std.Set<MeshKey>) -> Option<SlotHandle> {
     if c.lookup(hash) is .Some(existing) { return .Some(existing) }
-    if c.entries.len() >= 65536 && c.free_slots.len() == 0 { return .None }
+    if c.entries.len() >= std.u32.MAX.to_u64() && c.free_slots.len() == 0 { return .None }
     let .Some(bounds) = validate_mesh_slabs(v, t, pos, norm, idx, edge) else { return .None }
     let cost = if t > 0 { v * 36 + t * 25 } else { 0u64 }
     while c.live_bytes + cost > c.budget {
@@ -255,7 +255,7 @@ fn bmot_load_i16(b: [u8], at: u64) -> i64 {
 
 fn bmot_valid_parent_graph(parents: Vec<i64>) -> bool {
     let n = parents.len()
-    if n == 0 || n > 512 { return false }
+    if n == 0 || n > 32767 { return false }
     for j in 0..n {
         let p = parents[j]
         if p < -1 || p >= n.to_i64() || p == j.to_i64() { return false }
@@ -298,12 +298,12 @@ pub fn decode_bmot_v1(bytes: [u8]) -> Option<BmotClip> {
     let flags = std.bytes.load_u32_le(bytes, 8)
     if flags > (BMOT_FLAG_CONTACTS | BMOT_FLAG_AUTHOR | BMOT_FLAG_LOOPING) { return .None }
     let fps = read_float(bytes, 12)
-    if !std.f32.is_finite(fps) || fps <= 0.0 || fps > 1000.0 { return .None }
+    if !std.f32.is_finite(fps) || fps <= 0.0 { return .None }
     let frames = std.bytes.load_u32_le(bytes, 16).to_u64()
     let joints = std.bytes.load_u32_le(bytes, 20).to_u64()
     let shapes = std.bytes.load_u32_le(bytes, 24).to_u64()
     let rig_kind = std.bytes.load_u32_le(bytes, 28)
-    if frames == 0 || frames > 4096 || joints == 0 || joints > 512 || shapes > 512 || rig_kind > 4 { return .None }
+    if frames == 0 || joints == 0 || joints > 32767 || rig_kind > 4 { return .None }
     for i in 32..96u64 { if bytes[i] != 0 { return .None } }
     let expected_hash = mesh_key(bytes[96..128])
     let actual_hash = mesh_key(std.hash.blake3(bytes[BMOT_HEADER_BYTES..bytes.len]))
@@ -342,6 +342,7 @@ pub fn decode_bmot_v1(bytes: [u8]) -> Option<BmotClip> {
         cur += n
     }
 
+    if shapes > (bytes.len - cur) / 3 { return .None }
     let blendshape_names = Vec.with_capacity<str>(shapes)
     let seen_shapes = std.Set.new<str>()
     for _s in 0..shapes {
@@ -360,13 +361,23 @@ pub fn decode_bmot_v1(bytes: [u8]) -> Option<BmotClip> {
     for i in cur..numeric_start { if bytes[i] != 0 { return .None } }
     cur = numeric_start
 
+    let rem0 = bytes.len - cur
+    if frames > rem0 / 12 { return .None }
     let root_bytes = frames * 12
+    let rem1 = rem0 - root_bytes
+    if joints > (rem1 / 16) / frames { return .None }
     let rot_count = frames * joints
     let rot_bytes = rot_count * 16
+    let rem2 = rem1 - rot_bytes
+    if (flags & BMOT_FLAG_CONTACTS) != 0 && frames > rem2 / 16 { return .None }
     let contact_bytes = if (flags & BMOT_FLAG_CONTACTS) != 0 { frames * 16 } else { 0u64 }
+    let rem3 = rem2 - contact_bytes
+    if shapes > 0 && frames > (rem3 / 4) / shapes { return .None }
     let shape_bytes = frames * shapes * 4
+    let rem4 = rem3 - shape_bytes
+    if (flags & BMOT_FLAG_AUTHOR) != 0 && frames > rem4 { return .None }
     let author_bytes = if (flags & BMOT_FLAG_AUTHOR) != 0 { frames } else { 0u64 }
-    if cur + root_bytes + rot_bytes + contact_bytes + shape_bytes + author_bytes != bytes.len { return .None }
+    if rem4 - author_bytes != 0 { return .None }
 
     let root_pos = Vec.with_capacity<f32>(frames * 3)
     for i in 0..(frames * 3) {

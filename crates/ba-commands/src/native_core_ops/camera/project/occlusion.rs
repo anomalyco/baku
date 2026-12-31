@@ -17,8 +17,6 @@ use std::collections::{BTreeMap, HashMap};
 pub(crate) const OCCLUSION_RESOLUTION: i64 = 512;
 /// Occluders listed per row, most hiding first.
 const MAX_OCCLUDERS: usize = 5;
-/// The longest and shortest buffer side a request may ask for.
-const RESOLUTION_RANGE: (i64, i64) = (16, 4096);
 
 /// One target's pixels at one frame.
 #[derive(Clone, Default)]
@@ -191,10 +189,10 @@ impl OccSummary {
     }
 }
 
-/// The buffer's width and height: `long_side`, within what a request may ask for, along
+/// The buffer's width and height: `long_side`, at least 16, along
 /// the longer side of a frame of `aspect` (width over height).
 pub(crate) fn buffer_size(aspect: f64, long_side: i64) -> [usize; 2] {
-    let long = long_side.clamp(RESOLUTION_RANGE.0, RESOLUTION_RANGE.1) as usize;
+    let long = long_side.max(16) as usize;
     let short = |side: f64| (side.round().max(1.0) as usize).min(long);
     if aspect >= 1.0 {
         [long, short(long as f64 / aspect)]

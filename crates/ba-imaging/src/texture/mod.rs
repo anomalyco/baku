@@ -26,8 +26,6 @@ use std::{
     path::Path,
 };
 
-const MAX_PIXELS: u64 = 67_108_864;
-
 /// Decoded RGBA8 image with its EXIF orientation already applied.
 pub struct Decoded {
     pub image: RgbaImage,
@@ -53,9 +51,12 @@ fn read_orientation<D: ImageDecoder>(decoder: &mut D) -> Orientation {
 fn decode_dynamic<R: BufRead + Seek>(reader: ImageReader<R>) -> Result<(DynamicImage, u8)> {
     let mut decoder = reader.with_guessed_format()?.into_decoder()?;
     let (w, h) = decoder.dimensions();
+    let bytes = u64::from(w)
+        .checked_mul(u64::from(h))
+        .and_then(|pixels| pixels.checked_mul(4));
     ensure!(
-        w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_PIXELS,
-        "expected 1..64 Mi pixels"
+        w > 0 && h > 0 && bytes.is_some_and(|b| b <= isize::MAX as u64),
+        "invalid image dimensions"
     );
     let orientation = read_orientation(&mut decoder);
     let mut img = DynamicImage::from_decoder(decoder)?;
@@ -84,9 +85,12 @@ pub(super) fn dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
         .with_guessed_format()?
         .into_decoder()?;
     let (w, h) = decoder.dimensions();
+    let bytes = u64::from(w)
+        .checked_mul(u64::from(h))
+        .and_then(|pixels| pixels.checked_mul(4));
     ensure!(
-        w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_PIXELS,
-        "expected 1..64 Mi pixels"
+        w > 0 && h > 0 && bytes.is_some_and(|b| b <= isize::MAX as u64),
+        "invalid image dimensions"
     );
     let orientation = read_orientation(&mut decoder);
     Ok(if matches!(orientation.to_exif(), 5..=8) {

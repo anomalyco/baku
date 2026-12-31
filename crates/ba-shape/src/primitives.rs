@@ -70,7 +70,15 @@ fn edge_midpoint(
 }
 
 fn ico_sphere(p: &Value) -> Result<Geometry> {
-    let subdivisions = count(p, "subdivisions", 2, 1..=8)?;
+    let subdivisions = count(p, "subdivisions", 2, 1..=usize::MAX)?;
+    let triangles = u32::try_from(subdivisions)
+        .ok()
+        .and_then(|subdiv| 4u64.checked_pow(subdiv))
+        .and_then(|base| 20u64.checked_mul(base));
+    ensure!(
+        triangles.is_some_and(|count| count <= u64::from(u32::MAX)),
+        "icosphere subdivisions exceed the u32 index range"
+    );
     let radius = positive(p, "radius", 1.0)?;
     let z = 1.0_f32 / 5.0_f32.sqrt();
     let ring_radius = 2.0 * z;
@@ -166,10 +174,19 @@ fn push_ring(positions: &mut Vec<[f32; 3]>, n: usize, radius: f32, z: f32) -> u3
 
 fn cone(p: &Value) -> Result<Geometry> {
     let n = if p.get("vertices").is_some() {
-        count(p, "vertices", 32, 3..=2048)?
+        count(p, "vertices", 32, 3..=usize::MAX)?
     } else {
-        count(p, "segments", 32, 3..=2048)?
+        count(p, "segments", 32, 3..=usize::MAX)?
     };
+    let vertex_capacity = n
+        .checked_mul(2)
+        .and_then(|count| count.checked_add(2))
+        .filter(|&count| count <= u32::MAX as usize)
+        .context("cone vertex count exceeds the u32 index range")?;
+    let index_capacity = n
+        .checked_mul(4)
+        .filter(|&count| count <= u32::MAX as usize)
+        .context("cone index count exceeds the u32 index range")?;
     let radius1 = if p.get("radius1").is_some() {
         nonnegative(p, "radius1", 1.0)?
     } else {
@@ -185,7 +202,7 @@ fn cone(p: &Value) -> Result<Geometry> {
     let half = depth * 0.5;
     let bottom_ring = radius1 > 0.0;
     let top_ring = radius2 > 0.0;
-    let mut positions = Vec::with_capacity(2 * n + 2);
+    let mut positions = Vec::with_capacity(vertex_capacity);
     let bottom_start = positions.len() as u32;
     if bottom_ring {
         push_ring(&mut positions, n, radius1, -half);
@@ -212,7 +229,7 @@ fn cone(p: &Value) -> Result<Geometry> {
             top_start
         }
     };
-    let mut indices = Vec::with_capacity(4 * n);
+    let mut indices = Vec::with_capacity(index_capacity);
     for i in 0..n {
         let j = (i + 1) % n;
         let bi = bottom(i);
@@ -264,16 +281,24 @@ fn cone(p: &Value) -> Result<Geometry> {
 }
 
 fn grid(p: &Value) -> Result<Geometry> {
-    let nx = count(p, "x_subdivisions", 10, 1..=4096)?;
-    let ny = count(p, "y_subdivisions", 10, 1..=4096)?;
+    let nx = count(p, "x_subdivisions", 10, 1..=usize::MAX)?;
+    let ny = count(p, "y_subdivisions", 10, 1..=usize::MAX)?;
     let size = positive(p, "size", 2.0)?;
-    ensure!(
-        (nx as u64).saturating_mul(ny as u64).saturating_mul(2) <= 2_000_000,
-        "grid too large"
-    );
+    let cols = nx.checked_add(1).context("grid row count overflow")?;
+    let rows = ny.checked_add(1).context("grid row count overflow")?;
+    let vertex_count = cols
+        .checked_mul(rows)
+        .filter(|&count| count <= u32::MAX as usize)
+        .context("grid vertex count exceeds the u32 index range")?;
+    let index_count = nx
+        .checked_mul(ny)
+        .and_then(|count| count.checked_mul(2))
+        .filter(|&count| count <= u32::MAX as usize)
+        .context("grid index count exceeds the u32 index range")?;
     let half = size * 0.5;
-    let row = nx + 1;
-    let mut positions = Vec::with_capacity((nx + 1) * (ny + 1));
+    let nx_u32 = u32::try_from(nx).context("grid subdivision count exceeds u32 range")?;
+    let ny_u32 = u32::try_from(ny).context("grid subdivision count exceeds u32 range")?;
+    let mut positions = Vec::with_capacity(vertex_count);
     for y in 0..=ny {
         let fy = -half + size * y as f32 / ny as f32;
         for x in 0..=nx {
@@ -281,10 +306,10 @@ fn grid(p: &Value) -> Result<Geometry> {
             positions.push([fx, fy, 0.0]);
         }
     }
-    let row = row as u32;
-    let mut indices = Vec::with_capacity(nx * ny * 2);
-    for y in 0..ny as u32 {
-        for x in 0..nx as u32 {
+    let row = u32::try_from(cols).context("grid row count exceeds u32 range")?;
+    let mut indices = Vec::with_capacity(index_count);
+    for y in 0..ny_u32 {
+        for x in 0..nx_u32 {
             let a = y * row + x;
             let b = a + 1;
             let c = a + row + 1;
@@ -679,6 +704,42 @@ mod tests {
     }
 
     #[test]
+    fn grid_and_cone_accept_resolution_above_previous_caps() {
+        let (_, g) = primitive(
+            "mesh.primitive_grid_add",
+            &json!({"x_subdivisions": 5000, "y_subdivisions": 1}),
+        )
+        .unwrap();
+        assert_eq!(g.positions.len(), 5001 * 2);
+        assert_eq!(g.indices.len(), 5000 * 2);
+
+        let (_, cone) = primitive(
+            "mesh.primitive_cone_add",
+            &json!({
+                "vertices": 2050,
+                "radius1": 1.0,
+                "radius2": 0.5,
+                "depth": 1.0,
+                "end_fill_type": "NGON",
+            }),
+        )
+        .unwrap();
+        assert_eq!(cone.positions.len(), 2 * 2050);
+        assert_eq!(cone.indices.len(), 2 * 2050 + 2 * (2050 - 2));
+
+        assert!(primitive(
+            "mesh.primitive_grid_add",
+            &json!({"x_subdivisions": u64::MAX, "y_subdivisions": 1})
+        )
+        .is_err());
+        assert!(primitive(
+            "mesh.primitive_ico_sphere_add",
+            &json!({"subdivisions": 20})
+        )
+        .is_err());
+    }
+
+    #[test]
     fn invalid_options_and_shapes_fall_back() {
         for cmd in [
             "mesh.primitive_ico_sphere_add",
@@ -693,7 +754,7 @@ mod tests {
         }
         for (cmd, p) in [
             ("mesh.primitive_ico_sphere_add", json!({"subdivisions": 0})),
-            ("mesh.primitive_ico_sphere_add", json!({"subdivisions": 9})),
+            ("mesh.primitive_ico_sphere_add", json!({"subdivisions": 20})),
             ("mesh.primitive_ico_sphere_add", json!({"radius": 0.0})),
             ("mesh.primitive_cone_add", json!({"vertices": 2})),
             ("mesh.primitive_cone_add", json!({"radius1": 0.0})),

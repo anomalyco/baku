@@ -407,10 +407,10 @@ pub fn write_vdb_file_with_options(
 /// Validates every invariant the writer relies on before touching the header.
 fn validate_frame(frame: &GasVolumeFrame) -> FluidResult<()> {
     for (axis, &resolution) in frame.resolution.iter().enumerate() {
-        if resolution == 0 || resolution > crate::config::MAX_GRID_RES {
+        if resolution == 0 || resolution > i32::MAX as u32 {
             return Err(FluidError::InvalidConfig(format!(
                 "vdb export resolution[{axis}]={resolution} must be in 1..={}",
-                crate::config::MAX_GRID_RES
+                i32::MAX
             )));
         }
     }
@@ -1896,6 +1896,24 @@ mod tests {
                 Err(FluidError::InvalidConfig(_))
             ));
         }
+    }
+
+    #[test]
+    fn resolution_above_512_writes_valid_bricks() {
+        let mut high = brick([127, 0, 0], 0.0);
+        high.density[0] = 1.0;
+        let bytes = write_vdb_bytes(&frame([1024, 16, 16], vec![high]), false).expect("write");
+        let grids = parse_file(&bytes);
+        assert_eq!(
+            grids[0].voxels.get(&[1016, 0, 0]).map(|value| value[0]),
+            Some(1.0)
+        );
+        let too_wide = frame([u32::MAX, 8, 8], vec![]);
+        assert!(matches!(
+            validate_frame(&too_wide),
+            Err(FluidError::InvalidConfig(_))
+        ));
+        assert!(validate_frame(&frame([1024, 16, 16], vec![])).is_ok());
     }
 
     #[test]

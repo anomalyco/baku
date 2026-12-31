@@ -74,9 +74,7 @@ impl Overlay {
 }
 
 pub(crate) fn validate(t: &Timeline) -> Result<()> {
-    ensure!(t.overlays.len() <= 256, "too many overlays");
     let mut ids = BTreeSet::new();
-    let mut count = 0;
     for o in &t.overlays {
         valid_id(&o.id)?;
         let [a, b] = o.at;
@@ -95,14 +93,9 @@ pub(crate) fn validate(t: &Timeline) -> Result<()> {
             o.id
         );
         raster_path(&o.path, o.first, o.count() - 1)?;
-        count += o.count();
     }
-    ensure!(count <= 100_000, "too many overlay inputs");
     Ok(())
 }
-
-const MAX_BYTES: usize = 128 << 20;
-const MAX_PIXELS: usize = 16 << 20;
 
 struct Input {
     hash: String,
@@ -121,19 +114,14 @@ pub(crate) struct Stack<'a>(Vec<Track<'a>>);
 
 impl<'a> Stack<'a> {
     pub fn resolve(project: &Project, t: &'a Timeline) -> Result<Self> {
-        let mut remaining = MAX_PIXELS;
         let mut tracks = Vec::new();
         for spec in &t.overlays {
             let mut inputs = Vec::new();
             for i in 0..spec.count() {
                 let path = raster_path(&spec.path, spec.first, i)?;
-                let bytes = project.read_scoped(&path, MAX_BYTES)?;
+                let bytes = project.read_scoped(&path, usize::MAX)?;
                 let size = crate::picture::raster_size(&bytes)?;
-                let pixels = size[0] as usize * size[1] as usize;
-                let retain = spec.count() == 1 && pixels <= remaining;
-                if retain {
-                    remaining -= pixels;
-                }
+                let retain = spec.count() == 1;
                 inputs.push(Input {
                     hash: blake3::hash(&bytes).to_hex().to_string(),
                     size,
@@ -189,18 +177,14 @@ impl<'a> Stack<'a> {
     }
 
     pub fn layers(&self, p: &Project, f: u32) -> Result<Vec<Layer>> {
-        let mut remaining = MAX_PIXELS;
         self.active(f)
             .map(|(o, input, i)| {
                 let size = input.size;
-                let count = size[0] as usize * size[1] as usize;
-                ensure!(count <= remaining, "overlay pixel budget exceeded");
-                remaining -= count;
                 let pixels = if let Some(pixels) = input.pixels.get() {
                     pixels.clone()
                 } else {
                     let path = raster_path(&o.path, o.first, i)?;
-                    let bytes = p.read_scoped(&path, MAX_BYTES)?;
+                    let bytes = p.read_scoped(&path, usize::MAX)?;
                     ensure!(
                         blake3::hash(&bytes).to_hex().as_str() == input.hash,
                         "overlay changed during build"

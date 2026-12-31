@@ -348,9 +348,6 @@ pub(crate) fn geometry(p: &Value) -> Result<Geometry> {
         if !cursor.is_finite() {
             return Err(fallback("text exceeds mesh precision"));
         }
-        if out.indices.len() > 2_000_000 {
-            return Err(fallback("text geometry is too large"));
-        }
     }
     if out.positions.is_empty() {
         return Ok(out);

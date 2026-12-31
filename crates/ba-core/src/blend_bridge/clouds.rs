@@ -150,7 +150,8 @@ pub(super) fn apply(engine: &Engine, cage: &Mesh, settings: &Clouds) -> anyhow::
     for (position, normal) in positions.iter().zip(normals) {
         let p = position.truncate();
         let value = settings.value(p.to_array());
-        let delta = ((value - settings.midlevel) * settings.strength).clamp(-10_000., 10_000.);
+        let delta = (value - settings.midlevel) * settings.strength;
+        let delta = if delta.is_finite() { delta } else { 0.0 };
         let mut moved = p.to_array();
         match settings.direction {
             Direction::X => moved[0] += delta,

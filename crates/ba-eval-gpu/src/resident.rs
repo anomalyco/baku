@@ -230,7 +230,7 @@ mod tests {
             corrective: false,
             only_smooth: false,
         };
-        assert!(compile(&vec![smooth; 3]).is_err());
+        assert!(compile(&vec![smooth; 3]).is_ok());
         assert!(Plan::compile(&mesh(), &[], Mode::Resident, 15).is_err());
     }
 }

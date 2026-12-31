@@ -203,6 +203,7 @@ fn impact(i:u32,surface:vec3f,normal:vec3f,share:f32){
 fn repel(i:u32,p:vec3f,prev:vec3f)->vec3f{
     let cell=self_cell(p);
     let radius=u.distances.y;
+    let limit=arrayLength(&particles);
     var depth=0.;
     var hit=0xffffffffu;
     var normal=vec3f(0.);
@@ -214,7 +215,7 @@ fn repel(i:u32,p:vec3f,prev:vec3f)->vec3f{
         var probes=0u;
         while next!=0u {
             probes++;
-            if probes>2048u {particles[i].vel.w=2.;return p;}
+            if probes>limit {particles[i].vel.w=2.;return p;}
             let j=next-1u;
             next=atomicLoad(&grid[link(j)]);
             if j==i {continue;}
@@ -262,6 +263,7 @@ fn repel(i:u32,p:vec3f,prev:vec3f)->vec3f{
     return p+share*(normal*depth-slip((p-prev)-surface,normal,depth));
 }
 fn contact(i:u32,p:vec3f,prev:vec3f)->vec3f{
+    let limit=8u*arrayLength(&faces);
     let history=planes[i];
     planes[i]=vec4f(0.);
     var best=u.time.z*u.time.z;
@@ -291,7 +293,7 @@ fn contact(i:u32,p:vec3f,prev:vec3f)->vec3f{
             var probes=0u;
             while next!=0u {
                 probes++;
-                if probes>8192u {particles[i].vel.w=2.;return p;}
+                if probes>limit {particles[i].vel.w=2.;return p;}
                 let slot=next-1u;
                 next=atomicLoad(&grid[link(u.counts.x+slot)]);
                 let j=slot/8u;

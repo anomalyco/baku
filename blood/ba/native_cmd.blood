@@ -298,7 +298,7 @@ priv fn nat_read_child_bytes(mut child: std.sys.IoChild, want: u64, mut acc: Vec
     let buf = std.bytes.Bytes.with_capacity(4096u64)
     while acc.len() < want {
         buf.clear()
-        let rr: Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stdout_within(mut child, mut buf, 30000000000u64)
+        let rr: Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stdout_some(mut child, mut buf)
         let n = match rr {
             .Ok(v) => v
             .Err(e) => return .Err(e)
@@ -490,14 +490,14 @@ priv fn nat_warm_run(
         .None => job2.push("camera", .Null)
     }
     let job_json = ba_protocol.json_encode_sorted(job2.finish())
-    match nat_write_frame_fd(fd, job_json, 300000u64) {
+    match nat_write_frame_fd(fd, job_json, std.u64.MAX) {
         .Ok(_) => {}
         .Err(e) => {
             ba_supervisor.sos_close(fd)
             return .Err(NatWarmError.Failed { message: e })
         }
     }
-    let reply_res = nat_read_frame_fd(fd, 300000u64)
+    let reply_res = nat_read_frame_fd(fd, std.u64.MAX)
     ba_supervisor.sos_close(fd)
     match reply_res {
         .Ok(.Some(reply)) => {
@@ -683,7 +683,7 @@ pub fn exec_cycles_serve(dir: str) -> i32
         let accept_res = ba_supervisor.sos_unix_accept(listener, 15u64)
         match accept_res {
             .Ok(cfd) => {
-                let frame_res = nat_read_frame_fd(cfd, 5000u64)
+                let frame_res = nat_read_frame_fd(cfd, std.u64.MAX)
                 match frame_res {
                     .Ok(.None) => {
                         ba_supervisor.sos_close(cfd)
@@ -705,7 +705,7 @@ pub fn exec_cycles_serve(dir: str) -> i32
                             exit_code = EXIT_OK
                         } else if val.is_object() {
                             let reply = nat_server_render(handle, dir.clone(), val.clone())
-                            let _ = nat_write_frame_fd(cfd, reply, 5000u64)
+                            let _ = nat_write_frame_fd(cfd, reply, std.u64.MAX)
                             ba_supervisor.sos_close(cfd)
                             last_ms = ba_supervisor.sos_mono_ms()
                         } else {

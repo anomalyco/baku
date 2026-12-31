@@ -174,8 +174,8 @@ impl ShallowWaterConfig {
         };
         for i in 0..2 {
             check(
-                (8..=2048).contains(&self.resolution[i]),
-                &format!("resolution[{i}] must be in 8..=2048"),
+                self.resolution[i] >= 8,
+                &format!("resolution[{i}] must be at least 8"),
             );
             check(
                 self.size_xy[i].is_finite() && self.size_xy[i] > 1e-3,
@@ -208,8 +208,8 @@ impl ShallowWaterConfig {
             "gravity must be positive",
         );
         check(
-            (1..=128).contains(&self.substeps_per_frame),
-            "substeps_per_frame must be in 1..=128",
+            self.substeps_per_frame >= 1,
+            "substeps_per_frame must be >= 1",
         );
         let [x, y] = self.resolution;
         check(
@@ -374,12 +374,35 @@ impl ShallowWaterSolver {
             .checked_mul(ny)
             .ok_or_else(|| FluidError::InvalidConfig("shallow_water cell count overflow".into()))?;
         let device = &ctx.device;
+        let limits = device.limits();
+        let binding_limit = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        let bytes = u64::from(total_cells) * 16;
+        let flux_bytes = bytes.checked_mul(2).ok_or(FluidError::BufferOverflow {
+            kind: "shallow-water flux buffer",
+            needed: u64::MAX,
+            capacity: binding_limit,
+        })?;
+        if bytes > binding_limit {
+            return Err(FluidError::BufferOverflow {
+                kind: "shallow-water state buffer",
+                needed: bytes,
+                capacity: binding_limit,
+            });
+        }
+        if flux_bytes > binding_limit {
+            return Err(FluidError::BufferOverflow {
+                kind: "shallow-water flux buffer",
+                needed: flux_bytes,
+                capacity: binding_limit,
+            });
+        }
         let storage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST;
         let uniform = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
 
-        let bytes = u64::from(total_cells) * 16;
         let make = |label: &str, size: u64, usage: wgpu::BufferUsages| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -416,7 +439,7 @@ impl ShallowWaterSolver {
             [&state_a, &state_b],
             Some(&clock),
         )?;
-        let flux = make("shared shallow-water faces", bytes * 2, storage);
+        let flux = make("shared shallow-water faces", flux_bytes, storage);
         let drain_buffer = make("donor draining fractions", bytes / 4, storage);
         let accum_sink = make("shallow-water flow_accum and sinks", bytes, storage);
         let mut init_state = Vec::with_capacity(total_cells as usize);
@@ -858,6 +881,7 @@ impl ShallowWaterSolver {
             .write_buffer(&self.clock, 0, bytes_of(&clock));
         let mut count = batch;
         let mut first = true;
+        let mut previous_remaining = f64::from(frame_dt);
         loop {
             let mut enc = self.ctx.device.create_command_encoder(&Default::default());
             {
@@ -910,11 +934,16 @@ impl ShallowWaterSolver {
             if clock.remaining <= frame_dt * 1e-7 {
                 break;
             }
-            if clock.steps >= 4096 || !clock.dt.is_finite() || clock.dt <= 0. {
+            if !clock.remaining.is_finite()
+                || !clock.dt.is_finite()
+                || clock.dt <= 0.
+                || f64::from(clock.remaining) >= previous_remaining
+            {
                 return Err(FluidError::GpuExecution(
-                    "shallow-water adaptive integration exceeded its step budget".into(),
+                    "shallow-water adaptive integration made no timestep progress".into(),
                 ));
             }
+            previous_remaining = f64::from(clock.remaining);
             count = ((clock.remaining / clock.dt).ceil() as u32).clamp(1, 256);
             first = false;
         }
@@ -2029,5 +2058,24 @@ mod tests {
             big_stats.total_volume_m3,
             big_expected
         );
+    }
+
+    #[test]
+    fn large_grids_and_deep_substep_counts_validate() {
+        let cfg = ShallowWaterConfig {
+            resolution: [4096, 4096],
+            substeps_per_frame: 256,
+            ..Default::default()
+        };
+        assert!(cfg.issues().is_empty(), "{:?}", cfg.issues());
+        cfg.validate().unwrap();
+        let too_small = ShallowWaterConfig {
+            resolution: [7, 8],
+            substeps_per_frame: 0,
+            ..Default::default()
+        };
+        let errors = too_small.issues();
+        assert!(errors.iter().any(|e| e.contains("resolution[0]")));
+        assert!(errors.iter().any(|e| e.contains("substeps_per_frame")));
     }
 }

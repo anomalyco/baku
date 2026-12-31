@@ -122,7 +122,7 @@ const GAS_HOT_TEMP_K: f32 = 315.0;
 /// Hard temperature ceiling shared with `gas_advect.wgsl` (`MAX_TEMP_K`).
 const MAX_TEMP_K: f32 = 8_000.0;
 
-/// Upper bound on collider primitives packed into one upload.
+/// Initial growth floor for the analytic collider primitive buffer.
 const MAX_GAS_COLLIDERS: usize = 4_096;
 
 /// Storage buffers a single compute stage must be able to bind.
@@ -793,15 +793,22 @@ impl GpuGasSolver {
             .saturating_mul(4)
             .saturating_add(3)
             .saturating_mul(uniform_stride);
-        let resident_bytes = cell_vec4_bytes * 6
-            + cells_u64 * 4 * 3
-            + total_bricks_u64 * 8
-            + u64::from(max_active_bricks) * 4
-            + u64::try_from(size_of::<GpuCounters>()).unwrap_or(32)
-            + 16
-            + uniform_bytes
-            + emitter_bytes
-            + collider_bytes;
+        let resident_bytes = cell_vec4_bytes
+            .saturating_mul(6)
+            .saturating_add(cells_u64.saturating_mul(4).saturating_mul(3))
+            .saturating_add(total_bricks_u64.saturating_mul(8))
+            .saturating_add(u64::from(max_active_bricks).saturating_mul(4))
+            .saturating_add(u64::try_from(size_of::<GpuCounters>()).unwrap_or(32))
+            .saturating_add(16)
+            .saturating_add(uniform_bytes)
+            .saturating_add(emitter_bytes)
+            .saturating_add(collider_bytes);
+        if uniform_bytes > limits.max_buffer_size {
+            return Err(FluidError::InvalidConfig(format!(
+                "gas uniform slab needs {uniform_bytes} bytes but the adapter allows {}",
+                limits.max_buffer_size
+            )));
+        }
         let budget = domain.memory_budget.max_vram_bytes;
         if resident_bytes > budget {
             return Err(FluidError::MemoryBudgetExceeded {
@@ -1080,22 +1087,47 @@ impl GpuGasSolver {
     /// # Errors
     ///
     /// * [`FluidError::InvalidGeometry`] from [`Collider::validate`].
-    /// * [`FluidError::InvalidConfig`] when more analytic primitives are
-    ///   supplied than the solver's primitive capacity.
+    /// * [`FluidError::MemoryBudgetExceeded`] when the packed analytic
+    ///   primitives need more storage than the adapter's buffer or storage
+    ///   binding limit allows.
     pub fn upload_colliders(&mut self, colliders: &[Collider]) -> FluidResult<()> {
         let prims = pack_colliders(colliders)?;
         let needed = prims.len().max(1);
         if needed > self.collider_capacity as usize {
-            let capacity = needed.next_power_of_two();
+            let stride = size_of::<GpuColliderPrim>() as u64;
+            let limits = self.ctx.device.limits();
+            let max_bytes = limits
+                .max_buffer_size
+                .min(limits.max_storage_buffer_binding_size);
+            let max_count = max_bytes
+                .checked_div(stride)
+                .unwrap_or(0)
+                .min(u64::from(u32::MAX)) as usize;
+            if needed > max_count {
+                return Err(FluidError::MemoryBudgetExceeded {
+                    requested_bytes: (needed as u64).saturating_mul(stride),
+                    budget_bytes: max_bytes,
+                    context: "gas collider primitives exceed GPU adapter limit".into(),
+                });
+            }
+            let floor = needed.max(MAX_GAS_COLLIDERS);
+            let capacity = floor
+                .checked_next_power_of_two()
+                .unwrap_or(needed)
+                .min(max_count)
+                .max(needed);
+            let capacity_u32 = u32::try_from(capacity).map_err(|_| {
+                FluidError::InvalidConfig("gas collider count exceeds u32::MAX".into())
+            })?;
             self.collider_prims = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ba-fluid-gpu gas collider prims"),
-                size: u64::try_from(capacity * size_of::<GpuColliderPrim>()).unwrap_or(u64::MAX),
+                size: (capacity as u64).saturating_mul(stride),
                 usage: wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_SRC
                     | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            self.collider_capacity = capacity as u32;
+            self.collider_capacity = capacity_u32;
             // The cached bind groups still name the previous buffer.
             self.binds = None;
         }
@@ -2032,12 +2064,6 @@ fn pack_colliders(colliders: &[Collider]) -> FluidResult<Vec<GpuColliderPrim>> {
         if let Some(prim) = collider.to_gpu_prim() {
             prims.push(prim);
         }
-    }
-    if prims.len() > MAX_GAS_COLLIDERS {
-        return Err(FluidError::InvalidConfig(format!(
-            "{} analytic colliders exceed the {MAX_GAS_COLLIDERS}-primitive capacity",
-            prims.len()
-        )));
     }
     Ok(prims)
 }

@@ -612,10 +612,6 @@ mod tests {
                 "'size' must be [x, y, z]",
             ),
             (
-                json!({"operation": "union", "base": "Cube", "cutters": {"type": "sphere", "radius": 1.0, "segments": 2048, "rings": 1024}}),
-                "at most 2000000 input triangles",
-            ),
-            (
                 json!({"operation": "union", "base": "Cube", "cutters": "Cube", "name": " "}),
                 "expected a name of 1..63 bytes without NUL",
             ),

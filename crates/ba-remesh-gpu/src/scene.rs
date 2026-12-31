@@ -143,10 +143,6 @@ fn boundary(mesh: &Mesh) -> Result<Vec<(u32, u32)>> {
         }
         let (a, b) = ((e >> 32) as u32, (e as u32) >> 1);
         result.push(if e & 1 == 1 { (b, a) } else { (a, b) });
-        ensure!(
-            result.len() <= 256,
-            "too many unmatched edges; close or weld the mesh first"
-        );
         i += 1;
     }
     Ok(result)
@@ -196,7 +192,7 @@ impl<'a> Scene<'a> {
             inputs,
         };
         let mut keys = HashSet::new();
-        let cap = ((s.budget_bytes - n * 112) / 16400).min(65535) as usize;
+        let cap = ((s.budget_bytes - n * 112) / 16400) as usize;
         let mut fan = Vec::new();
         for (j, mesh) in meshes.iter().enumerate() {
             let boundary = boundary(mesh)?;
@@ -222,6 +218,10 @@ impl<'a> Scene<'a> {
                     "open surface exceeds a voxel of missing area"
                 );
             }
+            ensure!(
+                fan.len() <= u32::MAX as usize - n as usize,
+                "cap triangle count exceeds u32 addressing"
+            );
             scene.caps[j + 1] = (n as usize + fan.len()) as u32;
             let base = scene.triangles.len();
             for (face, &tri) in mesh.triangles.iter().enumerate() {
@@ -252,10 +252,6 @@ impl<'a> Scene<'a> {
                 scene.split = scene.nodes.len() as u32;
             }
         }
-        ensure!(
-            fan.len() as u64 * keys.len() as u64 <= 262144,
-            "open boundary winding exceeds compute budget"
-        );
         scene.triangles.extend(fan);
         scene.bricks = keys
             .into_iter()

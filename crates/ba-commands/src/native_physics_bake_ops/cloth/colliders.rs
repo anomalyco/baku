@@ -113,7 +113,7 @@ impl Colliders {
         classify_shells: bool,
     ) -> Result<Self> {
         let begin = Instant::now();
-        let budget = u64::from(budget_mb.unwrap_or(512).min(2048)) << 20;
+        let budget = u64::from(budget_mb.unwrap_or(512)) << 20;
         let mut result = Self::default();
         for name in objects {
             if !active(engine, name)? {

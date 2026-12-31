@@ -20,7 +20,6 @@ mod lease;
 pub use lease::{CheckedOut, EditLease};
 use std::sync::Arc;
 
-const LIMIT: usize = 16 << 20;
 const INDEX: &str = ".baku-edit/lineage.json";
 
 #[derive(Clone, Debug, Default)]
@@ -49,7 +48,6 @@ struct Cache {
 
 // A recipe is data, never an entry point. Capture its content at author time,
 // so deleting a whole cache doesn't delete the only way to rebuild it.
-const FLUID_LIMIT: u64 = 512 << 20;
 const CHUNK: usize = 64 << 10;
 
 // Older journals carry canonical JSON inline. Keep that representation for
@@ -75,7 +73,7 @@ impl Recipe {
 
     fn capture(project: &Project, path: &Path, pin: bool) -> Result<Option<Self>> {
         let mut stage = None;
-        let recipe = project.with_file(path, FLUID_LIMIT, |input| {
+        let recipe = project.with_file(path, u64::MAX, |input| {
             if input.limit() <= 1 << 20 {
                 let mut reader = BufReader::with_capacity(CHUNK, input);
                 let config = serde_json::from_reader(&mut reader).unwrap_or_default();
@@ -130,7 +128,7 @@ impl Recipe {
         let hash = if self.config.is_null() {
             blake3::Hash::from_hex(&self.blake3)?;
             let (config, hash) =
-                project.with_file(&checked(project, &self.name())?, FLUID_LIMIT, |input| {
+                project.with_file(&checked(project, &self.name())?, u64::MAX, |input| {
                     fluid_json(input, None)
                 })?;
             self.config = config;
@@ -330,13 +328,14 @@ fn read(project: &Project) -> Result<Index> {
     if !file.try_exists()? {
         return Ok(Index::new());
     }
-    Ok(serde_json::from_slice(&project.read_local(&file, LIMIT)?)?)
+    Ok(serde_json::from_slice(
+        &project.read_local(&file, usize::MAX)?,
+    )?)
 }
 
 fn write(project: &Project, index: &Index) -> Result<()> {
     project.verify_root()?;
     let data = serde_json::to_vec(index)?;
-    ensure!(data.len() <= LIMIT, "lineage exceeds size limit");
     ba_frames::atomic(&checked(project, INDEX)?, &data)
 }
 
@@ -430,7 +429,7 @@ fn cache(project: &Project, input: &Fluid, pin: bool) -> Result<Cache> {
     let mut through = None;
     if matches!(prefix, "frame_" | "spray_") && checked(project, &manifest)?.try_exists()? {
         let (doc, hash) =
-            project.with_file(&checked(project, &manifest)?, FLUID_LIMIT, |input| {
+            project.with_file(&checked(project, &manifest)?, u64::MAX, |input| {
                 fluid_json::<Timing>(input, None)
             })?;
         let index = doc.sequence.as_deref().unwrap_or(&doc);
@@ -616,7 +615,7 @@ fn project_root(root: &Path) -> Result<Option<(Project, PathBuf, Value)>> {
     if root.join(doc).is_file() {
         let project = Project::open(root)?;
         checked(&project, doc)?;
-        let bytes = project.read_scoped(doc, LIMIT)?;
+        let bytes = project.read_scoped(doc, usize::MAX)?;
         if let Ok(head) = serde_json::from_slice::<Value>(&bytes)
             && (head["schema"] == PROJECT_SCHEMA || head["schema"] == SCHEMA)
         {
@@ -1281,8 +1280,9 @@ impl Project {
         let slot = index
             .get_mut(id)
             .context("no recorded scene for this shot")?;
-        let head: Value =
-            serde_json::from_slice(&document_project(self)?.read_scoped("project.json", LIMIT)?)?;
+        let head: Value = serde_json::from_slice(
+            &document_project(self)?.read_scoped("project.json", usize::MAX)?,
+        )?;
         let name = source.unwrap_or(&slot.current.path);
         checked(self, name)?;
         ensure!(

@@ -605,7 +605,6 @@ fn a_sweep_samples_each_frame_and_puts_the_playhead_back() {
         json!({"frames": "6:2"}),
         json!({"frames": "a:b"}),
         json!({"frames": 3, "step": 2}),
-        json!({"frames": "1:20000"}),
     ] {
         let err = h.err("scene.lint", bad);
         assert_eq!(err.code, ErrorCode::ValidationError);

@@ -101,14 +101,14 @@ impl Rain {
             for cell in target.iter_mut() {
                 cell[0] += depth_m;
             }
-            let kicks = samples.clamp(2, 512);
+            let kicks = samples.max(2);
             for _ in 0..kicks {
                 let center = Vec2::from(grid.origin) + extent * Vec2::new(uniform(), uniform());
                 grid.splat(target, center, r, 0.0, -0.05)?;
             }
             return Ok(());
         }
-        let n = ((volume / sphere).ceil() as usize).clamp(2, samples.clamp(2, 16384));
+        let n = ((volume / sphere).ceil() as usize).clamp(2, samples.max(2));
         for _ in 0..n {
             let center = Vec2::from(grid.origin) + extent * Vec2::new(uniform(), uniform());
             let represented = volume / n as f32;
@@ -177,9 +177,10 @@ impl CapillaryConfig {
                 errors.push(format!("capillary.{why}"));
             }
         };
+        let cells = u64::from(res[0]) * u64::from(res[1]);
         check(
-            res.into_iter().all(|n| n <= 1024),
-            "resolution must be at most 1024 per axis",
+            res[0] > 0 && res[1] > 0 && cells <= u64::from(u32::MAX),
+            "resolution must be nonzero and fit u32 cell addressing",
         );
         check(
             self.bed.is_empty()
@@ -478,7 +479,30 @@ impl Sheet {
     ) -> FluidResult<Self> {
         let device = &ctx.device;
         let [x, y] = grid.dims;
-        let count = if cfg.is_some() { u64::from(x * y) } else { 1 };
+        let count = if cfg.is_some() {
+            u64::from(
+                x.checked_mul(y)
+                    .ok_or_else(|| FluidError::InvalidConfig("capillary cell count overflow".into()))?,
+            )
+        } else {
+            1
+        };
+        let limits = device.limits();
+        let binding_limit = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        let state_bytes = count.checked_mul(16).ok_or(FluidError::BufferOverflow {
+            kind: "capillary sheet state",
+            needed: u64::MAX,
+            capacity: binding_limit,
+        })?;
+        if state_bytes > binding_limit {
+            return Err(FluidError::BufferOverflow {
+                kind: "capillary sheet state",
+                needed: state_bytes,
+                capacity: binding_limit,
+            });
+        }
         let make = |label, bytes| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -490,7 +514,7 @@ impl Sheet {
             })
         };
         let bed = make("film bed", 4 * count);
-        let force = make("film forcing", 16 * count);
+        let force = make("film forcing", state_bytes);
         let Some(cfg) = cfg else {
             return Ok(Self {
                 bed,
@@ -503,8 +527,8 @@ impl Sheet {
             .collect();
         ctx.queue.write_buffer(&bed, 0, cast_slice(&heights));
         let states = [
-            make("capillary A", 16 * count),
-            make("capillary B", 16 * count),
+            make("capillary A", state_bytes),
+            make("capillary B", state_bytes),
         ];
         let carry = make("sub-ULP precipitation", 4 * count);
         let laplacian = make("capillary Laplacian", 4 * count);

@@ -5,13 +5,8 @@ namespace ba_supervisor
 // Port of crates/ba-supervisor/src/farm.rs.
 
 pub const FARM_SNAPSHOT_STALE_MS: u64 = 10_000
-pub const FARM_SNAPSHOT_MAX_BYTES: u64 = 65_536
 
-priv const fp_MAX_ENTRIES: u64 = 64u64
-priv const fp_MAX_KEYS: u64 = 32u64
-priv const fp_MAX_TEXT_CHARS: u64 = 256u64
-priv const fp_MAX_DETAIL_CHARS: u64 = 2048u64
-priv const fp_MAX_DEPTH: u64 = 4u64
+priv const fp_MAX_DEPTH: u64 = 64u64
 priv const fp_MIN_PREFIX_CHARS: u64 = 8u64
 priv const fp_DENY_KEYS: [str; 10] = [
     "token", "secret", "ticket", "key", "private_key",
@@ -443,14 +438,11 @@ priv fn fp_is_control_code(c: u32) -> bool {
     c < 0x20u32 || (c >= 0x7fu32 && c <= 0x9fu32)
 }
 
-priv fn fp_text(value: str, max: u64) -> str {
+priv fn fp_text(value: str) -> str {
     let out = ""
-    let kept: u64 = 0u64
     for c in std.text.chars(value) {
-        if kept >= max { break }
         if fp_is_control_code(c) { continue }
         out.push_char(c)
-        kept = kept + 1u64
     }
     out
 }
@@ -517,13 +509,13 @@ priv fn fp_capped(value: std.json.Value, depth: u64) -> Option<std.json.Value> {
         .Null => .Some(.Null),
         .Bool { value } => .Some(.Bool { value: value }),
         .Number { value } => .Some(.Number { value: value }),
-        .Str { value } => .Some(.Str { value: fp_text(value, fp_MAX_TEXT_CHARS) }),
+        .Str { value } => .Some(.Str { value: fp_text(value) }),
         .List { items } => {
             let out = std.buf.new<std.json.Value>()
             if depth >= fp_MAX_DEPTH {
                 return .Some(.List { items: out })
             }
-            let n = if items.len() < fp_MAX_ENTRIES { items.len() } else { fp_MAX_ENTRIES }
+            let n = items.len()
             let i: u64 = 0u64
             while i < n {
                 if fp_capped(items[i].clone(), depth + 1u64) is .Some(item) {
@@ -546,9 +538,7 @@ priv fn fp_capped(value: std.json.Value, depth: u64) -> Option<std.json.Value> {
             }
             let sorted = fp_sorted_keys(klist.clone())
             let i: u64 = 0u64
-            let kept: u64 = 0u64
             while i < sorted.len() {
-                if kept >= fp_MAX_KEYS { break }
                 let key: str = sorted[i].clone()
                 i = i + 1u64
                 if fp_denied(key.clone()) { continue }
@@ -557,17 +547,9 @@ priv fn fp_capped(value: std.json.Value, depth: u64) -> Option<std.json.Value> {
                     .None => 0u64
                 }
                 let raw = values[idx].clone()
-                let next: Option<std.json.Value> = if key == "detail" && raw.is_str() {
-                    match raw.as_str() {
-                        .Some(s) => .Some(.Str { value: fp_text(s, fp_MAX_DETAIL_CHARS) }),
-                        .None => .None
-                    }
-                } else {
-                    fp_capped(raw.clone(), depth + 1u64)
-                }
+                let next: Option<std.json.Value> = fp_capped(raw.clone(), depth + 1u64)
                 if next is .Some(made) {
                     out.push(key, made)
-                    kept = kept + 1u64
                 }
             }
             .Some(out.finish())
@@ -584,12 +566,12 @@ priv fn fp_sanitize(value: std.json.Value) -> Option<std.json.Value> {
         .None => { return .None }
     }
     let out = std.json.object()
-    out.push("role", std.json.Value.Str { value: fp_text(role, 64u64) })
+    out.push("role", std.json.Value.Str { value: fp_text(role) })
     if fp_get_u64(value.clone(), "epoch") is .Some(epoch) {
         out.push("epoch", std.json.Value.from_u64(epoch))
     }
     if fp_get_str(value.clone(), "reason") is .Some(reason) {
-        out.push("reason", std.json.Value.Str { value: fp_text(reason, fp_MAX_TEXT_CHARS) })
+        out.push("reason", std.json.Value.Str { value: fp_text(reason) })
     }
     if fp_get_value(value.clone(), "cloud_summary") is .Some(cloud) {
         if cloud.is_object() {
@@ -612,7 +594,7 @@ priv fn fp_sanitize(value: std.json.Value) -> Option<std.json.Value> {
             return .None
         }
         let kept = std.buf.new<std.json.Value>()
-        let n = if workers.len() < fp_MAX_ENTRIES { workers.len() } else { fp_MAX_ENTRIES }
+        let n = workers.len()
         let i: u64 = 0u64
         while i < n {
             let item = match workers.at_view(i) {
@@ -639,7 +621,7 @@ priv fn fp_sanitize(value: std.json.Value) -> Option<std.json.Value> {
             return .None
         }
         let kept = std.buf.new<std.json.Value>()
-        let n = if jobs.len() < fp_MAX_ENTRIES { jobs.len() } else { fp_MAX_ENTRIES }
+        let n = jobs.len()
         let i: u64 = 0u64
         while i < n {
             let item = match jobs.at_view(i) {
@@ -872,13 +854,10 @@ priv fn fp_shorten_worker_ids(content: std.json.Value) -> std.json.Value {
 pub fn farm_snapshot_read(root: str, allow_stale: bool) -> Option<std.json.Value> needs { SupOs, std.sys.Fs } {
     let path = fp_join(fp_join(root, "farm"), fp_SNAPSHOT_FILE)
     let st = sos_stat(path.clone())
-    if !st.exists || !st.is_file || st.size > FARM_SNAPSHOT_MAX_BYTES {
+    if !st.exists || !st.is_file {
         return .None
     }
     let bytes: Vec<u8> = try { std.sys.Fs.read(path.clone())? } catch { std.sys.IoError { .. } => { return .None } }
-    if bytes.len() > FARM_SNAPSHOT_MAX_BYTES {
-        return .None
-    }
     let envelope = try { std.json.Value.parse_bytes(bytes)? } catch { std.json.Bad { .. } => { return .None } }
     if fp_get_u64(envelope.clone(), "v") != .Some(1u64) {
         return .None

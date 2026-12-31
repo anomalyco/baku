@@ -9,7 +9,6 @@ use crate::Result;
 use ba_fluid_gpu::gpu_context::{GpuContext, gpu_available};
 use bytemuck::{Pod, Zeroable};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
 use wgpu::BufferUsages as Usage;
 
 #[repr(C)]
@@ -786,7 +785,7 @@ fn gpu(cells: &[Layer], loads: &[[f32; 4]], stride: usize) -> Result<Vec<Respons
         });
         match device.poll(wgpu::PollType::Wait {
             submission_index: Some(submission),
-            timeout: Some(Duration::from_secs(30)),
+            timeout: None,
         }) {
             Ok(status) if status.wait_finished() => {}
             Ok(status) => return Err(format!("layer GPU read-back did not finish ({status:?})")),

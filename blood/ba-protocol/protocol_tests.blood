@@ -534,7 +534,7 @@ test "config defaults json roundtrip save permissions and host policy" {
         assert d.cache_dir is .None
         assert d.default_timeout_ms == 600000u64
         assert d.idle_shutdown_secs == 600u64
-        assert d.render_stall_secs == 300u64
+        assert d.render_stall_secs == 0u64
         assert d.log_level == "info"
         assert d.shader_cache_size == 4294967296u64
         assert d.gpu_slots == 2u64
@@ -1037,9 +1037,8 @@ test "watch query strict parse alias and frame roundtrip" {
     assert ALPN == "baku/session-watch/1"
     assert ALPN_BYTES[0] == 'b' && ALPN_BYTES[4] == '/'
     assert SCHEMA == "baku.scene-delta/1"
-    assert HEADER == 4194304u64 && CHUNK == 67108864u64 && TOTAL == 134217728u64 && PNG == 4194304u64
+    assert HEADER == 4194304u64 && CHUNK == 67108864u64 && TOTAL == 134217728u64 && PNG == 134217728u64
     assert PLAYBACK_SCHEMA == "baku.playback-pack/1"
-    assert MAX_PLAYBACK_FRAMES == 4096u64
 
     let (p0, q0) = pt_query(Request.new("session.list", .Null), .None)
     assert p0 is .None
@@ -1082,7 +1081,9 @@ test "watch query strict parse alias and frame roundtrip" {
     assert pt_is_playback(play2.1, "local", .Some(5i32), .None, .Some(true))
     let play3 = pt_query(Request.new("scene.playback_pack", std.json.Value.parse(r#"{"session":"other","frame_start":-10,"frame_end":1}"#)?), .Some("local"))
     assert pt_is_playback(play3.1, "other", .Some(-10i32), .Some(1i32), .None)
-    for bad_play in [r#"{"frame_start":10,"frame_end":4}"#, r#"{"frame_start":0,"frame_end":4096}"#, r#"{"frame_start":-1048575}"#, r#"{"frame_end":1048575}"#, r#"{"path":"x"}"#, r#"{"include_skin":1}"#] {
+    let play_big = pt_query(Request.new("scene.playback_pack", std.json.Value.parse(r#"{"session":"other","frame_start":0,"frame_end":5000}"#)?), .Some("local"))
+    assert pt_is_playback(play_big.1, "other", .Some(0i32), .Some(5000i32), .None)
+    for bad_play in [r#"{"frame_start":10,"frame_end":4}"#, r#"{"frame_start":0,"frame_end":-1}"#, r#"{"frame_start":-1048575}"#, r#"{"frame_end":1048575}"#, r#"{"path":"x"}"#, r#"{"include_skin":1}"#] {
         assert Query.parse(Request.new("scene.playback_pack", std.json.Value.parse(bad_play)?), .Some("local")) is .Err(_)
     }
     assert Query.parse(Request.new("scene.playback_pack", std.json.Value.parse(r#"{"frame_start":null,"frame_end":null,"include_skin":null}"#)?), .Some("local")) is .Ok(_)
@@ -1178,9 +1179,13 @@ test "watch query strict parse alias and frame roundtrip" {
     assert Frame.lengths(std.json.Value.parse(r#"{"meshes":[5]}"#)?) is .Err(_)
     assert Frame.lengths(std.json.Value.parse(r#"{"meshes":[{}]}"#)?) is .Err(_)
     assert Frame.lengths(std.json.Value.parse(r#"{"png_bytes":0}"#)?) is .Err(_)
-    assert Frame.lengths(std.json.Value.parse(r#"{"png_bytes":4194305}"#)?) is .Err(_)
+    assert Frame.lengths(std.json.Value.parse(r#"{"png_bytes":134217729}"#)?) is .Err(_)
     let png_ok = match Frame.lengths(std.json.Value.parse(r#"{"png_bytes":100}"#)?) { .Ok(v) => v, .Err(_) => Vec.new<u64>() }
     assert png_ok.len() == 1u64 && png_ok[0] == 100u64
+    let png_big = match Frame.lengths(std.json.Value.parse(r#"{"png_bytes":5000000}"#)?) { .Ok(v) => v, .Err(_) => Vec.new<u64>() }
+    assert png_big.len() == 1u64 && png_big[0] == 5000000u64
+    let png_max = match Frame.lengths(std.json.Value.parse(r#"{"png_bytes":134217728}"#)?) { .Ok(v) => v, .Err(_) => Vec.new<u64>() }
+    assert png_max.len() == 1u64 && png_max[0] == 134217728u64
     let two_ok = match Frame.lengths(std.json.Value.parse(r#"{"meshes":[{"bytes":67108864},{"bytes":67108864}]}"#)?) { .Ok(v) => v, .Err(_) => Vec.new<u64>() }
     assert two_ok.len() == 2u64 && two_ok[0] == 67108864u64
     assert Frame.lengths(std.json.Value.parse(r#"{"meshes":[{"bytes":67108864},{"bytes":67108864},{"bytes":1}]}"#)?) is .Err(_)
@@ -1219,14 +1224,15 @@ test "playback layout ranges and header verification" {
     }
     assert Range.resolve(Range { frame_start: .Some(2i32), frame_end: .None, include_skin: .None }, 4i32, 24i32) is .None
     assert Range.resolve(Range { frame_start: .None, frame_end: .Some(25i32), include_skin: .None }, 4i32, 24i32) is .None
-    assert !Range.valid(Range { frame_start: .Some(-1048574i32), frame_end: .Some(1048574i32), include_skin: .None })
+    assert Range.valid(Range { frame_start: .Some(-1048574i32), frame_end: .Some(1048574i32), include_skin: .None })
     assert Range.valid(Range { frame_start: .Some(-1048574i32), frame_end: .Some(-1048574i32), include_skin: .None })
     assert !Range.valid(Range { frame_start: .Some(-1048575i32), frame_end: .None, include_skin: .None })
     assert !Range.valid(Range { frame_start: .Some(10i32), frame_end: .Some(4i32), include_skin: .None })
     assert Range.valid(Range { frame_start: .Some(4i32), frame_end: .Some(4i32), include_skin: .None })
     assert playback_count(1i32, 1i32) is .Some(1u64)
     assert playback_count(0i32, 4095i32) is .Some(4096u64)
-    assert playback_count(0i32, 4096i32) is .None
+    assert playback_count(0i32, 4096i32) is .Some(4097u64)
+    assert playback_count(0i32, 99999i32) is .Some(100000u64)
     assert playback_count(4i32, 3i32) is .None
     assert playback_count(-2i32, 1i32) is .Some(4u64)
 
@@ -1246,7 +1252,11 @@ test "playback layout ranges and header verification" {
         .None => assert false
     }
     assert Layout.new(0u64, 0u64, 0u64, 0u64, 0u64) is .None
-    assert Layout.new(4097u64, 0u64, 0u64, 0u64, 0u64) is .None
+    match Layout.new(5000u64, 1u64, 0u64, 0u64, 0u64) {
+        .Some(v) => assert v.visibility == 320000u64 && v.bytes == 325000u64,
+        .None => assert false,
+    }
+    assert Layout.new(5000u64, 100000u64, 0u64, 0u64, 0u64) is .None
     assert Layout.new(1u64, 1u64, 2u64, 0u64, 0u64) is .None
     assert Layout.new(1u64, 18446744073709551615u64, 0u64, 0u64, 0u64) is .None
     assert Layout.new(1u64, 0u64, 0u64, 0u64, 2796203u64) is .None

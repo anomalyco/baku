@@ -12,7 +12,6 @@ use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 use std::time::Instant;
 
-const MAX_ITERATIONS: usize = 64;
 const FLOOR_EPS: f32 = 0.08;
 
 /// Maximum anatomical elbow flexion (1-DOF hinge: `0°..145°`).
@@ -2588,7 +2587,7 @@ fn build_rig<'a>(joints: &'a [JointInput]) -> Result<(Rig, HashMap<&'a str, usiz
 pub fn solve_fullbody_ik(req: &FullBodyIkRequest) -> Result<FullBodyIkResult> {
     let start = Instant::now();
     ensure!(req.floor_z.is_finite(), "floor_z must be finite");
-    let iterations = req.iterations.clamp(1, MAX_ITERATIONS);
+    let iterations = req.iterations.max(1);
     let n = req.joints.len();
 
     let (mut rig, ids) = build_rig(&req.joints)?;
@@ -3651,5 +3650,26 @@ mod tests {
             iterations: default_iters(),
         };
         assert!(solve_fullbody_ik(&bad).is_err());
+    }
+
+    #[test]
+    fn accepts_iteration_count_above_previous_cap() {
+        let joints = humanoid();
+        let req = FullBodyIkRequest {
+            joints: joints.clone(),
+            drag: Some(DragTarget {
+                joint_id: "l_wrist".to_string(),
+                mode: DragMode::Pull,
+                target_pos: Some([-1.05, 0.0, 1.72]),
+                target_rot: None,
+            }),
+            pins: Vec::new(),
+            balance: false,
+            floor_z: 0.0,
+            iterations: 100,
+        };
+        let solved = solve_fullbody_ik(&req).unwrap();
+        assert_eq!(solved.joints.len(), joints.len());
+        assert_pose_biomechanics(&joints, &solved);
     }
 }

@@ -19,7 +19,6 @@ use glam::Vec3;
 use std::collections::HashMap;
 use std::f32::consts::TAU;
 use std::sync::mpsc;
-use std::time::Duration;
 use wgpu::{BufferUsages as Usage, util::DeviceExt};
 
 pub const INTERP_WGSL: &str = include_str!("../shaders/interp.wgsl");
@@ -1071,10 +1070,10 @@ impl ChildBinding {
         device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(sub),
-                timeout: Some(Duration::from_secs(60)),
+                timeout: None,
             })
             .map_err(|e| Error::Gpu(e.to_string()))?;
-        rx.recv_timeout(Duration::from_secs(10))
+        rx.recv()
             .map_err(|e| Error::Gpu(e.to_string()))?
             .map_err(|e| Error::Gpu(e.to_string()))?;
         let view = slice
@@ -1293,10 +1292,10 @@ impl GpuChildEvaluator {
         self.device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(sub),
-                timeout: Some(Duration::from_secs(60)),
+                timeout: None,
             })
             .map_err(|e| Error::Gpu(e.to_string()))?;
-        rx.recv_timeout(Duration::from_secs(10))
+        rx.recv()
             .map_err(|e| Error::Gpu(e.to_string()))?
             .map_err(|e| Error::Gpu(e.to_string()))?;
         let view = slice

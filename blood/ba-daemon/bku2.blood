@@ -1233,8 +1233,6 @@ priv fn bku2_sched_ingest(
 }
 
 priv fn bku2_send_with_fd(sock_fd: i32, combined: [u8], scm_fd: i32) -> bool needs { Os } {
-    let start_ns = std.perf.now_ns()
-    let timeout_ns: u64 = 30000000000u64
     let sent: u64 = 0u64
     loop {
         let n = Os.send_fd(sock_fd, combined, scm_fd)
@@ -1243,8 +1241,7 @@ priv fn bku2_send_with_fd(sock_fd: i32, combined: [u8], scm_fd: i32) -> bool nee
             break
         }
         if n == -2i64 {
-            let now = std.perf.now_ns()
-            if now > start_ns && now - start_ns >= timeout_ns {
+            if Os.signal_received() != 0i32 || Os.peer_closed(sock_fd) != 0 {
                 return false
             }
             let fds: Vec<i32> = [sock_fd]
@@ -1252,6 +1249,9 @@ priv fn bku2_send_with_fd(sock_fd: i32, combined: [u8], scm_fd: i32) -> bool nee
             let revs: Vec<i16> = [0i16]
             let prc = Os.poll_many(fds, evs, mut revs, 1u32, 100i32)
             if prc < 0 {
+                return false
+            }
+            if prc > 0 && (revs[0u64] & OS_POLLERR) != 0i16 {
                 return false
             }
             continue

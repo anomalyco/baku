@@ -264,7 +264,7 @@ impl Default for Config {
             self_collision: true,
             ties: vec![],
             disabled_collisions: vec![],
-            timeout: Some(ba_fluid_gpu::gpu_context::DEFAULT_READBACK_TIMEOUT),
+            timeout: None,
             cancel: None,
         }
     }
@@ -519,5 +519,15 @@ impl Garment {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_has_no_readback_deadline() {
+        assert!(Config::default().timeout.is_none());
     }
 }

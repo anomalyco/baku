@@ -57,18 +57,24 @@ fn hierarchy(mut dims: [u32; 3]) -> (Vec<[u32; 4]>, u32) {
 fn sizes(n: u32, total: u32, tiles: u32) -> [u64; 4] {
     let n = u64::from(n);
     let total = u64::from(total);
-    [8 * (total + n), 16 * (total - n), 64 * u64::from(tiles), 64]
+    [
+        8_u64.saturating_mul(total.saturating_add(n)),
+        16_u64.saturating_mul(total.saturating_sub(n)),
+        64_u64.saturating_mul(u64::from(tiles)),
+        64,
+    ]
 }
 
 pub(super) fn bytes(dims: [u32; 3]) -> u64 {
     let (levels, total) = hierarchy(dims);
+    let n = dims.into_iter().product::<u32>();
     let tiles = dims.map(|x| x.div_ceil(8)).into_iter().product();
-    sizes(dims.into_iter().product(), total, tiles)
+    sizes(n, total, tiles)
         .into_iter()
-        .sum::<u64>()
-        + levels.len() as u64 * 48
-        + 12 * u64::from(dims.into_iter().product::<u32>())
-        + 96
+        .fold(0_u64, u64::saturating_add)
+        .saturating_add((levels.len() as u64).saturating_mul(48))
+        .saturating_add((12_u64).saturating_mul(u64::from(n)))
+        .saturating_add(96)
 }
 
 impl Mgpcg {
@@ -97,7 +103,7 @@ impl Mgpcg {
         let graph = alloc("Galerkin coarse rows", graph)?;
         let sums = alloc("PCG partial reductions", sums)?;
         let state = alloc("PCG scalars", state)?;
-        let links = alloc("PCG connected components", 12 * u64::from(n))?;
+        let links = alloc("PCG connected components", (12_u64).saturating_mul(u64::from(n)))?;
         let args = create_buffer(
             device,
             "PCG active dispatch",

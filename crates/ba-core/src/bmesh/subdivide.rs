@@ -2,11 +2,18 @@ use super::*;
 
 impl Mesh {
     pub(super) fn subdivide(&mut self, op: &Value, ids: &BTreeSet<usize>) -> Result<()> {
-        let n = count(op, "cuts", 1, 64)? + 1;
+        let cuts = positive_count(op, "cuts", 1)?;
+        let n = cuts.checked_add(1).context("subdivision cuts overflow")?;
         let start = self.positions.len();
+        let added = (n - 1)
+            .checked_mul(ids.len())
+            .context("subdivision vertex count overflow")?;
+        let end = start
+            .checked_add(added)
+            .context("subdivision vertex count overflow")?;
         ensure!(
-            start + (n - 1) * ids.len() <= LIMIT,
-            "subdivision budget exceeded"
+            end <= i32::MAX as usize,
+            "subdivision exceeds 32-bit vertex range"
         );
         let mut splits = BTreeMap::new();
         for (i, [a, b]) in std::mem::take(&mut self.edges).into_iter().enumerate() {
@@ -72,15 +79,31 @@ impl Mesh {
                 self.faces.push(f);
                 self.attrs.push_face(&f_attr, &c_attrs);
             } else if cut == sides && sides <= 4 && flag(op, "use_grid_fill", true) {
+                let grid = n.checked_mul(n).context("grid face count overflow")?;
+                let positions = self
+                    .positions
+                    .len()
+                    .checked_add(grid)
+                    .context("grid vertex count overflow")?;
+                let faces = self
+                    .faces
+                    .len()
+                    .checked_add(grid)
+                    .context("grid face count overflow")?;
                 ensure!(
-                    self.positions.len() + n * n <= LIMIT && self.faces.len() + n * n <= LIMIT,
-                    "grid budget exceeded"
+                    positions <= i32::MAX as usize && faces <= i32::MAX as usize,
+                    "grid exceeds 32-bit index range"
                 );
                 self.grid(&f, &f_attr, &ring, &ring_ca, n);
             } else {
+                let faces = self
+                    .faces
+                    .len()
+                    .checked_add(ring.len())
+                    .context("fan face count overflow")?;
                 ensure!(
-                    self.faces.len() + ring.len() <= LIMIT,
-                    "fan budget exceeded"
+                    faces <= i32::MAX as usize,
+                    "fan exceeds 32-bit face range"
                 );
                 let inv = 1.0 / sides as f32;
                 let p = f

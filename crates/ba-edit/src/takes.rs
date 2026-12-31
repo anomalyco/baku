@@ -262,7 +262,7 @@ impl Project {
                 contiguous,
             )
         };
-        ensure!(frames > 0 && frames <= 1_000_000, "take frame limit");
+        ensure!(frames > 0, "take has no frames");
         // Replacing a file in place need not update its directory's mtime.
         // The last frame also tracks a completed overwrite without stat'ing
         // every frame of every sequence during a viewport query.

@@ -24,17 +24,23 @@ impl Collider {
     /// Compile a fixed-topology GPU source, or allocate a Blender upload
     /// source (`None`). Both use exactly the same world and sweep kernel.
     pub fn new(count: usize, source: Option<(&Mesh, &[Modifier])>, budget: u64) -> Result<Self> {
-        if !(1..=2_000_000).contains(&count) || budget < count as u64 * 48 + 80 {
+        let min_bytes = u64::try_from(count)
+            .ok()
+            .and_then(|count| count.checked_mul(48))
+            .and_then(|bytes| bytes.checked_add(80))
+            .ok_or("collider too large")?;
+        if count == 0 || budget < min_bytes {
             return Err("collider size or VRAM budget exceeded".into());
         }
         let context = GpuContext::acquire().map_err(|e| e.to_string())?;
         let d = &context.device;
         let limits = d.limits();
         let size = count as u64 * 32;
-        if size
-            > limits
-                .max_buffer_size
-                .min(limits.max_storage_buffer_binding_size)
+        if u32::try_from(count).is_err()
+            || size
+                > limits
+                    .max_buffer_size
+                    .min(limits.max_storage_buffer_binding_size)
             || (count as u32).div_ceil(128) > limits.max_compute_workgroups_per_dimension
         {
             return Err("collider exceeds device limits".into());
@@ -161,7 +167,7 @@ impl Collider {
             if (i + 1).is_multiple_of(128) {
                 d.poll(wgpu::PollType::Wait {
                     submission_index: Some(submitted),
-                    timeout: Some(std::time::Duration::from_secs(30)),
+                    timeout: None,
                 })
                 .map_err(|e| e.to_string())?;
             }

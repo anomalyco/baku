@@ -1,4 +1,4 @@
-//! Blender Catmull-Clark subdivision surface evaluation (levels 1-3).
+//! Blender Catmull-Clark subdivision surface evaluation (levels 1-11).
 //!
 //! The CPU precomputes sparse linear combinations over the coarse input
 //! vertices for every output vertex, following Blender's OpenSubdiv Catmark
@@ -12,10 +12,6 @@ use anyhow::{Result, bail};
 use std::collections::{HashMap, HashSet};
 
 const SHADER: &str = include_str!("subdiv.wgsl");
-const MAX_WORK_VERTS: usize = 8_000_000;
-const MAX_WORK_FACES: usize = 8_000_000;
-const MAX_WORK_EDGES: usize = 16_000_000;
-const MAX_TERMS: usize = 64_000_000;
 
 type Terms = Vec<(u32, f32)>;
 
@@ -131,9 +127,6 @@ fn build_topology(nverts: usize, faces: &[Vec<u32>]) -> Result<Topo> {
                 e
             } else {
                 let e = to_u32(edges.len(), "edge count")?;
-                if edges.len() >= MAX_WORK_EDGES {
-                    bail!("subdiv: edge working set exceeds memory guard");
-                }
                 edges.push(EdgeInfo {
                     a,
                     b,
@@ -269,12 +262,12 @@ struct State {
 
 fn refine_step(state: &State, keep_corners: bool, combiner: &mut Combiner) -> Result<State> {
     let faces = &state.faces;
-    if faces.len() > MAX_WORK_FACES {
-        bail!("subdiv: face working set exceeds memory guard");
+    if faces.len() > u32::MAX as usize {
+        bail!("subdiv: face count exceeds u32 addressing");
     }
     let vold = state.verts.len();
-    if vold > MAX_WORK_VERTS {
-        bail!("subdiv: vertex working set exceeds memory guard");
+    if vold > u32::MAX as usize {
+        bail!("subdiv: vertex count exceeds u32 addressing");
     }
     let topo = build_topology(vold, faces)?;
     let eold = topo.edges.len();
@@ -283,8 +276,8 @@ fn refine_step(state: &State, keep_corners: bool, combiner: &mut Combiner) -> Re
         .checked_add(eold)
         .and_then(|x| x.checked_add(fold))
         .ok_or_else(|| anyhow::anyhow!("subdiv: vertex count overflow"))?;
-    if new_vcount > MAX_WORK_VERTS {
-        bail!("subdiv: refined vertex count exceeds memory guard");
+    if new_vcount > u32::MAX as usize {
+        bail!("subdiv: refined vertex count exceeds u32 addressing");
     }
 
     let mut face_w: Vec<Terms> = Vec::with_capacity(fold);
@@ -393,8 +386,8 @@ fn refine_step(state: &State, keep_corners: bool, combiner: &mut Combiner) -> Re
             .checked_add(m.len())
             .ok_or_else(|| anyhow::anyhow!("subdiv: sparse term count overflow"))?;
     }
-    if total_terms > MAX_TERMS {
-        bail!("subdiv: sparse weights exceed memory guard");
+    if total_terms > u32::MAX as usize {
+        bail!("subdiv: sparse weights exceed u32 addressing");
     }
 
     let vold_u32 = to_u32(vold, "vertex count")?;
@@ -449,8 +442,8 @@ fn refine_step(state: &State, keep_corners: bool, combiner: &mut Combiner) -> Re
             }
         }
     }
-    if new_faces.len() > MAX_WORK_FACES || new_metas.len() != new_faces.len() {
-        bail!("subdiv: refined face count exceeds memory guard");
+    if new_faces.len() > u32::MAX as usize || new_metas.len() != new_faces.len() {
+        bail!("subdiv: refined face count exceeds u32 addressing");
     }
 
     let mut new_verts: Vec<Terms> = Vec::with_capacity(new_vcount);
@@ -467,7 +460,7 @@ fn refine_step(state: &State, keep_corners: bool, combiner: &mut Combiner) -> Re
     })
 }
 
-type PtexKey = (u32, u32, u8, u8);
+type PtexKey = (u32, u32, u16, u16);
 
 fn corner_grid_offset(c: u32) -> (u32, u32) {
     let dx = if c == 1 || c == 2 { 1 } else { 0 };
@@ -494,8 +487,8 @@ fn build_ptex_map(state: &State) -> Result<HashMap<PtexKey, u32>> {
             let (dx, dy) = corner_grid_offset(c);
             let ix = m.cx + dx;
             let iy = m.cy + dy;
-            let ix = u8::try_from(ix).map_err(|_| anyhow::anyhow!("subdiv: ptex x overflow"))?;
-            let iy = u8::try_from(iy).map_err(|_| anyhow::anyhow!("subdiv: ptex y overflow"))?;
+            let ix = u16::try_from(ix).map_err(|_| anyhow::anyhow!("subdiv: ptex x overflow"))?;
+            let iy = u16::try_from(iy).map_err(|_| anyhow::anyhow!("subdiv: ptex y overflow"))?;
             let key = (m.face, m.patch, ix, iy);
             if let Some(&old) = map.get(&key) {
                 if old != vid {
@@ -579,8 +572,8 @@ fn compute_limit_weights(
         total_terms = total_terms
             .checked_add(w.len())
             .ok_or_else(|| anyhow::anyhow!("subdiv: limit term count overflow"))?;
-        if total_terms > MAX_TERMS {
-            bail!("subdiv: limit sparse weights exceed memory guard");
+        if total_terms > u32::MAX as usize {
+            bail!("subdiv: limit sparse weights exceed u32 addressing");
         }
         *slot = Some(w);
     }
@@ -754,7 +747,9 @@ fn build_layout(mesh: &Mesh, resolution: usize) -> Result<Layout> {
     let nverts = mesh.positions.len();
     let res2 = resolution - 2;
     let no_quad_res = (resolution >> 1) + 1;
-    let irregular_per_patch = (no_quad_res - 2) * (no_quad_res - 1);
+    let irregular_per_patch = (no_quad_res - 2)
+        .checked_mul(no_quad_res - 1)
+        .ok_or_else(|| anyhow::anyhow!("subdiv: layout vertex count overflow"))?;
     let sub_verts_per_edge = res2;
     let edge_verts_start = nverts;
     let inner_verts_start = edge_verts_start
@@ -783,8 +778,11 @@ fn build_layout(mesh: &Mesh, resolution: usize) -> Result<Layout> {
         face_offsets.push(face_offset);
         let ptf = num_ptex_faces_per_face(n);
         if ptf == 1 {
+            let inner = res2
+                .checked_mul(res2)
+                .ok_or_else(|| anyhow::anyhow!("subdiv: layout vertex count overflow"))?;
             vert_offset = vert_offset
-                .checked_add(res2 * res2)
+                .checked_add(inner)
                 .ok_or_else(|| anyhow::anyhow!("subdiv: layout vertex count overflow"))?;
             edge_offset = edge_offset
                 .checked_add(num_edges_per_ptex_face(res2))
@@ -794,8 +792,12 @@ fn build_layout(mesh: &Mesh, resolution: usize) -> Result<Layout> {
                 .checked_add(num_faces_per_ptex(resolution))
                 .ok_or_else(|| anyhow::anyhow!("subdiv: layout face count overflow"))?;
         } else {
+            let patch_verts = ptf
+                .checked_mul(irregular_per_patch)
+                .and_then(|x| x.checked_add(1))
+                .ok_or_else(|| anyhow::anyhow!("subdiv: layout vertex count overflow"))?;
             vert_offset = vert_offset
-                .checked_add(1 + ptf * irregular_per_patch)
+                .checked_add(patch_verts)
                 .ok_or_else(|| anyhow::anyhow!("subdiv: layout vertex count overflow"))?;
             let per_patch_edges = num_inner_edges_per_ptex_face(no_quad_res - 1)
                 .checked_add(no_quad_res - 2)
@@ -812,8 +814,11 @@ fn build_layout(mesh: &Mesh, resolution: usize) -> Result<Layout> {
             edge_offset = edge_offset
                 .checked_add(add_edges)
                 .ok_or_else(|| anyhow::anyhow!("subdiv: layout edge count overflow"))?;
+            let patch_faces = ptf
+                .checked_mul(num_faces_per_ptex(no_quad_res))
+                .ok_or_else(|| anyhow::anyhow!("subdiv: layout face count overflow"))?;
             face_offset = face_offset
-                .checked_add(ptf * num_faces_per_ptex(no_quad_res))
+                .checked_add(patch_faces)
                 .ok_or_else(|| anyhow::anyhow!("subdiv: layout face count overflow"))?;
         }
     }
@@ -1244,15 +1249,21 @@ fn analyze_base(mesh: &Mesh) -> Result<BaseInfo> {
     if vnum == 0 {
         bail!("subdiv: mesh has no vertices");
     }
-    if vnum > MAX_WORK_VERTS || mesh.faces.len() > MAX_WORK_FACES || enum_ > MAX_WORK_EDGES {
-        bail!("subdiv: mesh exceeds memory guard");
+    if vnum > u32::MAX as usize
+        || mesh.faces.len() > u32::MAX as usize
+        || enum_ > u32::MAX as usize
+    {
+        bail!("subdiv: mesh exceeds u32 addressing");
     }
     for (vi, p) in mesh.positions.iter().enumerate() {
         if !p.iter().all(|c| c.is_finite()) {
             bail!("subdiv: vertex {vi} position is not finite");
         }
     }
-    let mut edge_map: HashMap<(u32, u32), u32> = HashMap::with_capacity(enum_ * 2);
+    let edge_capacity = enum_
+        .checked_mul(2)
+        .ok_or_else(|| anyhow::anyhow!("subdiv: edge capacity overflow"))?;
+    let mut edge_map: HashMap<(u32, u32), u32> = HashMap::with_capacity(edge_capacity);
     for (ei, &[a, b]) in mesh.edges.iter().enumerate() {
         if a == b || a as usize >= vnum || b as usize >= vnum {
             bail!("subdiv: invalid edge {ei}");
@@ -1358,12 +1369,13 @@ fn base_vertex_ptex_key(
 ) -> Result<PtexKey> {
     let face = &mesh.faces[face_index];
     let (patch, ix, iy) = if face.len() == 4 {
-        let max = (resolution - 1) as u8;
+        let max = u16::try_from(resolution - 1)
+            .map_err(|_| anyhow::anyhow!("subdiv: ptex coordinate overflow"))?;
         let ix = if corner == 1 || corner == 2 { max } else { 0 };
         let iy = if corner >= 2 { max } else { 0 };
         (0u32, ix, iy)
     } else {
-        (to_u32(corner, "corner")?, 0u8, 0u8)
+        (to_u32(corner, "corner")?, 0u16, 0u16)
     };
     Ok((to_u32(face_index, "face")?, patch, ix, iy))
 }
@@ -1398,8 +1410,8 @@ fn edge_inner_ptex_key(
             (next as u32, 0, resolution - 1 - num)
         }
     };
-    let ix = u8::try_from(ix).map_err(|_| anyhow::anyhow!("subdiv: ptex edge x overflow"))?;
-    let iy = u8::try_from(iy).map_err(|_| anyhow::anyhow!("subdiv: ptex edge y overflow"))?;
+    let ix = u16::try_from(ix).map_err(|_| anyhow::anyhow!("subdiv: ptex edge x overflow"))?;
+    let iy = u16::try_from(iy).map_err(|_| anyhow::anyhow!("subdiv: ptex edge y overflow"))?;
     Ok((to_u32(fi, "face")?, patch, ix, iy))
 }
 
@@ -1530,8 +1542,8 @@ pub(crate) fn build(
     keep_corners: bool,
     limit: bool,
 ) -> Result<(Pass, Mesh)> {
-    if !(1..=3).contains(&levels) {
-        bail!("subdiv: levels must be 1..=3, got {levels}");
+    if !(1..=11).contains(&levels) {
+        bail!("subdiv: levels must be 1..=11, got {levels}");
     }
     let repeated = mesh.faces.iter().any(|face| {
         let mut seen = HashSet::with_capacity(face.len());
@@ -1547,11 +1559,11 @@ pub(crate) fn build(
     let base = analyze_base(mesh)?;
     let resolution = (1usize << levels) + 1;
     let layout = build_layout(mesh, resolution)?;
-    if layout.verts_num > MAX_WORK_VERTS
-        || layout.edges_num > MAX_WORK_EDGES
-        || layout.faces_num > MAX_WORK_FACES
+    if layout.verts_num > u32::MAX as usize
+        || layout.edges_num > u32::MAX as usize
+        || layout.faces_num > u32::MAX as usize
     {
-        bail!("subdiv: subdivided mesh exceeds memory guard");
+        bail!("subdiv: subdivided mesh exceeds u32 addressing");
     }
     // Validate the face manifold/topology before doing symbolic work.
     let _ = build_topology(mesh.positions.len(), &mesh.faces)?;
@@ -1639,13 +1651,18 @@ pub(crate) fn build(
             for y in 1..(resolution - 1) {
                 for x in 1..(resolution - 1) {
                     let idx = start + (y - 1) * nv + (x - 1);
-                    let key = (to_u32(fi, "face")?, 0u32, x as u8, y as u8);
+                    let ix = u16::try_from(x)
+                        .map_err(|_| anyhow::anyhow!("subdiv: ptex x overflow"))?;
+                    let iy = u16::try_from(y)
+                        .map_err(|_| anyhow::anyhow!("subdiv: ptex y overflow"))?;
+                    let key = (to_u32(fi, "face")?, 0u32, ix, iy);
                     let vid = lookup(&ptex_map, key)?;
                     out_weights[idx] = Some(select_weight(vid, &state, &limit_weights));
                 }
             }
         } else {
-            let pmin1 = (ptex_res_special - 1) as u8;
+            let pmin1 = u16::try_from(ptex_res_special - 1)
+                .map_err(|_| anyhow::anyhow!("subdiv: ptex coordinate overflow"))?;
             let center_key = (to_u32(fi, "face")?, 0u32, pmin1, pmin1);
             let vid = lookup(&ptex_map, center_key)?;
             out_weights[start] = Some(select_weight(vid, &state, &limit_weights));
@@ -1656,11 +1673,15 @@ pub(crate) fn build(
                     for x in 1..ptex_res_special {
                         let idx = start + pos;
                         pos += 1;
+                        let ix = u16::try_from(x)
+                            .map_err(|_| anyhow::anyhow!("subdiv: ptex x overflow"))?;
+                        let iy = u16::try_from(y)
+                            .map_err(|_| anyhow::anyhow!("subdiv: ptex y overflow"))?;
                         let key = (
                             to_u32(fi, "face")?,
                             to_u32(corner, "corner")?,
-                            x as u8,
-                            y as u8,
+                            ix,
+                            iy,
                         );
                         let vid = lookup(&ptex_map, key)?;
                         out_weights[idx] = Some(select_weight(vid, &state, &limit_weights));
@@ -1690,19 +1711,22 @@ pub(crate) fn build(
             .checked_add(w.len())
             .ok_or_else(|| anyhow::anyhow!("subdiv: packed term count overflow"))?;
     }
-    if total_terms > MAX_TERMS {
-        bail!("subdiv: packed sparse table exceeds memory guard");
+    if total_terms > u32::MAX as usize {
+        bail!("subdiv: packed sparse table exceeds u32 addressing");
     }
     let count_u32 = to_u32(out_count, "output vertex count")?;
     let entries_base = 4usize
         .checked_add(out_count)
         .and_then(|x| x.checked_add(1))
         .ok_or_else(|| anyhow::anyhow!("subdiv: packed table offset overflow"))?;
-    let total_words = entries_base
-        .checked_add(2 * total_terms)
+    let term_words = total_terms
+        .checked_mul(2)
         .ok_or_else(|| anyhow::anyhow!("subdiv: packed table size overflow"))?;
-    if total_words > u32::MAX as usize || total_words > 64_000_000 {
-        bail!("subdiv: packed sparse table exceeds u32 or memory guard");
+    let total_words = entries_base
+        .checked_add(term_words)
+        .ok_or_else(|| anyhow::anyhow!("subdiv: packed table size overflow"))?;
+    if total_words > u32::MAX as usize {
+        bail!("subdiv: packed sparse table exceeds u32 addressing");
     }
     let mut data: Vec<u32> = Vec::new();
     data.try_reserve_exact(total_words)
@@ -1956,8 +1980,8 @@ fn layout_corner_sample(
 #[allow(dead_code)]
 impl SubdivAttributes {
     pub fn from_mesh(mesh: &Mesh, levels: u32) -> Result<Self> {
-        if !(1..=3).contains(&levels) {
-            bail!("subdiv: levels must be 1..=3, got {levels}");
+        if !(1..=11).contains(&levels) {
+            bail!("subdiv: levels must be 1..=11, got {levels}");
         }
         let repeated = mesh.faces.iter().any(|face| {
             let mut seen = HashSet::with_capacity(face.len());
@@ -2497,7 +2521,8 @@ mod tests {
     fn rejects_unsupported_topology_and_parameters() {
         let q = quad();
         assert!(build(&q, 0, false, false).is_err());
-        assert!(build(&q, 4, false, false).is_err());
+        assert!(build(&q, 4, false, false).is_ok());
+        assert!(build(&q, 12, false, false).is_err());
 
         let bad_edge = Mesh {
             positions: vec![

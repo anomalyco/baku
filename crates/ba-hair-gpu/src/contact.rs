@@ -189,19 +189,23 @@ impl Surface {
     ) -> Result<Self, Error> {
         if !min_x.is_finite()
             || !min_z.is_finite()
-            || !(0.0002..=0.05).contains(&pitch)
-            || !(2..=2048).contains(&width)
-            || !(2..=2048).contains(&height)
+            || !pitch.is_finite()
+            || pitch <= 0.0
+            || width < 2
+            || height < 2
         {
             return Err(Error::Invalid("invalid contact atlas"));
         }
+        let cells = width
+            .checked_mul(height)
+            .ok_or(Error::Invalid("contact atlas size overflow"))?;
         Ok(Self {
             min_x,
             min_z,
             pitch,
             width,
             height,
-            field: vec![[-1000., 0., 0., 0.]; width * height],
+            field: vec![[-1000., 0., 0., 0.]; cells],
         })
     }
     pub fn stamp(&mut self, tri: [Vec3; 3], vel: [Vec3; 3]) {
@@ -271,8 +275,31 @@ pub fn arc_subdivisions(angle: f64, lever: f64, budget: f64) -> Result<usize, Er
     }
     let step = 2. * (1. - budget.min(lever) / lever).acos();
     let n = (angle.abs() / step).ceil().max(1.);
-    if n > 65536. {
+    if !n.is_finite() || n > u32::MAX as f64 {
         return Err(Error::Invalid("motion requires smaller pose intervals"));
     }
     Ok(n as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contact_atlas_accepts_large_and_steep_grids() {
+        let wide = Surface::new(0.0, 0.0, 0.2, 4096, 2).unwrap();
+        assert_eq!(wide.field.len(), 4096 * 2);
+        let tall = Surface::new(0.0, 0.0, 1e-5, 2, 4096).unwrap();
+        assert_eq!(tall.field.len(), 2 * 4096);
+        assert!(Surface::new(0.0, 0.0, 0.0, 2, 2).is_err());
+        assert!(Surface::new(0.0, 0.0, f32::NAN, 2, 2).is_err());
+        assert!(Surface::new(0.0, 0.0, 0.1, usize::MAX, 2).is_err());
+    }
+
+    #[test]
+    fn arc_subdivisions_scales_past_old_chord_cap() {
+        let n = arc_subdivisions(1000.0, 1.0, 1e-6).unwrap();
+        assert!(n > 65536);
+        assert!(arc_subdivisions(f64::INFINITY, 1.0, 1e-6).is_err());
+    }
 }

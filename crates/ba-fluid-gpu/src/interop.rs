@@ -2,7 +2,6 @@
 //! producer commands and the consuming render have completed. No handles travel
 //! in a scene, cache, command or user-supplied path.
 use crate::gpu_context::GpuContext;
-use std::time::Duration;
 
 #[cfg(target_os = "macos")]
 #[path = "interop/metal.rs"]
@@ -59,7 +58,7 @@ impl Export {
         ctx.device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(submission_index),
-                timeout: Some(Duration::from_secs(30)),
+                timeout: None,
             })
             .ok()?;
         native.fence(ctx)?;

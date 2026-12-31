@@ -507,25 +507,17 @@ impl Timeline {
         );
         self.grade.check()?;
         let Rate { num, den } = self.rate;
+        ensure!(num >= den, "unsupported rate");
         ensure!(
-            num >= den && num <= 1_000_000 && u64::from(num) <= u64::from(den) * 240,
-            "unsupported rate"
-        );
-        ensure!(
-            self.canvas
-                .iter()
-                .all(|x| (4..=16384).contains(x) && x % 2 == 0),
-            "canvas must have even dimensions in 4..=16384"
+            self.canvas.iter().all(|&x| x >= 4 && x % 2 == 0),
+            "canvas must have even dimensions of at least 4"
         );
         ensure!(
             !self.profiles.is_empty()
                 && self.profiles.iter().collect::<BTreeSet<_>>().len() == self.profiles.len(),
             "missing or duplicate profile"
         );
-        ensure!(
-            self.end() <= 1_000_000 && self.samples()? <= 48_000 * 60 * 60 * 4,
-            "timeline exceeds build limits"
-        );
+        self.samples()?;
         let mut seen = BTreeSet::new();
         let mut prev = 0;
         for chapter in &self.chapters {
@@ -639,11 +631,8 @@ impl Timeline {
             }
             if let Some(t) = c.transition {
                 ensure!(
-                    i > 0
-                        && t.left <= 48
-                        && t.right <= 48
-                        && (2..=48).contains(&(t.left + t.right)),
-                    "transition needs two neighbors and 2..48 frames"
+                    i > 0 && t.left.checked_add(t.right).is_some_and(|n| n >= 2),
+                    "transition needs two neighbors and at least 2 frames"
                 );
             }
             let incoming = c.transition;
@@ -728,4 +717,81 @@ impl Timeline {
 
 fn digest(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn timeline(rate: Rate, canvas: [u32; 2], clips: Vec<Clip>) -> Timeline {
+        let take = Take {
+            available: [-1_000_000, 3_000_000],
+            source: Source::Solid { rgb: [0, 0, 0] },
+            scene: None,
+            scene_hash: None,
+            events: vec![],
+        };
+        let shot = Shot {
+            pick: "a".to_string(),
+            takes: BTreeMap::from([("a".to_string(), take)]),
+        };
+        Timeline {
+            rate,
+            canvas,
+            shots: BTreeMap::from([("s".to_string(), shot)]),
+            clips,
+            ..Timeline::default()
+        }
+    }
+
+    fn clip(id: &str, at: Range, transition: Option<Transition>) -> Clip {
+        Clip {
+            id: id.to_string(),
+            shot: "s".to_string(),
+            at,
+            source_in: 0,
+            ramp: vec![],
+            beat: None,
+            transition,
+        }
+    }
+
+    #[test]
+    fn validation_accepts_high_rates_long_timelines_and_transitions() {
+        let fast = timeline(
+            Rate::new(480, 1).unwrap(),
+            [20000, 10000],
+            vec![clip("c", [0, 60], None)],
+        );
+        fast.validate().unwrap();
+        assert_eq!(fast.samples().unwrap(), 6000);
+
+        let long = timeline(
+            Rate::new(24, 1).unwrap(),
+            [4, 4],
+            vec![clip("c", [0, 1_100_000], None)],
+        );
+        long.validate().unwrap();
+        assert_eq!(long.samples().unwrap(), 2_200_000_000);
+
+        let transition = timeline(
+            Rate::new(24, 1).unwrap(),
+            [1920, 1080],
+            vec![
+                clip("a", [0, 200], None),
+                clip(
+                    "b",
+                    [200, 400],
+                    Some(Transition {
+                        kind: Effect::Dissolve,
+                        left: 60,
+                        right: 60,
+                    }),
+                ),
+            ],
+        );
+        transition.validate().unwrap();
+        let spans = transition.spans().unwrap();
+        assert!(spans.iter().any(|s| s.join && s.at == [140, 260]));
+    }
 }

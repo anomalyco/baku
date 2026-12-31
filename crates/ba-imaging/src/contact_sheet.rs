@@ -48,8 +48,8 @@ pub const DEFAULT_BACKGROUND: [u8; 3] = [12, 12, 14];
 pub const DEFAULT_LABEL_COLOR: [u8; 3] = [255, 237, 140];
 /// Default label plate colour (near black).
 pub const DEFAULT_LABEL_PLATE: [u8; 3] = [5, 5, 6];
-/// Safety cap matching the daemon's contact-sheet limit.
-pub const DEFAULT_MAX_PIXELS: u64 = 64_000_000;
+/// Default pixel ceiling; callers may set their own.
+pub const DEFAULT_MAX_PIXELS: u64 = u64::MAX;
 
 /// One rendered frame to place on a contact sheet.
 #[derive(Debug, Clone)]
@@ -421,6 +421,29 @@ struct Canvas {
     alpha: Option<GrayImage>,
 }
 
+fn checked_sheet_size(width: u64, height: u64, max_pixels: u64) -> Result<(u32, u32), String> {
+    if width == 0 || height == 0 {
+        return Err("contact sheet has an empty size".to_string());
+    }
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| "contact sheet size overflows".to_string())?;
+    if pixels > max_pixels {
+        return Err(format!(
+            "contact sheet would be {width}x{height} ({pixels} pixels), above the {max_pixels} pixel safety limit"
+        ));
+    }
+    let bytes = pixels
+        .checked_mul(4)
+        .ok_or_else(|| "contact sheet byte size overflows".to_string())?;
+    if bytes > isize::MAX as u64 {
+        return Err("contact sheet is too large to allocate".to_string());
+    }
+    let width = u32::try_from(width).map_err(|_| "contact sheet width overflows".to_string())?;
+    let height = u32::try_from(height).map_err(|_| "contact sheet height overflows".to_string())?;
+    Ok((width, height))
+}
+
 fn compose_frames(
     frames: &[RgbImage],
     alphas: &[Option<GrayImage>],
@@ -525,17 +548,7 @@ fn compose_canvas(
     let border = options.border as u64;
     let width = cols as u64 * cell_w as u64 + (cols as u64 + 1) * border;
     let height = header + rows as u64 * (band as u64 + cell_h as u64) + (rows as u64 + 1) * border;
-    if width == 0 || height == 0 {
-        return Err("contact sheet has an empty size".to_string());
-    }
-    if width * height > options.max_pixels {
-        return Err(format!(
-            "contact sheet would be {width}x{height} ({} pixels), above the {} pixel safety limit",
-            width * height,
-            options.max_pixels
-        ));
-    }
-    let (width, height) = (width as u32, height as u32);
+    let (width, height) = checked_sheet_size(width, height, options.max_pixels)?;
 
     let mut canvas = Canvas {
         rgb: RgbImage::from_pixel(width, height, Rgb(options.background)),
@@ -652,17 +665,7 @@ fn compose_canvas_hero_top(
         + hero_h as u64
         + border
         + grid_rows as u64 * (band as u64 + cell_h as u64 + border);
-    if width == 0 || height == 0 {
-        return Err("contact sheet has an empty size".to_string());
-    }
-    if width * height > options.max_pixels {
-        return Err(format!(
-            "contact sheet would be {width}x{height} ({} pixels), above the {} pixel safety limit",
-            width * height,
-            options.max_pixels
-        ));
-    }
-    let (width, height) = (width as u32, height as u32);
+    let (width, height) = checked_sheet_size(width, height, options.max_pixels)?;
     let mut canvas = Canvas {
         rgb: RgbImage::from_pixel(width, height, Rgb(options.background)),
         alpha: options.alpha.then(|| GrayImage::new(width, height)),
@@ -958,5 +961,16 @@ mod tests {
         let (t, s) = fit_text("—", 100, 2);
         assert_eq!((t.as_str(), s), ("--", 2));
         assert_eq!(super::text_width(t.chars().count(), s as i64), 22);
+    }
+
+    #[test]
+    fn default_pixel_ceiling_is_unlimited_and_sizes_are_checked() {
+        use super::{ContactSheetOptions, DEFAULT_MAX_PIXELS, checked_sheet_size};
+        assert_eq!(DEFAULT_MAX_PIXELS, u64::MAX);
+        assert_eq!(ContactSheetOptions::default().max_pixels, u64::MAX);
+        assert!(checked_sheet_size(10_000, 10_000, DEFAULT_MAX_PIXELS).is_ok());
+        assert!(checked_sheet_size(10, 10, 99).is_err());
+        assert!(checked_sheet_size(u64::MAX, 2, u64::MAX).is_err());
+        assert!(checked_sheet_size(u64::from(u32::MAX) + 1, 1, u64::MAX).is_err());
     }
 }

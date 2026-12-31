@@ -21,7 +21,6 @@ type VariableParent = (u64, Key, Vec<String>, String);
 const MAX_EXPRESSION_BYTES: usize = 255;
 const MAX_PARSE_DEPTH: usize = 128;
 const MAX_NODES: usize = 1024;
-const MAX_DRIVER_PATH_BYTES: usize = 4096;
 const MAX_DRIVER_VARIABLE_NAME_BYTES: usize = 63;
 const DRIVER_TARGETS: usize = 8;
 const DRIVER_TYPE_SCRIPTED: i64 = 1;
@@ -39,7 +38,7 @@ fn join_rna_path(prefix: &str, path: &str) -> String {
 }
 
 fn validate_data_path(path: &str) -> Result<()> {
-    if path.is_empty() || path.contains('\0') || path.len() > MAX_DRIVER_PATH_BYTES {
+    if path.is_empty() || path.contains('\0') {
         return Err(ShimError::value("invalid driver data path"));
     }
     Ok(())
@@ -2226,7 +2225,7 @@ impl NativeEngine {
             ])));
         }
         if let Some(path) = data_path
-            && (path.contains('\0') || path.len() > MAX_DRIVER_PATH_BYTES)
+            && path.contains('\0')
         {
             return Err(ShimError::value("invalid driver target data path"));
         }

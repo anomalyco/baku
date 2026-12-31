@@ -155,7 +155,7 @@ fn rain_group(
     // Two indices per hit: proposed receiver / overflow receiver, then next.
     let routes = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("bead hit routes"),
-        size: (hits.size() / 16).min(500_000) * 8,
+        size: (hits.size() / 16) * 8,
         usage: Usage::STORAGE,
         mapped_at_creation: false,
     });
@@ -185,19 +185,65 @@ impl SurfaceSolver {
         };
         let n = u64::from(cfg.count);
         let bytes = n * size_of::<Bead>() as u64;
+        let bins_bytes = u64::from(params.bins[1]) * 4;
+        let pairs_bytes = n * 64;
+        let state_bytes = 8u64
+            .checked_mul(u64::from(params.pixels()))
+            .and_then(|b| {
+                16u64
+                    .checked_mul(u64::from(params.atlas[2]))
+                    .and_then(|s| b.checked_add(s))
+            })
+            .map(|b| b.max(16))
+            .ok_or(FluidError::BufferOverflow {
+                kind: "surface weather state",
+                needed: u64::MAX,
+                capacity: device.limits().max_buffer_size,
+            })?;
+        let limits = device.limits();
+        let binding_limit = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        for (kind, size) in [
+            ("surface bead buffer", bytes),
+            ("surface bead prediction buffer", bytes),
+            ("surface bead bins", bins_bytes),
+            ("surface bead contacts", pairs_bytes),
+            ("surface weather state", state_bytes),
+        ] {
+            if size > binding_limit {
+                return Err(FluidError::BufferOverflow {
+                    kind,
+                    needed: size,
+                    capacity: binding_limit,
+                });
+            }
+        }
+        let max_groups = limits.max_compute_workgroups_per_dimension;
+        for (what, groups) in [
+            ("bead", cfg.count.div_ceil(128)),
+            ("weather pane", params.pixels().div_ceil(128)),
+            ("condensation", params.atlas[2].div_ceil(128)),
+        ] {
+            if groups > max_groups {
+                return Err(FluidError::InvalidConfig(format!(
+                    "surface {what} dispatch needs {groups} workgroups, device allows {max_groups}"
+                )));
+            }
+        }
         let beads = buffer(
             "surface beads",
             bytes,
             Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC,
         );
         let predicted = buffer("predicted caps", bytes, Usage::STORAGE);
-        let bins = buffer("bead bins", u64::from(params.bins[1]) * 4, Usage::STORAGE);
-        let pairs = buffer("bead contacts", n * 64, Usage::STORAGE);
+        let bins = buffer("bead bins", bins_bytes, Usage::STORAGE);
+        let pairs = buffer("bead contacts", pairs_bytes, Usage::STORAGE);
         // One additional storage binding, including nucleation sites. This
         // keeps the entire pass within WebGPU's eight-buffer minimum.
         let state = buffer(
             "weather atlas and condensation",
-            (8 * u64::from(params.pixels()) + 16 * u64::from(params.atlas[2])).max(16),
+            state_bytes,
             Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST,
         );
         let uniform = buffer(
@@ -322,9 +368,15 @@ impl SurfaceSolver {
             && n != 0
         {
             let stride = if self.weather.is_some() { 32 } else { 16 };
-            if n > 500_000
-                || u64::from(n) * stride > buffer.size()
-                || buffer.size() > self.ctx.summary.max_storage_buffer_binding_size
+            let limits = self.ctx.device.limits();
+            let binding_limit = limits
+                .max_storage_buffer_binding_size
+                .min(limits.max_buffer_size);
+            let routes_bytes = (buffer.size() / 16) * 8;
+            if u64::from(n) * stride > buffer.size()
+                || buffer.size() > binding_limit
+                || routes_bytes > binding_limit
+                || n.div_ceil(128) > limits.max_compute_workgroups_per_dimension
                 || !buffer.usage().contains(Usage::STORAGE)
             {
                 return Err(FluidError::InvalidConfig(
@@ -409,13 +461,34 @@ impl SurfaceSolver {
         hits: &[[f32; 8]],
     ) -> FluidResult<()> {
         use wgpu::util::DeviceExt;
-        if self.weather.is_none() || hits.len() > 500_000 {
+        if self.weather.is_none() {
             return Err(FluidError::InvalidConfig(
-                "expected weather and <=500000 contacts".into(),
+                "expected weather contacts".into(),
             ));
         }
+        let n = u32::try_from(hits.len()).map_err(|_| {
+            FluidError::InvalidConfig("too many weather contacts for u32 slot count".into())
+        })?;
         if hits.is_empty() {
             return self.step(dt, wind, None);
+        }
+        let bytes = (hits.len() as u64)
+            .checked_mul(32)
+            .ok_or(FluidError::BufferOverflow {
+                kind: "weather contact fixture",
+                needed: u64::MAX,
+                capacity: self.ctx.summary.max_buffer_size,
+            })?;
+        let limits = self.ctx.device.limits();
+        let binding_limit = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        if bytes > binding_limit {
+            return Err(FluidError::BufferOverflow {
+                kind: "weather contact fixture",
+                needed: bytes,
+                capacity: binding_limit,
+            });
         }
         let mut data = Vec::with_capacity(8 * hits.len());
         for offset in [0, 4] {
@@ -431,7 +504,7 @@ impl SurfaceSolver {
                 contents: bytemuck::cast_slice(&data),
                 usage: Usage::STORAGE,
             });
-        self.step(dt, wind, Some((&buffer, hits.len() as u32)))
+        self.step(dt, wind, Some((&buffer, n)))
     }
 
     /// Return every slot, including empty slots and residual wet tracks.

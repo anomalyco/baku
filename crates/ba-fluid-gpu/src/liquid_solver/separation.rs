@@ -12,7 +12,7 @@ const MARKER_BYTES: u64 = 40;
 
 pub(super) fn chord_bytes(domain: &DomainConfig) -> u64 {
     if domain.liquid.v6 {
-        12 * u64::from(domain.liquid.max_particles)
+        12_u64.saturating_mul(u64::from(domain.liquid.max_particles))
     } else {
         0
     }
@@ -20,7 +20,9 @@ pub(super) fn chord_bytes(domain: &DomainConfig) -> u64 {
 
 pub(super) fn bytes(domain: &DomainConfig) -> u64 {
     if domain.liquid.v6 {
-        MARKER_BYTES * u64::from(domain.liquid.max_particles) + chord_bytes(domain)
+        MARKER_BYTES
+            .saturating_mul(u64::from(domain.liquid.max_particles))
+            .saturating_add(chord_bytes(domain))
     } else {
         0
     }
@@ -47,7 +49,7 @@ impl Separation {
         let snapshot = create_buffer(
             device,
             "liquid separation snapshot",
-            MARKER_BYTES * u64::from(domain.liquid.max_particles),
+            MARKER_BYTES.saturating_mul(u64::from(domain.liquid.max_particles)),
             wgpu::BufferUsages::STORAGE,
             device.limits().max_buffer_size,
         )?;

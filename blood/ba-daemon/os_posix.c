@@ -1074,7 +1074,8 @@ int64_t ba_os_read_exact(int32_t fd, uint8_t *buf, size_t buf_cap, uint64_t n, i
 
     uint64_t deadline_ms = 0;
     if (timeout_ms > 0) {
-        deadline_ms = os_now_ms() + (uint64_t)timeout_ms;
+        uint64_t now = os_now_ms();
+        deadline_ms = ((uint64_t)timeout_ms > UINT64_MAX - now) ? UINT64_MAX : now + (uint64_t)timeout_ms;
     }
 
     uint64_t got = 0;
@@ -1115,6 +1116,10 @@ int64_t ba_os_read_exact(int32_t fd, uint8_t *buf, size_t buf_cap, uint64_t n, i
         ssize_t r = os_read_nb_fd((int)fd, buf + got, want);
         if (r > 0) {
             got += (uint64_t)r;
+            if (timeout_ms > 0) {
+                uint64_t now = os_now_ms();
+                deadline_ms = ((uint64_t)timeout_ms > UINT64_MAX - now) ? UINT64_MAX : now + (uint64_t)timeout_ms;
+            }
         } else if (r == 0) {
             return got == 0 ? 0 : -2;
         } else {
@@ -1156,7 +1161,8 @@ int64_t ba_os_write_all(int32_t fd, const uint8_t *buf, size_t buf_len, int32_t 
 
     uint64_t deadline_ms = 0;
     if (timeout_ms > 0) {
-        deadline_ms = os_now_ms() + (uint64_t)timeout_ms;
+        uint64_t now = os_now_ms();
+        deadline_ms = ((uint64_t)timeout_ms > UINT64_MAX - now) ? UINT64_MAX : now + (uint64_t)timeout_ms;
     }
 
     size_t sent = 0;
@@ -1192,11 +1198,19 @@ int64_t ba_os_write_all(int32_t fd, const uint8_t *buf, size_t buf_len, int32_t 
             ba_os_set_errno(EBADF);
             return -1;
         }
+        if ((pfd.revents & POLLERR) != 0) {
+            ba_os_set_errno(EPIPE);
+            return -1;
+        }
 
         size_t want = os_clamp_io(buf_len - sent);
         ssize_t w = os_write_nb_fd((int)fd, buf + sent, want);
         if (w > 0) {
             sent += (size_t)w;
+            if (timeout_ms > 0) {
+                uint64_t now = os_now_ms();
+                deadline_ms = ((uint64_t)timeout_ms > UINT64_MAX - now) ? UINT64_MAX : now + (uint64_t)timeout_ms;
+            }
         } else if (w == 0) {
             ba_os_set_errno(EPIPE);
             return -1;
@@ -2155,12 +2169,17 @@ int64_t ba_os_spawn_worker(
         if (ba_os_mkdir_parent_0700(stderr_path, stderr_len) == 0) {
             char *sp = ba_os_dup_cstr(stderr_path, stderr_len, 0);
             if (sp) {
-                int oflags = O_WRONLY | O_CREAT | O_CLOEXEC;
+                int oflags = O_WRONLY | O_CREAT | O_CLOEXEC | O_APPEND;
                 struct stat est;
                 if (stat(sp, &est) == 0 && est.st_size > (off_t)(2 * 1024 * 1024)) {
-                    oflags |= O_TRUNC;
-                } else {
-                    oflags |= O_APPEND;
+                    size_t sp_len = strlen(sp);
+                    char *rot = (char *)malloc(sp_len + 3u);
+                    if (rot) {
+                        memcpy(rot, sp, sp_len);
+                        memcpy(rot + sp_len, ".1", 3u);
+                        (void)rename(sp, rot);
+                        free(rot);
+                    }
                 }
                 err_fd = open(sp, oflags, 0600);
                 free(sp);

@@ -395,7 +395,11 @@ impl RasterStream {
         // Count the filter byte for every nonempty row, including each
         // Adam7 pass. Bound the inflate before allocating a decoded image.
         let [w, h] = [u64::from(w), u64::from(h)];
-        ensure!(w * h <= (1 << 30) / stride, "oversized PNG raster");
+        let bytes = w
+            .checked_mul(h)
+            .and_then(|pixels| pixels.checked_mul(stride))
+            .context("oversized PNG raster")?;
+        ensure!(bytes <= isize::MAX as u64, "oversized PNG raster");
         let pass = |x, y, dx, dy| {
             let width = w.saturating_sub(x).div_ceil(dx);
             if width == 0 {
@@ -606,11 +610,9 @@ pub fn verify(proof: &Frozen, frame: i32, data: &[u8]) -> Result<Receipt> {
 fn read_png(file: &Path) -> Result<Vec<u8>> {
     let mut src = File::open(file)?;
     let meta = src.metadata()?;
-    ensure!(
-        meta.is_file() && (1..=1 << 30).contains(&meta.len()),
-        "empty or oversized PNG"
-    );
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    ensure!(meta.is_file() && meta.len() >= 1, "empty PNG");
+    let len = usize::try_from(meta.len()).context("PNG file size overflow")?;
+    let mut bytes = Vec::with_capacity(len);
     src.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
@@ -1245,4 +1247,16 @@ pub fn render_once_with_format(
         },
     )?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn png_raster_guard_checks_overflow_without_a_fixed_byte_cap() {
+        assert!(RasterStream::new([65_536, 65_536], 8, 2, 0, false).is_ok());
+        assert!(RasterStream::new([u32::MAX, u32::MAX], 16, 6, 0, false).is_err());
+        assert!(RasterStream::new([0, 1], 8, 2, 0, false).is_err());
+    }
 }

@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use std::{
     sync::mpsc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use wgpu::{BufferUsages as Usage, util::DeviceExt};
 
@@ -29,65 +29,104 @@ struct Plan {
     total: u64,
 }
 
-fn plan(bodies: &[Body], s: Settings) -> Result<Plan> {
+fn plan(bodies: &[Body], s: Settings, contact_limit: u64) -> Result<Plan> {
+    ensure!(!bodies.is_empty(), "expected at least one rigid body");
     ensure!(
-        (1..=65536).contains(&bodies.len()),
-        "expected 1..65536 rigid bodies"
+        u32::try_from(bodies.len()).is_ok(),
+        "rigid body count exceeds u32 range"
     );
     ensure!(
-        (1..=16384).contains(&s.frames)
-            && (1..=64).contains(&s.substeps)
-            && (1..=128).contains(&s.iterations),
+        s.frames >= 1 && s.substeps >= 1 && s.iterations >= 1,
         "invalid rigid frame or iteration count"
     );
     ensure!(
         s.gravity.is_finite() && (0.01..=100000.).contains(&s.fps),
         "invalid gravity or fps"
     );
+    let overflow = |what: &str| anyhow::anyhow!("rigid {what} size overflow");
     let n = bodies.len() as u64;
-    let cells = (2 * n).next_power_of_two();
-    let frame_bytes = 32 * n;
+    let cells = (2 * n)
+        .checked_next_power_of_two()
+        .ok_or_else(|| overflow("grid"))?;
+    ensure!(
+        u32::try_from(cells).is_ok() && cells + 3 * n < u64::from(u32::MAX),
+        "rigid grid exceeds u32 range"
+    );
+    let frame_bytes = n.checked_mul(32).ok_or_else(|| overflow("frame"))?;
+    let steps = u64::from(s.frames)
+        .checked_mul(u64::from(s.substeps))
+        .ok_or_else(|| overflow("substep"))?;
+    let uniform_bytes = STRIDE
+        .checked_mul(steps)
+        .ok_or_else(|| overflow("uniform"))?;
+    ensure!(
+        uniform_bytes <= u64::from(u32::MAX),
+        "rigid uniform timeline exceeds u32 offset range"
+    );
     // Bound command-buffer growth as well as output bytes. A single
     // submission never spans more than 256 substeps or 8192 dispatches.
-    let per_frame = u64::from(s.substeps) * (u64::from(s.iterations) + 3) + 1;
+    let per_frame = u64::from(s.substeps)
+        .checked_mul(
+            u64::from(s.iterations)
+                .checked_add(3)
+                .ok_or_else(|| overflow("iteration"))?,
+        )
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| overflow("dispatch"))?;
     let batch = (MAX_HISTORY / frame_bytes)
         .min(u64::from(s.frames))
-        .min(256 / u64::from(s.substeps))
-        .min((8192 / per_frame).max(1));
+        .min((256 / u64::from(s.substeps)).max(1))
+        .min((8192 / per_frame).max(1))
+        .max(1);
     let mut tris = 0u64;
     let mut keys = 0u64;
     for body in bodies {
-        match &body.shape {
-            Shape::Hull { vertices, faces } => ensure!(
-                vertices.len() <= 4096 && faces.len() <= crate::hull::MAX_HULL_FACES,
-                "convex hull exceeds SAT budget"
-            ),
-            Shape::Mesh { faces, .. } => ensure!(
-                faces.len() <= 4096,
-                "triangle mesh exceeds GPU collision budget"
-            ),
-            _ => {}
+        if let Shape::Hull { faces, .. } | Shape::Mesh { faces, .. } = &body.shape {
+            tris = tris
+                .checked_add(faces.len() as u64)
+                .ok_or_else(|| overflow("triangle"))?;
         }
-        if let Shape::Mesh { faces, .. } | Shape::Hull { faces, .. } = &body.shape {
-            tris += faces.len() as u64;
-        }
-        keys += body.keyframes.len() as u64;
+        keys = keys
+            .checked_add(body.keyframes.len() as u64)
+            .ok_or_else(|| overflow("keyframe"))?;
     }
     // Grid reserves at most N oversized entries. History and its host-visible
     // staging buffer are simultaneously resident; account for both, and the
     // retained CPU result as well to bound host allocations for long bakes.
+    let contact_capacity = (contact_limit / CONTACT_BYTES / n).clamp(1, MAX_CONTACTS);
     let sizes = [
-        STRIDE * u64::from(s.frames) * u64::from(s.substeps),
-        n * 64,
-        n * 64,
-        n * 96,
-        tris.max(1) * 48,
-        (cells + 3 * n + 1) * 4,
-        n * CONTACT_BYTES * MAX_CONTACTS.min((128 << 20) / CONTACT_BYTES / n),
-        (keys * 32).max(16),
-        frame_bytes * batch,
+        uniform_bytes,
+        n.checked_mul(64).ok_or_else(|| overflow("state"))?,
+        n.checked_mul(64).ok_or_else(|| overflow("state"))?,
+        n.checked_mul(96).ok_or_else(|| overflow("info"))?,
+        tris.max(1)
+            .checked_mul(48)
+            .ok_or_else(|| overflow("triangle"))?,
+        (cells + 3 * n + 1)
+            .checked_mul(4)
+            .ok_or_else(|| overflow("grid"))?,
+        n.checked_mul(CONTACT_BYTES)
+            .and_then(|v| v.checked_mul(contact_capacity))
+            .ok_or_else(|| overflow("contact"))?,
+        keys.checked_mul(32)
+            .ok_or_else(|| overflow("keyframe"))?
+            .max(16),
+        frame_bytes
+            .checked_mul(batch)
+            .ok_or_else(|| overflow("history"))?,
     ];
-    let total = sizes.iter().sum::<u64>() + sizes[8] + 104 + frame_bytes * u64::from(s.frames);
+    let mut total = 0u64;
+    for &size in &sizes {
+        total = total.checked_add(size).ok_or_else(|| overflow("total"))?;
+    }
+    let retained = frame_bytes
+        .checked_mul(u64::from(s.frames))
+        .ok_or_else(|| overflow("total"))?;
+    total = total
+        .checked_add(sizes[8])
+        .and_then(|v| v.checked_add(104))
+        .and_then(|v| v.checked_add(retained))
+        .ok_or_else(|| overflow("total"))?;
     ensure!(
         total <= s.budget_bytes,
         "rigid bake needs {total} bytes; budget is {}",
@@ -105,7 +144,7 @@ fn plan(bodies: &[Body], s: Settings) -> Result<Plan> {
 
 /// Conservative working set, including staging and retained transforms.
 pub fn estimate_bytes(bodies: &[Body], settings: Settings) -> Result<u64> {
-    Ok(plan(bodies, settings)?.total)
+    Ok(plan(bodies, settings, settings.budget_bytes.max(1))?.total)
 }
 
 // Compile only reachable shape pairs. In particular, FXC expands every
@@ -157,12 +196,21 @@ pub fn solve(
 ) -> Result<Vec<Vec<Pose>>> {
     let began = Instant::now();
     let profile = std::env::var_os("BA_RIGID_TIMINGS").is_some();
-    let p = plan(bodies, s)?;
     let limits = device.limits();
+    let contact_limit = limits
+        .max_storage_buffer_binding_size
+        .min(s.budget_bytes.max(1));
+    let p = plan(bodies, s, contact_limit)?;
     ensure!(
         limits.max_storage_buffers_per_shader_stage >= 8
             && limits.min_uniform_buffer_offset_alignment <= STRIDE as u32,
         "insufficient compute binding limits"
+    );
+    ensure!(
+        p.sizes[0] <= u64::from(u32::MAX)
+            && p.n.div_ceil(64) <= limits.max_compute_workgroups_per_dimension
+            && p.cells.div_ceil(64) <= limits.max_compute_workgroups_per_dimension,
+        "rigid timeline or dispatch exceeds adapter limits"
     );
     ensure!(
         p.sizes.iter().all(|&size| size <= limits.max_buffer_size)
@@ -443,9 +491,9 @@ pub fn solve(
         });
         device.poll(wgpu::PollType::Wait {
             submission_index: Some(submission),
-            timeout: Some(Duration::from_secs(120)),
+            timeout: None,
         })?;
-        rx.recv_timeout(Duration::from_secs(5))??;
+        rx.recv()??;
         let mapped = slice.get_mapped_range()?;
         let decoding = Instant::now();
         if sample.is_some() {
@@ -494,4 +542,76 @@ pub fn solve(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ball() -> Body {
+        Body::new(Shape::Sphere { radius: 0.25 }, Vec3::ZERO, 1.0)
+    }
+
+    #[test]
+    fn estimate_accepts_long_high_rate_bakes() {
+        let bodies = [ball()];
+        let settings = Settings {
+            frames: 30_000,
+            substeps: 128,
+            iterations: 256,
+            budget_bytes: 4 << 30,
+            ..Settings::default()
+        };
+        let bytes = estimate_bytes(&bodies, settings).unwrap();
+        assert!(bytes > 0);
+        let over = Settings {
+            budget_bytes: bytes - 1,
+            ..settings
+        };
+        assert!(estimate_bytes(&bodies, over).is_err());
+    }
+
+    #[test]
+    fn substeps_beyond_old_batch_divisor_still_batch() {
+        let bodies = [ball()];
+        let settings = Settings {
+            frames: 30,
+            substeps: 512,
+            iterations: 256,
+            budget_bytes: 4 << 30,
+            ..Settings::default()
+        };
+        let p = plan(&bodies, settings, MAX_CONTACTS * CONTACT_BYTES).unwrap();
+        assert!(p.batch >= 1);
+        assert!(estimate_bytes(&bodies, settings).is_ok());
+    }
+
+    #[test]
+    fn large_hull_and_body_count_are_not_capped() {
+        let n = 129;
+        let points: Vec<Vec3> = (0..n)
+            .map(|i| {
+                let y = 1.0 - 2.0 * (i as f32 + 0.5) / n as f32;
+                let r = (1.0 - y * y).sqrt();
+                let a = i as f32 * 2.399_963;
+                Vec3::new(r * a.cos(), y, r * a.sin())
+            })
+            .collect();
+        let hull = Shape::convex_hull(&points).unwrap();
+        let Shape::Hull { faces, .. } = &hull else {
+            unreachable!()
+        };
+        assert!(faces.len() > 64);
+        let settings = Settings {
+            frames: 1,
+            substeps: 1,
+            iterations: 1,
+            budget_bytes: 2 << 30,
+            ..Settings::default()
+        };
+        let bodies: Vec<Body> = std::iter::once(Body::new(hull, Vec3::ZERO, 1.0))
+            .chain((1..70_000).map(|_| ball()))
+            .collect();
+        assert!(estimate_bytes(&bodies, settings).is_ok());
+    }
 }

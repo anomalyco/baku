@@ -403,10 +403,7 @@ pub fn request_with_media_root(
                         args == json!({"mix":true}),
                         "unexpected mix window arguments"
                     );
-                    ensure!(
-                        (1..=24_000_000).contains(&t.samples()?),
-                        "empty or excessive master (max 24M samples)"
-                    );
+                    ensure!(t.samples()? >= 1, "empty master");
                     let pcm = p.meter_master(&t)?;
                     return Ok(
                         json!({"revision":t.revision,"sample_rate":48000,"samples":pcm.len()/2,"windows":windows.measure(&pcm,2)?}),

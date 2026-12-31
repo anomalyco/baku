@@ -304,7 +304,7 @@ pub fn keepalive() -> Value {
 }
 
 pub mod binary {
-    use ba_core::engine_abi::watch::{CHUNK, HEADER, PNG, TOTAL, playback};
+    use ba_core::engine_abi::watch::{CHUNK, HEADER, TOTAL, playback};
     use std::collections::BTreeMap;
     use std::io::{self, Read, Result, Write};
 
@@ -590,7 +590,7 @@ pub mod binary {
             let meshes = match self {
                 Self::Scene { delta } => delta.meshes as usize,
                 Self::Preview { mime } => {
-                    check(*mime < 2 && (1..=PNG).contains(&n))?;
+                    check(*mime < 2 && (1..=TOTAL).contains(&n))?;
                     0
                 }
                 Self::RenderFrame { file_format, .. } => {
@@ -844,9 +844,8 @@ pub mod binary {
                     camera,
                     ..
                 } => {
-                    (4..=2048).contains(width)
-                        && (4..=2048).contains(height)
-                        && width * height <= 1_000_000
+                    (4..=65_536).contains(width)
+                        && (4..=65_536).contains(height)
                         && camera
                             .as_ref()
                             .is_none_or(|c| !c.is_empty() && !c.contains('\0'))
@@ -988,7 +987,6 @@ pub mod binary {
                         && !dest_path.trim().is_empty()
                         && !dest_path.contains('\0')
                 }
-                Self::Lint { top, .. } => (0..=1000).contains(top),
                 _ => true,
             }
         }
@@ -2205,6 +2203,51 @@ pub mod binary {
             frame: int(&h["frame"])?,
             revision,
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn preview_accepts_large_frames() {
+            let call = Call::Preview {
+                session: "s".into(),
+                width: 3840,
+                height: 2160,
+                camera: None,
+            };
+            assert!(call.valid());
+            assert!(
+                Call::Preview {
+                    session: "s".into(),
+                    width: 65_536,
+                    height: 65_536,
+                    camera: None,
+                }
+                .valid()
+            );
+            assert!(
+                !Call::Preview {
+                    session: "s".into(),
+                    width: 3,
+                    height: 2160,
+                    camera: None,
+                }
+                .valid()
+            );
+        }
+
+        #[test]
+        fn lint_top_has_no_arbitrary_cap() {
+            let call = Call::Lint {
+                session: "s".into(),
+                include_static: false,
+                top: u32::MAX,
+                rig: false,
+            };
+            assert!(call.valid());
+        }
     }
 }
 
