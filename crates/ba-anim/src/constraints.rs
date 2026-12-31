@@ -44,6 +44,7 @@ const KIND_COPY_ROTATION: i32 = 8;
 const KIND_COPY_LOCATION: i32 = 9;
 const KIND_COPY_SCALE: i32 = 10;
 const KIND_DAMPED_TRACK: i32 = 21;
+const KIND_FOLLOW_PATH: i32 = 4;
 
 const KIND_STRETCH_TO: i32 = 15;
 const KIND_TRANSFORM: i32 = 19;
@@ -237,6 +238,9 @@ pub(crate) fn evaluate(c: &Constraint, owner: Mat4, target: Option<Mat4>) -> any
         KIND_LIMIT_ROTATION => limit_rotation(c, owner),
         KIND_LIMIT_SCALE => limit_scale(c, owner),
         KIND_CHILD_OF => child_of(c, owner, target, Mat4::IDENTITY),
+        // Blender disables a Follow Path with no curve (test_constraint sets
+        // CONSTRAINT_DISABLE), so it leaves the owner unchanged.
+        KIND_FOLLOW_PATH if target.is_none() => Ok(owner),
         KIND_STRETCH_TO => bail!("Stretch To constraint requires decoded constraint data"),
         KIND_TRANSFORM => bail!("Transformation constraint requires decoded constraint data"),
         other => bail!("unsupported constraint kind {other}"),
@@ -1810,6 +1814,16 @@ mod tests {
         assert_vec3(out.x_axis.truncate(), [0.0, -1.0, 0.0]);
         c.track_axis = 9;
         assert!(apply(&c, owner, Some(target)).is_err());
+    }
+
+    #[test]
+    fn follow_path_without_curve_leaves_owner() {
+        // Blender disables a targetless Follow Path; a targeted one is still unsupported.
+        let owner = Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0));
+        let mut c = base(KIND_FOLLOW_PATH);
+        c.influence = 1.0;
+        assert_mat4(apply(&c, owner, None).unwrap(), owner);
+        assert!(apply(&c, owner, Some(Mat4::IDENTITY)).is_err());
     }
 
     #[test]
