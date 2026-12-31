@@ -75,7 +75,7 @@ priv fn cph_rd_u64(data: [u8], at: u64) -> Result<(u64, u64), str> {
     .Ok((std.bytes.load_u64_le(data, at), at + 8u64))
 }
 
-priv fn cph_rd_str(data: [u8], at: u64, what: str) -> Result<(str, u64), str> {
+priv fn cph_rd_bytes(data: [u8], at: u64, what: str) -> Result<(Vec<u8>, u64), str> {
     if at + 4u64 > data.len() {
         return .Err("truncated ${what} field in control-plane payload")
     }
@@ -85,8 +85,18 @@ priv fn cph_rd_str(data: [u8], at: u64, what: str) -> Result<(str, u64), str> {
         return .Err("truncated ${what} field in control-plane payload")
     }
     let raw = data[start..start + len]
-    let text = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => { return .Err("${what} is not valid UTF-8") } }
-    .Ok((text.clone(), start + len))
+    let out = Vec.with_capacity<u8>(raw.len())
+    out.push_bytes(raw)
+    .Ok((out, start + len))
+}
+
+priv fn cph_rd_str(data: [u8], at: u64, what: str) -> Result<(str, u64), str> {
+    let (raw, next) = match cph_rd_bytes(data, at, what) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) }
+    }
+    let text = try { std.text.from_utf8_slice(raw.view_of())? } catch { std.Malformed { .. } => { return .Err("${what} is not valid UTF-8") } }
+    .Ok((text.clone(), next))
 }
 
 priv fn cph_bsl1_decode(data: [u8]) -> Result<Vec<str>, str> {
@@ -862,7 +872,10 @@ priv fn cph_park_previews(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys
         return cph_malformed("unknown CP_PARK_PREVIEWS subopcode")
     }
     match result {
-        .Ok(v) => cph_out_ok(std.bytes.of_str(ba_protocol.json_encode_sorted(v))),
+        .Ok(v) => {
+            let json = ba_protocol.json_encode_sorted(v)
+            cph_out_ok(cph_lp(json))
+        },
         .Err(e) => cph_domain_err(e)
     }
 }
@@ -957,18 +970,18 @@ priv fn cph_farm_publish(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.
             .Ok(v) => v,
             .Err(e) => { return cph_malformed(e) }
         }
-        let (pairs_raw, at) = match cph_rd_str(input, at, "files_bsl") {
+        let (pairs_raw, at) = match cph_rd_bytes(input, at, "files_bsl") {
             .Ok(v) => v,
             .Err(e) => { return cph_malformed(e) }
         }
-        let (retire_raw, at) = match cph_rd_str(input, at, "retire_bsl") {
+        let (retire_raw, at) = match cph_rd_bytes(input, at, "retire_bsl") {
             .Ok(v) => v,
             .Err(e) => { return cph_malformed(e) }
         }
         if at != input.len() {
             return cph_malformed("trailing bytes after CP_FARM_PUBLISH publish payload")
         }
-        let pair_items = match cph_bsl1_decode(std.bytes.of_str(pairs_raw)) {
+        let pair_items = match cph_bsl1_decode(pairs_raw.view_of()) {
             .Ok(v) => v,
             .Err(e) => { return cph_malformed(e) }
         }
@@ -981,7 +994,7 @@ priv fn cph_farm_publish(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.
             pairs.push((pair_items[i].clone(), pair_items[i + 1u64].clone()))
             i = i + 2u64
         }
-        let retire = match cph_bsl1_decode(std.bytes.of_str(retire_raw)) {
+        let retire = match cph_bsl1_decode(retire_raw.view_of()) {
             .Ok(v) => v,
             .Err(e) => { return cph_malformed(e) }
         }
@@ -1019,7 +1032,7 @@ priv fn cph_tasks_producer(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sy
         .Ok(v) => v,
         .Err(e) => { return cph_malformed(e) }
     }
-    let (paths_raw, at) = match cph_rd_str(input, at, "paths_bsl") {
+    let (paths_raw, at) = match cph_rd_bytes(input, at, "paths_bsl") {
         .Ok(v) => v,
         .Err(e) => { return cph_malformed(e) }
     }
@@ -1034,7 +1047,7 @@ priv fn cph_tasks_producer(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sy
         .Ok(v) => v,
         .Err(e) => { return cph_malformed(e) }
     }
-    let paths = match cph_bsl1_decode(std.bytes.of_str(paths_raw)) {
+    let paths = match cph_bsl1_decode(paths_raw.view_of()) {
         .Ok(v) => v,
         .Err(e) => { return cph_malformed(e) }
     }

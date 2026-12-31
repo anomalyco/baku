@@ -612,7 +612,6 @@ priv fn sess_ensure_slow(g: Globals, name: str) -> Result<CliSession, CliError>
         .Alive { .. } => true
         _ => false
     }
-    let old_pid = sess_liveness_pid(lv_before)
     if !starting {
         match ba_supervisor.logical_reserve_name(root.clone(), name.clone()) {
             .Ok(true) => return .Err(sess_generated_error(name)),
@@ -620,67 +619,18 @@ priv fn sess_ensure_slow(g: Globals, name: str) -> Result<CliSession, CliError>
             .Ok(false) => {}
         }
     }
-    let rec_before = ba_supervisor.SessionManager.read_record(mgr.clone(), name.clone())
-    let parked_before = ba_supervisor.parking_is_parked(root.clone(), name.clone())
-    let start_ms = ba_supervisor.sos_mono_ms()
-    let client_res = ba_supervisor.SessionManager.ensure_running(mut mgr, name.clone())
-    let client = match client_res {
-        .Ok(c) => c
+    let client_res = ba_supervisor.SessionManager.ensure_running_ex(mut mgr, name.clone())
+    let (client, recovery) = match client_res {
+        .Ok(pair) => (pair.0, pair.1),
         .Err(e) => {
-            if std.text.contains(e.clone(), "SESSION_CAPACITY:") {
-                return .Err(sess_logical_error(e))
+            if std.text.contains(e.message.clone(), "SESSION_CAPACITY:") {
+                return .Err(sess_logical_error(e.message.clone()))
             }
-            return .Err(sess_map_sup_msg(e))
+            return .Err(sess_map_sup_err(e))
         }
     }
     let lv_after = ba_supervisor.probe_lock(ba_supervisor.life_lock_path(root.clone(), name.clone()))
     let new_pid = sess_liveness_pid(lv_after)
-    let recovery: Option<std.json.Value> = .None
-    if !parked_before && rec_before is .Some(_) {
-        let replaced = if starting {
-            match (old_pid, new_pid) {
-                (.Some(a), .Some(b)) => a != b
-                _ => true
-            }
-        } else {
-            true
-        }
-        if replaced {
-            let old_pid_val: std.json.Value = match old_pid {
-                .Some(p) => .from_u64(p.to_u64())
-                .None => .Null
-            }
-            let new_pid_val: std.json.Value = match new_pid {
-                .Some(p) => .from_u64(p.to_u64())
-                .None => .Null
-            }
-            let original_error = if starting {
-                "previous daemon was alive but unresponsive".clone()
-            } else {
-                "previous daemon was not running (stale registry/socket)".clone()
-            }
-            let restored: Option<str> = .None
-            let restore_err: Option<str> = .None
-            if rec_before is .Some(rec) {
-                if rec.last_snapshot_path is .Some(sp) {
-                    if sess_path_exists_file(sp.clone()) {
-                        restored = .Some(sp)
-                    }
-                }
-            }
-            let o = std.json.object()
-            o.push("session_id", .Str { value: name.clone() })
-            o.push("old_pid", old_pid_val)
-            o.push("new_pid", new_pid_val)
-            o.push("cause", .Str { value: "stale_state" })
-            let elapsed_ms = (ba_supervisor.sos_mono_ms() - start_ms).to_f64()
-            o.push("recovery_ms", .from_f64(ba_protocol.round_ms(elapsed_ms)))
-            o.push("original_error", sess_opt_str_val(.Some(original_error)))
-            o.push("restored_snapshot", sess_opt_str_val(restored))
-            o.push("restore_error", sess_opt_str_val(restore_err))
-            recovery = .Some(o.finish())
-        }
-    }
     let socket = client.socket_path.clone()
     let token = client.token.clone()
     if starting && token.len() > 0u64 {

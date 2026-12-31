@@ -24,6 +24,7 @@ pub const LANE_WAIT: u8 = 2u8
 pub struct McpConfig {
     pub compact: bool
     pub output_schema: bool
+    pub registry_full: ToolIndex
     pub edit_project: Option<str>
     pub tasks_on: bool
     pub tasks_root: str
@@ -865,7 +866,7 @@ priv fn mp_take_job(shared: view std.sync.Shared<std.sync.Mutex<PoolState>>, lan
 
 priv fn mp_build_worker_server(cfg: view std.sync.Shared<std.sync.Mutex<McpConfig>>, cancel: Cancellation, qwait_ms: f64) -> McpServer {
     std.sync.Shared.with_mutex(cfg, { c => McpServer {
-        registry_full: c.tools_addressed.clone(),
+        registry_full: c.registry_full.clone(),
         tools: c.tools_addressed.clone(),
         era: ERA_MODERN,
         protocol_version: STATELESS_VERSION.clone(),

@@ -184,6 +184,7 @@ pub fn mcp_serve_stdio(opts: McpOptions) -> i32 needs { ba_supervisor.SupOs, std
     let config = McpConfig {
         compact: server.compact,
         output_schema: server.output_schema,
+        registry_full: server.registry_full.clone(),
         edit_project: server.edit_project.clone(),
         tasks_on: tasks_on,
         tasks_root: tasks_root.clone(),
@@ -425,6 +426,9 @@ pub fn mcp_run_cli(args: Vec<str>, runtime_dir: str, session: Option<str>, socke
     }
     if msp_has_flag(args.clone(), "--strict") {
         opts.strict = true
+    }
+    if msp_has_flag(args.clone(), "--no-output-schema") {
+        opts.output_schema = false
     }
     mcp_serve_stdio(opts)
 }

@@ -397,7 +397,11 @@ priv fn fld_solve_parse(args: Vec<str>) -> Result<FldSolveOpts, CliError> needs 
             i = taken.1
         } else if token == "--recipe" || std.text.starts_with(token, "--recipe=") {
             let taken = fld_take_value(args.clone(), i, "--recipe")?
-            recipe = .Some(fld_parse_json(taken.0, "--recipe expects liquid JSON")?)
+            let parsed_recipe = fld_parse_json(taken.0, "--recipe expects liquid JSON")?
+            if !parsed_recipe.is_object() {
+                return .Err(fld_perr("--recipe expects liquid JSON: recipe must be an object (invalid type: ${fld_json_desc(parsed_recipe)})"))
+            }
+            recipe = .Some(parsed_recipe)
             i = taken.1
         } else if token == "--thin-film" {
             thin_film = true

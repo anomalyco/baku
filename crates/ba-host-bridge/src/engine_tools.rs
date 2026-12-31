@@ -3037,10 +3037,7 @@ mod fluid_ops {
                 Some(scale)
             }
         };
-        let recipe = match p.get("recipe") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(v.clone()),
-        };
+        let recipe = p.get("recipe").cloned();
         let thin_film = p.get("thin_film").and_then(Value::as_bool).unwrap_or(false);
         let shallow_water = p
             .get("shallow_water")

@@ -98,6 +98,7 @@ pub struct McpOptions {
     pub edit_enabled: bool
     pub strict: bool
     pub tasks_override: Option<bool>
+    pub output_schema: bool
 }
 
 pub fn McpOptions.default() -> McpOptions {
@@ -113,6 +114,7 @@ pub fn McpOptions.default() -> McpOptions {
         edit_enabled: false,
         strict: false,
         tasks_override: .None,
+        output_schema: true,
     }
 }
 
@@ -159,7 +161,7 @@ pub fn mss_new_server(move legacy_client: SessionClient, opts: McpOptions, routi
         protocol_version: DEFAULT_PROTOCOL_VERSION.clone(),
         instructions: instr,
         guide_md: guide_md.clone(),
-        output_schema: true,
+        output_schema: opts.output_schema,
         compact: opts.compact,
         edit_project: edit_opt,
         tasks_on: tasks_on,
@@ -766,7 +768,7 @@ priv fn mss_call_tool(mut s: McpServer, params: std.json.Value, progress: std.js
         spec_holder = .Some(spec0)
         arguments = pv2
     } else {
-        let entry_opt = s.tools.resolve(name.clone())
+        let entry_opt = s.registry_full.resolve(name.clone())
         if entry_opt is .None {
             let unknown = mss_unknown_command(s, name.clone())
             return .Err(ProtocolError.invalid_params("Unknown tool: ${name}")

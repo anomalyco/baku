@@ -1659,6 +1659,7 @@ priv fn rc_exec_run_local(g: Globals, opts: RunOpts, t_all_ns: u64) -> Result<st
     }
     let source = ""
     let display_name = ""
+    let script_name = "<inline>".clone()
     let modules = Vec.new<LocalModule>()
     let fallback = FallbackSource.Code { code: "".clone() }
     if opts.script.is_empty() {
@@ -1695,6 +1696,7 @@ priv fn rc_exec_run_local(g: Globals, opts: RunOpts, t_all_ns: u64) -> Result<st
         }
         source = text
         display_name = entry.clone()
+        script_name = raw_path.clone()
         fallback = FallbackSource.Path { path: raw_path.clone() }
         let mods_res: Result<Vec<LocalModule>, CompileFailure> = try collect_local_modules(entry.clone(), is_dir)
         match mods_res {
@@ -1722,7 +1724,7 @@ priv fn rc_exec_run_local(g: Globals, opts: RunOpts, t_all_ns: u64) -> Result<st
         g.clone(),
         cwd,
         opts.clone(),
-        opts.script.clone(),
+        script_name,
         hc.compiled.clone(),
         hc.is_direct,
         fb_opt,

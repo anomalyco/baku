@@ -2061,6 +2061,10 @@ priv fn sess_ensure_running_ex(mut m: SessionManager, session_id: str) -> Result
     }
 }
 
+pub fn SessionManager.ensure_running_ex(mut m: SessionManager, session_id: str) -> Result<(SessionClient, Option<std.json.Value>), SupError> needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    sess_ensure_running_ex(mut m, session_id)
+}
+
 pub fn SessionManager.ensure_running(mut m: SessionManager, session_id: str) -> Result<SessionClient, str> needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     match sess_ensure_running_ex(mut m, session_id) {
         .Ok(pair) => .Ok(pair.0)

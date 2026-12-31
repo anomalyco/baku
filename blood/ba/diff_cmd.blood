@@ -439,7 +439,7 @@ priv fn df_read_owner_is_daemon(path: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn df_maybe_forward(g: Globals, cmd: str, params: std.json.Value) -> Option<Result<std.json.Value, CliError>>
-    needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Host, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge, ba_supervisor.SupOs } {
     let after_none = match ba_protocol.json_obj_get(params.clone(), "after") {
         .None => true
         .Some(v) => v.is_null()
@@ -482,15 +482,50 @@ priv fn df_maybe_forward(g: Globals, cmd: str, params: std.json.Value) -> Option
             }
         }
     }
-    match cli_send_session_rpc(g, cmd.clone(), forwarded) {
-        .Ok(v) => .Some(.Ok(v))
-        .Err(e) => {
-            let code = e.code.clone()
-            if code == "CONNECTION_ERROR" || code == "NOT_FOUND" {
-                return .None
+    let resolved = match sess_resolve_for_call(g.clone(), .Disabled) {
+        .Ok(r) => r,
+        .Err(_) => return .None
+    }
+    let req = ba_protocol.Request {
+        id: .Some("cli-diff".clone()),
+        cmd: cmd.clone(),
+        params: forwarded,
+        token: resolved.token.clone(),
+        protocol: ba_protocol.PROTOCOL_VERSION,
+        extensions: .None,
+    }
+    match ba_supervisor.rpc_call(resolved.socket_path.clone(), req, ba_protocol.SILENCE_LIMIT_MS) {
+        .Ok { resp } => {
+            match resp.error {
+                .Some(err) => {
+                    let ce = cli_err(err.code.clone(), err.message.clone())
+                    if err.fix_hint is .Some(h) {
+                        if !h.is_empty() { ce.fix_hint = h.clone() }
+                    }
+                    if err.details is .Some(d) {
+                        ce.details = .Some(d.clone())
+                    }
+                    .Some(.Err(ce))
+                }
+                .None => {
+                    let val = match resp.result {
+                        .Some(v) => v,
+                        .None => std.json.Value.Null
+                    }
+                    .Some(.Ok(val))
+                }
             }
-            .Some(.Err(e))
         }
+        .Unsent { .. } => .None,
+        .NoReply { msg } => .Some(.Err(cli_err_connection(msg))),
+        .Silent { msg } => {
+            let err = cli_err_connection(msg)
+            let o = std.json.object()
+            o.push("silent_ms", .from_u64(ba_protocol.SILENCE_LIMIT_MS))
+            err.details = .Some(o.finish())
+            .Some(.Err(err))
+        }
+        .Err { msg } => .Some(.Err(cli_err_connection(msg))),
     }
 }
 
@@ -515,7 +550,7 @@ priv fn df_local(g: Globals, params: std.json.Value) -> i32
 
 /// Execute `ba spatial.visual_diff` / `ba diff.visual` and return exit status.
 pub fn exec_diff(g: Globals, cmd: str, args: Vec<str>) -> i32
-    needs { std.sys.Host, std.sys.Stdio, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Host, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge, ba_supervisor.SupOs } {
     let k: u64 = 0
     while k < args.len() {
         if args[k] == "-h" || args[k] == "--help" {

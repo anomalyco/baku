@@ -479,7 +479,8 @@ priv fn img_exec_resize(g: Globals, args: Vec<str>) -> Result<(), str> needs { s
     if height is .Some(n) {
         p.push("height", std.json.Value.from_u64(n.to_u64()))
     }
-    let _ = img_op(3u8, p.finish())?
+    let row = img_op(3u8, p.finish())?
+    img_print_row(row, g.pretty)
     .Ok(())
 }
 
