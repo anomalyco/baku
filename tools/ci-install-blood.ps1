@@ -121,9 +121,12 @@ try {
     New-Item -ItemType Directory -Force -Path $dest | Out-Null
     Expand-Archive -LiteralPath $zipPath -DestinationPath $dest -Force
 
-    $bloodBin = [IO.Path]::Combine($dest, 'blood.exe')
+    $bloodBin = [IO.Path]::Combine($dest, 'bin', 'blood.exe')
     if (-not (Test-Path -LiteralPath $bloodBin -PathType Leaf)) {
-        Stop-Install "extracted archive did not contain $bloodBin"
+        $bloodBin = [IO.Path]::Combine($dest, 'blood.exe')
+    }
+    if (-not (Test-Path -LiteralPath $bloodBin -PathType Leaf)) {
+        Stop-Install "extracted archive did not contain binlood.exe or blood.exe under $dest"
     }
 
     $gotVersion = (& $bloodBin --version | Out-String).Trim()
