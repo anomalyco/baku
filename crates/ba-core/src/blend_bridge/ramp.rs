@@ -26,7 +26,7 @@ struct Stop {
     color: [f32; 4],
 }
 
-fn rgb_to_hsv(rgb: [f32; 3]) -> [f32; 3] {
+pub(crate) fn rgb_to_hsv(rgb: [f32; 3]) -> [f32; 3] {
     let (mut r, mut g, mut b) = (rgb[0], rgb[1], rgb[2]);
     let mut k = 0.0f32;
     if g < b {
@@ -56,15 +56,15 @@ fn hue_channels(h: f32) -> [f32; 3] {
     ]
     .map(|c| c.clamp(0., 1.))
 }
-fn hsv_to_rgb([h, s, v]: [f32; 3]) -> [f32; 3] {
+pub(crate) fn hsv_to_rgb([h, s, v]: [f32; 3]) -> [f32; 3] {
     hue_channels(h).map(|c| ((c - 1.) * s + 1.) * v)
 }
-fn hsl_to_rgb([h, s, l]: [f32; 3]) -> [f32; 3] {
+pub(crate) fn hsl_to_rgb([h, s, l]: [f32; 3]) -> [f32; 3] {
     let chroma = (1. - (2. * l - 1.).abs()) * s;
     hue_channels(h).map(|c| (c - 0.5) * chroma + l)
 }
 
-fn rgb_to_hsl(rgb: [f32; 3]) -> [f32; 3] {
+pub(crate) fn rgb_to_hsl(rgb: [f32; 3]) -> [f32; 3] {
     let [r, g, b] = rgb;
     let cmax = r.max(g).max(b);
     let cmin = r.min(g).min(b);

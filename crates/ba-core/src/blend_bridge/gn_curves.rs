@@ -1195,6 +1195,39 @@ pub(super) fn curve_circle(
     }
 }
 
+/// `GeometryNodeCurveStar`: a cyclic poly spline alternating between an outer
+/// and an inner circle (Blender `node_geo_curve_primitive_star.cc`). Outer
+/// points have even indices; `outer` names an optional bool point attribute
+/// that marks them, for the node's "Outer Points" output.
+pub(super) fn curve_star(
+    points: i32,
+    inner_radius: f32,
+    outer_radius: f32,
+    twist: f32,
+    outer: Option<&str>,
+) -> CurvesGeo {
+    let points = points.max(3) as usize;
+    let (inner_radius, outer_radius) = (inner_radius.max(0.0), outer_radius.max(0.0));
+    let theta_step = TAU / points as f32;
+    let mut positions = Vec::with_capacity(points * 2);
+    for i in 0..points {
+        let a = theta_step * i as f32;
+        positions.push([outer_radius * a.cos(), outer_radius * a.sin(), 0.0]);
+        let b = a + theta_step * 0.5 + twist;
+        positions.push([inner_radius * b.cos(), inner_radius * b.sin(), 0.0]);
+    }
+    let mut curves = single_poly(positions, true);
+    if let Some(name) = outer {
+        curves.attrs.push(Attr {
+            name: name.to_string(),
+            domain: Domain::Point,
+            data: Data::Bool((0..points * 2).map(|i| i % 2 == 0).collect()),
+            storage: Storage::Array,
+        });
+    }
+    curves
+}
+
 /// `GeometryNodeCurvePrimitiveBezierSegment`. `mode`: 0 = POSITION, 1 = OFFSET.
 pub(super) fn curve_bezier_segment(
     mode: i64,

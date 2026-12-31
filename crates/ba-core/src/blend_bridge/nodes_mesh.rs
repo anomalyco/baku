@@ -22,7 +22,8 @@ use super::gn_textures::{self, FloatCurve, VoronoiParams};
 use super::gn_volume::{self, FloatGrid, VolumeGeo};
 use super::gn_zones::{SceneTiming, SimItem, SimulationCache, zone_interior_nodes};
 use crate::blend_bridge::ramp::PreparedRamp;
-use glam::{EulerRot, Mat4, Quat, Vec3};
+use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
+use crate::blend_bridge::ramp;
 use rayon::prelude::*;
 use std::{
     cell::RefCell,
@@ -207,6 +208,27 @@ pub(super) enum Field {
         clamp: bool,
     },
     RotateVector(Quat, Rc<Field>),
+    /// Combine Color: `mode` 0 RGB, 1 HSV, 2 HSL; args are the three
+    /// channels and alpha.
+    CombineColor {
+        mode: i64,
+        args: [Rc<Field>; 4],
+    },
+    /// One channel (0..4) of Separate Color in `mode` 0 RGB, 1 HSV, 2 HSL.
+    SeparateColor {
+        mode: i64,
+        channel: usize,
+        color: Rc<Field>,
+    },
+    /// Align Euler to Vector: `axis` 0..3 is the local axis to align,
+    /// `pivot` 0 is AUTO and 1..4 a fixed local pivot axis.
+    AlignEuler {
+        axis: usize,
+        pivot: usize,
+        rotation: Rc<Field>,
+        factor: Rc<Field>,
+        vector: Rc<Field>,
+    },
     MixVector {
         factor: Rc<Field>,
         a: Rc<Field>,
@@ -460,6 +482,9 @@ impl Field {
             Field::Attribute(_, kind) | Field::Convert(kind, _) => *kind,
             Field::SampleIndex { values, .. } => values.kind(),
             Field::RotateVector(_, _) | Field::MixVector { .. } => Kind::Vector,
+            Field::AlignEuler { .. } => Kind::Vector,
+            Field::CombineColor { .. } => Kind::Color,
+            Field::SeparateColor { .. } => Kind::Float,
             Field::SampleNearest { .. } => Kind::Int,
             Field::SampleNearestSurface { value, .. } => value.kind(),
             Field::Proximity { distance, .. } => {
@@ -565,6 +590,14 @@ impl Field {
             Field::MapRange { args, .. } => args.iter().collect(),
             Field::SampleIndex { index, .. } => vec![index],
             Field::RotateVector(_, v) => vec![v],
+            Field::CombineColor { args, .. } => args.iter().collect(),
+            Field::SeparateColor { color, .. } => vec![color],
+            Field::AlignEuler {
+                rotation,
+                factor,
+                vector,
+                ..
+            } => vec![rotation, factor, vector],
             Field::MixVector { factor, a, b } => vec![factor, a, b],
             Field::Proximity { position, .. } => vec![position],
             Field::SampleNearest { position, .. } => vec![position],
@@ -1395,6 +1428,67 @@ impl<'g> FieldEval<'g> {
                 let values = vectors(&values)?;
                 let q = rotation;
                 Data::Vector(values.iter().map(|v| rotate_vector(*q, *v)).collect())
+            }
+            Field::CombineColor { mode, args } => {
+                let c0 = self.eval(&args[0])?;
+                let c1 = self.eval(&args[1])?;
+                let c2 = self.eval(&args[2])?;
+                let al = self.eval(&args[3])?;
+                let (c0, c1, c2, al) = (floats(&c0)?, floats(&c1)?, floats(&c2)?, floats(&al)?);
+                Data::Color(
+                    (0..count)
+                        .map(|i| {
+                            let v = [c0[i], c1[i], c2[i]];
+                            let [r, g, b] = match mode {
+                                1 => ramp::hsv_to_rgb(v),
+                                2 => ramp::hsl_to_rgb(v),
+                                _ => v,
+                            };
+                            [r, g, b, al[i]]
+                        })
+                        .collect(),
+                )
+            }
+            Field::SeparateColor {
+                mode,
+                channel,
+                color,
+            } => {
+                let c = self.eval(color)?;
+                let c = colors(&c)?;
+                Data::Float(
+                    c.iter()
+                        .map(|c| {
+                            if *channel == 3 {
+                                return c[3];
+                            }
+                            let v = [c[0], c[1], c[2]];
+                            let v = match mode {
+                                1 => ramp::rgb_to_hsv(v),
+                                2 => ramp::rgb_to_hsl(v),
+                                _ => v,
+                            };
+                            v[*channel]
+                        })
+                        .collect(),
+                )
+            }
+            Field::AlignEuler {
+                axis,
+                pivot,
+                rotation,
+                factor,
+                vector,
+            } => {
+                let r = self.eval(rotation)?;
+                let f = self.eval(factor)?;
+                let v = self.eval(vector)?;
+                let (r, f, v) = (vectors(&r)?, floats(&f)?, vectors(&v)?);
+                Data::Vector(
+                    (0..count)
+                        .map(|i| align_euler_to_vector(r[i], f[i], v[i], *axis, *pivot))
+                        .collect(),
+                )
             }
             Field::MixVector { factor, a, b } => {
                 let factor = self.eval(factor)?;
@@ -2959,6 +3053,95 @@ fn is_geometry(socket: &Socket) -> bool {
     socket.type_code == 10 || socket.idname == "NodeSocketGeometry"
 }
 
+/// Blender `eul_to_mat3` (XYZ order), as columns.
+fn eul_to_mat3(e: [f32; 3]) -> Mat3 {
+    let (ci, cj, ch) = (f64::from(e[0]).cos(), f64::from(e[1]).cos(), f64::from(e[2]).cos());
+    let (si, sj, sh) = (f64::from(e[0]).sin(), f64::from(e[1]).sin(), f64::from(e[2]).sin());
+    let (cc, cs, sc, ss) = (ci * ch, ci * sh, si * ch, si * sh);
+    Mat3::from_cols_array_2d(&[
+        [(cj * ch) as f32, (cj * sh) as f32, (-sj) as f32],
+        [(sj * sc - cs) as f32, (sj * ss + cc) as f32, (cj * si) as f32],
+        [(sj * cc + ss) as f32, (sj * cs - sc) as f32, (cj * ci) as f32],
+    ])
+}
+
+/// Blender `mat3_to_eul` (XYZ order): normalise, then keep the smaller of the
+/// two Euler solutions.
+fn mat3_to_eul(m: Mat3) -> [f32; 3] {
+    let m = Mat3::from_cols(
+        m.x_axis.normalize_or_zero(),
+        m.y_axis.normalize_or_zero(),
+        m.z_axis.normalize_or_zero(),
+    )
+    .to_cols_array_2d();
+    let cy = m[0][0].hypot(m[0][1]);
+    let (e1, e2) = if cy > 16.0 * f32::EPSILON {
+        (
+            [m[1][2].atan2(m[2][2]), (-m[0][2]).atan2(cy), m[0][1].atan2(m[0][0])],
+            [(-m[1][2]).atan2(-m[2][2]), (-m[0][2]).atan2(-cy), (-m[0][1]).atan2(-m[0][0])],
+        )
+    } else {
+        let e = [(-m[2][1]).atan2(m[1][1]), (-m[0][2]).atan2(cy), 0.0];
+        (e, e)
+    };
+    let sum = |e: [f32; 3]| e[0].abs() + e[1].abs() + e[2].abs();
+    if sum(e1) > sum(e2) { e2 } else { e1 }
+}
+
+/// Blender `angle_normalized_v3v3`.
+fn angle_normalized(a: Vec3, b: Vec3) -> f32 {
+    let asin = |x: f32| x.clamp(-1.0, 1.0).asin();
+    if a.dot(b) >= 0.0 {
+        2.0 * asin((a - b).length() / 2.0)
+    } else {
+        std::f32::consts::PI - 2.0 * asin((a + b).length() / 2.0)
+    }
+}
+
+/// `FunctionNodeAlignEulerToVector` for one element (Blender
+/// `node_fn_align_euler_to_vector.cc`).
+fn align_euler_to_vector(rotation: [f32; 3], factor: f32, vector: [f32; 3], axis: usize, pivot: usize) -> [f32; 3] {
+    let vector = Vec3::from_array(vector);
+    if vector == Vec3::ZERO {
+        return rotation;
+    }
+    let mut main = Vec3::ZERO;
+    main[axis] = 1.0;
+    let old = eul_to_mat3(rotation);
+    let old_axis = old * main;
+    let (rotation_axis, angle) = if pivot == 0 {
+        let new_axis = vector.normalize();
+        let mut ra = old_axis.as_dvec3().cross(new_axis.as_dvec3()).as_vec3();
+        if ra == Vec3::ZERO {
+            ra = old_axis.as_dvec3().cross(glam::DVec3::X).as_vec3();
+            if ra == Vec3::ZERO {
+                ra = old_axis.as_dvec3().cross(glam::DVec3::Y).as_vec3();
+            }
+        }
+        (ra, factor * angle_normalized(old_axis, new_axis))
+    } else {
+        let mut local_pivot = Vec3::ZERO;
+        local_pivot[pivot - 1] = 1.0;
+        if local_pivot == main {
+            return rotation;
+        }
+        let pivot_axis = old * local_pivot;
+        // Blender `angle_signed_on_axis_v3v3_v3(vector, old_axis, pivot_axis)`.
+        let p1 = vector - pivot_axis * vector.dot(pivot_axis);
+        let p2 = old_axis - pivot_axis * old_axis.dot(pivot_axis);
+        let mut full = angle_normalized(p1.normalize_or_zero(), p2.normalize_or_zero());
+        if p2.cross(p1).dot(pivot_axis) < 0.0 {
+            full = std::f32::consts::TAU - full;
+        }
+        if full > std::f32::consts::PI {
+            full -= std::f32::consts::TAU;
+        }
+        (pivot_axis, factor * full)
+    };
+    let turn = Mat3::from_axis_angle(rotation_axis.normalize_or(Vec3::Z), angle);
+    mat3_to_eul(turn * old)
+}
+
 fn named(socket: &Socket, name: &str) -> bool {
     socket.identifier == name || socket.name == name
 }
@@ -3019,6 +3202,9 @@ const SUPPORTED: &[&str] = &[
     "GeometryNodeSampleNearest",
     "GeometryNodeSampleNearestSurface",
     "FunctionNodeRotateVector",
+    "FunctionNodeCombineColor",
+    "FunctionNodeSeparateColor",
+    "FunctionNodeAlignEulerToVector",
     "ShaderNodeMix",
     "FunctionNodeRandomValue",
     "ShaderNodeTexNoise",
@@ -3056,6 +3242,7 @@ const SUPPORTED: &[&str] = &[
     "GeometryNodePointsToCurves",
     "GeometryNodeCurvePrimitiveLine",
     "GeometryNodeCurvePrimitiveCircle",
+    "GeometryNodeCurveStar",
     "GeometryNodeCurvePrimitiveBezierSegment",
     "GeometryNodeCurveQuadraticBezier",
     "GeometryNodeSplineParameter",
@@ -3937,6 +4124,41 @@ impl<'f, 'a> Interp<'f, 'a> {
                     second,
                 ))
             }
+            "FunctionNodeCombineColor" => {
+                let mode = self.storage_int(node, "NodeCombSepColor", "mode").unwrap_or(0);
+                let r = convert(self.field(frame, index, &["Red"])?, Kind::Float);
+                let g = convert(self.field(frame, index, &["Green"])?, Kind::Float);
+                let b = convert(self.field(frame, index, &["Blue"])?, Kind::Float);
+                let a = convert(self.field(frame, index, &["Alpha"])?, Kind::Float);
+                field(Field::CombineColor {
+                    mode,
+                    args: [r, g, b, a],
+                })
+            }
+            "FunctionNodeSeparateColor" => {
+                let mode = self.storage_int(node, "NodeCombSepColor", "mode").unwrap_or(0);
+                let channel = ["Red", "Green", "Blue", "Alpha"]
+                    .iter()
+                    .position(|c| named(out, c))
+                    .context("unsupported separate color output")?;
+                let color = convert(self.field(frame, index, &["Color"])?, Kind::Color);
+                field(Field::SeparateColor {
+                    mode,
+                    channel,
+                    color,
+                })
+            }
+            "FunctionNodeAlignEulerToVector" => {
+                let axis = usize::from(node.custom1.clamp(0, 2) as u8);
+                let pivot = usize::from(node.custom2.clamp(0, 3) as u8);
+                field(Field::AlignEuler {
+                    axis,
+                    pivot,
+                    rotation: convert(self.field(frame, index, &["Rotation"])?, Kind::Vector),
+                    factor: convert(self.field(frame, index, &["Factor"])?, Kind::Float),
+                    vector: convert(self.field(frame, index, &["Vector"])?, Kind::Vector),
+                })
+            }
             "FunctionNodeRotateVector" => {
                 let rotation_socket = find_input(node, &["Rotation"])?;
                 let rotation = match self.input(frame, index, rotation_socket)? {
@@ -4389,6 +4611,12 @@ impl<'f, 'a> Interp<'f, 'a> {
                 let Some(geo) = self.geo(frame, index, &["Geometry"])? else {
                     return Ok(Value::Geo(None));
                 };
+                // Only the mesh path is ported. A curves component used to
+                // reach `copy_selection` with the curve point count and panic.
+                ensure!(
+                    geo.curves.is_none(),
+                    "unsupported delete or separate geometry on curves"
+                );
                 let selection = self.field(frame, index, &["Selection"])?;
                 // `mesh_copy_selection` leaves the mesh alone on an empty
                 // domain or a constant true selection and removes it on a
@@ -7258,6 +7486,23 @@ impl<'f, 'a> Interp<'f, 'a> {
                 } else {
                     done(gn_mesh_ops::geo_from_curves(c))
                 }
+            }
+            "GeometryNodeCurveStar" => {
+                if named(out, "Outer Points") {
+                    return field(Field::Attribute(anonymous("Outer Points"), Kind::Bool));
+                }
+                let points = self.const_i32(frame, index, &["Points"])?;
+                let inner = self.const_f32(frame, index, &["Inner Radius"])?;
+                let outer = self.const_f32(frame, index, &["Outer Radius"])?;
+                let twist = self.const_f32(frame, index, &["Twist"])?;
+                let name = anonymous("Outer Points");
+                done(gn_mesh_ops::geo_from_curves(gn_curves::curve_star(
+                    points,
+                    inner,
+                    outer,
+                    twist,
+                    Some(&name),
+                )))
             }
             "GeometryNodeCurvePrimitiveBezierSegment" => {
                 let mode =
