@@ -2788,19 +2788,23 @@ fn direct_engine_fluid_lifecycle_materializes_persists_caches_and_rolls_back() {
         fluid_mesh_stats(&engine, "Fluid.0.Liquid").expect("Fluid.0.Liquid missing");
     assert!(liquid_vertices > 0 && liquid_faces > 0);
     let liquid_nodes = fluid_material_node_types(&engine, "Fluid.0.Liquid");
-    assert!(
+    let count_node = |name: &str| {
         liquid_nodes
             .iter()
-            .filter(|node| node.as_str() == "ShaderNodeBsdfPrincipled")
+            .filter(|node| node.as_str() == name)
             .count()
-            >= 2,
-        "expected PR #487 dual-BSDF blood graph, got {liquid_nodes:?}"
+    };
+    assert_eq!(
+        count_node("ShaderNodeBsdfPrincipled"),
+        1,
+        "expected single consolidated blood BSDF, got {liquid_nodes:?}"
     );
-    assert!(liquid_nodes.iter().any(|node| node == "ShaderNodeMixShader"));
+    assert_eq!(count_node("ShaderNodeMixShader"), 0);
+    assert_eq!(count_node("ShaderNodeVolumePrincipled"), 1);
+    assert_eq!(count_node("ShaderNodeVolumeAbsorption"), 0);
+    assert_eq!(count_node("ShaderNodeVolumeScatter"), 0);
+    assert_eq!(count_node("ShaderNodeAddShader"), 0);
     assert!(liquid_nodes.iter().any(|node| node == "ShaderNodeValToRGB"));
-    assert!(liquid_nodes.iter().any(|node| node == "ShaderNodeVolumeAbsorption"));
-    assert!(liquid_nodes.iter().any(|node| node == "ShaderNodeVolumeScatter"));
-    assert!(liquid_nodes.iter().any(|node| node == "ShaderNodeAddShader"));
 
     let mut saw_wetting = false;
     if let Some((vertices, faces)) = fluid_mesh_stats(&engine, "Fluid.0.Spray") {
@@ -2845,14 +2849,48 @@ fn direct_engine_fluid_lifecycle_materializes_persists_caches_and_rolls_back() {
         fluid_mesh_stats(&engine, "Fluid.0.Liquid").expect("warm Fluid.0.Liquid missing");
     assert!(vertices > 0 && faces > 0);
     let warm_nodes = fluid_material_node_types(&engine, "Fluid.0.Liquid");
-    assert!(
+    assert_eq!(
         warm_nodes
             .iter()
             .filter(|node| node.as_str() == "ShaderNodeBsdfPrincipled")
-            .count()
-            >= 2
+            .count(),
+        1
     );
-    assert!(warm_nodes.iter().any(|node| node == "ShaderNodeMixShader"));
+    assert_eq!(
+        warm_nodes
+            .iter()
+            .filter(|node| node.as_str() == "ShaderNodeMixShader")
+            .count(),
+        0
+    );
+    assert_eq!(
+        warm_nodes
+            .iter()
+            .filter(|node| node.as_str() == "ShaderNodeVolumePrincipled")
+            .count(),
+        1
+    );
+    assert_eq!(
+        warm_nodes
+            .iter()
+            .filter(|node| node.as_str() == "ShaderNodeVolumeAbsorption")
+            .count(),
+        0
+    );
+    assert_eq!(
+        warm_nodes
+            .iter()
+            .filter(|node| node.as_str() == "ShaderNodeVolumeScatter")
+            .count(),
+        0
+    );
+    assert_eq!(
+        warm_nodes
+            .iter()
+            .filter(|node| node.as_str() == "ShaderNodeAddShader")
+            .count(),
+        0
+    );
 
     // Turn 3: backward seek to frame 2 must hit the solved cache with zero sim steps.
     engine_materialize_overlay(&mut engine, &mut overlay, 2).unwrap();
@@ -3252,7 +3290,7 @@ fn host_api_v3_layout_and_size() {
     assert_eq!(api.struct_size as usize, std::mem::size_of::<BaHostApi>());
     assert_eq!(
         std::mem::size_of::<BaHostApi>(),
-        8 + 346 * std::mem::size_of::<usize>()
+        8 + 347 * std::mem::size_of::<usize>()
     );
 }
 

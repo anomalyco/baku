@@ -169,37 +169,94 @@ fn reachable(graph: &MaterialGraph) -> BTreeMap<u32, u64> {
     copies
 }
 
+/// Separate surface and volume closure totals of one material graph.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClosureCounts {
+    /// Surface closures (BSDFs, BSSRDFs, surface emission, transparent/translucent).
+    pub surface: u32,
+    /// Volume closures (absorption, scatter, Principled Volume, coefficients, carried media).
+    pub volume: u32,
+    /// Conservative Cycles 5.3 sum of every closure in the graph.
+    pub total: u32,
+    /// Cycles main separate-volume count: `max(surface, min(volume, MAX_CLOSURE))`.
+    pub cycles_main: u32,
+}
+
+/// Closure counts for `graph`, splitting surface and volume closures.
+pub fn closure_counts(s: &Snapshot, graph: &MaterialGraph) -> ClosureCounts {
+    let mut surface = 0u32;
+    let mut volume = 0u32;
+    for id in reachable(graph).keys() {
+        if let Some(node) = graph.nodes.get(id) {
+            let (count, is_volume) = closure_weight(s, graph, *id, node);
+            if is_volume {
+                volume = volume.saturating_add(count);
+            } else {
+                surface = surface.saturating_add(count);
+            }
+        }
+    }
+    ClosureCounts {
+        surface,
+        volume,
+        total: surface.saturating_add(volume),
+        cycles_main: surface.max(volume.min(MAX_CLOSURE)),
+    }
+}
+
+/// Total conservative closure count of `graph` (Cycles 5.3 sum).
+pub fn graph_closure_count(s: &Snapshot, graph: &MaterialGraph) -> u32 {
+    closure_counts(s, graph).total
+}
+
 /// The count `ShaderGraph::get_num_closures` makes in Cycles.
 fn closures(s: &Snapshot, graph: &MaterialGraph) -> u32 {
     reachable(graph)
         .keys()
         .filter_map(|id| Some((id, graph.nodes.get(id)?)))
-        .map(|(&id, node)| match node.ty {
-            "mix_closure" | "add_closure" => 0,
-            "principled_bsdf" => 12,
-            "absorption_volume" | "scatter_volume" | "principled_volume"
-            | "volume_coefficients" => 32,
-            "subsurface_scattering" => 3,
-            "glass_bsdf" | "metallic_bsdf" | "principled_hair_bsdf" => 2,
-            "glossy_bsdf"
-                if matches!(node.params.get("distribution"), Some(Value::Enum(d)) if d == "multi_ggx") =>
-            {
-                2
-            }
-            "emission" => carried_closures(s, graph, id),
-            _ => u32::from(
+        .map(|(&id, node)| closure_weight(s, graph, id, node).0)
+        .sum()
+}
+
+/// Closures a single node contributes, and whether they are volume closures.
+fn closure_weight(
+    s: &Snapshot,
+    graph: &MaterialGraph,
+    id: u32,
+    node: &ba_scene_graph::shader::Node,
+) -> (u32, bool) {
+    match node.ty {
+        "mix_closure" | "add_closure" => (0, false),
+        "principled_bsdf" => (12, false),
+        "absorption_volume" | "scatter_volume" | "principled_volume"
+        | "volume_coefficients" => (32, true),
+        "subsurface_scattering" => (3, false),
+        "glass_bsdf" | "metallic_bsdf" | "principled_hair_bsdf" => (2, false),
+        "glossy_bsdf"
+            if matches!(node.params.get("distribution"), Some(Value::Enum(d)) if d == "multi_ggx") =>
+        {
+            (2, false)
+        }
+        "emission" => match carried_closure_kind(s, graph, id) {
+            Some(1..=3) => (32, true),
+            Some(4) => (2, false),
+            _ => (1, false),
+        },
+        _ => (
+            u32::from(
                 node.output_names()
                     .iter()
                     .any(|out| node.output_kind(out) == Some(LinkKind::Closure)),
             ),
-        })
-        .sum()
+            false,
+        ),
+    }
 }
 
 /// An emission node can stand in for a closure the graph carries as an asset
 /// (`blend_bridge/shader_closure.rs`); the worker restores it before Cycles counts.
-fn carried_closures(s: &Snapshot, graph: &MaterialGraph, emission: u32) -> u32 {
-    let kind = graph
+fn carried_closure_kind(s: &Snapshot, graph: &MaterialGraph, emission: u32) -> Option<u32> {
+    graph
         .links
         .iter()
         .find(|l| l.dst == emission && l.inlet == "color")
@@ -213,12 +270,13 @@ fn carried_closures(s: &Snapshot, graph: &MaterialGraph, emission: u32) -> u32 {
             }
             _ => None,
         })
-        .map(|kind| u32::from_le_bytes(kind.try_into().expect("four bytes")));
-    match kind {
-        Some(1..=3) => 32,
-        Some(4) => 2,
-        _ => 1,
-    }
+        .map(|kind| u32::from_le_bytes(kind.try_into().expect("four bytes")))
+}
+
+/// Stack slots of every linked value together: what the graph would need with all of them live
+/// at once. Cycles frees values it no longer needs, so its own peak is lower.
+pub fn graph_stack_slots(graph: &MaterialGraph) -> u64 {
+    stack_slots(graph)
 }
 
 /// Stack slots of every linked value together: what the graph would need with all of them live
