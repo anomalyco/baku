@@ -1937,6 +1937,48 @@ priv fn home_swarm_participants(st: BrokerState, idx: u64) -> Vec<Hash32> {
     out
 }
 
+priv fn home_swarm_cluster_of(st: BrokerState, peer: Hash32) -> str {
+    match home_peer_index(st, peer) {
+        .Some(pi) => if st.peers[pi].cluster_id.len() > 0u64 { st.peers[pi].cluster_id.clone() } else { LAN_CLUSTER.clone() },
+        .None => LAN_CLUSTER.clone(),
+    }
+}
+
+priv fn home_swarm_pick_origin(st: BrokerState, participants: Vec<Hash32>, fallback: Hash32) -> Hash32 {
+    // Match multi-cluster origin gateway order: first non-LAN cluster
+    // lexicographically (else LAN), then lexicographically smallest peer ID,
+    // restricted to currently idle participants so a busy peer never stalls.
+    let have = false
+    let best = fallback
+    let best_is_lan = true
+    let best_cluster = ""
+    for cand in participants {
+        let is_idle = match home_peer_index(st, cand) {
+            .Some(pi) => st.peers[pi].state == .Idle,
+            .None => false,
+        }
+        if !is_idle { continue }
+        let cl = home_swarm_cluster_of(st, cand)
+        let is_lan = cl == LAN_CLUSTER
+        let better = if !have {
+            true
+        } else if is_lan != best_is_lan {
+            !is_lan
+        } else if cl != best_cluster {
+            cl < best_cluster
+        } else {
+            hash32_cmp(cand, best) < 0i32
+        }
+        if better {
+            have = true
+            best = cand
+            best_is_lan = is_lan
+            best_cluster = cl
+        }
+    }
+    best
+}
+
 priv fn home_swarm_offer_allowed(mut st: BrokerState, idx: u64, peer: Hash32) -> bool {
     let run_id = st.runs[idx].id
     if st.runs[idx].spec.worker is .Some(_) { return true }
@@ -1947,12 +1989,14 @@ priv fn home_swarm_offer_allowed(mut st: BrokerState, idx: u64, peer: Hash32) ->
     let prod = match prod_opt {
         .Some(p) => if participants.contains(p) { p } else {
             broker_swarm_clear_producer(mut st, run_id)
-            broker_swarm_set_producer(mut st, run_id, peer)
-            peer
+            let chosen = home_swarm_pick_origin(st, participants, peer)
+            broker_swarm_set_producer(mut st, run_id, chosen)
+            chosen
         },
         .None => {
-            broker_swarm_set_producer(mut st, run_id, peer)
-            peer
+            let chosen = home_swarm_pick_origin(st, participants, peer)
+            broker_swarm_set_producer(mut st, run_id, chosen)
+            chosen
         },
     }
     if hash32_eq(peer, prod) { return true }
@@ -1989,7 +2033,9 @@ priv fn home_select_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, 
                 }
                 let manifest = man_manifest_from_bytes(st.runs[idx].bundle.view_of(), recipe)
                 let desc = man_manifest_descriptor(manifest, man_manifest_version(manifest))?
-                let lease_opt = sched_pull(mut st.runs[idx].scheduler, owner, 1u32, now_ms)
+                let run_id_lanes = st.runs[idx].id
+                let ready_lanes = broker_run_ready_lanes(st.clone(), run_id_lanes)
+                let lease_opt = sched_pull(mut st.runs[idx].scheduler, owner, ready_lanes, now_ms)
                 match lease_opt {
                     .Some(lease) => {
                         let raw_id = try { rand_id16() ? } catch {
@@ -2004,6 +2050,8 @@ priv fn home_select_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, 
                         while pj < st.peers.len() {
                             if hash32_eq(st.peers[pj].id, peer) {
                                 st.peers[pj].state = .Staging
+                                st.peers[pj].reason = ""
+                                broker_bump(mut st)
                                 break
                             }
                             pj = pj + 1u64
@@ -2079,10 +2127,14 @@ priv fn home_pull_next_lease(h: view std.sync.Shared<std.sync.Mutex<BrokerState>
                 if sched_pending(st.runs[idx].scheduler) == 0u32 {
                     return out
                 }
-                match sched_pull(mut st.runs[idx].scheduler, owner, 1u32, now_ms) {
+                let run_id_lanes = st.runs[idx].id
+                let ready_lanes = broker_run_ready_lanes(st.clone(), run_id_lanes)
+                match sched_pull(mut st.runs[idx].scheduler, owner, ready_lanes, now_ms) {
                     .Some(lease) => {
                         st.peers[pi].state = .Rendering
+                        st.peers[pi].reason = ""
                         st.peers[pi].last_seen_ms = now_ms
+                        broker_bump(mut st)
                         out = .Some((lease.attempt, lease.units))
                     },
                     .None => {},
@@ -2108,7 +2160,10 @@ priv fn home_note_peer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, pee
             if hash32_eq(st.peers[i].id, peer) && hash32_eq(st.peers[i].owner.peer, owner.peer) && st.peers[i].owner.epoch == owner.epoch {
                 st.peers[i].state = state
                 st.peers[i].last_seen_ms = now_ms
-                let _ = reason
+                st.peers[i].reason = reason.clone()
+                if state == .Idle || state == .Warming || state == .Staging || state == .Rendering {
+                    st.peers[i].reason = ""
+                }
                 break
             }
             i = i + 1u64
@@ -2250,12 +2305,15 @@ priv fn home_credit_ready(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, 
         match credit {
             .None => {
                 st.peers[pi].state = .Warming
+                st.peers[pi].reason = ""
             },
             .Some(true) => {
                 st.peers[pi].state = .Idle
+                st.peers[pi].reason = ""
             },
             .Some(false) => {
                 st.peers[pi].state = .Yielded
+                st.peers[pi].reason = "local_priority"
             },
         }
         st.peers[pi].last_seen_ms = now_ms
@@ -2263,16 +2321,21 @@ priv fn home_credit_ready(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, 
     broker_note_change(h)
 }
 
-priv fn home_capacity_refusal(quota: bool, required: u64, available: u64) -> BrokerRefusal {
+priv fn home_capacity_refusal(peer: Hash32, quota: bool, required: u64, available: u64) -> BrokerRefusal {
+    let reason = if quota { "worker_quota" } else { "insufficient_disk" }
     let detail = if quota {
         "worker cache quota is exhausted: need ${required} bytes, ${available} bytes available"
     } else {
         "worker disk space is exhausted: need ${required} bytes, ${available} bytes available"
     }
     BrokerRefusal {
-        reason: "cache_full",
+        reason: reason,
         detail: detail,
         hint: "Free space or raise the worker cache budget, then retry the render.",
+        worker: hex_encode_32(peer.raw),
+        has_capacity: true,
+        required_bytes: required,
+        available_bytes: available,
     }
 }
 
@@ -2428,6 +2491,14 @@ priv fn home_authority_current(h: view std.sync.Shared<std.sync.Mutex<BrokerStat
                 }
                 if sched_stale_upload(st.runs[i].scheduler, owner, attempt, ordinal, now_ms) {
                     sched_note_stale(mut st.runs[i].scheduler, true)
+                    st.stale_rejections = st.stale_rejections.saturating_add(1u64)
+                    match broker_extra_idx(st.clone(), run_id) {
+                        .Some(ei) => {
+                            st.run_extra[ei].stale_in_run = st.run_extra[ei].stale_in_run.saturating_add(1u64)
+                        },
+                        .None => {},
+                    }
+                    broker_bump(mut st)
                     return 1u8
                 }
                 return 2u8
@@ -2788,8 +2859,18 @@ priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, c
             if !id16_eq(cap.0, plan.offer) {
                 fail home_ferr(.Protocol, "expected preparation")
             }
-            let cr = home_capacity_refusal(cap.1, cap.2, cap.3)
-            home_set_run_refusal(h, plan.run, cr.reason, cr.detail, cr.hint)
+            let cr = home_capacity_refusal(peer, cap.1, cap.2, cap.3)
+            h.with_mutex { mut st =>
+                let ri: u64 = 0u64
+                while ri < st.runs.len() {
+                    if id16_eq(st.runs[ri].id, plan.run) {
+                        st.runs[ri].refusal = .Some(cr.clone())
+                        break
+                    }
+                    ri = ri + 1u64
+                }
+            }
+            broker_note_change(h)
             home_release_offer(h, plan.run, peer, owner, .CacheFull, Diagnostic.empty(), false, home_now_ms())
             return 1u8
         }
@@ -2838,7 +2919,9 @@ priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, c
             while pi < st.peers.len() {
                 if hash32_eq(st.peers[pi].id, peer) && hash32_eq(st.peers[pi].owner.peer, owner.peer) && st.peers[pi].owner.epoch == owner.epoch {
                     st.peers[pi].state = .Rendering
+                    st.peers[pi].reason = ""
                     st.peers[pi].last_seen_ms = home_now_ms()
+                    broker_bump(mut st)
                     ok = true
                     break
                 }
@@ -2992,6 +3075,81 @@ priv fn home_handle_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, 
     let discard: Option<Reason> = .None
     let ok_owner = false
     h.with_mutex { mut st =>
+        let ri_opt: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < st.runs.len() {
+            if id16_eq(st.runs[i].id, f.run) {
+                ri_opt = .Some(i)
+                break
+            }
+            i = i + 1u64
+        }
+        let Some(ri) = ri_opt else {
+            let hi_opt = broker_history_idx(st.clone(), f.run)
+            if hi_opt is .Some(_) || broker_retired_match(st.clone(), f.run, f.attempt) {
+                st.stale_rejections = st.stale_rejections.saturating_add(1u64)
+                match hi_opt {
+                    .Some(hidx) => {
+                        st.history[hidx].stale_rejections = st.history[hidx].stale_rejections.saturating_add(1u32)
+                    },
+                    .None => {},
+                }
+                broker_bump(mut st)
+                discard = .Some(.StaleLease)
+                return
+            }
+            discard = .Some(.Cancelled)
+            return
+        }
+        if st.runs[ri].cancelled {
+            discard = .Some(.Cancelled)
+            return
+        }
+        let now_stale = home_now_ms()
+        let slot_opt: Option<u64> = .None
+        let slots_n = st.runs[ri].scheduler.slots.len()
+        let k: u64 = 0u64
+        while k < slots_n {
+            if st.runs[ri].scheduler.slots[k].unit.ordinal == f.ordinal {
+                slot_opt = .Some(k)
+                break
+            }
+            k = k + 1u64
+        }
+        let stale_genuine = false
+        match slot_opt {
+            .Some(si) => {
+                let slot = st.runs[ri].scheduler.slots[si].clone()
+                match sched_done_hash(st.runs[ri].scheduler, f.ordinal) {
+                    .Some(_) => {
+                        let same = id16_eq(slot.attempt, f.attempt) && hash32_eq(slot.peer, owner.peer)
+                        if !same && sched_stale_upload(st.runs[ri].scheduler, owner, f.attempt, f.ordinal, now_stale) {
+                            stale_genuine = true
+                        }
+                    },
+                    .None => {
+                        if !sched_current(st.runs[ri].scheduler, owner, f.attempt, f.ordinal, now_stale)
+                            && sched_stale_upload(st.runs[ri].scheduler, owner, f.attempt, f.ordinal, now_stale) {
+                            stale_genuine = true
+                        }
+                    },
+                }
+            },
+            .None => {},
+        }
+        if stale_genuine {
+            st.stale_rejections = st.stale_rejections.saturating_add(1u64)
+            match broker_extra_idx(st.clone(), f.run) {
+                .Some(ei) => {
+                    st.run_extra[ei].stale_in_run = st.run_extra[ei].stale_in_run.saturating_add(1u64)
+                },
+                .None => {},
+            }
+            sched_note_stale(mut st.runs[ri].scheduler, true)
+            broker_bump(mut st)
+            discard = .Some(.StaleLease)
+            return
+        }
         let Some(pi) = home_peer_index(st, peer) else {
             discard = .Some(.Cancelled)
             return
@@ -3000,29 +3158,15 @@ priv fn home_handle_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, 
             discard = .Some(.Invalid)
             return
         }
-        let i: u64 = 0u64
-        while i < st.runs.len() {
-            if id16_eq(st.runs[i].id, f.run) {
-                if st.runs[i].cancelled {
-                    discard = .Some(.Cancelled)
-                    return
-                }
-                recipe_opt = .Some(st.runs[i].spec.recipe)
-                let slots_n = st.runs[i].scheduler.slots.len()
-                let k: u64 = 0u64
-                while k < slots_n {
-                    if st.runs[i].scheduler.slots[k].unit.ordinal == f.ordinal {
-                        unit_frame_opt = .Some(st.runs[i].scheduler.slots[k].unit.frame)
-                        break
-                    }
-                    k = k + 1u64
-                }
-                ok_owner = true
-                return
-            }
-            i = i + 1u64
+        recipe_opt = .Some(st.runs[ri].spec.recipe)
+        match slot_opt {
+            .Some(si) => {
+                unit_frame_opt = .Some(st.runs[ri].scheduler.slots[si].unit.frame)
+            },
+            .None => {},
         }
-        discard = .Some(.Cancelled)
+        ok_owner = true
+        return
     }
     if discard is .Some(r) {
         let reason = match discard { .Some(v) => v, .None => Reason.Cancelled }
@@ -3793,6 +3937,7 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
             }
         } else if lan_pair {
             home_redeem_lan(mut st.trust, peer, lan_invite, lan_token, now_secs)?
+            broker_clear_revoked(mut st, peer)
             if !trust_admitted(st.trust, peer) {
                 fail home_ferr(.Revoked, "revoked")
             }
@@ -3831,6 +3976,7 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
                 st.peers[pi2].profile = caps.profile
                 st.peers[pi2].abi = caps.abi
                 st.peers[pi2].state = .Warming
+                st.peers[pi2].reason = ""
                 st.peers[pi2].grace_until_ms = .None
                 st.peers[pi2].last_seen_ms = now_reg
                 if old_names_host.len() > 0u64 {
@@ -4092,6 +4238,7 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
                 }
                 ok
             }
+            broker_note_change(h)
             if renewed {
                 home_send_renew(stream, mut ww, rl.2, LEASE_MS.to_u32())?
             } else {
@@ -4515,7 +4662,7 @@ pub fn home_serve(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut s: H
                             } else {
                                 home_conn_close(c, CLOSE_REVOKED, "revoked")
                             }
-                        } else if broker_is_revoked(h, info.remote_id) {
+                        } else if broker_is_revoked(h, info.remote_id) && !broker_has_pending_invite(h, info.remote_id) {
                             home_conn_close(c, CLOSE_REVOKED, "revoked")
                         } else {
                             alive = true
@@ -4797,7 +4944,7 @@ pub fn home_serve_full(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut
                             } else {
                                 home_conn_close(c, CLOSE_REVOKED, "revoked")
                             }
-                        } else if broker_is_revoked(h, info.remote_id) {
+                        } else if broker_is_revoked(h, info.remote_id) && !broker_has_pending_invite(h, info.remote_id) {
                             home_conn_close(c, CLOSE_REVOKED, "revoked")
                         } else {
                             alive = true

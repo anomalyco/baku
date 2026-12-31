@@ -98,6 +98,9 @@ pub struct BrokerRefusal {
     pub hint: str,
     pub worker: str = "",
     pub error_code: str = "",
+    pub has_capacity: bool = false,
+    pub required_bytes: u64 = 0u64,
+    pub available_bytes: u64 = 0u64,
 }
 
 pub struct BrokerStart {
@@ -108,6 +111,9 @@ pub struct BrokerStart {
     pub hint: str,
     pub required: u64,
     pub available: u64,
+    pub worker: str = "",
+    pub error_code: str = "",
+    pub has_capacity: bool = false,
 }
 
 pub enum BrokerEvent {
@@ -494,6 +500,47 @@ priv fn broker_meta_ensure(mut st: BrokerState, id: Hash32) -> u64 {
 
 priv fn broker_bump(mut st: BrokerState) -> () {
     st.change_seq = st.change_seq.saturating_add(1u64)
+}
+
+pub fn broker_run_ready_lanes(st: BrokerState, run_id: Id16) -> u32 {
+    let ri = match broker_run_idx(st.clone(), run_id) {
+        .Some(v) => v,
+        .None => return 1u32,
+    }
+    let r = st.runs[ri].clone()
+    let lanes: u32 = 0u32
+    if !r.skip_home && r.spec.worker is .None {
+        lanes = 1u32
+    }
+    let pin = match r.spec.worker {
+        .Some(ws) => std.text.ascii_lower_str(ws.trim()),
+        .None => "".clone(),
+    }
+    let i: u64 = 0u64
+    while i < st.peers.len() {
+        let p = st.peers[i].clone()
+        let state_ok = p.state == .Idle || p.state == .Warming || p.state == .Staging || p.state == .Rendering
+        let mut_ok = state_ok && !r.declined.contains(p.id)
+            && p.device == r.spec.recipe.device && !hash32_eq(p.profile, UNKNOWN_GPU)
+        if pin.len() > 0u64 && pin != hex_encode_32(p.id.raw) {
+            mut_ok = false
+        }
+        if mut_ok {
+            let allowed = match r.access_cloud {
+                .Some(members) => members.contains(p.id),
+                .None => match r.access_lan {
+                    .Some(grant) => trust_allowed(st.trust, p.id, grant),
+                    .None => false,
+                },
+            }
+            if allowed {
+                lanes = lanes + 1u32
+            }
+        }
+        i = i + 1u64
+    }
+    if lanes < 1u32 { return 1u32 }
+    lanes
 }
 
 priv fn broker_id16_opt_eq(a: Option<Id16>, b: Option<Id16>) -> bool {
@@ -2242,6 +2289,17 @@ priv fn broker_retired_match(st: BrokerState, run: Id16, attempt: Id16) -> bool 
     false
 }
 
+priv fn broker_history_idx(st: BrokerState, run: Id16) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.history.len() {
+        if id16_eq(st.history[i].id, run) {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
 priv fn broker_owner_peer_allowed(st: BrokerState, owner: Owner, run: BrokerRun,
   now_ms: u64) -> bool needs { std.sys.Clock } {
     if owner.is_home() { return true }
@@ -2498,7 +2556,16 @@ pub fn broker_commit_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         match broker_run_idx(st, run_id) {
             .Some(_) => {},
             .None => {
-                if broker_retired_match(st, run_id, attempt) {
+                let hi = broker_history_idx(st.clone(), run_id)
+                if broker_retired_match(st.clone(), run_id, attempt) || hi is .Some(_) {
+                    st.stale_rejections = st.stale_rejections.saturating_add(1u64)
+                    match hi {
+                        .Some(hidx) => {
+                            st.history[hidx].stale_rejections = st.history[hidx].stale_rejections.saturating_add(1u32)
+                        },
+                        .None => {},
+                    }
+                    broker_bump(mut st)
                     return BrokerCommitPrep { kind: 2u8, commit: broker_commit_result(false, true, false, digest), journal: .None, receipt: .None, unit: Unit { ordinal: ordinal, frame: frame, recipe_index: 0u32 }, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
                 }
                 return BrokerCommitPrep { kind: 3u8, commit: broker_commit_result(false, false, false, digest), journal: .None, receipt: .None, unit: Unit { ordinal: ordinal, frame: frame, recipe_index: 0u32 }, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
@@ -2959,7 +3026,8 @@ priv fn broker_next_event_step(mut st: BrokerState, run_id: Id16) -> BrokerStep 
                                 && match p.grace_until_ms { .Some(d) => now < d, .None => false }
                                 && broker_peer_has_grant(st, peer)
                             let live = broker_owner_peer_allowed(st, p.owner, r.clone(), now)
-                                && p.state != .Yielded && p.state != .Unavailable
+                                && p.state != .Reconnecting && p.state != .Yielded && p.state != .Unavailable
+                                && h_ok && !r.declined.contains(peer)
                                 && broker_peer_has_grant(st, peer)
                             if rec || live { any_viable = true }
                         },
@@ -3091,15 +3159,7 @@ priv fn broker_next_event_step(mut st: BrokerState, run_id: Id16) -> BrokerStep 
         if now < r2.started_ms.saturating_add(800u64) && broker_remote_ready_for(st.clone(), r2.clone(), ex2.clone()) {
             return BrokerStep.Wait
         }
-        let lanes: u32 = 1u32
-        let c: u32 = 0u32
-        let pi: u64 = 0u64
-        while pi < st.peers.len() {
-            let p = st.peers[pi].clone()
-            if !broker_peer_is_cloud(st, p.id) { c = c + 1u32 }
-            pi = pi + 1u64
-        }
-        lanes = 1u32 + c
+        let lanes = broker_run_ready_lanes(st.clone(), run_id)
         let lease_opt = sched_pull(mut st.runs[ri].scheduler, OWNER_HOME, lanes, now)
         match lease_opt {
             .Some(lease) => {
@@ -3793,9 +3853,27 @@ pub fn broker_is_upgrading(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>)
     h.with_mutex { st => st.upgrading }
 }
 
+pub fn broker_clear_revoked(mut st: BrokerState, peer: Hash32) -> () {
+    let kept = Vec.new<Hash32>()
+    let i: u64 = 0u64
+    while i < st.revoked_peers.len() {
+        if !hash32_eq(st.revoked_peers[i], peer) {
+            kept.push(st.revoked_peers[i])
+        }
+        i = i + 1u64
+    }
+    st.revoked_peers = kept
+}
+
+pub fn broker_has_pending_invite(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32) -> bool needs {} {
+    h.with_mutex { st => trust_has_pending_invite(st.trust, peer) }
+}
+
 pub fn broker_is_revoked(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   peer: Hash32) -> bool needs {} {
     h.with_mutex { st =>
+        if trust_admitted(st.trust, peer) { return false }
         if trust_is_revoked(st.trust, peer) { return true }
         let i: u64 = 0u64
         while i < st.revoked_peers.len() {

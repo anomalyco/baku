@@ -841,18 +841,43 @@ impl SlowCycles {
         let real_q = real.to_string_lossy().replace('\'', "'\\''");
         let script = format!(
             r#"#!/bin/sh
+PATH="/usr/bin:/bin:${{PATH:-}}"
+export PATH
 case "${{1:-}}" in
-  --version|--help) exec '{real_q}' "$@" ;;
+  --version|--help|--list-devices|--features) exec '{real_q}' "$@" ;;
 esac
-d='0.000'
-if [ -n "${{BAKU_RUNTIME_DIR:-}}" ] && [ -f "$BAKU_RUNTIME_DIR/cycles-delay-s" ]; then
-  read -r rd < "$BAKU_RUNTIME_DIR/cycles-delay-s" 2>/dev/null || rd=""
-  if [ -n "$rd" ]; then d="$rd"; fi
+apply_delay() {{
+  d='0.000'
+  if [ -n "${{BAKU_RUNTIME_DIR:-}}" ] && [ -f "$BAKU_RUNTIME_DIR/cycles-delay-s" ]; then
+    read -r rd < "$BAKU_RUNTIME_DIR/cycles-delay-s" 2>/dev/null || rd=""
+    if [ -n "$rd" ]; then d="$rd"; fi
+  fi
+  case "$d" in
+    ""|0|0.0|0.00|0.000) ;;
+    *) sleep "$d" ;;
+  esac
+}}
+if [ "${{1:-}}" = "--serve" ] && [ "${{2:-}}" = "stdio" ]; then
+  fifo="${{TMPDIR:-/tmp}}/ba-cw-$$.fifo"
+  rm -f "$fifo"
+  mkfifo "$fifo" || exit 1
+  '{real_q}' "$@" < "$fifo" &
+  wpid=$!
+  trap 'exec 3>&- 2>/dev/null || true; kill -9 "$wpid" 2>/dev/null || true; rm -f "$fifo"' EXIT INT TERM HUP
+  exec 3>"$fifo"
+  rm -f "$fifo"
+  while IFS= read -r line; do
+    case "$line" in
+      *'"bsg_path"'*) apply_delay ;;
+    esac
+    printf '%s\n' "$line" >&3 || break
+  done
+  exec 3>&-
+  trap - EXIT INT TERM HUP
+  wait "$wpid"
+  exit $?
 fi
-case "$d" in
-  ""|0|0.0|0.00|0.000) ;;
-  *) sleep "$d" ;;
-esac
+apply_delay
 exec '{real_q}' "$@"
 "#
         );

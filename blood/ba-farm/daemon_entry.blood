@@ -1634,7 +1634,9 @@ priv fn dentry_home_admin_handle(mut b: CBBroker, h: view std.sync.Shared<std.sy
         let addr = try { decode_endpoint_addr(home_addr.view_of())? } catch { CodecError { message } => { fail dentry_err(.Protocol, "invalid home endpoint address: ${message}", "home broker", "restart the home broker") } }
         let generation = dentry_generation_grant(tpaths.runtime_root, session)?
         let ticket_opt = h.with_mutex { mut st =>
-            trust_host(mut st.trust, worker, generation, addr, Option.Some(session.clone()), 0u64)?
+            let tk = trust_host(mut st.trust, worker, generation, addr, Option.Some(session.clone()), 0u64)?
+            broker_clear_revoked(mut st, worker)
+            tk
         }
         match ticket_opt {
             .Some(t) => {
@@ -1951,7 +1953,7 @@ priv fn dentry_home_admin_entry(move ctx: DentryHomeAdminCtx) -> () needs { Farm
         let last_pub: u64 = 0u64
         let last_seq: u64 = 0u64
         while running && !stop_is_set(stop) {
-            let accepted: Option<IpcStream> = try { Option.Some(ipc_accept(listener, 200i32)?) } catch { FarmError { .. } => Option.None }
+            let accepted: Option<IpcStream> = try { Option.Some(ipc_accept(listener, 50i32)?) } catch { FarmError { .. } => Option.None }
             if accepted is .Some(stream) {
                 let _ = try { dentry_admin_serve_home(mut b, h, stop, env.clone(), tpaths.clone(), primary, admin_path, home_addr, loopback, relay, stream)? } catch { FarmError { .. } => {} }
             } else {
@@ -1963,7 +1965,7 @@ priv fn dentry_home_admin_entry(move ctx: DentryHomeAdminCtx) -> () needs { Farm
             dentry_cloud_generation_tick(h, env.runtime_root.clone(), fos_now_ms())
             let now_pub = fos_now_ms()
             let seq = broker_telemetry_changed(h)
-            if now_pub >= last_pub + 1000u64 || (seq != last_seq && now_pub >= last_pub + 100u64) {
+            if now_pub >= last_pub + 1000u64 || seq != last_seq {
                 last_pub = now_pub
                 last_seq = seq
                 dentry_publish_home_status(env.runtime_root.clone(), h)
@@ -2199,6 +2201,10 @@ priv fn dentry_worker_loop_entry(move ctx: DentryWorkerLoopCtx) -> () needs { st
                         st.reason = w_clone.reason.clone()
                         st.home_addr = w_clone.home_addr.clone()
                         st.ep = w_clone.ep
+                        st.cloud_home = w_clone.cloud_home.clone()
+                        st.outbox = w_clone.outbox.clone()
+                        st.outbox_frames = w_clone.outbox_frames
+                        st.stale_rejections = w_clone.stale_rejections
                     }
                 }
                 ctl.with_mutex { mut c => c.connected = false }
@@ -2489,6 +2495,7 @@ priv fn dentry_home_body(opts: DentryOpts, stop: view std.sync.Shared<std.sync.A
     try { fos_ensure_private_dir(tpaths.farm_state_dir)? } catch { FosError { code, errno, msg } => { fail dentry_err(.Io, msg, "prepare farm state", "check state directory permissions") } }
     let lock_fd = dentry_acquire_broker_lock(lock_path)?
     defer dentry_close_lock(lock_fd)
+    dentry_remove_status(env.runtime_root.clone())
     let policy_base = dentry_policy_load(tpaths.trust_base)?
     let flag_policy = dentry_parse_broker_flags(.Home, flags_copy.clone())?
     let policy = dentry_merge_policy(policy_base, flag_policy)
@@ -2533,6 +2540,7 @@ priv fn dentry_home_body(opts: DentryOpts, stop: view std.sync.Shared<std.sync.A
     }
     let home_addr = home_server_address(server)?
     broker_set_home_addr(h, home_addr.clone())
+    dentry_publish_home_status(env.runtime_root.clone(), h)
     let cache = cas_open("${tpaths.farm_state_dir}/home-cache", cas_config_default())?
     defer cas_release(move cache)
     dentry_remove_endpoint(fp.session_path())
@@ -2846,6 +2854,7 @@ priv fn dentry_worker_body(opts: DentryOpts, stop: view std.sync.Shared<std.sync
     let probe_cohort = gpu_cohort(device, false)?
     let worker_mixed = gpu_mixed(policy.mixed, device, probe_cohort.known_release)
     wstate.mixed = worker_mixed
+    wstate.quota = policy.max_scene_bytes
     wstate.cluster_id = dentry_worker_cluster_id(farm_env.clone(), policy.cluster_id.clone(), false)
     let cohort_g = if worker_mixed {
         gpu_cohort(device, true)?
@@ -3201,6 +3210,7 @@ pub fn dentry_run_ephemeral(opts: DentryOpts, stop: view std.sync.Shared<std.syn
     let probe_cohort = gpu_cohort(device, false)?
     let worker_mixed = gpu_mixed(policy.mixed, device, probe_cohort.known_release)
     wstate.mixed = worker_mixed
+    wstate.quota = policy.max_scene_bytes
     wstate.cluster_id = dentry_worker_cluster_id(opts.farm_env.clone(), policy.cluster_id.clone(), true)
     let exe = if env.exe.len() > 0u64 { env.exe.clone() } else { try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "".clone() } }
     let renderer = dentry_make_renderer_at(env.clone(), "${temp_dir}/launcher", device, exe)?
@@ -3220,16 +3230,17 @@ pub fn dentry_run_ephemeral(opts: DentryOpts, stop: view std.sync.Shared<std.syn
     let backoff: u64 = 250u64
     while running && !stop_is_set(stop) {
         let session_opt: Option<WorkerSession> = Option.None
+        let cur_ticket: Option<str> = ticket_opt.clone()
+        ticket_opt = Option.None
         let connect_err = try {
-            let session = worker_connect(mut wstate, ticket_opt, stop)?
-            ticket_opt = Option.None
+            let session = worker_connect(mut wstate, cur_ticket, stop)?
             session_opt = Option.Some(session)
             ""
         } catch {
             FarmError { message, .. } => message,
         }
         if connect_err.len() > 0u64 {
-            if worker_pinned_home(wstate) is .None {
+            if wstate.revoked || worker_pinned_home(wstate) is .None {
                 fail dentry_err(.Unavailable, "home unreachable or invitation rejected: ${connect_err}", "ephemeral worker", "check the cloud invitation and network route")
             }
             fos_sleep_ms(backoff)
@@ -3240,7 +3251,7 @@ pub fn dentry_run_ephemeral(opts: DentryOpts, stop: view std.sync.Shared<std.syn
             .Some(session) => {
                 backoff = 250u64
                 let _ = try { worker_serve(mut wstate, cache, session, renderer, stop)? } catch { FarmError { message, .. } => { dentry_fd_eprintln("ba-daemon: cloud worker session ended: ${message}"); } }
-                if worker_pinned_home(wstate) is .None {
+                if wstate.revoked || worker_pinned_home(wstate) is .None {
                     fail dentry_err(.Revoked, "worker grant revoked or closed", "ephemeral worker", "request a new cloud invitation")
                 }
             },

@@ -1040,15 +1040,6 @@ priv fn launch_exchange(child: FosChild, body: Vec<u8>, stop: view std.sync.Shar
             launch_kill_and_reap(child)
             fail launch_local_priority("render request cancelled or preempted")
         }
-        let child_stopped = launch_child_is_stopped(child.pid)
-        let pump_action = pump(child_stopped)
-        if pump_action != 0u8 {
-            launch_kill_and_reap(child)
-            if pump_action == 1u8 {
-                fail farm_err(.Cancelled, "worker_cancelled_by_home")
-            }
-            fail farm_err(.Closed, "home connection lost during render")
-        }
         let now = fos_now_ms()
         if now >= last_check + 250u64 {
             last_check = now
@@ -1086,9 +1077,39 @@ priv fn launch_exchange(child: FosChild, body: Vec<u8>, stop: view std.sync.Shar
                 fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
             }
         }
+        let child_stopped = launch_child_is_stopped(child.pid)
+        let pump_action = pump(child_stopped)
         match move frame_opt {
-            .Some(frame) => return frame,
-            .None => (),
+            .Some(frame) => {
+                if pump_action == 1u8 {
+                    launch_kill_and_reap(child)
+                    fail farm_err(.Cancelled, "worker_cancelled_by_home")
+                }
+                return frame
+            }
+            .None => ()
+        }
+        if pump_action != 0u8 {
+            if pump_action == 2u8 {
+                let more = launch_read_available(child.out_fd, mut rx, max_reply + 4u64)
+                if more == 1i32 {
+                    let late_opt = try { launch_take_frame(mut rx, max_reply)? } catch {
+                        FarmError { kind, message, where_at, fix } => {
+                            launch_kill_and_reap(child)
+                            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                        }
+                    }
+                    match move late_opt {
+                        .Some(late) => return late,
+                        .None => (),
+                    }
+                }
+            }
+            launch_kill_and_reap(child)
+            if pump_action == 1u8 {
+                fail farm_err(.Cancelled, "worker_cancelled_by_home")
+            }
+            fail farm_err(.Closed, "home connection lost during render")
         }
         if st_out == -1i32 {
             let (code, sig) = launch_reap_failure(child, 5000i32)
@@ -1988,7 +2009,9 @@ pub fn launch_pool_busy(p: LaunchPool) -> bool needs { FarmOs, std.sys.Fs, ba_br
 pub fn launch_pool_retire(mut p: LaunchPool) -> () needs { FarmOs, std.sys.Fs } fails { FarmError } {
     launch_drop_render_lane(mut p)
     launch_remote_pool_retire(mut p.remote)?
-    p.ready = false
+    if std.os.macos() && p.device == .Metal {
+        p.ready = false
+    }
     p.has_tile_cap = false
     p.tile_cap = 0i32
     p.running = false

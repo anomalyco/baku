@@ -1721,7 +1721,42 @@ pub fn worker_send_failed(mut link: WorkerLink, attempt: Id16, reason: u8, detai
     } else {
         detail.clone()
     }
-    let failed = WorkerMsg { tag: 23u8, attempt: attempt, reason: reason, has_diag: true, diag_stderr: bounded, ..m }
+    let d_exit: Option<u32> = .None
+    let d_sig: Option<u32> = .None
+    let sig_pfx = "render child killed by signal "
+    let code_pfx = "render child exited with status "
+    if std.text.starts_with(bounded, sig_pfx) {
+        let i: u64 = sig_pfx.len()
+        let v: u32 = 0u32
+        let any = false
+        while i < bounded.len() {
+            let b = bounded.byte(i)
+            if b >= 48u8 && b <= 57u8 {
+                v = v.saturating_mul(10u32).saturating_add((b - 48u8).to_u32())
+                any = true
+                i = i + 1u64
+            } else {
+                break
+            }
+        }
+        if any && v > 0u32 && v <= 255u32 { d_sig = .Some(v) }
+    } else if std.text.starts_with(bounded, code_pfx) {
+        let i: u64 = code_pfx.len()
+        let v: u32 = 0u32
+        let any = false
+        while i < bounded.len() {
+            let b = bounded.byte(i)
+            if b >= 48u8 && b <= 57u8 {
+                v = v.saturating_mul(10u32).saturating_add((b - 48u8).to_u32())
+                any = true
+                i = i + 1u64
+            } else {
+                break
+            }
+        }
+        if any { d_exit = .Some(v) }
+    }
+    let failed = WorkerMsg { tag: 23u8, attempt: attempt, reason: reason, has_diag: true, diag_exit: d_exit, diag_signal: d_sig, diag_stderr: bounded, ..m }
     worker_link_send_msg(mut link, failed)?
 }
 
@@ -1731,7 +1766,14 @@ pub fn worker_expect_release(mut link: WorkerLink, offer: Id16, stop: view std.s
         if stop_is_set(stop) { return }
         if worker_conn_closed(link.conn) { fail farm_err(.Closed, "home connection closed while waiting for release") }
         let now = worker_now_ms()
+        if now > link.last_recv_ms + 9000u64 { fail farm_err(.Closed, "home connection timed out while waiting for release") }
         if now >= deadline { fail farm_err(.Timeout, "release deadline exceeded") }
+        if now >= link.last_ping_ms + HEARTBEAT_MS {
+            let active = Vec.new<Id16>()
+            let sent = try { worker_link_send_ping(mut link, active)?; true } catch { FarmError { .. } => false }
+            if !sent { fail farm_err(.Closed, "home connection closed while waiting for release") }
+            link.last_ping_ms = now
+        }
         let r = worker_link_recv(mut link, 250i64)?
         let .Some(m) = r else {
             if worker_conn_closed(link.conn) { fail farm_err(.Closed, "home connection closed while waiting for release") }
@@ -1794,6 +1836,45 @@ pub fn worker_bind(trust: TrustStore, cache: view std.sync.Shared<std.sync.Mutex
         runtime_root: "",
         mixed: false,
         cluster_id: "",
+    }
+}
+
+priv fn worker_connect_denied(conn: u64, pairing: bool, message: str) -> bool needs { FarmOs, std.sys.Clock, FarmTransport } {
+    if std.text.contains(message.clone(), "revoked") || std.text.contains(message.clone(), "denied") {
+        return true
+    }
+    let tries: u64 = 0u64
+    while tries < 5u64 {
+        if worker_conn_revoked(conn) {
+            return true
+        }
+        if !pairing && worker_conn_resume_revoked(conn) {
+            return true
+        }
+        if tries < 4u64 {
+            fos_sleep_ms(20u64)
+        }
+        tries = tries + 1u64
+    }
+    false
+}
+
+priv fn worker_connect_send(mut link: WorkerLink, mut w: WorkerState, m: WorkerMsg, conn: u64, pairing: bool, ephemeral: bool, peer: Hash32, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, FarmTransport } fails { FarmError } {
+    try {
+        worker_link_send_msg(mut link, m)?
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let denied = worker_connect_denied(conn, pairing, message.clone())
+            if !pairing && denied {
+                let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
+                stop_set(stop)
+                fail farm_err(.Revoked, "revoked")
+            }
+            if ephemeral && (pairing || denied) {
+                let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
+            }
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        }
     }
 }
 
@@ -1916,12 +1997,30 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
         fail farm_err(.Revoked, "revoked")
     }
     let stream = try { FarmTransport.open_stream(conn, 0u32, 100i32, HELLO_MS.to_i64())? } catch {
-        TransportError { kind, code, message } => fail worker_tp_conv(kind, code, message)
+        TransportError { kind, code, message } => {
+            let fe = worker_tp_conv(kind, code, message)
+            let denied = worker_connect_denied(conn, pairing, fe.message.clone())
+            if !pairing && denied {
+                let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
+                stop_set(stop)
+                fail farm_err(.Revoked, "revoked")
+            }
+            if ephemeral && pairing {
+                let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
+            }
+            fail fe
+        }
     }
     let link = WorkerLink { conn: conn, stream: stream, epoch: 0u64, send_seq: 1u64, recv_seq: 1u64, alpn: alpn.clone(), metered: alpn == ALPN_RENDER_SWARM, native: w.native, last_recv_ms: worker_now_ms(), last_ping_ms: worker_now_ms() }
     let sent = try { worker_link_send_msg(mut link, out_msg)?; true } catch {
         FarmError { kind, message, where_at, fix } => {
-            if pairing && ephemeral {
+            let denied = worker_connect_denied(conn, pairing, message.clone())
+            if !pairing && denied {
+                let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
+                stop_set(stop)
+                fail farm_err(.Revoked, "revoked")
+            }
+            if ephemeral && (pairing || denied) {
                 let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
             }
             fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
@@ -1930,7 +2029,7 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
     let _ = sent
     let hr = try { worker_link_recv(mut link, HELLO_MS.to_i64())? } catch {
         FarmError { kind, message, where_at, fix } => {
-            let denied = worker_conn_revoked(conn) || (!pairing && worker_conn_resume_revoked(conn))
+            let denied = worker_connect_denied(conn, pairing, message.clone())
             if !pairing && denied {
                 let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
                 stop_set(stop)
@@ -1943,7 +2042,7 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
         }
     }
     let .Some(reply) = hr else {
-        let denied = worker_conn_revoked(conn) || (!pairing && worker_conn_resume_revoked(conn))
+        let denied = worker_connect_denied(conn, pairing, "pairing refused".clone())
         if !pairing && denied {
             let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
             stop_set(stop)
@@ -1956,7 +2055,7 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
     }
     let want_tag: u8 = if pairing { 3u8 } else { 4u8 }
     if reply.tag != want_tag || reply.num != HEARTBEAT_MS.to_u32() || reply.num2 != LEASE_MS.to_u32() {
-        let denied = worker_conn_revoked(conn) || (!pairing && worker_conn_resume_revoked(conn))
+        let denied = worker_connect_denied(conn, pairing, "pairing refused".clone())
         if !pairing && denied {
             let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
             stop_set(stop)
@@ -1986,7 +2085,7 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
     let ecbytes = extb_caps_encode(ext_caps)
     let names = !ephemeral
     let caps_msg = WorkerMsg { tag: 5u8, h1: cohort.abi, h2: cohort.profile, device: Device.to_u8(w.device), n3: 1u64, credit: 0u8, has_names: names, s1: worker_hostname(), s2: worker_os_label(), has_ext: true, bytes: ecbytes, ..WorkerMsg.empty() }
-    worker_link_send_msg(mut link, caps_msg)?
+    worker_connect_send(mut link, mut w, caps_msg, conn, pairing, ephemeral, peer, stop)?
     if w.native {
         let info = gpu_probe_info()?
         let gpu = match w.device {
@@ -1997,7 +2096,7 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
         }
         let schema = Hash32 { raw: worker_SCHEMA_HASH }
         let bsg = WorkerMsg { tag: 38u8, h1: schema, num: 1u32, h2: info.ocio_hash, s1: gpu, ..WorkerMsg.empty() }
-        worker_link_send_msg(mut link, bsg)?
+        worker_connect_send(mut link, mut w, bsg, conn, pairing, ephemeral, peer, stop)?
     }
     if link.metered {
         let raw_routes = try { FarmTransport.addr_bytes(w.ep, 0u32)? } catch {
@@ -2005,19 +2104,19 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
         }
         let rh = if raw_routes.len() <= worker_MAX_ROUTE_HINTS { raw_routes } else { Vec.new<u8>() }
         let routes_msg = WorkerMsg { tag: 8u8, bytes: rh, ..WorkerMsg.empty() }
-        worker_link_send_msg(mut link, routes_msg)?
+        worker_connect_send(mut link, mut w, routes_msg, conn, pairing, ephemeral, peer, stop)?
         let node_cluster = if w.cluster_id.len() > 0u64 { w.cluster_id.clone() } else { LAN_CLUSTER.clone() }
         let loc = WorkerMsg { tag: 54u8, s1: node_cluster, ..WorkerMsg.empty() }
-        worker_link_send_msg(mut link, loc)?
+        worker_connect_send(mut link, mut w, loc, conn, pairing, ephemeral, peer, stop)?
         let cache_msg = WorkerMsg { tag: 34u8, offer: ZERO_ID16, n1: 0u64, n2: 0u64, ..WorkerMsg.empty() }
-        worker_link_send_msg(mut link, cache_msg)?
+        worker_connect_send(mut link, mut w, cache_msg, conn, pairing, ephemeral, peer, stop)?
     }
     let ping_sent = try {
         worker_link_send_ping(mut link, Vec.new<Id16>())?
         true
     } catch {
         FarmError { kind, message, where_at, fix } => {
-            let denied = worker_conn_revoked(conn) || (!pairing && worker_conn_resume_revoked(conn))
+            let denied = worker_connect_denied(conn, pairing, message.clone())
             if !pairing && denied {
                 let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
                 stop_set(stop)
@@ -2034,7 +2133,7 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
     let confirm_deadline = worker_now_ms() + 10000u64
     while !confirmed {
         if worker_now_ms() >= confirm_deadline {
-            let denied = worker_conn_revoked(conn) || (!pairing && worker_conn_resume_revoked(conn))
+            let denied = worker_connect_denied(conn, pairing, "capabilities refused".clone())
             if !pairing && denied {
                 let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
                 stop_set(stop)
@@ -2049,7 +2148,7 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
             worker_link_recv(mut link, 250i64)?
         } catch {
             FarmError { kind, message, where_at, fix } => {
-                let denied = worker_conn_revoked(conn) || (!pairing && worker_conn_resume_revoked(conn))
+                let denied = worker_connect_denied(conn, pairing, "capabilities refused".clone())
                 if !pairing && denied {
                     let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
                     stop_set(stop)
@@ -2858,12 +2957,27 @@ pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: vie
     let deadline = worker_now_ms() + PROGRESS_DEADLINE_MS
     loop {
         if stop_is_set(stop) { return 2 }
+        if worker_conn_closed(link.conn) { return 1 }
         worker_accept_poll(w.ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, w.runtime_root.clone())
         let now = worker_now_ms()
+        if now > link.last_recv_ms + 9000u64 { return 1 }
         if now >= deadline { fail farm_err(.Timeout, "upload feedback deadline exceeded") }
+        if now >= link.last_ping_ms + HEARTBEAT_MS {
+            let active = Vec.new<Id16>()
+            let sent = try { worker_link_send_ping(mut link, active)?; true } catch { FarmError { .. } => false }
+            if !sent { return 1 }
+            link.last_ping_ms = now
+        }
         let left = deadline - now
         let wait: i64 = if left > 250u64 { 250i64 } else { left.to_i64() }
-        let r = worker_link_recv(mut link, wait)?
+        let r = try { worker_link_recv(mut link, wait)? } catch {
+            FarmError { kind, message, where_at, fix } => {
+                if worker_conn_closed(link.conn) || kind == .Closed || kind == .Timeout || kind == .Io || kind == .Cancelled || kind == .Unavailable {
+                    return 1
+                }
+                fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+            }
+        }
         let .Some(m) = r else {
             if worker_conn_closed(link.conn) { return 1 }
             continue
@@ -2927,6 +3041,22 @@ pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: vie
         }
         if m.tag == 14u8 {
             continue
+        }
+        if m.tag == 36u8 {
+            if m.attempt == attempt && m.num == ordinal {
+                if m.reason == Reason.code(.StaleLease) {
+                    w.stale_rejections = w.stale_rejections.saturating_add(1u64)
+                }
+                return 2
+            }
+            fail farm_err(.Protocol, "unexpected upload discard")
+        }
+        if m.tag == 28u8 {
+            if m.reason == Reason.code(.StaleLease) {
+                w.stale_rejections = w.stale_rejections.saturating_add(1u64)
+                return 2
+            }
+            fail farm_err(.Protocol, "upload rejected by home")
         }
         if m.tag == 23u8 || m.tag == 24u8 || m.tag == 27u8 || m.tag == 25u8 {
             fail farm_err(.Protocol, "upload rejected by home")
@@ -3575,8 +3705,21 @@ pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.s
             let table = man_manifest_encode(manifest.clone(), man_manifest_version(manifest.clone()))?
             let table_root = Hash32 { raw: sha256_bytes(table.view_of()) }
             let timing = worker_now_ms().saturating_sub(t0)
+            let stale_link = worker_conn_closed(link.conn) || worker_now_ms() > link.last_recv_ms + 9000u64
+            if stale_link {
+                let key = WorkerOutKey { run: work.run, offer: work.offer, attempt: m.attempt, recipe: work.recipe }
+                worker_enqueue_outbox(mut w, key, unit, profile, png.clone(), manifest.clone(), table_root, timing)?
+                w.leased = 0u32
+                fail farm_err(.Closed, "connection lost during render; frame queued in outbox")
+            }
             let resmsg = WorkerMsg { tag: 20u8, run: work.run, attempt: m.attempt, num: unit.ordinal, h1: profile, num2: dims.0, num3: dims.1, kind: 1u8, n1: png.len(), h2: manifest.sha256, h3: table_root, n2: timing, ..WorkerMsg.empty() }
-            worker_link_send_msg(mut link, resmsg)?
+            let res_sent = try { worker_link_send_msg(mut link, resmsg)?; true } catch { FarmError { .. } => false }
+            if !res_sent {
+                let key = WorkerOutKey { run: work.run, offer: work.offer, attempt: m.attempt, recipe: work.recipe }
+                worker_enqueue_outbox(mut w, key, unit, profile, png.clone(), manifest.clone(), table_root, timing)?
+                w.leased = 0u32
+                fail farm_err(.Closed, "connection lost during upload; frame queued in outbox")
+            }
             let tr = worker_upload_result(mut link, mut w, cache, mut ss, manifest.clone(), table.clone(), png.clone(), m.attempt, unit.ordinal, dims, profile, work.offer, work.run, stop)?
             if tr == 2 {
                 fail farm_err(.Cancelled, "cancelled")
@@ -3584,6 +3727,7 @@ pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.s
             if tr == 1 {
                 let key = WorkerOutKey { run: work.run, offer: work.offer, attempt: m.attempt, recipe: work.recipe }
                 worker_enqueue_outbox(mut w, key, unit, profile, png.clone(), manifest.clone(), table_root, timing)?
+                w.leased = 0u32
                 fail farm_err(.Closed, "connection lost during upload; frame queued in outbox")
             }
         }
@@ -3592,7 +3736,7 @@ pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.s
     1u8
 }
 
-pub fn worker_flush_outbox(mut link: WorkerLink, mut w: WorkerState, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, FarmTransport } fails { FarmError } {
+pub fn worker_flush_outbox(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, runtime_root: str, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
     let m0 = WorkerMsg.empty()
     let frames = out_frames(w.outbox)
     for fi in 0..frames.len() {
@@ -3619,8 +3763,16 @@ pub fn worker_flush_outbox(mut link: WorkerLink, mut w: WorkerState, stop: view 
         let done: bool = false
         while !done {
             if stop_is_set(stop) { return }
+            if worker_conn_closed(link.conn) { fail farm_err(.Closed, "connection closed during outbox flush") }
             let now = worker_now_ms()
+            if now > link.last_recv_ms + 9000u64 { fail farm_err(.Timeout, "home connection timed out during outbox flush") }
             if now >= deadline { fail farm_err(.Timeout, "flush feedback deadline exceeded") }
+            if now >= link.last_ping_ms + HEARTBEAT_MS {
+                let active = Vec.new<Id16>()
+                let sent = try { worker_link_send_ping(mut link, active)?; true } catch { FarmError { .. } => false }
+                if !sent { fail farm_err(.Closed, "connection closed during outbox flush") }
+                link.last_ping_ms = now
+            }
             let left = deadline - now
             let wait: i64 = if left > 250u64 { 250i64 } else { left.to_i64() }
             let r = worker_link_recv(mut link, wait)?
@@ -3680,6 +3832,7 @@ pub fn worker_flush_outbox(mut link: WorkerLink, mut w: WorkerState, stop: view 
                         w.stale_rejections = w.stale_rejections.saturating_add(1u64)
                     }
                     worker_outbox_prune_remove(mut w, fr.ordinal)?
+                    worker_publish_status(mut w, cache, runtime_root.clone(), true)
                     done = true
                     continue
                 }
@@ -4487,15 +4640,15 @@ pub fn worker_pull(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mute
     let mut2 = s.clone()
     let link = worker_link_from_session(s)
     worker_send_cache_report(mut link, cache, ZERO_ID16)?
-    if out_len(w.outbox) > 0u32 {
-        worker_flush_outbox(mut link, mut w, stop)?
-    }
-    let warming = WorkerMsg { tag: 39u8, ..WorkerMsg.empty() }
-    worker_link_send_msg(mut link, warming)?
     let pool = renderer.launcher.clone()
     defer worker_retire_pool_quiet(mut pool)
     let root = pool.cfg.runtime_root.clone()
     w.runtime_root = root.clone()
+    if out_len(w.outbox) > 0u32 {
+        worker_flush_outbox(mut link, mut w, cache, root.clone(), stop)?
+    }
+    let warming = WorkerMsg { tag: 39u8, ..WorkerMsg.empty() }
+    worker_link_send_msg(mut link, warming)?
     worker_publish_status(mut w, cache, root.clone(), true)
     let warmed: bool = false
     let prev: i32 = -1i32

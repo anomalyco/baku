@@ -1828,6 +1828,17 @@ pub fn trust_unused_worker(t: TrustStore) -> bool needs {} {
     raw.role == .Worker && raw.peers.len() == 0u64 && raw.pending_home is .None
 }
 
+pub fn trust_has_pending_invite(t: TrustStore, peer: Hash32) -> bool needs {} {
+    let raw_opt = trust_try_store_raw(t)
+    let .Some(raw) = raw_opt else { return false }
+    for inv in raw.invites {
+        if inv.worker == peer {
+            return true
+        }
+    }
+    false
+}
+
 pub fn trust_is_revoked(t: TrustStore, peer: Hash32) -> bool needs {} {
     let raw_opt = trust_try_store_raw(t)
     if raw_opt is .None {

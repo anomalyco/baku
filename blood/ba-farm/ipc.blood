@@ -1118,7 +1118,12 @@ priv fn ipc_parse_refusal_body(mut c: BinCur, data: [u8]) -> BrokerRefusal fails
     let reason = ipc_cur_str(mut c, data, "decode refusal reason")?
     let detail = ipc_cur_str(mut c, data, "decode refusal detail")?
     let hint = ipc_cur_str(mut c, data, "decode refusal hint")?
-    BrokerRefusal { reason: reason, detail: detail, hint: hint }
+    let worker = if c.pos < data.len() { ipc_cur_str(mut c, data, "decode refusal worker")? } else { "" }
+    let error_code = if c.pos < data.len() { ipc_cur_str(mut c, data, "decode refusal error_code")? } else { "" }
+    let has_cap = if c.pos < data.len() { ipc_cur_bool(mut c, data, "decode refusal has_capacity")? } else { false }
+    let req_b = if has_cap { ipc_cur_u64(mut c, data, "decode refusal required_bytes")? } else { 0u64 }
+    let avail_b = if has_cap { ipc_cur_u64(mut c, data, "decode refusal available_bytes")? } else { 0u64 }
+    BrokerRefusal { reason: reason, detail: detail, hint: hint, worker: worker, error_code: error_code, has_capacity: has_cap, required_bytes: req_b, available_bytes: avail_b }
 }
 
 priv fn ipc_decode_outcome(body: [u8]) -> (Option<Device>, Option<BrokerRefusal>) fails { FarmError } {
@@ -1154,6 +1159,13 @@ priv fn ipc_w_outcome(mut w: BinWriter, dev: Option<Device>, refu: Option<Broker
             w.put_le_str(r.reason)
             w.put_le_str(r.detail)
             w.put_le_str(r.hint)
+            w.put_le_str(r.worker)
+            w.put_le_str(r.error_code)
+            w.put_bool(r.has_capacity)
+            if r.has_capacity {
+                w.put_u64_le(r.required_bytes)
+                w.put_u64_le(r.available_bytes)
+            }
         },
         .None => w.put_bool(false),
     }
@@ -1210,10 +1222,15 @@ priv fn ipc_decode_start_reply(body: [u8]) -> BrokerStart fails { FarmError } {
         let reason = ipc_cur_str(mut c, body, "decode START_REPLY refusal reason")?
         let detail = ipc_cur_str(mut c, body, "decode START_REPLY refusal detail")?
         let hint = ipc_cur_str(mut c, body, "decode START_REPLY refusal hint")?
+        let worker = if c.pos < body.len() { ipc_cur_str(mut c, body, "decode START_REPLY refusal worker")? } else { "" }
+        let error_code = if c.pos < body.len() { ipc_cur_str(mut c, body, "decode START_REPLY refusal error_code")? } else { "" }
+        let has_cap = if c.pos < body.len() { ipc_cur_bool(mut c, body, "decode START_REPLY refusal has_capacity")? } else { false }
+        let req_b = if has_cap { ipc_cur_u64(mut c, body, "decode START_REPLY refusal required_bytes")? } else { 0u64 }
+        let avail_b = if has_cap { ipc_cur_u64(mut c, body, "decode START_REPLY refusal available_bytes")? } else { 0u64 }
         ipc_cur_finish(mut c, body, "decode START_REPLY")?
         return BrokerStart {
             kind: 2u8, run_id: .None, reason: reason, detail: detail, hint: hint,
-            required: 0u64, available: 0u64,
+            required: req_b, available: avail_b, worker: worker, error_code: error_code, has_capacity: has_cap,
         }
     }
     if kind == 3u8 {
@@ -1451,7 +1468,7 @@ pub fn ipc_client_next_reply(c: IpcClient, timeout_ms: u64) -> Option<IpcReply>
             return .Some(IpcReply.Local(bs.reason))
         }
         if bs.kind == 2u8 {
-            return .Some(IpcReply.Refused(BrokerRefusal { reason: bs.reason, detail: bs.detail, hint: bs.hint }))
+            return .Some(IpcReply.Refused(BrokerRefusal { reason: bs.reason, detail: bs.detail, hint: bs.hint, worker: bs.worker, error_code: bs.error_code, has_capacity: bs.has_capacity, required_bytes: bs.required, available_bytes: bs.available }))
         }
         return .Some(IpcReply.DiskFull(bs.required, bs.available))
     }
@@ -1641,6 +1658,13 @@ priv fn ipc_start_reply_encode(bs: BrokerStart) -> Vec<u8> {
         w.put_le_str(bs.reason)
         w.put_le_str(bs.detail)
         w.put_le_str(bs.hint)
+        w.put_le_str(bs.worker)
+        w.put_le_str(bs.error_code)
+        w.put_bool(bs.has_capacity)
+        if bs.has_capacity {
+            w.put_u64_le(bs.required)
+            w.put_u64_le(bs.available)
+        }
     } else if bs.kind == 3u8 {
         w.put_u64_le(bs.required)
         w.put_u64_le(bs.available)
@@ -2142,6 +2166,13 @@ priv fn ipc_send_published_ack(s: view IpcStream, id: u32, refu: Option<BrokerRe
             w.put_le_str(r.reason)
             w.put_le_str(r.detail)
             w.put_le_str(r.hint)
+            w.put_le_str(r.worker)
+            w.put_le_str(r.error_code)
+            w.put_bool(r.has_capacity)
+            if r.has_capacity {
+                w.put_u64_le(r.required_bytes)
+                w.put_u64_le(r.available_bytes)
+            }
         },
         .None => w.put_bool(false),
     }
@@ -2239,13 +2270,10 @@ priv fn ipc_renew_local_lease(h: view std.sync.Shared<std.sync.Mutex<BrokerState
             }
             i = i + 1u64
         }
-        let .Some(ri) = idx else { return false }
-        let rr = match st.runs.try_remove(ri) {
-            .Some(r) => r,
-            .None => return false,
-        }
+        let Some(ri) = idx else { return false }
+        let rr = st.runs[ri].clone()
         let renewed = sched_renew(mut rr.scheduler, OWNER_HOME, attempt, now_ms)
-        st.runs.push(rr)
+        st.runs[ri].scheduler = rr.scheduler
         renewed
     } }
 }
@@ -2430,7 +2458,7 @@ priv fn ipc_drive_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
                 let stored_info = match stored_opt {
                     .Some(r) => {
                         let is_placeholder = r.detail.clone() == "pinned worker is no longer viable"
-                        (true, BrokerRefusal { reason: r.reason, detail: r.detail, hint: r.hint }, is_placeholder)
+                        (true, r.clone(), is_placeholder)
                     },
                     .None => (false, BrokerRefusal { reason: ipc_refusal_reason(kind), detail: message.clone(), hint: fix.clone() }, true),
                 }
@@ -2445,7 +2473,8 @@ priv fn ipc_drive_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
                 if rendered_sent {
                     let _ = try { ipc_send_outcome_frame(s, ipc_TAG_COMPLETE, id, .None, .Some(refu))? } catch { FarmError { .. } => () }
                 } else {
-                    let _ = try { ipc_send_start_reply(s, id, ipc_make_bs(2u8, .None, refu.reason, refu.detail, refu.hint, 0u64, 0u64))? } catch { FarmError { .. } => () }
+                    let rbs = BrokerStart { kind: 2u8, run_id: .None, reason: refu.reason, detail: refu.detail, hint: refu.hint, required: refu.required_bytes, available: refu.available_bytes, worker: refu.worker, error_code: refu.error_code, has_capacity: refu.has_capacity }
+                    let _ = try { ipc_send_start_reply(s, id, rbs)? } catch { FarmError { .. } => () }
                 }
                 return
             },
@@ -2596,7 +2625,12 @@ priv fn ipc_handle_start(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     let .Some(started) = started_opt else { return }
     if started.kind != 0u8 {
         broker_release_upload(h)
-        ipc_send_start_reply(s, id, started)?
+        if skip_start && started.kind == 2u8 {
+            let cr = ipc_cloud_only_refusal(started.reason, started.detail, started.hint)
+            ipc_send_start_reply(s, id, BrokerStart { kind: 2u8, run_id: .None, reason: cr.reason, detail: cr.detail, hint: cr.hint, required: 0u64, available: 0u64, worker: started.worker, error_code: started.error_code })?
+        } else {
+            ipc_send_start_reply(s, id, started)?
+        }
         return
     }
     let upload_id = started.run_id ?? ZERO_ID16
@@ -2662,7 +2696,12 @@ priv fn ipc_handle_start(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     ipc_unlink_path(scene_path)
     broker_release_upload(h)
     if start_res.kind != 1u8 || start_res.run_id is .None {
-        ipc_send_start_reply(s, id, start_res)?
+        if skip_start && start_res.kind == 2u8 {
+            let cr = ipc_cloud_only_refusal(start_res.reason, start_res.detail, start_res.hint)
+            ipc_send_start_reply(s, id, BrokerStart { kind: 2u8, run_id: .None, reason: cr.reason, detail: cr.detail, hint: cr.hint, required: 0u64, available: 0u64, worker: start_res.worker, error_code: start_res.error_code })?
+        } else {
+            ipc_send_start_reply(s, id, start_res)?
+        }
         return
     }
     let run_id = start_res.run_id ?? ZERO_ID16
@@ -2676,7 +2715,14 @@ priv fn ipc_handle_start(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
             return
         }
     }
-    ipc_drive_run(h, s, id, run_id, stop)?
+    try {
+        ipc_drive_run(h, s, id, run_id, stop)?
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let _ = try { broker_cancel(h, run_id)? } catch { FarmError { .. } => () }
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        }
+    }
 }
 
 priv fn ipc_handle_bfc1_frame(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,

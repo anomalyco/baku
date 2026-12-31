@@ -303,7 +303,13 @@ fn complete_outcome(other: Option<Device>, refusal: Option<Value>) -> Outcome {
     }
 }
 
-fn refusal_json(reason: String, detail: String, hint: String) -> Value {
+fn refusal_json(
+    reason: String,
+    detail: String,
+    hint: String,
+    worker: String,
+    error_code: String,
+) -> Value {
     let mut obj = Map::new();
     obj.insert(
         "reason".into(),
@@ -317,7 +323,32 @@ fn refusal_json(reason: String, detail: String, hint: String) -> Value {
     if !hint.is_empty() {
         obj.insert("hint".into(), Value::String(hint));
     }
+    if !worker.is_empty() {
+        obj.insert("worker".into(), Value::String(worker));
+    }
+    if !error_code.is_empty() {
+        obj.insert("error_code".into(), Value::String(error_code));
+    }
     Value::Object(obj)
+}
+
+fn read_refusal_fields(r: &mut Reader<'_>) -> Result<Value, String> {
+    let reason = r.str()?;
+    let detail = r.str()?;
+    let hint = r.str()?;
+    let worker = r.str()?;
+    let error_code = r.str()?;
+    let has_capacity = r.bool()?;
+    let mut val = refusal_json(reason, detail, hint, worker, error_code);
+    if has_capacity {
+        let required = r.u64()?;
+        let available = r.u64()?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("required_bytes".into(), Value::from(required));
+            obj.insert("available_bytes".into(), Value::from(available));
+        }
+    }
+    Ok(val)
 }
 
 fn static_reason(reason: &str) -> &'static str {
@@ -833,7 +864,7 @@ fn start_body(
 enum StartReply {
     Upload([u8; 16]),
     Local(String),
-    Refused(String, String, String),
+    Refused(Value),
     DiskFull(u64, u64),
 }
 
@@ -843,7 +874,7 @@ fn decode_start_reply(body: &[u8]) -> Result<StartReply, String> {
     let reply = match kind {
         0 => StartReply::Upload(r.array::<16>()?),
         1 => StartReply::Local(r.str()?),
-        2 => StartReply::Refused(r.str()?, r.str()?, r.str()?),
+        2 => StartReply::Refused(read_refusal_fields(&mut r)?),
         3 => StartReply::DiskFull(r.u64()?, r.u64()?),
         other => return Err(format!("unknown START_REPLY kind {other}")),
     };
@@ -859,10 +890,7 @@ fn decode_outcome(body: &[u8]) -> Result<(Option<Device>, Option<Value>), String
         None
     };
     let refusal = if r.bool()? {
-        let reason = r.str()?;
-        let detail = r.str()?;
-        let hint = r.str()?;
-        Some(refusal_json(reason, detail, hint))
+        Some(read_refusal_fields(&mut r)?)
     } else {
         None
     };
@@ -874,10 +902,7 @@ fn decode_published_ack(body: &[u8]) -> Result<Option<Value>, String> {
     let mut r = Reader::new(body);
     let has_refusal = r.bool()?;
     let refusal = if has_refusal {
-        let reason = r.str()?;
-        let detail = r.str()?;
-        let hint = r.str()?;
-        Some(refusal_json(reason, detail, hint))
+        Some(read_refusal_fields(&mut r)?)
     } else {
         None
     };
@@ -1340,14 +1365,8 @@ impl BloodFarmClient {
                 }
                 return Ok(Outcome::Local(local_static_reason(&reason)));
             }
-            StartReply::Refused(reason, detail, hint) => {
-                let mut obj = Map::new();
-                obj.insert("reason".into(), Value::String(reason));
-                obj.insert("detail".into(), Value::String(detail));
-                if !hint.is_empty() {
-                    obj.insert("hint".into(), Value::String(hint));
-                }
-                return Err(refused(Value::Object(obj)));
+            StartReply::Refused(detail) => {
+                return Err(refused(detail));
             }
             StartReply::DiskFull(required, available) => {
                 return Err(CommandError::new(
@@ -1417,14 +1436,8 @@ impl BloodFarmClient {
                             }
                             return Err(failed("invalid local receipt"));
                         }
-                        StartReply::Refused(reason, detail, hint) => {
-                            let mut obj = Map::new();
-                            obj.insert("reason".into(), Value::String(reason));
-                            obj.insert("detail".into(), Value::String(detail));
-                            if !hint.is_empty() {
-                                obj.insert("hint".into(), Value::String(hint));
-                            }
-                            return Err(refused(Value::Object(obj)));
+                        StartReply::Refused(detail) => {
+                            return Err(refused(detail));
                         }
                         StartReply::DiskFull(required, available) => {
                             return Err(CommandError::new(
@@ -2137,8 +2150,8 @@ impl FarmClient for BloodFarmClient {
         self.ineligible_inner(session_name, Product::Tile).is_none()
     }
 
-    fn ineligible(&self, session_name: &str, product: Product) -> Option<&'static str> {
-        self.ineligible_inner(session_name, product)
+    fn ineligible(&self, _session_name: &str, product: Product) -> Option<&'static str> {
+        self.ineligible_inner(&self.session, product)
     }
 
     fn local_only(&self, _session_name: &str, reason: &'static str) {

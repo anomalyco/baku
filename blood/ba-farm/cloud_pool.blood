@@ -763,8 +763,8 @@ priv fn pool_remove_unheld_use_lock(cloud_dir: str, tag: str) -> () needs { Farm
     let fd_opt: Option<i32> = try { led_claim_try_lock(cloud_dir, tag.clone())? } catch { FarmError { .. } => Option.None }
     if fd_opt is .Some(fd) {
         let fd_v = fd_opt ?? -1i32
-        if fd_v >= 0i32 { led_claim_unlock(fd_v) }
         let _ = try { led_use_remove(cloud_dir, tag.clone())?; true } catch { FarmError { .. } => false }
+        if fd_v >= 0i32 { led_claim_unlock(fd_v) }
     }
 }
 
@@ -932,6 +932,7 @@ priv fn pool_retire_with(ctx: CloudCtx, p: PoolProviderCfg, key: str, cloud_dir:
         fail farm_err(.Conflict, "cloud termination still pending for ${tag}: ${pool_join(reasons, "; ")}; run ba farm reconcile")
     }
     led_store_release(mut store, tag.clone(), now)?
+    pool_remove_unheld_use_lock(cloud_dir, tag.clone())
     led_save(mut store)?
     pool_remove_unheld_use_lock(cloud_dir, tag.clone())
 }
