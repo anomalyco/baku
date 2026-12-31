@@ -3,7 +3,7 @@
 //! whose only UV consumer is this gradient we can interpolate a Generated
 //! component via the evaluated corner UVs. The sidecar keeps authored UVs.
 use anyhow::Result;
-use ba_scene_graph::{
+use ba_data_abi::scene_graph::{
     Id, MaterialGraph, Mesh, Scene,
     shader::{Link, Node, Value},
     wire,
@@ -34,7 +34,7 @@ fn mapping_params(affine: [f32; 12]) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
     }
     let (z, y, x) = rotation.to_euler(EulerRot::ZYX);
     let rotation = [x, y, z];
-    let actual = ba_blend::scene::mat4_from_trs(translation.to_array(), rotation, scale);
+    let actual = ba_data_abi::blend::scene::mat4_from_trs(translation.to_array(), rotation, scale);
     if actual
         .as_flattened()
         .iter()
@@ -47,9 +47,9 @@ fn mapping_params(affine: [f32; 12]) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
 }
 
 fn rewrite_object_coordinates(
-    tree: &ba_blend::material::NodeTree,
+    tree: &ba_data_abi::blend::material::NodeTree,
     graph: &mut MaterialGraph,
-    objects: &[ba_blend::scene::Object],
+    objects: &[ba_data_abi::blend::scene::Object],
 ) {
     if graph.nodes.values().any(|node| {
         node.ty == "texture_coordinate"
@@ -207,10 +207,10 @@ pub(super) fn project(mesh: &mut Mesh, axes: &HashMap<Id, usize>) {
 }
 
 pub(super) fn lower(
-    material: &ba_blend::material::Material,
+    material: &ba_data_abi::blend::material::Material,
     graph: &mut MaterialGraph,
     scene: &mut Scene,
-    objects: &[ba_blend::scene::Object],
+    objects: &[ba_data_abi::blend::scene::Object],
 ) -> Result<Option<usize>> {
     let Some(tree) = material.node_tree() else {
         return Ok(None);
@@ -269,7 +269,7 @@ mod tests {
         let location = [1.1, -0.9, 1.4];
         let rotation = [0.3, 0.15, 0.5];
         let scale = [2.4, 1.6, 1.0];
-        let m = ba_blend::scene::mat4_from_trs(location, rotation, scale);
+        let m = ba_data_abi::blend::scene::mat4_from_trs(location, rotation, scale);
         let c = m.as_flattened();
         let affine = [
             c[0], c[4], c[8], c[12], c[1], c[5], c[9], c[13], c[2], c[6], c[10], c[14],
@@ -278,7 +278,7 @@ mod tests {
             mapping_params(affine).expect("TRS object transform");
         assert_eq!(found_location, location);
         assert!(glam::Vec3::from(found_scale).abs_diff_eq(scale.into(), 1e-6));
-        let rebuilt = ba_blend::scene::mat4_from_trs(found_location, found_rotation, found_scale);
+        let rebuilt = ba_data_abi::blend::scene::mat4_from_trs(found_location, found_rotation, found_scale);
         assert!(
             rebuilt
                 .as_flattened()

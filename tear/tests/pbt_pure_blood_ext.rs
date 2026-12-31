@@ -1,10 +1,10 @@
 //! Pure-Blood ABI v3 extension end-to-end coverage:
-//! compiles the zero-C/C++-header fixture `crates/ba-ext/testdata/blood_ext` with
+//! compiles the zero-C/C++-header fixture `blood/ba-ext/testdata/blood_ext` with
 //! Blood >= 0.0.26, loads it through `ba_ffi` with the real `ba_host_lookup`,
 //! exercises echo/assets/gpu_probe/counter/trap callbacks, and checks direct
 //! host hook lookup aliases.
 
-use ba_ext::native_v2::host_target_triple;
+use ba_data_abi::ext::native_v2::host_target_triple;
 use ba_ffi::{BaStatus, ba_ext_call, ba_ext_load, ba_host_lookup};
 use std::ffi::{CStr, CString, c_void};
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ fn fixture_source_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("repository root")
-        .join("crates/ba-ext/testdata/blood_ext")
+        .join("blood/ba-ext/testdata/blood_ext")
 }
 
 fn blood_version(path: &Path) -> (u32, u32, u32) {

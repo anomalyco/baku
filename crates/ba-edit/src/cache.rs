@@ -2,7 +2,7 @@
 //! block is a miss even when it has a valid digest for a different key.
 use crate::codec::Packets;
 use anyhow::{Context, Result, ensure};
-use ba_frames::{key, sha256};
+use ba_data_abi::frames::{key, sha256};
 use std::{fs, io::Write, path::Path};
 
 pub struct Artifact<T> {

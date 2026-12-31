@@ -9,7 +9,7 @@ use crate::{
     paint,
 };
 use anyhow::{Context, Result, ensure};
-use ba_frames::{Frozen, Receipt, Report, key, sha256};
+use ba_data_abi::frames::{Frozen, Receipt, Report, key, sha256};
 use image::{Rgb, RgbImage, imageops};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -78,7 +78,7 @@ impl<'a> Cut<'a> {
         t: &'a Timeline,
         render: &mut Renderer<'_>,
         handles: bool,
-        versions: &ba_frames::Versions,
+        versions: &ba_data_abi::frames::Versions,
     ) -> Result<Self> {
         let spans = t.spans()?;
         let mut linear = t.grade.linear()

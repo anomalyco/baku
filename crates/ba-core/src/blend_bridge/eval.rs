@@ -117,9 +117,9 @@ mod weighted_geometry;
 
 use super::{corner_uv, geometry, modifiers};
 use anyhow::{Context, Result, ensure};
-use ba_blend::{Blend, mesh::Mesh, scene::Object};
+use ba_data_abi::blend::{Blend, mesh::Mesh, scene::Object};
 use ba_geonodes_gpu::{Engine, Mesh as Cage, Modifier, Solidify, Topology};
-use ba_scene_graph::{Id, Mesh as RenderMesh};
+use ba_data_abi::scene_graph::{Id, Mesh as RenderMesh};
 use glam::Vec3;
 pub(super) use nodes_mesh::NodesContext;
 use selective_bevel::{BevelLimit, bevel_geometry::BevelGeometryOptions};
@@ -130,7 +130,7 @@ impl super::LoadedBlend {
     /// not the render graph: hair/curve surfaces and duplis are separate
     /// evaluated components, never appended to their emitter's polygons.
     /// Use load_blend_to_store for the complete render scene.
-    pub fn viewport_mesh_scene(path: impl AsRef<std::path::Path>) -> Result<ba_scene_graph::Scene> {
+    pub fn viewport_mesh_scene(path: impl AsRef<std::path::Path>) -> Result<ba_data_abi::scene_graph::Scene> {
         Self::viewport_scene(path.as_ref(), false)
     }
 
@@ -138,13 +138,13 @@ impl super::LoadedBlend {
     /// and drawable instances of evaluated viewport prototypes.
     pub fn viewport_export_scene(
         path: impl AsRef<std::path::Path>,
-    ) -> Result<ba_scene_graph::Scene> {
+    ) -> Result<ba_data_abi::scene_graph::Scene> {
         Self::viewport_scene(path.as_ref(), true)
     }
 
-    fn viewport_scene(path: &std::path::Path, export: bool) -> Result<ba_scene_graph::Scene> {
+    fn viewport_scene(path: &std::path::Path, export: bool) -> Result<ba_data_abi::scene_graph::Scene> {
         let file = Blend::from_reader(std::fs::File::open(path)?, usize::MAX)?
-            .with_evaluation(ba_blend::scene::InstanceMode::Viewport);
+            .with_evaluation(ba_data_abi::blend::scene::InstanceMode::Viewport);
         let document = blake3::hash(file.as_bytes()).as_bytes()[..16]
             .try_into()
             .unwrap();
@@ -267,8 +267,8 @@ enum Step {
 // Preserve face ownership and gather UVs by loop, never by vertex ID.
 struct ExtraLayers {
     uv_maps: Vec<(String, bool, Vec<[f32; 2]>)>,
-    float2_attrs: Vec<(String, ba_blend::mesh::MeshDomain, Vec<[f32; 2]>)>,
-    colors: Vec<ba_blend::mesh::ColorAttribute>,
+    float2_attrs: Vec<(String, ba_data_abi::blend::mesh::MeshDomain, Vec<[f32; 2]>)>,
+    colors: Vec<ba_data_abi::blend::mesh::ColorAttribute>,
     vertex_groups: Vec<String>,
     weights: Vec<Vec<(u32, f32)>>,
 }
@@ -280,7 +280,7 @@ impl ExtraLayers {
         let uv_maps = mesh
             .uv_maps
             .iter()
-            .filter(|l| l.domain == ba_blend::mesh::MeshDomain::Corner && l.values.len() == corners)
+            .filter(|l| l.domain == ba_data_abi::blend::mesh::MeshDomain::Corner && l.values.len() == corners)
             .map(|l| {
                 let active = std::sync::Arc::ptr_eq(&mesh.uvs, &l.values);
                 (
@@ -298,11 +298,11 @@ impl ExtraLayers {
             .float2_attributes
             .iter()
             .filter(|l| match l.domain {
-                ba_blend::mesh::MeshDomain::Corner => {
+                ba_data_abi::blend::mesh::MeshDomain::Corner => {
                     l.values.len() == corners && !mesh.uv_maps.iter().any(|u| u.name == l.name)
                 }
-                ba_blend::mesh::MeshDomain::Point => l.values.len() == nverts,
-                ba_blend::mesh::MeshDomain::Face => l.values.len() == mesh.face_count(),
+                ba_data_abi::blend::mesh::MeshDomain::Point => l.values.len() == nverts,
+                ba_data_abi::blend::mesh::MeshDomain::Face => l.values.len() == mesh.face_count(),
                 _ => false,
             })
             .map(|l| (l.name.clone(), l.domain, l.values.to_vec()))
@@ -311,9 +311,9 @@ impl ExtraLayers {
             .colors
             .iter()
             .filter(|c| match c.domain {
-                ba_blend::mesh::MeshDomain::Corner => c.values.len() == corners,
-                ba_blend::mesh::MeshDomain::Point => c.values.len() == nverts,
-                ba_blend::mesh::MeshDomain::Face => c.values.len() == mesh.face_count(),
+                ba_data_abi::blend::mesh::MeshDomain::Corner => c.values.len() == corners,
+                ba_data_abi::blend::mesh::MeshDomain::Point => c.values.len() == nverts,
+                ba_data_abi::blend::mesh::MeshDomain::Face => c.values.len() == mesh.face_count(),
                 _ => false,
             })
             .cloned()
@@ -346,12 +346,12 @@ impl ExtraLayers {
             }
         }
         for (_, domain, vals) in &mut self.float2_attrs {
-            if *domain == ba_blend::mesh::MeshDomain::Corner {
+            if *domain == ba_data_abi::blend::mesh::MeshDomain::Corner {
                 *vals = gather.iter().map(|&c| vals[c]).collect();
             }
         }
         for c in &mut self.colors {
-            if c.domain == ba_blend::mesh::MeshDomain::Corner {
+            if c.domain == ba_data_abi::blend::mesh::MeshDomain::Corner {
                 c.values = gather.iter().map(|&idx| c.values[idx]).collect();
             }
         }
@@ -359,12 +359,12 @@ impl ExtraLayers {
 
     fn gather_faces(&mut self, owners: &[u32]) {
         for (_, domain, vals) in &mut self.float2_attrs {
-            if *domain == ba_blend::mesh::MeshDomain::Face {
+            if *domain == ba_data_abi::blend::mesh::MeshDomain::Face {
                 *vals = owners.iter().map(|&face| vals[face as usize]).collect();
             }
         }
         for c in &mut self.colors {
-            if c.domain == ba_blend::mesh::MeshDomain::Face {
+            if c.domain == ba_data_abi::blend::mesh::MeshDomain::Face {
                 c.values = owners
                     .iter()
                     .map(|&face| c.values[face as usize])
@@ -388,18 +388,18 @@ impl ExtraLayers {
         }
         for (_, domain, vals) in &mut self.float2_attrs {
             match domain {
-                ba_blend::mesh::MeshDomain::Corner => {
+                ba_data_abi::blend::mesh::MeshDomain::Corner => {
                     let extra: Vec<_> = mirrored_corners.iter().map(|&c| vals[c]).collect();
                     vals.extend(extra);
                 }
-                ba_blend::mesh::MeshDomain::Point => {
+                ba_data_abi::blend::mesh::MeshDomain::Point => {
                     let extra: Vec<_> = new_point_sources.iter().map(|&i| vals[i]).collect();
                     vals.extend(extra);
                     if let Some(ord) = compact_order {
                         *vals = ord.iter().map(|&i| vals[i]).collect();
                     }
                 }
-                ba_blend::mesh::MeshDomain::Face => {
+                ba_data_abi::blend::mesh::MeshDomain::Face => {
                     let extra: Vec<_> = mirrored_faces.iter().map(|&f| vals[f]).collect();
                     vals.extend(extra);
                 }
@@ -408,18 +408,18 @@ impl ExtraLayers {
         }
         for c in &mut self.colors {
             match c.domain {
-                ba_blend::mesh::MeshDomain::Corner => {
+                ba_data_abi::blend::mesh::MeshDomain::Corner => {
                     let extra: Vec<_> = mirrored_corners.iter().map(|&idx| c.values[idx]).collect();
                     c.values.extend(extra);
                 }
-                ba_blend::mesh::MeshDomain::Point => {
+                ba_data_abi::blend::mesh::MeshDomain::Point => {
                     let extra: Vec<_> = new_point_sources.iter().map(|&i| c.values[i]).collect();
                     c.values.extend(extra);
                     if let Some(ord) = compact_order {
                         c.values = ord.iter().map(|&i| c.values[i]).collect();
                     }
                 }
-                ba_blend::mesh::MeshDomain::Face => {
+                ba_data_abi::blend::mesh::MeshDomain::Face => {
                     let extra: Vec<_> = mirrored_faces.iter().map(|&f| c.values[f]).collect();
                     c.values.extend(extra);
                 }
@@ -460,13 +460,13 @@ impl ExtraLayers {
         });
         self.float2_attrs.retain_mut(|(_, domain, vals)| {
             let res = match domain {
-                ba_blend::mesh::MeshDomain::Corner => {
+                ba_data_abi::blend::mesh::MeshDomain::Corner => {
                     corner_uv::remap_corners_uv(op, before, after, vals, subsurf_uv)
                 }
-                ba_blend::mesh::MeshDomain::Point => {
+                ba_data_abi::blend::mesh::MeshDomain::Point => {
                     corner_uv::remap_points(op, before, after, vals)
                 }
-                ba_blend::mesh::MeshDomain::Face => {
+                ba_data_abi::blend::mesh::MeshDomain::Face => {
                     corner_uv::remap_faces(op, before, after, vals)
                 }
                 _ => return false,
@@ -486,13 +486,13 @@ impl ExtraLayers {
                 return false;
             }
             let res = match c.domain {
-                ba_blend::mesh::MeshDomain::Corner => {
+                ba_data_abi::blend::mesh::MeshDomain::Corner => {
                     corner_uv::remap_corners(op, before, after, &c.values)
                 }
-                ba_blend::mesh::MeshDomain::Point => {
+                ba_data_abi::blend::mesh::MeshDomain::Point => {
                     corner_uv::remap_points(op, before, after, &c.values)
                 }
-                ba_blend::mesh::MeshDomain::Face => {
+                ba_data_abi::blend::mesh::MeshDomain::Face => {
                     corner_uv::remap_faces(op, before, after, &c.values)
                 }
                 _ => return false,
@@ -528,30 +528,30 @@ impl ExtraLayers {
                 }
                 vals.into()
             };
-            result.uv_maps.push(ba_blend::mesh::Float2Attribute {
+            result.uv_maps.push(ba_data_abi::blend::mesh::Float2Attribute {
                 name: name.clone(),
-                domain: ba_blend::mesh::MeshDomain::Corner,
+                domain: ba_data_abi::blend::mesh::MeshDomain::Corner,
                 values: arc.clone(),
             });
             result
                 .float2_attributes
-                .push(ba_blend::mesh::Float2Attribute {
+                .push(ba_data_abi::blend::mesh::Float2Attribute {
                     name,
-                    domain: ba_blend::mesh::MeshDomain::Corner,
+                    domain: ba_data_abi::blend::mesh::MeshDomain::Corner,
                     values: arc,
                 });
         }
         for (name, domain, vals) in self.float2_attrs {
             let expected = match domain {
-                ba_blend::mesh::MeshDomain::Corner => corners,
-                ba_blend::mesh::MeshDomain::Point => nverts,
-                ba_blend::mesh::MeshDomain::Face => result.face_count(),
+                ba_data_abi::blend::mesh::MeshDomain::Corner => corners,
+                ba_data_abi::blend::mesh::MeshDomain::Point => nverts,
+                ba_data_abi::blend::mesh::MeshDomain::Face => result.face_count(),
                 _ => continue,
             };
             if vals.len() == expected {
                 result
                     .float2_attributes
-                    .push(ba_blend::mesh::Float2Attribute {
+                    .push(ba_data_abi::blend::mesh::Float2Attribute {
                         name,
                         domain,
                         values: vals.into(),
@@ -560,9 +560,9 @@ impl ExtraLayers {
         }
         for c in self.colors {
             let expected = match c.domain {
-                ba_blend::mesh::MeshDomain::Corner => corners,
-                ba_blend::mesh::MeshDomain::Point => nverts,
-                ba_blend::mesh::MeshDomain::Face => result.face_count(),
+                ba_data_abi::blend::mesh::MeshDomain::Corner => corners,
+                ba_data_abi::blend::mesh::MeshDomain::Point => nverts,
+                ba_data_abi::blend::mesh::MeshDomain::Face => result.face_count(),
                 _ => continue,
             };
             if c.values.len() == expected {
@@ -768,11 +768,11 @@ fn edge_creases(file: &Blend<'_>, mesh: &Mesh) -> Vec<(u32, u32, f32)> {
         return Vec::new();
     };
     let Some(values) = attrs.into_iter().find_map(|attr| {
-        if attr.name != "crease_edge" || attr.domain != ba_blend::mesh::MeshDomain::Edge {
+        if attr.name != "crease_edge" || attr.domain != ba_data_abi::blend::mesh::MeshDomain::Edge {
             return None;
         }
         match attr.values {
-            ba_blend::mesh::AttributeValues::Float(v) => Some(v),
+            ba_data_abi::blend::mesh::AttributeValues::Float(v) => Some(v),
             _ => None,
         }
     }) else {
@@ -1496,7 +1496,7 @@ pub(super) fn skip_in_stack(kind: &str) -> bool {
 pub(super) fn particle_instances(
     file: &Blend<'_>,
     dir: &std::path::Path,
-    scene: &mut ba_scene_graph::Scene,
+    scene: &mut ba_data_abi::scene_graph::Scene,
     key: &impl Fn(&[u8], u64) -> Id,
     objects: &[Object],
     frame: f32,
@@ -1696,7 +1696,7 @@ pub(super) fn target_mesh(
             &owned_object
         };
         ensure!(
-            object.ty == ba_blend::scene::ObjectType::Mesh,
+            object.ty == ba_data_abi::blend::scene::ObjectType::Mesh,
             "unsupported object info target type"
         );
         let mut mesh = file.mesh(object.data)?;
@@ -1770,7 +1770,7 @@ pub(super) fn target_geometry(
         .find(|o| o.old == object_old)
         .context("missing object info target")?;
     ensure!(
-        object.ty == ba_blend::scene::ObjectType::Mesh,
+        object.ty == ba_data_abi::blend::scene::ObjectType::Mesh,
         "unsupported object info target type"
     );
     let mut mesh = file.mesh(object.data)?;
@@ -1800,7 +1800,7 @@ fn run_stack<'a>(
     file: &Blend<'_>,
     object: &Object,
     source: &Mesh,
-    active: impl Iterator<Item = &'a ba_blend::scene::ModifierSummary>,
+    active: impl Iterator<Item = &'a ba_data_abi::blend::scene::ModifierSummary>,
     slots: &[Id],
     remaining: &mut usize,
     nodes: &nodes_mesh::NodesContext,
@@ -1821,34 +1821,34 @@ fn run_stack<'a>(
     {
         let mut extra_cols = Vec::new();
         for ga in gattrs {
-            if ga.name.starts_with('.') || ga.domain != ba_blend::mesh::MeshDomain::Point {
+            if ga.name.starts_with('.') || ga.domain != ba_data_abi::blend::mesh::MeshDomain::Point {
                 continue;
             }
             match ga.values {
-                ba_blend::mesh::AttributeValues::Float(f) if f.len() == source.positions.len() => {
-                    extra_cols.push(ba_blend::mesh::ColorAttribute {
+                ba_data_abi::blend::mesh::AttributeValues::Float(f) if f.len() == source.positions.len() => {
+                    extra_cols.push(ba_data_abi::blend::mesh::ColorAttribute {
                         name: format!(".ba_pf.{}", ga.name),
-                        domain: ba_blend::mesh::MeshDomain::Point,
+                        domain: ba_data_abi::blend::mesh::MeshDomain::Point,
                         values: f.iter().map(|&v| [v, 0.0, 0.0, 1.0]).collect(),
                     });
                     if !source.colors.iter().any(|c| c.name == ga.name) {
-                        extra_cols.push(ba_blend::mesh::ColorAttribute {
+                        extra_cols.push(ba_data_abi::blend::mesh::ColorAttribute {
                             name: ga.name,
-                            domain: ba_blend::mesh::MeshDomain::Point,
+                            domain: ba_data_abi::blend::mesh::MeshDomain::Point,
                             values: f.into_iter().map(|v| [v, v, v, 1.0]).collect(),
                         });
                     }
                 }
-                ba_blend::mesh::AttributeValues::Vector(v) if v.len() == source.positions.len() => {
-                    extra_cols.push(ba_blend::mesh::ColorAttribute {
+                ba_data_abi::blend::mesh::AttributeValues::Vector(v) if v.len() == source.positions.len() => {
+                    extra_cols.push(ba_data_abi::blend::mesh::ColorAttribute {
                         name: format!(".ba_pv.{}", ga.name),
-                        domain: ba_blend::mesh::MeshDomain::Point,
+                        domain: ba_data_abi::blend::mesh::MeshDomain::Point,
                         values: v.iter().map(|&[x, y, z]| [x, y, z, 1.0]).collect(),
                     });
                     if !source.colors.iter().any(|c| c.name == ga.name) {
-                        extra_cols.push(ba_blend::mesh::ColorAttribute {
+                        extra_cols.push(ba_data_abi::blend::mesh::ColorAttribute {
                             name: ga.name,
-                            domain: ba_blend::mesh::MeshDomain::Point,
+                            domain: ba_data_abi::blend::mesh::MeshDomain::Point,
                             values: v.into_iter().map(|[x, y, z]| [x, y, z, 1.0]).collect(),
                         });
                     }
@@ -2067,8 +2067,8 @@ fn run_stack<'a>(
                     let vw = file.generic_attributes(source).ok().and_then(|(attrs, _)| {
                         attrs.into_iter().find_map(|a| {
                             if a.name == attr_name
-                                && a.domain == ba_blend::mesh::MeshDomain::Point
-                                && let ba_blend::mesh::AttributeValues::Float(vals) = a.values
+                                && a.domain == ba_data_abi::blend::mesh::MeshDomain::Point
+                                && let ba_data_abi::blend::mesh::AttributeValues::Float(vals) = a.values
                             {
                                 Some(vals)
                             } else {
@@ -2107,13 +2107,13 @@ fn run_stack<'a>(
                 && let Some(input) = input
                 && (replaced
                     || input.custom_normals.as_ref().is_none_or(|custom| {
-                        matches!(custom, ba_blend::mesh::CustomNormals::Encoded(_, v) if v.iter().all(|n| *n == [0, 0]))
+                        matches!(custom, ba_data_abi::blend::mesh::CustomNormals::Encoded(_, v) if v.iter().all(|n| *n == [0, 0]))
                     }))
                 && (stack.is_empty()
                     || extra.harden_normals
                     || !matches!(
                         input.custom_normals,
-                        Some(ba_blend::mesh::CustomNormals::Float(..))
+                        Some(ba_data_abi::blend::mesh::CustomNormals::Float(..))
                     ))
                 && input.corner_edges.len() == input.corner_verts.len()
                 && let cost = input
@@ -2166,7 +2166,7 @@ fn run_stack<'a>(
                 .is_some_and(|custom| {
                     !matches!(
                         custom,
-                        ba_blend::mesh::CustomNormals::Encoded(_, v)
+                        ba_data_abi::blend::mesh::CustomNormals::Encoded(_, v)
                             if v.iter().all(|n| *n == [0, 0])
                     )
                 });
@@ -2349,8 +2349,8 @@ fn run_stack<'a>(
                             file.generic_attributes(source).ok().and_then(|(attrs, _)| {
                                 attrs.into_iter().find_map(|a| {
                                     if a.name == weighted_geometry::FACE_STRENGTH_ATTR
-                                        && a.domain == ba_blend::mesh::MeshDomain::Face
-                                        && let ba_blend::mesh::AttributeValues::Int(vals) =
+                                        && a.domain == ba_data_abi::blend::mesh::MeshDomain::Face
+                                        && let ba_data_abi::blend::mesh::AttributeValues::Int(vals) =
                                             a.values
                                     {
                                         Some(vals)
@@ -2403,7 +2403,7 @@ fn run_stack<'a>(
                 stage.settings.render_level = stage.settings.render_level.min(cap);
                 stage.settings.level = stage.settings.level.min(cap);
             }
-            let render = file.evaluation() == ba_blend::scene::InstanceMode::Render;
+            let render = file.evaluation() == ba_data_abi::blend::scene::InstanceMode::Render;
             if stage.level(render) == 0 {
                 // Disabled subdivision is an identity. Finish through
                 // the usual cage path (budget and flat cap handling).
@@ -3169,14 +3169,14 @@ fn compact_polygon_domain(mesh: &mut Mesh) -> Option<()> {
         }
     }
     for attr in &mut mesh.float2_attributes {
-        if attr.domain == ba_blend::mesh::MeshDomain::Point
+        if attr.domain == ba_data_abi::blend::mesh::MeshDomain::Point
             && attr.values.len() == mesh.positions.len()
         {
             attr.values = kept_points.iter().map(|&p| attr.values[p]).collect();
         }
     }
     for color in &mut mesh.colors {
-        if color.domain == ba_blend::mesh::MeshDomain::Point
+        if color.domain == ba_data_abi::blend::mesh::MeshDomain::Point
             && color.values.len() == mesh.positions.len()
         {
             color.values = kept_points.iter().map(|&p| color.values[p]).collect();

@@ -11,7 +11,7 @@ use super::{NativeCommandContext, NativeRegistry};
 use crate::SessionState;
 use crate::blend_digest::{IdDigest, IdDigestCategory, diff_id_digests, digest_blend_ids_doc};
 use crate::state::{SceneAccess, SnapshotMeta};
-use ba_blend::{Blend, Endian};
+use ba_data_abi::blend::{Blend, Endian};
 use ba_core::dom::NativeEngine;
 use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Map, Value, json};

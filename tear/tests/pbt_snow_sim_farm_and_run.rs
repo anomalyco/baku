@@ -54,7 +54,7 @@ use ba_fluid_gpu::{
     gpu_context::gpu_available,
     mesher::FluidMesh,
 };
-use ba_frames::{FrameFormat, Frozen, KeyHasher, Store, binary as fb, path_for};
+use ba_data_abi::frames::{FrameFormat, Frozen, KeyHasher, Store, binary as fb, path_for};
 use ba_imaging::{
     ExrChannels, ExrCodec, ExrDepth, ExrOptions, ExrPass, ExrWindow, PngChannels,
     encode_exr_multilayer, encode_exr_single, encode_png_rgba8,

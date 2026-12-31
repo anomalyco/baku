@@ -1,0 +1,2639 @@
+namespace ba_data
+
+// Pure-Blood RPC dispatcher for ba_ext (opcodes 0x0700..=0x07FF).
+// Every manifest/guide/codec/registry/loader operation executes in ba_ext;
+// this file only marshals packed little-endian W/R payloads and owns the
+// handle tables (NativeExtRegistry handles in SLOT_EXT_REGISTRIES, loaded
+// extension instances in the spare hot slot 15).
+
+priv const DE_SLOT_LOADED_EXTS: u32 = 15u32
+
+priv const DE_OP_HOST_TARGET_TRIPLE: u32 = 0x0700u32
+priv const DE_OP_TARGET_DLL_AFFIXES: u32 = 0x0701u32
+priv const DE_OP_TARGET_LIB_FILENAMES: u32 = 0x0702u32
+priv const DE_OP_RESOLVE_LIBRARY_PATH: u32 = 0x0703u32
+priv const DE_OP_BLOOD_ENTRY_FOR_DIR: u32 = 0x0704u32
+priv const DE_OP_PROBE_LIBRARY_LOADABLE: u32 = 0x0705u32
+priv const DE_OP_PARSE_MANIFEST_TOML: u32 = 0x0706u32
+priv const DE_OP_DEFAULT_SEARCH_DIRS: u32 = 0x0707u32
+priv const DE_OP_DISCOVER_MANIFESTS: u32 = 0x0708u32
+
+priv const DE_OP_IS_SAFE_GUIDE_TOPIC_SLUG: u32 = 0x0710u32
+priv const DE_OP_GUIDE_HEADING_SLUG: u32 = 0x0711u32
+priv const DE_OP_EXTRACT_GUIDE_SECTIONS: u32 = 0x0712u32
+priv const DE_OP_FIND_GUIDE_SECTION: u32 = 0x0713u32
+priv const DE_OP_GUIDE_TOPIC_NAMES: u32 = 0x0714u32
+priv const DE_OP_FIND_SUBGUIDE: u32 = 0x0715u32
+priv const DE_OP_DISCOVER_GUIDES_IN_DIRS: u32 = 0x0716u32
+priv const DE_OP_DISCOVER_GUIDES: u32 = 0x0717u32
+priv const DE_OP_FIND_GUIDE: u32 = 0x0718u32
+
+priv const DE_OP_SET_DEFAULT_HOST_LOOKUP: u32 = 0x0720u32
+priv const DE_OP_DEFAULT_HOST_LOOKUP: u32 = 0x0721u32
+
+priv const DE_OP_ENCODE_PANEL_V2: u32 = 0x0730u32
+priv const DE_OP_DECODE_PANEL_V2: u32 = 0x0731u32
+priv const DE_OP_ENCODE_OVERLAY_V1: u32 = 0x0732u32
+priv const DE_OP_DECODE_OVERLAY_V1: u32 = 0x0733u32
+priv const DE_OP_ENCODE_OVERLAY_EVENT_V1: u32 = 0x0734u32
+priv const DE_OP_DECODE_OVERLAY_EVENT_V1: u32 = 0x0735u32
+priv const DE_OP_ENCODE_EXT_LIST_V2: u32 = 0x0736u32
+priv const DE_OP_DECODE_EXT_LIST_V2: u32 = 0x0737u32
+priv const DE_OP_DECODE_EVAL_V2: u32 = 0x0738u32
+priv const DE_OP_DECODE_EVAL: u32 = 0x0739u32
+priv const DE_OP_CHANNEL_HASH: u32 = 0x073Au32
+priv const DE_OP_ENCODE_INPUTS_EX: u32 = 0x073Bu32
+priv const DE_OP_DECODE_LIBRARY: u32 = 0x073Cu32
+priv const DE_OP_DECODE_APPLY: u32 = 0x073Du32
+
+priv const DE_OP_REG_NEW: u32 = 0x0740u32
+priv const DE_OP_REG_DROP: u32 = 0x0741u32
+priv const DE_OP_REG_SET_LOOKUP: u32 = 0x0742u32
+priv const DE_OP_REG_LOAD_PATH: u32 = 0x0743u32
+priv const DE_OP_REG_DISCOVER_AND_LOAD: u32 = 0x0744u32
+priv const DE_OP_REG_LIST: u32 = 0x0745u32
+priv const DE_OP_REG_GET_EXTENSION: u32 = 0x0746u32
+priv const DE_OP_REG_BLOOD_PACKAGES: u32 = 0x0747u32
+priv const DE_OP_REG_CALL_OP: u32 = 0x0748u32
+priv const DE_OP_REG_DEFAULT_STATE: u32 = 0x0749u32
+priv const DE_OP_REG_VALIDATE_STATE: u32 = 0x074Au32
+priv const DE_OP_REG_BLEND_STATE: u32 = 0x074Bu32
+priv const DE_OP_REG_EVAL: u32 = 0x074Cu32
+priv const DE_OP_REG_EVALUATOR_INSTANCE: u32 = 0x074Du32
+priv const DE_OP_REG_EXT_ID_FOR_EVALUATOR: u32 = 0x074Eu32
+priv const DE_OP_REG_SLOT_ID_FOR_EVALUATOR: u32 = 0x074Fu32
+priv const DE_OP_REG_MANIFEST_FOR_EVALUATOR: u32 = 0x0750u32
+priv const DE_OP_REG_MANIFEST_FOR_EXTENSION: u32 = 0x0751u32
+priv const DE_OP_REG_ACTOR: u32 = 0x0752u32
+priv const DE_OP_REG_ACTOR_SETUP: u32 = 0x0753u32
+priv const DE_OP_REG_LIBRARY_INFO: u32 = 0x0754u32
+priv const DE_OP_REG_LIBRARY_LISTING: u32 = 0x0755u32
+priv const DE_OP_REG_LIBRARY_APPLY: u32 = 0x0756u32
+priv const DE_OP_REG_BUILD_PANEL: u32 = 0x0757u32
+priv const DE_OP_REG_BUILD_OVERLAY: u32 = 0x0758u32
+priv const DE_OP_REG_OVERLAY_EVENT: u32 = 0x0759u32
+priv const DE_OP_REG_SLOT_ID_FOR_PANEL: u32 = 0x075Au32
+priv const DE_OP_REG_SLOT_ID_FOR_OVERLAY: u32 = 0x075Bu32
+
+priv const DE_OP_LOADED_LOAD: u32 = 0x0760u32
+priv const DE_OP_LOADED_DROP: u32 = 0x0761u32
+priv const DE_OP_LOADED_INFO: u32 = 0x0762u32
+priv const DE_OP_LOADED_CALL_OP: u32 = 0x0763u32
+priv const DE_OP_LOADED_DEFAULT_STATE: u32 = 0x0764u32
+priv const DE_OP_LOADED_VALIDATE_STATE: u32 = 0x0765u32
+priv const DE_OP_LOADED_BLEND_STATE: u32 = 0x0766u32
+priv const DE_OP_LOADED_EVAL: u32 = 0x0767u32
+priv const DE_OP_LOADED_BUILD_PANEL: u32 = 0x0768u32
+priv const DE_OP_LOADED_BUILD_OVERLAY: u32 = 0x0769u32
+priv const DE_OP_LOADED_OVERLAY_EVENT: u32 = 0x076Au32
+
+// =============================================================================
+// Registry handle table (SLOT_EXT_REGISTRIES) and loaded-ext table (slot 15)
+// =============================================================================
+
+priv fn de_rroot() -> std.sync.Shared<std.sync.Mutex<MutexTable<u64>>> needs { DataOs } {
+    mt_root<u64>(SLOT_EXT_REGISTRIES)
+}
+
+priv fn de_rroot_release(move root: std.sync.Shared<std.sync.Mutex<MutexTable<u64>>>) {
+    std.sync.Shared.release_mutex_with<MutexTable<u64>>(move root, { move tbl => mt_drop(move tbl) })
+}
+
+priv fn de_rreg_get_raw(handle: u64) -> Option<u64> needs { DataOs } {
+    let root = de_rroot()
+    let opt = std.sync.Shared.with_mutex(root, { mut tbl => mt_get(tbl, handle) })
+    de_rroot_release(move root)
+    let .Some(t) = opt else { return .None }
+    let raw = std.sync.Shared.with_mutex(t, { mut v => v })
+    std.sync.Shared.release_mutex(t)
+    .Some(raw)
+}
+
+priv fn de_rreg_insert_raw(raw: u64) -> u64 needs { DataOs } {
+    let root = de_rroot()
+    let id = std.sync.Shared.with_mutex(root, { mut tbl => mt_insert(mut tbl, raw) })
+    de_rroot_release(move root)
+    id
+}
+
+priv fn de_rreg_take_raw(handle: u64) -> Option<u64> needs { DataOs } {
+    let root = de_rroot()
+    let taken = std.sync.Shared.with_mutex(root, { mut tbl => mt_take(mut tbl, handle) })
+    de_rroot_release(move root)
+    let .Some(t) = taken else { return .None }
+    let raw = std.sync.Shared.with_mutex(t, { mut v => v })
+    std.sync.Shared.release_mutex(t)
+    .Some(raw)
+}
+
+priv fn de_reg_release(move s: std.sync.Shared<ba_ext.NativeExtRegistry>) {
+    std.sync.Shared.release_with<ba_ext.NativeExtRegistry>(move s, { move r => ba_ext.NativeExtRegistry.release(move r) })
+}
+
+priv fn de_reg_borrow(handle: u64) -> Option<std.sync.Shared<ba_ext.NativeExtRegistry>> needs { DataOs } {
+    let .Some(raw) = de_rreg_get_raw(handle) else { return .None }
+    while true {
+        let got = std.hot.try_with_box<std.sync.Shared<ba_ext.NativeExtRegistry>, std.sync.Shared<ba_ext.NativeExtRegistry>>(raw, { s => s.share() })
+        match move got {
+            .Some(s) => return .Some(s)
+            .None => {
+                match de_rreg_get_raw(handle) {
+                    .Some(now) => {
+                        if now != raw {
+                            return .None
+                        }
+                    }
+                    .None => return .None
+                }
+                DataOs.yield_now()
+            }
+        }
+    }
+    .None
+}
+
+priv fn de_reg_new_handle(lookup: u64) -> u64 needs { DataOs } {
+    let reg = if lookup == 0u64 { ba_ext.NativeExtRegistry.new() } else { ba_ext.NativeExtRegistry.with_host_lookup(lookup) }
+    let s = std.sync.Shared.new<ba_ext.NativeExtRegistry>(move reg)
+    let raw = match std.hot.try_box_new_shared<std.sync.Shared<ba_ext.NativeExtRegistry>>(move s) {
+        .Ok(h) => h
+        .Err(back) => {
+            de_reg_release(move back)
+            0u64
+        }
+    }
+    if raw == 0u64 {
+        return 0u64
+    }
+    de_rreg_insert_raw(raw)
+}
+
+priv fn de_reg_drop_handle(handle: u64) -> bool needs { DataOs } {
+    let .Some(raw) = de_rreg_take_raw(handle) else { return false }
+    let opt = std.hot.try_box_into_inner<std.sync.Shared<ba_ext.NativeExtRegistry>>(raw)
+    match opt {
+        .Some(s) => {
+            de_reg_release(move s)
+            true
+        }
+        .None => false
+    }
+}
+
+priv fn de_lroot() -> std.sync.Shared<std.sync.Mutex<MutexTable<ba_ext.LoadedNativeExt>>> needs { DataOs } {
+    mt_root<ba_ext.LoadedNativeExt>(DE_SLOT_LOADED_EXTS)
+}
+
+priv fn de_lroot_release(move root: std.sync.Shared<std.sync.Mutex<MutexTable<ba_ext.LoadedNativeExt>>>) {
+    std.sync.Shared.release_mutex_with<MutexTable<ba_ext.LoadedNativeExt>>(move root, { move tbl => mt_drop(move tbl) })
+}
+
+priv fn de_ld_insert(move e: ba_ext.LoadedNativeExt) -> u64 needs { DataOs } {
+    let root = de_lroot()
+    let id = std.sync.Shared.with_mutex(root, { mut tbl => mt_insert(mut tbl, move e) })
+    de_lroot_release(move root)
+    id
+}
+
+priv fn de_ld_copy(handle: u64) -> Option<ba_ext.LoadedNativeExt> needs { DataOs } {
+    let root = de_lroot()
+    let opt = std.sync.Shared.with_mutex(root, { mut tbl => mt_get(tbl, handle) })
+    de_lroot_release(move root)
+    let .Some(t) = opt else { return .None }
+    let copy = std.sync.Shared.with_mutex(t, { e => e.clone() })
+    std.sync.Shared.release_mutex(t)
+    .Some(copy)
+}
+
+priv fn de_ld_take(handle: u64) -> Option<ba_ext.LoadedNativeExt> needs { DataOs } {
+    let root = de_lroot()
+    let taken = std.sync.Shared.with_mutex(root, { mut tbl => mt_take(mut tbl, handle) })
+    de_lroot_release(move root)
+    let .Some(t) = taken else { return .None }
+    let copy = std.sync.Shared.with_mutex(t, { e => e.clone() })
+    std.sync.Shared.release_mutex(t)
+    .Some(copy)
+}
+
+// =============================================================================
+// W/R helpers
+// =============================================================================
+
+priv fn de_ok_empty(wfp: u64, wctx: u64) -> i32 needs { DataOs } {
+    let w = W.new()
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_w_f32_6(mut w: W, xs: [f32; 6]) {
+    for i in 0u64..6u64 {
+        w.f32(xs[i])
+    }
+}
+
+priv fn de_r_f32_6(mut r: R) -> Result<[f32; 6], str> {
+    let out: [f32; 6] = [0.0f32; 6]
+    for i in 0u64..6u64 {
+        out[i] = r.f32()?
+    }
+    .Ok(out)
+}
+
+priv fn de_w_f32_12(mut w: W, xs: [f32; 12]) {
+    for i in 0u64..12u64 {
+        w.f32(xs[i])
+    }
+}
+
+priv fn de_r_f32_12(mut r: R) -> Result<[f32; 12], str> {
+    let out: [f32; 12] = [0.0f32; 12]
+    for i in 0u64..12u64 {
+        out[i] = r.f32()?
+    }
+    .Ok(out)
+}
+
+priv fn de_w_err(mut w: W, e: ba_ext.NativeExtError) {
+    let tg = ba_ext.NativeExtError.tag(e.clone())
+    w.u8(tg)
+    match e {
+        .Io { path, message } => {
+            w.str(path)
+            w.str(message)
+        }
+        .ManifestParse { path, message } => {
+            w.str(path)
+            w.str(message)
+        }
+        .InvalidManifest { path, message } => {
+            w.str(path)
+            w.str(message)
+        }
+        .PathConfinement { detail } => w.str(detail)
+        .LoadLibrary { path, message } => {
+            w.str(path)
+            w.str(message)
+        }
+        .MissingSymbol { path, symbol } => {
+            w.str(path)
+            w.str(symbol)
+        }
+        .AbiMismatch { path, expected, actual } => {
+            w.str(path)
+            w.u32(expected)
+            w.u32(actual)
+        }
+        .StructSizeTooSmall { path, min, actual } => {
+            w.str(path)
+            w.u64(min)
+            w.u32(actual)
+        }
+        .InvalidDescriptor { ext_id, detail } => {
+            w.str(ext_id)
+            w.str(detail)
+        }
+        .Duplicate { kind, name } => {
+            w.str(kind)
+            w.str(name)
+        }
+        .NotFound { kind, name } => {
+            w.str(kind)
+            w.str(name)
+        }
+        .CallFailed { target, status, detail } => {
+            w.str(target)
+            w.i32(status)
+            w.str(detail)
+        }
+        .Trapped { target, code, detail } => {
+            w.str(target)
+            w.i32(code)
+            w.str(detail)
+        }
+        .Panicked { target } => w.str(target)
+        .InvalidBinary { format: fmt, detail } => {
+            w.str(fmt)
+            w.str(detail)
+        }
+    }
+}
+
+priv fn de_err(wfp: u64, wctx: u64, e: ba_ext.NativeExtError) -> i32 needs { DataOs } {
+    let w = W.new()
+    de_w_err(mut w, e)
+    DataOs.write_out(wfp, wctx, W.view_of(w))
+    1i32
+}
+
+priv fn de_w_pkg(mut w: W, b: ba_ext.BloodPackageSpec) {
+    w.str(b.package_name)
+    w.str(b.package_dir)
+}
+
+priv fn de_r_pkg(mut r: R) -> Result<ba_ext.BloodPackageSpec, str> {
+    let package_name = r.str()?
+    let package_dir = r.str()?
+    .Ok(ba_ext.BloodPackageSpec { package_name: move package_name, package_dir: move package_dir })
+}
+
+priv fn de_w_opt_pkg(mut w: W, b: Option<ba_ext.BloodPackageSpec>) {
+    match b {
+        .Some(v) => {
+            w.bool(true)
+            de_w_pkg(mut w, v)
+        }
+        .None => w.bool(false)
+    }
+}
+
+priv fn de_r_opt_pkg(mut r: R) -> Result<Option<ba_ext.BloodPackageSpec>, str> {
+    if r.bool()? {
+        .Ok(.Some(de_r_pkg(mut r)?))
+    } else {
+        .Ok(.None)
+    }
+}
+
+priv fn de_w_caps(mut w: W, c: ba_ext.ExtCapabilities) {
+    w.strs(c.ops.view_of())
+    w.strs(c.state_slots.view_of())
+    w.strs(c.evaluators.view_of())
+    w.strs(c.panels.view_of())
+    w.strs(c.overlays.view_of())
+}
+
+priv fn de_r_caps(mut r: R) -> Result<ba_ext.ExtCapabilities, str> {
+    let ops = r.strs()?
+    let state_slots = r.strs()?
+    let evaluators = r.strs()?
+    let panels = r.strs()?
+    let overlays = r.strs()?
+    .Ok(ba_ext.ExtCapabilities {
+        ops: move ops,
+        state_slots: move state_slots,
+        evaluators: move evaluators,
+        panels: move panels,
+        overlays: move overlays,
+    })
+}
+
+priv fn de_w_manifest(mut w: W, m: ba_ext.NativeExtManifest) {
+    w.str(m.id)
+    w.str(m.version)
+    w.str(m.name)
+    w.str(m.summary)
+    w.u32(m.abi_version)
+    w.str(m.library_name)
+    w.opt_str(m.entry)
+    w.opt_str(m.repository)
+    w.opt_str(m.homepage)
+    w.opt_str(m.source)
+    w.opt_str(m.commit)
+    let rel = m.releases
+    w.u64(rel.len())
+    for k in rel.keys_view() {
+        w.str(k)
+        match rel.lookup(k) {
+            .Some(v) => w.str(v)
+            .None => w.str("")
+        }
+    }
+    w.str(m.manifest_path)
+    w.str(m.root_dir)
+    w.opt_str(m.library_path)
+    de_w_opt_pkg(mut w, m.blood_package)
+    de_w_caps(mut w, m.capabilities)
+}
+
+priv fn de_r_manifest(mut r: R) -> Result<ba_ext.NativeExtManifest, str> {
+    let id = r.str()?
+    let version = r.str()?
+    let name = r.str()?
+    let summary = r.str()?
+    let abi_version = r.u32()?
+    let library_name = r.str()?
+    let entry = r.opt_str()?
+    let repository = r.opt_str()?
+    let homepage = r.opt_str()?
+    let source = r.opt_str()?
+    let commit = r.opt_str()?
+    let n = r.u64()?
+    let releases = Map.new<str, str>()
+    for _ in 0u64..n {
+        let k = r.str()?
+        let v = r.str()?
+        releases.insert(move k, move v)
+    }
+    let manifest_path = r.str()?
+    let root_dir = r.str()?
+    let library_path = r.opt_str()?
+    let blood_package = de_r_opt_pkg(mut r)?
+    let capabilities = de_r_caps(mut r)?
+    .Ok(ba_ext.NativeExtManifest {
+        id: move id,
+        version: move version,
+        name: move name,
+        summary: move summary,
+        abi_version: abi_version,
+        library_name: move library_name,
+        entry: move entry,
+        repository: move repository,
+        homepage: move homepage,
+        source: move source,
+        commit: move commit,
+        releases: move releases,
+        manifest_path: move manifest_path,
+        root_dir: move root_dir,
+        library_path: move library_path,
+        blood_package: move blood_package,
+        capabilities: move capabilities,
+    })
+}
+
+priv fn de_w_opt_manifest(mut w: W, m: Option<ba_ext.NativeExtManifest>) {
+    match m {
+        .Some(v) => {
+            w.bool(true)
+            de_w_manifest(mut w, v)
+        }
+        .None => w.bool(false)
+    }
+}
+
+priv fn de_r_opt_manifest(mut r: R) -> Result<Option<ba_ext.NativeExtManifest>, str> {
+    if r.bool()? {
+        .Ok(.Some(de_r_manifest(mut r)?))
+    } else {
+        .Ok(.None)
+    }
+}
+
+priv fn de_w_guide(mut w: W, g: ba_ext.ExtensionGuide) {
+    w.str(g.id)
+    w.str(g.dir_name)
+    w.str(g.summary)
+    w.str(g.root_dir)
+    w.str(g.path)
+    w.u64(g.subguides.len())
+    let i: u64 = 0u64
+    while i < g.subguides.len() {
+        let sg = g.subguides[i]
+        w.str(sg.topic)
+        w.str(sg.path)
+        i = i + 1u64
+    }
+}
+
+priv fn de_r_guide(mut r: R) -> Result<ba_ext.ExtensionGuide, str> {
+    let id = r.str()?
+    let dir_name = r.str()?
+    let summary = r.str()?
+    let root_dir = r.str()?
+    let path = r.str()?
+    let n = r.u64()?
+    let rem = r.rem()
+    let cap = if n > rem / 16u64 { rem / 16u64 } else { n }
+    let subguides = Vec.with_capacity<ba_ext.ExtensionSubGuide>(cap)
+    for _ in 0u64..n {
+        let topic = r.str()?
+        let sgm_path = r.str()?
+        subguides.push(ba_ext.ExtensionSubGuide { topic: move topic, path: move sgm_path })
+    }
+    .Ok(ba_ext.ExtensionGuide {
+        id: move id,
+        dir_name: move dir_name,
+        summary: move summary,
+        root_dir: move root_dir,
+        path: move path,
+        subguides: move subguides,
+    })
+}
+
+priv fn de_w_channel_info(mut w: W, c: ba_ext.NativeChannelInfo) {
+    w.str(c.name)
+    w.u32(ba_ext.ChannelKind.code(c.kind))
+    w.u32(c.flags)
+    w.f32_4(c.value)
+    w.f32_2(c.range)
+}
+
+priv fn de_w_actor_info(mut w: W, a: ba_ext.NativeActorInfo) {
+    w.str(a.eval_id)
+    w.u32(a.flags)
+    w.u64(a.channels.len())
+    let i: u64 = 0u64
+    while i < a.channels.len() {
+        de_w_channel_info(mut w, a.channels[i])
+        i = i + 1u64
+    }
+}
+
+priv fn de_w_library_info(mut w: W, li: ba_ext.NativeLibraryInfo) {
+    w.str(li.library_id)
+    w.str(li.title)
+    w.str(li.slot_id)
+    w.u32(li.flags)
+}
+
+priv fn de_w_ext_info(mut w: W, x: ba_ext.NativeExtInfo) {
+    w.str(x.ext_id)
+    w.str(x.version)
+    w.str(x.name)
+    w.str(x.summary)
+    w.str(x.library_path)
+    w.u64(x.ops.len())
+    let oi: u64 = 0u64
+    while oi < x.ops.len() {
+        let o = x.ops[oi]
+        w.str(o.name)
+        w.str(o.doc)
+        w.u32(o.req_schema_tag)
+        w.u32(o.resp_schema_tag)
+        w.u32(o.flags)
+        oi = oi + 1u64
+    }
+    w.u64(x.state_slots.len())
+    let si: u64 = 0u64
+    while si < x.state_slots.len() {
+        let sl = x.state_slots[si]
+        w.str(sl.slot_id)
+        w.u32(sl.magic)
+        w.u32(sl.version)
+        w.u32(sl.byte_size)
+        w.bool(sl.blendable)
+        si = si + 1u64
+    }
+    w.u64(x.evaluators.len())
+    let ei: u64 = 0u64
+    while ei < x.evaluators.len() {
+        let ev = x.evaluators[ei]
+        w.str(ev.eval_id)
+        w.str(ev.slot_id)
+        w.u32(ev.flags)
+        ei = ei + 1u64
+    }
+    w.u64(x.panels.len())
+    let pi: u64 = 0u64
+    while pi < x.panels.len() {
+        let pn = x.panels[pi]
+        w.str(pn.panel_id)
+        w.str(pn.title)
+        w.str(pn.slot_id)
+        w.u32(pn.flags)
+        pi = pi + 1u64
+    }
+    w.u64(x.overlays.len())
+    let vi: u64 = 0u64
+    while vi < x.overlays.len() {
+        let ov = x.overlays[vi]
+        w.str(ov.overlay_id)
+        w.str(ov.slot_id)
+        w.u32(ov.flags)
+        vi = vi + 1u64
+    }
+    w.str(x.root_dir)
+    w.str(x.assets_dir)
+    w.u64(x.actors.len())
+    let ai: u64 = 0u64
+    while ai < x.actors.len() {
+        de_w_actor_info(mut w, x.actors[ai])
+        ai = ai + 1u64
+    }
+    w.u64(x.libraries.len())
+    let lj: u64 = 0u64
+    while lj < x.libraries.len() {
+        de_w_library_info(mut w, x.libraries[lj])
+        lj = lj + 1u64
+    }
+}
+
+priv fn de_r_ext_info(mut r: R) -> Result<ba_ext.NativeExtInfo, str> {
+    let ext_id = r.str()?
+    let version = r.str()?
+    let name = r.str()?
+    let summary = r.str()?
+    let library_path = r.str()?
+    let on = r.u64()?
+    let ocap = if on > r.rem() / 32u64 { r.rem() / 32u64 } else { on }
+    let ops = Vec.with_capacity<ba_ext.NativeOpInfo>(ocap)
+    for _ in 0u64..on {
+        let onm = r.str()?
+        let d = r.str()?
+        let req_schema_tag = r.u32()?
+        let resp_schema_tag = r.u32()?
+        let flags = r.u32()?
+        ops.push(ba_ext.NativeOpInfo {
+            name: move onm,
+            doc: move d,
+            req_schema_tag: req_schema_tag,
+            resp_schema_tag: resp_schema_tag,
+            flags: flags,
+        })
+    }
+    let sn = r.u64()?
+    let scap = if sn > r.rem() / 24u64 { r.rem() / 24u64 } else { sn }
+    let state_slots = Vec.with_capacity<ba_ext.NativeSlotInfo>(scap)
+    for _ in 0u64..sn {
+        let sid = r.str()?
+        let magic = r.u32()?
+        let sver = r.u32()?
+        let byte_size = r.u32()?
+        let blendable = r.bool()?
+        state_slots.push(ba_ext.NativeSlotInfo {
+            slot_id: move sid,
+            magic: magic,
+            version: sver,
+            byte_size: byte_size,
+            blendable: blendable,
+        })
+    }
+    let en = r.u64()?
+    let ecap = if en > r.rem() / 24u64 { r.rem() / 24u64 } else { en }
+    let evaluators = Vec.with_capacity<ba_ext.NativeEvaluatorInfo>(ecap)
+    for _ in 0u64..en {
+        let eid = r.str()?
+        let sid = r.str()?
+        let flags = r.u32()?
+        evaluators.push(ba_ext.NativeEvaluatorInfo { eval_id: move eid, slot_id: move sid, flags: flags })
+    }
+    let pn = r.u64()?
+    let pcap = if pn > r.rem() / 32u64 { r.rem() / 32u64 } else { pn }
+    let panels = Vec.with_capacity<ba_ext.NativePanelInfo>(pcap)
+    for _ in 0u64..pn {
+        let pid = r.str()?
+        let ptitle = r.str()?
+        let sid = r.str()?
+        let flags = r.u32()?
+        panels.push(ba_ext.NativePanelInfo { panel_id: move pid, title: move ptitle, slot_id: move sid, flags: flags })
+    }
+    let vn = r.u64()?
+    let vcap = if vn > r.rem() / 24u64 { r.rem() / 24u64 } else { vn }
+    let overlays = Vec.with_capacity<ba_ext.NativeOverlayInfo>(vcap)
+    for _ in 0u64..vn {
+        let oid = r.str()?
+        let sid = r.str()?
+        let flags = r.u32()?
+        overlays.push(ba_ext.NativeOverlayInfo { overlay_id: move oid, slot_id: move sid, flags: flags })
+    }
+    let root_dir = r.str()?
+    let assets_dir = r.str()?
+    let an = r.u64()?
+    let acap = if an > r.rem() / 32u64 { r.rem() / 32u64 } else { an }
+    let actors = Vec.with_capacity<ba_ext.NativeActorInfo>(acap)
+    for _ in 0u64..an {
+        let eid = r.str()?
+        let flags = r.u32()?
+        let cn = r.u64()?
+        let ccap = if cn > r.rem() / 28u64 { r.rem() / 28u64 } else { cn }
+        let channels = Vec.with_capacity<ba_ext.NativeChannelInfo>(ccap)
+        for _ in 0u64..cn {
+            let cname = r.str()?
+            let kcode = r.u32()?
+            let kind = match ba_ext.ChannelKind.from_code(kcode) {
+                .Some(k) => k
+                .None => return .Err("unknown ba_data channel kind code ${kcode}")
+            }
+            let cflags = r.u32()?
+            let value = r.f32_4()?
+            let range = r.f32_2()?
+            channels.push(ba_ext.NativeChannelInfo { name: move cname, kind: kind, flags: cflags, value: value, range: range })
+        }
+        actors.push(ba_ext.NativeActorInfo { eval_id: move eid, flags: flags, channels: move channels })
+    }
+    let ln = r.u64()?
+    let lcap = if ln > r.rem() / 32u64 { r.rem() / 32u64 } else { ln }
+    let libraries = Vec.with_capacity<ba_ext.NativeLibraryInfo>(lcap)
+    for _ in 0u64..ln {
+        let lid = r.str()?
+        let ltitle = r.str()?
+        let sid = r.str()?
+        let flags = r.u32()?
+        libraries.push(ba_ext.NativeLibraryInfo { library_id: move lid, title: move ltitle, slot_id: move sid, flags: flags })
+    }
+    .Ok(ba_ext.NativeExtInfo {
+        ext_id: move ext_id,
+        version: move version,
+        name: move name,
+        summary: move summary,
+        library_path: move library_path,
+        ops: move ops,
+        state_slots: move state_slots,
+        evaluators: move evaluators,
+        panels: move panels,
+        overlays: move overlays,
+        root_dir: move root_dir,
+        assets_dir: move assets_dir,
+        actors: move actors,
+        libraries: move libraries,
+    })
+}
+
+priv fn de_w_opt_ext_info(mut w: W, x: Option<ba_ext.NativeExtInfo>) {
+    match x {
+        .Some(v) => {
+            w.bool(true)
+            de_w_ext_info(mut w, v)
+        }
+        .None => w.bool(false)
+    }
+}
+
+priv fn de_w_library_item(mut w: W, it: ba_ext.LibraryItem) {
+    w.str(it.id)
+    w.str(it.label)
+    w.str(it.category)
+    w.strs(it.tags.view_of())
+    w.u32(it.thumb_format)
+    w.u32(it.thumb_size[0])
+    w.u32(it.thumb_size[1])
+    w.bytes(it.thumb.view_of())
+}
+
+priv fn de_w_apply_result(mut w: W, a: ba_ext.ApplyResult) {
+    match a.state {
+        .Some(st) => {
+            w.bool(true)
+            w.bytes(st.view_of())
+        }
+        .None => w.bool(false)
+    }
+    w.u64(a.channels.len())
+    let i: u64 = 0u64
+    while i < a.channels.len() {
+        let c = a.channels[i]
+        w.str(c.name)
+        w.u32(ba_ext.ChannelKind.code(c.kind))
+        w.f32_4(c.v)
+        w.u32(c.id)
+        i = i + 1u64
+    }
+}
+
+priv fn de_w_eval_bone_v2(mut w: W, b: ba_ext.EvalBoneV2) {
+    w.str(b.name)
+    w.i32(b.parent_idx)
+    w.f32_3(b.head)
+    w.f32_3(b.tail)
+    de_w_f32_12(mut w, b.world_mat3x4)
+}
+
+priv fn de_w_eval_v2(mut w: W, o: ba_ext.EvalOutputV2) {
+    w.u16(o.flags)
+    w.u64(o.eval_ns)
+    w.u64(o.meshes.len())
+    let mi: u64 = 0u64
+    while mi < o.meshes.len() {
+        let m = o.meshes[mi]
+        w.str(m.name)
+        w.b4(m.color_rgba)
+        w.f32(m.roughness)
+        w.f32(m.metallic)
+        w.f32_3s(m.positions.view_of())
+        match m.normals {
+            .Some(ns) => {
+                w.bool(true)
+                w.f32_3s(ns.view_of())
+            }
+            .None => w.bool(false)
+        }
+        match m.uvs {
+            .Some(uvs) => {
+                w.bool(true)
+                w.f32_2s(uvs.view_of())
+            }
+            .None => w.bool(false)
+        }
+        w.u64(m.triangles.len())
+        let ti: u64 = 0u64
+        while ti < m.triangles.len() {
+            let t = m.triangles[ti]
+            w.u32(t[0])
+            w.u32(t[1])
+            w.u32(t[2])
+            ti = ti + 1u64
+        }
+        match m.tri_mask_bits {
+            .Some(bs) => {
+                w.bool(true)
+                w.bytes(bs.view_of())
+            }
+            .None => w.bool(false)
+        }
+        mi = mi + 1u64
+    }
+    w.u64(o.bones.len())
+    let bi: u64 = 0u64
+    while bi < o.bones.len() {
+        de_w_eval_bone_v2(mut w, o.bones[bi])
+        bi = bi + 1u64
+    }
+    w.bytes(o.export_blob.view_of())
+    w.bytes(o.metrics_blob.view_of())
+}
+
+priv fn de_w_panel_payload(mut w: W, p: ba_ext.PanelControlPayloadV2) {
+    match p {
+        .SliderF32 { min, max, step, default, value, unit } => {
+            w.u8(0u8)
+            w.f32(min)
+            w.f32(max)
+            w.f32(step)
+            w.f32(default)
+            w.f32(value)
+            w.str(unit)
+        }
+        .SliderI32 { min, max, step, default, value, unit } => {
+            w.u8(1u8)
+            w.i32(min)
+            w.i32(max)
+            w.i32(step)
+            w.i32(default)
+            w.i32(value)
+            w.str(unit)
+        }
+        .Dropdown { value, default, options } => {
+            w.u8(2u8)
+            w.u32(value)
+            w.u32(default)
+            w.u64(options.len())
+            let i: u64 = 0u64
+            while i < options.len() {
+                let opt = options[i]
+                w.u32(opt.0)
+                w.str(opt.1)
+                w.str(opt.2)
+                i = i + 1u64
+            }
+        }
+        .Toggle { value, default, bit_mask } => {
+            w.u8(3u8)
+            w.bool(value)
+            w.bool(default)
+            w.u32(bit_mask)
+        }
+        .Bitmask { value, default, bits } => {
+            w.u8(4u8)
+            w.u32(value)
+            w.u32(default)
+            w.u64(bits.len())
+            let i: u64 = 0u64
+            while i < bits.len() {
+                let bit = bits[i]
+                w.u8(bit.0)
+                w.str(bit.1)
+                w.str(bit.2)
+                i = i + 1u64
+            }
+        }
+        .BlendPad2D { x, y, min_x, max_x, min_y, max_y } => {
+            w.u8(5u8)
+            w.f32(x)
+            w.f32(y)
+            w.f32(min_x)
+            w.f32(max_x)
+            w.f32(min_y)
+            w.f32(max_y)
+        }
+        .BlendTriangle3 { weights, corners, region_idx, regions } => {
+            w.u8(6u8)
+            w.f32_3(weights)
+            w.str(corners[0])
+            w.str(corners[1])
+            w.str(corners[2])
+            w.u8(region_idx)
+            w.strs(regions.view_of())
+        }
+        .ActionButton { payload } => {
+            w.u8(7u8)
+            w.bytes(payload.view_of())
+        }
+        .Group { collapsed } => {
+            w.u8(8u8)
+            w.bool(collapsed)
+        }
+        .Readout { text } => {
+            w.u8(9u8)
+            w.str(text)
+        }
+    }
+}
+
+priv fn de_w_panel(mut w: W, p: ba_ext.PanelV2) {
+    w.u16(p.flags)
+    w.str(p.panel_id)
+    w.str(p.title)
+    w.str(p.slot_id)
+    w.strs(p.tabs.view_of())
+    w.u64(p.sections.len())
+    let si: u64 = 0u64
+    while si < p.sections.len() {
+        let sec = p.sections[si]
+        w.str(sec.id)
+        w.str(sec.title)
+        w.bool(sec.collapsible)
+        w.u8(sec.tab_index)
+        w.u64(sec.controls.len())
+        let ci: u64 = 0u64
+        while ci < sec.controls.len() {
+            let c = sec.controls[ci]
+            w.str(c.id)
+            w.str(c.label)
+            w.u8(c.bind_kind)
+            w.u32(c.byte_offset)
+            w.u32(c.param_id)
+            w.str(c.op_name)
+            de_w_panel_payload(mut w, c.payload)
+            ci = ci + 1u64
+        }
+        si = si + 1u64
+    }
+}
+
+priv fn de_r_panel_payload(mut r: R) -> Result<ba_ext.PanelControlPayloadV2, str> {
+    let tag = r.u8()?
+    if tag == 0u8 {
+        let min = r.f32()?
+        let max = r.f32()?
+        let step = r.f32()?
+        let default = r.f32()?
+        let value = r.f32()?
+        let unit = r.str()?
+        return .Ok(ba_ext.PanelControlPayloadV2.SliderF32 { min: min, max: max, step: step, default: default, value: value, unit: move unit })
+    }
+    if tag == 1u8 {
+        let min = r.i32()?
+        let max = r.i32()?
+        let step = r.i32()?
+        let default = r.i32()?
+        let value = r.i32()?
+        let unit = r.str()?
+        return .Ok(ba_ext.PanelControlPayloadV2.SliderI32 { min: min, max: max, step: step, default: default, value: value, unit: move unit })
+    }
+    if tag == 2u8 {
+        let value = r.u32()?
+        let default = r.u32()?
+        let n = r.u64()?
+        let rem = r.rem()
+        let cap = if n > rem / 24u64 { rem / 24u64 } else { n }
+        let options = Vec.with_capacity<(u32, str, str)>(cap)
+        for _ in 0u64..n {
+            let a = r.u32()?
+            let b = r.str()?
+            let c = r.str()?
+            options.push((a, move b, move c))
+        }
+        return .Ok(ba_ext.PanelControlPayloadV2.Dropdown { value: value, default: default, options: move options })
+    }
+    if tag == 3u8 {
+        let value = r.bool()?
+        let default = r.bool()?
+        let bit_mask = r.u32()?
+        return .Ok(ba_ext.PanelControlPayloadV2.Toggle { value: value, default: default, bit_mask: bit_mask })
+    }
+    if tag == 4u8 {
+        let value = r.u32()?
+        let default = r.u32()?
+        let n = r.u64()?
+        let rem = r.rem()
+        let cap = if n > rem / 17u64 { rem / 17u64 } else { n }
+        let bits = Vec.with_capacity<(u8, str, str)>(cap)
+        for _ in 0u64..n {
+            let a = r.u8()?
+            let b = r.str()?
+            let c = r.str()?
+            bits.push((a, move b, move c))
+        }
+        return .Ok(ba_ext.PanelControlPayloadV2.Bitmask { value: value, default: default, bits: move bits })
+    }
+    if tag == 5u8 {
+        let x = r.f32()?
+        let y = r.f32()?
+        let min_x = r.f32()?
+        let max_x = r.f32()?
+        let min_y = r.f32()?
+        let max_y = r.f32()?
+        return .Ok(ba_ext.PanelControlPayloadV2.BlendPad2D { x: x, y: y, min_x: min_x, max_x: max_x, min_y: min_y, max_y: max_y })
+    }
+    if tag == 6u8 {
+        let weights = r.f32_3()?
+        let c0 = r.str()?
+        let c1 = r.str()?
+        let c2 = r.str()?
+        let region_idx = r.u8()?
+        let regions = r.strs()?
+        return .Ok(ba_ext.PanelControlPayloadV2.BlendTriangle3 { weights: weights, corners: [move c0, move c1, move c2], region_idx: region_idx, regions: move regions })
+    }
+    if tag == 7u8 {
+        let payload = r.bytes_vec()?
+        return .Ok(ba_ext.PanelControlPayloadV2.ActionButton { payload: move payload })
+    }
+    if tag == 8u8 {
+        let collapsed = r.bool()?
+        return .Ok(ba_ext.PanelControlPayloadV2.Group { collapsed: collapsed })
+    }
+    if tag == 9u8 {
+        let text = r.str()?
+        return .Ok(ba_ext.PanelControlPayloadV2.Readout { text: move text })
+    }
+    .Err("unknown ba_data panel control payload tag ${tag}")
+}
+
+priv fn de_r_panel(mut r: R) -> Result<ba_ext.PanelV2, str> {
+    let flags = r.u16()?
+    let panel_id = r.str()?
+    let title = r.str()?
+    let slot_id = r.str()?
+    let tabs = r.strs()?
+    let n = r.u64()?
+    let rem0 = r.rem()
+    let scap = if n > rem0 / 32u64 { rem0 / 32u64 } else { n }
+    let sections = Vec.with_capacity<ba_ext.PanelSectionV2>(scap)
+    for _ in 0u64..n {
+        let id = r.str()?
+        let sec_title = r.str()?
+        let collapsible = r.bool()?
+        let tab_index = r.u8()?
+        let cn = r.u64()?
+        let rem1 = r.rem()
+        let ccap = if cn > rem1 / 32u64 { rem1 / 32u64 } else { cn }
+        let controls = Vec.with_capacity<ba_ext.PanelControlV2>(ccap)
+        for _ in 0u64..cn {
+            let cid = r.str()?
+            let label = r.str()?
+            let bind_kind = r.u8()?
+            let byte_offset = r.u32()?
+            let param_id = r.u32()?
+            let op_name = r.str()?
+            let payload = de_r_panel_payload(mut r)?
+            controls.push(ba_ext.PanelControlV2 {
+                id: move cid,
+                label: move label,
+                bind_kind: bind_kind,
+                byte_offset: byte_offset,
+                param_id: param_id,
+                op_name: move op_name,
+                payload: move payload,
+            })
+        }
+        sections.push(ba_ext.PanelSectionV2 {
+            id: move id,
+            title: move sec_title,
+            collapsible: collapsible,
+            tab_index: tab_index,
+            controls: move controls,
+        })
+    }
+    .Ok(ba_ext.PanelV2 {
+        flags: flags,
+        panel_id: move panel_id,
+        title: move title,
+        slot_id: move slot_id,
+        tabs: move tabs,
+        sections: move sections,
+    })
+}
+
+priv fn de_w_overlay(mut w: W, ov: ba_ext.OverlayV1) {
+    w.u16(ov.flags)
+    w.str(ov.overlay_id)
+    w.u64(ov.primitives.len())
+    let i: u64 = 0u64
+    while i < ov.primitives.len() {
+        let pr = ov.primitives[i]
+        w.u8(pr.kind)
+        w.u32(pr.hit_id)
+        w.u32(pr.color_rgba)
+        w.f32(pr.size)
+        w.str(pr.label)
+        w.f32_3s(pr.points.view_of())
+        i = i + 1u64
+    }
+}
+
+priv fn de_r_overlay(mut r: R) -> Result<ba_ext.OverlayV1, str> {
+    let flags = r.u16()?
+    let overlay_id = r.str()?
+    let n = r.u64()?
+    let rem = r.rem()
+    let cap = if n > rem / 48u64 { rem / 48u64 } else { n }
+    let primitives = Vec.with_capacity<ba_ext.OverlayPrimV1>(cap)
+    for _ in 0u64..n {
+        let kind = r.u8()?
+        let hit_id = r.u32()?
+        let color_rgba = r.u32()?
+        let size = r.f32()?
+        let label = r.str()?
+        let points = r.f32_3s()?
+        primitives.push(ba_ext.OverlayPrimV1 {
+            kind: kind,
+            hit_id: hit_id,
+            color_rgba: color_rgba,
+            size: size,
+            label: move label,
+            points: move points,
+        })
+    }
+    .Ok(ba_ext.OverlayV1 { flags: flags, overlay_id: move overlay_id, primitives: move primitives })
+}
+
+priv fn de_w_overlay_event(mut w: W, ev: ba_ext.OverlayEventV1) {
+    w.u8(ev.phase)
+    w.u8(ev.flags)
+    w.u32(ev.hit_id)
+    w.f32_3(ev.pos)
+    w.f32_3(ev.delta)
+    w.f32(ev.frame)
+}
+
+priv fn de_r_overlay_event(mut r: R) -> Result<ba_ext.OverlayEventV1, str> {
+    let phase = r.u8()?
+    let flags = r.u8()?
+    let hit_id = r.u32()?
+    let pos = r.f32_3()?
+    let delta = r.f32_3()?
+    let frame = r.f32()?
+    .Ok(ba_ext.OverlayEventV1 { phase: phase, flags: flags, hit_id: hit_id, pos: pos, delta: delta, frame: frame })
+}
+
+priv fn de_w_opt_normals(mut w: W, n: Option<ba_ext.EvalNormals>) {
+    match n {
+        .Some(v) => {
+            match v {
+                .Point(xs) => {
+                    w.u8(0u8)
+                    w.f32_3s(xs.view_of())
+                }
+                .Corner(xs) => {
+                    w.u8(1u8)
+                    w.f32_3s(xs.view_of())
+                }
+            }
+        }
+        .None => w.u8(2u8)
+    }
+}
+
+priv fn de_w_opt_sim(mut w: W, s: Option<ba_ext.EvalSim>) {
+    match s {
+        .Some(v) => {
+            w.u8(1u8)
+            match v.kind {
+                .Cloth => w.u8(0u8)
+                .Strands => w.u8(1u8)
+            }
+            w.bool(v.self_collide)
+            w.u32(v.substeps)
+            w.f32(v.stiffness)
+            w.f32(v.damping)
+            w.f32(v.gravity)
+            w.f32(v.thickness)
+            w.f32(v.friction)
+            w.f32(v.mass)
+            w.str(v.pins)
+            w.u32(v.guides)
+        }
+        .None => w.u8(0u8)
+    }
+}
+
+priv fn de_w_opt_link(mut w: W, l: Option<ba_ext.EvalLink>) {
+    match l {
+        .Some(v) => {
+            w.u8(1u8)
+            w.u32(v.substeps)
+            match v.kind {
+                .Rod { closed, collide, radius, half_width, bridge, kg_m, stretch_n, bend, bend_flat, twist, friction, damping, layer } => {
+                    w.u8(0u8)
+                    w.bool(closed)
+                    w.u32(collide)
+                    w.f32(radius)
+                    w.f32(half_width)
+                    w.f32(bridge)
+                    w.f32(kg_m)
+                    w.f32(stretch_n)
+                    w.f32(bend)
+                    w.f32(bend_flat)
+                    w.f32(twist)
+                    w.f32_2(friction)
+                    w.f32(damping)
+                    w.i32(layer)
+                }
+                .Body { mass, com, inertia, collide, layer, friction, damping, radius, kinematic } => {
+                    w.u8(1u8)
+                    w.f32(mass)
+                    w.f32_3(com)
+                    de_w_f32_6(mut w, inertia)
+                    w.u32(collide)
+                    w.i32(layer)
+                    w.f32_2(friction)
+                    w.f32_2(damping)
+                    w.f32(radius)
+                    w.bool(kinematic)
+                }
+            }
+            w.u64(v.joints.len())
+            let i: u64 = 0u64
+            while i < v.joints.len() {
+                let j = v.joints[i]
+                w.u32(j.kind)
+                w.u32(j.a_kind)
+                w.u32(j.a_index)
+                w.u32(j.b_kind)
+                w.u32(j.b_index)
+                w.f32_3(j.a_at)
+                w.f32_3(j.b_at)
+                w.f32_3(j.a_axis)
+                w.f32_3(j.b_axis)
+                w.f32_2(j.limit)
+                w.f32(j.compliance)
+                w.f32(j.damping)
+                w.str(j.a_part)
+                w.str(j.b_part)
+                i = i + 1u64
+            }
+        }
+        .None => w.u8(0u8)
+    }
+}
+
+priv fn de_w_opt_bind(mut w: W, b: Option<ba_ext.EvalBind>) {
+    match b {
+        .Some(v) => {
+            w.u8(1u8)
+            w.u32(v.strand)
+            w.str(v.target)
+            w.str(v.attr)
+        }
+        .None => w.u8(0u8)
+    }
+}
+
+priv fn de_w_opt_collider(mut w: W, c: Option<ba_ext.EvalCollider>) {
+    match c {
+        .Some(v) => {
+            w.u8(1u8)
+            w.u32(v.group)
+            w.i32(v.layer)
+            w.f32(v.friction)
+            w.f32(v.thickness)
+            w.f32(v.depth)
+            w.u32s(v.face_groups.view_of())
+        }
+        .None => w.u8(0u8)
+    }
+}
+
+priv fn de_w_opt_solid(mut w: W, s: Option<ba_ext.EvalSolid>) {
+    match s {
+        .Some(v) => {
+            w.u8(1u8)
+            w.u32(v.resolution)
+            w.u32(v.substeps)
+            w.f32(v.young)
+            w.f32(v.poisson)
+            w.f32(v.density)
+            w.f32(v.damping)
+            w.f32(v.friction)
+            w.f32(v.gravity)
+            w.f32(v.core_depth)
+            w.str(v.pins)
+        }
+        .None => w.u8(0u8)
+    }
+}
+
+priv fn de_w_eval_attrs(mut w: W, attrs: [ba_ext.EvalAttribute]) {
+    w.u64(attrs.len())
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        let a = attrs[i]
+        w.str(a.name)
+        match a.domain {
+            .Point => w.u8(0u8)
+            .Corner => w.u8(1u8)
+            .Face => w.u8(2u8)
+            .Strand => w.u8(3u8)
+        }
+        w.u8(a.components)
+        w.f32s(a.values.view_of())
+        i = i + 1u64
+    }
+}
+
+priv fn de_w_eval_mesh(mut w: W, m: ba_ext.EvalMesh) {
+    w.str(m.name)
+    w.u64(m.topology_hash)
+    w.bool(m.flat)
+    w.bool(m.hidden)
+    w.bool(m.collider)
+    w.b4(m.color_rgba)
+    w.f32(m.roughness)
+    w.f32(m.metallic)
+    w.u32(m.subdiv_viewport)
+    w.u32(m.subdiv_render)
+    w.strs(m.materials.view_of())
+    w.f32_3s(m.positions.view_of())
+    de_w_opt_normals(mut w, m.normals)
+    match m.topology {
+        .Some(t) => {
+            w.bool(true)
+            w.bytes(t.face_sizes.view_of())
+            w.u32s(t.corner_verts.view_of())
+            w.u32s(t.face_slots.view_of())
+            w.u64(t.uv_layers.len())
+            let ui: u64 = 0u64
+            while ui < t.uv_layers.len() {
+                let layer = t.uv_layers[ui]
+                w.str(layer.0)
+                w.f32_2s(layer.1.view_of())
+                ui = ui + 1u64
+            }
+            match t.kept {
+                .Some(k) => {
+                    w.bool(true)
+                    w.u32s(k.0.view_of())
+                    w.u32s(k.1.view_of())
+                }
+                .None => w.bool(false)
+            }
+        }
+        .None => w.bool(false)
+    }
+    de_w_eval_attrs(mut w, m.attributes.view_of())
+    de_w_opt_sim(mut w, m.sim)
+    de_w_opt_link(mut w, m.link)
+    de_w_opt_bind(mut w, m.bind)
+    de_w_opt_collider(mut w, m.collider_info)
+    de_w_opt_solid(mut w, m.solid)
+}
+
+priv fn de_w_eval_curves(mut w: W, c: ba_ext.EvalCurves) {
+    w.str(c.name)
+    w.u64(c.topology_hash)
+    w.bool(c.hidden)
+    w.b4(c.color_rgba)
+    w.f32(c.roughness)
+    w.str(c.material)
+    w.f32_3s(c.positions.view_of())
+    match c.radii {
+        .Some(rs) => {
+            w.bool(true)
+            w.f32s(rs.view_of())
+        }
+        .None => w.bool(false)
+    }
+    match c.topology {
+        .Some(t) => {
+            w.bool(true)
+            w.u32s(t.offsets.view_of())
+            match t.surface_uv {
+                .Some(uvs) => {
+                    w.bool(true)
+                    w.f32_2s(uvs.view_of())
+                }
+                .None => w.bool(false)
+            }
+        }
+        .None => w.bool(false)
+    }
+    de_w_eval_attrs(mut w, c.attributes.view_of())
+    de_w_opt_sim(mut w, c.sim)
+    de_w_opt_link(mut w, c.link)
+}
+
+priv fn de_w_eval_output(mut w: W, o: ba_ext.EvalOutput) {
+    w.u16(o.flags)
+    w.u64(o.eval_ns)
+    w.u64(o.meshes.len())
+    let mi: u64 = 0u64
+    while mi < o.meshes.len() {
+        de_w_eval_mesh(mut w, o.meshes[mi])
+        mi = mi + 1u64
+    }
+    w.u64(o.curves.len())
+    let ci: u64 = 0u64
+    while ci < o.curves.len() {
+        de_w_eval_curves(mut w, o.curves[ci])
+        ci = ci + 1u64
+    }
+    w.u64(o.bones.len())
+    let bi: u64 = 0u64
+    while bi < o.bones.len() {
+        de_w_eval_bone_v2(mut w, o.bones[bi])
+        bi = bi + 1u64
+    }
+    w.u64(o.metrics.len())
+    let ei: u64 = 0u64
+    while ei < o.metrics.len() {
+        let m = o.metrics[ei]
+        w.str(m.0)
+        w.f32(m.1)
+        ei = ei + 1u64
+    }
+    w.bytes(o.export_blob.view_of())
+}
+
+// =============================================================================
+// Manifest / guide / codec ops
+// =============================================================================
+
+priv fn de_h_host_target_triple(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let _ = input
+    let s = ba_ext.host_target_triple()
+    let w = W.new()
+    w.str(s)
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_target_dll_affixes(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let target = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let w = W.new()
+    match ba_ext.target_dll_affixes(target) {
+        .Some(pair) => {
+            w.bool(true)
+            w.str(pair.0)
+            w.str(pair.1)
+        }
+        .None => w.bool(false)
+    }
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_target_lib_filenames(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let lib_name = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let target = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let names = ba_ext.target_lib_filenames(lib_name, target)
+    let w = W.new()
+    w.strs(names.view_of())
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_resolve_library_path(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let root = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let lib_name = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let target = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let allow_generic = match r.bool() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    match ba_ext.resolve_library_path_for_target(root, lib_name, target, allow_generic) {
+        .Ok(opt) => {
+            let w = W.new()
+            match opt {
+                .Some(p) => {
+                    w.bool(true)
+                    w.str(p)
+                }
+                .None => w.bool(false)
+            }
+            dos_ok(wfp, wctx, W.view_of(w))
+        }
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_blood_entry_for_dir(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let root = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let manifest = match de_r_manifest(mut r) { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let opt = ba_ext.blood_entry_for_dir(root, manifest)
+    let w = W.new()
+    w.opt_str(opt)
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_probe_library_loadable(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let lib_path = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    match ba_ext.probe_library_loadable(lib_path) {
+        .Ok(_) => de_ok_empty(wfp, wctx)
+        .Err(msg) => dos_err(wfp, wctx, 0u8, msg)
+    }
+}
+
+priv fn de_h_parse_manifest_toml(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let path = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    match ba_ext.parse_manifest_toml(path) {
+        .Ok(m) => {
+            let w = W.new()
+            de_w_manifest(mut w, m)
+            dos_ok(wfp, wctx, W.view_of(w))
+        }
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_default_search_dirs(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let extra = match r.strs() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let project = match r.opt_str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let dirs = ba_ext.default_search_dirs(extra, project)
+    let w = W.new()
+    w.strs(dirs.view_of())
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_discover_manifests(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let extra = match r.strs() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let project = match r.opt_str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let found = ba_ext.discover_manifests(extra, project)
+    let w = W.new()
+    w.u64(found.0.len())
+    let i: u64 = 0u64
+    while i < found.0.len() {
+        de_w_manifest(mut w, found.0[i])
+        i = i + 1u64
+    }
+    w.u64(found.1.len())
+    let j: u64 = 0u64
+    while j < found.1.len() {
+        de_w_err(mut w, found.1[j])
+        j = j + 1u64
+    }
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_is_safe_guide_topic_slug(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let raw = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let ok = ba_ext.is_safe_guide_topic_slug(raw)
+    let w = W.new()
+    w.bool(ok)
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_guide_heading_slug(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let heading = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let slug = ba_ext.guide_heading_slug(heading)
+    let w = W.new()
+    w.str(slug)
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_extract_guide_sections(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let text = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let secs = ba_ext.extract_guide_sections(text)
+    let w = W.new()
+    w.u64(secs.len())
+    let i: u64 = 0u64
+    while i < secs.len() {
+        w.str(secs[i].0)
+        w.str(secs[i].1)
+        i = i + 1u64
+    }
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_find_guide_section(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let text = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let query = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let opt = ba_ext.find_guide_section(text, query)
+    let w = W.new()
+    w.opt_str(opt)
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_guide_topic_names(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let guide = match de_r_guide(mut r) { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let body = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let names = ba_ext.guide_topic_names(guide, body)
+    let w = W.new()
+    w.strs(names.view_of())
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_find_subguide(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let guide = match de_r_guide(mut r) { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let topic = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let opt = ba_ext.find_subguide(guide, topic)
+    let w = W.new()
+    match opt {
+        .Some(sg) => {
+            w.bool(true)
+            w.str(sg.topic)
+            w.str(sg.path)
+        }
+        .None => w.bool(false)
+    }
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_discover_guides_in_dirs(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let dirs = match r.strs() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let found = ba_ext.discover_guides_in_dirs(dirs.view_of())
+    let w = W.new()
+    w.u64(found.len())
+    let i: u64 = 0u64
+    while i < found.len() {
+        de_w_guide(mut w, found[i])
+        i = i + 1u64
+    }
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_discover_guides(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let extra = match r.strs() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let project = match r.opt_str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let found = ba_ext.discover_guides(extra.view_of(), project)
+    let w = W.new()
+    w.u64(found.len())
+    let i: u64 = 0u64
+    while i < found.len() {
+        de_w_guide(mut w, found[i])
+        i = i + 1u64
+    }
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_find_guide(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let n = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let rem = r.rem()
+    let cap = if n > rem / 32u64 { rem / 32u64 } else { n }
+    let guides = Vec.with_capacity<ba_ext.ExtensionGuide>(cap)
+    let i: u64 = 0u64
+    while i < n {
+        match de_r_guide(mut r) {
+            .Ok(g) => guides.push(move g)
+            .Err(e) => return dos_proto_err(wfp, wctx, e)
+        }
+        i = i + 1u64
+    }
+    let query = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let idx: i64 = -1i64
+    match ba_ext.find_guide(guides.view_of(), query) {
+        .Some(hit) => {
+            let j: u64 = 0u64
+            while j < guides.len() {
+                if guides[j].id == hit.id {
+                    idx = j.to_i64()
+                    break
+                }
+                j = j + 1u64
+            }
+        }
+        .None => {}
+    }
+    let w = W.new()
+    if idx < 0i64 {
+        let none_idx: Option<u64> = .None
+        w.opt_u64(none_idx)
+    } else {
+        w.opt_u64(.Some(idx.to_u64()))
+    }
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_set_default_host_lookup(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let lookup = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    ba_ext.set_default_host_lookup(lookup)
+    de_ok_empty(wfp, wctx)
+}
+
+priv fn de_h_default_host_lookup(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let _ = input
+    let lookup = ba_ext.default_host_lookup()
+    let w = W.new()
+    w.u64(lookup)
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_encode_panel_v2(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let panel = match de_r_panel(mut r) { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let bytes = ba_ext.encode_panel_v2(panel)
+    dos_ok(wfp, wctx, bytes.view_of())
+}
+
+priv fn de_h_decode_panel_v2(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let bytes = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    match ba_ext.decode_panel_v2(bytes) {
+        .Ok(p) => {
+            let w = W.new()
+            de_w_panel(mut w, p)
+            dos_ok(wfp, wctx, W.view_of(w))
+        }
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_encode_overlay_v1(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let ov = match de_r_overlay(mut r) { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let bytes = ba_ext.encode_overlay_v1(ov)
+    dos_ok(wfp, wctx, bytes.view_of())
+}
+
+priv fn de_h_decode_overlay_v1(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let bytes = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    match ba_ext.decode_overlay_v1(bytes) {
+        .Ok(ov) => {
+            let w = W.new()
+            de_w_overlay(mut w, ov)
+            dos_ok(wfp, wctx, W.view_of(w))
+        }
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_encode_overlay_event_v1(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let ev = match de_r_overlay_event(mut r) { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let bytes = ba_ext.encode_overlay_event_v1(ev)
+    dos_ok(wfp, wctx, bytes.view_of())
+}
+
+priv fn de_h_decode_overlay_event_v1(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let bytes = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    match ba_ext.decode_overlay_event_v1(bytes) {
+        .Ok(ev) => {
+            let w = W.new()
+            de_w_overlay_event(mut w, ev)
+            dos_ok(wfp, wctx, W.view_of(w))
+        }
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_encode_ext_list_v2(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let n = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let rem = r.rem()
+    let cap = if n > rem / 8u64 { rem / 8u64 } else { n }
+    let infos = Vec.with_capacity<ba_ext.NativeExtInfo>(cap)
+    let i: u64 = 0u64
+    while i < n {
+        match de_r_ext_info(mut r) {
+            .Ok(info) => infos.push(move info)
+            .Err(e) => return dos_proto_err(wfp, wctx, e)
+        }
+        i = i + 1u64
+    }
+    let bytes = ba_ext.encode_ext_list_v2(infos.view_of())
+    dos_ok(wfp, wctx, bytes.view_of())
+}
+
+priv fn de_h_decode_ext_list_v2(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let bytes = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    match ba_ext.decode_ext_list_v2(bytes) {
+        .Ok(infos) => {
+            let w = W.new()
+            w.u64(infos.len())
+            let i: u64 = 0u64
+            while i < infos.len() {
+                de_w_ext_info(mut w, infos[i])
+                i = i + 1u64
+            }
+            dos_ok(wfp, wctx, W.view_of(w))
+        }
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_decode_eval_v2(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let bytes = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    match ba_ext.decode_eval_v2(bytes) {
+        .Ok(out) => {
+            let w = W.new()
+            de_w_eval_v2(mut w, out)
+            dos_ok(wfp, wctx, W.view_of(w))
+        }
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_decode_eval(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let bytes = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    match ba_ext.decode_eval(bytes) {
+        .Ok(out) => {
+            let w = W.new()
+            de_w_eval_output(mut w, out)
+            dos_ok(wfp, wctx, W.view_of(w))
+        }
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_channel_hash(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let name = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let h = ba_ext.channel_hash(name)
+    let w = W.new()
+    w.u64(h)
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_encode_inputs_ex(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let frame = match r.f32() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let fps = match r.f32() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let cn = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let rem0 = r.rem()
+    let ccap = if cn > rem0 / 44u64 { rem0 / 44u64 } else { cn }
+    let channels = Vec.with_capacity<ba_ext.ChannelValue>(ccap)
+    let i: u64 = 0u64
+    while i < cn {
+        let name_hash = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+        let kind_code = match r.u32() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+        let kind = match ba_ext.ChannelKind.from_code(kind_code) {
+            .Some(k) => k
+            .None => return dos_proto_err(wfp, wctx, "unknown ba_data channel kind code ${kind_code}")
+        }
+        let v = match r.f32_4() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+        let id = match r.u32() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+        let previous_id = match r.u32() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+        channels.push(ba_ext.ChannelValue { name_hash: name_hash, kind: kind, v: v, id: id, previous_id: previous_id })
+        i = i + 1u64
+    }
+    let rn = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let rem1 = r.rem()
+    let rcap = if rn > rem1 / 8u64 { rem1 / 8u64 } else { rn }
+    let resident = Vec.with_capacity<u64>(rcap)
+    let ri: u64 = 0u64
+    while ri < rn {
+        match r.u64() {
+            .Ok(h) => resident.push(h)
+            .Err(e) => return dos_proto_err(wfp, wctx, e)
+        }
+        ri = ri + 1u64
+    }
+    let has_world = match r.bool() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let world: Option<[f32; 12]> = if has_world {
+        match de_r_f32_12(mut r) {
+            .Ok(ws) => .Some(ws)
+            .Err(e) => return dos_proto_err(wfp, wctx, e)
+        }
+    } else {
+        .None
+    }
+    let bytes = ba_ext.encode_inputs_ex(frame, fps, channels.view_of(), resident.view_of(), world)
+    dos_ok(wfp, wctx, bytes.view_of())
+}
+
+priv fn de_h_decode_library(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let bytes = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    match ba_ext.decode_library(bytes) {
+        .Ok(items) => {
+            let w = W.new()
+            w.u64(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                de_w_library_item(mut w, items[i])
+                i = i + 1u64
+            }
+            dos_ok(wfp, wctx, W.view_of(w))
+        }
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_decode_apply(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let bytes = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    match ba_ext.decode_apply(bytes) {
+        .Ok(res) => {
+            let w = W.new()
+            de_w_apply_result(mut w, res)
+            dos_ok(wfp, wctx, W.view_of(w))
+        }
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+// =============================================================================
+// Registry ops (descriptor looked up under the lock, invoked outside it)
+// =============================================================================
+
+priv fn de_unknown_reg(wfp: u64, wctx: u64, handle: u64) -> i32 needs { DataOs } {
+    dos_proto_err(wfp, wctx, "unknown extension registry handle ${handle}")
+}
+
+priv fn de_set_lookup_call(reg: ba_ext.NativeExtRegistry, lookup: u64) -> bool {
+    ba_ext.NativeExtRegistry.set_host_lookup(reg, lookup)
+    true
+}
+
+priv fn de_h_reg_new(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let lookup = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let handle = de_reg_new_handle(lookup)
+    if handle == 0u64 {
+        return dos_proto_err(wfp, wctx, "failed to allocate extension registry handle")
+    }
+    let w = W.new()
+    w.u64(handle)
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_reg_drop(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let _ = de_reg_drop_handle(handle)
+    de_ok_empty(wfp, wctx)
+}
+
+priv fn de_h_reg_set_lookup(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let lookup = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let _ = std.sync.Shared.with<ba_ext.NativeExtRegistry, bool>(s, { reg => de_set_lookup_call(reg, lookup) })
+    de_reg_release(move s)
+    de_ok_empty(wfp, wctx)
+}
+
+priv fn de_h_reg_load_path(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let path = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let mode = match r.u8() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let lookup = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let res = if mode == 0u8 {
+        std.sync.Shared.with<ba_ext.NativeExtRegistry, Result<ba_ext.NativeExtInfo, ba_ext.NativeExtError>>(s, { reg => ba_ext.NativeExtRegistry.load_path(reg, path.clone()) })
+    } else {
+        std.sync.Shared.with<ba_ext.NativeExtRegistry, Result<ba_ext.NativeExtInfo, ba_ext.NativeExtError>>(s, { reg => ba_ext.NativeExtRegistry.load_path_with_lookup(reg, path.clone(), lookup) })
+    }
+    de_reg_release(move s)
+    match res {
+        .Ok(info) => {
+            let w = W.new()
+            de_w_ext_info(mut w, info)
+            dos_ok(wfp, wctx, W.view_of(w))
+        }
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_reg_discover_and_load(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let extra = match r.strs() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let project = match r.opt_str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let res = std.sync.Shared.with<ba_ext.NativeExtRegistry, (Vec<ba_ext.NativeExtInfo>, Vec<ba_ext.NativeExtError>)>(s, { reg => ba_ext.NativeExtRegistry.discover_and_load(reg, extra.view_of(), project.clone()) })
+    de_reg_release(move s)
+    let w = W.new()
+    w.u64(res.0.len())
+    let i: u64 = 0u64
+    while i < res.0.len() {
+        de_w_ext_info(mut w, res.0[i])
+        i = i + 1u64
+    }
+    w.u64(res.1.len())
+    let j: u64 = 0u64
+    while j < res.1.len() {
+        de_w_err(mut w, res.1[j])
+        j = j + 1u64
+    }
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_reg_list(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let items = std.sync.Shared.with<ba_ext.NativeExtRegistry, Vec<ba_ext.NativeExtInfo>>(s, { reg => ba_ext.NativeExtRegistry.list(reg) })
+    de_reg_release(move s)
+    let w = W.new()
+    w.u64(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        de_w_ext_info(mut w, items[i])
+        i = i + 1u64
+    }
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_reg_get_extension(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let ext_id = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let opt = std.sync.Shared.with<ba_ext.NativeExtRegistry, Option<ba_ext.NativeExtInfo>>(s, { reg => ba_ext.NativeExtRegistry.get_extension(reg, ext_id.clone()) })
+    de_reg_release(move s)
+    let w = W.new()
+    de_w_opt_ext_info(mut w, opt)
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_reg_blood_packages(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let pkgs = std.sync.Shared.with<ba_ext.NativeExtRegistry, Vec<ba_ext.BloodPackageSpec>>(s, { reg => ba_ext.NativeExtRegistry.blood_packages(reg) })
+    de_reg_release(move s)
+    let w = W.new()
+    w.u64(pkgs.len())
+    let i: u64 = 0u64
+    while i < pkgs.len() {
+        de_w_pkg(mut w, pkgs[i])
+        i = i + 1u64
+    }
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_reg_call_op(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let op_name = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let scene_handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let req = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let target = std.sync.Shared.with<ba_ext.NativeExtRegistry, Option<ba_ext.ExrInvokeTarget>>(s, { reg => ba_ext.NativeExtRegistry.lookup_op(reg, op_name.clone()) })
+    de_reg_release(move s)
+    let .Some(t) = target else { return de_err(wfp, wctx, ba_ext.NativeExtError.NotFound { kind: "op".clone(), name: op_name.clone() }) }
+    match ba_ext.ExrInvokeTarget.call_op(t, scene_handle, req) {
+        .Ok(bytes) => dos_ok(wfp, wctx, bytes.view_of())
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_reg_default_state(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let slot_id = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let target = std.sync.Shared.with<ba_ext.NativeExtRegistry, Option<ba_ext.ExrInvokeTarget>>(s, { reg => ba_ext.NativeExtRegistry.lookup_slot_default(reg, slot_id.clone()) })
+    de_reg_release(move s)
+    let .Some(t) = target else { return de_err(wfp, wctx, ba_ext.NativeExtError.NotFound { kind: "state_slot".clone(), name: slot_id.clone() }) }
+    match ba_ext.ExrInvokeTarget.slot_default(t) {
+        .Ok(bytes) => dos_ok(wfp, wctx, bytes.view_of())
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_reg_validate_state(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let slot_id = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let bytes = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let target = std.sync.Shared.with<ba_ext.NativeExtRegistry, Option<ba_ext.ExrInvokeTarget>>(s, { reg => ba_ext.NativeExtRegistry.lookup_slot_validate(reg, slot_id.clone()) })
+    de_reg_release(move s)
+    let .Some(t) = target else { return de_err(wfp, wctx, ba_ext.NativeExtError.NotFound { kind: "state_slot".clone(), name: slot_id.clone() }) }
+    match ba_ext.ExrInvokeTarget.slot_validate(t, bytes) {
+        .Ok(_) => de_ok_empty(wfp, wctx)
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_reg_blend_state(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let slot_id = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let a = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let b = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let t = match r.f32() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let target = std.sync.Shared.with<ba_ext.NativeExtRegistry, Option<ba_ext.ExrInvokeTarget>>(s, { reg => ba_ext.NativeExtRegistry.lookup_slot_blend(reg, slot_id.clone()) })
+    de_reg_release(move s)
+    let .Some(tg) = target else { return de_err(wfp, wctx, ba_ext.NativeExtError.NotFound { kind: "state_slot".clone(), name: slot_id.clone() }) }
+    match ba_ext.ExrInvokeTarget.slot_blend(tg, a, b, t) {
+        .Ok(bytes) => dos_ok(wfp, wctx, bytes.view_of())
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_reg_eval(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let eval_id = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let slot_bytes = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let frame = match r.f32() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let inputs = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let target = std.sync.Shared.with<ba_ext.NativeExtRegistry, Option<ba_ext.ExrInvokeTarget>>(s, { reg => ba_ext.NativeExtRegistry.lookup_eval(reg, eval_id.clone()) })
+    de_reg_release(move s)
+    let .Some(t) = target else { return de_err(wfp, wctx, ba_ext.NativeExtError.NotFound { kind: "evaluator".clone(), name: eval_id.clone() }) }
+    match ba_ext.ExrInvokeTarget.eval(t, slot_bytes, frame, inputs) {
+        .Ok(bytes) => dos_ok(wfp, wctx, bytes.view_of())
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_reg_evaluator_instance(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let eval_id = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let res = std.sync.Shared.with<ba_ext.NativeExtRegistry, Result<(ba_ext.LoadedNativeExt, u64), ba_ext.NativeExtError>>(s, { reg => ba_ext.NativeExtRegistry.evaluator_instance(reg, eval_id.clone()) })
+    de_reg_release(move s)
+    match res {
+        .Ok(pair) => {
+            let lh = de_ld_insert(move pair.0)
+            let w = W.new()
+            w.u64(lh)
+            w.u64(pair.1)
+            dos_ok(wfp, wctx, W.view_of(w))
+        }
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_reg_ext_id_for_evaluator(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let eval_id = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let opt = std.sync.Shared.with<ba_ext.NativeExtRegistry, Option<str>>(s, { reg => ba_ext.NativeExtRegistry.extension_id_for_evaluator(reg, eval_id.clone()) })
+    de_reg_release(move s)
+    let w = W.new()
+    w.opt_str(opt)
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_reg_slot_id_for_evaluator(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let eval_id = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let opt = std.sync.Shared.with<ba_ext.NativeExtRegistry, Option<str>>(s, { reg => ba_ext.NativeExtRegistry.slot_id_for_evaluator(reg, eval_id.clone()) })
+    de_reg_release(move s)
+    let w = W.new()
+    w.opt_str(opt)
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_reg_manifest_for_evaluator(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let eval_id = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let opt = std.sync.Shared.with<ba_ext.NativeExtRegistry, Option<ba_ext.NativeExtManifest>>(s, { reg => ba_ext.NativeExtRegistry.manifest_for_evaluator(reg, eval_id.clone()) })
+    de_reg_release(move s)
+    let w = W.new()
+    de_w_opt_manifest(mut w, opt)
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_reg_manifest_for_extension(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let ext_id = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let opt = std.sync.Shared.with<ba_ext.NativeExtRegistry, Option<ba_ext.NativeExtManifest>>(s, { reg => ba_ext.NativeExtRegistry.manifest_for_extension(reg, ext_id.clone()) })
+    de_reg_release(move s)
+    let w = W.new()
+    de_w_opt_manifest(mut w, opt)
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_reg_actor(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let eval_id = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let opt = std.sync.Shared.with<ba_ext.NativeExtRegistry, Option<ba_ext.NativeActorInfo>>(s, { reg => ba_ext.NativeExtRegistry.actor(reg, eval_id.clone()) })
+    de_reg_release(move s)
+    let w = W.new()
+    match opt {
+        .Some(a) => {
+            w.bool(true)
+            de_w_actor_info(mut w, a)
+        }
+        .None => w.bool(false)
+    }
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_reg_actor_setup(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let eval_id = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let scene_handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let entity = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let state = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let target = std.sync.Shared.with<ba_ext.NativeExtRegistry, Option<ba_ext.ExrInvokeTarget>>(s, { reg => ba_ext.NativeExtRegistry.lookup_actor_setup(reg, eval_id.clone()) })
+    de_reg_release(move s)
+    let res: Result<bool, ba_ext.NativeExtError> = match target {
+        .None => .Ok(false)
+        .Some(t) => {
+            if t.fn_ptr == 0u64 {
+                .Ok(false)
+            } else {
+                match ba_ext.ExrInvokeTarget.actor_setup(t, scene_handle, entity, state) {
+                    .Ok(_) => .Ok(true)
+                    .Err(e) => .Err(e)
+                }
+            }
+        }
+    }
+    match res {
+        .Ok(v) => {
+            let w = W.new()
+            w.bool(v)
+            dos_ok(wfp, wctx, W.view_of(w))
+        }
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_reg_library_info(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let library_id = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let res = std.sync.Shared.with<ba_ext.NativeExtRegistry, Result<ba_ext.NativeLibraryInfo, ba_ext.NativeExtError>>(s, { reg => ba_ext.NativeExtRegistry.library_info(reg, library_id.clone()) })
+    de_reg_release(move s)
+    match res {
+        .Ok(li) => {
+            let w = W.new()
+            de_w_library_info(mut w, li)
+            dos_ok(wfp, wctx, W.view_of(w))
+        }
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_reg_library_listing(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let library_id = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let target = std.sync.Shared.with<ba_ext.NativeExtRegistry, Option<ba_ext.ExrInvokeTarget>>(s, { reg => ba_ext.NativeExtRegistry.lookup_library_list(reg, library_id.clone()) })
+    de_reg_release(move s)
+    let .Some(t) = target else { return de_err(wfp, wctx, ba_ext.NativeExtError.NotFound { kind: "library".clone(), name: library_id.clone() }) }
+    match ba_ext.ExrInvokeTarget.library_list(t) {
+        .Err(e) => de_err(wfp, wctx, e)
+        .Ok(bytes) => {
+            match ba_ext.decode_library(bytes.view_of()) {
+                .Err(e) => de_err(wfp, wctx, e)
+                .Ok(items) => {
+                    let w = W.new()
+                    w.bytes(bytes.view_of())
+                    w.u64(items.len())
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        de_w_library_item(mut w, items[i])
+                        i = i + 1u64
+                    }
+                    dos_ok(wfp, wctx, W.view_of(w))
+                }
+            }
+        }
+    }
+}
+
+priv fn de_h_reg_library_apply(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let library_id = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let item_id = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let state = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let target = std.sync.Shared.with<ba_ext.NativeExtRegistry, Option<ba_ext.ExrInvokeTarget>>(s, { reg => ba_ext.NativeExtRegistry.lookup_library_apply(reg, library_id.clone()) })
+    de_reg_release(move s)
+    let .Some(t) = target else { return de_err(wfp, wctx, ba_ext.NativeExtError.NotFound { kind: "library".clone(), name: library_id.clone() }) }
+    match ba_ext.ExrInvokeTarget.library_apply_raw(t, item_id, state) {
+        .Err(e) => de_err(wfp, wctx, e)
+        .Ok(bytes) => {
+            match ba_ext.decode_apply(bytes.view_of()) {
+                .Ok(res) => {
+                    let w = W.new()
+                    de_w_apply_result(mut w, res)
+                    dos_ok(wfp, wctx, W.view_of(w))
+                }
+                .Err(e) => de_err(wfp, wctx, e)
+            }
+        }
+    }
+}
+
+priv fn de_h_reg_build_panel(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let panel_id = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let slot_bytes = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let target = std.sync.Shared.with<ba_ext.NativeExtRegistry, Option<ba_ext.ExrInvokeTarget>>(s, { reg => ba_ext.NativeExtRegistry.lookup_panel(reg, panel_id.clone()) })
+    de_reg_release(move s)
+    let .Some(t) = target else { return de_err(wfp, wctx, ba_ext.NativeExtError.NotFound { kind: "panel".clone(), name: panel_id.clone() }) }
+    match ba_ext.ExrInvokeTarget.panel_build(t, slot_bytes) {
+        .Ok(bytes) => dos_ok(wfp, wctx, bytes.view_of())
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_reg_build_overlay(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let overlay_id = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let slot_bytes = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let frame = match r.f32() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let target = std.sync.Shared.with<ba_ext.NativeExtRegistry, Option<ba_ext.ExrInvokeTarget>>(s, { reg => ba_ext.NativeExtRegistry.lookup_overlay_build(reg, overlay_id.clone()) })
+    de_reg_release(move s)
+    let .Some(t) = target else { return de_err(wfp, wctx, ba_ext.NativeExtError.NotFound { kind: "overlay".clone(), name: overlay_id.clone() }) }
+    match ba_ext.ExrInvokeTarget.overlay_build(t, slot_bytes, frame) {
+        .Ok(bytes) => dos_ok(wfp, wctx, bytes.view_of())
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_reg_overlay_event(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let overlay_id = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let slot_bytes = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let event_bytes = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let target = std.sync.Shared.with<ba_ext.NativeExtRegistry, Option<ba_ext.ExrInvokeTarget>>(s, { reg => ba_ext.NativeExtRegistry.lookup_overlay_event(reg, overlay_id.clone()) })
+    de_reg_release(move s)
+    let .Some(t) = target else { return de_err(wfp, wctx, ba_ext.NativeExtError.NotFound { kind: "overlay".clone(), name: overlay_id.clone() }) }
+    match ba_ext.ExrInvokeTarget.overlay_event(t, slot_bytes, event_bytes) {
+        .Ok(bytes) => dos_ok(wfp, wctx, bytes.view_of())
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_reg_slot_id_for_panel(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let panel_id = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let opt = std.sync.Shared.with<ba_ext.NativeExtRegistry, Option<str>>(s, { reg => ba_ext.NativeExtRegistry.slot_id_for_panel(reg, panel_id.clone()) })
+    de_reg_release(move s)
+    let w = W.new()
+    w.opt_str(opt)
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_reg_slot_id_for_overlay(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let overlay_id = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(s) = de_reg_borrow(handle) else { return de_unknown_reg(wfp, wctx, handle) }
+    let opt = std.sync.Shared.with<ba_ext.NativeExtRegistry, Option<str>>(s, { reg => ba_ext.NativeExtRegistry.slot_id_for_overlay(reg, overlay_id.clone()) })
+    de_reg_release(move s)
+    let w = W.new()
+    w.opt_str(opt)
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+// =============================================================================
+// LoadedNativeExt ops (copy the descriptor out, then invoke without any lock)
+// =============================================================================
+
+priv fn de_unknown_loaded(wfp: u64, wctx: u64, handle: u64) -> i32 needs { DataOs } {
+    dos_proto_err(wfp, wctx, "unknown loaded extension handle ${handle}")
+}
+
+priv fn de_h_loaded_load(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let lib_path = match r.str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let lookup = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let pkg = match de_r_opt_pkg(mut r) { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let package_root = match r.opt_str() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let manifest = match de_r_opt_manifest(mut r) { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    match ba_ext.LoadedNativeExt.load_with_lookup_manifest(lib_path, lookup, pkg, package_root, manifest) {
+        .Ok(loaded) => {
+            let lh = de_ld_insert(move loaded)
+            let w = W.new()
+            w.u64(lh)
+            dos_ok(wfp, wctx, W.view_of(w))
+        }
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_loaded_drop(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    match de_ld_take(handle) {
+        .Some(loaded) => {
+            ba_ext.LoadedNativeExt.run_shutdown(loaded)
+            de_ok_empty(wfp, wctx)
+        }
+        .None => de_ok_empty(wfp, wctx)
+    }
+}
+
+priv fn de_h_loaded_info(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(loaded) = de_ld_copy(handle) else { return de_unknown_loaded(wfp, wctx, handle) }
+    let w = W.new()
+    de_w_ext_info(mut w, loaded.info)
+    de_w_opt_pkg(mut w, loaded.blood_package)
+    de_w_opt_manifest(mut w, loaded.manifest)
+    w.str(loaded.assets_dir)
+    dos_ok(wfp, wctx, W.view_of(w))
+}
+
+priv fn de_h_loaded_call_op(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let op_idx = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let scene_handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let req = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(loaded) = de_ld_copy(handle) else { return de_unknown_loaded(wfp, wctx, handle) }
+    match ba_ext.LoadedNativeExt.call_op(loaded, op_idx, scene_handle, req) {
+        .Ok(bytes) => dos_ok(wfp, wctx, bytes.view_of())
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_loaded_default_state(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let slot_idx = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(loaded) = de_ld_copy(handle) else { return de_unknown_loaded(wfp, wctx, handle) }
+    match ba_ext.LoadedNativeExt.default_state(loaded, slot_idx) {
+        .Ok(bytes) => dos_ok(wfp, wctx, bytes.view_of())
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_loaded_validate_state(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let slot_idx = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let bytes = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(loaded) = de_ld_copy(handle) else { return de_unknown_loaded(wfp, wctx, handle) }
+    match ba_ext.LoadedNativeExt.validate_state(loaded, slot_idx, bytes) {
+        .Ok(_) => de_ok_empty(wfp, wctx)
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_loaded_blend_state(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let slot_idx = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let a = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let b = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let t = match r.f32() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(loaded) = de_ld_copy(handle) else { return de_unknown_loaded(wfp, wctx, handle) }
+    match ba_ext.LoadedNativeExt.blend_state(loaded, slot_idx, a, b, t) {
+        .Ok(bytes) => dos_ok(wfp, wctx, bytes.view_of())
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_loaded_eval(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let eval_idx = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let slot_bytes = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let frame = match r.f32() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let inputs = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(loaded) = de_ld_copy(handle) else { return de_unknown_loaded(wfp, wctx, handle) }
+    match ba_ext.LoadedNativeExt.eval(loaded, eval_idx, slot_bytes, frame, inputs) {
+        .Ok(bytes) => dos_ok(wfp, wctx, bytes.view_of())
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+priv fn de_h_loaded_build_panel(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let panel_idx = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let slot_bytes = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(loaded) = de_ld_copy(handle) else { return de_unknown_loaded(wfp, wctx, handle) }
+    match ba_ext.LoadedNativeExt.build_panel(loaded, panel_idx, slot_bytes) {
+        .Err(e) => de_err(wfp, wctx, e)
+        .Ok(bytes) => {
+            match ba_ext.decode_panel_v2(bytes.view_of()) {
+                .Err(e) => de_err(wfp, wctx, e)
+                .Ok(_) => dos_ok(wfp, wctx, bytes.view_of())
+            }
+        }
+    }
+}
+
+priv fn de_h_loaded_build_overlay(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let overlay_idx = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let slot_bytes = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let frame = match r.f32() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(loaded) = de_ld_copy(handle) else { return de_unknown_loaded(wfp, wctx, handle) }
+    match ba_ext.LoadedNativeExt.build_overlay(loaded, overlay_idx, slot_bytes, frame) {
+        .Err(e) => de_err(wfp, wctx, e)
+        .Ok(bytes) => {
+            match ba_ext.decode_overlay_v1(bytes.view_of()) {
+                .Err(e) => de_err(wfp, wctx, e)
+                .Ok(_) => dos_ok(wfp, wctx, bytes.view_of())
+            }
+        }
+    }
+}
+
+priv fn de_h_loaded_overlay_event(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let r = R.new(input)
+    let handle = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let overlay_idx = match r.u64() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let slot_bytes = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let event_bytes = match r.bytes_vec() { .Ok(v) => v, .Err(e) => return dos_proto_err(wfp, wctx, e) }
+    let .Some(loaded) = de_ld_copy(handle) else { return de_unknown_loaded(wfp, wctx, handle) }
+    match ba_ext.LoadedNativeExt.overlay_event(loaded, overlay_idx, slot_bytes, event_bytes) {
+        .Ok(bytes) => dos_ok(wfp, wctx, bytes.view_of())
+        .Err(e) => de_err(wfp, wctx, e)
+    }
+}
+
+pub fn dispatch_ext(
+    op: u32,
+    input: [u8],
+    aux1: [u8],
+    aux2: [u8],
+    wfp: u64,
+    wctx: u64,
+) -> i32 needs { std.sys.Fs, std.sys.Env, DataOs, ba_ext.ExtOs } {
+    let _ = aux1
+    let _ = aux2
+    match op {
+        DE_OP_HOST_TARGET_TRIPLE => de_h_host_target_triple(input, wfp, wctx)
+        DE_OP_TARGET_DLL_AFFIXES => de_h_target_dll_affixes(input, wfp, wctx)
+        DE_OP_TARGET_LIB_FILENAMES => de_h_target_lib_filenames(input, wfp, wctx)
+        DE_OP_RESOLVE_LIBRARY_PATH => de_h_resolve_library_path(input, wfp, wctx)
+        DE_OP_BLOOD_ENTRY_FOR_DIR => de_h_blood_entry_for_dir(input, wfp, wctx)
+        DE_OP_PROBE_LIBRARY_LOADABLE => de_h_probe_library_loadable(input, wfp, wctx)
+        DE_OP_PARSE_MANIFEST_TOML => de_h_parse_manifest_toml(input, wfp, wctx)
+        DE_OP_DEFAULT_SEARCH_DIRS => de_h_default_search_dirs(input, wfp, wctx)
+        DE_OP_DISCOVER_MANIFESTS => de_h_discover_manifests(input, wfp, wctx)
+        DE_OP_IS_SAFE_GUIDE_TOPIC_SLUG => de_h_is_safe_guide_topic_slug(input, wfp, wctx)
+        DE_OP_GUIDE_HEADING_SLUG => de_h_guide_heading_slug(input, wfp, wctx)
+        DE_OP_EXTRACT_GUIDE_SECTIONS => de_h_extract_guide_sections(input, wfp, wctx)
+        DE_OP_FIND_GUIDE_SECTION => de_h_find_guide_section(input, wfp, wctx)
+        DE_OP_GUIDE_TOPIC_NAMES => de_h_guide_topic_names(input, wfp, wctx)
+        DE_OP_FIND_SUBGUIDE => de_h_find_subguide(input, wfp, wctx)
+        DE_OP_DISCOVER_GUIDES_IN_DIRS => de_h_discover_guides_in_dirs(input, wfp, wctx)
+        DE_OP_DISCOVER_GUIDES => de_h_discover_guides(input, wfp, wctx)
+        DE_OP_FIND_GUIDE => de_h_find_guide(input, wfp, wctx)
+        DE_OP_SET_DEFAULT_HOST_LOOKUP => de_h_set_default_host_lookup(input, wfp, wctx)
+        DE_OP_DEFAULT_HOST_LOOKUP => de_h_default_host_lookup(input, wfp, wctx)
+        DE_OP_ENCODE_PANEL_V2 => de_h_encode_panel_v2(input, wfp, wctx)
+        DE_OP_DECODE_PANEL_V2 => de_h_decode_panel_v2(input, wfp, wctx)
+        DE_OP_ENCODE_OVERLAY_V1 => de_h_encode_overlay_v1(input, wfp, wctx)
+        DE_OP_DECODE_OVERLAY_V1 => de_h_decode_overlay_v1(input, wfp, wctx)
+        DE_OP_ENCODE_OVERLAY_EVENT_V1 => de_h_encode_overlay_event_v1(input, wfp, wctx)
+        DE_OP_DECODE_OVERLAY_EVENT_V1 => de_h_decode_overlay_event_v1(input, wfp, wctx)
+        DE_OP_ENCODE_EXT_LIST_V2 => de_h_encode_ext_list_v2(input, wfp, wctx)
+        DE_OP_DECODE_EXT_LIST_V2 => de_h_decode_ext_list_v2(input, wfp, wctx)
+        DE_OP_DECODE_EVAL_V2 => de_h_decode_eval_v2(input, wfp, wctx)
+        DE_OP_DECODE_EVAL => de_h_decode_eval(input, wfp, wctx)
+        DE_OP_CHANNEL_HASH => de_h_channel_hash(input, wfp, wctx)
+        DE_OP_ENCODE_INPUTS_EX => de_h_encode_inputs_ex(input, wfp, wctx)
+        DE_OP_DECODE_LIBRARY => de_h_decode_library(input, wfp, wctx)
+        DE_OP_DECODE_APPLY => de_h_decode_apply(input, wfp, wctx)
+        DE_OP_REG_NEW => de_h_reg_new(input, wfp, wctx)
+        DE_OP_REG_DROP => de_h_reg_drop(input, wfp, wctx)
+        DE_OP_REG_SET_LOOKUP => de_h_reg_set_lookup(input, wfp, wctx)
+        DE_OP_REG_LOAD_PATH => de_h_reg_load_path(input, wfp, wctx)
+        DE_OP_REG_DISCOVER_AND_LOAD => de_h_reg_discover_and_load(input, wfp, wctx)
+        DE_OP_REG_LIST => de_h_reg_list(input, wfp, wctx)
+        DE_OP_REG_GET_EXTENSION => de_h_reg_get_extension(input, wfp, wctx)
+        DE_OP_REG_BLOOD_PACKAGES => de_h_reg_blood_packages(input, wfp, wctx)
+        DE_OP_REG_CALL_OP => de_h_reg_call_op(input, wfp, wctx)
+        DE_OP_REG_DEFAULT_STATE => de_h_reg_default_state(input, wfp, wctx)
+        DE_OP_REG_VALIDATE_STATE => de_h_reg_validate_state(input, wfp, wctx)
+        DE_OP_REG_BLEND_STATE => de_h_reg_blend_state(input, wfp, wctx)
+        DE_OP_REG_EVAL => de_h_reg_eval(input, wfp, wctx)
+        DE_OP_REG_EVALUATOR_INSTANCE => de_h_reg_evaluator_instance(input, wfp, wctx)
+        DE_OP_REG_EXT_ID_FOR_EVALUATOR => de_h_reg_ext_id_for_evaluator(input, wfp, wctx)
+        DE_OP_REG_SLOT_ID_FOR_EVALUATOR => de_h_reg_slot_id_for_evaluator(input, wfp, wctx)
+        DE_OP_REG_MANIFEST_FOR_EVALUATOR => de_h_reg_manifest_for_evaluator(input, wfp, wctx)
+        DE_OP_REG_MANIFEST_FOR_EXTENSION => de_h_reg_manifest_for_extension(input, wfp, wctx)
+        DE_OP_REG_ACTOR => de_h_reg_actor(input, wfp, wctx)
+        DE_OP_REG_ACTOR_SETUP => de_h_reg_actor_setup(input, wfp, wctx)
+        DE_OP_REG_LIBRARY_INFO => de_h_reg_library_info(input, wfp, wctx)
+        DE_OP_REG_LIBRARY_LISTING => de_h_reg_library_listing(input, wfp, wctx)
+        DE_OP_REG_LIBRARY_APPLY => de_h_reg_library_apply(input, wfp, wctx)
+        DE_OP_REG_BUILD_PANEL => de_h_reg_build_panel(input, wfp, wctx)
+        DE_OP_REG_BUILD_OVERLAY => de_h_reg_build_overlay(input, wfp, wctx)
+        DE_OP_REG_OVERLAY_EVENT => de_h_reg_overlay_event(input, wfp, wctx)
+        DE_OP_REG_SLOT_ID_FOR_PANEL => de_h_reg_slot_id_for_panel(input, wfp, wctx)
+        DE_OP_REG_SLOT_ID_FOR_OVERLAY => de_h_reg_slot_id_for_overlay(input, wfp, wctx)
+        DE_OP_LOADED_LOAD => de_h_loaded_load(input, wfp, wctx)
+        DE_OP_LOADED_DROP => de_h_loaded_drop(input, wfp, wctx)
+        DE_OP_LOADED_INFO => de_h_loaded_info(input, wfp, wctx)
+        DE_OP_LOADED_CALL_OP => de_h_loaded_call_op(input, wfp, wctx)
+        DE_OP_LOADED_DEFAULT_STATE => de_h_loaded_default_state(input, wfp, wctx)
+        DE_OP_LOADED_VALIDATE_STATE => de_h_loaded_validate_state(input, wfp, wctx)
+        DE_OP_LOADED_BLEND_STATE => de_h_loaded_blend_state(input, wfp, wctx)
+        DE_OP_LOADED_EVAL => de_h_loaded_eval(input, wfp, wctx)
+        DE_OP_LOADED_BUILD_PANEL => de_h_loaded_build_panel(input, wfp, wctx)
+        DE_OP_LOADED_BUILD_OVERLAY => de_h_loaded_build_overlay(input, wfp, wctx)
+        DE_OP_LOADED_OVERLAY_EVENT => de_h_loaded_overlay_event(input, wfp, wctx)
+        _ => dos_proto_err(wfp, wctx, "unknown ba_ext opcode ${op}")
+    }
+}

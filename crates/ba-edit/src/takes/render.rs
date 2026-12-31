@@ -71,14 +71,14 @@ fn target(dir: &Path, still: Option<&Path>) -> Result<Target> {
 /// project journal lease is separate and is never held during a render.
 pub fn render_lock(dir: &Path) -> Option<File> {
     let t = target(dir, None).ok()?;
-    ba_frames::lock(&t.project.delivery_lock(&t.dir).ok()?).ok()
+    ba_data_abi::frames::lock(&t.project.delivery_lock(&t.dir).ok()?).ok()
 }
 
 /// Lock the parent of the resolved output (the caller may have supplied
 /// either a directory hint or a filename).
 pub fn frame_lock(file: &Path) -> Option<File> {
     let t = target(file.parent()?, Some(file)).ok()?;
-    ba_frames::lock(&t.project.delivery_lock(&t.dir).ok()?).ok()
+    ba_data_abi::frames::lock(&t.project.delivery_lock(&t.dir).ok()?).ok()
 }
 
 /// Called only after final publication. Missing, read-only and unrelated
@@ -100,7 +100,7 @@ pub fn mark_delivery(output: &Path, degraded: bool) -> Result<()> {
     let path = relative(output.canonicalize()?.strip_prefix(&project.root)?)?;
     let marker = project.degraded_marker(&path)?;
     if degraded {
-        ba_frames::atomic(&marker, b"source warnings")?;
+        ba_data_abi::frames::atomic(&marker, b"source warnings")?;
     } else if marker.try_exists()? {
         std::fs::remove_file(marker)?;
     }
@@ -161,7 +161,7 @@ fn register(output: &Path, frames: &[i32]) -> Result<Value> {
         }
     };
     let media = p.seal_disk(&disk, t.canvas)?;
-    let _guard = ba_frames::lock(&p.local(p.state.join("auto-takes.lock"))?)?;
+    let _guard = ba_data_abi::frames::lock(&p.local(p.state.join("auto-takes.lock"))?)?;
     loop {
         let t = p.snapshot()?;
         let slot = t.shots.get(&shot);

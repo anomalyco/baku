@@ -1,0 +1,2572 @@
+namespace ba_data
+
+// BSG1 opcode dispatcher (0x0400..=0x04FF) bridging crates/ba-data-abi::scene_graph
+// to the pure-Blood-scene-graph implementation.
+
+priv const DS_OP_SCHEMA: u32 = 0x0400u32
+priv const DS_OP_SLAB_HASH: u32 = 0x0401u32
+priv const DS_OP_SLAB_PREFIX: u32 = 0x0402u32
+priv const DS_OP_DESCRIPTOR: u32 = 0x0403u32
+priv const DS_OP_PARSE_DESCRIPTOR: u32 = 0x0404u32
+priv const DS_OP_ENTRY_CHECK: u32 = 0x0405u32
+priv const DS_OP_READ_PAYLOADS: u32 = 0x0406u32
+priv const DS_OP_VALIDATE_DESCRIPTOR: u32 = 0x0407u32
+priv const DS_OP_QUERY: u32 = 0x0408u32
+priv const DS_OP_PATCH_INCREMENTAL: u32 = 0x0409u32
+priv const DS_OP_BUILD_SCENE: u32 = 0x040Au32
+priv const DS_OP_RESOURCE: u32 = 0x040Bu32
+priv const DS_OP_ASSET_INTERN: u32 = 0x040Cu32
+priv const DS_OP_SHADER_REGISTRY: u32 = 0x040Du32
+priv const DS_OP_SHADER_VALIDATE: u32 = 0x040Eu32
+priv const DS_OP_SHADER_VALIDATE_STRINGS: u32 = 0x040Fu32
+priv const DS_OP_GRAPH_ENCODE: u32 = 0x0410u32
+priv const DS_OP_GRAPH_DECODE: u32 = 0x0411u32
+priv const DS_OP_GRAPH_PRINCIPLED: u32 = 0x0412u32
+priv const DS_OP_PROBE: u32 = 0x0413u32
+
+pub fn bsg_err(wfp: u64, wctx: u64, e: ba_scene_graph.BsgError) -> i32 needs { DataOs } {
+    match e {
+        .Invalid { msg } => dos_err(wfp, wctx, 0u8, msg),
+        .Size => dos_err(wfp, wctx, 1u8, "BSG1 size or resource limit"),
+        .Digest => dos_err(wfp, wctx, 2u8, "BSG1 digest mismatch"),
+        .Reference => dos_err(wfp, wctx, 3u8, "BSG1 missing or mistyped slab"),
+        .Depth => dos_err(wfp, wctx, 4u8, "BSG1 cyclic or too deep"),
+        .Io { msg } => dos_err(wfp, wctx, 5u8, msg),
+    }
+}
+
+priv fn ds_invalid(m: str) -> ba_scene_graph.BsgError {
+    ba_scene_graph.BsgError.Invalid { msg: m.clone() }
+}
+
+priv fn R.ds_u8(mut r: R) -> Result<u8, ba_scene_graph.BsgError> {
+    match r.u8() {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(ds_invalid(m)),
+    }
+}
+
+priv fn R.ds_bool(mut r: R) -> Result<bool, ba_scene_graph.BsgError> {
+    match r.bool() {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(ds_invalid(m)),
+    }
+}
+
+priv fn R.ds_u16(mut r: R) -> Result<u16, ba_scene_graph.BsgError> {
+    match r.u16() {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(ds_invalid(m)),
+    }
+}
+
+priv fn R.ds_u32(mut r: R) -> Result<u32, ba_scene_graph.BsgError> {
+    match r.u32() {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(ds_invalid(m)),
+    }
+}
+
+priv fn R.ds_i32(mut r: R) -> Result<i32, ba_scene_graph.BsgError> {
+    match r.i32() {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(ds_invalid(m)),
+    }
+}
+
+priv fn R.ds_u64(mut r: R) -> Result<u64, ba_scene_graph.BsgError> {
+    match r.u64() {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(ds_invalid(m)),
+    }
+}
+
+priv fn R.ds_f32(mut r: R) -> Result<f32, ba_scene_graph.BsgError> {
+    match r.f32() {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(ds_invalid(m)),
+    }
+}
+
+priv fn R.ds_b16(mut r: R) -> Result<[u8; 16], ba_scene_graph.BsgError> {
+    match r.b16() {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(ds_invalid(m)),
+    }
+}
+
+priv fn R.ds_b32(mut r: R) -> Result<[u8; 32], ba_scene_graph.BsgError> {
+    match r.b32() {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(ds_invalid(m)),
+    }
+}
+
+priv fn R.ds_bytes_vec(mut r: R) -> Result<Vec<u8>, ba_scene_graph.BsgError> {
+    match r.bytes_vec() {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(ds_invalid(m)),
+    }
+}
+
+priv fn R.ds_str(mut r: R) -> Result<str, ba_scene_graph.BsgError> {
+    match r.str() {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(ds_invalid(m)),
+    }
+}
+
+priv fn R.ds_opt_str(mut r: R) -> Result<Option<str>, ba_scene_graph.BsgError> {
+    match r.opt_str() {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(ds_invalid(m)),
+    }
+}
+
+priv fn R.ds_f32_2(mut r: R) -> Result<[f32; 2], ba_scene_graph.BsgError> {
+    match r.f32_2() {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(ds_invalid(m)),
+    }
+}
+
+priv fn R.ds_f32_3(mut r: R) -> Result<[f32; 3], ba_scene_graph.BsgError> {
+    match r.f32_3() {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(ds_invalid(m)),
+    }
+}
+
+priv fn R.ds_f32_4(mut r: R) -> Result<[f32; 4], ba_scene_graph.BsgError> {
+    match r.f32_4() {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(ds_invalid(m)),
+    }
+}
+
+priv fn R.ds_count(mut r: R, min_elem: u64) -> Result<u64, ba_scene_graph.BsgError> {
+    let n = r.ds_u64()?
+    if min_elem > 0u64 && n > r.rem() / min_elem {
+        return .Err(ba_scene_graph.BsgError.Size)
+    }
+    .Ok(n)
+}
+
+priv fn R.ds_opt_b16(mut r: R) -> Result<Option<[u8; 16]>, ba_scene_graph.BsgError> {
+    if r.ds_bool()? {
+        .Ok(.Some(r.ds_b16()?))
+    } else {
+        .Ok(.None)
+    }
+}
+
+priv fn R.ds_affine(mut r: R) -> Result<[f32; 12], ba_scene_graph.BsgError> {
+    let out: [f32; 12] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        out[i] = r.ds_f32()?
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn R.as_affine(mut r: R) -> Result<[f32; 12], str> {
+    let out: [f32; 12] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        out[i] = r.f32()?
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn W.ds_affine(mut w: W, a: [f32; 12]) {
+    let i: u64 = 0u64
+    while i < 12u64 {
+        w.f32(a[i])
+        i = i + 1u64
+    }
+}
+
+pub fn bsg_w_entry(mut w: W, e: ba_scene_graph.Entry) {
+    w.b32(e.hash)
+    w.u16(e.kind)
+    w.u16(e.format)
+    w.u32(e.stride)
+    w.u64(e.count)
+    w.u64(e.byte_len)
+}
+
+pub fn bsg_r_entry(mut r: R) -> Result<ba_scene_graph.Entry, str> {
+    .Ok(ba_scene_graph.Entry {
+        hash: r.b32()?,
+        kind: r.u16()?,
+        format: r.u16()?,
+        stride: r.u32()?,
+        count: r.u64()?,
+        byte_len: r.u64()?,
+    })
+}
+
+priv fn ds_entry(mut r: R) -> Result<ba_scene_graph.Entry, ba_scene_graph.BsgError> {
+    .Ok(ba_scene_graph.Entry {
+        hash: r.ds_b32()?,
+        kind: r.ds_u16()?,
+        format: r.ds_u16()?,
+        stride: r.ds_u32()?,
+        count: r.ds_u64()?,
+        byte_len: r.ds_u64()?,
+    })
+}
+
+pub fn bsg_w_entity(mut w: W, e: ba_scene_graph.Entity) {
+    w.b16(e.id)
+    w.b16(e.parent)
+    w.b16(e.geometry)
+    w.b32(e.override_slots)
+    w.u32(e.visibility)
+    w.u32(e.flags)
+    w.ds_affine(e.transform)
+    w.b32(e.motion)
+    w.b32(e.attrs)
+    w.b32(e.name)
+}
+
+pub fn bsg_r_entity(mut r: R) -> Result<ba_scene_graph.Entity, str> {
+    .Ok(ba_scene_graph.Entity {
+        id: r.b16()?,
+        parent: r.b16()?,
+        geometry: r.b16()?,
+        override_slots: r.b32()?,
+        visibility: r.u32()?,
+        flags: r.u32()?,
+        transform: r.as_affine()?,
+        motion: r.b32()?,
+        attrs: r.b32()?,
+        name: r.b32()?,
+    })
+}
+
+priv fn ds_entity(mut r: R) -> Result<ba_scene_graph.Entity, ba_scene_graph.BsgError> {
+    .Ok(ba_scene_graph.Entity {
+        id: r.ds_b16()?,
+        parent: r.ds_b16()?,
+        geometry: r.ds_b16()?,
+        override_slots: r.ds_b32()?,
+        visibility: r.ds_u32()?,
+        flags: r.ds_u32()?,
+        transform: r.ds_affine()?,
+        motion: r.ds_b32()?,
+        attrs: r.ds_b32()?,
+        name: r.ds_b32()?,
+    })
+}
+
+pub fn bsg_w_snapshot(mut w: W, s: ba_scene_graph.Snapshot) {
+    w.u64(s.revision)
+    w.b32(s.root)
+    let order = s.order.clone()
+    w.u64(order.len())
+    let i: u64 = 0u64
+    while i < order.len() {
+        let h = order[i]
+        match s.slabs.get_view(ba_scene_graph.h_to_key(h)) {
+            .Some(sl) => {
+                bsg_w_entry(mut w, sl.entry)
+                w.bytes(sl.bytes.view_of())
+            }
+            .None => {
+                let zero = ba_scene_graph.Entry {}
+                bsg_w_entry(mut w, zero)
+                w.u64(0u64)
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn bsg_r_snapshot(mut r: R) -> Result<ba_scene_graph.Snapshot, str> {
+    let revision = r.u64()?
+    let root = r.b32()?
+    let n = r.u64()?
+    if n > ba_scene_graph.MAX_ENTRIES || n > r.rem() / 64u64 {
+        return .Err("invalid bs snapshot slab count")
+    }
+    let slabs = Map.new<ba_scene_graph.HashKey32, ba_scene_graph.Slab>()
+    let order = Vec.with_capacity<[u8; 32]>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let e = bsg_r_entry(mut r)?
+        let bytes = r.bytes_vec()?
+        if bytes.len() != e.byte_len {
+            return .Err("payload length")
+        }
+        slabs.insert(ba_scene_graph.h_to_key(e.hash), ba_scene_graph.Slab.new(e, move bytes, true))
+        order.push(e.hash)
+        i = i + 1u64
+    }
+    ba_scene_graph.slb_sort_hashes(mut order)
+    .Ok(ba_scene_graph.Snapshot {
+        revision: revision,
+        root: root,
+        slabs: slabs,
+        order: order,
+    })
+}
+
+pub fn bsg_w_field_edit(mut w: W, e: ba_scene_graph.FieldEdit) {
+    match e {
+        .Transform { id, transform } => {
+            w.u8(0u8)
+            w.b16(id)
+            w.ds_affine(transform)
+        }
+        .Mesh { id, mesh } => {
+            w.u8(1u8)
+            w.b16(id)
+            w.b16(mesh)
+        }
+        .Visibility { id, visibility } => {
+            w.u8(2u8)
+            w.b16(id)
+            w.u32(visibility)
+        }
+        .Material { id, material } => {
+            w.u8(3u8)
+            w.b16(id)
+            w.b16(material)
+        }
+        .Lens { id, lens } => {
+            w.u8(4u8)
+            w.b16(id)
+            w.f32(lens)
+        }
+        .Energy { id, energy } => {
+            w.u8(5u8)
+            w.b16(id)
+            w.f32(energy)
+        }
+        .Attribute { id, name, value } => {
+            w.u8(6u8)
+            w.b16(id)
+            w.str(name)
+            w.f32(value)
+        }
+        .Keyframe { id, frame, transform } => {
+            w.u8(7u8)
+            w.b16(id)
+            w.i32(frame)
+            w.ds_affine(transform)
+        }
+        .AddMaterial { id, color } => {
+            w.u8(8u8)
+            w.b16(id)
+            w.f32_3(color)
+        }
+        .Name { id, name } => {
+            w.u8(9u8)
+            w.b16(id)
+            w.str(name)
+        }
+    }
+}
+
+pub fn bsg_r_field_edit(mut r: R) -> Result<ba_scene_graph.FieldEdit, str> {
+    let tag = r.u8()?
+    if tag == 0u8 {
+        let id = r.b16()?
+        let transform = r.as_affine()?
+        return .Ok(ba_scene_graph.FieldEdit.Transform { id: id, transform: transform })
+    }
+    if tag == 1u8 {
+        let id = r.b16()?
+        let mesh = r.b16()?
+        return .Ok(ba_scene_graph.FieldEdit.Mesh { id: id, mesh: mesh })
+    }
+    if tag == 2u8 {
+        let id = r.b16()?
+        let visibility = r.u32()?
+        return .Ok(ba_scene_graph.FieldEdit.Visibility { id: id, visibility: visibility })
+    }
+    if tag == 3u8 {
+        let id = r.b16()?
+        let material = r.b16()?
+        return .Ok(ba_scene_graph.FieldEdit.Material { id: id, material: material })
+    }
+    if tag == 4u8 {
+        let id = r.b16()?
+        let lens = r.f32()?
+        return .Ok(ba_scene_graph.FieldEdit.Lens { id: id, lens: lens })
+    }
+    if tag == 5u8 {
+        let id = r.b16()?
+        let energy = r.f32()?
+        return .Ok(ba_scene_graph.FieldEdit.Energy { id: id, energy: energy })
+    }
+    if tag == 6u8 {
+        let id = r.b16()?
+        let name = r.str()?
+        let value = r.f32()?
+        return .Ok(ba_scene_graph.FieldEdit.Attribute { id: id, name: name, value: value })
+    }
+    if tag == 7u8 {
+        let id = r.b16()?
+        let frame = r.i32()?
+        let transform = r.as_affine()?
+        return .Ok(ba_scene_graph.FieldEdit.Keyframe { id: id, frame: frame, transform: transform })
+    }
+    if tag == 8u8 {
+        let id = r.b16()?
+        let color = r.f32_3()?
+        return .Ok(ba_scene_graph.FieldEdit.AddMaterial { id: id, color: color })
+    }
+    if tag == 9u8 {
+        let id = r.b16()?
+        let name = r.str()?
+        return .Ok(ba_scene_graph.FieldEdit.Name { id: id, name: name })
+    }
+    .Err("unknown field edit tag")
+}
+
+priv fn ds_w_attribute(mut w: W, a: ba_scene_graph.Attribute) {
+    w.b32(a.name)
+    w.u16(a.domain)
+    w.u16(a.format)
+    w.u16(a.semantic)
+    w.u16(a.flags)
+    w.u64(a.count)
+    w.b32(a.data)
+}
+
+priv fn ds_r_attribute(mut r: R) -> Result<ba_scene_graph.Attribute, ba_scene_graph.BsgError> {
+    .Ok(ba_scene_graph.Attribute {
+        name: r.ds_b32()?,
+        domain: r.ds_u16()?,
+        format: r.ds_u16()?,
+        semantic: r.ds_u16()?,
+        flags: r.ds_u16()?,
+        count: r.ds_u64()?,
+        data: r.ds_b32()?,
+    })
+}
+
+priv fn ds_w_root(mut w: W, v: ba_scene_graph.Root) {
+    w.b16(v.document_id)
+    w.b16(v.scene_id)
+    w.i32(v.frame)
+    w.f32(v.subframe)
+    w.u32(v.fps_num)
+    w.u32(v.fps_den)
+    w.u64(v.required)
+    w.b32(v.pages)
+    w.b32(v.geometry)
+    w.b32(v.materials)
+    w.b32(v.cameras)
+    w.b32(v.lights)
+    w.b32(v.world)
+    w.b32(v.render)
+    w.b32(v.color)
+    w.b32(v.assets)
+    w.b32(v.provenance)
+}
+
+priv fn ds_w_mesh_record(mut w: W, v: ba_scene_graph.MeshRecord) {
+    w.u32(v.subtype)
+    w.u32(v.flags)
+    w.u32(v.vertices)
+    w.u32(v.triangles)
+    w.b32(v.positions)
+    w.b32(v.indices)
+    w.b32(v.normals)
+    w.b32(v.uv)
+    w.b32(v.tri_material)
+    w.b32(v.tri_flags)
+    w.b32(v.attrs)
+    w.b32(v.slots)
+    w.b32(v.author_topology)
+    w.b32(v.deform)
+}
+
+priv fn ds_w_motion(mut w: W, v: ba_scene_graph.Motion) {
+    w.u32(v.n)
+    w.u32(v.mode)
+    w.f32(v.open)
+    w.f32(v.close)
+    w.b32(v.times)
+    w.b32(v.values)
+}
+
+priv fn ds_r_motion(mut r: R) -> Result<ba_scene_graph.Motion, ba_scene_graph.BsgError> {
+    .Ok(ba_scene_graph.Motion {
+        n: r.ds_u32()?,
+        mode: r.ds_u32()?,
+        open: r.ds_f32()?,
+        close: r.ds_f32()?,
+        times: r.ds_b32()?,
+        values: r.ds_b32()?,
+    })
+}
+
+priv fn ds_w_camera(mut w: W, v: ba_scene_graph.Camera) {
+    w.b16(v.entity)
+    w.u32(v.projection)
+    w.u32(v.fit)
+    w.f32(v.lens_mm)
+    w.f32(v.sensor_x_mm)
+    w.f32(v.sensor_y_mm)
+    w.f32(v.shift_x)
+    w.f32(v.shift_y)
+    w.f32(v.ortho_scale)
+    w.f32(v.near)
+    w.f32(v.far)
+    w.f32(v.focus_m)
+    w.f32(v.fstop)
+    w.f32(v.aperture_ratio)
+    w.f32(v.blade_rotation)
+    w.u32(v.blades)
+    w.b32(v.options)
+}
+
+priv fn ds_r_camera(mut r: R) -> Result<ba_scene_graph.Camera, ba_scene_graph.BsgError> {
+    .Ok(ba_scene_graph.Camera {
+        entity: r.ds_b16()?,
+        projection: r.ds_u32()?,
+        fit: r.ds_u32()?,
+        lens_mm: r.ds_f32()?,
+        sensor_x_mm: r.ds_f32()?,
+        sensor_y_mm: r.ds_f32()?,
+        shift_x: r.ds_f32()?,
+        shift_y: r.ds_f32()?,
+        ortho_scale: r.ds_f32()?,
+        near: r.ds_f32()?,
+        far: r.ds_f32()?,
+        focus_m: r.ds_f32()?,
+        fstop: r.ds_f32()?,
+        aperture_ratio: r.ds_f32()?,
+        blade_rotation: r.ds_f32()?,
+        blades: r.ds_u32()?,
+        options: r.ds_b32()?,
+    })
+}
+
+priv fn ds_w_light(mut w: W, v: ba_scene_graph.Light) {
+    w.b16(v.entity)
+    w.u32(v.kind)
+    w.u32(v.flags)
+    w.f32_3(v.rgb)
+    w.f32(v.energy)
+    w.f32(v.size_x)
+    w.f32(v.size_y)
+    w.f32(v.radius)
+    w.f32(v.spot_angle)
+    w.f32(v.blend)
+    w.f32(v.sun_angle)
+    w.b32(v.shader)
+    w.b32(v.options)
+}
+
+priv fn ds_r_light(mut r: R) -> Result<ba_scene_graph.Light, ba_scene_graph.BsgError> {
+    .Ok(ba_scene_graph.Light {
+        entity: r.ds_b16()?,
+        kind: r.ds_u32()?,
+        flags: r.ds_u32()?,
+        rgb: r.ds_f32_3()?,
+        energy: r.ds_f32()?,
+        size_x: r.ds_f32()?,
+        size_y: r.ds_f32()?,
+        radius: r.ds_f32()?,
+        spot_angle: r.ds_f32()?,
+        blend: r.ds_f32()?,
+        sun_angle: r.ds_f32()?,
+        shader: r.ds_b32()?,
+        options: r.ds_b32()?,
+    })
+}
+
+priv fn ds_w_world(mut w: W, v: ba_scene_graph.World) {
+    w.b32(v.shader)
+    w.b32(v.environment)
+    w.ds_affine(v.rotation)
+    w.f32(v.strength)
+    w.u32(v.visibility)
+    w.b32(v.options)
+}
+
+priv fn ds_r_world(mut r: R) -> Result<ba_scene_graph.World, ba_scene_graph.BsgError> {
+    .Ok(ba_scene_graph.World {
+        shader: r.ds_b32()?,
+        environment: r.ds_b32()?,
+        rotation: r.ds_affine()?,
+        strength: r.ds_f32()?,
+        visibility: r.ds_u32()?,
+        options: r.ds_b32()?,
+    })
+}
+
+priv fn ds_w_render(mut w: W, v: ba_scene_graph.RenderSettings) {
+    w.u32(v.width)
+    w.u32(v.height)
+    w.f32_2(v.aspect)
+    w.f32_4(v.border)
+    w.f32_2(v.shutter)
+    w.u32(v.samples)
+    w.u32(v.seed)
+    w.b16(v.camera)
+    w.b32(v.options)
+}
+
+priv fn ds_r_render(mut r: R) -> Result<ba_scene_graph.RenderSettings, ba_scene_graph.BsgError> {
+    .Ok(ba_scene_graph.RenderSettings {
+        width: r.ds_u32()?,
+        height: r.ds_u32()?,
+        aspect: r.ds_f32_2()?,
+        border: r.ds_f32_4()?,
+        shutter: r.ds_f32_2()?,
+        samples: r.ds_u32()?,
+        seed: r.ds_u32()?,
+        camera: r.ds_b16()?,
+        options: r.ds_b32()?,
+    })
+}
+
+priv fn ds_w_color(mut w: W, v: ba_scene_graph.ColorConfig) {
+    w.b32(v.ocio_digest)
+    w.b32(v.linear_space)
+    w.b32(v.display)
+    w.b32(v.view)
+    w.b32(v.look)
+    w.f32(v.exposure)
+    w.f32(v.gamma)
+}
+
+priv fn ds_r_color(mut r: R) -> Result<ba_scene_graph.ColorConfig, ba_scene_graph.BsgError> {
+    .Ok(ba_scene_graph.ColorConfig {
+        ocio_digest: r.ds_b32()?,
+        linear_space: r.ds_b32()?,
+        display: r.ds_b32()?,
+        view: r.ds_b32()?,
+        look: r.ds_b32()?,
+        exposure: r.ds_f32()?,
+        gamma: r.ds_f32()?,
+    })
+}
+
+priv fn ds_w_mesh(mut w: W, m: ba_scene_graph.Mesh) {
+    w.u64(m.positions.len())
+    let i: u64 = 0u64
+    while i < m.positions.len() {
+        w.f32_3(m.positions[i])
+        i = i + 1u64
+    }
+    w.u64(m.indices.len())
+    i = 0u64
+    while i < m.indices.len() {
+        w.u32(m.indices[i][0])
+        w.u32(m.indices[i][1])
+        w.u32(m.indices[i][2])
+        i = i + 1u64
+    }
+    w.u64(m.normals.len())
+    i = 0u64
+    while i < m.normals.len() {
+        w.f32_3(m.normals[i])
+        i = i + 1u64
+    }
+    w.bool(m.corner_normals)
+    w.u64(m.uv.len())
+    i = 0u64
+    while i < m.uv.len() {
+        w.f32_2(m.uv[i])
+        i = i + 1u64
+    }
+    w.u64(m.tri_material.len())
+    i = 0u64
+    while i < m.tri_material.len() {
+        w.u32(m.tri_material[i])
+        i = i + 1u64
+    }
+    w.bytes(m.tri_flags.view_of())
+    w.u64(m.attrs.len())
+    i = 0u64
+    while i < m.attrs.len() {
+        ds_w_attribute(mut w, m.attrs[i])
+        i = i + 1u64
+    }
+    w.u64(m.slots.len())
+    i = 0u64
+    while i < m.slots.len() {
+        w.b16(m.slots[i])
+        i = i + 1u64
+    }
+    w.b32(m.author_topology)
+    w.b32(m.deform)
+}
+
+priv fn ds_r_mesh(mut r: R) -> Result<ba_scene_graph.Mesh, ba_scene_graph.BsgError> {
+    let positions = Vec.new<[f32; 3]>()
+    let np = r.ds_count(12u64)?
+    let i0: u64 = 0u64
+    while i0 < np {
+        positions.push(r.ds_f32_3()?)
+        i0 = i0 + 1u64
+    }
+    let indices = Vec.new<[u32; 3]>()
+    let ni = r.ds_count(12u64)?
+    let i1: u64 = 0u64
+    while i1 < ni {
+        let a = r.ds_u32()?
+        let b = r.ds_u32()?
+        let c = r.ds_u32()?
+        indices.push([a, b, c])
+        i1 = i1 + 1u64
+    }
+    let normals = Vec.new<[f32; 3]>()
+    let nn = r.ds_count(12u64)?
+    let i2: u64 = 0u64
+    while i2 < nn {
+        normals.push(r.ds_f32_3()?)
+        i2 = i2 + 1u64
+    }
+    let corner_normals = r.ds_bool()?
+    let uv = Vec.new<[f32; 2]>()
+    let nu = r.ds_count(8u64)?
+    let i3: u64 = 0u64
+    while i3 < nu {
+        uv.push(r.ds_f32_2()?)
+        i3 = i3 + 1u64
+    }
+    let tri_material = Vec.new<u32>()
+    let ntm = r.ds_count(4u64)?
+    let i4: u64 = 0u64
+    while i4 < ntm {
+        tri_material.push(r.ds_u32()?)
+        i4 = i4 + 1u64
+    }
+    let tri_flags = r.ds_bytes_vec()?
+    let attrs = Vec.new<ba_scene_graph.Attribute>()
+    let na = r.ds_count(80u64)?
+    let i5: u64 = 0u64
+    while i5 < na {
+        attrs.push(ds_r_attribute(mut r)?)
+        i5 = i5 + 1u64
+    }
+    let slots = Vec.new<[u8; 16]>()
+    let ns = r.ds_count(16u64)?
+    let i6: u64 = 0u64
+    while i6 < ns {
+        slots.push(r.ds_b16()?)
+        i6 = i6 + 1u64
+    }
+    let author_topology = r.ds_b32()?
+    let deform = r.ds_b32()?
+    .Ok(ba_scene_graph.Mesh {
+        positions: positions,
+        indices: indices,
+        normals: normals,
+        corner_normals: corner_normals,
+        uv: uv,
+        tri_material: tri_material,
+        tri_flags: tri_flags,
+        attrs: attrs,
+        slots: slots,
+        author_topology: author_topology,
+        deform: deform,
+    })
+}
+
+priv fn ds_w_shader_value(mut w: W, v: ba_scene_graph.ShaderValue) {
+    match v {
+        .Bool(b) => {
+            w.u8(1u8)
+            w.bool(b)
+        }
+        .I32(x) => {
+            w.u8(2u8)
+            w.i32(x)
+        }
+        .U32(x) => {
+            w.u8(3u8)
+            w.u32(x)
+        }
+        .F32(x) => {
+            w.u8(4u8)
+            w.f32(x)
+        }
+        .F2(a) => {
+            w.u8(5u8)
+            w.f32_2(a)
+        }
+        .F3(a) => {
+            w.u8(6u8)
+            w.f32_3(a)
+        }
+        .Enum(s) => {
+            w.u8(7u8)
+            w.str(s)
+        }
+        .Str(s) => {
+            w.u8(8u8)
+            w.str(s)
+        }
+        .Affine(a) => {
+            w.u8(9u8)
+            w.ds_affine(a)
+        }
+        .Asset(h) => {
+            w.u8(10u8)
+            w.b32(h)
+        }
+        .Array(h) => {
+            w.u8(11u8)
+            w.b32(h)
+        }
+        .U64(x) => {
+            w.u8(12u8)
+            w.u64(x)
+        }
+    }
+}
+
+priv fn ds_r_shader_value(mut r: R) -> Result<ba_scene_graph.ShaderValue, ba_scene_graph.BsgError> {
+    let tag = r.ds_u8()?
+    if tag == 1u8 { return .Ok(ba_scene_graph.ShaderValue.Bool(r.ds_bool()?)) }
+    if tag == 2u8 { return .Ok(ba_scene_graph.ShaderValue.I32(r.ds_i32()?)) }
+    if tag == 3u8 { return .Ok(ba_scene_graph.ShaderValue.U32(r.ds_u32()?)) }
+    if tag == 4u8 { return .Ok(ba_scene_graph.ShaderValue.F32(r.ds_f32()?)) }
+    if tag == 5u8 { return .Ok(ba_scene_graph.ShaderValue.F2(r.ds_f32_2()?)) }
+    if tag == 6u8 { return .Ok(ba_scene_graph.ShaderValue.F3(r.ds_f32_3()?)) }
+    if tag == 7u8 {
+        let s = r.ds_str()?
+        return .Ok(ba_scene_graph.ShaderValue.Enum(s))
+    }
+    if tag == 8u8 {
+        let s = r.ds_str()?
+        return .Ok(ba_scene_graph.ShaderValue.Str(s))
+    }
+    if tag == 9u8 { return .Ok(ba_scene_graph.ShaderValue.Affine(r.ds_affine()?)) }
+    if tag == 10u8 { return .Ok(ba_scene_graph.ShaderValue.Asset(r.ds_b32()?)) }
+    if tag == 11u8 { return .Ok(ba_scene_graph.ShaderValue.Array(r.ds_b32()?)) }
+    if tag == 12u8 { return .Ok(ba_scene_graph.ShaderValue.U64(r.ds_u64()?)) }
+    .Err(ds_invalid("unknown shader value tag"))
+}
+
+priv fn ds_w_graph(mut w: W, g: ba_scene_graph.MaterialGraph) {
+    w.u64(g.nodes.len())
+    let i: u64 = 0u64
+    while i < g.nodes.len() {
+        w.u32(g.nodes[i].0)
+        w.str(g.nodes[i].1.ty)
+        let keys = g.nodes[i].1.params.keys_view()
+        w.u64(keys.len())
+        let j: u64 = 0u64
+        while j < keys.len() {
+            let key: str = keys[j].clone()
+            w.str(key)
+            let val = match g.nodes[i].1.params.lookup(key) {
+                .Some(v) => v,
+                .None => ba_scene_graph.ShaderValue.Bool(false),
+            }
+            ds_w_shader_value(mut w, val)
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    w.u64(g.links.len())
+    i = 0u64
+    while i < g.links.len() {
+        w.u32(g.links[i].src)
+        w.str(g.links[i].out)
+        w.u32(g.links[i].dst)
+        w.str(g.links[i].inlet)
+        i = i + 1u64
+    }
+}
+
+priv fn ds_r_graph(mut r: R) -> Result<ba_scene_graph.MaterialGraph, ba_scene_graph.BsgError> {
+    let nodes = Vec.new<(u32, ba_scene_graph.ShaderNode)>()
+    let nn = r.ds_count(12u64)?
+    let i: u64 = 0u64
+    while i < nn {
+        let id = r.ds_u32()?
+        let ty = r.ds_str()?
+        let params = Map.new<str, ba_scene_graph.ShaderValue>()
+        let np = r.ds_count(9u64)?
+        let j: u64 = 0u64
+        while j < np {
+            let key = r.ds_str()?
+            let val = ds_r_shader_value(mut r)?
+            params.insert(move key, move val)
+            j = j + 1u64
+        }
+        nodes.push((id, ba_scene_graph.ShaderNode { ty: ty, params: params }))
+        i = i + 1u64
+    }
+    let links = Vec.new<ba_scene_graph.ShaderLink>()
+    let nl = r.ds_count(24u64)?
+    let k: u64 = 0u64
+    while k < nl {
+        let src = r.ds_u32()?
+        let out_name = r.ds_str()?
+        let dst = r.ds_u32()?
+        let inlet = r.ds_str()?
+        links.push(ba_scene_graph.ShaderLink { src: src, out: out_name, dst: dst, inlet: inlet })
+        k = k + 1u64
+    }
+    .Ok(ba_scene_graph.MaterialGraph { nodes: nodes, links: links })
+}
+
+priv fn ds_r_scene(mut r: R) -> Result<ba_scene_graph.Scene, ba_scene_graph.BsgError> {
+    let document_id = r.ds_b16()?
+    let scene_id = r.ds_b16()?
+    let frame = r.ds_i32()?
+    let subframe = r.ds_f32()?
+    let fps0 = r.ds_u32()?
+    let fps1 = r.ds_u32()?
+    let provenance = r.ds_str()?
+    let entities = Map.new<ba_scene_graph.IdKey16, ba_scene_graph.Entity>()
+    let ne = r.ds_count(17u64)?
+    let i0: u64 = 0u64
+    while i0 < ne {
+        let key = r.ds_b16()?
+        let e = ds_entity(mut r)?
+        entities.insert(ba_scene_graph.id_to_key(key), move e)
+        i0 = i0 + 1u64
+    }
+    let meshes = Map.new<ba_scene_graph.IdKey16, ba_scene_graph.Mesh>()
+    let nm = r.ds_count(17u64)?
+    let i1: u64 = 0u64
+    while i1 < nm {
+        let key = r.ds_b16()?
+        let m = ds_r_mesh(mut r)?
+        meshes.insert(ba_scene_graph.id_to_key(key), move m)
+        i1 = i1 + 1u64
+    }
+    let materials = Map.new<ba_scene_graph.IdKey16, ba_scene_graph.MaterialGraph>()
+    let nmat = r.ds_count(17u64)?
+    let i2: u64 = 0u64
+    while i2 < nmat {
+        let key = r.ds_b16()?
+        let g = ds_r_graph(mut r)?
+        materials.insert(ba_scene_graph.id_to_key(key), move g)
+        i2 = i2 + 1u64
+    }
+    let cameras = Map.new<ba_scene_graph.IdKey16, ba_scene_graph.Camera>()
+    let nc = r.ds_count(17u64)?
+    let i3: u64 = 0u64
+    while i3 < nc {
+        let key = r.ds_b16()?
+        let c = ds_r_camera(mut r)?
+        cameras.insert(ba_scene_graph.id_to_key(key), move c)
+        i3 = i3 + 1u64
+    }
+    let lights = Map.new<ba_scene_graph.IdKey16, ba_scene_graph.Light>()
+    let nl = r.ds_count(17u64)?
+    let i4: u64 = 0u64
+    while i4 < nl {
+        let key = r.ds_b16()?
+        let l = ds_r_light(mut r)?
+        lights.insert(ba_scene_graph.id_to_key(key), move l)
+        i4 = i4 + 1u64
+    }
+    let world = ds_r_world(mut r)?
+    let render = ds_r_render(mut r)?
+    let color = ds_r_color(mut r)?
+    let assets_map = Map.new<ba_scene_graph.IdKey16, Vec<u8>>()
+    let na = r.ds_count(17u64)?
+    let i5: u64 = 0u64
+    while i5 < na {
+        let key = r.ds_b16()?
+        let data = r.ds_bytes_vec()?
+        assets_map.insert(ba_scene_graph.id_to_key(key), move data)
+        i5 = i5 + 1u64
+    }
+    let res_slabs = Map.new<ba_scene_graph.HashKey32, ba_scene_graph.Slab>()
+    let nr = r.ds_count(56u64)?
+    if nr > ba_scene_graph.MAX_ENTRIES {
+        return .Err(ba_scene_graph.BsgError.Size)
+    }
+    let i6: u64 = 0u64
+    while i6 < nr {
+        let e = ds_entry(mut r)?
+        let empty = Vec.new<u8>()
+        res_slabs.insert(ba_scene_graph.h_to_key(e.hash), ba_scene_graph.Slab.new(e, move empty, false))
+        i6 = i6 + 1u64
+    }
+    let resources = ba_scene_graph.Resources { slabs: res_slabs, reuse: .None }
+    let assets = ba_scene_graph.AssetIndex { map: assets_map }
+    let fps: [u32; 2] = [fps0, fps1]
+    .Ok(ba_scene_graph.Scene {
+        document_id: document_id,
+        scene_id: scene_id,
+        frame: frame,
+        subframe: subframe,
+        fps: fps,
+        entities: entities,
+        meshes: meshes,
+        materials: materials,
+        cameras: cameras,
+        lights: lights,
+        world: world,
+        render: render,
+        color: color,
+        assets: assets,
+        provenance: provenance,
+        resources: resources,
+    })
+}
+
+priv fn ds_r_hash_list(mut r: R) -> Result<Vec<[u8; 32]>, ba_scene_graph.BsgError> {
+    let n = r.ds_count(32u64)?
+    let out = Vec.with_capacity<[u8; 32]>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(r.ds_b32()?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn ds_r_hash_map(mut r: R) -> Result<Map<ba_scene_graph.IdKey16, [u8; 32]>, ba_scene_graph.BsgError> {
+    let out = Map.new<ba_scene_graph.IdKey16, [u8; 32]>()
+    let n = r.ds_count(40u64)?
+    let i: u64 = 0u64
+    while i < n {
+        let id = r.ds_b16()?
+        let h = r.ds_b32()?
+        out.insert(ba_scene_graph.id_to_key(id), h)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn ds_r_pos_hash_map(mut r: R) -> Result<Map<ba_scene_graph.IdKey16, ([u8; 32], [u8; 32])>, ba_scene_graph.BsgError> {
+    let out = Map.new<ba_scene_graph.IdKey16, ([u8; 32], [u8; 32])>()
+    let n = r.ds_count(72u64)?
+    let i: u64 = 0u64
+    while i < n {
+        let id = r.ds_b16()?
+        let a = r.ds_b32()?
+        let b = r.ds_b32()?
+        out.insert(ba_scene_graph.id_to_key(id), (a, b))
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn ds_r_patch(mut r: R) -> Result<ba_scene_graph.SnapshotPatch, ba_scene_graph.BsgError> {
+    let document_id = r.ds_opt_b16()?
+    let scene_id = r.ds_opt_b16()?
+    let frame: Option<i32> = if r.ds_bool()? { .Some(r.ds_i32()?) } else { .None }
+    let subframe: Option<f32> = if r.ds_bool()? { .Some(r.ds_f32()?) } else { .None }
+    let fps: Option<[u32; 2]> = if r.ds_bool()? {
+        let a = r.ds_u32()?
+        let b = r.ds_u32()?
+        .Some([a, b])
+    } else {
+        .None
+    }
+    let provenance = r.ds_opt_str()?
+    let entities_put = Vec.new<ba_scene_graph.Entity>()
+    let nep = r.ds_count(232u64)?
+    let i0: u64 = 0u64
+    while i0 < nep {
+        entities_put.push(ds_entity(mut r)?)
+        i0 = i0 + 1u64
+    }
+    let entities_remove = Vec.new<[u8; 16]>()
+    let ner = r.ds_count(16u64)?
+    let i1: u64 = 0u64
+    while i1 < ner {
+        entities_remove.push(r.ds_b16()?)
+        i1 = i1 + 1u64
+    }
+    let meshes_put = Vec.new<([u8; 16], ba_scene_graph.Mesh)>()
+    let nmp = r.ds_count(17u64)?
+    let i2: u64 = 0u64
+    while i2 < nmp {
+        let id = r.ds_b16()?
+        let m = ds_r_mesh(mut r)?
+        meshes_put.push((id, move m))
+        i2 = i2 + 1u64
+    }
+    let meshes_deform_put = Vec.new<ba_scene_graph.MeshDeformPatch>()
+    let nmd = r.ds_count(33u64)?
+    let i3: u64 = 0u64
+    while i3 < nmd {
+        let id = r.ds_b16()?
+        let positions = Vec.new<[f32; 3]>()
+        let np = r.ds_count(12u64)?
+        let j0: u64 = 0u64
+        while j0 < np {
+            positions.push(r.ds_f32_3()?)
+            j0 = j0 + 1u64
+        }
+        let positions_hash: Option<[u8; 32]> = if r.ds_bool()? { .Some(r.ds_b32()?) } else { .None }
+        let normals = Vec.new<[f32; 3]>()
+        let nn = r.ds_count(12u64)?
+        let j1: u64 = 0u64
+        while j1 < nn {
+            normals.push(r.ds_f32_3()?)
+            j1 = j1 + 1u64
+        }
+        let corner_normals = r.ds_bool()?
+        let attrs: Option<Vec<ba_scene_graph.Attribute>> = if r.ds_bool()? {
+            let a = Vec.new<ba_scene_graph.Attribute>()
+            let na = r.ds_count(80u64)?
+            let j2: u64 = 0u64
+            while j2 < na {
+                a.push(ds_r_attribute(mut r)?)
+                j2 = j2 + 1u64
+            }
+            .Some(a)
+        } else {
+            .None
+        }
+        meshes_deform_put.push(ba_scene_graph.MeshDeformPatch {
+            id: id,
+            positions: positions,
+            positions_hash: positions_hash,
+            normals: normals,
+            corner_normals: corner_normals,
+            attrs: attrs,
+        })
+        i3 = i3 + 1u64
+    }
+    let meshes_remove = Vec.new<[u8; 16]>()
+    let nmr = r.ds_count(16u64)?
+    let i4: u64 = 0u64
+    while i4 < nmr {
+        meshes_remove.push(r.ds_b16()?)
+        i4 = i4 + 1u64
+    }
+    let materials_put = Vec.new<([u8; 16], ba_scene_graph.MaterialGraph)>()
+    let nmap = r.ds_count(17u64)?
+    let i5: u64 = 0u64
+    while i5 < nmap {
+        let id = r.ds_b16()?
+        let g = ds_r_graph(mut r)?
+        materials_put.push((id, move g))
+        i5 = i5 + 1u64
+    }
+    let materials_remove = Vec.new<[u8; 16]>()
+    let nmar = r.ds_count(16u64)?
+    let i6: u64 = 0u64
+    while i6 < nmar {
+        materials_remove.push(r.ds_b16()?)
+        i6 = i6 + 1u64
+    }
+    let cameras_put = Vec.new<([u8; 16], ba_scene_graph.Camera)>()
+    let ncp = r.ds_count(17u64)?
+    let i7: u64 = 0u64
+    while i7 < ncp {
+        let id = r.ds_b16()?
+        let c = ds_r_camera(mut r)?
+        cameras_put.push((id, move c))
+        i7 = i7 + 1u64
+    }
+    let cameras_remove = Vec.new<[u8; 16]>()
+    let ncr = r.ds_count(16u64)?
+    let i8: u64 = 0u64
+    while i8 < ncr {
+        cameras_remove.push(r.ds_b16()?)
+        i8 = i8 + 1u64
+    }
+    let lights_replace: Option<Map<ba_scene_graph.IdKey16, ba_scene_graph.Light>> = if r.ds_bool()? {
+        let lm = Map.new<ba_scene_graph.IdKey16, ba_scene_graph.Light>()
+        let nl = r.ds_count(17u64)?
+        let j: u64 = 0u64
+        while j < nl {
+            let id = r.ds_b16()?
+            let l = ds_r_light(mut r)?
+            lm.insert(ba_scene_graph.id_to_key(id), move l)
+            j = j + 1u64
+        }
+        .Some(lm)
+    } else {
+        .None
+    }
+    let lights_put = Vec.new<([u8; 16], ba_scene_graph.Light)>()
+    let nlp = r.ds_count(17u64)?
+    let i9: u64 = 0u64
+    while i9 < nlp {
+        let id = r.ds_b16()?
+        let l = ds_r_light(mut r)?
+        lights_put.push((id, move l))
+        i9 = i9 + 1u64
+    }
+    let lights_remove = Vec.new<[u8; 16]>()
+    let nlr = r.ds_count(16u64)?
+    let i10: u64 = 0u64
+    while i10 < nlr {
+        lights_remove.push(r.ds_b16()?)
+        i10 = i10 + 1u64
+    }
+    let world: Option<ba_scene_graph.World> = if r.ds_bool()? { .Some(ds_r_world(mut r)?) } else { .None }
+    let render: Option<ba_scene_graph.RenderSettings> = if r.ds_bool()? { .Some(ds_r_render(mut r)?) } else { .None }
+    let color: Option<ba_scene_graph.ColorConfig> = if r.ds_bool()? { .Some(ds_r_color(mut r)?) } else { .None }
+    let assets_put = Vec.new<([u8; 16], Vec<u8>)>()
+    let nap = r.ds_count(17u64)?
+    let i11: u64 = 0u64
+    while i11 < nap {
+        let id = r.ds_b16()?
+        let data = r.ds_bytes_vec()?
+        assets_put.push((id, move data))
+        i11 = i11 + 1u64
+    }
+    let assets_put_prehashed = Vec.new<([u8; 16], [u8; 32], Vec<u8>)>()
+    let naph = r.ds_count(49u64)?
+    let i12: u64 = 0u64
+    while i12 < naph {
+        let id = r.ds_b16()?
+        let h = r.ds_b32()?
+        let data = r.ds_bytes_vec()?
+        assets_put_prehashed.push((id, h, move data))
+        i12 = i12 + 1u64
+    }
+    let assets_remove = Vec.new<[u8; 16]>()
+    let nar = r.ds_count(16u64)?
+    let i13: u64 = 0u64
+    while i13 < nar {
+        assets_remove.push(r.ds_b16()?)
+        i13 = i13 + 1u64
+    }
+    let res_slabs = Map.new<ba_scene_graph.HashKey32, ba_scene_graph.Slab>()
+    let nr = r.ds_count(56u64)?
+    if nr > ba_scene_graph.MAX_ENTRIES {
+        return .Err(ba_scene_graph.BsgError.Size)
+    }
+    let i14: u64 = 0u64
+    while i14 < nr {
+        let e = ds_entry(mut r)?
+        let empty = Vec.new<u8>()
+        res_slabs.insert(ba_scene_graph.h_to_key(e.hash), ba_scene_graph.Slab.new(e, move empty, false))
+        i14 = i14 + 1u64
+    }
+    let resources = ba_scene_graph.Resources { slabs: res_slabs, reuse: .None }
+    .Ok(ba_scene_graph.SnapshotPatch {
+        document_id: document_id,
+        scene_id: scene_id,
+        frame: frame,
+        subframe: subframe,
+        fps: fps,
+        provenance: provenance,
+        entities_put: entities_put,
+        entities_remove: entities_remove,
+        meshes_put: meshes_put,
+        meshes_deform_put: meshes_deform_put,
+        meshes_remove: meshes_remove,
+        materials_put: materials_put,
+        materials_remove: materials_remove,
+        cameras_put: cameras_put,
+        cameras_remove: cameras_remove,
+        lights_replace: lights_replace,
+        lights_put: lights_put,
+        lights_remove: lights_remove,
+        world: world,
+        render: render,
+        color: color,
+        assets_put: assets_put,
+        assets_put_prehashed: assets_put_prehashed,
+        assets_remove: assets_remove,
+        resources: resources,
+    })
+}
+
+priv struct DsLazy {
+    pub fp: u64
+    pub ctx: u64
+}
+
+priv fn ds_lazy_bytes(l: DsLazy, h: [u8; 32]) -> Result<Vec<u8>, ba_scene_graph.BsgError> needs { DataOs } {
+    let (rc, out) = dos_call_rust(l.fp, l.ctx, 1u32, h)
+    if rc != 0i32 {
+        return .Err(ba_scene_graph.BsgError.Reference)
+    }
+    .Ok(out)
+}
+
+priv fn ds_fill_snap(mut s: ba_scene_graph.Snapshot, l: DsLazy) -> Result<(), ba_scene_graph.BsgError> needs { DataOs } {
+    let keys: Vec<ba_scene_graph.HashKey32> = s.slabs.keys_view().to_vec()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        let loaded: bool = match s.slabs.get_view(k) {
+            .Some(sl) => sl.is_heap,
+            .None => false,
+        }
+        if !loaded {
+            let entry = match s.slabs.get_view(k) {
+                .Some(sl) => sl.entry,
+                .None => return .Err(ba_scene_graph.BsgError.Reference),
+            }
+            let h = ba_scene_graph.key_to_h(k)
+            let bs = ds_lazy_bytes(l, h)?
+            if bs.len() != entry.byte_len {
+                return .Err(ba_scene_graph.BsgError.Reference)
+            }
+            s.slabs.insert(k, ba_scene_graph.Slab.new(entry, move bs, true))
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn ds_fill_res(mut res: ba_scene_graph.Resources, l: DsLazy) -> Result<(), ba_scene_graph.BsgError> needs { DataOs } {
+    let keys: Vec<ba_scene_graph.HashKey32> = res.slabs.keys_view().to_vec()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        let loaded: bool = match res.slabs.get_view(k) {
+            .Some(sl) => sl.is_heap,
+            .None => false,
+        }
+        if !loaded {
+            let entry = match res.slabs.get_view(k) {
+                .Some(sl) => sl.entry,
+                .None => return .Err(ba_scene_graph.BsgError.Reference),
+            }
+            let h = ba_scene_graph.key_to_h(k)
+            let bs = ds_lazy_bytes(l, h)?
+            if bs.len() != entry.byte_len {
+                return .Err(ba_scene_graph.BsgError.Reference)
+            }
+            res.slabs.insert(k, ba_scene_graph.Slab.new(entry, move bs, true))
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn ds_r_snapshot_shell(mut r: R) -> Result<ba_scene_graph.Snapshot, ba_scene_graph.BsgError> {
+    let revision = r.ds_u64()?
+    let root = r.ds_b32()?
+    let n = r.ds_count(56u64)?
+    if n > ba_scene_graph.MAX_ENTRIES {
+        return .Err(ba_scene_graph.BsgError.Size)
+    }
+    let slabs = Map.new<ba_scene_graph.HashKey32, ba_scene_graph.Slab>()
+    let order = Vec.with_capacity<[u8; 32]>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let e = ds_entry(mut r)?
+        let empty = Vec.new<u8>()
+        slabs.insert(ba_scene_graph.h_to_key(e.hash), ba_scene_graph.Slab.new(e, move empty, false))
+        order.push(e.hash)
+        i = i + 1u64
+    }
+    ba_scene_graph.slb_sort_hashes(mut order)
+    .Ok(ba_scene_graph.Snapshot {
+        revision: revision,
+        root: root,
+        slabs: slabs,
+        order: order,
+    })
+}
+
+priv fn ds_keys_set(slabs: Map<ba_scene_graph.HashKey32, ba_scene_graph.Slab>) -> Set<ba_scene_graph.HashKey32> {
+    let out = Set.new<ba_scene_graph.HashKey32>()
+    let keys = slabs.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        out.insert(keys[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn ds_write_snapshot_delta(
+    mut w: W,
+    s: ba_scene_graph.Snapshot,
+    base_set: Set<ba_scene_graph.HashKey32>,
+    res_set: Set<ba_scene_graph.HashKey32>,
+    prior_set: Set<ba_scene_graph.HashKey32>,
+) {
+    w.u64(s.revision)
+    w.b32(s.root)
+    let order = s.order.clone()
+    w.u64(order.len())
+    let i: u64 = 0u64
+    while i < order.len() {
+        let h = order[i]
+        let k = ba_scene_graph.h_to_key(h)
+        let source: u8 = if base_set.contains(k) {
+            1u8
+        } else if res_set.contains(k) {
+            2u8
+        } else if prior_set.contains(k) {
+            3u8
+        } else {
+            0u8
+        }
+        w.u8(source)
+        w.b32(h)
+        if source == 0u8 {
+            match s.slabs.get_view(k) {
+                .Some(sl) => {
+                    let e = sl.entry
+                    w.u16(e.kind)
+                    w.u16(e.format)
+                    w.u32(e.stride)
+                    w.u64(e.count)
+                    w.u64(e.byte_len)
+                    w.bytes(sl.bytes.view_of())
+                }
+                .None => {
+                    w.u16(0u16)
+                    w.u16(0u16)
+                    w.u32(0u32)
+                    w.u64(0u64)
+                    w.u64(0u64)
+                    w.u64(0u64)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv struct DsSnap {
+    pub snap: ba_scene_graph.Snapshot
+    pub fp: u64
+    pub ctx: u64
+}
+
+priv fn ds_load(mut s: DsSnap, h: [u8; 32]) -> Result<(), ba_scene_graph.BsgError> needs { DataOs } {
+    if ba_scene_graph.h_is_null(h) {
+        return .Err(ba_scene_graph.BsgError.Reference)
+    }
+    let k = ba_scene_graph.h_to_key(h)
+    let loaded: bool = match s.snap.slabs.get_view(k) {
+        .Some(sl) => sl.is_heap,
+        .None => false,
+    }
+    if loaded {
+        return .Ok(())
+    }
+    let entry = match s.snap.slabs.get_view(k) {
+        .Some(sl) => sl.entry,
+        .None => return .Err(ba_scene_graph.BsgError.Reference),
+    }
+    let (rc, out) = dos_call_rust(s.fp, s.ctx, 1u32, h)
+    if rc != 0i32 {
+        return .Err(ba_scene_graph.BsgError.Reference)
+    }
+    if out.len() != entry.byte_len {
+        return .Err(ba_scene_graph.BsgError.Reference)
+    }
+    s.snap.slabs.insert(k, ba_scene_graph.Slab.new(entry, move out, true))
+    .Ok(())
+}
+
+priv fn ds_slice_hash(bs: [u8], pos: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = bs[pos + i]
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn ds_slice_id(bs: [u8], pos: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = bs[pos + i]
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn ds_lookup_dir(bytes: [u8], id: [u8; 16]) -> Option<[u8; 32]> {
+    if bytes.len() % 48u64 != 0u64 {
+        return .None
+    }
+    let rows = bytes.len() / 48u64
+    let i: u64 = 0u64
+    while i < rows {
+        let row_id = ds_slice_id(bytes, i * 48u64)
+        if ba_scene_graph.id_eq(row_id, id) {
+            return .Some(ds_slice_hash(bytes, i * 48u64 + 16u64))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn ds_q_root(mut s: DsSnap) -> Result<ba_scene_graph.Root, ba_scene_graph.BsgError> needs { DataOs } {
+    let rh = s.snap.root
+    ds_load(mut s, rh)?
+    .Ok(s.snap.root_record())
+}
+
+priv fn ds_q_dir_hash(mut s: DsSnap, dir_h: [u8; 32], id: [u8; 16]) -> Result<Option<[u8; 32]>, ba_scene_graph.BsgError> needs { DataOs } {
+    if ba_scene_graph.h_is_null(dir_h) {
+        return .Ok(.None)
+    }
+    ds_load(mut s, dir_h)?
+    let db = match s.snap.bytes(dir_h) {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    .Ok(ds_lookup_dir(db.view_of(), id))
+}
+
+priv fn ds_q_entity(mut s: DsSnap, id: [u8; 16]) -> Result<Option<ba_scene_graph.Entity>, ba_scene_graph.BsgError> needs { DataOs } {
+    let root = ds_q_root(mut s)?
+    if ba_scene_graph.h_is_null(root.pages) {
+        return .Ok(.None)
+    }
+    ds_load(mut s, root.pages)?
+    let pages = match s.snap.bytes(root.pages) {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    if pages.len() < 8192u64 {
+        return .Ok(.None)
+    }
+    let off = id[0].to_u64() * 32u64
+    let dh = ds_slice_hash(pages.view_of(), off)
+    if ba_scene_graph.h_is_null(dh) {
+        return .Ok(.None)
+    }
+    let eh = match ds_q_dir_hash(mut s, dh, id)? {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    if ba_scene_graph.h_is_null(eh) {
+        return .Ok(.None)
+    }
+    ds_load(mut s, eh)?
+    .Ok(s.snap.entity(id))
+}
+
+priv fn ds_q_mesh_record(mut s: DsSnap, id: [u8; 16]) -> Result<Option<ba_scene_graph.MeshRecord>, ba_scene_graph.BsgError> needs { DataOs } {
+    let root = ds_q_root(mut s)?
+    let mh = match ds_q_dir_hash(mut s, root.geometry, id)? {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    if ba_scene_graph.h_is_null(mh) {
+        return .Ok(.None)
+    }
+    ds_load(mut s, mh)?
+    .Ok(s.snap.mesh(id))
+}
+
+priv fn ds_q_material(mut s: DsSnap, id: [u8; 16]) -> Result<Option<ba_scene_graph.MaterialGraph>, ba_scene_graph.BsgError> needs { DataOs } {
+    let root = ds_q_root(mut s)?
+    let mh = match ds_q_dir_hash(mut s, root.materials, id)? {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    if ba_scene_graph.h_is_null(mh) {
+        return .Ok(.None)
+    }
+    ds_load(mut s, mh)?
+    let gb = match s.snap.bytes(mh) {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    if gb.len() < 64u64 {
+        return .Ok(.None)
+    }
+    let sh = ds_slice_hash(gb.view_of(), 32u64)
+    if ba_scene_graph.h_is_null(sh) {
+        return .Ok(.None)
+    }
+    ds_load(mut s, sh)?
+    .Ok(s.snap.material(id))
+}
+
+priv fn ds_q_camera(mut s: DsSnap, id: [u8; 16]) -> Result<Option<ba_scene_graph.Camera>, ba_scene_graph.BsgError> needs { DataOs } {
+    let root = ds_q_root(mut s)?
+    let ch = match ds_q_dir_hash(mut s, root.cameras, id)? {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    if ba_scene_graph.h_is_null(ch) {
+        return .Ok(.None)
+    }
+    ds_load(mut s, ch)?
+    .Ok(s.snap.camera(id))
+}
+
+priv fn ds_q_light(mut s: DsSnap, id: [u8; 16]) -> Result<Option<ba_scene_graph.Light>, ba_scene_graph.BsgError> needs { DataOs } {
+    let root = ds_q_root(mut s)?
+    let lh = match ds_q_dir_hash(mut s, root.lights, id)? {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    if ba_scene_graph.h_is_null(lh) {
+        return .Ok(.None)
+    }
+    ds_load(mut s, lh)?
+    .Ok(s.snap.light(id))
+}
+
+priv fn ds_q_world(mut s: DsSnap) -> Result<ba_scene_graph.World, ba_scene_graph.BsgError> needs { DataOs } {
+    let root = ds_q_root(mut s)?
+    ds_load(mut s, root.world)?
+    .Ok(s.snap.world())
+}
+
+priv fn ds_q_render(mut s: DsSnap) -> Result<ba_scene_graph.RenderSettings, ba_scene_graph.BsgError> needs { DataOs } {
+    let root = ds_q_root(mut s)?
+    ds_load(mut s, root.render)?
+    .Ok(s.snap.render_settings())
+}
+
+priv fn ds_q_color(mut s: DsSnap) -> Result<ba_scene_graph.ColorConfig, ba_scene_graph.BsgError> needs { DataOs } {
+    let root = ds_q_root(mut s)?
+    ds_load(mut s, root.color)?
+    .Ok(s.snap.color_config())
+}
+
+priv fn ds_q_asset_hash(mut s: DsSnap, id: [u8; 16]) -> Result<Option<[u8; 32]>, ba_scene_graph.BsgError> needs { DataOs } {
+    let root = ds_q_root(mut s)?
+    match ds_q_dir_hash(mut s, root.assets, id)? {
+        .Some(ah) => {
+            if ba_scene_graph.h_is_null(ah) {
+                .Ok(.None)
+            } else {
+                .Ok(.Some(ah))
+            }
+        }
+        .None => .Ok(.None),
+    }
+}
+
+priv fn ds_q_directory(mut s: DsSnap, hash: [u8; 32]) -> Result<Map<ba_scene_graph.IdKey16, [u8; 32]>, ba_scene_graph.BsgError> needs { DataOs } {
+    if ba_scene_graph.h_is_null(hash) {
+        return .Ok(Map.new<ba_scene_graph.IdKey16, [u8; 32]>())
+    }
+    ds_load(mut s, hash)?
+    let db = match s.snap.bytes(hash) {
+        .Some(v) => v,
+        .None => return .Err(ba_scene_graph.BsgError.Reference),
+    }
+    ba_scene_graph.slb_decode_directory(db.view_of())
+}
+
+priv fn ds_q_attr_prefetch(mut s: DsSnap, id: [u8; 16]) -> Result<bool, ba_scene_graph.BsgError> needs { DataOs } {
+    let e = match ds_q_entity(mut s, id)? {
+        .Some(v) => v,
+        .None => return .Ok(false),
+    }
+    if ba_scene_graph.h_is_null(e.attrs) {
+        return .Ok(false)
+    }
+    if ds_load(mut s, e.attrs) is .Err(_) {
+        return .Ok(true)
+    }
+    let ab = match s.snap.bytes(e.attrs) {
+        .Some(v) => v,
+        .None => return .Ok(true),
+    }
+    let pos: u64 = 0u64
+    while pos + 80u64 <= ab.len() {
+        match ba_scene_graph.Attribute.decode(ab[pos..pos + 80u64]) {
+            .Ok(a) => {
+                if !ba_scene_graph.h_is_null(a.name) {
+                    if ds_load(mut s, a.name) is .Err(_) {
+                        let _ = 0u64
+                    }
+                }
+                if !ba_scene_graph.h_is_null(a.data) {
+                    if ds_load(mut s, a.data) is .Err(_) {
+                        let _ = 0u64
+                    }
+                }
+            }
+            .Err(_) => return .Ok(true),
+        }
+        pos = pos + 80u64
+    }
+    .Ok(true)
+}
+
+priv fn ds_q_material_binding(mut s: DsSnap, id: [u8; 16]) -> Result<Option<[u8; 16]>, ba_scene_graph.BsgError> needs { DataOs } {
+    let e = match ds_q_entity(mut s, id)? {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    if !ba_scene_graph.h_is_null(e.override_slots) {
+        if ds_load(mut s, e.override_slots) is .Err(_) {
+            return .Ok(.None)
+        }
+    } else {
+        let m = match ds_q_mesh_record(mut s, e.geometry)? {
+            .Some(v) => v,
+            .None => return .Ok(.None),
+        }
+        if !ba_scene_graph.h_is_null(m.slots) {
+            if ds_load(mut s, m.slots) is .Err(_) {
+                return .Ok(.None)
+            }
+        }
+    }
+    .Ok(s.snap.material_binding(id))
+}
+
+priv fn ds_q_lens_energy(mut s: DsSnap, id: [u8; 16], want_camera: bool) -> Result<Option<f32>, ba_scene_graph.BsgError> needs { DataOs } {
+    let root = ds_q_root(mut s)?
+    let dir_h = if want_camera { root.cameras } else { root.lights }
+    if ba_scene_graph.h_is_null(dir_h) {
+        return .Ok(.None)
+    }
+    if ds_load(mut s, dir_h) is .Err(_) {
+        return .Ok(.None)
+    }
+    let db = match s.snap.bytes(dir_h) {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    let dir = match ba_scene_graph.slb_decode_directory(db.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => return .Ok(.None),
+    }
+    let ids = ba_scene_graph.slb_sorted_dir_ids(dir.clone())
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if dir.get_view(ba_scene_graph.id_to_key(ids[i])) is .Some(h) {
+            let hh = h.to_owned()
+            if ds_load(mut s, hh) is .Err(_) {
+                return .Ok(.None)
+            }
+        }
+        i = i + 1u64
+    }
+    if want_camera {
+        .Ok(s.snap.lens(id))
+    } else {
+        .Ok(s.snap.energy(id))
+    }
+}
+
+priv fn ds_q_run(mut r: R, mut s: DsSnap, qkind: u8) -> Result<Vec<u8>, ba_scene_graph.BsgError> needs { DataOs } {
+    let w = W.new()
+    if qkind == 0u8 {
+        let v = ds_q_root(mut s)?
+        ds_w_root(mut w, v)
+        return .Ok(W.into_vec(move w))
+    }
+    if qkind == 1u8 {
+        let id = r.ds_b16()?
+        match ds_q_entity(mut s, id)? {
+            .Some(v) => {
+                w.u8(1u8)
+                bsg_w_entity(mut w, v)
+            }
+            .None => w.u8(0u8),
+        }
+        return .Ok(W.into_vec(move w))
+    }
+    if qkind == 2u8 {
+        let id = r.ds_b16()?
+        match ds_q_mesh_record(mut s, id)? {
+            .Some(v) => {
+                w.u8(1u8)
+                ds_w_mesh_record(mut w, v)
+            }
+            .None => w.u8(0u8),
+        }
+        return .Ok(W.into_vec(move w))
+    }
+    if qkind == 3u8 {
+        let id = r.ds_b16()?
+        match ds_q_material(mut s, id)? {
+            .Some(v) => {
+                w.u8(1u8)
+                ds_w_graph(mut w, v)
+            }
+            .None => w.u8(0u8),
+        }
+        return .Ok(W.into_vec(move w))
+    }
+    if qkind == 4u8 {
+        let id = r.ds_b16()?
+        match ds_q_camera(mut s, id)? {
+            .Some(v) => {
+                w.u8(1u8)
+                ds_w_camera(mut w, v)
+            }
+            .None => w.u8(0u8),
+        }
+        return .Ok(W.into_vec(move w))
+    }
+    if qkind == 5u8 {
+        let id = r.ds_b16()?
+        match ds_q_light(mut s, id)? {
+            .Some(v) => {
+                w.u8(1u8)
+                ds_w_light(mut w, v)
+            }
+            .None => w.u8(0u8),
+        }
+        return .Ok(W.into_vec(move w))
+    }
+    if qkind == 6u8 {
+        let v = ds_q_world(mut s)?
+        ds_w_world(mut w, v)
+        return .Ok(W.into_vec(move w))
+    }
+    if qkind == 7u8 {
+        let v = ds_q_render(mut s)?
+        ds_w_render(mut w, v)
+        return .Ok(W.into_vec(move w))
+    }
+    if qkind == 8u8 {
+        let v = ds_q_color(mut s)?
+        ds_w_color(mut w, v)
+        return .Ok(W.into_vec(move w))
+    }
+    if qkind == 9u8 {
+        let id = r.ds_b16()?
+        match ds_q_asset_hash(mut s, id)? {
+            .Some(h) => {
+                w.u8(1u8)
+                w.b32(h)
+            }
+            .None => w.u8(0u8),
+        }
+        return .Ok(W.into_vec(move w))
+    }
+    if qkind == 10u8 {
+        let hash = r.ds_b32()?
+        let dir = ds_q_directory(mut s, hash)?
+        let ids = ba_scene_graph.slb_sorted_dir_ids(dir.clone())
+        w.u64(ids.len())
+        let i: u64 = 0u64
+        while i < ids.len() {
+            w.b16(ids[i])
+            match dir.get_view(ba_scene_graph.id_to_key(ids[i])) {
+                .Some(h) => w.b32(h.to_owned()),
+                .None => w.b32([0u8; 32]),
+            }
+            i = i + 1u64
+        }
+        return .Ok(W.into_vec(move w))
+    }
+    if qkind == 11u8 {
+        let id = r.ds_b16()?
+        let name = r.ds_str()?
+        ds_q_attr_prefetch(mut s, id)?
+        match s.snap.attribute_value(id, name) {
+            .Some(v) => {
+                w.u8(1u8)
+                w.f32(v)
+            }
+            .None => w.u8(0u8),
+        }
+        return .Ok(W.into_vec(move w))
+    }
+    if qkind == 12u8 {
+        let id = r.ds_b16()?
+        let frame = r.ds_i32()?
+        ds_q_attr_prefetch(mut s, id)?
+        match s.snap.keyframe(id, frame) {
+            .Some(v) => {
+                w.u8(1u8)
+                w.ds_affine(v)
+            }
+            .None => w.u8(0u8),
+        }
+        return .Ok(W.into_vec(move w))
+    }
+    if qkind == 13u8 {
+        let id = r.ds_b16()?
+        match ds_q_material_binding(mut s, id)? {
+            .Some(v) => {
+                w.u8(1u8)
+                w.b16(v)
+            }
+            .None => w.u8(0u8),
+        }
+        return .Ok(W.into_vec(move w))
+    }
+    if qkind == 14u8 {
+        let id = r.ds_b16()?
+        match ds_q_lens_energy(mut s, id, true)? {
+            .Some(v) => {
+                w.u8(1u8)
+                w.f32(v)
+            }
+            .None => w.u8(0u8),
+        }
+        return .Ok(W.into_vec(move w))
+    }
+    if qkind == 15u8 {
+        let id = r.ds_b16()?
+        match ds_q_lens_energy(mut s, id, false)? {
+            .Some(v) => {
+                w.u8(1u8)
+                w.f32(v)
+            }
+            .None => w.u8(0u8),
+        }
+        return .Ok(W.into_vec(move w))
+    }
+    .Err(ds_invalid("unknown snapshot query"))
+}
+
+priv fn ds_op_schema() -> Result<Vec<u8>, ba_scene_graph.BsgError> {
+    let w = W.with_cap(32u64)
+    w.b32(ba_scene_graph.bsg_schema_hash())
+    .Ok(W.into_vec(move w))
+}
+
+priv fn ds_op_slab_hash(input: [u8], aux1: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> {
+    let r = R.new(input)
+    let kind = r.ds_u16()?
+    let format = r.ds_u16()?
+    let stride = r.ds_u32()?
+    let count = r.ds_u64()?
+    let h = ba_scene_graph.slab_hash(kind, format, stride, count, aux1)
+    let w = W.with_cap(32u64)
+    w.b32(h)
+    .Ok(W.into_vec(move w))
+}
+
+priv fn ds_op_slab_prefix(input: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> {
+    let r = R.new(input)
+    let kind = r.ds_u16()?
+    let format = r.ds_u16()?
+    let stride = r.ds_u32()?
+    let count = r.ds_u64()?
+    let len = r.ds_u64()?
+    let b = std.bytes.Bytes.with_capacity(9u64 + 32u64 + 24u64)
+    b.push_str("BSG1/slab")
+    b.push_bytes(ba_scene_graph.BSG_SCHEMA_HASH)
+    b.push_u16_le(kind)
+    b.push_u16_le(format)
+    b.push_u32_le(stride)
+    b.push_u64_le(count)
+    b.push_u64_le(len)
+    .Ok(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn ds_op_descriptor(input: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> {
+    let r = R.new(input)
+    let revision = r.ds_u64()?
+    let root = r.ds_b32()?
+    let n = r.ds_count(56u64)?
+    if n > ba_scene_graph.MAX_ENTRIES {
+        return .Err(ba_scene_graph.BsgError.Size)
+    }
+    let entries = Vec.with_capacity<ba_scene_graph.Entry>(n)
+    let i: u64 = 0u64
+    while i < n {
+        entries.push(ds_entry(mut r)?)
+        i = i + 1u64
+    }
+    .Ok(ba_scene_graph.wire_encode(revision, root, entries.view_of()))
+}
+
+priv fn ds_op_parse_descriptor(input: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> {
+    let r = R.new(input)
+    let bytes = r.ds_bytes_vec()?
+    let (revision, root, entries) = ba_scene_graph.wire_parse(bytes.view_of())?
+    let w = W.with_cap(64u64 + entries.len() * 56u64)
+    w.u64(revision)
+    w.b32(root)
+    w.u64(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        bsg_w_entry(mut w, entries[i])
+        i = i + 1u64
+    }
+    .Ok(W.into_vec(move w))
+}
+
+priv fn ds_op_entry_check(input: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> {
+    let r = R.new(input)
+    let e = ds_entry(mut r)?
+    match ba_scene_graph.Entry.check(e) {
+        .Ok(_) => .Ok(Vec.new<u8>()),
+        .Err(err) => .Err(err),
+    }
+}
+
+priv fn ds_op_read_payloads(input: [u8], aux1: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> {
+    let r = R.new(input)
+    let desc = r.ds_bytes_vec()?
+    let snap = ba_scene_graph.Snapshot.read_payloads(desc.view_of(), aux1, aux1.len())?
+    let w = W.with_cap(128u64)
+    bsg_w_snapshot(mut w, snap)
+    .Ok(W.into_vec(move w))
+}
+
+priv fn ds_op_validate_descriptor(input: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> {
+    let r = R.new(input)
+    let desc = r.ds_bytes_vec()?
+    let n = r.ds_count(8u64)?
+    let payloads = Vec.with_capacity<Vec<u8>>(n)
+    let i: u64 = 0u64
+    while i < n {
+        payloads.push(r.ds_bytes_vec()?)
+        i = i + 1u64
+    }
+    let val = ba_scene_graph.validate_descriptor_and_slabs(desc.view_of(), payloads)?
+    let w = W.with_cap(64u64 + val.entries.len() * 56u64)
+    w.u64(val.revision)
+    w.b32(val.root)
+    w.u64(val.entries.len())
+    let j: u64 = 0u64
+    while j < val.entries.len() {
+        bsg_w_entry(mut w, val.entries[j])
+        j = j + 1u64
+    }
+    .Ok(W.into_vec(move w))
+}
+
+priv fn ds_op_query(input: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> needs { DataOs } {
+    let r = R.new(input)
+    let shell = ds_r_snapshot_shell(mut r)?
+    let fp = r.ds_u64()?
+    let ctx = r.ds_u64()?
+    let qkind = r.ds_u8()?
+    let s = DsSnap { snap: shell, fp: fp, ctx: ctx }
+    ds_q_run(mut r, mut s, qkind)
+}
+
+priv fn ds_op_patch_incremental(input: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> needs { DataOs } {
+    let r = R.new(input)
+    let fp = r.ds_u64()?
+    let ctx = r.ds_u64()?
+    let lazy = DsLazy { fp: fp, ctx: ctx }
+    let base = ds_r_snapshot_shell(mut r)?
+    ds_fill_snap(mut base, lazy)?
+    let patch = ds_r_patch(mut r)?
+    ds_fill_res(mut patch.resources, lazy)?
+    let base_set = ds_keys_set(base.slabs)
+    let res_set = ds_keys_set(patch.resources.slabs)
+    let prior_set = Set.new<ba_scene_graph.HashKey32>()
+    let snap = match ba_scene_graph.Snapshot.patch_incremental(base, patch) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let w = W.with_cap(128u64)
+    ds_write_snapshot_delta(mut w, snap, base_set, res_set, prior_set)
+    .Ok(W.into_vec(move w))
+}
+
+priv fn ds_op_build_scene(input: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> needs { DataOs } {
+    let r = R.new(input)
+    let subtype = r.ds_u8()?
+    let fp = r.ds_u64()?
+    let ctx = r.ds_u64()?
+    let lazy = DsLazy { fp: fp, ctx: ctx }
+    let base_opt: Option<ba_scene_graph.Snapshot> = if subtype == 2u8 {
+        let b = ds_r_snapshot_shell(mut r)?
+        ds_fill_snap(mut b, lazy)?
+        .Some(b)
+    } else {
+        .None
+    }
+    let scene = ds_r_scene(mut r)?
+    ds_fill_res(mut scene.resources, lazy)?
+    let prior_hs = ds_r_hash_list(mut r)?
+    let base_set = Set.new<ba_scene_graph.HashKey32>()
+    if base_opt is .Some(b) {
+        let keys = b.slabs.keys_view()
+        let bi: u64 = 0u64
+        while bi < keys.len() {
+            base_set.insert(keys[bi])
+            bi = bi + 1u64
+        }
+    }
+    let res_set = ds_keys_set(scene.resources.slabs)
+    let prior_set = Set.new<ba_scene_graph.HashKey32>()
+    if subtype != 2u8 {
+        let pi: u64 = 0u64
+        while pi < prior_hs.len() {
+            prior_set.insert(ba_scene_graph.h_to_key(prior_hs[pi]))
+            pi = pi + 1u64
+        }
+    }
+    let snap = if subtype == 0u8 {
+        match ba_scene_graph.Scene.build(scene) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+    } else if subtype == 1u8 {
+        let hashes = ds_r_pos_hash_map(mut r)?
+        match ba_scene_graph.Scene.build_with_mesh_hashes(scene, hashes) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+    } else if subtype == 2u8 {
+        let rm = ds_r_hash_map(mut r)?
+        let rmat = ds_r_hash_map(mut r)?
+        let ra = ds_r_hash_map(mut r)?
+        match base_opt {
+            .Some(b) => match ba_scene_graph.Scene.build_incremental(scene, b, rm, rmat, ra) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            .None => return .Err(ds_invalid("missing base snapshot")),
+        }
+    } else {
+        return .Err(ds_invalid("unknown build subtype"))
+    }
+    let w = W.with_cap(128u64)
+    ds_write_snapshot_delta(mut w, snap, base_set, res_set, prior_set)
+    .Ok(W.into_vec(move w))
+}
+
+priv fn ds_w_resource_result(mut w: W, h: [u8; 32], res: ba_scene_graph.Resources) {
+    w.b32(h)
+    let keys = res.slabs.keys_view()
+    w.u64(keys.len())
+    let i: u64 = 0u64
+    while i < keys.len() {
+        match res.slabs.get_view(keys[i]) {
+            .Some(sl) => {
+                bsg_w_entry(mut w, sl.entry)
+                w.bytes(sl.bytes.view_of())
+            }
+            .None => {
+                let zero = ba_scene_graph.Entry {}
+                bsg_w_entry(mut w, zero)
+                w.u64(0u64)
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn ds_op_resource(input: [u8], aux1: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> {
+    let r = R.new(input)
+    let subtype = r.ds_u8()?
+    let res = ba_scene_graph.Resources.new()
+    if subtype == 0u8 {
+        let format = r.ds_u16()?
+        let bytes = aux1.to_vec()
+        let h = res.raw(format, move bytes)?
+        let entry = match res.slabs.get_view(ba_scene_graph.h_to_key(h)) {
+            .Some(sl) => sl.entry,
+            .None => ba_scene_graph.Entry {},
+        }
+        let w = W.with_cap(64u64)
+        w.b32(h)
+        bsg_w_entry(mut w, entry)
+        return .Ok(W.into_vec(move w))
+    }
+    if subtype == 1u8 {
+        let s = r.ds_str()?
+        let h = res.string(s)?
+        let w = W.with_cap(128u64)
+        ds_w_resource_result(mut w, h, res)
+        return .Ok(W.into_vec(move w))
+    }
+    if subtype == 2u8 {
+        let m = ds_r_motion(mut r)?
+        let h = res.motion(m)?
+        let w = W.with_cap(128u64)
+        ds_w_resource_result(mut w, h, res)
+        return .Ok(W.into_vec(move w))
+    }
+    if subtype == 3u8 {
+        let attrs = Vec.new<ba_scene_graph.Attribute>()
+        let n = r.ds_count(80u64)?
+        let i: u64 = 0u64
+        while i < n {
+            attrs.push(ds_r_attribute(mut r)?)
+            i = i + 1u64
+        }
+        let h = res.attributes(mut attrs)?
+        let w = W.with_cap(128u64)
+        ds_w_resource_result(mut w, h, res)
+        return .Ok(W.into_vec(move w))
+    }
+    if subtype == 4u8 {
+        let g = ds_r_graph(mut r)?
+        let h = res.material(g)?
+        let w = W.with_cap(128u64)
+        ds_w_resource_result(mut w, h, res)
+        return .Ok(W.into_vec(move w))
+    }
+    .Err(ds_invalid("unknown resource subtype"))
+}
+
+priv fn ds_op_asset_intern(input: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> {
+    let r = R.new(input)
+    let n = r.ds_count(8u64)?
+    let parts = Vec.with_capacity<Vec<u8>>(n)
+    let i: u64 = 0u64
+    while i < n {
+        parts.push(r.ds_bytes_vec()?)
+        i = i + 1u64
+    }
+    let ai = ba_scene_graph.AssetIndex.new()
+    let h = ai.intern_encoded(parts)?
+    let id = ds_slice_id(h, 0u64)
+    let joined = match ai.map.lookup(ba_scene_graph.id_to_key(id)) {
+        .Some(v) => v,
+        .None => Vec.new<u8>(),
+    }
+    let w = W.with_cap(64u64 + joined.len())
+    w.b32(h)
+    w.b16(id)
+    w.bytes(joined.view_of())
+    .Ok(W.into_vec(move w))
+}
+
+priv fn ds_ty_code(t: ba_scene_graph.ShaderTy) -> u8 {
+    match t {
+        .Bool => 1u8,
+        .I32 => 2u8,
+        .U32 => 3u8,
+        .F32 => 4u8,
+        .F2 => 5u8,
+        .Color => 6u8,
+        .Vector => 7u8,
+        .Closure => 8u8,
+        .Enum => 9u8,
+        .Str => 10u8,
+        .Affine => 11u8,
+        .Asset => 12u8,
+        .Array => 13u8,
+        .U64 => 14u8,
+    }
+}
+
+priv fn ds_op_shader_registry() -> Result<Vec<u8>, ba_scene_graph.BsgError> {
+    let reg = ba_scene_graph.shader_build_registry()
+    let w = W.with_cap(65536u64)
+    w.str(ba_scene_graph.SHADER_REGISTRY)
+    w.str(ba_scene_graph.SHADER_REFLECTED_REGISTRY)
+    w.b32(ba_scene_graph.shader_registry_hash())
+    w.u64(reg.specs.len())
+    let i: u64 = 0u64
+    while i < reg.specs.len() {
+        let spec = match reg.specs.get_view(i) {
+            .Some(v) => v,
+            .None => return .Err(ba_scene_graph.BsgError.Reference),
+        }
+        w.str(spec.name.clone())
+        w.u64(spec.inputs.len())
+        let j: u64 = 0u64
+        while j < spec.inputs.len() {
+            let inp = match spec.inputs.get_view(j) {
+                .Some(v) => v,
+                .None => return .Err(ba_scene_graph.BsgError.Reference),
+            }
+            w.str(inp.name.clone())
+            w.u8(ds_ty_code(inp.ty))
+            w.bool(inp.required)
+            w.bool(inp.linkable)
+            w.u64(inp.enums.len())
+            let k: u64 = 0u64
+            while k < inp.enums.len() {
+                match inp.enums.get_view(k) {
+                    .Some(ev) => w.str(ev.to_owned()),
+                    .None => w.str(""),
+                }
+                k = k + 1u64
+            }
+            j = j + 1u64
+        }
+        w.u64(spec.outputs.len())
+        let oi: u64 = 0u64
+        while oi < spec.outputs.len() {
+            let outp = match spec.outputs.get_view(oi) {
+                .Some(v) => v,
+                .None => return .Err(ba_scene_graph.BsgError.Reference),
+            }
+            w.str(outp.name.clone())
+            w.u8(ds_ty_code(outp.ty))
+            oi = oi + 1u64
+        }
+        i = i + 1u64
+    }
+    .Ok(W.into_vec(move w))
+}
+
+priv fn ds_op_shader_validate(input: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> {
+    let r = R.new(input)
+    let graph = r.ds_bytes_vec()?
+    let strings = r.ds_bytes_vec()?
+    let refs = ba_scene_graph.shader_validate(graph.view_of(), strings.view_of())?
+    let w = W.with_cap(16u64 + refs.len() * 33u64)
+    w.u64(refs.len())
+    let i: u64 = 0u64
+    while i < refs.len() {
+        match refs[i] {
+            .Image { hash } => {
+                w.u8(0u8)
+                w.b32(hash)
+            }
+            .Ramp { hash } => {
+                w.u8(1u8)
+                w.b32(hash)
+            }
+        }
+        i = i + 1u64
+    }
+    .Ok(W.into_vec(move w))
+}
+
+priv fn ds_op_shader_validate_strings(input: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> {
+    let r = R.new(input)
+    let bytes = r.ds_bytes_vec()?
+    ba_scene_graph.shader_validate_strings(bytes.view_of())?
+    .Ok(Vec.new<u8>())
+}
+
+priv fn ds_op_graph_encode(input: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> {
+    let r = R.new(input)
+    let g = ds_r_graph(mut r)?
+    let pair = g.encode()?
+    let w = W.with_cap(pair.0.len() + pair.1.len() + 16u64)
+    w.bytes(pair.0.view_of())
+    w.bytes(pair.1.view_of())
+    .Ok(W.into_vec(move w))
+}
+
+priv fn ds_op_graph_decode(input: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> {
+    let r = R.new(input)
+    let graph = r.ds_bytes_vec()?
+    let strings = r.ds_bytes_vec()?
+    let g = ba_scene_graph.MaterialGraph.decode(graph.view_of(), strings.view_of())?
+    let w = W.new()
+    ds_w_graph(mut w, g)
+    .Ok(W.into_vec(move w))
+}
+
+priv fn ds_op_graph_principled(input: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> {
+    let r = R.new(input)
+    let color = r.ds_f32_3()?
+    let g = ba_scene_graph.MaterialGraph.principled(color)
+    let w = W.new()
+    ds_w_graph(mut w, g)
+    .Ok(W.into_vec(move w))
+}
+
+priv fn ds_op_probe(input: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> needs { DataOs } {
+    let r = R.new(input)
+    let g = ds_r_graph(mut r)?
+    let fp_attr = r.ds_u64()?
+    let ctx_attr = r.ds_u64()?
+    let fp_ramp = r.ds_u64()?
+    let ctx_ramp = r.ds_u64()?
+    let position = r.ds_f32_3()?
+    let normal = r.ds_f32_3()?
+    let view_distance = r.ds_f32()?
+    let ray_tag = r.ds_u8()?
+    let ray = if ray_tag == 1u8 {
+        ba_scene_graph.Ray.Shadow(r.ds_f32()?)
+    } else {
+        ba_scene_graph.Ray.Camera
+    }
+    let qkind = r.ds_u8()?
+    let node = r.ds_u32()?
+    let name = r.ds_str()?
+    let attrs = Map.new<str, [f32; 4]>()
+    let ni: u64 = 0u64
+    while ni < g.nodes.len() {
+        if g.nodes[ni].1.ty == "attribute" {
+            let pname: str = match g.nodes[ni].1.params.lookup("attribute") {
+                .Some(v) => match v {
+                    .Str(s) => s.clone(),
+                    _ => "",
+                },
+                .None => "",
+            }
+            if !pname.is_empty() {
+                let prefix: str = ".cycles.attr."
+                let aname: str = if pname.starts_with(prefix) && pname.len() >= prefix.len() {
+                    pname[prefix.len()..pname.len()].clone()
+                } else {
+                    pname.clone()
+                }
+                let (rc, out) = dos_call_rust(fp_attr, ctx_attr, 2u32, std.bytes.of_str(aname))
+                if rc == 0i32 && out.len() == 16u64 {
+                    let a0 = std.f32.from_bits(std.bytes.load_u32_le(out, 0u64))
+                    let a1 = std.f32.from_bits(std.bytes.load_u32_le(out, 4u64))
+                    let a2 = std.f32.from_bits(std.bytes.load_u32_le(out, 8u64))
+                    let a3 = std.f32.from_bits(std.bytes.load_u32_le(out, 12u64))
+                    attrs.insert(aname.clone(), [a0, a1, a2, a3])
+                }
+            }
+        }
+        ni = ni + 1u64
+    }
+    let ramps = Map.new<ba_scene_graph.HashKey32, Vec<u8>>()
+    let ri: u64 = 0u64
+    while ri < g.nodes.len() {
+        if g.nodes[ri].1.ty == "rgb_ramp" {
+            let ramp_h: Option<[u8; 32]> = match g.nodes[ri].1.params.lookup("color_ramp") {
+                .Some(v) => match v {
+                    .Array(hash) => .Some(hash),
+                    _ => .None,
+                },
+                .None => .None,
+            }
+            if ramp_h is .Some(hash) {
+                let (rc, out) = dos_call_rust(fp_ramp, ctx_ramp, 3u32, hash)
+                if rc == 0i32 {
+                    ramps.insert(ba_scene_graph.h_to_key(hash), move out)
+                }
+            }
+        }
+        ri = ri + 1u64
+    }
+    let p = ba_scene_graph.Probe {
+        graph: g,
+        attribute: attrs,
+        ramp: ramps,
+        position: position,
+        normal: normal,
+        view_distance: view_distance,
+        ray: ray,
+    }
+    let w = W.with_cap(32u64)
+    if qkind == 0u8 {
+        match p.input(node, name) {
+            .Some(v) => {
+                w.u8(1u8)
+                w.f32_4(v)
+            }
+            .None => w.u8(0u8),
+        }
+    } else if qkind == 1u8 {
+        let v = p.output(node, name)
+        w.f32_4(v)
+    } else {
+        return .Err(ds_invalid("unknown probe query"))
+    }
+    .Ok(W.into_vec(move w))
+}
+pub fn dispatch_bsg(
+    op: u32,
+    input: [u8],
+    aux1: [u8],
+    aux2: [u8],
+    wfp: u64,
+    wctx: u64,
+) -> i32 needs { DataOs, ba_scene_graph.BsgOs } {
+    let _ = aux2
+    if op == DS_OP_SCHEMA {
+        return match ds_op_schema() {
+            .Ok(out) => dos_ok(wfp, wctx, out.view_of()),
+            .Err(e) => bsg_err(wfp, wctx, e),
+        }
+    }
+    if op == DS_OP_SLAB_HASH {
+        return match ds_op_slab_hash(input, aux1) {
+            .Ok(out) => dos_ok(wfp, wctx, out.view_of()),
+            .Err(e) => bsg_err(wfp, wctx, e),
+        }
+    }
+    if op == DS_OP_SLAB_PREFIX {
+        return match ds_op_slab_prefix(input) {
+            .Ok(out) => dos_ok(wfp, wctx, out.view_of()),
+            .Err(e) => bsg_err(wfp, wctx, e),
+        }
+    }
+    if op == DS_OP_DESCRIPTOR {
+        return match ds_op_descriptor(input) {
+            .Ok(out) => dos_ok(wfp, wctx, out.view_of()),
+            .Err(e) => bsg_err(wfp, wctx, e),
+        }
+    }
+    if op == DS_OP_PARSE_DESCRIPTOR {
+        return match ds_op_parse_descriptor(input) {
+            .Ok(out) => dos_ok(wfp, wctx, out.view_of()),
+            .Err(e) => bsg_err(wfp, wctx, e),
+        }
+    }
+    if op == DS_OP_ENTRY_CHECK {
+        return match ds_op_entry_check(input) {
+            .Ok(out) => dos_ok(wfp, wctx, out.view_of()),
+            .Err(e) => bsg_err(wfp, wctx, e),
+        }
+    }
+    if op == DS_OP_READ_PAYLOADS {
+        return match ds_op_read_payloads(input, aux1) {
+            .Ok(out) => dos_ok(wfp, wctx, out.view_of()),
+            .Err(e) => bsg_err(wfp, wctx, e),
+        }
+    }
+    if op == DS_OP_VALIDATE_DESCRIPTOR {
+        return match ds_op_validate_descriptor(input) {
+            .Ok(out) => dos_ok(wfp, wctx, out.view_of()),
+            .Err(e) => bsg_err(wfp, wctx, e),
+        }
+    }
+    if op == DS_OP_QUERY {
+        return match ds_op_query(input) {
+            .Ok(out) => dos_ok(wfp, wctx, out.view_of()),
+            .Err(e) => bsg_err(wfp, wctx, e),
+        }
+    }
+    if op == DS_OP_PATCH_INCREMENTAL {
+        return match ds_op_patch_incremental(input) {
+            .Ok(out) => dos_ok(wfp, wctx, out.view_of()),
+            .Err(e) => bsg_err(wfp, wctx, e),
+        }
+    }
+    if op == DS_OP_BUILD_SCENE {
+        return match ds_op_build_scene(input) {
+            .Ok(out) => dos_ok(wfp, wctx, out.view_of()),
+            .Err(e) => bsg_err(wfp, wctx, e),
+        }
+    }
+    if op == DS_OP_RESOURCE {
+        return match ds_op_resource(input, aux1) {
+            .Ok(out) => dos_ok(wfp, wctx, out.view_of()),
+            .Err(e) => bsg_err(wfp, wctx, e),
+        }
+    }
+    if op == DS_OP_ASSET_INTERN {
+        return match ds_op_asset_intern(input) {
+            .Ok(out) => dos_ok(wfp, wctx, out.view_of()),
+            .Err(e) => bsg_err(wfp, wctx, e),
+        }
+    }
+    if op == DS_OP_SHADER_REGISTRY {
+        return match ds_op_shader_registry() {
+            .Ok(out) => dos_ok(wfp, wctx, out.view_of()),
+            .Err(e) => bsg_err(wfp, wctx, e),
+        }
+    }
+    if op == DS_OP_SHADER_VALIDATE {
+        return match ds_op_shader_validate(input) {
+            .Ok(out) => dos_ok(wfp, wctx, out.view_of()),
+            .Err(e) => bsg_err(wfp, wctx, e),
+        }
+    }
+    if op == DS_OP_SHADER_VALIDATE_STRINGS {
+        return match ds_op_shader_validate_strings(input) {
+            .Ok(out) => dos_ok(wfp, wctx, out.view_of()),
+            .Err(e) => bsg_err(wfp, wctx, e),
+        }
+    }
+    if op == DS_OP_GRAPH_ENCODE {
+        return match ds_op_graph_encode(input) {
+            .Ok(out) => dos_ok(wfp, wctx, out.view_of()),
+            .Err(e) => bsg_err(wfp, wctx, e),
+        }
+    }
+    if op == DS_OP_GRAPH_DECODE {
+        return match ds_op_graph_decode(input) {
+            .Ok(out) => dos_ok(wfp, wctx, out.view_of()),
+            .Err(e) => bsg_err(wfp, wctx, e),
+        }
+    }
+    if op == DS_OP_GRAPH_PRINCIPLED {
+        return match ds_op_graph_principled(input) {
+            .Ok(out) => dos_ok(wfp, wctx, out.view_of()),
+            .Err(e) => bsg_err(wfp, wctx, e),
+        }
+    }
+    if op == DS_OP_PROBE {
+        return match ds_op_probe(input) {
+            .Ok(out) => dos_ok(wfp, wctx, out.view_of()),
+            .Err(e) => bsg_err(wfp, wctx, e),
+        }
+    }
+    dos_proto_err(wfp, wctx, "unknown bsg opcode ${op}")
+}

@@ -233,13 +233,13 @@ fn sample_row(frame: u32, written: &Frame, bytes: &[u8]) -> Value {
 /// Frame and value of every key on `property` of `object`, in frame order.
 pub fn keys(engine: &NativeEngine, object: &str, property: &str) -> Vec<(i64, bool)> {
     let handle = engine.find(Kind::Object, object).unwrap();
-    let Some(animation) = ba_blend::rig::anim_data(engine.value(handle).unwrap()) else {
+    let Some(animation) = ba_data_abi::blend::rig::anim_data(engine.value(handle).unwrap()) else {
         return Vec::new();
     };
     let Some(action) = engine
         .document()
         .get(animation.action)
-        .and_then(ba_blend::rig::action)
+        .and_then(ba_data_abi::blend::rig::action)
     else {
         return Vec::new();
     };
@@ -292,11 +292,11 @@ pub fn assert_held(engine: &NativeEngine, object: &str, property: &str) {
     }
     assert_eq!(curves, 1, "{object}: one {property} curve");
     // The parsed animation agrees with the raw keys.
-    let animation = ba_blend::rig::anim_data(engine.value(handle).unwrap()).unwrap();
+    let animation = ba_data_abi::blend::rig::anim_data(engine.value(handle).unwrap()).unwrap();
     let parsed = engine
         .document()
         .get(animation.action)
-        .and_then(ba_blend::rig::action)
+        .and_then(ba_data_abi::blend::rig::action)
         .unwrap();
     for curve in parsed
         .all_fcurves()

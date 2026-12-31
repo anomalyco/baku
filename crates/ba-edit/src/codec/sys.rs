@@ -164,7 +164,7 @@ macro_rules! api {
 
         impl Av {
             fn open(path:PathBuf)->Result<Self> {
-                let identity=ba_frames::file_hash(&path).with_context(||bundle_error(&path))?;
+                let identity=ba_data_abi::frames::file_hash(&path).with_context(||bundle_error(&path))?;
                 // SAFETY: only load the application's bundled SDK, never a path
                 // from project data. Function pointers cannot outlive _lib.
                 unsafe {

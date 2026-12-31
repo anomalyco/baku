@@ -4,7 +4,7 @@
 //!
 //! Float widths follow `fcm_noise_evaluate` and `blender::noise` so the
 //! result matches bit for bit.
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     rig::{Action, FCurve},
 };

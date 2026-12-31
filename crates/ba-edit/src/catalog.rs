@@ -87,10 +87,10 @@ impl Project {
         let id = blake3::hash(&data).to_hex().to_string();
         let path = self.page_path(kind, &id)?;
         if !path.try_exists()? {
-            ba_frames::atomic(&path, &data)?;
+            ba_data_abi::frames::atomic(&path, &data)?;
             if kind == "timelines" {
                 // Also persist the new hash directory entry, not just its file.
-                ba_frames::sync_dir(&self.root.join("history/timelines"))?;
+                ba_data_abi::frames::sync_dir(&self.root.join("history/timelines"))?;
             }
         } else {
             ensure!(

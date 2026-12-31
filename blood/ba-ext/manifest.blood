@@ -1,0 +1,699 @@
+namespace ba_ext
+
+// TOML manifest parsing, extension discovery, target library resolution and
+// path confinement for the pure-Blood native extension host (ABI v3).
+// Mirrors the manifest/discovery section of crates/ba-ext/src/native_v2.rs.
+
+priv fn exm_cmp_str(a: str, b: str) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+priv fn exm_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let op = std.path.OsPath.from_str(path.clone())
+    let st = try { std.sys.Fs.stat_follow_os(op)? } catch { _ => return false }
+    st.kind is std.sys.FileKind.Dir
+}
+
+priv fn exm_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let op = std.path.OsPath.from_str(path.clone())
+    let st = try { std.sys.Fs.stat_follow_os(op)? } catch { _ => return false }
+    st.kind is std.sys.FileKind.File
+}
+
+priv fn exm_join(a: str, b: str) -> str {
+    std.path.join_in(std.path.host_flavor(), a.clone(), b.clone())
+}
+
+priv fn exm_parent(path: str) -> str {
+    let flavor = std.path.host_flavor()
+    match std.path.parent_view_in(flavor, path) {
+        .Some(p) => p.to_owned()
+        .None => "."
+    }
+}
+
+priv fn exm_parse_err(path: str, message: str) -> NativeExtError {
+    NativeExtError.ManifestParse { path: path.clone(), message: message.clone() }
+}
+
+priv fn exm_invalid(path: str, message: str) -> NativeExtError {
+    NativeExtError.InvalidManifest { path: path.clone(), message: message.clone() }
+}
+
+priv fn exm_clean_opt(s: Option<str>) -> Option<str> {
+    match s {
+        .Some(v) => {
+            let t = v.trim()
+            if t.len() == 0u64 { .None } else { .Some(t.clone()) }
+        }
+        .None => .None
+    }
+}
+
+priv fn exm_opt_table(table: toml.Value, key: str, path: str) -> Result<Option<toml.Value>, NativeExtError> {
+    if toml.Value.get(table.clone(), key.clone()) is .None {
+        return .Ok(.None)
+    }
+    match toml.Value.get_table(table, key.clone()) {
+        .Some(t) => .Ok(.Some(t))
+        .None => .Err(exm_parse_err(path, "invalid type for `${key}`, expected table"))
+    }
+}
+
+priv fn exm_opt_str(table: toml.Value, section: str, key: str, path: str) -> Result<Option<str>, NativeExtError> {
+    if toml.Value.get(table.clone(), key.clone()) is .None {
+        return .Ok(.None)
+    }
+    match toml.Value.get_str(table, key.clone()) {
+        .Some(s) => .Ok(.Some(s))
+        .None => .Err(exm_parse_err(path, "invalid type for `${section}.${key}`, expected string"))
+    }
+}
+
+priv fn exm_req_str(table: toml.Value, section: str, key: str, path: str) -> Result<str, NativeExtError> {
+    if toml.Value.get(table.clone(), key.clone()) is .None {
+        return .Err(exm_parse_err(path, "missing field `${section}.${key}`"))
+    }
+    match toml.Value.get_str(table, key.clone()) {
+        .Some(s) => .Ok(s)
+        .None => .Err(exm_parse_err(path, "invalid type for `${section}.${key}`, expected string"))
+    }
+}
+
+priv fn exm_opt_str_alias(table: toml.Value, section: str, primary: str, alias: str, path: str) -> Result<Option<str>, NativeExtError> {
+    if toml.Value.get(table.clone(), primary.clone()) is .Some(_) {
+        let v = exm_req_str(table, section, primary, path)?
+        return .Ok(.Some(v))
+    }
+    if toml.Value.get(table.clone(), alias.clone()) is .Some(_) {
+        let v = exm_req_str(table, section, alias, path)?
+        return .Ok(.Some(v))
+    }
+    .Ok(.None)
+}
+
+priv fn exm_opt_u32(table: toml.Value, section: str, key: str, path: str) -> Result<Option<u32>, NativeExtError> {
+    if toml.Value.get(table.clone(), key.clone()) is .None {
+        return .Ok(.None)
+    }
+    match toml.Value.get_int(table, key.clone()) {
+        .Some(n) => {
+            if n < 0i64 || n > 4294967295i64 {
+                return .Err(exm_parse_err(path, "invalid value for `${section}.${key}`, expected u32"))
+            }
+            .Ok(.Some(n.to_u32()))
+        }
+        .None => .Err(exm_parse_err(path, "invalid type for `${section}.${key}`, expected integer"))
+    }
+}
+
+priv fn exm_opt_u32_alias(table: toml.Value, section: str, primary: str, alias: str, path: str) -> Result<Option<u32>, NativeExtError> {
+    if toml.Value.get(table.clone(), primary.clone()) is .Some(_) {
+        return exm_opt_u32(table, section, primary, path)
+    }
+    if toml.Value.get(table.clone(), alias.clone()) is .Some(_) {
+        return exm_opt_u32(table, section, alias, path)
+    }
+    .Ok(.None)
+}
+
+priv fn exm_opt_str_array(table: toml.Value, section: str, key: str, path: str) -> Result<Vec<str>, NativeExtError> {
+    let out = Vec.new<str>()
+    if toml.Value.get(table.clone(), key.clone()) is .None {
+        return .Ok(out)
+    }
+    let items = match toml.Value.get_array(table, key.clone()) {
+        .Some(v) => v
+        .None => return .Err(exm_parse_err(path, "invalid type for `${section}.${key}`, expected array of strings"))
+    }
+    for i in 0u64..items.len() {
+        if items[i] is toml.Value.Str { v: s } {
+            out.push(s.clone())
+        } else {
+            return .Err(exm_parse_err(path, "invalid element in `${section}.${key}`, expected string"))
+        }
+    }
+    .Ok(out)
+}
+
+priv fn exm_merge_releases_from(mut map: Map<str, str>, table: toml.Value, field: str, path: str) -> Result<(), NativeExtError> {
+    if toml.Value.get(table.clone(), field.clone()) is .None {
+        return .Ok(())
+    }
+    let tbl = match toml.Value.get_table(table, field.clone()) {
+        .Some(t) => t
+        .None => return .Err(exm_parse_err(path, "invalid type for `${field}`, expected table"))
+    }
+    if tbl is toml.Value.Table { entries } {
+        for i in 0u64..entries.len() {
+            let e = entries[i]
+            let k = e.key.clone()
+            if e.value is toml.Value.Str { v: s } {
+                let _ = map.remove(k.clone())
+                let _ = map.insert(k.clone(), s.clone())
+            } else {
+                return .Err(exm_parse_err(path, "invalid value in `${field}` for key `${k}`, expected string"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv struct ExmSection {
+    pub abi: u32
+    pub library: Option<str>
+    pub entry: Option<str>
+}
+
+priv fn exm_parse_section(section_val: toml.Value, section: str, path: str) -> Result<ExmSection, NativeExtError> {
+    let abi: u32 = 0u32
+    let abi_opt = exm_opt_u32_alias(section_val.clone(), section.clone(), "abi_version", "abi", path.clone())?
+    if abi_opt is .Some(v) {
+        abi = v
+    }
+    let library = exm_opt_str_alias(section_val.clone(), section.clone(), "library", "library_name", path.clone())?
+    let entry = exm_opt_str(section_val, section, "entry", path)?
+    .Ok(ExmSection { abi: abi, library: library, entry: entry })
+}
+
+pub fn ext_strip_verbatim(p: str) -> str {
+    if p.starts_with("\\\\?\\") {
+        if p.len() >= 7u64 && p.byte(5u64) == 58u8 {
+            return p[4u64..p.len()].clone()
+        }
+        if p.starts_with("\\\\?\\UNC\\") {
+            let out = "\\\\"
+            out.push(p[8u64..p.len()])
+            return out
+        }
+    }
+    p.clone()
+}
+
+pub fn ext_canonicalize(p: str) -> Result<str, str> needs { std.sys.Fs } {
+    let resolved = try { std.sys.Fs.resolve(p.clone())? } catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err(std.sys.IoKind.message(kind))
+        }
+    }
+    .Ok(ext_strip_verbatim(resolved))
+}
+
+/// Canonical short target triple for this host (e.g. `linux-x86_64`).
+pub fn host_target_triple() -> str needs { ExtOs } {
+    let os_name = match ExtOs.host_os() {
+        0u8 => "linux"
+        1u8 => "macos"
+        2u8 => "windows"
+        _ => "unknown"
+    }
+    let arch_name = match ExtOs.host_arch() {
+        0u8 => "x86_64"
+        1u8 => "aarch64"
+        _ => "unknown"
+    }
+    "${os_name}-${arch_name}"
+}
+
+/// Shared-library `(prefix, extension)` for a short target triple.
+pub fn target_dll_affixes(target: str) -> Option<(str, str)> {
+    let parts = target.split("-")
+    if parts.len() == 0u64 {
+        return .None
+    }
+    let os = parts[0].clone()
+    if os == "linux" || os == "freebsd" || os == "netbsd" || os == "openbsd" || os == "android" {
+        return .Some(("lib", "so"))
+    }
+    if os == "macos" || os == "darwin" || os == "ios" {
+        return .Some(("lib", "dylib"))
+    }
+    if os == "windows" {
+        return .Some(("", "dll"))
+    }
+    .None
+}
+
+/// Candidate shared-library filenames for `lib_name` on `target`.
+pub fn target_lib_filenames(lib_name: str, target: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let aff = target_dll_affixes(target)
+    if aff is .Some(pair) {
+        let prefix = pair.0
+        let ext = pair.1
+        let suffix = ".${ext}"
+        if lib_name.ends_with(suffix.clone()) {
+            out.push(lib_name.clone())
+        } else {
+            let bare = if lib_name.starts_with(prefix.clone()) {
+                lib_name[prefix.len()..lib_name.len()].clone()
+            } else {
+                lib_name.clone()
+            }
+            out.push("${prefix}${bare}.${ext}")
+            if prefix.len() == 0u64 {
+                let stripped = if bare.starts_with("lib") {
+                    bare[3u64..bare.len()].clone()
+                } else {
+                    bare.clone()
+                }
+                let alt = "${stripped}.${ext}"
+                let exists = false
+                for i in 0u64..out.len() {
+                    if out[i] == alt {
+                        exists = true
+                    }
+                }
+                if !exists {
+                    out.push(alt)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn exm_extension_matches(p: str, ext: str) -> bool {
+    let flavor = std.path.host_flavor()
+    let got = try { std.path.extension_in(flavor, p.clone())? } catch { _ => return false }
+    std.text.eq_ignore_ascii_case(got, ext)
+}
+
+/// Ensure `rel` is a clean relative path that does not escape `root`.
+priv fn exm_confine_relative(root: str, rel: str) -> Result<str, NativeExtError> {
+    let flavor = std.path.host_flavor()
+    if std.path.is_abs_in(flavor, rel.clone()) {
+        return .Err(NativeExtError.PathConfinement { detail: "manifest path '${rel}' must be relative" })
+    }
+    let bs = std.bytes.of_str(rel.clone())
+    let seg_start = 0u64
+    let i = 0u64
+    while i <= bs.len() {
+        if i == bs.len() || bs[i] == 47u8 || bs[i] == 92u8 {
+            let seglen = i - seg_start
+            if seglen == 2u64 && bs[seg_start] == 46u8 && bs[seg_start + 1u64] == 46u8 {
+                return .Err(NativeExtError.PathConfinement { detail: "manifest path '${rel}' escapes extension root" })
+            }
+            if std.os.windows() && seg_start == 0u64 && seglen >= 2u64 && bs[seg_start + 1u64] == 58u8 {
+                return .Err(NativeExtError.PathConfinement { detail: "manifest path '${rel}' escapes extension root" })
+            }
+            seg_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    .Ok(std.path.join_in(flavor, root.clone(), rel))
+}
+
+/// Resolve a compiled native library inside `root` for an arbitrary `target` triple.
+pub fn resolve_library_path_for_target(root: str, lib_name: str, target: str, allow_generic: bool) -> Result<Option<str>, NativeExtError> needs { std.sys.Fs, ExtOs } {
+    let aff = target_dll_affixes(target.clone())
+    let ext = match aff {
+        .Some(pair) => pair.1
+        .None => return .Ok(.None)
+    }
+    let is_host = target == host_target_triple()
+    if lib_name.contains("/") || lib_name.contains("\\") {
+        let p = match exm_confine_relative(root, lib_name) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let matches_ext = exm_extension_matches(p.clone(), ext)
+        if exm_is_file(p.clone()) && matches_ext && (is_host || allow_generic) {
+            return .Ok(.Some(p))
+        }
+        return .Ok(.None)
+    }
+    let names = target_lib_filenames(lib_name, target.clone())
+    let subdirs = Vec.new<str>()
+    subdirs.push(exm_join("lib", target.clone()))
+    subdirs.push(exm_join("bin", target.clone()))
+    subdirs.push(target.clone())
+    if is_host || allow_generic {
+        subdirs.push("")
+        subdirs.push("lib")
+        subdirs.push("bin")
+        subdirs.push(exm_join(".blood", "out"))
+        subdirs.push(exm_join("target", "release"))
+        subdirs.push(exm_join("target", "debug"))
+    }
+    for si in 0u64..subdirs.len() {
+        let sub = subdirs[si].clone()
+        for fi in 0u64..names.len() {
+            let fname = names[fi].clone()
+            let cand = if sub.is_empty() {
+                exm_join(root.clone(), fname)
+            } else {
+                exm_join(exm_join(root.clone(), sub.clone()), fname)
+            }
+            if exm_is_file(cand.clone()) {
+                let resolved = match ext_canonicalize(cand.clone()) {
+                    .Ok(v) => v
+                    .Err(_) => cand.clone()
+                }
+                return .Ok(.Some(resolved))
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+/// Locate a Blood source entry point inside an extension directory.
+pub fn blood_entry_for_dir(root: str, manifest: NativeExtManifest) -> Option<str> needs { std.sys.Fs } {
+    if manifest.entry is .Some(e) {
+        let t = e.trim()
+        let entry = t.clone()
+        if entry.len() > 0u64 && entry.ends_with(".blood") {
+            match exm_confine_relative(root.clone(), entry) {
+                .Ok(p) => {
+                    if exm_is_file(p.clone()) {
+                        return .Some(p)
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    let candidates = Vec.new<str>()
+    candidates.push(exm_join(root.clone(), "package.blood"))
+    candidates.push(exm_join(exm_join(root.clone(), "src"), "lib.blood"))
+    candidates.push(exm_join(root.clone(), "lib.blood"))
+    candidates.push(exm_join(exm_join(root.clone(), "src"), "main.blood"))
+    candidates.push(exm_join(root.clone(), "main.blood"))
+    candidates.push(exm_join(exm_join(root.clone(), "blood"), "package.blood"))
+    for i in 0u64..candidates.len() {
+        if exm_is_file(candidates[i].clone()) {
+            return .Some(candidates[i].clone())
+        }
+    }
+    .None
+}
+
+/// Parse an `extension.toml` manifest and resolve its library and Blood package.
+pub fn parse_manifest_toml(manifest_path: str) -> Result<NativeExtManifest, NativeExtError> needs { std.sys.Fs, ExtOs } {
+    let text = try { std.sys.Fs.read_text(manifest_path.clone())? } catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err(NativeExtError.Io { path: manifest_path.clone(), message: std.sys.IoKind.message(kind) })
+        }
+        _ => {
+            return .Err(NativeExtError.Io { path: manifest_path.clone(), message: "invalid UTF-8" })
+        }
+    }
+    let parsed = try { toml.parse(text)? } catch {
+        toml.Error { line, col, msg, .. } => {
+            return .Err(exm_parse_err(manifest_path, "${msg} (line ${line}, column ${col})"))
+        }
+    }
+
+    let ext_opt = exm_opt_table(parsed.clone(), "extension", manifest_path)?
+    let ext_val = match ext_opt {
+        .Some(v) => v
+        .None => return .Err(exm_parse_err(manifest_path, "missing field `extension`"))
+    }
+    let _schema = exm_opt_str(ext_val.clone(), "extension", "schema", manifest_path)?
+    let id = exm_req_str(ext_val.clone(), "extension", "id", manifest_path)?
+    let version = exm_req_str(ext_val.clone(), "extension", "version", manifest_path)?
+    let name_opt = exm_opt_str(ext_val.clone(), "extension", "name", manifest_path)?
+    let summary_opt = exm_opt_str(ext_val.clone(), "extension", "summary", manifest_path)?
+    let _license = exm_opt_str(ext_val.clone(), "extension", "license", manifest_path)?
+    let repository_opt = exm_opt_str(ext_val.clone(), "extension", "repository", manifest_path)?
+    let homepage_opt = exm_opt_str(ext_val.clone(), "extension", "homepage", manifest_path)?
+    let source_opt = exm_opt_str(ext_val.clone(), "extension", "source", manifest_path)?
+    let commit_opt = exm_opt_str(ext_val.clone(), "extension", "commit", manifest_path)?
+    let _tags = exm_opt_str_array(ext_val.clone(), "extension", "tags", manifest_path)?
+
+    let native_tbl_opt = exm_opt_table(parsed.clone(), "native", manifest_path)?
+    let runtime_tbl_opt = exm_opt_table(parsed.clone(), "runtime", manifest_path)?
+    let native_sec_opt: Option<ExmSection> = .None
+    if native_tbl_opt is .Some(nt) {
+        native_sec_opt = .Some(exm_parse_section(nt, "native", manifest_path)?)
+    }
+    let runtime_sec_opt: Option<ExmSection> = .None
+    if runtime_tbl_opt is .Some(rt) {
+        runtime_sec_opt = .Some(exm_parse_section(rt, "runtime", manifest_path)?)
+    }
+
+    let blood_opt = exm_opt_table(parsed.clone(), "blood", manifest_path)?
+    let blood_pkg_raw: Option<str> = .None
+    let blood_path_raw: Option<str> = .None
+    if blood_opt is .Some(bt) {
+        blood_pkg_raw = exm_opt_str_alias(bt.clone(), "blood", "package", "package_name", manifest_path)?
+        blood_path_raw = exm_opt_str(bt.clone(), "blood", "path", manifest_path)?
+        let _blood_version = exm_opt_str(bt, "blood", "version", manifest_path)?
+    }
+
+    let caps_opt = exm_opt_table(parsed.clone(), "capabilities", manifest_path)?
+    let caps_ops = Vec.new<str>()
+    let caps_state_slots = Vec.new<str>()
+    let caps_evaluators = Vec.new<str>()
+    let caps_panels = Vec.new<str>()
+    let caps_overlays = Vec.new<str>()
+    if caps_opt is .Some(caps_tbl) {
+        caps_ops = exm_opt_str_array(caps_tbl.clone(), "capabilities", "ops", manifest_path)?
+        caps_state_slots = exm_opt_str_array(caps_tbl.clone(), "capabilities", "state_slots", manifest_path)?
+        caps_evaluators = exm_opt_str_array(caps_tbl.clone(), "capabilities", "evaluators", manifest_path)?
+        caps_panels = exm_opt_str_array(caps_tbl.clone(), "capabilities", "panels", manifest_path)?
+        caps_overlays = exm_opt_str_array(caps_tbl, "capabilities", "overlays", manifest_path)?
+    }
+
+    let releases = Map.new<str, str>()
+    let _ = exm_merge_releases_from(mut releases, parsed.clone(), "releases", manifest_path)?
+    let _ = exm_merge_releases_from(mut releases, ext_val.clone(), "releases", manifest_path)?
+
+    if id.trim().len() == 0u64 {
+        return .Err(exm_invalid(manifest_path, "extension.id must not be empty"))
+    }
+
+    let has_native = false
+    let native_abi: u32 = 0u32
+    let native_library: Option<str> = .None
+    let native_entry: Option<str> = .None
+    match native_sec_opt {
+        .Some(ns) => {
+            has_native = true
+            native_abi = ns.abi
+            native_library = ns.library
+            native_entry = ns.entry
+        }
+        .None => {}
+    }
+    let has_runtime = false
+    let runtime_abi: u32 = 0u32
+    let runtime_library: Option<str> = .None
+    let runtime_entry: Option<str> = .None
+    match runtime_sec_opt {
+        .Some(rs) => {
+            has_runtime = true
+            runtime_abi = rs.abi
+            runtime_library = rs.library
+            runtime_entry = rs.entry
+        }
+        .None => {}
+    }
+    if !has_native && !has_runtime {
+        return .Err(exm_invalid(manifest_path, "missing [native] or [runtime] section"))
+    }
+    let abi_version = if has_native { native_abi } else { runtime_abi }
+    if abi_version != BA_EXT_BLOOD_ABI_VERSION {
+        return .Err(NativeExtError.AbiMismatch { path: manifest_path.clone(), expected: BA_EXT_BLOOD_ABI_VERSION, actual: abi_version })
+    }
+    let raw_lib_opt: Option<str> = match native_library {
+        .Some(v) => .Some(v)
+        .None => runtime_library
+    }
+    let raw_lib = match raw_lib_opt {
+        .Some(v) => v
+        .None => ""
+    }
+    let lib_trim = raw_lib.trim()
+    let lib_name = lib_trim.clone()
+    if lib_name.len() == 0u64 {
+        return .Err(exm_invalid(manifest_path, "missing native.library / runtime.library_name"))
+    }
+    let entry_opt = if has_native { native_entry } else { runtime_entry }
+
+    let canonical_manifest = match ext_canonicalize(manifest_path.clone()) {
+        .Ok(p) => p
+        .Err(_) => manifest_path.clone()
+    }
+    let root_dir = exm_parent(canonical_manifest.clone())
+    let library_path = match resolve_library_path_for_target(root_dir.clone(), lib_name.clone(), host_target_triple(), true) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+
+    let blood_package: Option<BloodPackageSpec> = .None
+    if blood_pkg_raw is .Some(pkg_s) {
+        let pkg_t_view = pkg_s.trim()
+        let pkg_t = pkg_t_view.clone()
+        if pkg_t.len() > 0u64 {
+            let rel = match blood_path_raw {
+                .Some(p) => p
+                .None => "blood"
+            }
+            let pkg_dir = match exm_confine_relative(root_dir.clone(), rel) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if exm_is_file(exm_join(pkg_dir.clone(), "package.blood")) {
+                let canon_dir = match ext_canonicalize(pkg_dir.clone()) {
+                    .Ok(v) => v
+                    .Err(_) => pkg_dir.clone()
+                }
+                blood_package = .Some(BloodPackageSpec { package_name: pkg_t.clone(), package_dir: canon_dir })
+            }
+        }
+    }
+
+    let name = match name_opt {
+        .Some(v) => v
+        .None => id.clone()
+    }
+    let summary = match summary_opt {
+        .Some(v) => v
+        .None => ""
+    }
+    let capabilities = ExtCapabilities {
+        ops: caps_ops,
+        state_slots: caps_state_slots,
+        evaluators: caps_evaluators,
+        panels: caps_panels,
+        overlays: caps_overlays,
+    }
+    .Ok(NativeExtManifest {
+        id: id,
+        version: version,
+        name: name,
+        summary: summary,
+        abi_version: abi_version,
+        library_name: lib_name,
+        entry: exm_clean_opt(entry_opt),
+        repository: exm_clean_opt(repository_opt),
+        homepage: exm_clean_opt(homepage_opt),
+        source: exm_clean_opt(source_opt),
+        commit: exm_clean_opt(commit_opt),
+        releases: releases,
+        manifest_path: canonical_manifest,
+        root_dir: root_dir,
+        library_path: library_path,
+        blood_package: blood_package,
+        capabilities: capabilities,
+    })
+}
+
+priv fn exm_push_unique(mut dirs: Vec<str>, path: str) {
+    if path.len() == 0u64 {
+        return
+    }
+    for i in 0u64..dirs.len() {
+        if dirs[i] == path {
+            return
+        }
+    }
+    dirs.push(path.clone())
+}
+
+/// Default extension search directories in precedence order.
+pub fn default_search_dirs(extra_dirs: Vec<str>, project_dir: Option<str>) -> Vec<str> needs { std.sys.Env } {
+    let dirs = Vec.new<str>()
+    let flavor = std.path.host_flavor()
+    for i in 0u64..extra_dirs.len() {
+        exm_push_unique(mut dirs, extra_dirs[i].clone())
+    }
+    if std.sys.Env.var(ENV_BA_EXTENSIONS_DIR) is .Some(val) {
+        let parts = std.path.split_paths_in(flavor, val)
+        for i in 0u64..parts.len() {
+            exm_push_unique(mut dirs, parts[i].clone())
+        }
+    }
+    if std.sys.Env.var("BAKU_EXTENSIONS") is .Some(val) {
+        if val.len() > 0u64 {
+            let parts = std.path.split_paths_in(flavor, val)
+            for i in 0u64..parts.len() {
+                exm_push_unique(mut dirs, parts[i].clone())
+            }
+        }
+    }
+    if std.sys.Env.var("BAKU_SESSION_EXTENSIONS") is .Some(val) {
+        if val.len() > 0u64 {
+            let parts = std.path.split_paths_in(flavor, val)
+            for i in 0u64..parts.len() {
+                exm_push_unique(mut dirs, parts[i].clone())
+            }
+        }
+    }
+    if project_dir is .Some(proj) {
+        let base = std.path.join_in(flavor, proj, ".baku")
+        exm_push_unique(mut dirs, std.path.join_in(flavor, base, "extensions"))
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        if xdg.len() > 0u64 {
+            let base = std.path.join_in(flavor, xdg, "baku")
+            exm_push_unique(mut dirs, std.path.join_in(flavor, base, "extensions"))
+        }
+    } else if std.sys.Env.var("HOME") is .Some(home) {
+        if home.len() > 0u64 {
+            let p1 = std.path.join_in(flavor, home, ".local")
+            let p2 = std.path.join_in(flavor, p1, "share")
+            let p3 = std.path.join_in(flavor, p2, "baku")
+            exm_push_unique(mut dirs, std.path.join_in(flavor, p3, "extensions"))
+        }
+    }
+    dirs
+}
+
+priv fn exm_inspect_manifest(path: str, mut found: Vec<NativeExtManifest>, mut seen: Set<str>, mut errors: Vec<NativeExtError>) needs { std.sys.Fs, ExtOs } {
+    if !exm_is_file(path.clone()) {
+        return
+    }
+    match parse_manifest_toml(path) {
+        .Ok(m) => {
+            let id = m.id.clone()
+            if !seen.contains(id.clone()) {
+                let _ = seen.insert(id.clone())
+                found.push(m)
+            }
+        }
+        .Err(e) => {
+            errors.push(e)
+        }
+    }
+}
+
+/// Discover all abi_version 3 native extension manifests across search dirs.
+/// Returns `(manifests, diagnostics)`; first directory wins for duplicate IDs.
+pub fn discover_manifests(extra_dirs: Vec<str>, project_dir: Option<str>) -> (Vec<NativeExtManifest>, Vec<NativeExtError>) needs { std.sys.Fs, std.sys.Env, ExtOs } {
+    let dirs = default_search_dirs(extra_dirs, project_dir)
+    let found = Vec.new<NativeExtManifest>()
+    let errors = Vec.new<NativeExtError>()
+    let seen = Set.new<str>()
+    let flavor = std.path.host_flavor()
+    for di in 0u64..dirs.len() {
+        let dir = dirs[di].clone()
+        if !exm_is_dir(dir.clone()) {
+            continue
+        }
+        let direct = std.path.join_in(flavor, dir.clone(), "extension.toml")
+        if exm_is_file(direct.clone()) {
+            exm_inspect_manifest(direct, mut found, mut seen, mut errors)
+            continue
+        }
+        let entries = try { std.sys.Fs.list(dir.clone())? } catch { _ => continue }
+        let names = Vec.new<str>()
+        for j in 0u64..entries.len() {
+            names.push(entries[j].name.clone())
+        }
+        names.sort_by { a, b => exm_cmp_str(a.clone(), b.clone()) }
+        for j in 0u64..names.len() {
+            let child = std.path.join_in(flavor, dir.clone(), names[j].clone())
+            if exm_is_dir(child.clone()) {
+                let sub = std.path.join_in(flavor, child, "extension.toml")
+                if exm_is_file(sub.clone()) {
+                    exm_inspect_manifest(sub, mut found, mut seen, mut errors)
+                }
+            }
+        }
+    }
+    (found, errors)
+}

@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 ba-anim = { path = "../ba-anim" }
-ba-blend = { path = "../ba-blend" }
+ba-data-abi = { path = "../ba-data-abi" }
 anyhow.workspace = true
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 bytemuck = { version = "1", features = ["derive"] }

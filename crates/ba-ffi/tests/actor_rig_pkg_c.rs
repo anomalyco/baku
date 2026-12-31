@@ -3,7 +3,7 @@
 //! placed world matrix inputs, actor dependency ordering and cycle rejection.
 
 use ba_core::dom::{Kind, NativeEngine, frame_data};
-use ba_ext::native_v2::{host_target_triple, target_lib_filenames};
+use ba_data_abi::ext::native_v2::{host_target_triple, target_lib_filenames};
 use ba_ffi::*;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};

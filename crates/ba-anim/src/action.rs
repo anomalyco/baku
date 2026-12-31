@@ -14,7 +14,7 @@
 use crate::fcurve;
 use crate::fmodifier::Stacks;
 use anyhow::{Context, Result, ensure};
-use ba_blend::rig::{Action, ActionLayer, AnimData, FCurve, NlaStrip, NlaTrack};
+use ba_data_abi::blend::rig::{Action, ActionLayer, AnimData, FCurve, NlaStrip, NlaTrack};
 use std::collections::{BTreeMap, BTreeSet};
 use std::slice;
 
@@ -69,8 +69,8 @@ const MINAFRAMEF: f32 = -1_048_574.0;
 const MAXFRAMEF: f32 = 1_048_574.0;
 
 /// Read AnimData from an ID block (or directly from an AnimData block).
-pub fn anim_data(owner: ba_blend::Value<'_>) -> Option<AnimData> {
-    ba_blend::rig::anim_data(owner)
+pub fn anim_data(owner: ba_data_abi::blend::Value<'_>) -> Option<AnimData> {
+    ba_data_abi::blend::rig::anim_data(owner)
 }
 
 /// Evaluate all animation on an ID: its NLA stack and active action, or the
@@ -848,7 +848,7 @@ fn action_slot_key_range(action: &Action, slot: i32) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_blend::rig::{ActionChannelBag, ActionSlot, ActionStrip, Keyframe};
+    use ba_data_abi::blend::rig::{ActionChannelBag, ActionSlot, ActionStrip, Keyframe};
 
     fn linear(path: &str, index: i32, points: &[(f32, f32)]) -> FCurve {
         let keyframes = points

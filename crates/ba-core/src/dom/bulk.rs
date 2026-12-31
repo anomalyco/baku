@@ -11,7 +11,7 @@
 
 use super::edit::{Edit, Key};
 use super::{Handle, NativeEngine, Result, ShimError};
-use ba_blend::{Blend, Endian, Value};
+use ba_data_abi::blend::{Blend, Endian, Value};
 use rayon::prelude::*;
 use std::collections::HashSet;
 
@@ -205,7 +205,7 @@ fn put_ptr(endian: Endian, pointer_size: usize, dst: &mut [u8], value: u64) -> R
     Ok(())
 }
 
-fn field_offset(dna: &ba_blend::Dna, ty: &str, field: &str) -> Result<usize> {
+fn field_offset(dna: &ba_data_abi::blend::Dna, ty: &str, field: &str) -> Result<usize> {
     let index = dna
         .find(ty)
         .ok_or_else(|| ShimError::unsupported(format!("missing SDNA type {ty}")))?;
@@ -493,7 +493,7 @@ fn read_attr_ints(
     Ok(out)
 }
 
-fn extracted_mesh(mesh: Value<'_>) -> Result<ba_blend::mesh::Mesh> {
+fn extracted_mesh(mesh: Value<'_>) -> Result<ba_data_abi::blend::mesh::Mesh> {
     mesh.file().mesh(mesh.old()).map_err(ShimError::from)
 }
 
@@ -957,7 +957,7 @@ fn triangulate_face_loops(positions: &[f32], verts: &[i32], start_loop: usize) -
 }
 
 /// The faces of a mesh in triangles: three corners each, and the face they are from.
-pub fn face_triangles(mesh: &ba_blend::mesh::Mesh) -> Vec<([usize; 3], usize)> {
+pub fn face_triangles(mesh: &ba_data_abi::blend::mesh::Mesh) -> Vec<([usize; 3], usize)> {
     let positions = mesh.positions.as_flattened();
     let mut out = Vec::with_capacity(mesh.corner_verts.len());
     for face in 0..mesh.face_count() {
@@ -3758,7 +3758,7 @@ fn store_attribute(
 
 /// The offset of `field` in SDNA struct `ty`, when the field is `width` bytes that lie
 /// within the struct: a write of that width at the offset stays in one record.
-fn sized_field(dna: &ba_blend::Dna, ty: &str, field: &str, width: usize) -> Result<usize> {
+fn sized_field(dna: &ba_data_abi::blend::Dna, ty: &str, field: &str, width: usize) -> Result<usize> {
     let index = dna
         .find(ty)
         .ok_or_else(|| ShimError::unsupported(format!("missing SDNA type {ty}")))?;
@@ -3775,7 +3775,7 @@ fn sized_field(dna: &ba_blend::Dna, ty: &str, field: &str, width: usize) -> Resu
 }
 
 /// The size of SDNA struct `ty` and the offset of its `field`.
-fn struct_layout_of(dna: &ba_blend::Dna, ty: &str, field: &str) -> Result<(usize, usize)> {
+fn struct_layout_of(dna: &ba_data_abi::blend::Dna, ty: &str, field: &str) -> Result<(usize, usize)> {
     let index = dna
         .find(ty)
         .ok_or_else(|| ShimError::unsupported(format!("missing SDNA type {ty}")))?;
@@ -4318,7 +4318,7 @@ impl NativeEngine {
     /// ID property key on a PointCloud holding the fallback prototype Mesh name.
     pub const INSTANCE_MESH_PROP: &str = "baku_instance_mesh";
 
-    fn pointcloud_old(&self, h: Handle) -> Result<(u64, ba_blend::Endian)> {
+    fn pointcloud_old(&self, h: Handle) -> Result<(u64, ba_data_abi::blend::Endian)> {
         let value = self.value(h)?;
         let pc = match value.ty() {
             "PointCloud" => value,
@@ -5372,7 +5372,7 @@ mod tests {
     }
 
     fn geometry_blend() -> Result<NativeEngine> {
-        NativeEngine::from_bytes(include_bytes!("../../../ba-blend/tests/geometry.blend"))
+        NativeEngine::from_bytes(include_bytes!("../../../../blood/ba-blend/testdata/geometry.blend"))
     }
 
     #[test]

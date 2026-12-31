@@ -6,7 +6,7 @@
 
 use crate::native_core_ops::check_result;
 use crate::native_core_ops::testkit::Harness;
-use ba_blend::Blend;
+use ba_data_abi::blend::Blend;
 use ba_core::dom::{Kind, NativeEngine};
 use serde_json::{Value, json};
 use std::cell::RefCell;

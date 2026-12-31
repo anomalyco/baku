@@ -9,7 +9,7 @@
 //! referenced collection with the instance transform and `instance_offset`.
 
 use anyhow::{Context, Result, ensure};
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     scene::{LinkedFiles, Object, ObjectType},
 };
@@ -63,7 +63,7 @@ fn resolve_id<'a>(
     file_idx: usize,
     old: u64,
     kind: &str,
-) -> Result<(usize, u64, &'a Blend<'a>, ba_blend::Value<'a>)> {
+) -> Result<(usize, u64, &'a Blend<'a>, ba_data_abi::blend::Value<'a>)> {
     let doc = doc_for(root, linked, file_idx)?;
     let value = doc
         .get(old)

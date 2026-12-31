@@ -2,7 +2,7 @@
 //! scenes, shared shots, named arrangements, looks and sound settings.
 use crate::{blob::content_id, mix::Stem, time::Beat, *};
 use anyhow::{Context, Result, bail, ensure};
-use ba_frames::json;
+use ba_data_abi::frames::json;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -282,7 +282,7 @@ pub struct Project {
     pub(crate) media_root: Option<(PathBuf, Arc<File>)>,
     pub(crate) read_limit: u64,
     pub(crate) state: PathBuf,
-    pub(crate) store: ba_frames::Store,
+    pub(crate) store: ba_data_abi::frames::Store,
 }
 
 pub(crate) fn load<T: DeserializeOwned>(file: &Path) -> Result<T> {
@@ -304,8 +304,8 @@ impl Project {
         };
         ensure!(root.is_dir(), "expected project directory");
         let state = root.join(".baku-edit");
-        let store = ba_frames::Store::from_env()
-            .unwrap_or_else(|| ba_frames::Store::new(state.join("source")));
+        let store = ba_data_abi::frames::Store::from_env()
+            .unwrap_or_else(|| ba_data_abi::frames::Store::new(state.join("source")));
         let project = Self {
             root_handle: Arc::new(scoped::open_root(&root)?),
             media_root: None,
@@ -321,7 +321,7 @@ impl Project {
     }
     /// Broker bindings keep build caches inside the registered directory.
     pub fn for_remote(mut self) -> Result<Self> {
-        self.store = ba_frames::Store::new(self.local(self.state.join("source"))?);
+        self.store = ba_data_abi::frames::Store::new(self.local(self.state.join("source"))?);
         self.read_limit = u64::MAX;
         Ok(self)
     }
@@ -337,7 +337,7 @@ impl Project {
         self
     }
 
-    pub fn with_store(mut self, store: ba_frames::Store) -> Self {
+    pub fn with_store(mut self, store: ba_data_abi::frames::Store) -> Self {
         self.store = store;
         self
     }
@@ -515,7 +515,7 @@ impl Project {
                 "committed revision collision"
             );
         }
-        ba_frames::sync_dir(parent)?;
+        ba_data_abi::frames::sync_dir(parent)?;
         if rev.revision > 0 {
             let replay = self.replay(&rev.op_id)?;
             if replay.try_exists()? {
@@ -528,14 +528,14 @@ impl Project {
             }
         }
         fs::remove_file(self.pending())?;
-        ba_frames::sync_dir(&self.root.join("history"))
+        ba_data_abi::frames::sync_dir(&self.root.join("history"))
     }
 
     /// The single replacement of project.json is the commit point. A crash
     /// either leaves the old head or installs the exact prepared head.
     fn lease(&self) -> Result<File> {
         self.verify_root()?;
-        let lock = ba_frames::lock(&self.local(self.state.join("lock"))?)?;
+        let lock = ba_data_abi::frames::lock(&self.local(self.state.join("lock"))?)?;
         // A handle can outlive a relocation, or wait for another writer.
         // Recheck journal paths with the lease held, before recovery.
         self.check_layout()?;
@@ -579,7 +579,7 @@ impl Project {
             head = step.head;
         }
         if saved != head.revision && self.meter_budget.is_none() {
-            ba_frames::atomic(&self.document(), &self.encode_head(&head)?)?;
+            ba_data_abi::frames::atomic(&self.document(), &self.encode_head(&head)?)?;
         }
         Ok(head)
     }
@@ -717,8 +717,8 @@ impl Project {
         );
         let head = self.encode_head(&record.head)?;
         let prepared = serde_json::to_vec_pretty(&record)?;
-        ba_frames::atomic(&self.pending(), &prepared)?;
-        ba_frames::atomic(&self.document(), &head)?;
+        ba_data_abi::frames::atomic(&self.pending(), &prepared)?;
+        ba_data_abi::frames::atomic(&self.document(), &head)?;
         self.finish(&record)?;
         Ok(record.delta.committed)
     }

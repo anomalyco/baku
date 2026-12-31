@@ -93,8 +93,8 @@ fn ints_if(e: &mut Edit<'_>, key: Key, ty: &str, field: &str, values: &[i32]) ->
         }
         for (chunk, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(values) {
             match endian {
-                ba_blend::Endian::Little => *chunk = v.to_le_bytes(),
-                ba_blend::Endian::Big => *chunk = v.to_be_bytes(),
+                ba_data_abi::blend::Endian::Little => *chunk = v.to_le_bytes(),
+                ba_data_abi::blend::Endian::Big => *chunk = v.to_be_bytes(),
             }
         }
     }
@@ -3394,16 +3394,16 @@ impl NativeEngine {
                 let mut raw_ptrs = Vec::with_capacity(addrs.len() * header.pointer_size);
                 for addr in &addrs {
                     match (header.endian, header.pointer_size) {
-                        (ba_blend::Endian::Little, 4) => {
+                        (ba_data_abi::blend::Endian::Little, 4) => {
                             raw_ptrs.extend_from_slice(&(*addr as u32).to_le_bytes())
                         }
-                        (ba_blend::Endian::Big, 4) => {
+                        (ba_data_abi::blend::Endian::Big, 4) => {
                             raw_ptrs.extend_from_slice(&(*addr as u32).to_be_bytes())
                         }
-                        (ba_blend::Endian::Little, _) => {
+                        (ba_data_abi::blend::Endian::Little, _) => {
                             raw_ptrs.extend_from_slice(&addr.to_le_bytes())
                         }
-                        (ba_blend::Endian::Big, _) => {
+                        (ba_data_abi::blend::Endian::Big, _) => {
                             raw_ptrs.extend_from_slice(&addr.to_be_bytes())
                         }
                     }

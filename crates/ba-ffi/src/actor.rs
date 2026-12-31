@@ -13,7 +13,7 @@ use ba_core::dom::frame_data::{
     self, BINDING_KEY, BoneSampleMap, BoneSpec, DeformSample, EXT_META_KEY, FrameEvaluator,
 };
 use ba_core::dom::{Handle, Kind, NativeEngine, ShimError};
-use ba_ext::eval_v3::{
+use ba_data_abi::ext::eval_v3::{
     BA_EXT_ACTOR_PLACED, BA_EXT_ACTOR_RIG, ChannelKind, ChannelValue, EvalOutput, channel_hash,
     decode_eval, encode_inputs_ex,
 };
@@ -22,7 +22,7 @@ use std::path::Path;
 use ba_core::engine_abi::ext_meta::{
     ExtProvenance, ExtRequirement, decode_provenance, encode_provenance,
 };
-use ba_ext::native_v2::{
+use ba_data_abi::ext::native_v2::{
     NativeActorInfo, NativeExtError, NativeExtManifest, host_target_triple,
 };
 use std::cell::Cell;
@@ -308,7 +308,7 @@ struct Request {
     key: u64,
 }
 
-fn scene_fps(blend: &ba_blend::Blend<'_>) -> f32 {
+fn scene_fps(blend: &ba_data_abi::blend::Blend<'_>) -> f32 {
     let scene = blend
         .ids("GLOB")
         .next()
@@ -320,7 +320,7 @@ fn scene_fps(blend: &ba_blend::Blend<'_>) -> f32 {
     if fps.is_finite() && fps > 0. { fps } else { 24. }
 }
 
-fn id_bytes(object: ba_blend::Value<'_>, key: &str) -> Option<Vec<u8>> {
+fn id_bytes(object: ba_data_abi::blend::Value<'_>, key: &str) -> Option<Vec<u8>> {
     ["id.system_properties", "id.properties"]
         .into_iter()
         .filter_map(|field| object.follow(field))
@@ -336,13 +336,13 @@ fn id_bytes(object: ba_blend::Value<'_>, key: &str) -> Option<Vec<u8>> {
 }
 
 /// Whether a blend object carries an actor part's mark.
-pub(crate) fn is_actor_part_object(object: ba_blend::Value<'_>) -> bool {
+pub(crate) fn is_actor_part_object(object: ba_data_abi::blend::Value<'_>) -> bool {
     parts::is_marked(object)
 }
 
 fn request(
-    blend: &ba_blend::Blend<'_>,
-    object: ba_blend::Value<'_>,
+    blend: &ba_data_abi::blend::Blend<'_>,
+    object: ba_data_abi::blend::Value<'_>,
     binding: &Binding,
     actor: &NativeActorInfo,
     frame: f32,
@@ -396,7 +396,7 @@ fn placed_world_engine(engine: &NativeEngine, object: Handle, frame: f32) -> Opt
 }
 
 fn placed_world_blend(
-    blend: &ba_blend::Blend<'_>,
+    blend: &ba_data_abi::blend::Blend<'_>,
     object_old: u64,
     frame: f32,
 ) -> Option<[f32; 12]> {
@@ -423,7 +423,7 @@ fn actor_world_engine(
 }
 
 fn actor_world_blend(
-    blend: &ba_blend::Blend<'_>,
+    blend: &ba_data_abi::blend::Blend<'_>,
     object_old: u64,
     actor: &NativeActorInfo,
     frame: f32,
@@ -803,7 +803,7 @@ fn apply_actor_bones(
 pub struct ActorHost;
 
 /// `OB` addresses linked into any scene's collection hierarchy (or legacy base list).
-pub(super) fn scene_object_olds(blend: &ba_blend::Blend<'_>) -> HashSet<u64> {
+pub(super) fn scene_object_olds(blend: &ba_data_abi::blend::Blend<'_>) -> HashSet<u64> {
     let mut objects = HashSet::new();
     for scene in blend.ids("SC") {
         if let Some(root) = scene.follow("master_collection") {
@@ -842,7 +842,7 @@ pub(super) fn scene_object_olds(blend: &ba_blend::Blend<'_>) -> HashSet<u64> {
 
 /// Unlinked library reference shadows (`id.lib != 0` and not in any scene collection)
 /// exist only as `IDOverrideLibrary.reference` targets and must not be evaluated.
-pub(super) fn is_library_shadow(object: ba_blend::Value<'_>, in_scene: &HashSet<u64>) -> bool {
+pub(super) fn is_library_shadow(object: ba_data_abi::blend::Value<'_>, in_scene: &HashSet<u64>) -> bool {
     object.ptr("id.lib") != 0 && !in_scene.contains(&object.old())
 }
 
@@ -901,7 +901,7 @@ impl FrameEvaluator for ActorHost {
         Ok(())
     }
 
-    fn sample(&self, blend: &ba_blend::Blend<'_>, frames: &[f32]) -> DomResult<Vec<DeformSample>> {
+    fn sample(&self, blend: &ba_data_abi::blend::Blend<'_>, frames: &[f32]) -> DomResult<Vec<DeformSample>> {
         let round = Round::new(Need::Exposure);
         frames
             .iter()
@@ -911,7 +911,7 @@ impl FrameEvaluator for ActorHost {
 
     fn sample_targets(
         &self,
-        blend: &ba_blend::Blend<'_>,
+        blend: &ba_data_abi::blend::Blend<'_>,
         targets: &[u64],
         frames: &[f32],
     ) -> DomResult<Vec<DeformSample>> {
@@ -924,7 +924,7 @@ impl FrameEvaluator for ActorHost {
 
     fn sample_bones(
         &self,
-        blend: &ba_blend::Blend<'_>,
+        blend: &ba_data_abi::blend::Blend<'_>,
         frame: f32,
     ) -> BoneSampleMap {
         sample_bones_at(blend, frame, None)
@@ -932,7 +932,7 @@ impl FrameEvaluator for ActorHost {
 
     fn sample_bones_for(
         &self,
-        blend: &ba_blend::Blend<'_>,
+        blend: &ba_data_abi::blend::Blend<'_>,
         targets: &[u64],
         frame: f32,
     ) -> BoneSampleMap {
@@ -949,7 +949,7 @@ impl FrameEvaluator for ActorHost {
 }
 
 fn sample_at(
-    blend: &ba_blend::Blend<'_>,
+    blend: &ba_data_abi::blend::Blend<'_>,
     frame: f32,
     round: &Round,
     only: Option<&[u64]>,
@@ -1037,7 +1037,7 @@ fn sample_at(
 /// Armature-space bone poses of every bound armature at `frame` (or only
 /// `targets`), reusing the exposure cache.
 fn sample_bones_at(
-    blend: &ba_blend::Blend<'_>,
+    blend: &ba_data_abi::blend::Blend<'_>,
     frame: f32,
     targets: Option<&[u64]>,
 ) -> BoneSampleMap {
@@ -1434,7 +1434,7 @@ pub fn required_extensions(engine: &NativeEngine) -> Vec<ExtRequirement> {
     }
     let stored = read_scene_extensions(engine);
     let registry = native_ext_registry();
-    let (discovered, _) = ba_ext::native_v2::discover_manifests(&[], None);
+    let (discovered, _) = ba_data_abi::ext::native_v2::discover_manifests(&[], None);
 
     let mut by_id: std::collections::BTreeMap<String, ExtRequirement> = Default::default();
     for eval_id in eval_ids {
@@ -1586,7 +1586,7 @@ pub(crate) fn state_changed(scene: u64, entity: &str, slot_id: &str, state: &[u8
         return Ok(());
     };
     let actor = describe(&eval_id).map_err(shim_err)?;
-    if actor.flags & ba_ext::native_v2::BA_EXT_ACTOR_SETUP_ON_STATE != 0 {
+    if actor.flags & ba_data_abi::ext::native_v2::BA_EXT_ACTOR_SETUP_ON_STATE != 0 {
         run_setup(&eval_id, scene, entity, state)?;
     }
     engine::with_engine(scene, |ctx| bake::drop_misfit(ctx, entity))
@@ -2742,14 +2742,14 @@ mod tests {
         ]);
         let output = EvalOutput {
             bones: vec![
-                ba_ext::native_v2::EvalBoneV2 {
+                ba_data_abi::ext::native_v2::EvalBoneV2 {
                     name: "Root".into(),
                     parent_idx: -1,
                     head: [0., 0., 0.],
                     tail: [0., 1., 0.],
                     world_mat3x4: frame_data::mat4_to_row3x4(root),
                 },
-                ba_ext::native_v2::EvalBoneV2 {
+                ba_data_abi::ext::native_v2::EvalBoneV2 {
                     name: "Tip".into(),
                     parent_idx: 0,
                     head: [0., 1., 0.],

@@ -1,7 +1,7 @@
 //! Legacy Curve deformation. Path lengths are computed in curve space;
 //! only Array fit converts them by the target's uniform scale factor.
 use super::{Blend, Mesh, Object};
-use ba_blend::curves::DeformPath;
+use ba_data_abi::blend::curves::DeformPath;
 use glam::{Mat4, Quat, Vec3};
 use std::f32::consts::FRAC_1_SQRT_2 as H;
 

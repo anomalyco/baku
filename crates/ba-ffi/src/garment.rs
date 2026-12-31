@@ -2,7 +2,7 @@
 //! garments of one call are solved together. Frames are solved when a render
 //! asks for them and kept, in a cache folder when there is one.
 use super::*;
-use ba_blend::writer::Geometry;
+use ba_data_abi::blend::writer::Geometry;
 use ba_cloth_gpu::garment::{
     self as cloth, Material, Rest, RestFold,
     cache::{Session, Shot, Track},
@@ -1344,18 +1344,18 @@ fn remove_attribute(eng: &mut NativeEngine, mesh: Handle, name: &str) -> Result<
     Ok(())
 }
 
-pub(super) fn affine(a: ba_scene_graph::Affine) -> Mat4 {
+pub(super) fn affine(a: ba_data_abi::scene_graph::Affine) -> Mat4 {
     Mat4::from_cols_array(&[
         a[0], a[4], a[8], 0., a[1], a[5], a[9], 0., a[2], a[6], a[10], 0., a[3], a[7], a[11], 1.,
     ])
 }
 
-type Evaluated = (ba_scene_graph::Id, Mat4, Vec<[f32; 3]>);
+type Evaluated = (ba_data_abi::scene_graph::Id, Mat4, Vec<[f32; 3]>);
 
 /// Evaluated points of an object in its own space.
 pub(super) fn evaluated(
     eng: &NativeEngine,
-    snapshot: &ba_scene_graph::Snapshot,
+    snapshot: &ba_data_abi::scene_graph::Snapshot,
     name: &str,
 ) -> Result<Option<Evaluated>> {
     let Some(entity) = eng
@@ -1375,8 +1375,8 @@ pub(super) fn evaluated(
 
 /// Triangles of an evaluated mesh.
 pub(super) fn mesh_triangles(
-    snapshot: &ba_scene_graph::Snapshot,
-    mesh: ba_scene_graph::Id,
+    snapshot: &ba_data_abi::scene_graph::Snapshot,
+    mesh: ba_data_abi::scene_graph::Id,
 ) -> impl Iterator<Item = [u32; 3]> + '_ {
     let corner = |c: [u8; 4]| u32::from_le_bytes(c);
     let indices = snapshot.mesh_view(mesh).map(|view| view.indices);
@@ -1468,7 +1468,7 @@ fn declare_in_engine(ctx: &mut engine::EngineCtx<'_>, args: &Args) -> Result<u32
 }
 
 /// Evaluated garment meshes when the shutter opens, halfway and when it closes.
-pub(super) type Exposed = Vec<(ba_scene_graph::Id, [Vec<[f32; 3]>; 3])>;
+pub(super) type Exposed = Vec<(ba_data_abi::scene_graph::Id, [Vec<[f32; 3]>; 3])>;
 
 /// Samples the garments and cloths of a dressed scene over the shutter. The caller
 /// restores the document, which is left at another frame.
@@ -1476,7 +1476,7 @@ pub(super) fn expose(
     eng: &mut NativeEngine,
     dressing: &Dressing,
     frame: u32,
-    snapshot: &ba_scene_graph::Snapshot,
+    snapshot: &ba_data_abi::scene_graph::Snapshot,
 ) -> Result<Exposed> {
     let [open, close] = snapshot.render_settings().shutter;
     if open == close {
@@ -1553,7 +1553,7 @@ pub(super) fn expose(
 }
 
 /// Gives evaluated garment meshes their motion within the shutter.
-pub(super) fn blur(graph: &mut ba_scene_graph::Scene, exposed: Exposed) -> anyhow::Result<()> {
+pub(super) fn blur(graph: &mut ba_data_abi::scene_graph::Scene, exposed: Exposed) -> anyhow::Result<()> {
     let [open, close] = graph.render.shutter;
     let [num, den] = graph.fps;
     anyhow::ensure!(num != 0 && den != 0, "invalid frame rate for motion blur");
@@ -1571,7 +1571,7 @@ pub(super) fn blur(graph: &mut ba_scene_graph::Scene, exposed: Exposed) -> anyho
             hashes.push(graph.resources.raw(7, bytes)?);
         }
         let values = graph.resources.raw(1, hashes.into_flattened())?;
-        let deform = graph.resources.motion(&ba_scene_graph::Motion {
+        let deform = graph.resources.motion(&ba_data_abi::scene_graph::Motion {
             mode: 2,
             n: 3,
             open: seconds[0],

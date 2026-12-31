@@ -1,6 +1,6 @@
 //! Domain boundaries between the polygon planner and mesh modifiers.
 use anyhow::{Context, Result, ensure};
-use ba_blend::mesh::{CustomNormals, Mesh, MeshDomain};
+use ba_data_abi::blend::mesh::{CustomNormals, Mesh, MeshDomain};
 use glam::Vec3;
 use std::collections::HashMap;
 
@@ -319,9 +319,9 @@ fn smooth_positions(
 /// as `ORCO` / `BIND` tangent-space rest-delta ("delta-mush"), vertex groups,
 /// group inversion, boundary pinning and scale.
 pub(super) fn corrective(
-    file: &ba_blend::Blend<'_>,
-    object: &ba_blend::scene::Object,
-    raw: ba_blend::Value<'_>,
+    file: &ba_data_abi::blend::Blend<'_>,
+    object: &ba_data_abi::blend::scene::Object,
+    raw: ba_data_abi::blend::Value<'_>,
     mesh: &mut Mesh,
     remaining: &mut usize,
 ) -> Result<()> {

@@ -3,7 +3,7 @@
 //! A matrix is row-major (`m[row][col]`) and acts on column vectors: `world = M · local`,
 //! so the translation is the last column.
 
-use ba_scene_graph::Affine;
+use ba_data_abi::scene_graph::Affine;
 
 /// A point or a direction.
 pub type V3 = [f64; 3];

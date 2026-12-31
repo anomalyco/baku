@@ -1,0 +1,110 @@
+namespace ba_data
+
+// Pure-Blood C-ABI dispatcher uniting ba_blend, ba_scene_graph, ba_frames, and ba_ext.
+// Installed into libba_ffi by ba and ba-daemon via ba_eng_install_data_hook, or
+// loaded standalone (cdylib/staticlib with --rt-prefix badata) via ba_data_hook_init.
+
+pub const OP_NOOP: u32 = 0x0000u32
+pub const OP_SET_IMAGING_CBS: u32 = 0x0001u32
+
+pub extern service DataSyms {
+    @c_symbol("ba_data_dispatch_cb")
+    fn dispatch_sym() -> std.ffi.CFn<fn(u64, u32, [u8], [u8], [u8], u64, u64) -> i32>;
+}
+
+@c_fn("ba_data_dispatch_cb")
+pub fn ba_data_dispatch_cb(
+    ctx: u64,
+    op: u32,
+    input: [u8],
+    aux1: [u8],
+    aux2: [u8],
+    wfp: u64,
+    wctx: u64,
+) -> i32 {
+    let _ = ctx
+    if op == OP_NOOP {
+        return 0i32
+    }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemStdio,
+        DataOs,
+        ba_scene_graph.BsgOs,
+        ba_frames.FramesOs,
+        ba_ext.ExtOs,
+    } {
+        data_route(op, input, aux1, aux2, wfp, wctx)
+    }
+}
+
+priv fn data_route(
+    op: u32,
+    input: [u8],
+    aux1: [u8],
+    aux2: [u8],
+    wfp: u64,
+    wctx: u64,
+) -> i32 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    DataOs,
+    ba_scene_graph.BsgOs,
+    ba_frames.FramesOs,
+    ba_ext.ExtOs,
+} {
+    if op == OP_SET_IMAGING_CBS {
+        if input.len() < 16u64 {
+            return dos_proto_err(wfp, wctx, "OP_SET_IMAGING_CBS requires 16 bytes")
+        }
+        let exr_fp = std.bytes.load_u64_le(input, 0u64)
+        let png_fp = std.bytes.load_u64_le(input, 8u64)
+        ba_frames.FramesOs.set_exr_cb(exr_fp)
+        ba_frames.FramesOs.set_png_enc_cb(png_fp)
+        return 0i32
+    }
+    if op >= 0x0100u32 && op <= 0x017Fu32 {
+        return dispatch_blend_core(op, input, aux1, aux2, wfp, wctx)
+    }
+    if op >= 0x0180u32 && op <= 0x01FFu32 {
+        return dispatch_blend_mesh(op, input, aux1, aux2, wfp, wctx)
+    }
+    if op >= 0x0200u32 && op <= 0x027Fu32 {
+        return dispatch_blend_scene(op, input, aux1, aux2, wfp, wctx)
+    }
+    if op >= 0x0280u32 && op <= 0x02FFu32 {
+        return dispatch_blend_rig_link(op, input, aux1, aux2, wfp, wctx)
+    }
+    if op >= 0x0400u32 && op <= 0x04FFu32 {
+        return dispatch_bsg(op, input, aux1, aux2, wfp, wctx)
+    }
+    if op >= 0x0500u32 && op <= 0x05FFu32 {
+        return dispatch_bsg_store(op, input, aux1, aux2, wfp, wctx)
+    }
+    if op >= 0x0600u32 && op <= 0x06FFu32 {
+        return dispatch_frames(op, input, aux1, aux2, wfp, wctx)
+    }
+    if op >= 0x0700u32 && op <= 0x07FFu32 {
+        return dispatch_ext(op, input, aux1, aux2, wfp, wctx)
+    }
+    dos_proto_err(wfp, wctx, "unknown ba_data opcode ${op}")
+}
+
+/// Return the `DataHookFn` address to pass to `ba_eng_install_data_hook`.
+pub fn data_hook_addr() -> u64 needs { DataSyms } {
+    std.ffi.CFn.raw(DataSyms.dispatch_sym())
+}
+
+/// Standalone cdylib/staticlib entry point returning `DataHookFn`.
+@export("ba_data_hook_init")
+pub fn ba_data_hook_init() -> u64 {
+    provide { DataSyms } {
+        data_hook_addr()
+    }
+}

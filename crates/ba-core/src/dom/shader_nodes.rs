@@ -2,8 +2,8 @@
 use super::edit::{Edit, Key};
 use super::{Handle, Kind, NativeEngine, Result, ShimError};
 use crate::blend_bridge::ViewCurves;
-use ba_blend::Endian;
-use ba_scene_graph::Id;
+use ba_data_abi::blend::Endian;
+use ba_data_abi::scene_graph::Id;
 
 /// A field of a storage record to set when the document's SDNA has it.
 pub enum StorageField<'a> {

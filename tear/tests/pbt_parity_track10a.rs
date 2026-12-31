@@ -33,7 +33,7 @@ mod cases {
         use super::super::super::*;
         use ba_anim::armature::{Transform, solve_bone};
         use ba_anim::rig::matrix::{invert_m4_m4, mul_m4_m4m4};
-        use ba_blend::rig::{Armature as Skeleton, Bone};
+        use ba_data_abi::blend::rig::{Armature as Skeleton, Bone};
         use ba_geonodes_gpu::{Armature, Engine, Topology};
         use glam::{Mat3, Mat4, Quat, Vec3};
         const TRIALS: usize = 1024;
@@ -918,8 +918,8 @@ mod cases {
                     0 => foreign.positions.push([0.; 3]),
                     1 => foreign.corner_verts.swap(4 * pick + 1, 4 * pick + 3),
                     _ => {
-                        foreign.custom_normals = Some(ba_blend::mesh::CustomNormals::Float(
-                            ba_blend::mesh::MeshDomain::Corner,
+                        foreign.custom_normals = Some(ba_data_abi::blend::mesh::CustomNormals::Float(
+                            ba_data_abi::blend::mesh::MeshDomain::Corner,
                             vec![[0., 0., 1.]; foreign.corner_verts.len()],
                         ))
                     }
@@ -942,7 +942,7 @@ mod cases {
         fn patch(
             file: &Blend<'_>,
             bytes: &mut [u8],
-            field: Option<ba_blend::Value<'_>>,
+            field: Option<ba_data_abi::blend::Value<'_>>,
             value: u64,
         ) {
             let field = field.expect("fixture field").bytes();
@@ -981,8 +981,8 @@ mod cases {
             Ok(bytes)
         }
 
-        fn lowered(graph: &ba_scene_graph::shader::MaterialGraph, node: u32, inlet: &str) -> f32 {
-            use ba_scene_graph::shader::Value;
+        fn lowered(graph: &ba_data_abi::scene_graph::shader::MaterialGraph, node: u32, inlet: &str) -> f32 {
+            use ba_data_abi::scene_graph::shader::Value;
             let Some(link) = graph
                 .links
                 .iter()
@@ -1001,13 +1001,13 @@ mod cases {
 
         #[test]
         fn p_pc_52_blender5_noise_storage_lowering() -> Result<()> {
-            use ba_blend::material::{Link, Node, Socket, SocketValue};
-            use ba_scene_graph::shader::Value;
-            let base = ba_blend::writer::Scene {
-                materials: vec![ba_blend::writer::Shader::default()],
+            use ba_data_abi::blend::material::{Link, Node, Socket, SocketValue};
+            use ba_data_abi::scene_graph::shader::Value;
+            let base = ba_data_abi::blend::writer::Scene {
+                materials: vec![ba_data_abi::blend::writer::Shader::default()],
                 ..Default::default()
             }
-            .encode(ba_blend::Compression::Raw)?;
+            .encode(ba_data_abi::blend::Compression::Raw)?;
             let dir = std::path::Path::new(".");
             let mut seen = [0usize; 5];
             for i in 0..TRIALS {
@@ -1097,7 +1097,7 @@ mod cases {
                     });
                     tree.nodes.push(source);
                 }
-                let mut scene = ba_scene_graph::Scene::default();
+                let mut scene = ba_data_abi::scene_graph::Scene::default();
                 let graph = crate::blend_bridge::surface::graph(
                     &file,
                     &tree,
@@ -2103,8 +2103,8 @@ mod cases {
                     "plain",
                 );
 
-                cage.custom_normals = Some(ba_blend::mesh::CustomNormals::Encoded(
-                    ba_blend::mesh::MeshDomain::Corner,
+                cage.custom_normals = Some(ba_data_abi::blend::mesh::CustomNormals::Encoded(
+                    ba_data_abi::blend::mesh::MeshDomain::Corner,
                     vec![[0, 0]; 16],
                 ));
                 let mixed = weighted_geometry::vertex_normals(&cage).context("short pairs")?;
@@ -2120,8 +2120,8 @@ mod cases {
                         v.normalize().to_array()
                     })
                     .collect();
-                cage.custom_normals = Some(ba_blend::mesh::CustomNormals::Float(
-                    ba_blend::mesh::MeshDomain::Corner,
+                cage.custom_normals = Some(ba_data_abi::blend::mesh::CustomNormals::Float(
+                    ba_data_abi::blend::mesh::MeshDomain::Corner,
                     free.clone(),
                 ));
                 let float = weighted_geometry::vertex_normals(&cage).context("float")?;
@@ -2135,8 +2135,8 @@ mod cases {
                 );
 
                 // A float layer on another domain is not carried.
-                cage.custom_normals = Some(ba_blend::mesh::CustomNormals::Float(
-                    ba_blend::mesh::MeshDomain::Point,
+                cage.custom_normals = Some(ba_data_abi::blend::mesh::CustomNormals::Float(
+                    ba_data_abi::blend::mesh::MeshDomain::Point,
                     vec![[0., 0., 1.]; 5],
                 ));
                 assert!(
@@ -2286,7 +2286,7 @@ mod cases {
                     normals.push((n + Vec3::splat(3e-7 * unit(&mut next))).to_array());
                 }
                 normals.push([0.; 3]);
-                let mut scene = ba_scene_graph::Scene::default();
+                let mut scene = ba_data_abi::scene_graph::Scene::default();
                 scene.meshes.insert(
                     [1; 16],
                     RenderMesh {
@@ -2321,7 +2321,7 @@ mod cases {
 
     mod p_pc_55_nodes_mask {
         use super::super::super::*;
-        use ba_blend::material::{Link, Node, NodeTree, Socket, SocketValue};
+        use ba_data_abi::blend::material::{Link, Node, NodeTree, Socket, SocketValue};
         use mesh_nodes::{Attr, Data, Domain, Geo, Storage};
         use nodes_mesh::{Field, Scalar};
         use std::collections::{BTreeMap, BTreeSet};
@@ -3237,7 +3237,7 @@ mod cases {
         const GEOMETRY: (&str, i32, SocketValue) = ("Geometry", 10, SocketValue::None);
 
         fn run(synthetic: &nodes_mesh::Synthetic, geo: &Geo, mut remaining: usize) -> Result<Geo> {
-            let bytes = ba_blend::writer::Scene::default().encode(ba_blend::Compression::Raw)?;
+            let bytes = ba_data_abi::blend::writer::Scene::default().encode(ba_data_abi::blend::Compression::Raw)?;
             let file = Blend::parse(&bytes)?;
             nodes_mesh::evaluate_group(&file, Some(synthetic), 10, geo.clone(), &mut remaining)
         }
@@ -4382,8 +4382,8 @@ mod cases {
             action, fcurve,
             fmodifier::{self, Noise},
         };
-        use ba_blend::rig::{Action, AnimData, FCurve, Keyframe};
-        use ba_scene_graph::{Entity, Scene, shader::Value};
+        use ba_data_abi::blend::rig::{Action, AnimData, FCurve, Keyframe};
+        use ba_data_abi::scene_graph::{Entity, Scene, shader::Value};
         const TRIALS: usize = 1024;
         const RANGE: i32 = 1 << 4;
         const INFLUENCE: i32 = 1 << 5;
@@ -4680,27 +4680,27 @@ mod cases {
                     frame_end: 0.,
                     idroot: 0,
                     fcurves: Vec::new(),
-                    slots: vec![ba_blend::rig::ActionSlot {
+                    slots: vec![ba_data_abi::blend::rig::ActionSlot {
                         old: 0x52,
                         name: "OBCube".into(),
                         idtype: 1,
                         handle: 1,
                         flag: 0,
                     }],
-                    layers: vec![ba_blend::rig::ActionLayer {
+                    layers: vec![ba_data_abi::blend::rig::ActionLayer {
                         old: 0x53,
                         name: "Layer".into(),
                         influence: 1.,
                         flags: 1,
                         mix_mode: 0,
-                        strips: vec![ba_blend::rig::ActionStrip {
+                        strips: vec![ba_data_abi::blend::rig::ActionStrip {
                             old: 0x54,
                             strip_type: 0,
                             data_index: 0,
                             frame_start: f32::NEG_INFINITY,
                             frame_end: f32::INFINITY,
                             frame_offset: 0.,
-                            channelbags: vec![ba_blend::rig::ActionChannelBag {
+                            channelbags: vec![ba_data_abi::blend::rig::ActionChannelBag {
                                 old: 0x55,
                                 name: "OBCube".into(),
                                 slot_handle: 1,
@@ -4968,7 +4968,7 @@ mod cases {
         } // Cycles gives a material output without a Surface or Volume link
         // no closure at all: `EmissionNode::constant_fold` discards a zero
         // emission, which is how the portable graph spells that shader.
-        fn closures(graph: &ba_scene_graph::MaterialGraph) -> usize {
+        fn closures(graph: &ba_data_abi::scene_graph::MaterialGraph) -> usize {
             graph
                 .links
                 .iter()
@@ -5166,7 +5166,7 @@ mod cases {
                 let sdna = file.dna().find(ty).context("type")?;
                 let len = file.dna().structure(sdna).context("layout")?.size;
                 bytes.extend(
-                    ba_blend::Block {
+                    ba_data_abi::blend::Block {
                         code: *b"DATA",
                         old,
                         sdna,
@@ -5196,7 +5196,7 @@ mod cases {
 
         #[test]
         fn p_pc_51_collection_copies_share_the_scene_prototype() -> Result<()> {
-            const SOURCE: &[u8] = include_bytes!("../../crates/ba-blend/tests/instances.blend");
+            const SOURCE: &[u8] = include_bytes!("../../blood/ba-blend/testdata/instances.blend");
             let file = Blend::parse(SOURCE)?;
             let objects: Vec<_> = file.objects().collect();
             let empty = objects.iter().find(|o| o.name == "Instance").unwrap();
@@ -5320,7 +5320,7 @@ mod cases {
                     .unwrap();
                 assert_eq!(
                     (copy.geometry, copy.name, copy.visibility, copy.attrs),
-                    (source.geometry, source.name, rays, ba_scene_graph::NULL),
+                    (source.geometry, source.name, rays, ba_data_abi::scene_graph::NULL),
                     "seed {seed}"
                 );
                 let mut shift = rows(&[1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.]);
@@ -5382,7 +5382,7 @@ mod cases {
                     .filter(|v| n.idname == "ShaderNodeGroup" && v.ty() == "bNodeTree")
             });
             let group = group.context("group")?;
-            trees.push((grouped, ba_blend::material::NodeTree::from_value(group)));
+            trees.push((grouped, ba_data_abi::blend::material::NodeTree::from_value(group)));
             let mut outputs = Vec::new();
             for (user, tree) in &trees {
                 for node in tree.nodes.iter().filter(|n| n.idname != "ShaderNodeGroup") {
@@ -5495,7 +5495,7 @@ mod cases {
     mod p_pc_54_blenrig {
         use super::super::super::*;
         use ba_anim::constraints::rig_constraints::{ActionData, Data, Owner};
-        use ba_blend::rig::{
+        use ba_data_abi::blend::rig::{
             Action, ActionChannelBag, ActionGroup, ActionLayer, ActionSlot, ActionStrip, FCurve,
             Keyframe,
         };
@@ -5642,8 +5642,8 @@ mod cases {
         fn p_pc_54_cyclic_poses_evaluate_only_where_settled() {
             use ba_anim::pose::PosePlan;
             use ba_anim::pose_order::{Link, Saved};
-            use ba_blend::pose::{COPY_LOCATION, Constraint, Pose, PoseChannel};
-            use ba_blend::rig::{Armature, Bone};
+            use ba_data_abi::blend::pose::{COPY_LOCATION, Constraint, Pose, PoseChannel};
+            use ba_data_abi::blend::rig::{Armature, Bone};
             const OBJECT: u64 = 7;
             const FLOOR: i32 = 16;
             const MUTED: i32 = 1 << 9;
@@ -6438,7 +6438,7 @@ mod cases {
                         let sdna = dna.dna().find(ty).with_context(|| ty.to_string())?;
                         (sdna, dna.dna().structure(sdna).context("structure")?.size)
                     };
-                    let head = ba_blend::Block {
+                    let head = ba_data_abi::blend::Block {
                         code: *code,
                         old,
                         sdna,

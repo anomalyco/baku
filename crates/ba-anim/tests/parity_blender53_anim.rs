@@ -5,7 +5,7 @@ use ba_anim::{
     fcurve,
     fmodifier::Noise,
 };
-use ba_blend::rig::{
+use ba_data_abi::blend::rig::{
     Action, ActionChannelBag, ActionLayer, ActionSlot, ActionStrip, AnimData, Cycles, FCurve, Keyframe,
     NlaStrip, NlaTrack,
 };

@@ -6,7 +6,7 @@
 //! render resolution, EEVEE samples and frame rate.
 
 use super::{Edit, Key, Result, ShimError};
-use ba_blend::{Blend, Compression, writer};
+use ba_data_abi::blend::{Blend, Compression, writer};
 
 const MIN_SIZE: i32 = 4;
 const MAX_SIZE: i32 = 65_536;
@@ -212,8 +212,8 @@ fn cube() -> writer::Geometry {
 mod tests {
     use super::*;
     use crate::{SceneStore, blend_bridge::load_blend_to_store, scene as core_scene};
-    use ba_blend::scene::ObjectType;
-    use ba_scene_graph::Scene;
+    use ba_data_abi::blend::scene::ObjectType;
+    use ba_data_abi::scene_graph::Scene;
 
     fn scene_field(file: &Blend<'_>, field: &str) -> i64 {
         file.ids("SC").next().unwrap().int(field)

@@ -4,7 +4,7 @@
 //! or one of its DATA blocks.
 
 use super::{Key, NativeEngine, Result, ShimError};
-use ba_blend::{Endian, Value};
+use ba_data_abi::blend::{Endian, Value};
 use std::sync::Arc;
 
 /// Field writes collected from a single authored document, in insertion order.

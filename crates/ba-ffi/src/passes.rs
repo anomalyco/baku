@@ -3,7 +3,7 @@
 use super::*;
 use ba_core::blend_bridge::{CurveHandle, ViewCurvePoint, ViewCurves};
 use ba_bake_gpu::{Corner as BakeCorner, Format as BakeFormat, Map as BakeMap, Settings as BakeSettings, Triangle as BakeTriangle};
-use ba_scene_graph::{MaterialGraph, shader::Value};
+use ba_data_abi::scene_graph::{MaterialGraph, shader::Value};
 use glam::{Mat4, Vec3};
 use std::path::{Path, PathBuf};
 
@@ -250,7 +250,7 @@ pub struct BaBakeConfig {
     pub format: u32,
 }
 
-pub(super) fn override_materials(g: &mut ba_scene_graph::Scene, pass: &str) -> anyhow::Result<()> {
+pub(super) fn override_materials(g: &mut ba_data_abi::scene_graph::Scene, pass: &str) -> anyhow::Result<()> {
     let mut mat = MaterialGraph::principled([0.55; 3]);
     if pass == "ao" {
         let ao = shader::add(&mut mat, "ambient_occlusion").map_err(|(_, e)| anyhow::anyhow!(e))?;
@@ -1444,7 +1444,7 @@ mod warm_exr_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = ba_core::dom::NativeEngine::new().expect("engine");
         let mut calls: Vec<(u32, u32, u32, String, bool)> = Vec::new();
-        let mut hook = |_snap: std::sync::Arc<ba_scene_graph::Snapshot>,
+        let mut hook = |_snap: std::sync::Arc<ba_data_abi::scene_graph::Snapshot>,
                         w: u32,
                         h: u32,
                         spp: u32,

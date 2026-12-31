@@ -1,0 +1,920 @@
+namespace ba_blend
+
+// Native Blood tests for mesh sequence caches (MDD, PC2, BPhys, Alembic Ogawa,
+// OpenUSD) and the Blender 5.3 mesh-cache parity fixtures.
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct tbca_Rng {
+    state: u32
+}
+
+priv fn tbca_rng_next(mut r: tbca_Rng) -> u32 {
+    r.state = std.u32.wrapping_add(std.u32.wrapping_mul(r.state, 1664525u32), 1013904223u32)
+    return r.state
+}
+
+priv fn tbca_push_f32_be(mut out: Vec<u8>, v: f32) {
+    out.push_u32_be(std.f32.to_bits(v))
+}
+
+priv fn tbca_push_f32_le(mut out: Vec<u8>, v: f32) {
+    out.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn tbca_approx2(a: [f32; 2], b: [f32; 2], eps: f32) -> bool {
+    return std.f32.abs(a[0] - b[0]) <= eps && std.f32.abs(a[1] - b[1]) <= eps
+}
+
+priv fn tbca_approx3(a: [f32; 3], b: [f32; 3], eps: f32) -> bool {
+    return std.f32.abs(a[0] - b[0]) <= eps && std.f32.abs(a[1] - b[1]) <= eps && std.f32.abs(a[2] - b[2]) <= eps
+}
+
+priv fn tbca_default_opts() -> MeshSeqReadOptions {
+    return MeshSeqReadOptions {
+        read_vert: true,
+        read_poly: true,
+        read_uv: true,
+        read_color: true,
+        read_attributes: true,
+        interpolate: false,
+        scale: 1.0f32,
+        velocity_name: "",
+        velocity_factor: 1.0f32,
+        material_names: []
+    }
+}
+
+priv fn tbca_opts_with(material_names: Vec<str>, velocity_name: str, velocity_factor: f32) -> MeshSeqReadOptions {
+    return MeshSeqReadOptions {
+        read_vert: true,
+        read_poly: true,
+        read_uv: true,
+        read_color: true,
+        read_attributes: true,
+        interpolate: false,
+        scale: 1.0f32,
+        velocity_name: velocity_name.clone(),
+        velocity_factor: velocity_factor,
+        material_names: material_names.clone()
+    }
+}
+
+priv fn tbca_opts_filtered() -> MeshSeqReadOptions {
+    return MeshSeqReadOptions {
+        read_vert: true,
+        read_poly: true,
+        read_uv: false,
+        read_color: false,
+        read_attributes: false,
+        interpolate: false,
+        scale: 1.0f32,
+        velocity_name: "",
+        velocity_factor: 1.0f32,
+        material_names: []
+    }
+}
+
+priv fn tbca_float_vec_exact(actual: [f32], expected: [f32]) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0u64..actual.len() {
+        if actual[i] != expected[i] {
+            return false
+        }
+    }
+    return true
+}
+
+priv fn tbca_float_vec_near(actual: [f32], expected: [f32], eps: f32) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0u64..actual.len() {
+        if std.f32.abs(actual[i] - expected[i]) > eps {
+            return false
+        }
+    }
+    return true
+}
+
+priv fn tbca_attr_domain(attrs: [GenericAttribute], name: str) -> Option<MeshDomain> {
+    for i in 0u64..attrs.len() {
+        if attrs[i].name == name {
+            return .Some(attrs[i].domain)
+        }
+    }
+    return .None
+}
+
+priv fn tbca_attr_float_values(attrs: [GenericAttribute], name: str) -> Option<Vec<f32>> {
+    for i in 0u64..attrs.len() {
+        if attrs[i].name == name {
+            match attrs[i].values {
+                .Float { values } => {
+                    let out = Vec.with_capacity<f32>(values.len())
+                    for j in 0u64..values.len() {
+                        out.push(values[j])
+                    }
+                    return .Some(out)
+                }
+                _ => return .None
+            }
+        }
+    }
+    return .None
+}
+
+priv fn tbca_attr_float_exact(attrs: [GenericAttribute], name: str, expected: [f32]) -> bool {
+    let .Some(vals) = tbca_attr_float_values(attrs, name) else {
+        return false
+    }
+    return tbca_float_vec_exact(vals, expected)
+}
+
+priv fn tbca_attr_float_near(attrs: [GenericAttribute], name: str, expected: [f32], eps: f32) -> bool {
+    let .Some(vals) = tbca_attr_float_values(attrs, name) else {
+        return false
+    }
+    return tbca_float_vec_near(vals, expected, eps)
+}
+
+priv fn tbca_i32_exact(actual: [i32], expected: [i32]) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0u64..actual.len() {
+        if actual[i] != expected[i] {
+            return false
+        }
+    }
+    return true
+}
+
+priv fn tbca_face_is(m: Mesh, face: u64, expected: [i32]) -> bool {
+    let .Some(v) = m.face_verts(face) else {
+        return false
+    }
+    if v.len() != expected.len() {
+        return false
+    }
+    for i in 0u64..expected.len() {
+        if v[i] != expected[i] {
+            return false
+        }
+    }
+    return true
+}
+
+priv fn tbca_has_uv(m: Mesh, name: str) -> bool {
+    if m.uv_map(name) is .Some(_) {
+        return true
+    }
+    return false
+}
+
+priv fn tbca_has_color(m: Mesh, name: str) -> bool {
+    for i in 0u64..m.colors.len() {
+        if m.colors[i].name == name {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn tbca_col_index(m: Mesh, name: str) -> Option<u64> {
+    for i in 0u64..m.colors.len() {
+        if m.colors[i].name == name {
+            return .Some(i)
+        }
+    }
+    return .None
+}
+
+priv fn tbca_sort_f32(mut values: Vec<f32>) {
+    values.sort_by({ a, b => if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal } })
+}
+
+priv fn tbca_apply_axis(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    return [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2]
+    ]
+}
+
+priv fn tbca_mdd_sample() -> Vec<u8> {
+    let mdd = Vec.new<u8>()
+    mdd.push_u32_be(2u32)
+    mdd.push_u32_be(2u32)
+    tbca_push_f32_be(mut mdd, 0.0f32)
+    tbca_push_f32_be(mut mdd, 1.0f32)
+    let f0: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 2.0f32, 3.0f32]
+    for i in 0u64..6u64 {
+        tbca_push_f32_be(mut mdd, f0[i])
+    }
+    let f1: [f32; 6] = [10.0f32, 0.0f32, 0.0f32, 11.0f32, 2.0f32, 3.0f32]
+    for i in 0u64..6u64 {
+        tbca_push_f32_be(mut mdd, f1[i])
+    }
+    return mdd
+}
+
+priv fn tbca_pc2_sample() -> Vec<u8> {
+    let pc2 = Vec.new<u8>()
+    pc2.push_str("POINTCACHE2")
+    pc2.push_byte(0u8)
+    pc2.push_u32_le(1u32)
+    pc2.push_u32_le(1u32)
+    tbca_push_f32_le(mut pc2, 0.0f32)
+    tbca_push_f32_le(mut pc2, 1.0f32)
+    pc2.push_u32_le(2u32)
+    let vals: [f32; 6] = [0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32]
+    for i in 0u64..6u64 {
+        tbca_push_f32_le(mut pc2, vals[i])
+    }
+    return pc2
+}
+
+priv fn tbca_bphys_sample() -> Vec<u8> {
+    let b = Vec.new<u8>()
+    b.push_str("BPHYSICS")
+    b.push_u32_le(2u32)
+    b.push_u32_le(2u32)
+    b.push_u32_le(6u32)
+    let i: u64 = 0u64
+    while i < 2u64 {
+        let fi = i.to_f32()
+        tbca_push_f32_le(mut b, fi)
+        tbca_push_f32_le(mut b, fi + 1.0f32)
+        tbca_push_f32_le(mut b, 2.0f32)
+        let j: u64 = 0u64
+        while j < 12u64 {
+            b.push_byte(0u8)
+            j += 1u64
+        }
+        i += 1u64
+    }
+    return b
+}
+
+priv fn tbca_transpose_delta_filter(src: [u8], items: u64, item_size: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(items * item_size, 0u8)
+    let byte: u64 = 0u64
+    while byte < item_size {
+        let prev: u8 = 0u8
+        let item: u64 = 0u64
+        while item < items {
+            let v = src[item * item_size + byte]
+            out[byte * items + item] = std.u8.wrapping_sub(v, prev)
+            prev = v
+            item += 1u64
+        }
+        byte += 1u64
+    }
+    return out
+}
+
+priv fn tbca_random_bytes(mut rng: tbca_Rng, len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        out.push_byte((tbca_rng_next(mut rng) & 0xffu32).to_u8())
+        i += 1u64
+    }
+    return out
+}
+
+priv fn tbca_mutate_sample(sample: [u8], mut rng: tbca_Rng) -> Vec<u8> {
+    let bad = Vec.with_capacity<u8>(sample.len() + 8u64)
+    bad.push_bytes(sample)
+    let op = tbca_rng_next(mut rng) % 4u32
+    let at = tbca_rng_next(mut rng).to_u64() % (bad.len() + 1u64)
+    if op == 0u32 && bad.len() > 0u64 {
+        let pos = at % bad.len()
+        bad[pos] = bad[pos] ^ 0x5au8
+    } else if op == 1u32 {
+        bad.truncate(at)
+    } else if op == 2u32 && bad.len() > 0u64 {
+        let pos = at % bad.len()
+        bad[pos] = (tbca_rng_next(mut rng) & 0xffu32).to_u8()
+    } else {
+        bad.push_byte(0xffu8)
+        bad.push_byte(0x00u8)
+        bad.push_byte(0x80u8)
+        bad.push_byte(0x7fu8)
+    }
+    return bad
+}
+
+// ---------------------------------------------------------------------------
+// mesh_cache_common.blood: MDD, PC2, BPhys, axis conversion
+// ---------------------------------------------------------------------------
+
+test "mdd reads big endian frame and interpolates" {
+    let mdd = tbca_mdd_sample()
+    let .Some(exact) = mdd_positions(mdd.view_of(), 2u64, 1i32, 0.0f32, 0i32) else { assert false; return }
+    assert exact.len() == 2u64
+    assert tbca_approx3(exact[0], [0.0f32, 0.0f32, 0.0f32], 0.0f32)
+    assert tbca_approx3(exact[1], [1.0f32, 2.0f32, 3.0f32], 0.0f32)
+    let .Some(mid) = mdd_positions(mdd.view_of(), 2u64, 1i32, 0.5f32, 0i32) else { assert false; return }
+    assert std.f32.abs(mid[0][0] - 5.0f32) < 1e-5f32
+    assert std.f32.abs(mid[1][0] - 6.0f32) < 1e-5f32
+    match mdd_positions(mdd.view_of(), 3u64, 1i32, 0.0f32, 0i32) {
+        .None => {}
+        .Some(_) => { assert false }
+    }
+}
+
+test "pc2 reads little endian samples" {
+    let pc2 = tbca_pc2_sample()
+    let .Some(p) = pc2_positions(pc2.view_of(), 1u64, 0i32, 1.0f32, 24.0f32, 0i32) else { assert false; return }
+    assert p.len() == 1u64
+    assert tbca_approx3(p[0], [3.0f32, 4.0f32, 5.0f32], 0.0f32)
+    let .Some(f) = pc2_positions(pc2.view_of(), 1u64, 1i32, 0.0f32, 24.0f32, 2i32) else { assert false; return }
+    assert f.len() == 1u64
+    assert tbca_approx3(f[0], [0.0f32, 1.0f32, 2.0f32], 0.0f32)
+}
+
+test "bphys uncompressed and transpose delta decompression" {
+    let bphys = tbca_bphys_sample()
+    let .Some(p) = parse_bphys(bphys.view_of(), .Cloth) else { assert false; return }
+    assert p.len() == 2u64
+    assert tbca_approx3(p[1], [1.0f32, 2.0f32, 2.0f32], 0.0f32)
+    match parse_bphys(bphys.view_of(), .SoftBody) {
+        .None => {}
+        .Some(_) => { assert false }
+    }
+
+    let locs: [[f32; 3]; 2] = [[1.5f32, -2.25f32, 3.0f32], [4.0f32, 5.5f32, -6.75f32]]
+    let original = Vec.new<u8>()
+    for i in 0u64..2u64 {
+        tbca_push_f32_le(mut original, locs[i][0])
+        tbca_push_f32_le(mut original, locs[i][1])
+        tbca_push_f32_le(mut original, locs[i][2])
+    }
+    let filtered = tbca_transpose_delta_filter(original.view_of(), 2u64, 12u64)
+    let compressed = std.compress.zstd.compress(filtered.view_of())
+    let b = Vec.new<u8>()
+    b.push_str("BPHYSICS")
+    b.push_u32_le((1u32 << 16u32) | 2u32)
+    b.push_u32_le(2u32)
+    b.push_u32_le(2u32)
+    b.push_byte(3u8)
+    b.push_u32_le(compressed.len().to_u32())
+    b.push_bytes(compressed.view_of())
+    let .Some(p2) = parse_bphys(b.view_of(), .Cloth) else { assert false; return }
+    assert p2.len() == 2u64
+    assert tbca_approx3(p2[0], locs[0], 1e-6f32)
+    assert tbca_approx3(p2[1], locs[1], 1e-6f32)
+}
+
+test "axis conversion maps yup to zy and flips" {
+    let .Some(m1) = axis_conversion(1i64, 2i64) else { assert false; return }
+    let a1 = tbca_apply_axis(m1, [1.0f32, 2.0f32, 3.0f32])
+    assert a1[0] == 1.0f32 && a1[1] == 2.0f32 && a1[2] == 3.0f32
+    let .Some(m2) = axis_conversion(0i64, 2i64) else { assert false; return }
+    let b1 = tbca_apply_axis(m2, [1.0f32, 0.0f32, 0.0f32])
+    assert b1[0] == 0.0f32 && b1[1] == 1.0f32 && b1[2] == 0.0f32
+    let b2 = tbca_apply_axis(m2, [0.0f32, 1.0f32, 0.0f32])
+    assert b2[0] == -1.0f32 && b2[1] == 0.0f32 && b2[2] == 0.0f32
+    match axis_conversion(1i64, 4i64) {
+        .None => {}
+        .Some(_) => { assert false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// mesh_usd.blood: varying topology and custom primvars
+// ---------------------------------------------------------------------------
+
+test "usda reads topology changing frames and custom primvars" {
+    let lines: Vec<str> = [
+        "#usda 1.0",
+        "(",
+        "    upAxis = \"Z\"",
+        "    framesPerSecond = 24",
+        "    timeCodesPerSecond = 24",
+        ")",
+        "",
+        "def Xform \"root\"",
+        "{",
+        "    def Mesh \"Sim\"",
+        "    {",
+        "        int[] faceVertexCounts.timeSamples = {",
+        "            1: [3],",
+        "            2: [4],",
+        "        }",
+        "        int[] faceVertexIndices.timeSamples = {",
+        "            1: [0, 1, 2],",
+        "            2: [0, 1, 2, 3],",
+        "        }",
+        "        point3f[] points.timeSamples = {",
+        "            1: [(0, 0, 0), (1, 0, 0), (0, 1, 0)],",
+        "            2: [(0, 0, 0), (2, 0, 0), (2, 2, 0), (0, 2, 0)],",
+        "        }",
+        "        color3f[] primvars:Cd.timeSamples = {",
+        "            1: [(1, 0, 0), (0, 1, 0), (0, 0, 1)],",
+        "            2: [(0.2, 0.4, 0.8), (0.2, 0.4, 0.8), (0.2, 0.4, 0.8), (0.2, 0.4, 0.8)],",
+        "        } (",
+        "            interpolation = \"vertex\"",
+        "        )",
+        "        float[] primvars:vein_glow.timeSamples = {",
+        "            1: [0.1, 0.2, 0.3],",
+        "            2: [0.9, 0.9, 0.9, 0.9],",
+        "        } (",
+        "            interpolation = \"vertex\"",
+        "        )",
+        "    }",
+        "}"
+    ]
+    let src = std.text.join(lines, "\n")
+    let src_bytes = std.bytes.of_str(src)
+    let .Ok(f1) = read_usd_mesh(src_bytes.view_of(), "/root/Sim", 1.0f64, true, 1.0f32) else { assert false; return }
+    assert f1.mesh.positions.len() == 3u64
+    assert tbca_i32_exact(f1.mesh.face_offsets, [0i32, 3i32])
+    assert tbca_i32_exact(f1.mesh.corner_verts, [0i32, 1i32, 2i32])
+    assert f1.mesh.colors.len() == 1u64
+    assert f1.mesh.colors[0].name == "Cd"
+    let c0 = f1.mesh.colors[0].values[0]
+    assert c0[0] == 1.0f32 && c0[1] == 0.0f32 && c0[2] == 0.0f32 && c0[3] == 1.0f32
+    assert f1.generic_attributes.len() == 1u64
+    assert f1.generic_attributes[0].name == "vein_glow"
+    assert tbca_attr_float_exact(f1.generic_attributes, "vein_glow", [0.1f32, 0.2f32, 0.3f32])
+
+    let .Ok(f2) = read_usd_mesh(src_bytes.view_of(), "/root/Sim", 2.0f64, true, 1.0f32) else { assert false; return }
+    assert f2.mesh.positions.len() == 4u64
+    assert tbca_i32_exact(f2.mesh.face_offsets, [0i32, 4i32])
+    assert tbca_i32_exact(f2.mesh.corner_verts, [0i32, 1i32, 2i32, 3i32])
+    assert f2.mesh.colors[0].values.len() == 4u64
+    assert std.f32.abs(f2.mesh.colors[0].values[0][2] - 0.8f32) < 1e-6f32
+    assert tbca_attr_float_exact(f2.generic_attributes, "vein_glow", [0.9f32, 0.9f32, 0.9f32, 0.9f32])
+}
+
+// ---------------------------------------------------------------------------
+// parity_mesh_cache.rs: real Blender 5.3 fixture parity
+// ---------------------------------------------------------------------------
+
+test "alembic varying topology matches blender 53 forward and backward" {
+    provide { std.sys.Host } {
+        let abc_data = std.sys.Fs.read("blood/ba-blend/testdata/mesh_cache/varying_frac.abc")?
+        let .Ok(archive) = AlembicArchive.parse(abc_data.view_of()) else { assert false; return }
+        let paths = archive.mesh_paths(abc_data.view_of())
+        assert paths.len() == 1u64
+        assert paths[0] == "/Frac/Frac"
+        match archive.fixed_topology_info(abc_data.view_of(), "/Frac/Frac") {
+            .None => {}
+            .Some(_) => { assert false; return }
+        }
+        let mats: Vec<str> = ["MatA", "MatB"]
+        let opts = tbca_opts_with(mats, ".velocities", 1.0f32)
+        let frames: [u64; 8] = [1u64, 2u64, 3u64, 4u64, 2u64, 1u64, 4u64, 3u64]
+        for fi in 0u64..8u64 {
+            let frame = frames[fi]
+            let time = frame.to_f64() / 24.0f64
+            let .Ok(out) = archive.read_mesh(abc_data.view_of(), "/Frac/Frac", time, opts) else {
+                assert false
+                return
+            }
+            assert out.topology_varying
+            if frame == 1u64 {
+                assert out.mesh.positions.len() == 5u64
+                assert out.mesh.face_count() == 2u64
+                assert tbca_face_is(out.mesh, 0u64, [0i32, 1i32, 2i32, 3i32])
+                assert tbca_face_is(out.mesh, 1u64, [3i32, 2i32, 4i32])
+                assert tbca_approx3(out.mesh.positions[4], [1.0f32, 3.0f32, 0.5f32], 1e-5f32)
+                assert tbca_i32_exact(out.mesh.material_indices, [0i32, 1i32])
+                match out.mesh.uv_map("UVMap") {
+                    .Some(uv1) => {
+                        assert uv1.values.len() == 7u64
+                        assert tbca_approx2(uv1.values[0], [0.0f32, 0.0f32], 1e-5f32)
+                        assert tbca_approx2(uv1.values[1], [0.5f32, 0.0f32], 1e-5f32)
+                        assert tbca_approx2(uv1.values[2], [0.5f32, 0.5f32], 1e-5f32)
+                        assert tbca_approx2(uv1.values[3], [0.0f32, 0.5f32], 1e-5f32)
+                    }
+                    .None => { assert false; return }
+                }
+                match out.mesh.uv_map("UV2") {
+                    .Some(uv2) => {
+                        assert uv2.values.len() == 7u64
+                        assert tbca_approx2(uv2.values[1], [0.8f32, 0.0f32], 1e-5f32)
+                    }
+                    .None => { assert false; return }
+                }
+                let .Some(ci1) = tbca_col_index(out.mesh, "Col") else { assert false; return }
+                assert out.mesh.colors[ci1].domain == MeshDomain.Point
+                assert out.mesh.colors[ci1].values.len() == 5u64
+                assert std.f32.abs(out.mesh.colors[ci1].values[2][0] - 0.2f32) < 1e-5f32
+                assert std.f32.abs(out.mesh.colors[ci1].values[2][1] - 0.2f32) < 1e-5f32
+                if out.mesh.custom_normals is .Some(cn) {
+                    match cn {
+                        .Float { domain, values } => {
+                            assert domain == MeshDomain.Corner
+                            assert values.len() == 7u64
+                        }
+                        _ => { assert false; return }
+                    }
+                } else {
+                    assert false
+                    return
+                }
+                if out.velocities is .Some(vels) {
+                    assert vels.len() == 5u64
+                    assert tbca_approx3(vels[0], [2.0f32, -1.0f32, 0.5f32], 1e-5f32)
+                } else {
+                    assert false
+                    return
+                }
+            } else if frame == 2u64 {
+                assert out.mesh.positions.len() == 8u64
+                assert out.mesh.face_count() == 2u64
+                assert tbca_face_is(out.mesh, 0u64, [0i32, 1i32, 2i32, 3i32, 4i32])
+                assert tbca_face_is(out.mesh, 1u64, [5i32, 6i32, 7i32])
+                assert tbca_approx3(out.mesh.positions[7], [3.5f32, 1.0f32, 1.0f32], 1e-5f32)
+                assert tbca_i32_exact(out.mesh.material_indices, [1i32, 0i32])
+                if out.velocities is .Some(vels) {
+                    assert vels.len() == 8u64
+                    assert tbca_approx3(vels[0], [0.0f32, 4.0f32, 1.0f32], 1e-5f32)
+                } else {
+                    assert false
+                    return
+                }
+                let .Some(ci2) = tbca_col_index(out.mesh, "Col") else { assert false; return }
+                assert std.f32.abs(out.mesh.colors[ci2].values[0][0] - 0.4f32) < 1e-5f32
+            } else if frame == 3u64 {
+                assert out.mesh.positions.len() == 3u64
+                assert out.mesh.face_count() == 1u64
+                assert tbca_face_is(out.mesh, 0u64, [0i32, 1i32, 2i32])
+                assert tbca_i32_exact(out.mesh.material_indices, [1i32])
+                if out.velocities is .Some(vels) {
+                    assert tbca_approx3(vels[0], [-2.0f32, 1.0f32, 3.0f32], 1e-5f32)
+                } else {
+                    assert false
+                    return
+                }
+            } else if frame == 4u64 {
+                assert out.mesh.positions.len() == 0u64
+                assert out.mesh.face_count() == 0u64
+                assert out.mesh.corner_verts.is_empty()
+                assert out.mesh.edges.is_empty()
+                assert out.mesh.material_indices.is_empty()
+            }
+        }
+
+        let rev_mats: Vec<str> = ["MatB", "MatA"]
+        let rev_opts = tbca_opts_with(rev_mats, "", 1.0f32)
+        let .Ok(f1_rev) = archive.read_mesh(abc_data.view_of(), "/Frac/Frac", 1.0f64 / 24.0f64, rev_opts) else { assert false; return }
+        assert tbca_i32_exact(f1_rev.mesh.material_indices, [1i32, 0i32])
+
+        let .Ok(via_parent) = archive.read_mesh(abc_data.view_of(), "/Frac", 3.0f64 / 24.0f64, opts) else { assert false; return }
+        assert via_parent.mesh.positions.len() == 3u64
+
+        let empty_mats: Vec<str> = []
+        let vel_opts = tbca_opts_with(empty_mats, ".velocities", 48.0f32)
+        let .Ok(f2_vel) = archive.read_mesh(abc_data.view_of(), "/Frac/Frac", 2.0f64 / 24.0f64, vel_opts) else { assert false; return }
+        if f2_vel.velocities is .Some(vels) {
+            assert tbca_approx3(vels[0], [0.0f32, 192.0f32, 48.0f32], 1e-4f32)
+        } else {
+            assert false
+            return
+        }
+
+        let empty_mats2: Vec<str> = []
+        let no_vel_opts = tbca_opts_with(empty_mats2, "nonexistent_vel", 1.0f32)
+        let .Ok(no_vel) = archive.read_mesh(abc_data.view_of(), "/Frac/Frac", 2.0f64 / 24.0f64, no_vel_opts) else { assert false; return }
+        match no_vel.velocities {
+            .None => {}
+            .Some(_) => { assert false; return }
+        }
+
+        let filtered_opts = tbca_opts_filtered()
+        let .Ok(filtered) = read_alembic_mesh(abc_data.view_of(), "/Frac/Frac", 1.0f64 / 24.0f64, filtered_opts) else { assert false; return }
+        assert filtered.mesh.uv_maps.is_empty()
+        assert filtered.mesh.uvs.is_empty()
+        assert filtered.mesh.colors.is_empty()
+    }
+}
+
+test "usda and usdc varying topology match blender 53" {
+    provide { std.sys.Host } {
+        let mats: Vec<str> = ["MatA", "MatB"]
+        let opts = tbca_opts_with(mats, ".velocities", 1.0f32)
+        let names: Vec<str> = ["varying_frac.usda", "varying_frac.usdc"]
+        for ni in 0u64..2u64 {
+            let data = std.sys.Fs.read("blood/ba-blend/testdata/mesh_cache/${names[ni]}")?
+            let .Ok(stage) = parse_usd_stage(data.view_of()) else { assert false; return }
+            let frames: [u64; 6] = [1u64, 2u64, 3u64, 4u64, 2u64, 1u64]
+            for fi in 0u64..6u64 {
+                let frame = frames[fi]
+                let .Ok(out) = stage.read_mesh("/root/Frac/Frac", frame.to_f64(), opts) else {
+                    assert false
+                    return
+                }
+                assert out.topology_varying
+                if frame == 1u64 {
+                    assert out.mesh.positions.len() == 5u64
+                    assert out.mesh.face_count() == 2u64
+                    assert tbca_face_is(out.mesh, 0u64, [0i32, 1i32, 2i32, 3i32])
+                    assert tbca_face_is(out.mesh, 1u64, [3i32, 2i32, 4i32])
+                    assert tbca_i32_exact(out.mesh.material_indices, [0i32, 1i32])
+                    assert tbca_has_uv(out.mesh, "st")
+                    assert tbca_has_uv(out.mesh, "UV2")
+                    assert tbca_has_color(out.mesh, "Col")
+                    assert tbca_has_color(out.mesh, "CornerCol")
+                    assert tbca_attr_float_exact(out.generic_attributes, "heat", [10.0f32, 11.0f32, 12.0f32, 13.0f32, 14.0f32])
+                    if out.velocities is .Some(vels) {
+                        assert tbca_approx3(vels[0], [2.0f32, -1.0f32, 0.5f32], 1e-5f32)
+                    } else {
+                        assert false
+                        return
+                    }
+                    assert out.mesh.custom_normals is .Some(_)
+                } else if frame == 2u64 {
+                    assert out.mesh.positions.len() == 8u64
+                    assert tbca_face_is(out.mesh, 0u64, [0i32, 1i32, 2i32, 3i32, 4i32])
+                    assert tbca_face_is(out.mesh, 1u64, [5i32, 6i32, 7i32])
+                    if out.velocities is .Some(vels) {
+                        assert tbca_approx3(vels[0], [0.0f32, 4.0f32, 1.0f32], 1e-5f32)
+                    } else {
+                        assert false
+                        return
+                    }
+                } else if frame == 3u64 {
+                    assert out.mesh.positions.len() == 3u64
+                    assert out.mesh.face_count() == 1u64
+                    if out.velocities is .Some(vels) {
+                        assert tbca_approx3(vels[0], [-2.0f32, 1.0f32, 3.0f32], 1e-5f32)
+                    } else {
+                        assert false
+                        return
+                    }
+                } else if frame == 4u64 {
+                    assert out.mesh.positions.len() == 0u64
+                    assert out.mesh.face_count() == 0u64
+                }
+            }
+
+            let rev_mats: Vec<str> = ["MatB", "MatA"]
+            let rev_opts = tbca_opts_with(rev_mats, "", 1.0f32)
+            let .Ok(f1_rev) = stage.read_mesh("/root/Frac/Frac", 1.0f64, rev_opts) else { assert false; return }
+            assert tbca_i32_exact(f1_rev.mesh.material_indices, [1i32, 0i32])
+        }
+    }
+}
+
+test "alembic and usdc creases match blender 53 sharpness mapping" {
+    provide { std.sys.Host } {
+        assert std.f32.abs(sharpness_to_crease(0.0f32) - 0.0f32) < 1e-6f32
+        assert std.f32.abs(sharpness_to_crease(2.5f32) - 0.5f32) < 1e-6f32
+        assert std.f32.abs(sharpness_to_crease(5.625f32) - 0.75f32) < 1e-6f32
+        assert std.f32.abs(sharpness_to_crease(10.0f32) - 1.0f32) < 1e-6f32
+        assert std.f32.abs(sharpness_to_crease(std.f32.INFINITY) - 1.0f32) < 1e-6f32
+
+        let abc_data = std.sys.Fs.read("blood/ba-blend/testdata/mesh_cache/subd_crease.abc")?
+        let usdc_data = std.sys.Fs.read("blood/ba-blend/testdata/mesh_cache/subd_crease.usdc")?
+        let opts = tbca_default_opts()
+        let .Ok(abc) = read_alembic_mesh(abc_data.view_of(), "/Creased/Creased", 1.0f64 / 24.0f64, opts) else { assert false; return }
+        let .Some(abc_dom) = tbca_attr_domain(abc.generic_attributes, "crease_edge") else { assert false; return }
+        assert abc_dom == MeshDomain.Edge
+        let .Some(abc_vals) = tbca_attr_float_values(abc.generic_attributes, "crease_edge") else { assert false; return }
+        tbca_sort_f32(mut abc_vals)
+        assert abc_vals.len() == 4u64
+        assert std.f32.abs(abc_vals[2] - 0.5f32) < 1e-5f32
+        assert std.f32.abs(abc_vals[3] - 1.0f32) < 1e-5f32
+
+        let .Ok(stage) = parse_usd_stage(usdc_data.view_of()) else { assert false; return }
+        let .Ok(usd) = stage.read_mesh("/root/Creased/Creased", 1.0f64, opts) else { assert false; return }
+        let .Some(usd_vals) = tbca_attr_float_values(usd.generic_attributes, "crease_edge") else { assert false; return }
+        tbca_sort_f32(mut usd_vals)
+        assert usd_vals.len() == 4u64
+        assert std.f32.abs(usd_vals[2] - 0.5f32) < 1e-5f32
+        assert std.f32.abs(usd_vals[3] - 1.0f32) < 1e-5f32
+    }
+}
+
+test "usda left handed yup timesampled geomsubset and houdini v" {
+    let lines: Vec<str> = [
+        "#usda 1.0",
+        "(",
+        "    upAxis = \"Y\"",
+        ")",
+        "def Mesh \"Fluid\"",
+        "{",
+        "    uniform token orientation = \"leftHanded\"",
+        "    int[] faceVertexCounts.timeSamples = {",
+        "        1: [3, 3],",
+        "        2: [4],",
+        "    }",
+        "    int[] faceVertexIndices.timeSamples = {",
+        "        1: [0, 2, 1, 1, 2, 3],",
+        "        2: [0, 3, 2, 1],",
+        "    }",
+        "    point3f[] points.timeSamples = {",
+        "        1: [(0, 0, 0), (1, 0, 0), (0, 2, -1), (1, 2, -1)],",
+        "        2: [(0, 0, 0), (2, 0, 0), (2, 0, -2), (0, 0, -2)],",
+        "    }",
+        "    texCoord2f[] primvars:st.timeSamples = {",
+        "        1: [(0, 0), (0, 1), (1, 0), (1, 0), (0, 1), (1, 1)],",
+        "        2: [(0, 0), (0, 1), (1, 1), (1, 0)],",
+        "    } (",
+        "        interpolation = \"faceVarying\"",
+        "    )",
+        "    vector3f[] primvars:v.timeSamples = {",
+        "        1: [(1, 2, -3), (1, 2, -3), (1, 2, -3), (1, 2, -3)],",
+        "        2: [(0, 5, 0), (0, 5, 0), (0, 5, 0), (0, 5, 0)],",
+        "    } (",
+        "        interpolation = \"vertex\"",
+        "    )",
+        "    int[] cornerIndices = [0, 2]",
+        "    float[] cornerSharpnesses = [2.5, 10.0]",
+        "",
+        "    def GeomSubset \"sub_a\"",
+        "    {",
+        "        uniform token elementType = \"face\"",
+        "        uniform token familyName = \"materialBind\"",
+        "        int[] indices.timeSamples = {",
+        "            1: [0],",
+        "            2: [],",
+        "        }",
+        "        rel material:binding = </Mats/Water>",
+        "    }",
+        "    def GeomSubset \"sub_b\"",
+        "    {",
+        "        uniform token elementType = \"face\"",
+        "        uniform token familyName = \"materialBind\"",
+        "        int[] indices.timeSamples = {",
+        "            1: [1],",
+        "            2: [0],",
+        "        }",
+        "        rel material:binding = </Mats/Foam>",
+        "    }",
+        "}"
+    ]
+    let src = std.text.join(lines, "\n")
+    let src_bytes = std.bytes.of_str(src)
+    let .Ok(stage) = parse_usd_stage(src_bytes.view_of()) else { assert false; return }
+    let mats: Vec<str> = ["Water", "Foam"]
+    let opts = tbca_opts_with(mats, "v", 2.0f32)
+    let .Ok(f1) = stage.read_mesh("/Fluid", 1.0f64, opts) else { assert false; return }
+    assert tbca_face_is(f1.mesh, 0u64, [1i32, 2i32, 0i32])
+    assert f1.mesh.uvs.len() >= 3u64
+    assert tbca_approx2(f1.mesh.uvs[0], [1.0f32, 0.0f32], 1e-5f32)
+    assert tbca_approx2(f1.mesh.uvs[1], [0.0f32, 1.0f32], 1e-5f32)
+    assert tbca_approx2(f1.mesh.uvs[2], [0.0f32, 0.0f32], 1e-5f32)
+    assert tbca_approx3(f1.mesh.positions[2], [0.0f32, 1.0f32, 2.0f32], 1e-5f32)
+    if f1.velocities is .Some(vels) {
+        assert tbca_approx3(vels[0], [2.0f32, 6.0f32, 4.0f32], 1e-5f32)
+    } else {
+        assert false
+        return
+    }
+    assert tbca_i32_exact(f1.mesh.material_indices, [0i32, 1i32])
+    assert tbca_attr_float_exact(f1.generic_attributes, "crease_vert", [0.5f32, 0.0f32, 1.0f32, 0.0f32])
+
+    let .Ok(f2) = stage.read_mesh("/Fluid", 2.0f64, opts) else { assert false; return }
+    assert tbca_face_is(f2.mesh, 0u64, [1i32, 2i32, 3i32, 0i32])
+    assert tbca_i32_exact(f2.mesh.material_indices, [1i32])
+    if f2.velocities is .Some(vels) {
+        assert tbca_approx3(vels[0], [0.0f32, 0.0f32, 10.0f32], 1e-5f32)
+    } else {
+        assert false
+        return
+    }
+}
+
+// ---------------------------------------------------------------------------
+// deterministic corrupt-input fuzzing (MDD, PC2, BPhys, ABC, USDA, USDC)
+// ---------------------------------------------------------------------------
+
+test "mesh cache corrupt input fuzzing" {
+    provide { std.sys.Host } {
+        let mdd = tbca_mdd_sample()
+        let pc2 = tbca_pc2_sample()
+        let bphys = tbca_bphys_sample()
+        let abc_data = std.sys.Fs.read("blood/ba-blend/testdata/mesh_cache/varying_frac.abc")?
+        let opts = tbca_default_opts()
+        let rng = tbca_Rng { state: 0x51a2_3b4cu32 }
+
+        let mdd_acc = 0u64
+        let mdd_rej = 0u64
+        for iter in 0u64..32u64 {
+            let len = (tbca_rng_next(mut rng) % 64u32).to_u64()
+            let buf = tbca_random_bytes(mut rng, len)
+            match mdd_positions(buf.view_of(), 1u64, 0i32, 0.0f32, 0i32) {
+                .Some(_) => mdd_acc += 1u64
+                .None => mdd_rej += 1u64
+            }
+        }
+        for iter in 0u64..32u64 {
+            let bad = tbca_mutate_sample(mdd.view_of(), mut rng)
+            match mdd_positions(bad.view_of(), 2u64, 1i32, 0.5f32, 0i32) {
+                .Some(_) => mdd_acc += 1u64
+                .None => mdd_rej += 1u64
+            }
+        }
+        assert mdd_acc + mdd_rej == 64u64
+        assert mdd_rej > 0u64
+
+        let pc2_acc = 0u64
+        let pc2_rej = 0u64
+        for iter in 0u64..32u64 {
+            let len = (tbca_rng_next(mut rng) % 64u32).to_u64()
+            let buf = tbca_random_bytes(mut rng, len)
+            match pc2_positions(buf.view_of(), 1u64, 0i32, 0.0f32, 24.0f32, 0i32) {
+                .Some(_) => pc2_acc += 1u64
+                .None => pc2_rej += 1u64
+            }
+        }
+        for iter in 0u64..32u64 {
+            let bad = tbca_mutate_sample(pc2.view_of(), mut rng)
+            match pc2_positions(bad.view_of(), 1u64, 1i32, 0.0f32, 24.0f32, 2i32) {
+                .Some(_) => pc2_acc += 1u64
+                .None => pc2_rej += 1u64
+            }
+        }
+        assert pc2_acc + pc2_rej == 64u64
+        assert pc2_rej > 0u64
+
+        let bphys_acc = 0u64
+        let bphys_rej = 0u64
+        for iter in 0u64..32u64 {
+            let len = (tbca_rng_next(mut rng) % 64u32).to_u64()
+            let buf = tbca_random_bytes(mut rng, len)
+            match parse_bphys(buf.view_of(), .Cloth) {
+                .Some(_) => bphys_acc += 1u64
+                .None => bphys_rej += 1u64
+            }
+        }
+        for iter in 0u64..32u64 {
+            let bad = tbca_mutate_sample(bphys.view_of(), mut rng)
+            match parse_bphys(bad.view_of(), .Cloth) {
+                .Some(_) => bphys_acc += 1u64
+                .None => bphys_rej += 1u64
+            }
+        }
+        assert bphys_acc + bphys_rej == 64u64
+        assert bphys_rej > 0u64
+
+        let abc_acc = 0u64
+        let abc_rej = 0u64
+        for iter in 0u64..32u64 {
+            let len = (tbca_rng_next(mut rng) % 64u32).to_u64()
+            let buf = tbca_random_bytes(mut rng, len)
+            match AlembicArchive.parse(buf.view_of()) {
+                .Ok(_) => abc_acc += 1u64
+                .Err(_) => abc_rej += 1u64
+            }
+        }
+        for iter in 0u64..32u64 {
+            let bad = tbca_mutate_sample(abc_data.view_of(), mut rng)
+            match AlembicArchive.parse(bad.view_of()) {
+                .Ok(archive) => {
+                    let _ = archive.read_mesh(bad.view_of(), "/Frac/Frac", 1.0f64 / 24.0f64, opts)
+                    abc_acc += 1u64
+                }
+                .Err(_) => abc_rej += 1u64
+            }
+        }
+        assert abc_acc + abc_rej == 64u64
+        assert abc_rej > 0u64
+
+        let usd_names: Vec<str> = ["varying_frac.usda", "varying_frac.usdc"]
+        for ui in 0u64..2u64 {
+            let sample = std.sys.Fs.read("blood/ba-blend/testdata/mesh_cache/${usd_names[ui]}")?
+            let usd_acc = 0u64
+            let usd_rej = 0u64
+            for iter in 0u64..32u64 {
+                let len = (tbca_rng_next(mut rng) % 64u32).to_u64()
+                let buf = tbca_random_bytes(mut rng, len)
+                match parse_usd_stage(buf.view_of()) {
+                    .Ok(_) => usd_acc += 1u64
+                    .Err(_) => usd_rej += 1u64
+                }
+            }
+            for iter in 0u64..32u64 {
+                let bad = tbca_mutate_sample(sample.view_of(), mut rng)
+                match parse_usd_stage(bad.view_of()) {
+                    .Ok(stage) => {
+                        let _ = stage.read_mesh("/root/Frac/Frac", 1.0f64, opts)
+                        usd_acc += 1u64
+                    }
+                    .Err(_) => usd_rej += 1u64
+                }
+            }
+            assert usd_acc + usd_rej == 64u64
+            assert usd_rej > 0u64
+        }
+    }
+}
+
+test "usda header detection skips arbitrarily long leading whitespace" {
+    let body = "#usda 1.0\n(\n    defaultPrim = \"root\"\n    upAxis = \"Z\"\n)\ndef Xform \"root\" {\n    def Mesh \"Sim\" {\n        int[] faceVertexCounts = [3]\n        int[] faceVertexIndices = [0, 1, 2]\n        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]\n    }\n}\n"
+    let padded = Vec.filled<u8>(256u64, 32u8)
+    padded.push_bytes(std.bytes.of_str(body))
+    let .Ok(frame) = read_usd_mesh(padded.view_of(), "/root/Sim", 1.0f64, true, 1.0f32) else { assert false; return }
+    assert frame.mesh.positions.len() == 3u64
+}

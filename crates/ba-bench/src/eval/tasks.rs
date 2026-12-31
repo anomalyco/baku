@@ -956,11 +956,11 @@ pub struct FixtureGuard {
 }
 
 const TEST_EXT_MANIFEST: &str =
-    include_str!("../../../ba-ext/testdata/test_ext/extension.toml");
+    include_str!("../../../../blood/ba-ext/testdata/test_ext/extension.toml");
 const TEST_EXT_PACKAGE: &str =
-    include_str!("../../../ba-ext/testdata/test_ext/package.blood");
+    include_str!("../../../../blood/ba-ext/testdata/test_ext/package.blood");
 const TEST_EXT_SOURCE: &str =
-    include_str!("../../../ba-ext/testdata/test_ext/src/test_ext.blood");
+    include_str!("../../../../blood/ba-ext/testdata/test_ext/src/test_ext.blood");
 
 fn resolve_blood_bin() -> Result<PathBuf, String> {
     for var in ["BLOOD_BIN", "BLOOD", "BA_BLOOD_BIN"] {

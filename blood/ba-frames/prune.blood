@@ -1,0 +1,237 @@
+namespace ba_frames
+
+// Explicit maintenance of a dedicated frame store. Keep newest receipts
+// first, charging shared blobs only once. No walk on the render hot path.
+
+priv fn prn_entries(dir: str, suffix: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let exists = try {
+        std.sys.Fs.exists(dir.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    if !exists {
+        return .Ok(out)
+    }
+    let meta = try {
+        std.sys.Fs.lstat(dir.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    if meta.kind is .Symlink {
+        return .Err("linked frame store directory: ${dir}")
+    }
+    let listed = try {
+        std.sys.Fs.list(dir.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    let flavor = std.path.host_flavor()
+    for e in listed {
+        if !(e.kind is .File) {
+            continue
+        }
+        let name = e.name.clone()
+        if !std.text.ends_with(name.clone(), suffix.clone()) {
+            continue
+        }
+        if name.len() < suffix.len() {
+            continue
+        }
+        let stem = name[0u64..name.len() - suffix.len()]
+        if stem.len() != 64u64 {
+            continue
+        }
+        let valid = true
+        let i: u64 = 0u64
+        while i < 64u64 {
+            let c = stem.byte(i)
+            let digit = c >= 48u8 && c <= 57u8
+            let lower = c >= 97u8 && c <= 102u8
+            let upper = c >= 65u8 && c <= 70u8
+            if !(digit || lower || upper) {
+                valid = false
+                break
+            }
+            i = i + 1u64
+        }
+        if !valid {
+            continue
+        }
+        out.push(std.path.join_in(flavor, dir.clone(), name.clone()))
+    }
+    .Ok(out)
+}
+
+pub fn Store.pin(s: Store) -> Result<u64, str> needs { FramesOs, std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(s.root.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    let path = std.path.join_in(std.path.host_flavor(), s.root.clone(), ".ba-maintenance")
+    fos_lock_open(path, FOS_LOCK_SHARED)
+}
+
+pub fn Store.unpin(handle: u64) needs { FramesOs } {
+    fos_lock_close(handle)
+}
+
+// Trim this store's PNGs and receipts to `max_bytes`, returning bytes
+// retained. Refuse to race a renderer, editor or another maintenance job.
+pub fn Store.prune(s: Store, max_bytes: u64) -> Result<u64, str> needs { FramesOs, std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(s.root.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    let path = std.path.join_in(std.path.host_flavor(), s.root.clone(), ".ba-maintenance")
+    let handle = match fos_lock_open(path, FOS_LOCK_TRY_EXCL) {
+        .Ok(h) => h
+        .Err(e) => { return .Err("frame store in use; prune while idle: ${e}") }
+    }
+    if handle == 0u64 {
+        return .Err("frame store in use; prune while idle")
+    }
+    let result = prn_prune_locked(s, max_bytes)
+    fos_lock_close(handle)
+    result
+}
+
+priv fn prn_prune_locked(s: Store, max_bytes: u64) -> Result<u64, str> needs { FramesOs, std.sys.Fs } {
+    sweep(s.root.clone())
+    let flavor = std.path.host_flavor()
+    let blobs_dir = std.path.join_in(flavor, s.root.clone(), "blobs")
+    let blobs = prn_entries(blobs_dir.clone(), ".png")?
+    let exr_blobs = prn_entries(blobs_dir.clone(), ".exr")?
+    for p in exr_blobs {
+        blobs.push(p.clone())
+    }
+    let frames_dir = std.path.join_in(flavor, s.root.clone(), "frames")
+    let receipt_paths = prn_entries(frames_dir.clone(), ".json")?
+    let binary_receipts = prn_entries(frames_dir.clone(), ".${RECEIPT_EXT}")?
+    for p in binary_receipts {
+        receipt_paths.push(p.clone())
+    }
+    let receipts = Vec.new<(i64, str, u64)>()
+    for path in receipt_paths {
+        let meta = try {
+            std.sys.Fs.stat(path.clone())?
+        } catch {
+            std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+        }
+        receipts.push((meta.modified.ns, path.clone(), meta.len))
+    }
+    receipts.sort_by { a, b => {
+        if a.0 != b.0 {
+            if a.0 < b.0 { std.Ordering.Less } else { std.Ordering.Greater }
+        } else {
+            let c = std.text.cmp(a.1.clone(), b.1.clone())
+            if c is std.Ordering.Equal {
+                if a.2 < b.2 { std.Ordering.Less }
+                else if a.2 > b.2 { std.Ordering.Greater }
+                else { std.Ordering.Equal }
+            } else { c }
+        }
+    } }
+    let keep = Set.new<str>()
+    let bytes: u64 = 0u64
+    let idx = receipts.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let path = receipts[idx].1.clone()
+        let len = receipts[idx].2
+        let kept = prn_try_keep(s, path.clone(), len, max_bytes, mut keep, mut bytes)
+        if kept is .None {
+            try {
+                std.sys.Fs.remove(path.clone())?
+            } catch {
+                std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+            }
+        }
+    }
+    // Drop references first: interrupted pruning can only leave orphans.
+    for path in blobs {
+        if !keep.contains(path.clone()) {
+            try {
+                std.sys.Fs.remove(path.clone())?
+            } catch {
+                std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+            }
+        }
+    }
+    let leases_dir = std.path.join_in(flavor, s.root.clone(), "leases")
+    let leases = prn_entries(leases_dir, "")?
+    for path in leases {
+        let meta = try {
+            std.sys.Fs.stat(path.clone())?
+        } catch {
+            std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+        }
+        if meta.len == 0u64 {
+            try {
+                std.sys.Fs.remove(path.clone())?
+            } catch {
+                std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+            }
+        }
+    }
+    .Ok(bytes)
+}
+
+priv fn prn_try_keep(s: Store, path: str, len: u64, max_bytes: u64, mut keep: Set<str>, mut bytes: u64) -> Option<u64> needs { std.sys.Fs } {
+    let r = match fst_read_receipt_file(path.clone()) {
+        .Ok(r) => r
+        .Err(_) => { return .None }
+    }
+    let name = match std.path.file_name_view_in(std.path.host_flavor(), path.clone()) {
+        .Some(v) => v.to_owned()
+        .None => { return .None }
+    }
+    let stem = if std.text.ends_with(name.clone(), ".json") {
+        if name.len() < 5u64 { return .None }
+        name[0u64..name.len() - 5u64]
+    } else {
+        if name.len() < 4u64 { return .None }
+        name[0u64..name.len() - 4u64]
+    }
+    if stem != r.key {
+        return .None
+    }
+    let blob = match s.blob(r) {
+        .Ok(b) => b
+        .Err(_) => { return .None }
+    }
+    let blob_meta = try {
+        std.sys.Fs.lstat(blob.clone())?
+    } catch {
+        _ => { return .None }
+    }
+    if !(blob_meta.kind is .File) || blob_meta.len != r.bytes {
+        return .None
+    }
+    let add: u64 = if keep.contains(blob.clone()) { 0u64 } else { r.bytes }
+    let sum1 = match prn_checked_add(len, add) {
+        .Some(v) => v
+        .None => { return .None }
+    }
+    let next = match prn_checked_add(sum1, bytes) {
+        .Some(v) => v
+        .None => { return .None }
+    }
+    if next > max_bytes {
+        return .None
+    }
+    bytes = next
+    let _ = keep.insert(blob)
+    .Some(bytes)
+}
+
+priv fn prn_checked_add(a: u64, b: u64) -> Option<u64> {
+    let sum = try {
+        std.u64.checked_add(a, b)?
+    } catch {
+        std.Overflow { .. } => { return .None }
+    }
+    .Some(sum)
+}

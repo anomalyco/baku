@@ -7,7 +7,7 @@
 
 use super::charge;
 use crate::dom::geom::{PointHit, RayHit, TriBvh};
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend, Value,
     mesh::{CustomNormals, Float2Attribute, Mesh, MeshDomain},
     scene::{Object, ObjectType},

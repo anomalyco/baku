@@ -25,13 +25,13 @@ fn parity_eval_render() {
 #[cfg(feature = "standalone-mbt")]
 mod parity {
     use anyhow::Result;
-    use ba_blend::Blend;
+    use ba_data_abi::blend::Blend;
     use ba_core::{
         SceneStore,
         blend_bridge::{BlendSidecar, load_blend_to_store},
         scene,
     };
-    use ba_scene_graph::{
+    use ba_data_abi::scene_graph::{
         H, Mesh, Scene,
         shader::{Link, Value},
     };

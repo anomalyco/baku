@@ -7,7 +7,7 @@ use crate::model::{
     BA_MOD_MESH_SEQUENCE_CACHE, BA_MOD_SHRINKWRAP, BA_MOD_SOLIDIFY, BA_MOD_SUBSURF, BaModifierSpec,
 };
 use crate::{Result, invalid};
-use ba_blend::writer::Geometry as WriterGeometry;
+use ba_data_abi::blend::writer::Geometry as WriterGeometry;
 use ba_core::bmesh::Mesh as Bmesh;
 use ba_core::dom::mesh::MeshGeometry;
 use ba_core::dom::{
@@ -147,7 +147,7 @@ fn dom_to_triangles(geometry: &MeshGeometry) -> Result<ba_shape::Geometry> {
     })
 }
 
-fn geometry_from_mesh_record(mesh: &ba_blend::mesh::Mesh) -> MeshGeometry {
+fn geometry_from_mesh_record(mesh: &ba_data_abi::blend::mesh::Mesh) -> MeshGeometry {
     MeshGeometry {
         positions: mesh.positions.clone(),
         edges: mesh.edges.clone(),
@@ -1437,7 +1437,7 @@ struct JoinSnapshot {
     object: Handle,
     mesh_handle: Handle,
     relative: Mat4,
-    mesh: ba_blend::mesh::Mesh,
+    mesh: ba_data_abi::blend::mesh::Mesh,
     materials: Vec<Option<Handle>>,
     uv_layers: Vec<(String, Vec<[f32; 2]>)>,
     attributes: Vec<JoinAttribute>,

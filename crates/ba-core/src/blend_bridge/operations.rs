@@ -1,11 +1,11 @@
 //! Value and color operations: mix, math, map range, channel splits and combines.
 
 use super::surface::Definition;
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     material::{Node, SOCK_FLOAT, SOCK_RGBA, SOCK_VECTOR},
 };
-use ba_scene_graph::shader::Value;
+use ba_data_abi::scene_graph::shader::Value;
 
 // Blender's eCustomDataType value stored in NodeMapRange::data_type.
 const CD_PROP_FLOAT3: i64 = 48;

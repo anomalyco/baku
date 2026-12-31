@@ -4,7 +4,7 @@
 //! the cache under the old key.
 use crate::{Project, Range, Timeline, catalog::valid_id, compositor::Layer, raster::raster_path};
 use anyhow::{Result, ensure};
-use ba_frames::key;
+use ba_data_abi::frames::key;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,

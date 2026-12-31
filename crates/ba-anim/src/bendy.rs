@@ -4,7 +4,7 @@
 mod handles;
 use crate::rig::matrix::{invert_m4_m4, mul_m4_m4m4};
 use anyhow::{Context, Result, ensure};
-use ba_blend::rig::Armature;
+use ba_data_abi::blend::rig::Armature;
 use glam::{Mat4, Quat, Vec3};
 
 const CONNECTED: i32 = 1 << 4;
@@ -163,8 +163,8 @@ fn spline(
 impl Segments {
     pub fn new(
         arm: &Armature,
-        data: ba_blend::Value<'_>,
-        owner: ba_blend::Value<'_>,
+        data: ba_data_abi::blend::Value<'_>,
+        owner: ba_data_abi::blend::Value<'_>,
     ) -> Result<Self> {
         let mut handles = std::collections::HashMap::new();
         let mut channels = std::collections::HashMap::new();

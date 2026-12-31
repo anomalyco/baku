@@ -118,7 +118,7 @@ fn blender() {
 }
 
 fn simple_scene_blend() -> Vec<u8> {
-    use ba_blend::{
+    use ba_data_abi::blend::{
         Compression,
         writer::{Geometry, MeshObject, Scene, Shader, Transform},
     };
@@ -172,8 +172,8 @@ fn simple_scene_blend() -> Vec<u8> {
     scene.encode(Compression::Raw).unwrap()
 }
 
-fn dense_grid(side: u32) -> ba_blend::writer::Geometry {
-    use ba_blend::writer::Geometry;
+fn dense_grid(side: u32) -> ba_data_abi::blend::writer::Geometry {
+    use ba_data_abi::blend::writer::Geometry;
     let w = side + 1;
     let cells = (side * side) as usize;
     let mut positions = Vec::with_capacity((w * w) as usize);
@@ -287,7 +287,7 @@ fn mmap_read(path: &std::path::Path) -> std::sync::Arc<dyn AsRef<[u8]> + Send + 
 
 #[test]
 fn large_blend_mmap_roundtrip_fidelity() {
-    use ba_blend::{
+    use ba_data_abi::blend::{
         Blend, Compression,
         writer::{MeshObject, Scene, Shader, Transform},
     };
@@ -551,7 +551,7 @@ fn make_basim_index(
 
 #[test]
 fn basim001_v1_v2_trailers_roundtrip_and_strip() {
-    use ba_blend::{Blend, Error};
+    use ba_data_abi::blend::{Blend, Error};
     use ba_core::dom::NativeEngine;
     use ba_commands::farm_abi::sim_bundle::SimIndex;
 
@@ -747,7 +747,7 @@ fn basim001_malformed_and_truncated_trailers_rejected() {
 
 #[test]
 fn truncated_and_corrupt_blends_rejected_cleanly() {
-    use ba_blend::{Blend, Error};
+    use ba_data_abi::blend::{Blend, Error};
 
     fn assert_invalid(bytes: &[u8], what: &str) {
         match Blend::parse(bytes) {

@@ -110,7 +110,7 @@ fn owner_ipos(engine: &NativeEngine, owner: Handle) -> Vec<(String, Vec<u8>)> {
         return Vec::new();
     };
     let val = engine.value(action).unwrap();
-    let parsed = ba_blend::rig::action(val).unwrap();
+    let parsed = ba_data_abi::blend::rig::action(val).unwrap();
     let mut curves: Vec<_> = parsed.slot_fcurves(slot).collect();
     if curves.is_empty() {
         curves = parsed.all_fcurves().collect();

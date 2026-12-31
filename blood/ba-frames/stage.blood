@@ -1,0 +1,99 @@
+namespace ba_frames
+
+// Disposable render output, on the destination filesystem. A renderer may
+// be killed without running destructors. An OS lock distinguishes that
+// case from another live renderer (also across processes and PID reuse).
+
+priv const STG_PREFIX: str = ".ba-render-"
+priv const STG_OWNER: str = ".ba-stage-v1"
+priv const STG_RANDOM: u64 = 16u64
+
+@derive(Show)
+pub struct Stage {
+    pub lease: u64
+    pub dir: str
+    pub frames: str
+}
+
+pub fn Stage.new(root: str) -> Result<Stage, str> needs { FramesOs, std.sys.Fs } {
+    let created = fos_create_stage_dir(root)?
+    let lease = created.0
+    let dir = created.1
+    let frames = std.path.join_in(std.path.host_flavor(), dir.clone(), "frames")
+    let err_msg = ""
+    let made = try {
+        std.sys.Fs.create_dir_mode(frames.clone(), 0o777u32)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            err_msg = std.sys.IoKind.message(kind)
+            false
+        }
+    }
+    if !made {
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { _ => false }
+        fos_lock_close(lease)
+        return .Err(err_msg)
+    }
+    .Ok(Stage { lease: lease, dir: dir, frames: frames })
+}
+
+pub fn Stage.close(move s: Stage) needs { FramesOs, std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(s.dir.clone())?; true } catch { _ => false }
+    fos_lock_close(s.lease)
+}
+
+priv fn stg_name_ok(name: str) -> bool {
+    if !std.text.starts_with(name.clone(), STG_PREFIX.clone()) {
+        return false
+    }
+    if name.len() != 11u64 + STG_RANDOM {
+        return false
+    }
+    let i: u64 = 11u64
+    while i < name.len() {
+        let c = name.byte(i)
+        let lower = c >= 97u8 && c <= 122u8
+        let upper = c >= 65u8 && c <= 90u8
+        let digit = c >= 48u8 && c <= 57u8
+        if !(lower || upper || digit) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+// Called by the parent after a killed lane and on the next render if
+// the parent died too. Ignore user directories, links and active leases.
+pub fn sweep(root: str) needs { FramesOs, std.sys.Fs } {
+    let listed = try {
+        std.sys.Fs.list(root.clone())?
+    } catch {
+        std.sys.IoError { .. } => { return }
+    }
+    for e in listed {
+        if !stg_name_ok(e.name.clone()) || !(e.kind is .Dir) {
+            continue
+        }
+        let path = std.path.join_in(std.path.host_flavor(), root.clone(), e.name.clone())
+        let marker = std.path.join_in(std.path.host_flavor(), path.clone(), STG_OWNER.clone())
+        let meta = try {
+            std.sys.Fs.lstat(marker.clone())?
+        } catch {
+            _ => { continue }
+        }
+        if !(meta.kind is .File) || meta.len != 0u64 {
+            continue
+        }
+        let handle = match fos_lock_open(marker.clone(), FOS_LOCK_TRY_EXCL) {
+            .Ok(h) => h
+            .Err(_) => { continue }
+        }
+        if handle == 0u64 {
+            continue
+        }
+        let _ = try { std.sys.Fs.remove_tree(path.clone())?; true } catch { _ => false }
+        fos_lock_close(handle)
+    }
+}

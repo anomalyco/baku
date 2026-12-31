@@ -1,5 +1,5 @@
 //! Blender 5.3 `MOD_cast.cc` evaluator (sphere, cylinder, and cuboid modes).
-use ba_blend::{Blend, mesh::Mesh, scene::Object};
+use ba_data_abi::blend::{Blend, mesh::Mesh, scene::Object};
 use glam::{Mat4, Vec3};
 
 const INVERT_VGROUP: i64 = 1 << 0;

@@ -1,0 +1,285 @@
+namespace ba_blend
+
+/// SplitMix64 seed for the clean-room lattice noise tables (little-endian "bakunois").
+pub const NS_SEED: u64 = 0x73696f6e756b6162u64
+
+/// Fade and contrast style for lattice noise.
+@derive(Copy, Eq, Hash, Show)
+pub enum NoiseBasis {
+    /// Gradient noise with a cubic fade and strong contrast.
+    Bold,
+    /// Gradient noise with a cubic fade.
+    Classic,
+    /// Gradient noise with a quintic fade and gradients along cube edges.
+    Improved,
+    /// One uniform value per unit cell.
+    Cell,
+}
+
+/// Deterministic hash, gradient and feature-point tables for lattice noise.
+pub struct NoiseTables {
+    pub hash: Vec<u8>,
+    pub gradients: Vec<[f32; 3]>,
+    pub points: Vec<[f32; 3]>,
+}
+
+priv fn ns_split_mix(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9e3779b97f4a7c15u64)
+    let z: u64 = state
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
+    z ^ (z >> 31u64)
+}
+
+priv fn ns_unit(mut state: u64) -> f64 {
+    let bits = ns_split_mix(mut state) >> 11u64
+    bits.to_f64() / 9007199254740992.0f64
+}
+
+priv fn ns_shuffled(mut state: u64) -> Vec<u8> {
+    let order: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    for i in 0u64..256u64 {
+        order.push(i.to_u8())
+    }
+    let i: u64 = 255u64
+    while i > 0u64 {
+        let j = ns_split_mix(mut state) % (i + 1u64)
+        let tmp = order[i]
+        order[i] = order[j]
+        order[j] = tmp
+        i -= 1u64
+    }
+    order
+}
+
+priv fn ns_axis_points(mut state: u64) -> Vec<f32> {
+    let slices = ns_shuffled(mut state)
+    let vals: Vec<f32> = Vec.with_capacity<f32>(256u64)
+    for i in 0u64..256u64 {
+        let within = (ns_split_mix(mut state) >> 48u64).to_f32() / 65536.0f32
+        let v = (slices[i].to_f32() + within) / 256.0f32
+        vals.push(v)
+    }
+    vals
+}
+
+/// Build the deterministic tables from one SplitMix64 stream.
+pub fn noise_tables() -> NoiseTables {
+    let state: u64 = NS_SEED
+
+    let order = ns_shuffled(mut state)
+    let hash: Vec<u8> = Vec.with_capacity<u8>(512u64)
+    for i in 0u64..512u64 {
+        hash.push(order[i % 256u64])
+    }
+
+    let gradients: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(256u64)
+    while gradients.len() < 256u64 {
+        let x = 2.0f64 * ns_unit(mut state) - 1.0f64
+        let y = 2.0f64 * ns_unit(mut state) - 1.0f64
+        let z = 2.0f64 * ns_unit(mut state) - 1.0f64
+        let square = x * x + y * y + z * z
+        if square > 1.0f64 || square < 0.01f64 {
+            continue
+        }
+        let length: f64 = 1.0f64
+        let step: u64 = 0u64
+        while step < 16u64 {
+            length = 0.5f64 * (length + square / length)
+            step += 1u64
+        }
+        let gx = (x / length).to_f32()
+        let gy = (y / length).to_f32()
+        let gz = (z / length).to_f32()
+        gradients.push([gx, gy, gz])
+        gradients.push([-gx, -gy, -gz])
+    }
+
+    let xs = ns_axis_points(mut state)
+    let ys = ns_axis_points(mut state)
+    let zs = ns_axis_points(mut state)
+    let points: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(256u64)
+    for i in 0u64..256u64 {
+        points.push([xs[i], ys[i], zs[i]])
+    }
+
+    NoiseTables { hash, gradients, points }
+}
+
+/// The permutation of 0..=255, twice over so sums of two bytes index it.
+pub fn noise_hash(t: NoiseTables, i: u64) -> u8 {
+    t.hash[i % 512u64]
+}
+
+priv fn ns_cell_hash(t: NoiseTables, cell: [i32; 3]) -> u64 {
+    let x = (cell[0] & 255i32).to_u64()
+    let y = (cell[1] & 255i32).to_u64()
+    let z = (cell[2] & 255i32).to_u64()
+    let h0 = t.hash[x].to_u64()
+    let h1 = t.hash[h0 + y].to_u64()
+    t.hash[h1 + z].to_u64()
+}
+
+priv fn ns_edge_gradient(h: u64) -> [f32; 3] {
+    let g0 = if h & 1u64 == 0u64 { 1.0f32 } else { -1.0f32 }
+    let g1 = if h & 2u64 == 0u64 { 1.0f32 } else { -1.0f32 }
+    let g2 = if h & 4u64 == 0u64 { 1.0f32 } else { -1.0f32 }
+    let idx = (h >> 3u64) % 3u64
+    [
+        if idx == 0u64 { 0.0f32 } else { g0 },
+        if idx == 1u64 { 0.0f32 } else { g1 },
+        if idx == 2u64 { 0.0f32 } else { g2 },
+    ]
+}
+
+priv fn ns_fade(t: f32, quintic: bool) -> f32 {
+    if quintic {
+        t * t * t * (10.0f32 + t * (6.0f32 * t - 15.0f32))
+    } else {
+        t * t * (3.0f32 - 2.0f32 * t)
+    }
+}
+
+priv fn ns_gradient_noise(t: NoiseTables, p: [f32; 3], quintic: bool, mode: u64) -> f32 {
+    let f0 = std.f32.floor(p[0])
+    let f1 = std.f32.floor(p[1])
+    let f2 = std.f32.floor(p[2])
+    let cell: [i32; 3] = [f0.to_i32(), f1.to_i32(), f2.to_i32()]
+    let near: [f32; 3] = [p[0] - f0, p[1] - f1, p[2] - f2]
+    let rise: [f32; 3] = [
+        ns_fade(near[0], quintic),
+        ns_fade(near[1], quintic),
+        ns_fade(near[2], quintic),
+    ]
+    let sum: f32 = 0.0f32
+    for corner in 0u64..8u64 {
+        let b0 = corner & 1u64
+        let b1 = (corner >> 1u64) & 1u64
+        let b2 = (corner >> 2u64) & 1u64
+        let c: [i32; 3] = [
+            std.i32.wrapping_add(cell[0], b0.to_i32()),
+            std.i32.wrapping_add(cell[1], b1.to_i32()),
+            std.i32.wrapping_add(cell[2], b2.to_i32()),
+        ]
+        let h = ns_cell_hash(t, c)
+        let g: [f32; 3] = if mode == 0u64 {
+            t.gradients[h ^ 0x55u64]
+        } else if mode == 1u64 {
+            t.gradients[h]
+        } else {
+            ns_edge_gradient(h)
+        }
+        let weight: f32 = 1.0f32
+        let ramp: f32 = 0.0f32
+        let bits: [u64; 3] = [b0, b1, b2]
+        for k in 0u64..3u64 {
+            let bit = bits[k]
+            if bit == 1u64 {
+                weight *= rise[k]
+            } else {
+                weight *= 1.0f32 - rise[k]
+            }
+            ramp += g[k] * (near[k] - bit.to_f32())
+        }
+        sum += weight * ramp
+    }
+    sum
+}
+
+/// Noise in [-1, 1] with zero mean.
+pub fn noise_signed(t: NoiseTables, p: [f32; 3], basis: NoiseBasis) -> f32 {
+    let value: f32 = match basis {
+        NoiseBasis.Bold => 2.0f32 * ns_gradient_noise(t, p, false, 0u64),
+        NoiseBasis.Classic => 1.5f32 * ns_gradient_noise(t, p, false, 1u64),
+        NoiseBasis.Improved => ns_gradient_noise(t, p, true, 2u64),
+        NoiseBasis.Cell => {
+            let cell: [i32; 3] = [
+                std.f32.floor(p[0]).to_i32(),
+                std.f32.floor(p[1]).to_i32(),
+                std.f32.floor(p[2]).to_i32(),
+            ]
+            2.0f32 * t.points[ns_cell_hash(t, cell)][0] - 1.0f32
+        }
+    }
+    std.f32.clamp(value, -1.0f32, 1.0f32)
+}
+
+/// Noise in [0, 1] with mean one half.
+pub fn noise_unsigned(t: NoiseTables, p: [f32; 3], basis: NoiseBasis) -> f32 {
+    0.5f32 + 0.5f32 * noise_signed(t, p, basis)
+}
+
+/// octaves + 1 layers of noise, normalized to [0, 1]. hard folds every
+/// layer at its middle, which leaves creases where the soft noise crosses it.
+pub fn noise_turbulence(t: NoiseTables, p: [f32; 3], octaves: i32, hard: bool, basis: NoiseBasis) -> f32 {
+    let pp: [f32; 3] = [p[0], p[1], p[2]]
+    let amplitude: f32 = 1.0f32
+    let sum: f32 = 0.0f32
+    let total: f32 = 0.0f32
+    let i: i32 = 0i32
+    while i <= octaves {
+        let layer = if hard {
+            std.f32.abs(noise_signed(t, pp, basis))
+        } else {
+            noise_unsigned(t, pp, basis)
+        }
+        sum += amplitude * layer
+        total += amplitude
+        amplitude *= 0.5f32
+        pp = [2.0f32 * pp[0], 2.0f32 * pp[1], 2.0f32 * pp[2]]
+        if i == octaves {
+            break
+        }
+        i += 1i32
+    }
+    sum / total
+}
+
+/// The feature point nearest to p. Every unit cell holds one.
+pub fn noise_nearest_point(t: NoiseTables, p: [f32; 3]) -> [f32; 3] {
+    let cell: [i32; 3] = [
+        std.f32.floor(p[0]).to_i32(),
+        std.f32.floor(p[1]).to_i32(),
+        std.f32.floor(p[2]).to_i32(),
+    ]
+    let best: f32 = std.f32.INFINITY
+    let bestq: [f32; 3] = [p[0], p[1], p[2]]
+    for xi in 0u64..3u64 {
+        let x = xi.to_i32() - 1i32
+        for yi in 0u64..3u64 {
+            let y = yi.to_i32() - 1i32
+            for zi in 0u64..3u64 {
+                let z = zi.to_i32() - 1i32
+                let c: [i32; 3] = [
+                    std.i32.wrapping_add(cell[0], x),
+                    std.i32.wrapping_add(cell[1], y),
+                    std.i32.wrapping_add(cell[2], z),
+                ]
+                let jitter = t.points[ns_cell_hash(t, c)]
+                let q: [f32; 3] = [
+                    c[0].to_f32() + jitter[0],
+                    c[1].to_f32() + jitter[1],
+                    c[2].to_f32() + jitter[2],
+                ]
+                let d0 = q[0] - p[0]
+                let d1 = q[1] - p[1]
+                let d2 = q[2] - p[2]
+                let square = d0 * d0 + d1 * d1 + d2 * d2
+                if square < best {
+                    best = square
+                    bestq = q
+                }
+            }
+        }
+    }
+    bestq
+}
+
+/// Blender legacy turbulence: scale by 1/size when size is nonzero and sum
+/// octaves + 1 layers of Improved noise, soft.
+pub fn noise_bli_turbulence(size: f32, x: f32, y: f32, z: f32, oct: i32) -> f32 {
+    let inv = if size != 0.0f32 { 1.0f32 / size } else { 1.0f32 }
+    let p: [f32; 3] = [x * inv, y * inv, z * inv]
+    let t = noise_tables()
+    noise_turbulence(t, p, oct, false, NoiseBasis.Improved)
+}

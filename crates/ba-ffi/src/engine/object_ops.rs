@@ -690,7 +690,7 @@ fn stage_interpolation(
     };
     let action_value = engine.value(action).map_err(shim_err)?;
     let parsed =
-        ba_blend::rig::action(action_value).ok_or_else(|| invalid("invalid action data"))?;
+        ba_data_abi::blend::rig::action(action_value).ok_or_else(|| invalid("invalid action data"))?;
     let mut curves: Vec<(u64, String)> = parsed
         .slot_fcurves(slot)
         .map(|curve| (curve.old, curve.rna_path.clone()))

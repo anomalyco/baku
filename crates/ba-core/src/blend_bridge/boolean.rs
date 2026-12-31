@@ -5,7 +5,7 @@
 //! manifold's face provenance, and materials follow Blender's index-based
 //! slot remap.
 use anyhow::{Context, Result, bail, ensure};
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     mesh::Mesh as BlendMesh,
     scene::{MaterialSlot, ModifierSummary, Object, ObjectType},
@@ -260,7 +260,7 @@ fn validate_operand_mesh(mesh: &BlendMesh) -> Result<()> {
 
 fn linked_base_dir(
     root_dir: &std::path::Path,
-    linked: &ba_blend::scene::LinkedFiles<'_>,
+    linked: &ba_data_abi::blend::scene::LinkedFiles<'_>,
     file_idx: usize,
 ) -> std::path::PathBuf {
     if file_idx == 0 {
@@ -278,7 +278,7 @@ fn linked_base_dir(
 
 fn decode_operand_resolved(
     file: &Blend<'_>,
-    linked: Option<&ba_blend::scene::LinkedFiles<'_>>,
+    linked: Option<&ba_data_abi::blend::scene::LinkedFiles<'_>>,
     target: &Object,
     cutter: &cutters::ResolvedCutter,
     remaining: &mut usize,
@@ -1903,7 +1903,7 @@ mod tests {
 
     #[test]
     fn relative_transform_matches_blender_row_matrices_and_reflection() -> Result<()> {
-        use ba_blend::scene::mat4_mul;
+        use ba_data_abi::blend::scene::mat4_mul;
         let target = mat4_mul(
             &row_scale(2.0, 1.0, 1.0),
             &mat4_mul(&row_rotation_z(1), &row_translation(10.0, 0.0, 0.0)),

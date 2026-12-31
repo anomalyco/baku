@@ -1,7 +1,7 @@
 //! Universal native asset import/export for GLB, FBX, OBJ, STL, PLY, USD/USDA, and BVH.
 use super::*;
 use anyhow::{Context, anyhow, bail, ensure};
-use ba_blend::writer::{Geometry, MeshObject, Scene, Shader, Transform};
+use ba_data_abi::blend::writer::{Geometry, MeshObject, Scene, Shader, Transform};
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -60,7 +60,7 @@ pub(super) fn export_any(scene: &Scene, path: &Path) -> anyhow::Result<()> {
         .unwrap_or_default();
     match ext.as_str() {
         "blend" => {
-            let bytes = scene.encode(ba_blend::Compression::Raw)?;
+            let bytes = scene.encode(ba_data_abi::blend::Compression::Raw)?;
             fs::write(path, bytes)?;
             Ok(())
         }

@@ -38,9 +38,29 @@ elif [ "${BAKU_BUNDLE_CYCLES:-}" = 1 ]; then
   die "BAKU_BUNDLE_CYCLES=1 needs lib/cycles/ or cycles/ in BAKU_NATIVE_DIR"
 fi
 
-CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_LTO=thin \
+blood_bin="${BLOOD:-${BA_BLOOD_BIN:-}}"
+if [ -z "$blood_bin" ]; then
+  pinned_blood_ver="$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/tools/blood-toolchain.toml" 2>/dev/null | head -n 1)"
+  pinned_blood_ver="${pinned_blood_ver:-0.0.28}"
+  for cand in /opt/blood/blood "${RUNNER_TEMP:-}/blood/blood" \
+      "$HOME/.local/share/blood-$pinned_blood_ver/blood" \
+      "$HOME/.blood/toolchains/v$pinned_blood_ver/blood" \
+      "$(command -v blood 2>/dev/null || true)" \
+      "$HOME/.local/bin/blood"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then blood_bin="$cand"; break; fi
+  done
+fi
+[ -n "$blood_bin" ] && [ -x "$blood_bin" ] || die "blood compiler not found (set BLOOD)"
+if [ -f "$root/package.lock" ] && [ "${BLOOD_OFFLINE:-}" != 1 ] && [ "${BLOOD_OFFLINE:-}" != true ]; then
+  "$blood_bin" --no-color pkg fetch
+fi
+data_static="$work/libba_data.a"
+"$blood_bin" --db "$work/blood-db" --no-color build blood/ba-data --release \
+  --emit staticlib --rt-prefix badata -o "$data_static"
+BAKU_STATIC_DATA_LIB="$data_static" \
+  CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_LTO=thin \
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_STRIP=symbols \
-  cargo build --locked --release -p ba-ffi
+  cargo build --locked --release -p ba-ffi --features static-data
 mkdir -p "$pkg/lib/pkgconfig" "$pkg/include" "$pkg/bindings/blood"
 cp "${CARGO_TARGET_DIR:-target}/release/$lib" "$pkg/lib/"
 cp crates/ba-ffi/include/baku.h "$pkg/include/"

@@ -6,7 +6,7 @@ use super::super::{
     NativeContext, bake::PhysicsRequest, invalid, registry, round_ms, scene, xform,
 };
 use super::{colliders::Colliders, point_cache};
-use ba_blend::mesh::cache::PointCacheKind;
+use ba_data_abi::blend::mesh::cache::PointCacheKind;
 use ba_cloth_gpu::{Face, Point};
 use ba_core::dom::{Handle, NativeEngine};
 use ba_core::engine_abi::{CommandError, ErrorCode};
@@ -65,7 +65,7 @@ pub(crate) fn value<'a>(
     engine: &'a NativeEngine,
     handle: Handle,
     what: &str,
-) -> Result<ba_blend::Value<'a>> {
+) -> Result<ba_data_abi::blend::Value<'a>> {
     engine
         .value(handle)
         .map_err(|error| scene::shim(what, error))
@@ -487,7 +487,7 @@ impl Mesh {
         let world = xform::to_glam(scene::world_matrix(engine, object)?).as_mat4();
         if mesh.positions.len() != self.n
             || !world.inverse().is_finite()
-            || (mesh.visibility == 0 && mesh.flags & ba_scene_graph::Entity::AUTHORED_HIDDEN == 0)
+            || (mesh.visibility == 0 && mesh.flags & ba_data_abi::scene_graph::Entity::AUTHORED_HIDDEN == 0)
         {
             return Err(failed("Changing topology or singular transform"));
         }
@@ -1001,7 +1001,7 @@ pub(crate) mod check {
             .map(|file| {
                 assert!(point_cache::frame_file(file), "{file}");
                 let bytes = std::fs::read(folder.join(file)).unwrap();
-                ba_blend::mesh::cache::parse_bphys(&bytes, family.cache)
+                ba_data_abi::blend::mesh::cache::parse_bphys(&bytes, family.cache)
                     .expect("a readable cache frame")
             })
             .collect()

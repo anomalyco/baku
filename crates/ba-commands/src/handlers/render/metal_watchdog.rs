@@ -327,7 +327,7 @@ fn move_file(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 /// Preserve already-completed sequence PNGs from `stage` into the private
-/// scratch resume directory before `ba_frames::Stage` cleans up on error.
+/// scratch resume directory before `ba_data_abi::frames::Stage` cleans up on error.
 pub fn save_completed_frames(scratch: &Path, stage: &Path, completed: &BTreeSet<i32>) {
     if completed.is_empty() {
         return;

@@ -1,12 +1,12 @@
 //! A saved .blend stream, read by ranges or borrowed directly from a parsed
-//! `ba_blend::Blend` without materializing its copy-on-write overlay.
+//! `ba_data_abi::blend::Blend` without materializing its copy-on-write overlay.
 
 use std::borrow::Cow;
 use std::ops::Range;
 
 enum Inner<'a> {
     Bytes(&'a [u8]),
-    Blend(&'a ba_blend::Blend<'a>),
+    Blend(&'a ba_data_abi::blend::Blend<'a>),
 }
 
 pub struct ExactSave<'a> {
@@ -16,13 +16,13 @@ pub struct ExactSave<'a> {
 impl<'a> ExactSave<'a> {
     /// Borrow block headers and payloads directly from a parsed `Blend`
     /// without calling `Blend::as_bytes()` or populating `materialized_bytes`.
-    pub fn from_blend(blend: &'a ba_blend::Blend<'a>) -> Self {
+    pub fn from_blend(blend: &'a ba_data_abi::blend::Blend<'a>) -> Self {
         Self {
             inner: Inner::Blend(blend),
         }
     }
 
-    pub(super) fn as_blend(&self) -> Option<&'a ba_blend::Blend<'a>> {
+    pub(super) fn as_blend(&self) -> Option<&'a ba_data_abi::blend::Blend<'a>> {
         match self.inner {
             Inner::Blend(blend) => Some(blend),
             Inner::Bytes(_) => None,

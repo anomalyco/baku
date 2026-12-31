@@ -2,8 +2,8 @@
 //! data, never search paths: only packed and confined // sources are eligible.
 use super::{Material, MaterialGraph, NodeTree, groups};
 use crate::blend_bridge::rigs::ObjectNames;
-use ba_blend::{Blend, Value};
-use ba_scene_graph::{Id, Scene, wire};
+use ba_data_abi::blend::{Blend, Value};
+use ba_data_abi::scene_graph::{Id, Scene, wire};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Component, Path, PathBuf},

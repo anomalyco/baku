@@ -589,7 +589,7 @@ fn collapsed(engine: &NativeEngine, object: ba_core::dom::Handle) -> bool {
     if let Ok(name) = scene::name(engine, object)
         && let Ok(mesh) = engine.evaluated_mesh_named(&name)
     {
-        return mesh.visibility == 0 && mesh.flags & ba_scene_graph::Entity::AUTHORED_HIDDEN == 0;
+        return mesh.visibility == 0 && mesh.flags & ba_data_abi::scene_graph::Entity::AUTHORED_HIDDEN == 0;
     }
     scene::world_matrix(engine, object).map_or(true, |m| {
         let det = super::xform::to_glam(m).determinant();
@@ -598,7 +598,7 @@ fn collapsed(engine: &NativeEngine, object: ba_core::dom::Handle) -> bool {
 }
 
 /// Triangles of an authored mesh as face-corner indices, in face order.
-fn corner_triangles(mesh: &ba_blend::mesh::Mesh) -> Result<Vec<[usize; 3]>, String> {
+fn corner_triangles(mesh: &ba_data_abi::blend::mesh::Mesh) -> Result<Vec<[usize; 3]>, String> {
     let mut out = Vec::new();
     let mut local = Vec::new();
     for face in 0..mesh.face_count() {
@@ -618,7 +618,7 @@ fn corner_triangles(mesh: &ba_blend::mesh::Mesh) -> Result<Vec<[usize; 3]>, Stri
                 .copied()
                 .unwrap_or([f32::NAN; 3])
         };
-        ba_blend::triangulate::triangles(corners.len(), point, &mut local)
+        ba_data_abi::blend::triangulate::triangles(corners.len(), point, &mut local)
             .map_err(|e| e.to_string())?;
         out.extend(local.iter().map(|tri| tri.map(|corner| start + corner)));
     }

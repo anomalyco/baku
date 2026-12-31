@@ -8,7 +8,7 @@
 
 use crate::fmodifier::{Noise, evaluate_value};
 use anyhow::{Result, ensure};
-use ba_blend::rig::{FCurve, Keyframe};
+use ba_data_abi::blend::rig::{FCurve, Keyframe};
 
 const FCURVE_MOD_OFF: i32 = 1 << 6;
 const FCURVE_INT_VALUES: i32 = 1 << 11;
@@ -947,7 +947,7 @@ fn ease_sine_in_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_blend::rig::Cycles;
+    use ba_data_abi::blend::rig::Cycles;
 
     fn key(frame: f32, value: f32, interpolation: u8) -> Keyframe {
         Keyframe {

@@ -3,7 +3,7 @@
 //! whose target no longer matches its stored default, is declined.
 
 use anyhow::{Result, bail, ensure};
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend, Value,
     material::{NodeTree, SocketValue},
 };

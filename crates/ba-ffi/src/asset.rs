@@ -3,7 +3,7 @@
 use super::*;
 use anyhow::{Context, bail, ensure};
 use ba_anim::{bmot::BmotClip, rig::Rig};
-use ba_blend::writer::Shader;
+use ba_data_abi::blend::writer::Shader;
 use ba_geonodes_gpu::{AnimatedRig, Engine};
 use glam::{Mat4, Quat, Vec3};
 use std::path::Path;
@@ -232,12 +232,12 @@ pub(crate) struct Import {
     asset: Asset,
     pub(crate) objects: Vec<MeshObject>,
     pub(crate) materials: Vec<Shader>,
-    pub(crate) graph: ba_scene_graph::Scene,
+    pub(crate) graph: ba_data_abi::scene_graph::Scene,
 }
 
 impl Import {
     fn blend(path: &Path) -> anyhow::Result<Self> {
-        let file = ba_blend::Blend::from_reader(fs::File::open(path)?, usize::MAX)?;
+        let file = ba_data_abi::blend::Blend::from_reader(fs::File::open(path)?, usize::MAX)?;
         let mut out = Self::default();
         let mut ids = HashMap::new();
         for m in file.materials() {
@@ -326,7 +326,7 @@ impl Import {
         let offset = d.scene.materials.len();
         for graph in self.graph.materials.values() {
             for value in graph.nodes.values().flat_map(|node| node.params.values()) {
-                if let ba_scene_graph::shader::Value::Array(hash) = value {
+                if let ba_data_abi::scene_graph::shader::Value::Array(hash) = value {
                     let bytes = self
                         .graph
                         .resources

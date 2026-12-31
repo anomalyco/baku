@@ -283,7 +283,7 @@ pub(super) fn world_faces(surface: &Surface) -> Vec<[usize; 3]> {
 /// The authored face of each evaluated triangle, when evaluation kept the vertices and faces
 /// of the authored mesh (an unmodified or merely deformed one): vertex `i` of the surface is
 /// then vertex `i` of `base`, and the triangles of each face follow one another in face order.
-pub(super) fn triangle_faces(surface: &Surface, base: &ba_blend::mesh::Mesh) -> Option<Vec<u32>> {
+pub(super) fn triangle_faces(surface: &Surface, base: &ba_data_abi::blend::mesh::Mesh) -> Option<Vec<u32>> {
     if surface.positions.len() != base.positions.len() {
         return None;
     }
@@ -679,7 +679,7 @@ mod tests {
 
     /// A harness on one of the files the reader's own tests use.
     fn opened(file: &str) -> Harness {
-        let path = format!("{}/../ba-blend/tests/{file}", env!("CARGO_MANIFEST_DIR"));
+        let path = format!("{}/../../blood/ba-blend/testdata/{file}", env!("CARGO_MANIFEST_DIR"));
         let mut h = Harness::empty();
         h.engine = ba_core::dom::NativeEngine::open(&path).unwrap();
         h
@@ -744,7 +744,7 @@ mod tests {
 
     /// The corners of one polygon of `corners` vertices fanned into triangles, as a surface
     /// and its authored mesh.
-    fn fan(corners: u32) -> (Surface, ba_blend::mesh::Mesh) {
+    fn fan(corners: u32) -> (Surface, ba_data_abi::blend::mesh::Mesh) {
         let h = Harness::factory();
         let cube = author::object_handle(&h.engine, "Cube").unwrap();
         let mut surface = capture::surface(&h.engine, "Cube").unwrap();

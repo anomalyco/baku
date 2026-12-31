@@ -1,14 +1,14 @@
 //! Tests for `ShaderNodeScript` (OSL) parsing, native SVM lowering,
 //! `BAOSL001` Cycles OSL runtime encoding, and end-to-end Cycles rendering.
 
-use ba_blend::material::{
+use ba_data_abi::blend::material::{
     Node as BlenderNode, SOCK_FLOAT, SOCK_RGBA, SOCK_VECTOR, Socket, SocketValue,
 };
 use ba_core::blend_bridge::osl::{
     BAOSL_MAGIC, LowerPath, OslDefault, OslType, ScriptSource, lower_script_source, parse_osl,
     prune_and_compact,
 };
-use ba_scene_graph::{
+use ba_data_abi::scene_graph::{
     MaterialGraph, Scene,
     shader::{Link, Node, Value},
 };
@@ -286,7 +286,7 @@ fn complex_osl_and_oso_route_to_baosl001_runtime_path() {
     assert!(lowered.asset.unwrap().1.starts_with(BAOSL_MAGIC));
 }
 
-fn write_snapshot_files(snapshot: &ba_scene_graph::Snapshot, dir: &Path) -> (PathBuf, PathBuf) {
+fn write_snapshot_files(snapshot: &ba_data_abi::scene_graph::Snapshot, dir: &Path) -> (PathBuf, PathBuf) {
     let bsg = dir.join("scene.bsg");
     let arena = dir.join("scene.bin");
     std::fs::write(&bsg, snapshot.descriptor()).expect("write bsg");

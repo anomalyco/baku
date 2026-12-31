@@ -3,7 +3,7 @@
 //! ordered delta cursor span epochs, including for already connected clients.
 use crate::scene;
 use anyhow::{Result, ensure};
-use ba_scene_graph::{
+use ba_data_abi::scene_graph::{
     self as graph, CommitReceipt, CommitRequest, ConflictCause, ConflictError, Id, RevisionDelta,
     SceneOp, Snapshot,
 };

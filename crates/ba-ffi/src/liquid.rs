@@ -457,7 +457,7 @@ pub struct BaWeather {
 }
 
 pub(super) fn rain_attribute(
-    graph: &mut ba_scene_graph::Scene,
+    graph: &mut ba_data_abi::scene_graph::Scene,
     i: usize,
     label: &str,
     values: Vec<[f32; 4]>,

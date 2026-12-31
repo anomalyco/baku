@@ -2,7 +2,7 @@
 //! fields rather than a translated node group name or a modifier label.
 use super::{Blend, Mesh, geometry, stack_geometry};
 use anyhow::{Result, ensure};
-use ba_blend::material::{Node, NodeTree};
+use ba_data_abi::blend::material::{Node, NodeTree};
 use glam::Vec3;
 
 pub(super) fn decode(file: &Blend<'_>, old: u64) -> Option<f32> {

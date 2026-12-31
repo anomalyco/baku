@@ -5,8 +5,8 @@ use ba_commands::{HandlerRegistry, SessionState};
 use ba_core::cycles_live::LiveConfig;
 use ba_core::dom::{Kind, NativeEngine, ResetSpec};
 use ba_core::engine_abi::{BaConfig, GpuMode};
-use ba_scene_graph::shader::Value as ShaderValue;
-use ba_scene_graph::{Entity, MaterialGraph, Mesh, Scene, Slab, Snapshot, Validated};
+use ba_data_abi::scene_graph::shader::Value as ShaderValue;
+use ba_data_abi::scene_graph::{Entity, MaterialGraph, Mesh, Scene, Slab, Snapshot, Validated};
 use ba_commands::spec_abi::SpecRegistry;
 use image::ImageEncoder;
 use serde_json::{Value, json};
@@ -64,7 +64,7 @@ fn emission_strength(graph: &MaterialGraph) -> f32 {
     }
 }
 
-fn asset_ids(snapshot: &Snapshot) -> Vec<ba_scene_graph::Id> {
+fn asset_ids(snapshot: &Snapshot) -> Vec<ba_data_abi::scene_graph::Id> {
     let mut ids: Vec<_> = ba_core::scene::ids(snapshot, snapshot.root_record().assets).collect();
     ids.sort_unstable();
     ids

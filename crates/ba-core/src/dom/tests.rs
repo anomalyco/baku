@@ -273,7 +273,7 @@ fn a_resident_stack_does_not_block_scene_edits() -> Result<()> {
 
 #[test]
 fn a_changed_topology_keeps_a_uv_stream_and_drops_degenerate_faces() -> Result<()> {
-    let source = ba_scene_graph::Mesh {
+    let source = ba_data_abi::scene_graph::Mesh {
         positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
         indices: vec![[0, 1, 2]],
         uv: vec![[0.; 2]; 3],
@@ -349,8 +349,8 @@ fn edits_survive_a_document_directory_that_cannot_hold_temporaries() -> Result<(
 
 /// A triangle without UVs whose textured material is bound by its mesh slot
 /// or by an entity override.
-fn textured_triangle(overridden: bool) -> Result<ba_scene_graph::Snapshot> {
-    use ba_scene_graph::{Entity, MaterialGraph, Mesh, Scene};
+fn textured_triangle(overridden: bool) -> Result<ba_data_abi::scene_graph::Snapshot> {
+    use ba_data_abi::scene_graph::{Entity, MaterialGraph, Mesh, Scene};
     let mut scene = Scene::default();
     let asset = scene
         .assets
@@ -359,18 +359,18 @@ fn textured_triangle(overridden: bool) -> Result<ba_scene_graph::Snapshot> {
     let mut textured = MaterialGraph::principled([0.5; 3]);
     textured.nodes.insert(
         99,
-        ba_scene_graph::shader::Node {
+        ba_data_abi::scene_graph::shader::Node {
             ty: "image_texture",
             params: [
                 (
                     "alpha_type",
-                    ba_scene_graph::shader::Value::Enum("auto".into()),
+                    ba_data_abi::scene_graph::shader::Value::Enum("auto".into()),
                 ),
                 (
                     "colorspace",
-                    ba_scene_graph::shader::Value::Str("sRGB".into()),
+                    ba_data_abi::scene_graph::shader::Value::Str("sRGB".into()),
                 ),
-                ("filename", ba_scene_graph::shader::Value::Asset(asset)),
+                ("filename", ba_data_abi::scene_graph::shader::Value::Asset(asset)),
             ]
             .into(),
         },
@@ -387,7 +387,7 @@ fn textured_triangle(overridden: bool) -> Result<ba_scene_graph::Snapshot> {
         .unwrap()
         .params
         .remove("base_color");
-    textured.links.push(ba_scene_graph::shader::Link {
+    textured.links.push(ba_data_abi::scene_graph::shader::Link {
         src: 99,
         out: "color",
         dst: surface,

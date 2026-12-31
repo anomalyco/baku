@@ -1,10 +1,10 @@
 //! Cases for Tear's shrinkable seed batches, compiled against the native crates.
 use ba_anim::{constraints, fcurve};
-use ba_blend::linked::{LinkedGraph, LinkedWarningKind, ResolveOptions};
-use ba_blend::pose::{Constraint, Pose, PoseChannel};
-use ba_blend::rig::{FCurve, Keyframe};
-use ba_blend::writer::Scene;
-use ba_blend::{Blend, Compression};
+use ba_data_abi::blend::linked::{LinkedGraph, LinkedWarningKind, ResolveOptions};
+use ba_data_abi::blend::pose::{Constraint, Pose, PoseChannel};
+use ba_data_abi::blend::rig::{FCurve, Keyframe};
+use ba_data_abi::blend::writer::Scene;
+use ba_data_abi::blend::{Blend, Compression};
 use glam::{Mat4, Quat, Vec3};
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -224,7 +224,7 @@ fn check_constraint_invariants(state: &mut u64) {
     let target = random_trs(state, true);
 
     let disabled = Constraint {
-        kind: ba_blend::pose::COPY_TRANSFORMS,
+        kind: ba_data_abi::blend::pose::COPY_TRANSFORMS,
         flags: 1 << 2,
         ..Default::default()
     };
@@ -235,7 +235,7 @@ fn check_constraint_invariants(state: &mut u64) {
         1e-6,
     );
     let off = Constraint {
-        kind: ba_blend::pose::COPY_TRANSFORMS,
+        kind: ba_data_abi::blend::pose::COPY_TRANSFORMS,
         flags: 1 << 9,
         ..Default::default()
     };
@@ -246,7 +246,7 @@ fn check_constraint_invariants(state: &mut u64) {
         1e-6,
     );
     let zero = Constraint {
-        kind: ba_blend::pose::COPY_TRANSFORMS,
+        kind: ba_data_abi::blend::pose::COPY_TRANSFORMS,
         influence: 0.0,
         ..Default::default()
     };
@@ -258,14 +258,14 @@ fn check_constraint_invariants(state: &mut u64) {
     );
 
     let copy_transforms = Constraint {
-        kind: ba_blend::pose::COPY_TRANSFORMS,
+        kind: ba_data_abi::blend::pose::COPY_TRANSFORMS,
         ..Default::default()
     };
     let out = constraints::apply(&copy_transforms, owner, Some(target)).unwrap();
     assert_mat_close("copy transforms", out, target, 1e-4);
 
     let copy_location = Constraint {
-        kind: ba_blend::pose::COPY_LOCATION,
+        kind: ba_data_abi::blend::pose::COPY_LOCATION,
         data_flags: 7,
         ..Default::default()
     };
@@ -288,7 +288,7 @@ fn check_constraint_invariants(state: &mut u64) {
     }
 
     let copy_rotation = Constraint {
-        kind: ba_blend::pose::COPY_ROTATION,
+        kind: ba_data_abi::blend::pose::COPY_ROTATION,
         data_flags: 7,
         ..Default::default()
     };
@@ -310,7 +310,7 @@ fn check_constraint_invariants(state: &mut u64) {
     );
 
     let copy_scale = Constraint {
-        kind: ba_blend::pose::COPY_SCALE,
+        kind: ba_data_abi::blend::pose::COPY_SCALE,
         data_flags: 7,
         ..Default::default()
     };
@@ -333,7 +333,7 @@ fn check_constraint_invariants(state: &mut u64) {
 
     let track_axis = (splitmix64(state) % 6) as i32;
     let damped_track = Constraint {
-        kind: ba_blend::pose::DAMPED_TRACK,
+        kind: ba_data_abi::blend::pose::DAMPED_TRACK,
         track_axis,
         ..Default::default()
     };
@@ -356,7 +356,7 @@ fn check_constraint_invariants(state: &mut u64) {
     let track_axis = (splitmix64(state) % 3) as i32;
     let up_axis = (track_axis + 1 + (splitmix64(state) % 2) as i32) % 3;
     let track_to = Constraint {
-        kind: ba_blend::pose::TRACK_TO,
+        kind: ba_data_abi::blend::pose::TRACK_TO,
         track_axis,
         up_axis,
         ..Default::default()
@@ -403,7 +403,7 @@ fn check_constraint_invariants(state: &mut u64) {
         max[i] = min[i] + range(state, 0.05, 2.0);
     }
     let limit_location = Constraint {
-        kind: ba_blend::pose::LIMIT_LOCATION,
+        kind: ba_data_abi::blend::pose::LIMIT_LOCATION,
         data_flags: limit_flags,
         min,
         max,
@@ -471,7 +471,7 @@ fn check_constraint_invariants(state: &mut u64) {
     }
     let limit_flags = (splitmix64(state) % 64) as i32;
     let limit_scale = Constraint {
-        kind: ba_blend::pose::LIMIT_SCALE,
+        kind: ba_data_abi::blend::pose::LIMIT_SCALE,
         data_flags: limit_flags,
         min: scale_min,
         max: scale_max,
@@ -513,7 +513,7 @@ fn check_constraint_invariants(state: &mut u64) {
     }
 
     let mut child_of = Constraint {
-        kind: ba_blend::pose::CHILD_OF,
+        kind: ba_data_abi::blend::pose::CHILD_OF,
         data_flags: 511,
         ..Default::default()
     };
@@ -799,17 +799,17 @@ pub fn malformed(seed: u64) {
     let non_finite_owner = Mat4::from_translation(Vec3::new(f32::NAN, 0.0, 0.0));
     let non_finite_target = Mat4::from_translation(Vec3::new(f32::INFINITY, 0.0, 0.0));
     let mut bad_influence = Constraint {
-        kind: ba_blend::pose::COPY_TRANSFORMS,
+        kind: ba_data_abi::blend::pose::COPY_TRANSFORMS,
         ..Default::default()
     };
     bad_influence.influence = f32::NAN;
     let mut too_large_influence = Constraint {
-        kind: ba_blend::pose::COPY_TRANSFORMS,
+        kind: ba_data_abi::blend::pose::COPY_TRANSFORMS,
         ..Default::default()
     };
     too_large_influence.influence = 1.5;
     let negative_influence = Constraint {
-        kind: ba_blend::pose::COPY_TRANSFORMS,
+        kind: ba_data_abi::blend::pose::COPY_TRANSFORMS,
         influence: -0.25,
         ..Default::default()
     };
@@ -818,47 +818,47 @@ pub fn malformed(seed: u64) {
         ..Default::default()
     };
     let kinematic = Constraint {
-        kind: ba_blend::pose::IK,
+        kind: ba_data_abi::blend::pose::IK,
         ..Default::default()
     };
     let bad_rotation_mix = Constraint {
-        kind: ba_blend::pose::COPY_ROTATION,
+        kind: ba_data_abi::blend::pose::COPY_ROTATION,
         mix_mode: 99,
         data_flags: 7,
         ..Default::default()
     };
     let bad_transforms_mix = Constraint {
-        kind: ba_blend::pose::COPY_TRANSFORMS,
+        kind: ba_data_abi::blend::pose::COPY_TRANSFORMS,
         mix_mode: -1,
         ..Default::default()
     };
     let bad_track_axis = Constraint {
-        kind: ba_blend::pose::DAMPED_TRACK,
+        kind: ba_data_abi::blend::pose::DAMPED_TRACK,
         track_axis: 9,
         ..Default::default()
     };
     let bad_up_axis = Constraint {
-        kind: ba_blend::pose::TRACK_TO,
+        kind: ba_data_abi::blend::pose::TRACK_TO,
         track_axis: 1,
         up_axis: 8,
         ..Default::default()
     };
     let mut bad_limit = Constraint {
-        kind: ba_blend::pose::LIMIT_LOCATION,
+        kind: ba_data_abi::blend::pose::LIMIT_LOCATION,
         data_flags: 3,
         min: [3.0, 0.0, 0.0],
         max: [1.0, 0.0, 0.0],
         ..Default::default()
     };
     let bad_limit_nonfinite = Constraint {
-        kind: ba_blend::pose::LIMIT_SCALE,
+        kind: ba_data_abi::blend::pose::LIMIT_SCALE,
         data_flags: 1,
         min: [f32::NAN, 0.0, 0.0],
         max: [1.0, 1.0, 1.0],
         ..Default::default()
     };
     let bad_child_inverse = Constraint {
-        kind: ba_blend::pose::CHILD_OF,
+        kind: ba_data_abi::blend::pose::CHILD_OF,
         data_flags: 511,
         inverse: [[f32::NAN; 4]; 4],
         ..Default::default()
@@ -890,7 +890,7 @@ pub fn malformed(seed: u64) {
         ("non-finite target", owner, Some(non_finite_target)),
     ] {
         let constraint = Constraint {
-            kind: ba_blend::pose::COPY_LOCATION,
+            kind: ba_data_abi::blend::pose::COPY_LOCATION,
             data_flags: 7,
             ..Default::default()
         };
@@ -973,7 +973,7 @@ pub fn malformed(seed: u64) {
     );
     assert_eq!(degenerate, degenerate_original);
 
-    let armature = ba_blend::rig::Armature {
+    let armature = ba_data_abi::blend::rig::Armature {
         old: 0,
         name: String::new(),
         flag: 0,

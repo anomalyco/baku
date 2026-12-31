@@ -13,8 +13,8 @@ pub(super) struct Handles {
 }
 impl Handles {
     pub fn read(
-        bone: ba_blend::Value<'_>,
-        channel: Option<ba_blend::Value<'_>>,
+        bone: ba_data_abi::blend::Value<'_>,
+        channel: Option<ba_data_abi::blend::Value<'_>>,
         name: &str,
     ) -> Result<Self> {
         let rest = ["ease1", "ease2"].map(|key| bone.field(key).map_or(1., |v| v.float("")));

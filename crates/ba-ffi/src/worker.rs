@@ -269,7 +269,7 @@ struct ErasedLiveHook(*mut ());
 
 type LiveTrampoline = unsafe fn(
     ErasedLiveHook,
-    std::sync::Arc<ba_scene_graph::Snapshot>,
+    std::sync::Arc<ba_data_abi::scene_graph::Snapshot>,
     u32,
     u32,
     u32,
@@ -278,7 +278,7 @@ type LiveTrampoline = unsafe fn(
 
 type LiveFullTrampoline = unsafe fn(
     ErasedLiveHook,
-    std::sync::Arc<ba_scene_graph::Snapshot>,
+    std::sync::Arc<ba_data_abi::scene_graph::Snapshot>,
     u32,
     u32,
     u32,
@@ -331,7 +331,7 @@ pub(crate) struct WarmCycles {
 
 impl WarmCycles {
     pub(crate) fn new() -> Self {
-        let snap = ba_scene_graph::Scene::default()
+        let snap = ba_data_abi::scene_graph::Scene::default()
             .build()
             .expect("empty BSG1 snapshot");
         Self {
@@ -349,7 +349,7 @@ impl WarmCycles {
 
     pub(crate) fn render(
         &mut self,
-        snapshot: std::sync::Arc<ba_scene_graph::Snapshot>,
+        snapshot: std::sync::Arc<ba_data_abi::scene_graph::Snapshot>,
         width: u32,
         height: u32,
         samples: u32,
@@ -415,7 +415,7 @@ impl WarmCycles {
 pub(crate) fn with_live_render_full<F, T>(hook: Option<&mut F>, f: impl FnOnce() -> T) -> T
 where
     F: FnMut(
-        std::sync::Arc<ba_scene_graph::Snapshot>,
+        std::sync::Arc<ba_data_abi::scene_graph::Snapshot>,
         u32,
         u32,
         u32,
@@ -425,7 +425,7 @@ where
 {
     unsafe fn trampoline<F>(
         erased: ErasedLiveHook,
-        snapshot: std::sync::Arc<ba_scene_graph::Snapshot>,
+        snapshot: std::sync::Arc<ba_data_abi::scene_graph::Snapshot>,
         w: u32,
         h: u32,
         spp: u32,
@@ -434,7 +434,7 @@ where
     ) -> anyhow::Result<RenderedFrame>
     where
         F: FnMut(
-            std::sync::Arc<ba_scene_graph::Snapshot>,
+            std::sync::Arc<ba_data_abi::scene_graph::Snapshot>,
             u32,
             u32,
             u32,
@@ -468,7 +468,7 @@ where
 pub(crate) fn with_live_render<F, T>(hook: Option<&mut F>, f: impl FnOnce() -> T) -> T
 where
     F: FnMut(
-        std::sync::Arc<ba_scene_graph::Snapshot>,
+        std::sync::Arc<ba_data_abi::scene_graph::Snapshot>,
         u32,
         u32,
         u32,
@@ -477,7 +477,7 @@ where
 {
     unsafe fn trampoline<F>(
         erased: ErasedLiveHook,
-        snapshot: std::sync::Arc<ba_scene_graph::Snapshot>,
+        snapshot: std::sync::Arc<ba_data_abi::scene_graph::Snapshot>,
         w: u32,
         h: u32,
         spp: u32,
@@ -485,7 +485,7 @@ where
     ) -> anyhow::Result<image::RgbaImage>
     where
         F: FnMut(
-            std::sync::Arc<ba_scene_graph::Snapshot>,
+            std::sync::Arc<ba_data_abi::scene_graph::Snapshot>,
             u32,
             u32,
             u32,
@@ -571,7 +571,7 @@ pub(crate) fn normalize_device(raw: &str) -> Result<String> {
 }
 
 pub(super) fn render_snapshot_full(
-    snapshot: ba_scene_graph::Snapshot,
+    snapshot: ba_data_abi::scene_graph::Snapshot,
     width: u32,
     height: u32,
     samples: u32,
@@ -582,7 +582,7 @@ pub(super) fn render_snapshot_full(
 }
 
 pub(super) fn render_snapshot_full_arc(
-    snapshot: std::sync::Arc<ba_scene_graph::Snapshot>,
+    snapshot: std::sync::Arc<ba_data_abi::scene_graph::Snapshot>,
     width: u32,
     height: u32,
     samples: u32,
@@ -629,7 +629,7 @@ pub(super) fn render_snapshot_full_arc(
 }
 
 pub(super) fn render_snapshot_opts(
-    snapshot: ba_scene_graph::Snapshot,
+    snapshot: ba_data_abi::scene_graph::Snapshot,
     width: u32,
     height: u32,
     samples: u32,
@@ -680,7 +680,7 @@ pub(super) fn render_snapshot_opts(
 }
 
 pub(super) fn render_snapshot(
-    snapshot: ba_scene_graph::Snapshot,
+    snapshot: ba_data_abi::scene_graph::Snapshot,
     width: u32,
     height: u32,
     samples: u32,

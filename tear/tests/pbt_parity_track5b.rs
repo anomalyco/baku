@@ -25,7 +25,7 @@ fn parity_track5b() {
 #[cfg(feature = "standalone-mbt")]
 mod cases {
     use super::super::*;
-    use ba_blend::scene::LightType;
+    use ba_data_abi::blend::scene::LightType;
     use glam::{Mat4, Vec3};
     const CASES: usize = 1024;
     const SOURCE: &[u8] = include_bytes!("../../crates/ba-core/tests/fixtures/eval/eval.blend");
@@ -302,7 +302,7 @@ mod cases {
             assert_eq!(
                 scene.color.look,
                 if look == "None" {
-                    ba_scene_graph::NULL
+                    ba_data_abi::scene_graph::NULL
                 } else {
                     scene.resources.string(look)?
                 }
@@ -356,7 +356,7 @@ mod cases {
 
     #[test]
     fn p_pc_21_radiometry_and_exposure_interval() -> Result<()> {
-        let bytes = ba_blend::writer::Scene::default().encode(ba_blend::Compression::Raw)?;
+        let bytes = ba_data_abi::blend::writer::Scene::default().encode(ba_data_abi::blend::Compression::Raw)?;
         let file = Blend::parse(&bytes)?;
         let mut l = file.lights().next().unwrap();
         let mut rng = Rng(0x21ff_0afe);

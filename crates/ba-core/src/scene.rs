@@ -6,7 +6,7 @@
 //! that scene again reproduces the original root and slab set.
 
 use anyhow::{Context, Result, anyhow, bail};
-use ba_scene_graph::{
+use ba_data_abi::scene_graph::{
     AssetIndex, Attribute, ColorConfig, Entity, H, Id, MaterialGraph, Mesh, Motion, NULL,
     RenderSettings, Resources, Scene, Snapshot, World, shader::Value,
 };
@@ -49,7 +49,7 @@ pub fn entities(s: &Snapshot) -> impl Iterator<Item = Entity> + '_ {
     page_ids(s).filter_map(move |id| s.entity(id))
 }
 
-fn slab_of<'a>(s: &'a Snapshot, h: H, kind: u16, what: &str) -> Result<&'a ba_scene_graph::Slab> {
+fn slab_of<'a>(s: &'a Snapshot, h: H, kind: u16, what: &str) -> Result<&'a ba_data_abi::scene_graph::Slab> {
     if h == NULL {
         bail!("missing {what} slab");
     }
@@ -125,7 +125,7 @@ fn decode_motion(bytes: &[u8]) -> Result<Motion> {
     })
 }
 
-fn decode_mesh(s: &Snapshot, view: &ba_scene_graph::MeshView<'_>) -> Result<Mesh> {
+fn decode_mesh(s: &Snapshot, view: &ba_data_abi::scene_graph::MeshView<'_>) -> Result<Mesh> {
     // MeshView already validated the lengths, indices and float encoding.
     fn floats<const N: usize>(row: &[u8]) -> [f32; N] {
         std::array::from_fn(|i| f32::from_le_bytes(row[i * 4..i * 4 + 4].try_into().unwrap()))
@@ -390,7 +390,7 @@ pub fn rebuild(s: &Snapshot) -> Result<Scene> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_scene_graph::{
+    use ba_data_abi::scene_graph::{
         Camera, Entity, IDENTITY, Light, Motion, NULL,
         shader::{Link, Node, Value},
     };

@@ -3,7 +3,7 @@
 //! After the first subdivision all faces are quads, so the limit masks use
 //! only the one-ring, even at extraordinary vertices.
 use anyhow::{Result, ensure};
-use ba_blend::mesh::Mesh;
+use ba_data_abi::blend::mesh::Mesh;
 use ba_geonodes_gpu::{Engine, Mesh as Cage};
 use glam::{Vec3, Vec4};
 use std::cell::{Cell, RefCell};
@@ -476,7 +476,7 @@ pub(super) fn restore_order(original: &Mesh, output: &mut Mesh) {
         }
     }
     for color in &mut output.colors {
-        if color.domain == ba_blend::mesh::MeshDomain::Point
+        if color.domain == ba_data_abi::blend::mesh::MeshDomain::Point
             && color.values.len() == output.positions.len()
         {
             let old_c = color.values[first..first + indices.len()].to_vec();
@@ -486,7 +486,7 @@ pub(super) fn restore_order(original: &Mesh, output: &mut Mesh) {
         }
     }
     for attr in &mut output.float2_attributes {
-        if attr.domain == ba_blend::mesh::MeshDomain::Point
+        if attr.domain == ba_data_abi::blend::mesh::MeshDomain::Point
             && attr.values.len() == output.positions.len()
         {
             let mut vals = attr.values.to_vec();
@@ -902,7 +902,7 @@ pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, out
         output.weights = weights;
     }
     for color in &mut output.colors {
-        if color.domain == ba_blend::mesh::MeshDomain::Point && color.values.len() == vcount {
+        if color.domain == ba_data_abi::blend::mesh::MeshDomain::Point && color.values.len() == vcount {
             let mut vals = vec![[0.0f32; 4]; vcount];
             for (&dest, &c) in target.iter().zip(&color.values) {
                 vals[dest] = c;
@@ -911,7 +911,7 @@ pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, out
         }
     }
     for attr in &mut output.float2_attributes {
-        if attr.domain == ba_blend::mesh::MeshDomain::Point && attr.values.len() == vcount {
+        if attr.domain == ba_data_abi::blend::mesh::MeshDomain::Point && attr.values.len() == vcount {
             let mut vals = vec![[0.0f32; 2]; vcount];
             for (&dest, &a) in target.iter().zip(attr.values.iter()) {
                 vals[dest] = a;
@@ -1058,10 +1058,10 @@ fn reorder_loops(base: &BaseCage, levels: u32, output: &mut Mesh) -> Option<()> 
     let nverts = output.positions.len();
     let (quads, tail) = output.corner_verts.as_chunks::<4>();
     let optional = |len: usize, domain: usize| len == 0 || len == domain;
-    let valid_domain = |d: ba_blend::mesh::MeshDomain, len: usize| match d {
-        ba_blend::mesh::MeshDomain::Corner => len == corners,
-        ba_blend::mesh::MeshDomain::Point => len == nverts,
-        ba_blend::mesh::MeshDomain::Face => len == quads.len(),
+    let valid_domain = |d: ba_data_abi::blend::mesh::MeshDomain, len: usize| match d {
+        ba_data_abi::blend::mesh::MeshDomain::Corner => len == corners,
+        ba_data_abi::blend::mesh::MeshDomain::Point => len == nverts,
+        ba_data_abi::blend::mesh::MeshDomain::Face => len == quads.len(),
         _ => false,
     };
     if !tail.is_empty()
@@ -1078,7 +1078,7 @@ fn reorder_loops(base: &BaseCage, levels: u32, output: &mut Mesh) -> Option<()> 
         || output
             .uv_maps
             .iter()
-            .any(|l| l.domain != ba_blend::mesh::MeshDomain::Corner || l.values.len() != corners)
+            .any(|l| l.domain != ba_data_abi::blend::mesh::MeshDomain::Corner || l.values.len() != corners)
         || output
             .float2_attributes
             .iter()
@@ -1134,14 +1134,14 @@ fn reorder_loops(base: &BaseCage, levels: u32, output: &mut Mesh) -> Option<()> 
     }
     for attr in &mut output.float2_attributes {
         match attr.domain {
-            ba_blend::mesh::MeshDomain::Corner => {
+            ba_data_abi::blend::mesh::MeshDomain::Corner => {
                 if let Some(m) = output.uv_maps.iter().find(|l| l.name == attr.name) {
                     attr.values = m.values.clone();
                 } else {
                     attr.values = order.iter().map(|&c| attr.values[c]).collect();
                 }
             }
-            ba_blend::mesh::MeshDomain::Face => {
+            ba_data_abi::blend::mesh::MeshDomain::Face => {
                 attr.values = faces.iter().map(|&f| attr.values[f]).collect();
             }
             _ => {}
@@ -1149,10 +1149,10 @@ fn reorder_loops(base: &BaseCage, levels: u32, output: &mut Mesh) -> Option<()> 
     }
     for color in &mut output.colors {
         match color.domain {
-            ba_blend::mesh::MeshDomain::Corner => {
+            ba_data_abi::blend::mesh::MeshDomain::Corner => {
                 color.values = order.iter().map(|&c| color.values[c]).collect();
             }
-            ba_blend::mesh::MeshDomain::Face => {
+            ba_data_abi::blend::mesh::MeshDomain::Face => {
                 color.values = faces.iter().map(|&f| color.values[f]).collect();
             }
             _ => {}

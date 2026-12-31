@@ -1,8 +1,8 @@
 //! Coordinates, normals, vectors and context input nodes.
 
 use super::surface::Definition;
-use ba_blend::{Blend, Value as BlendValue, dna::Field, material::Node};
-use ba_scene_graph::shader::Value;
+use ba_data_abi::blend::{Blend, Value as BlendValue, dna::Field, material::Node};
+use ba_data_abi::scene_graph::shader::Value;
 use glam::{Mat4, Vec4};
 use std::collections::HashMap;
 
@@ -193,7 +193,7 @@ fn find_field<'a>(
     None
 }
 
-fn scalar_f32(value: BlendValue<'_>, ty_name: &str, endian: ba_blend::Endian) -> Option<f32> {
+fn scalar_f32(value: BlendValue<'_>, ty_name: &str, endian: ba_data_abi::blend::Endian) -> Option<f32> {
     match ty_name {
         "float" => {
             let bytes: [u8; 4] = value.bytes().try_into().ok()?;

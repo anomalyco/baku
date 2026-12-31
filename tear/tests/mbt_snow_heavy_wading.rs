@@ -803,7 +803,7 @@ fn verify_left_leg_feedback(engine: &NativeEngine, frame: u32, left_min_z: &[f32
     );
 }
 
-fn decode_exported_snapshot(descriptor: &[u8], arena: &[u8]) -> ba_scene_graph::Snapshot {
+fn decode_exported_snapshot(descriptor: &[u8], arena: &[u8]) -> ba_data_abi::scene_graph::Snapshot {
     assert!(descriptor.len() >= 128 && &descriptor[..4] == b"BSG1");
     let count = u32::from_le_bytes(descriptor[24..28].try_into().unwrap()) as usize;
     assert_eq!(descriptor.len(), 128 + count * 64);
@@ -821,7 +821,7 @@ fn decode_exported_snapshot(descriptor: &[u8], arena: &[u8]) -> ba_scene_graph::
         offset += length + padding;
     }
     assert_eq!(offset, arena.len());
-    ba_scene_graph::Snapshot::read_payloads(
+    ba_data_abi::scene_graph::Snapshot::read_payloads(
         descriptor,
         std::io::Cursor::new(&payloads),
         payloads.len() as u64,
@@ -830,8 +830,8 @@ fn decode_exported_snapshot(descriptor: &[u8], arena: &[u8]) -> ba_scene_graph::
 }
 
 fn snapshot_entity_is_named(
-    snapshot: &ba_scene_graph::Snapshot,
-    entity: &ba_scene_graph::Entity,
+    snapshot: &ba_data_abi::scene_graph::Snapshot,
+    entity: &ba_data_abi::scene_graph::Entity,
     name: &str,
 ) -> bool {
     let Some(bytes) = snapshot.bytes(entity.name) else {

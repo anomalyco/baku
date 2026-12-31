@@ -9,7 +9,7 @@ use crate::{
     mix::{self, MixState, Stem},
 };
 use anyhow::{Context, Result, bail, ensure};
-use ba_frames::{key, sha256};
+use ba_data_abi::frames::{key, sha256};
 use hound::{SampleFormat, WavReader};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -328,7 +328,7 @@ pub(crate) fn check_inputs(
     project: &Project,
     t: &Timeline,
     n: usize,
-    versions: &ba_frames::Versions,
+    versions: &ba_data_abi::frames::Versions,
 ) -> Result<()> {
     let mut checked = BTreeSet::new();
     let stems: Vec<_> = t
@@ -386,7 +386,7 @@ fn mixdown(project: &Project, t: &Timeline, calibration: Calibration) -> Result<
     let mut depth = 0f32;
     let mut duck_events = 0;
     let mut artifacts = Vec::new();
-    check_inputs(project, t, n, &ba_frames::Versions::default())?;
+    check_inputs(project, t, n, &ba_data_abi::frames::Versions::default())?;
     for start in (0..n).step_by(BLOCK) {
         let len = BLOCK.min(n - start);
         let start = start as u64;

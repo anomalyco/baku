@@ -10,7 +10,7 @@ use ba_core::SceneStore;
 use ba_core::cycles_live::{LiveConfig, LiveRenderer, discover_worker};
 use ba_core::dom::{NativeEngine, ResetSpec};
 use ba_core::engine_abi::{CommandError, ErrorCode};
-use ba_scene_graph::{
+use ba_data_abi::scene_graph::{
     Affine, Camera as BsgCamera, Entity, Id, Light as BsgLight, MaterialGraph, Mesh as BsgMesh,
     NULL, Scene as BsgScene,
     shader::{Link as ShaderLink, Node as ShaderNode, Value as ShaderValue},

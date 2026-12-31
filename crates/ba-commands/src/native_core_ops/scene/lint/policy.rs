@@ -2,7 +2,7 @@
 //! Count distinct rows, not per-frame samples, before ranking and escalation.
 use super::selection::Entry;
 use crate::native_core_ops::geom;
-use ba_blend::Value as Record;
+use ba_data_abi::blend::Value as Record;
 use ba_core::dom::NativeEngine;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};

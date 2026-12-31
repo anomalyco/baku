@@ -3,13 +3,13 @@
 
 use super::shim_err;
 use crate::{BaStatus, Document, Result, engine, film, invalid};
-use ba_blend::writer::Scene as WriterScene;
+use ba_data_abi::blend::writer::Scene as WriterScene;
 use ba_core::dom::{
     Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, NativeEngine,
     ShimError,
 };
 use ba_fluid_gpu::FluidError;
-use ba_scene_graph::Snapshot;
+use ba_data_abi::scene_graph::Snapshot;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -368,7 +368,7 @@ pub(crate) fn remove_object_and_orphan_mesh(engine: &mut NativeEngine, name: &st
 }
 
 fn writer_mesh_geometry(
-    geometry: &ba_blend::writer::Geometry,
+    geometry: &ba_data_abi::blend::writer::Geometry,
 ) -> ba_core::dom::Result<ba_core::dom::mesh::MeshGeometry> {
     let face_count = geometry.face_offsets.len().saturating_sub(1);
     if face_count == 0 || geometry.positions.is_empty() {
@@ -387,7 +387,7 @@ fn writer_mesh_geometry(
 }
 
 type SampledLiquids = (
-    ba_blend::writer::Scene,
+    ba_data_abi::blend::writer::Scene,
     Vec<(usize, Vec<[f32; 3]>)>,
     Vec<(usize, &'static str, Vec<[f32; 4]>)>,
 );
@@ -815,7 +815,7 @@ fn decode_string_slab(bytes: &[u8]) -> Result<String> {
         .map_err(|error| (BaStatus::Engine, format!("invalid string slab: {error}")))
 }
 
-fn snow_id(domain: &[u8], name: &str, ordinal: usize, salt: u32) -> ba_scene_graph::Id {
+fn snow_id(domain: &[u8], name: &str, ordinal: usize, salt: u32) -> ba_data_abi::scene_graph::Id {
     let mut hash = blake3::Hasher::new();
     hash.update(b"ba_overlay_snow_v1");
     hash.update(domain);
@@ -826,13 +826,13 @@ fn snow_id(domain: &[u8], name: &str, ordinal: usize, salt: u32) -> ba_scene_gra
 }
 
 fn overlay_snow_material_id(
-    scene: &mut ba_scene_graph::Scene,
+    scene: &mut ba_data_abi::scene_graph::Scene,
     doc: &Document,
     overlay_to_engine_mat: &HashMap<u32, String>,
-    engine_materials: &HashMap<String, ba_scene_graph::Id>,
-    material_ids: &mut HashMap<usize, ba_scene_graph::Id>,
+    engine_materials: &HashMap<String, ba_data_abi::scene_graph::Id>,
+    material_ids: &mut HashMap<usize, ba_data_abi::scene_graph::Id>,
     index: usize,
-) -> Result<ba_scene_graph::Id> {
+) -> Result<ba_data_abi::scene_graph::Id> {
     if let Some(&id) = material_ids.get(&index) {
         return Ok(id);
     }
@@ -887,9 +887,9 @@ fn overlay_snow_material_id(
 }
 
 fn overlay_cling_material_id(
-    scene: &mut ba_scene_graph::Scene,
+    scene: &mut ba_data_abi::scene_graph::Scene,
     doc: &Document,
-) -> Result<ba_scene_graph::Id> {
+) -> Result<ba_data_abi::scene_graph::Id> {
     let graph = crate::snow::cling_material_graph()?;
     let published = crate::shader::publish(&graph, 0, &doc.textures, &mut scene.assets)
         .map_err(|error| {
@@ -920,8 +920,8 @@ fn overlay_cling_material_id(
 }
 
 pub(crate) fn encode_overlay_bapcld02(
-    entity: ba_scene_graph::Id,
-    material: ba_scene_graph::Id,
+    entity: ba_data_abi::scene_graph::Id,
+    material: ba_data_abi::scene_graph::Id,
     positions: &[[f32; 3]],
     radii: &[f32],
     random: &[f32],
@@ -982,10 +982,10 @@ pub(crate) fn encode_overlay_bapcld02(
 }
 
 fn stage_overlay_cling(
-    scene: &mut ba_scene_graph::Scene,
+    scene: &mut ba_data_abi::scene_graph::Scene,
     counter: &mut usize,
     index: usize,
-    material: ba_scene_graph::Id,
+    material: ba_data_abi::scene_graph::Id,
     points: &[ba_snow_gpu::ClingPoint],
 ) -> Result<bool> {
     let mut positions = Vec::with_capacity(points.len());
@@ -1042,7 +1042,7 @@ fn stage_overlay_cling(
         .resources
         .string(&name)
         .map_err(|error| (BaStatus::Engine, error.to_string()))?;
-    let mut entity = ba_scene_graph::Entity::new(entity_id);
+    let mut entity = ba_data_abi::scene_graph::Entity::new(entity_id);
     entity.name = name_id;
     entity.visibility &= !32;
     scene.entities.insert(entity_id, entity);
@@ -1066,17 +1066,17 @@ fn stage_overlay_cling(
             format!("snow cling '{name}' could not be encoded"),
         )
     })?;
-    let hash = ba_scene_graph::wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
-    let id: ba_scene_graph::Id = hash[..16].try_into().expect("16-byte hash");
+    let hash = ba_data_abi::scene_graph::wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
+    let id: ba_data_abi::scene_graph::Id = hash[..16].try_into().expect("16-byte hash");
     scene.assets.0.entry(id).or_insert(bytes);
     Ok(true)
 }
 
 fn stage_overlay_powder(
-    scene: &mut ba_scene_graph::Scene,
+    scene: &mut ba_data_abi::scene_graph::Scene,
     counter: &mut usize,
     index: usize,
-    material: ba_scene_graph::Id,
+    material: ba_data_abi::scene_graph::Id,
     points: &[ba_snow_gpu::AirborneSnow],
 ) -> Result<bool> {
     let mut positions = Vec::with_capacity(points.len());
@@ -1140,7 +1140,7 @@ fn stage_overlay_powder(
         .resources
         .string(&name)
         .map_err(|error| (BaStatus::Engine, error.to_string()))?;
-    let mut entity = ba_scene_graph::Entity::new(entity_id);
+    let mut entity = ba_data_abi::scene_graph::Entity::new(entity_id);
     entity.name = name_id;
     entity.visibility &= !32;
     scene.entities.insert(entity_id, entity);
@@ -1164,17 +1164,17 @@ fn stage_overlay_powder(
             format!("snow powder '{name}' could not be encoded"),
         )
     })?;
-    let hash = ba_scene_graph::wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
-    let id: ba_scene_graph::Id = hash[..16].try_into().expect("16-byte hash");
+    let hash = ba_data_abi::scene_graph::wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
+    let id: ba_data_abi::scene_graph::Id = hash[..16].try_into().expect("16-byte hash");
     scene.assets.0.entry(id).or_insert(bytes);
     Ok(true)
 }
 
 fn append_overlay_snow(
-    scene: &mut ba_scene_graph::Scene,
+    scene: &mut ba_data_abi::scene_graph::Scene,
     doc: &Document,
     overlay_to_engine_mat: &HashMap<u32, String>,
-    engine_materials: &HashMap<String, ba_scene_graph::Id>,
+    engine_materials: &HashMap<String, ba_data_abi::scene_graph::Id>,
     frame: u32,
 ) -> Result<bool> {
     if doc.film.snow.is_empty() {
@@ -1224,7 +1224,7 @@ fn append_overlay_snow(
             .raw(8, bytes.clone())
             .map_err(|error| (BaStatus::Engine, error.to_string()))?;
     }
-    let mut material_ids: HashMap<usize, ba_scene_graph::Id> = HashMap::new();
+    let mut material_ids: HashMap<usize, ba_data_abi::scene_graph::Id> = HashMap::new();
     for object in &snow_scene.meshes {
         let face_count = object.geometry.face_offsets.len().saturating_sub(1);
         if object.geometry.material_indices.len() != face_count && face_count > 0 {
@@ -1388,7 +1388,7 @@ fn append_overlay_snow(
             .string(&object.name)
             .map_err(|error| (BaStatus::Engine, error.to_string()))?;
         scene.meshes.insert(mesh_id, mesh);
-        let mut entity = ba_scene_graph::Entity::new(entity_id);
+        let mut entity = ba_data_abi::scene_graph::Entity::new(entity_id);
         entity.geometry = mesh_id;
         entity.name = name;
         if is_rain_film {
@@ -1514,7 +1514,7 @@ pub(crate) fn merge_overlay_snapshot(
     overlay: &mut EngineOverlay,
     snapshot: Arc<Snapshot>,
     frame: u32,
-    engine_materials: &HashMap<String, ba_scene_graph::Id>,
+    engine_materials: &HashMap<String, ba_data_abi::scene_graph::Id>,
     exposed: crate::garment::Exposed,
 ) -> Result<Arc<Snapshot>> {
     let has_liquids = overlay.has_liquids();
@@ -1549,7 +1549,7 @@ pub(crate) fn merge_overlay_snapshot(
             .string(&color.view_transform)
             .map_err(|error| (BaStatus::Engine, error.to_string()))?;
         let look = if color.look.is_empty() || color.look == "None" {
-            ba_scene_graph::NULL
+            ba_data_abi::scene_graph::NULL
         } else {
             scene
                 .resources
@@ -1597,9 +1597,9 @@ pub(crate) fn merge_overlay_snapshot(
                 .map_err(|error| (BaStatus::Engine, error.to_string()))?;
         }
         let object_names: HashSet<String> = materialized_objects.into_iter().collect();
-        let mut targets: Vec<(String, ba_scene_graph::Id)> = Vec::new();
+        let mut targets: Vec<(String, ba_data_abi::scene_graph::Id)> = Vec::new();
         for entity in scene.entities.values() {
-            if entity.name == ba_scene_graph::NULL {
+            if entity.name == ba_data_abi::scene_graph::NULL {
                 continue;
             }
             let bytes = scene

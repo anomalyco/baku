@@ -6,7 +6,7 @@
 //! Blender 5.3 for both loaded `.blend` files and in-memory edits without
 //! mutating loaded file bytes.
 
-use ba_blend::{Blend, Value};
+use ba_data_abi::blend::{Blend, Value};
 use std::collections::{HashMap, HashSet};
 
 const ID_FLAG_FAKEUSER: i64 = 1 << 9;

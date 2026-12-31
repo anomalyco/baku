@@ -174,7 +174,7 @@ impl<'a> Atlas<'a> {
         let image = compose_contact_sheet_image(std::mem::take(&mut self.tiles), &opts)
             .map_err(anyhow::Error::msg)?;
         let bytes = ba_imaging::encode_png_rgb8(&image).map_err(anyhow::Error::msg)?;
-        ba_frames::atomic(&self.dir.join(&file), &bytes)?;
+        ba_data_abi::frames::atomic(&self.dir.join(&file), &bytes)?;
         self.pages.push(ThumbPage {
             file,
             blake3: blake3::hash(&bytes).to_hex().to_string(),
@@ -296,7 +296,7 @@ fn write_page(
     let image = compose_contact_sheet_image(tiles, &options)
         .map_err(|error| anyhow!("failed to write {name}: {error}"))?;
     let bytes = ba_imaging::encode_png_rgb8(&image).map_err(anyhow::Error::msg)?;
-    ba_frames::atomic(&dir.join(name), &bytes)?;
+    ba_data_abi::frames::atomic(&dir.join(name), &bytes)?;
     Ok(image.dimensions())
 }
 fn tile(

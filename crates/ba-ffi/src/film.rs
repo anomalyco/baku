@@ -1,9 +1,9 @@
 //! Frame-local authoring over the writer scene. The edit graph stays intact
 //! when a caller seeks backwards, changes a pose or saves a snapshot.
 use super::*;
-use ba_blend::writer::Shader;
+use ba_data_abi::blend::writer::Shader;
 use ba_imaging::{ContactSheetTile, compose_contact_sheet};
-use ba_scene_graph::{Entity, Light, NULL, shader::Value as ShaderValue};
+use ba_data_abi::scene_graph::{Entity, Light, NULL, shader::Value as ShaderValue};
 use glam::{Mat4, Quat, Vec3};
 use manifold_rust::{linalg::Vec3 as Size, manifold::Manifold};
 use std::{borrow::Cow, collections::BTreeMap, path::Path};
@@ -110,7 +110,7 @@ pub(super) struct Timeline {
     pub(super) beats: BTreeMap<u32, String>,
     pub(super) lights: Vec<(Transform, BaLight)>,
     pub(super) light_tracks: HashMap<u32, LightTrack>,
-    pub hdri: Option<ba_scene_graph::MaterialGraph>,
+    pub hdri: Option<ba_data_abi::scene_graph::MaterialGraph>,
     pub atmosphere: Option<[f32; 4]>,
     pub world_sky: Option<BaWorldSky>,
     pub world_fog: Option<BaWorldFog>,
@@ -238,7 +238,7 @@ fn build_track_to_rotation(dir: Vec3, track_axis: u32, up_axis: u32) -> Quat {
 }
 
 fn attach_world_fog(
-    world_graph: &mut ba_scene_graph::MaterialGraph,
+    world_graph: &mut ba_data_abi::scene_graph::MaterialGraph,
     fog: BaWorldFog,
 ) -> Result {
     if fog.density <= 0.0 {
@@ -300,7 +300,7 @@ fn attach_world_fog(
     Ok(())
 }
 
-fn world_sky_graph(sky: BaWorldSky) -> Result<ba_scene_graph::MaterialGraph> {
+fn world_sky_graph(sky: BaWorldSky) -> Result<ba_data_abi::scene_graph::MaterialGraph> {
     let mut g = scene::background_graph([1.0; 3]);
     let bg = g.nodes.get_mut(&1).unwrap();
     bg.params.remove("color");
@@ -595,7 +595,7 @@ impl Document {
         frame: u32,
         dims: [u32; 3],
         shutter: Option<[f32; 2]>,
-        configure: impl FnOnce(&mut ba_scene_graph::Scene) -> anyhow::Result<()>,
+        configure: impl FnOnce(&mut ba_data_abi::scene_graph::Scene) -> anyhow::Result<()>,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         let snapshot = self.export_snapshot_configured(frame, dims, shutter, configure)?;
         scene::encode_snapshot(&snapshot).map_err(engine)
@@ -605,8 +605,8 @@ impl Document {
         frame: u32,
         [width, height, samples]: [u32; 3],
         shutter: Option<[f32; 2]>,
-        configure: impl FnOnce(&mut ba_scene_graph::Scene) -> anyhow::Result<()>,
-    ) -> Result<ba_scene_graph::Snapshot> {
+        configure: impl FnOnce(&mut ba_data_abi::scene_graph::Scene) -> anyhow::Result<()>,
+    ) -> Result<ba_data_abi::scene_graph::Snapshot> {
         let interval = match (
             shutter,
             self.film.camera_tracks.shutter,
@@ -1540,7 +1540,7 @@ pub struct BaCamera {
 }
 
 impl BaCamera {
-    pub(super) fn clip(&self, camera: &mut ba_scene_graph::Camera) {
+    pub(super) fn clip(&self, camera: &mut ba_data_abi::scene_graph::Camera) {
         let distance = Vec3::from(self.eye).distance(self.target.into());
         camera.near = camera.near.min(distance * f32::EPSILON.sqrt() * 0.25);
         camera.far = camera.far.max(distance * 4.);

@@ -882,7 +882,7 @@ fn gltf_vertex_colours_are_seen() {
     // What is rendered: the tint times the colours, not one of the two.
     let file = engine.document();
     let tinted = file.materials().find(|material| material.name == "Tinted").unwrap();
-    let mut scene = ba_scene_graph::Scene::default();
+    let mut scene = ba_data_abi::scene_graph::Scene::default();
     let graph = ba_core::blend_bridge::material_graph(file, &tinted, &mut scene, dir.path()).unwrap();
     let mix = graph.nodes.values().find(|node| node.ty == "mix_color").unwrap();
     assert_eq!(format!("{:?}", mix.params["blend_type"]), r#"Enum("multiply")"#);

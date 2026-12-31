@@ -8,11 +8,11 @@
 
 use super::super::inspect::drivers::{self, Broken, Paths};
 use super::{Enabled, push_issue, tree_holds};
-use ba_blend::material::NodeTree;
-use ba_blend::scene::Object;
-use ba_blend::{Blend, Value as Record};
+use ba_data_abi::blend::material::NodeTree;
+use ba_data_abi::blend::scene::Object;
+use ba_data_abi::blend::{Blend, Value as Record};
 use ba_core::dom::NativeEngine;
-use ba_scene_graph::Entity;
+use ba_data_abi::scene_graph::Entity;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -300,13 +300,13 @@ fn relations(file: &Blend<'_>) -> Relations {
                 _ => graph.add((parent, Part::Transform), transform, "Parent"),
             }
         }
-        for constraint in ba_blend::pose::constraints(raw).unwrap_or_default() {
+        for constraint in ba_data_abi::blend::pose::constraints(raw).unwrap_or_default() {
             if constraint.target != 0 {
                 let from = graph.target(constraint.target, &constraint.subtarget);
                 graph.add(from, transform, &constraint.name);
             }
         }
-        if let Ok(Some(pose)) = ba_blend::pose::pose(raw) {
+        if let Ok(Some(pose)) = ba_data_abi::blend::pose::pose(raw) {
             for constraint in pose.channels.iter().flat_map(|bone| &bone.constraints) {
                 if constraint.target != 0 && constraint.target != me {
                     let from = graph.target(constraint.target, &constraint.subtarget);
@@ -456,11 +456,11 @@ fn animated_scale<'a>(paths: &Paths<'a>, object: Record<'a>) -> [bool; 3] {
             );
         }
     }
-    let Some(data) = ba_blend::rig::anim_data(object).filter(|data| data.action != 0) else {
+    let Some(data) = ba_data_abi::blend::rig::anim_data(object).filter(|data| data.action != 0) else {
         return animated;
     };
     let file = paths.engine.document();
-    let Some(action) = file.get(data.action).and_then(ba_blend::rig::action) else {
+    let Some(action) = file.get(data.action).and_then(ba_data_abi::blend::rig::action) else {
         return animated;
     };
     let layered = action

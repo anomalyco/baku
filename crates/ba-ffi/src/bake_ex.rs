@@ -1,10 +1,10 @@
 //! Full Cycles baking API for native-engine and standalone document scenes.
 use super::*;
-use ba_blend::mesh::Mesh as BlendMesh;
+use ba_data_abi::blend::mesh::Mesh as BlendMesh;
 use ba_core::dom::eval::EvaluatedMesh;
 use ba_core::dom::{Kind, NativeEngine};
-use ba_scene_graph::shader::{Link as ShaderLink, Node as ShaderNode, Value as ShaderValue};
-use ba_scene_graph::{
+use ba_data_abi::scene_graph::shader::{Link as ShaderLink, Node as ShaderNode, Value as ShaderValue};
+use ba_data_abi::scene_graph::{
     Affine, Camera as GraphCamera, Entity as GraphEntity, Id, Mesh as GraphMesh,
     Scene as GraphScene, Snapshot, wire,
 };
@@ -871,7 +871,7 @@ fn resolve_engine_cage(
             }
         }
     }
-    let mut transform: Affine = ba_scene_graph::IDENTITY;
+    let mut transform: Affine = ba_data_abi::scene_graph::IDENTITY;
     let matrix = dom(engine.get_json(handle, "matrix_world"))?;
     if let Some(rows) = matrix.as_array()
         && rows.len() >= 3
@@ -1392,9 +1392,9 @@ fn carried_uv_name(authored: &BlendMesh) -> Option<String> {
 }
 
 fn rewrite_graph(
-    graph: &ba_scene_graph::MaterialGraph,
+    graph: &ba_data_abi::scene_graph::MaterialGraph,
     render_uv: &str,
-) -> Option<ba_scene_graph::MaterialGraph> {
+) -> Option<ba_data_abi::scene_graph::MaterialGraph> {
     let mut out = graph.clone();
     let texcoord: BTreeSet<u32> = out
         .nodes
@@ -1664,7 +1664,7 @@ fn project(scene: &mut GraphScene, target: Id) {
                 aperture_ratio: 1.0,
                 blade_rotation: 0.0,
                 blades: 0,
-                options: ba_scene_graph::NULL,
+                options: ba_data_abi::scene_graph::NULL,
             },
         );
     }
@@ -1720,7 +1720,7 @@ fn project(scene: &mut GraphScene, target: Id) {
         let Some(&scale) = used.get(&entity.geometry) else {
             continue;
         };
-        if scale == 1.0 || entity.motion != ba_scene_graph::NULL {
+        if scale == 1.0 || entity.motion != ba_data_abi::scene_graph::NULL {
             continue;
         }
         let Some(mesh) = scene.meshes.get_mut(&entity.geometry) else {
@@ -1734,7 +1734,7 @@ fn project(scene: &mut GraphScene, target: Id) {
                 })
             })
         });
-        if mesh.deform != ba_scene_graph::NULL || reads_position || bound {
+        if mesh.deform != ba_data_abi::scene_graph::NULL || reads_position || bound {
             continue;
         }
         for value in mesh.positions.iter_mut().flatten() {

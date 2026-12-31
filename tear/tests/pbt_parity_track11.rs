@@ -297,7 +297,7 @@ mod cases {
 
         #[test]
         fn p_pc_61_overflow_header_counts_return_errors() -> Result<()> {
-            use ba_blend::writer;
+            use ba_data_abi::blend::writer;
             let bytes = writer::Scene {
                 materials: vec![writer::Shader::default()],
                 meshes: vec![writer::MeshObject {
@@ -313,7 +313,7 @@ mod cases {
                 }],
                 ..Default::default()
             }
-            .encode(ba_blend::Compression::Raw)?;
+            .encode(ba_data_abi::blend::Compression::Raw)?;
             let base = Blend::parse(&bytes)?;
             let mesh = base.ids("ME").next().context("mesh")?;
             let mesh_old = mesh.old();
@@ -368,7 +368,7 @@ mod cases {
     // operations follow the Blender 5.3 rules on generated inputs.
     mod p_pc_63_geometry_nodes {
         use super::super::super::*;
-        use ba_blend::material::{Link, Node, NodeTree, Socket, SocketValue};
+        use ba_data_abi::blend::material::{Link, Node, NodeTree, Socket, SocketValue};
         use mesh_nodes::{Attr, Data, Domain, Geo, Instances, Storage, SurfaceTree};
         use nodes_mesh::{Field, Scalar};
         use std::collections::HashMap;
@@ -947,7 +947,7 @@ mod cases {
 
         #[test]
         fn p_pc_63_object_info_transform_and_mix_nodes() -> Result<()> {
-            let bytes = ba_blend::writer::Scene::default().encode(ba_blend::Compression::Raw)?;
+            let bytes = ba_data_abi::blend::writer::Scene::default().encode(ba_data_abi::blend::Compression::Raw)?;
             let file = Blend::parse(&bytes)?;
             for seed in 0..TRIALS {
                 let mut next = rng(seed);
@@ -1299,7 +1299,7 @@ mod cases {
 
         #[test]
         fn p_pc_63_uv_sphere_matches_rings_and_corner_order() -> Result<()> {
-            let bytes = ba_blend::writer::Scene::default().encode(ba_blend::Compression::Raw)?;
+            let bytes = ba_data_abi::blend::writer::Scene::default().encode(ba_data_abi::blend::Compression::Raw)?;
             let file = Blend::parse(&bytes)?;
             for seed in 0..TRIALS {
                 let mut next = rng(seed);
@@ -1435,7 +1435,7 @@ mod cases {
 
         #[test]
         fn p_pc_63_flip_faces_reverses_selected_faces_and_corner_attributes() -> Result<()> {
-            let bytes = ba_blend::writer::Scene::default().encode(ba_blend::Compression::Raw)?;
+            let bytes = ba_data_abi::blend::writer::Scene::default().encode(ba_data_abi::blend::Compression::Raw)?;
             let file = Blend::parse(&bytes)?;
             for seed in 0..TRIALS {
                 let mut next = rng(seed);
@@ -1565,7 +1565,7 @@ mod cases {
 
         #[test]
         fn p_pc_63_switch_and_index_switch_choose_per_element() -> Result<()> {
-            let bytes = ba_blend::writer::Scene::default().encode(ba_blend::Compression::Raw)?;
+            let bytes = ba_data_abi::blend::writer::Scene::default().encode(ba_data_abi::blend::Compression::Raw)?;
             let file = Blend::parse(&bytes)?;
             for seed in 0..TRIALS {
                 let mut next = rng(seed);
@@ -1700,7 +1700,7 @@ mod cases {
 
         #[test]
         fn p_pc_63_random_value_matches_hash_models() -> Result<()> {
-            let bytes = ba_blend::writer::Scene::default().encode(ba_blend::Compression::Raw)?;
+            let bytes = ba_data_abi::blend::writer::Scene::default().encode(ba_data_abi::blend::Compression::Raw)?;
             let file = Blend::parse(&bytes)?;
             for seed in 0..TRIALS {
                 let mut next = rng(seed);
@@ -2005,7 +2005,7 @@ mod cases {
 
         #[test]
         fn p_pc_63_distribute_points_random_matches_sampler_model() -> Result<()> {
-            let bytes = ba_blend::writer::Scene::default().encode(ba_blend::Compression::Raw)?;
+            let bytes = ba_data_abi::blend::writer::Scene::default().encode(ba_data_abi::blend::Compression::Raw)?;
             let file = Blend::parse(&bytes)?;
             for seed in 0..TRIALS {
                 let mut next = rng(seed);
@@ -2093,7 +2093,7 @@ mod cases {
 
         #[test]
         fn p_pc_63_distribute_points_poisson_eliminates_in_order() -> Result<()> {
-            let bytes = ba_blend::writer::Scene::default().encode(ba_blend::Compression::Raw)?;
+            let bytes = ba_data_abi::blend::writer::Scene::default().encode(ba_data_abi::blend::Compression::Raw)?;
             let file = Blend::parse(&bytes)?;
             for seed in 0..TRIALS {
                 let mut next = rng(seed);
@@ -2229,7 +2229,7 @@ mod cases {
 
         #[test]
         fn p_pc_63_instance_on_points_copies_selected_attributes_and_transforms() -> Result<()> {
-            let bytes = ba_blend::writer::Scene::default().encode(ba_blend::Compression::Raw)?;
+            let bytes = ba_data_abi::blend::writer::Scene::default().encode(ba_data_abi::blend::Compression::Raw)?;
             let file = Blend::parse(&bytes)?;
             for seed in 0..TRIALS {
                 let mut next = rng(seed);
@@ -2403,7 +2403,7 @@ mod cases {
 
         #[test]
         fn p_pc_63_realize_instances_orders_meshes_and_attributes() -> Result<()> {
-            let bytes = ba_blend::writer::Scene::default().encode(ba_blend::Compression::Raw)?;
+            let bytes = ba_data_abi::blend::writer::Scene::default().encode(ba_data_abi::blend::Compression::Raw)?;
             let file = Blend::parse(&bytes)?;
             for seed in 0..TRIALS {
                 let mut next = rng(seed);
@@ -2617,7 +2617,7 @@ mod cases {
 
         #[test]
         fn p_pc_63_blur_attribute_matches_neighbor_mixing_model() -> Result<()> {
-            let bytes = ba_blend::writer::Scene::default().encode(ba_blend::Compression::Raw)?;
+            let bytes = ba_data_abi::blend::writer::Scene::default().encode(ba_data_abi::blend::Compression::Raw)?;
             let file = Blend::parse(&bytes)?;
             for seed in 0..TRIALS * 2 {
                 let mut next = rng(seed);
@@ -2769,7 +2769,7 @@ mod cases {
 
         #[test]
         fn p_pc_63_merge_by_distance_averages_positions_and_attributes() -> Result<()> {
-            let bytes = ba_blend::writer::Scene::default().encode(ba_blend::Compression::Raw)?;
+            let bytes = ba_data_abi::blend::writer::Scene::default().encode(ba_data_abi::blend::Compression::Raw)?;
             let file = Blend::parse(&bytes)?;
             for seed in 0..TRIALS {
                 let mut next = rng(seed);
@@ -3136,7 +3136,7 @@ mod cases {
 
         #[test]
         fn p_pc_63_noise_texture_matches_fbm_model() -> Result<()> {
-            let bytes = ba_blend::writer::Scene::default().encode(ba_blend::Compression::Raw)?;
+            let bytes = ba_data_abi::blend::writer::Scene::default().encode(ba_data_abi::blend::Compression::Raw)?;
             let file = Blend::parse(&bytes)?;
             for seed in 0..TRIALS {
                 let mut next = rng(seed);
@@ -3255,12 +3255,12 @@ mod cases {
     mod p_pc_57_lights_integrator {
         use super::super::super::*;
         use crate::blend_bridge::surface::{self, light_settings, world_settings};
-        use ba_blend::material::{
+        use ba_data_abi::blend::material::{
             Link as NodeLink, Node as ShaderNode, NodeTree, Socket, SocketValue,
         };
-        use ba_blend::{Compression, writer};
-        use ba_scene_graph::shader::Value as GraphValue;
-        use ba_scene_graph::{MaterialGraph, Scene};
+        use ba_data_abi::blend::{Compression, writer};
+        use ba_data_abi::scene_graph::shader::Value as GraphValue;
+        use ba_data_abi::scene_graph::{MaterialGraph, Scene};
         use std::collections::HashMap;
         use std::path::Path;
 
@@ -4884,8 +4884,8 @@ mod cases {
     mod p_pc_62_particle_instances {
         use super::super::super::*;
         use crate::blend_bridge::eval::particle_geometry;
-        use ba_blend::mesh::Mesh as Cage;
-        use ba_blend::scene::ModifierSummary;
+        use ba_data_abi::blend::mesh::Mesh as Cage;
+        use ba_data_abi::blend::scene::ModifierSummary;
         use glam::{Mat4, Quat, Vec3, Vec4};
 
         const TRIALS: usize = 1024;
@@ -5348,7 +5348,7 @@ mod cases {
                 .find("SmoothModifierData")
                 .context("SmoothModifierData")?;
             let size = dna.dna().structure(sdna).context("structure")?.size;
-            let head = ba_blend::Block {
+            let head = ba_data_abi::blend::Block {
                 code: *b"DATA",
                 old: SMOOTH,
                 sdna,
@@ -5672,8 +5672,8 @@ mod cases {
         use ba_anim::action::Values;
         use ba_anim::pose::PosePlan;
         use ba_anim::pose_order::{Link, Saved};
-        use ba_blend::pose::{COPY_LOCATION, Constraint, Pose, PoseChannel};
-        use ba_blend::rig::{Armature as Skeleton, Bone};
+        use ba_data_abi::blend::pose::{COPY_LOCATION, Constraint, Pose, PoseChannel};
+        use ba_data_abi::blend::rig::{Armature as Skeleton, Bone};
         use ba_geonodes_gpu::{Armature, Engine, Topology};
         use glam::{DMat4, EulerRot, Mat4, Quat, Vec3};
         const TRIALS: usize = 1024;
@@ -6091,11 +6091,11 @@ mod cases {
         use super::super::super::*;
         use crate::blend_bridge::key;
         use anyhow::{Context, Result, ensure};
-        use ba_blend::{
+        use ba_data_abi::blend::{
             Blend, Block, Compression, Dna, Header,
             writer::{Geometry, MeshObject, Scene as WriterScene, Shader as WriterShader},
         };
-        use ba_scene_graph::{Entity, Id, Scene};
+        use ba_data_abi::scene_graph::{Entity, Id, Scene};
         use std::collections::HashMap;
         use std::path::Path;
 
@@ -6919,7 +6919,7 @@ mod cases {
                 Ok(std::str::from_utf8(&bytes[8..8 + len])?.to_owned())
             };
             let attr = |entity: &Entity, label: &str| -> Result<Option<Vec<u8>>> {
-                if entity.attrs == ba_scene_graph::NULL {
+                if entity.attrs == ba_data_abi::scene_graph::NULL {
                     return Ok(None);
                 }
                 let records = scene.resources.bytes(entity.attrs).context("attrs")?;
@@ -7093,9 +7093,9 @@ mod cases {
         use super::super::super::*;
         use crate::blend_bridge::surface;
         use anyhow::bail;
-        use ba_blend::material::{Link, Node, NodeTree, Socket, SocketValue};
-        use ba_scene_graph::Scene;
-        use ba_scene_graph::shader::{MaterialGraph, Value};
+        use ba_data_abi::blend::material::{Link, Node, NodeTree, Socket, SocketValue};
+        use ba_data_abi::scene_graph::Scene;
+        use ba_data_abi::scene_graph::shader::{MaterialGraph, Value};
         use std::path::Path;
 
         const TRIALS: usize = 1024;
@@ -7269,7 +7269,7 @@ mod cases {
         fn find_node<'a>(
             graph: &'a MaterialGraph,
             ty: &str,
-        ) -> Option<(u32, &'a ba_scene_graph::shader::Node)> {
+        ) -> Option<(u32, &'a ba_data_abi::scene_graph::shader::Node)> {
             graph
                 .nodes
                 .iter()
@@ -7277,14 +7277,14 @@ mod cases {
                 .map(|(&id, n)| (id, n))
         }
 
-        fn f32_param(node: &ba_scene_graph::shader::Node, key: &str) -> Option<f32> {
+        fn f32_param(node: &ba_data_abi::scene_graph::shader::Node, key: &str) -> Option<f32> {
             match node.params.get(key) {
                 Some(Value::F32(v)) => Some(*v),
                 _ => None,
             }
         }
 
-        fn enum_param<'a>(node: &'a ba_scene_graph::shader::Node, key: &str) -> Option<&'a str> {
+        fn enum_param<'a>(node: &'a ba_data_abi::scene_graph::shader::Node, key: &str) -> Option<&'a str> {
             match node.params.get(key) {
                 Some(Value::Enum(v)) => Some(v.as_str()),
                 _ => None,
@@ -8035,7 +8035,7 @@ mod cases {
                 let segments = 2 + (next() % 15) as usize;
                 let bspline = next() & 1 == 0;
                 let got =
-                    ba_blend::hair::sample_parent_path(&keys, &axes, origin, bspline, segments)
+                    ba_data_abi::blend::hair::sample_parent_path(&keys, &axes, origin, bspline, segments)
                         .context("parent path")
                         .unwrap();
                 assert_eq!(got.len(), segments + 1, "seed {seed}");
@@ -8122,7 +8122,7 @@ mod cases {
                 for quad in [false, true] {
                     let u = unit(&mut next);
                     let v = unit(&mut next);
-                    let w = ba_blend::hair::mean_value_weights(u, v, quad);
+                    let w = ba_data_abi::blend::hair::mean_value_weights(u, v, quad);
                     let mut sum = 0f64;
                     for value in w {
                         assert!(value.is_finite() && value >= -1e-5, "seed {seed}");
@@ -8160,7 +8160,7 @@ mod cases {
                 let flat = unit(&mut next);
                 let radius = 0.01 + unit(&mut next) * 0.5;
                 let got =
-                    ba_blend::hair::place_child(&fuv, parent, q.map(|v| v as f32), flat, radius);
+                    ba_data_abi::blend::hair::place_child(&fuv, parent, q.map(|v| v as f32), flat, radius);
                 let local = [
                     fuv[0] as f64 * radius as f64 * flat as f64,
                     fuv[1] as f64 * radius as f64,
@@ -8185,7 +8185,7 @@ mod cases {
                 let root = 0.001 + unit(&mut next) * 0.05;
                 let tip = unit(&mut next) * root;
                 let time = unit(&mut next);
-                let got = ba_blend::hair::shape_radius(shape as f32, root, tip, time);
+                let got = ba_data_abi::blend::hair::shape_radius(shape as f32, root, tip, time);
                 let base = 1.0 - time as f64;
                 let shaped = if shape == 0.0 {
                     base
@@ -8199,8 +8199,8 @@ mod cases {
                     (got as f64 - expected).abs() < 5e-5 * (root as f64).max(1e-3),
                     "seed {seed}: {got} vs {expected}"
                 );
-                let start = ba_blend::hair::shape_radius(shape as f32, root, tip, 0.0);
-                let end = ba_blend::hair::shape_radius(shape as f32, root, tip, 1.0);
+                let start = ba_data_abi::blend::hair::shape_radius(shape as f32, root, tip, 0.0);
+                let end = ba_data_abi::blend::hair::shape_radius(shape as f32, root, tip, 1.0);
                 assert!((start as f64 - root as f64).abs() < 1e-5, "seed {seed}");
                 assert!((end as f64 - tip as f64).abs() < 1e-5, "seed {seed}");
             }
@@ -8237,7 +8237,7 @@ mod cases {
                     expected_lengths.push(length);
                     offsets.push(positions.len() as u32);
                 }
-                let (intercept, length) = ba_blend::hair::hair_info(&positions, &offsets);
+                let (intercept, length) = ba_data_abi::blend::hair::hair_info(&positions, &offsets);
                 assert_eq!(intercept.len(), positions.len(), "seed {seed}");
                 assert_eq!(length.len(), curves, "seed {seed}");
                 for (curve, &expected) in expected_lengths.iter().enumerate() {
@@ -8277,7 +8277,7 @@ mod cases {
 
     mod p_pc_66_round2_parity {
         use super::super::super::*;
-        use ba_blend::material::{Link, Node, NodeTree, Socket, SocketValue};
+        use ba_data_abi::blend::material::{Link, Node, NodeTree, Socket, SocketValue};
         use ba_geonodes_gpu::{Engine, Mesh as GpuMesh, Modifier, Subsurf, Topology, Vec3};
         use mesh_nodes::{Data, Geo};
 
@@ -8475,7 +8475,7 @@ mod cases {
 
         #[test]
         fn p_pc_66_sample_nearest_quad_proximity_and_shader_attr_packing() -> Result<()> {
-            let bytes = ba_blend::writer::Scene::default().encode(ba_blend::Compression::Raw)?;
+            let bytes = ba_data_abi::blend::writer::Scene::default().encode(ba_data_abi::blend::Compression::Raw)?;
             let file = Blend::parse(&bytes)?;
             for seed in 0..TRIALS {
                 let mut next = rng(seed);
@@ -8698,7 +8698,7 @@ mod cases {
                     .find(|c| c.name == "near_idx")
                     .context("shader near_idx color")?;
                 ensure!(
-                    near_rgba.domain == ba_blend::mesh::MeshDomain::Point
+                    near_rgba.domain == ba_data_abi::blend::mesh::MeshDomain::Point
                         && near_rgba.values[0]
                             == [best_idx as f32, best_idx as f32, best_idx as f32, 1.0],
                     "seed {seed}: unexpected near_idx RGBA {:?}",
@@ -8710,7 +8710,7 @@ mod cases {
                     .find(|c| c.name == "quad_dist")
                     .context("shader quad_dist color")?;
                 ensure!(
-                    face_rgba.domain == ba_blend::mesh::MeshDomain::Face
+                    face_rgba.domain == ba_data_abi::blend::mesh::MeshDomain::Face
                         && (face_rgba.values[0][0] - expected_dist).abs() <= 1e-4
                         && face_rgba.values[0][0] == face_rgba.values[0][1]
                         && face_rgba.values[0][1] == face_rgba.values[0][2],
@@ -8901,7 +8901,7 @@ mod cases {
                 (*b"DATA", BEV_NU, nurb_sdna, 1usize, nurb_size, None),
                 (*b"DATA", BEV_BP, bp_sdna, PTS_N, bp_size * PTS_N, None),
             ] {
-                let head = ba_blend::Block {
+                let head = ba_data_abi::blend::Block {
                     code,
                     old,
                     sdna,
@@ -9124,7 +9124,7 @@ mod cases {
                 }
             }
 
-            let base_font = ba_blend::font::tessellate(&bl, FONT_CU).context("base font")?;
+            let base_font = ba_data_abi::blend::font::tessellate(&bl, FONT_CU).context("base font")?;
             ensure!(base_font.positions.len() > 500);
 
             for seed in 0..TRIALS {
@@ -9144,7 +9144,7 @@ mod cases {
                         write_f32(d, b_fac1, f);
                         write_f32(d, b_fac2, f);
                     }
-                    let trimmed = ba_blend::curves::tessellate(&bl, BEV_CU).context("empty bev")?;
+                    let trimmed = ba_data_abi::blend::curves::tessellate(&bl, BEV_CU).context("empty bev")?;
                     ensure!(
                         trimmed.positions.is_empty(),
                         "seed {seed}: non-empty zero span"
@@ -9167,7 +9167,7 @@ mod cases {
                         write_f32(d, b_fac1, a);
                         write_f32(d, b_fac2, b);
                     }
-                    let fmesh = ba_blend::font::tessellate(&bl, FONT_CU).context("dilated font")?;
+                    let fmesh = ba_data_abi::blend::font::tessellate(&bl, FONT_CU).context("dilated font")?;
                     ensure!(
                         fmesh.positions.len() >= 400
                             && fmesh.positions.iter().flatten().all(|v| v.is_finite()),
@@ -9175,7 +9175,7 @@ mod cases {
                         fmesh.positions.len()
                     );
 
-                    let cmesh = ba_blend::curves::tessellate(&bl, BEV_CU).context("trimmed bev")?;
+                    let cmesh = ba_data_abi::blend::curves::tessellate(&bl, BEV_CU).context("trimmed bev")?;
                     ensure!(
                         !cmesh.positions.is_empty() && cmesh.positions.len() % 8 == 0,
                         "seed {seed}: unexpected ring vertex count {}",

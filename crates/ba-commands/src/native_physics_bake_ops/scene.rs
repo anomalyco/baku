@@ -437,13 +437,13 @@ fn remove_intermediate_keys(
 ) -> Result<()> {
     let handle = object(engine, name)?;
     let raw = engine.value(handle)?;
-    let Some(anim) = ba_blend::rig::anim_data(raw) else {
+    let Some(anim) = ba_data_abi::blend::rig::anim_data(raw) else {
         return Ok(());
     };
     let Some(action) = raw
         .follow("adt")
         .and_then(|adt| adt.follow("action"))
-        .and_then(ba_blend::rig::action)
+        .and_then(ba_data_abi::blend::rig::action)
     else {
         return Ok(());
     };
@@ -669,13 +669,13 @@ pub(crate) fn write_transform_keys(
         // Evaluate every channel separately, including pre-existing keys outside the
         // sampled interval. Linear shaping is published together with body removal.
         let raw = engine.value(object(engine, &track.name)?)?;
-        let slot = ba_blend::rig::anim_data(raw)
+        let slot = ba_data_abi::blend::rig::anim_data(raw)
             .ok_or_else(|| internal("Missing animation data"))?
             .slot_handle;
         let action = raw
             .follow("adt")
             .and_then(|adt| adt.follow("action"))
-            .and_then(ba_blend::rig::action)
+            .and_then(ba_data_abi::blend::rig::action)
             .ok_or_else(|| internal("Missing action"))?;
         let mut pose = poses
             .last()
@@ -749,8 +749,8 @@ pub(crate) fn shape_keys(
     let Some(action) = value.follow("adt").and_then(|data| data.follow("action")) else {
         return Ok(0);
     };
-    let decoded = ba_blend::rig::action(action).ok_or_else(|| internal("Invalid action"))?;
-    let slot = ba_blend::rig::anim_data(value)
+    let decoded = ba_data_abi::blend::rig::action(action).ok_or_else(|| internal("Invalid action"))?;
+    let slot = ba_data_abi::blend::rig::anim_data(value)
         .ok_or_else(|| internal("Missing action slot"))?
         .slot_handle;
     let channels = decoded.fcurves.iter().chain(decoded.slot_fcurves(slot));

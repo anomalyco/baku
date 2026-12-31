@@ -69,8 +69,6 @@ fn bridge_and_compressed_blend() {
                 "--locked",
                 "-p",
                 "ba-core",
-                "-p",
-                "ba-blend",
                 "--lib",
                 "pbt_no_arbitrary_caps"
             ])
@@ -503,7 +501,7 @@ mod worker {
 
     #[test]
     fn deep_parent_hierarchy_and_large_string_table_validate() {
-        use ba_scene_graph::{
+        use ba_data_abi::scene_graph::{
             Entity, Error, Scene, Slab, Validated,
             shader::{Link as ShaderLink, MaterialGraph, Node as ShaderNode, Value as ShaderValue},
         };
@@ -671,7 +669,7 @@ mod worker {
         engine.set_json(array, "count", json!(200_000)).unwrap();
         assert_eq!(engine.get_json(array, "count").unwrap(), json!(200_000));
 
-        let store = SceneStore::new(ba_scene_graph::Scene::default().build().unwrap());
+        let store = SceneStore::new(ba_data_abi::scene_graph::Scene::default().build().unwrap());
         let temp = tempfile::tempdir().unwrap();
         let missing = temp.path().join("missing-ba-cycles-worker");
         let start_error = |width: u32, height: u32, samples: Vec<u32>| match LiveRenderer::start(

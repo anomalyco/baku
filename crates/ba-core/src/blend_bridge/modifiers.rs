@@ -1,6 +1,6 @@
 //! Decode only the render settings represented by ba-geonodes-gpu.
 //! Unsupported options abort this object's stack rather than applying a prefix.
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     scene::{ModifierSummary, Object},
 };
@@ -31,7 +31,7 @@ pub(super) struct Wave {
     pub objectcenter: u64,
 }
 
-pub(super) fn decode_wave(v: ba_blend::Value<'_>) -> Option<Wave> {
+pub(super) fn decode_wave(v: ba_data_abi::blend::Value<'_>) -> Option<Wave> {
     if v.ty() != "WaveModifierData" || v.ptr("texture") != 0 {
         return None;
     }
@@ -72,7 +72,7 @@ pub(super) fn decode_wave(v: ba_blend::Value<'_>) -> Option<Wave> {
 pub(super) fn decode(
     file: &Blend<'_>,
     owner: &Object,
-    mesh: &ba_blend::mesh::Mesh,
+    mesh: &ba_data_abi::blend::mesh::Mesh,
     m: &ModifierSummary,
 ) -> Option<Modifier> {
     decode_checked(file, owner, mesh, m).ok()
@@ -81,7 +81,7 @@ pub(super) fn decode(
 pub(super) fn decode_checked(
     file: &Blend<'_>,
     owner: &Object,
-    mesh: &ba_blend::mesh::Mesh,
+    mesh: &ba_data_abi::blend::mesh::Mesh,
     m: &ModifierSummary,
 ) -> Result<Modifier, String> {
     let Some(v) = file.get(m.old) else {
@@ -172,7 +172,7 @@ pub(super) fn decode_checked(
                     let scale = matrix
                         .transform_vector3(Vec3::splat(1. / 3f32.sqrt()))
                         .length();
-                    ba_blend::curves::DeformPath::read(file, curve)
+                    ba_data_abi::blend::curves::DeformPath::read(file, curve)
                         .ok_or_else(|| {
                             "ArrayModifierData fit curve is unsupported".to_string()
                         })?
@@ -307,7 +307,7 @@ pub(super) fn decode_checked(
 
 // Only local-space procedural inputs with a matching scalar field are
 // representable. Image maps require a separate sampling and UV domain.
-fn texture(tex: ba_blend::Value<'_>) -> Option<Texture> {
+fn texture(tex: ba_data_abi::blend::Value<'_>) -> Option<Texture> {
     if tex.ty() != "Tex"
         || tex.int("use_nodes") != 0
         || tex.int("flag") & 1 != 0

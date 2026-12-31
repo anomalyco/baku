@@ -3,7 +3,7 @@
 //! Fixtures are generated directly by stock Blender 5.3.0 via
 //! `tests/fixtures/eval/generate_modifier_parity.py`.
 
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     mesh::{CustomNormals, Mesh, MeshDomain},
 };
@@ -11,7 +11,7 @@ use ba_core::{
     SceneStore,
     blend_bridge::{evaluate_polygon_mesh, load_blend_to_store},
 };
-use ba_scene_graph::Scene;
+use ba_data_abi::scene_graph::Scene;
 use serde::Deserialize;
 use std::{collections::BTreeMap, fs, path::PathBuf};
 

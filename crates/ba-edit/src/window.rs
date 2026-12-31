@@ -94,7 +94,7 @@ impl Timeline {
             "invalid viewport {a}:{b}: expected 0 <= start < end <= {}",
             self.end()
         );
-        let token = ba_frames::key("view:v2", &(self.revision, &self.name, a, b, shot))?;
+        let token = ba_data_abi::frames::key("view:v2", &(self.revision, &self.name, a, b, shot))?;
         let offset = match cursor {
             Some(c) => {
                 let (guard, index) = c.split_once(':').context("invalid cursor")?;

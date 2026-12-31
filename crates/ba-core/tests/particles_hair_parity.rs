@@ -3,9 +3,9 @@
 //! Fixtures in `tests/fixtures/particles/` are generated directly by stock
 //! Blender 5.3.0 (`generate.py`).
 
-use ba_blend::Blend;
+use ba_data_abi::blend::Blend;
 use ba_core::{cycles_live::LiveConfig, dom::NativeEngine, scene::rebuild};
-use ba_scene_graph::{Id, Scene};
+use ba_data_abi::scene_graph::{Id, Scene};
 use glam::{Mat4, Vec3};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -127,7 +127,7 @@ fn parse_bapcld(data: &[u8]) -> Option<(Id, u8, Vec<[f32; 4]>)> {
     Some((entity, vis_override, pts))
 }
 
-fn decode_str(scene: &Scene, h: ba_scene_graph::H) -> String {
+fn decode_str(scene: &Scene, h: ba_data_abi::scene_graph::H) -> String {
     let Some(b) = scene.resources.bytes(h) else {
         return String::new();
     };
@@ -421,14 +421,14 @@ fn bench_100k_interpolated_child_hair_strands() {
     let mod_val = file.get(ob.modifiers[0].old).unwrap();
 
     // Warm up rayon thread pool.
-    let warm = ba_blend::hair::particle_strands(mod_val, &mesh, 0.0, false).unwrap();
+    let warm = ba_data_abi::blend::hair::particle_strands(mod_val, &mesh, 0.0, false).unwrap();
     assert_eq!(warm.offsets.len() - 1, 100_000);
     assert_eq!(warm.positions.len(), 900_000);
 
     let mut times_ms = Vec::new();
     for _ in 0..5 {
         let t0 = Instant::now();
-        let out = ba_blend::hair::particle_strands(mod_val, &mesh, 0.0, false).unwrap();
+        let out = ba_data_abi::blend::hair::particle_strands(mod_val, &mesh, 0.0, false).unwrap();
         let dt = t0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(out.offsets.len() - 1, 100_000);
         times_ms.push(dt);

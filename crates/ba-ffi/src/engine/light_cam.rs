@@ -212,7 +212,7 @@ fn apply_light(ctx: &mut EngineCtx<'_>, obj: Handle, data: Handle, spec: &BaLigh
         .set_bool(data, "use_temperature", spec.kelvin > 0.0)
         .map_err(shim_err)?;
     let pose = if spec.kind == 1 {
-        ba_blend::writer::Transform {
+        ba_data_abi::blend::writer::Transform {
             location: spec.eye,
             rotation: [0.0; 3],
             scale: [1.0; 3],

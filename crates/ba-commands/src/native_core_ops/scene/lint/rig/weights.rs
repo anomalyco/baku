@@ -204,7 +204,7 @@ impl Binding {
 pub(super) fn read(
     engine: &NativeEngine,
     object: Handle,
-    mesh: &ba_blend::mesh::Mesh,
+    mesh: &ba_data_abi::blend::mesh::Mesh,
     skin: &[Binding],
     arms: &mut BTreeMap<String, Armature>,
     params: &Value,

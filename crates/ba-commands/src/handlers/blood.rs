@@ -173,7 +173,7 @@ impl BakeHost for BloodBakeHost {
 
 impl Default for BloodRenderer {
     fn default() -> Self {
-        let snap = ba_scene_graph::Scene::default()
+        let snap = ba_data_abi::scene_graph::Scene::default()
             .build()
             .expect("empty BSG1 snapshot");
         Self {
@@ -191,7 +191,7 @@ impl BloodRenderer {
 
     pub fn render_live_frame(
         &mut self,
-        snapshot: Arc<ba_scene_graph::Snapshot>,
+        snapshot: Arc<ba_data_abi::scene_graph::Snapshot>,
         width: u32,
         height: u32,
         samples: u32,
@@ -204,7 +204,7 @@ impl BloodRenderer {
     #[allow(clippy::too_many_arguments)]
     pub fn render_live_frame_opts(
         &mut self,
-        snapshot: Arc<ba_scene_graph::Snapshot>,
+        snapshot: Arc<ba_data_abi::scene_graph::Snapshot>,
         width: u32,
         height: u32,
         samples: u32,
@@ -270,7 +270,7 @@ impl BloodRenderer {
 
     pub fn render_snapshot(
         &mut self,
-        snapshot: Arc<ba_scene_graph::Snapshot>,
+        snapshot: Arc<ba_data_abi::scene_graph::Snapshot>,
         width: u32,
         height: u32,
         samples: u32,
@@ -1387,7 +1387,7 @@ fn run_inner(
             .expect("blood scene state initialized above")
             .overlay;
         let renderer = &mut state.blood_renderer;
-        let mut hook = |snap: Arc<ba_scene_graph::Snapshot>,
+        let mut hook = |snap: Arc<ba_data_abi::scene_graph::Snapshot>,
                         w: u32,
                         h: u32,
                         spp: u32,
@@ -1733,7 +1733,7 @@ fn run_inner(
             .overlay;
         let renderer = &mut state.blood_renderer;
         let mut worker_ms_acc = 0.0f64;
-        let mut hook = |snap: Arc<ba_scene_graph::Snapshot>,
+        let mut hook = |snap: Arc<ba_data_abi::scene_graph::Snapshot>,
                         w: u32,
                         h: u32,
                         spp: u32,

@@ -5,7 +5,7 @@ use super::{NativeEngine, Result, ShimError};
 use crate::blend_bridge::{self, BlendSidecar};
 use anyhow::{anyhow, bail, ensure};
 use ba_geonodes_gpu::{Engine, Modifier, NodeGraph};
-use ba_scene_graph::{Id, Mesh as BsgMesh, NULL, Scene, Snapshot};
+use ba_data_abi::scene_graph::{Id, Mesh as BsgMesh, NULL, Scene, Snapshot};
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 /// The bridge accepts paths. Relative assets resolve against the document
@@ -41,7 +41,7 @@ pub(super) fn lower_in_memory(
 }
 
 pub(super) fn lower_blend_rev(
-    blend: ba_blend::Blend<'static>,
+    blend: ba_data_abi::blend::Blend<'static>,
     path: &Path,
     namespace: Option<Id>,
     document_id: Option<Id>,
@@ -95,7 +95,7 @@ pub(super) fn lower_existing_sidecar_rev(
     ))
 }
 
-fn snapshot_name(snapshot: &Snapshot, name: ba_scene_graph::H) -> String {
+fn snapshot_name(snapshot: &Snapshot, name: ba_data_abi::scene_graph::H) -> String {
     snapshot
         .bytes(name)
         .and_then(|bytes| crate::scene::decode_string(bytes, "entity name").ok())
@@ -110,7 +110,7 @@ pub struct EvaluatedMesh {
     pub geometry: Id,
     pub visibility: u32,
     pub flags: u32,
-    pub transform: ba_scene_graph::Affine,
+    pub transform: ba_data_abi::scene_graph::Affine,
     pub positions: Vec<[f32; 3]>,
     pub triangles: Vec<[u32; 3]>,
     pub normals: Vec<[f32; 3]>,
@@ -123,7 +123,7 @@ pub struct EvaluatedMesh {
 
 fn pointcloud_evaluated_mesh(
     snapshot: &Snapshot,
-    record: &ba_scene_graph::Entity,
+    record: &ba_data_abi::scene_graph::Entity,
 ) -> Option<EvaluatedMesh> {
     use crate::blend_bridge::pointcloud_instances::decode_bapcld02;
 
@@ -338,7 +338,7 @@ impl NativeEngine {
     pub fn evaluated_polygon_mesh(
         &self,
         object: super::Handle,
-    ) -> Result<Option<ba_blend::mesh::Mesh>> {
+    ) -> Result<Option<ba_data_abi::blend::mesh::Mesh>> {
         Ok(self.polygon_mesh_of(object, None)?.ok())
     }
 
@@ -348,7 +348,7 @@ impl NativeEngine {
         &self,
         object: super::Handle,
         frame: f32,
-    ) -> Result<Option<ba_blend::mesh::Mesh>> {
+    ) -> Result<Option<ba_data_abi::blend::mesh::Mesh>> {
         Ok(self.polygon_mesh_of(object, Some(frame))?.ok())
     }
 
@@ -367,7 +367,7 @@ impl NativeEngine {
     }
 
     /// [`Self::evaluated_polygon_mesh`], or the reason why its modifiers leave none.
-    pub fn require_polygon_mesh(&self, object: super::Handle) -> Result<ba_blend::mesh::Mesh> {
+    pub fn require_polygon_mesh(&self, object: super::Handle) -> Result<ba_data_abi::blend::mesh::Mesh> {
         self.polygon_mesh_of(object, None)?
             .map_err(|error| ShimError::invalid(format!("{error:#}")))
     }
@@ -376,7 +376,7 @@ impl NativeEngine {
         &self,
         object: super::Handle,
         frame: Option<f32>,
-    ) -> Result<anyhow::Result<ba_blend::mesh::Mesh>> {
+    ) -> Result<anyhow::Result<ba_data_abi::blend::mesh::Mesh>> {
         let value = self.value(object)?;
         if value.ty() != "Object" || value.int("type") != 1 {
             return Err(ShimError::invalid("expected a mesh object"));
@@ -870,7 +870,7 @@ macro_rules! native_eval_gpu {
 /// the property's hard range. A curve or driver may overshoot it; the
 /// evaluated value is clamped as RNA does on assignment.
 fn channel_field(
-    id: ba_blend::Value<'_>,
+    id: ba_data_abi::blend::Value<'_>,
     path: &str,
     index: i32,
 ) -> Option<(&'static str, usize, [f32; 2])> {
@@ -938,29 +938,29 @@ fn channel_field(
     }
 }
 
-fn float_bytes(value: f32, endian: ba_blend::Endian) -> [u8; 4] {
+fn float_bytes(value: f32, endian: ba_data_abi::blend::Endian) -> [u8; 4] {
     match endian {
-        ba_blend::Endian::Little => value.to_le_bytes(),
-        ba_blend::Endian::Big => value.to_be_bytes(),
+        ba_data_abi::blend::Endian::Little => value.to_le_bytes(),
+        ba_data_abi::blend::Endian::Big => value.to_be_bytes(),
     }
 }
 
-fn int_bytes(value: i32, width: usize, endian: ba_blend::Endian) -> Option<Vec<u8>> {
+fn int_bytes(value: i32, width: usize, endian: ba_data_abi::blend::Endian) -> Option<Vec<u8>> {
     Some(match (width, endian) {
         (1, _) => vec![value as u8],
-        (2, ba_blend::Endian::Little) => (value as i16).to_le_bytes().to_vec(),
-        (2, ba_blend::Endian::Big) => (value as i16).to_be_bytes().to_vec(),
-        (4, ba_blend::Endian::Little) => value.to_le_bytes().to_vec(),
-        (4, ba_blend::Endian::Big) => value.to_be_bytes().to_vec(),
+        (2, ba_data_abi::blend::Endian::Little) => (value as i16).to_le_bytes().to_vec(),
+        (2, ba_data_abi::blend::Endian::Big) => (value as i16).to_be_bytes().to_vec(),
+        (4, ba_data_abi::blend::Endian::Little) => value.to_le_bytes().to_vec(),
+        (4, ba_data_abi::blend::Endian::Big) => value.to_be_bytes().to_vec(),
         _ => return None,
     })
 }
 
-fn double_bytes(value: f32, endian: ba_blend::Endian) -> [u8; 8] {
+fn double_bytes(value: f32, endian: ba_data_abi::blend::Endian) -> [u8; 8] {
     let bits = f64::from(value).to_bits();
     match endian {
-        ba_blend::Endian::Little => bits.to_le_bytes(),
-        ba_blend::Endian::Big => bits.to_be_bytes(),
+        ba_data_abi::blend::Endian::Little => bits.to_le_bytes(),
+        ba_data_abi::blend::Endian::Big => bits.to_be_bytes(),
     }
 }
 
@@ -979,9 +979,9 @@ enum IdpropSegment {
 }
 
 enum IdpropTarget<'a> {
-    Scalar(ba_blend::Value<'a>),
+    Scalar(ba_data_abi::blend::Value<'a>),
     Element {
-        prop: ba_blend::Value<'a>,
+        prop: ba_data_abi::blend::Value<'a>,
         index: usize,
     },
 }
@@ -1091,7 +1091,7 @@ fn parse_idprop_path(path: &str) -> Option<Vec<IdpropSegment>> {
     Some(out)
 }
 
-fn idprop_child<'a>(group: ba_blend::Value<'a>, name: &str) -> Option<ba_blend::Value<'a>> {
+fn idprop_child<'a>(group: ba_data_abi::blend::Value<'a>, name: &str) -> Option<ba_data_abi::blend::Value<'a>> {
     if group.ty() != "IDProperty" || group.int("type") != IDP_GROUP {
         return None;
     }
@@ -1125,7 +1125,7 @@ fn idprop_child<'a>(group: ba_blend::Value<'a>, name: &str) -> Option<ba_blend::
     })
 }
 
-fn idprop_pointer_at(prop: ba_blend::Value<'_>, index: usize) -> Option<u64> {
+fn idprop_pointer_at(prop: ba_data_abi::blend::Value<'_>, index: usize) -> Option<u64> {
     let len = usize::try_from(prop.int("len")).ok()?;
     if index >= len {
         return None;
@@ -1157,7 +1157,7 @@ fn idprop_member_index(name: &str, len: usize) -> Option<usize> {
 }
 
 fn resolve_idprop<'a>(
-    id: ba_blend::Value<'a>,
+    id: ba_data_abi::blend::Value<'a>,
     path: &str,
     channel_index: i32,
 ) -> Option<IdpropTarget<'a>> {
@@ -1255,11 +1255,11 @@ fn resolve_idprop<'a>(
 }
 
 fn idprop_patch(
-    id: ba_blend::Value<'_>,
+    id: ba_data_abi::blend::Value<'_>,
     path: &str,
     index: i32,
     value: f32,
-    endian: ba_blend::Endian,
+    endian: ba_data_abi::blend::Endian,
 ) -> Option<(super::Key, usize, Vec<u8>)> {
     if !value.is_finite() {
         return None;
@@ -1322,11 +1322,11 @@ fn idprop_patch(
 /// SDNA `bNodeSocketValue*` block, byte offset and replacement bytes.
 fn node_socket_patch(
     owner_id_old: u64,
-    tree: ba_blend::Value<'_>,
+    tree: ba_data_abi::blend::Value<'_>,
     path: &str,
     index: i32,
     value: f32,
-    endian: ba_blend::Endian,
+    endian: ba_data_abi::blend::Endian,
 ) -> Option<(super::Key, usize, Vec<u8>)> {
     if !value.is_finite() || tree.ty() != "bNodeTree" {
         return None;
@@ -1405,9 +1405,9 @@ fn visibility_bit(path: &str) -> Option<u8> {
 /// Whether an object's animation can show or hide it: an action that keys a visibility
 /// flag, or NLA strips, which name actions of their own.
 fn keys_visibility(
-    file: &ba_blend::Blend<'_>,
-    data: &ba_blend::rig::AnimData,
-    preloaded: Option<&[ba_blend::rig::Action]>,
+    file: &ba_data_abi::blend::Blend<'_>,
+    data: &ba_data_abi::blend::rig::AnimData,
+    preloaded: Option<&[ba_data_abi::blend::rig::Action]>,
 ) -> bool {
     if !data.tracks.is_empty() {
         return true;
@@ -1432,7 +1432,7 @@ fn keys_visibility(
         });
     }
     file.get(data.action)
-        .and_then(ba_blend::rig::action)
+        .and_then(ba_data_abi::blend::rig::action)
         .is_some_and(|action| {
             action
                 .all_fcurves()
@@ -1444,10 +1444,10 @@ fn keys_visibility(
 /// set it, when sampled `value` differs from what is stored. Animation writes a boolean as
 /// the integer part of the value.
 fn visibility_patch(
-    id: ba_blend::Value<'_>,
+    id: ba_data_abi::blend::Value<'_>,
     bit: u8,
     value: f32,
-    endian: ba_blend::Endian,
+    endian: ba_data_abi::blend::Endian,
 ) -> Option<(u64, usize, u8, bool)> {
     let dna = id.file().dna();
     let record = dna.find(id.ty())?;
@@ -1474,11 +1474,11 @@ fn visibility_patch(
 /// The address, byte and bit of a boolean field packed into an integer flag,
 /// when sampled `value` differs from what is stored.
 fn field_bit_patch(
-    id: ba_blend::Value<'_>,
+    id: ba_data_abi::blend::Value<'_>,
     path: &str,
     bit: u8,
     value: f32,
-    endian: ba_blend::Endian,
+    endian: ba_data_abi::blend::Endian,
 ) -> Option<(u64, usize, u8, bool)> {
     let field = id.field(path)?;
     let low = low_byte(
@@ -1500,15 +1500,15 @@ fn low_byte(
     len: usize,
     pointer: bool,
     record: usize,
-    endian: ba_blend::Endian,
+    endian: ba_data_abi::blend::Endian,
 ) -> Option<usize> {
     let last = len.checked_sub(1)?;
     if pointer || offset.checked_add(last)? >= record {
         return None;
     }
     Some(match endian {
-        ba_blend::Endian::Little => offset,
-        ba_blend::Endian::Big => offset + last,
+        ba_data_abi::blend::Endian::Little => offset,
+        ba_data_abi::blend::Endian::Big => offset + last,
     })
 }
 
@@ -1521,10 +1521,10 @@ pub type StackHook = Arc<dyn GpuStackEvaluator + Send + Sync>;
 /// When `adt_owners` / `preloaded_actions` are provided from a verified `DependencyPlan`,
 /// only IDs that actually carry `adt` are visited and actions are not re-decoded.
 pub(crate) fn compute_channel_patches_blend(
-    file: &ba_blend::Blend<'static>,
+    file: &ba_data_abi::blend::Blend<'static>,
     adt_owners: Option<&[([u8; 2], u64)]>,
-    preloaded_actions: Option<(&[ba_blend::rig::Action], &ba_anim::fmodifier::Stacks)>,
-) -> Result<Option<ba_blend::Blend<'static>>> {
+    preloaded_actions: Option<(&[ba_data_abi::blend::rig::Action], &ba_anim::fmodifier::Stacks)>,
+) -> Result<Option<ba_data_abi::blend::Blend<'static>>> {
     let Some((flags, patches)) = collect_channel_patches(file, adt_owners, preloaded_actions)
     else {
         return Ok(None);
@@ -1569,7 +1569,7 @@ pub(crate) fn compute_channel_patches_blend(
 
 /// Sample animated channels and drivers on the authored stream and return
 /// the patched bytes when any channel differs from the authored value.
-pub(crate) fn compute_channel_patches(file: &ba_blend::Blend<'static>) -> Result<Option<Vec<u8>>> {
+pub(crate) fn compute_channel_patches(file: &ba_data_abi::blend::Blend<'static>) -> Result<Option<Vec<u8>>> {
     Ok(compute_channel_patches_blend(file, None, None)?.map(|b| b.as_bytes().to_vec()))
 }
 
@@ -1579,9 +1579,9 @@ type ChannelPatchSet = (
 );
 
 fn collect_channel_patches(
-    file: &ba_blend::Blend<'static>,
+    file: &ba_data_abi::blend::Blend<'static>,
     adt_owners: Option<&[([u8; 2], u64)]>,
-    preloaded_actions: Option<(&[ba_blend::rig::Action], &ba_anim::fmodifier::Stacks)>,
+    preloaded_actions: Option<(&[ba_data_abi::blend::rig::Action], &ba_anim::fmodifier::Stacks)>,
 ) -> Option<ChannelPatchSet> {
     if let Some(owners) = adt_owners
         && owners.is_empty()
@@ -1590,15 +1590,15 @@ fn collect_channel_patches(
     }
     let endian = file.header().endian;
     let frame = super::scene(file).map_or(1f32, |s| s.int("r.cfra") as f32 + s.float("r.subframe"));
-    let mut actions_cache: Option<(Vec<ba_blend::rig::Action>, ba_anim::fmodifier::Stacks)> = None;
+    let mut actions_cache: Option<(Vec<ba_data_abi::blend::rig::Action>, ba_anim::fmodifier::Stacks)> = None;
     let mut patches: Vec<(super::Key, usize, Vec<u8>)> = Vec::new();
     let mut flags = Vec::new();
 
     let eval_adt =
-        |owner: ba_blend::Value<'_>,
+        |owner: ba_data_abi::blend::Value<'_>,
          sample_action: bool,
          only_visibility: bool,
-         cache: &mut Option<(Vec<ba_blend::rig::Action>, ba_anim::fmodifier::Stacks)>|
+         cache: &mut Option<(Vec<ba_data_abi::blend::rig::Action>, ba_anim::fmodifier::Stacks)>|
          -> Option<(ba_anim::action::Values, ba_anim::action::Values)> {
             let adt = owner.follow("adt")?;
             let mut action_vals = ba_anim::action::Values::new();
@@ -1606,7 +1606,7 @@ fn collect_channel_patches(
                 && let Some(data) = ba_anim::action::anim_data(owner)
                 && (data.action != 0 || !data.tracks.is_empty())
             {
-                let (actions, stacks): (&[ba_blend::rig::Action], &ba_anim::fmodifier::Stacks) =
+                let (actions, stacks): (&[ba_data_abi::blend::rig::Action], &ba_anim::fmodifier::Stacks) =
                     if let Some((acts, st)) = preloaded_actions {
                         (acts, st)
                     } else {
@@ -1649,7 +1649,7 @@ fn collect_channel_patches(
             Some((action_vals, driver_vals))
         };
 
-    let mut process_id = |code: &str, id: ba_blend::Value<'_>| {
+    let mut process_id = |code: &str, id: ba_data_abi::blend::Value<'_>| {
         if code == "NT" {
             if let Some((action_vals, driver_vals)) = eval_adt(id, true, false, &mut actions_cache)
             {
@@ -1953,7 +1953,7 @@ mod tests {
     }
     #[test]
     fn a_visibility_flag_is_patched_only_inside_its_record() -> Result<()> {
-        use ba_blend::Endian::{Big, Little};
+        use ba_data_abi::blend::Endian::{Big, Little};
         // The low byte of a two-byte field, first or last by byte order.
         assert_eq!(low_byte(10, 2, false, 64, Little), Some(10));
         assert_eq!(low_byte(10, 2, false, 64, Big), Some(11));
@@ -2028,7 +2028,7 @@ mod tests {
     #[test]
     fn material_and_world_node_tree_keyframes_and_drivers_evaluate_bsg1() -> Result<()> {
         use crate::dom::Kind;
-        use ba_scene_graph::shader::Value as ShaderValue;
+        use ba_data_abi::scene_graph::shader::Value as ShaderValue;
 
         let mut engine = NativeEngine::from_bytes(
             &ResetSpec {
@@ -2297,7 +2297,7 @@ mod tests {
             let strings_h: [u8; 32] = world_bytes[32..64].try_into().unwrap();
             let strings_bytes = bsg.resources.bytes(strings_h).expect("world strings slab");
             let world_graph =
-                ba_scene_graph::MaterialGraph::decode(world_bytes, strings_bytes).unwrap();
+                ba_data_abi::scene_graph::MaterialGraph::decode(world_bytes, strings_bytes).unwrap();
             let bg_node = world_graph
                 .nodes
                 .values()

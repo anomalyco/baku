@@ -26,11 +26,11 @@ fn parity_track8a() {
 #[cfg(feature = "standalone-mbt")]
 mod cases {
     use super::super::*;
-    use ba_blend::pose::{CHILD_OF, Constraint, DAMPED_TRACK};
-    use ba_scene_graph::{Entity, MaterialGraph, Scene};
+    use ba_data_abi::blend::pose::{CHILD_OF, Constraint, DAMPED_TRACK};
+    use ba_data_abi::scene_graph::{Entity, MaterialGraph, Scene};
     use glam::Mat4;
     const TRIALS: usize = 1024;
-    const DATA: &[u8] = include_bytes!("../../crates/ba-blend/tests/geometry.blend");
+    const DATA: &[u8] = include_bytes!("../../blood/ba-blend/testdata/geometry.blend");
 
     fn snapshot(mesh: RenderMesh) -> Result<Scene> {
         let mut scene = Scene::default();
@@ -190,7 +190,7 @@ mod cases {
             .unwrap()
             .follow("node_group")
             .unwrap();
-        let procedural = ba_blend::material::NodeTree::from_value(group);
+        let procedural = ba_data_abi::blend::material::NodeTree::from_value(group);
         let move_node = procedural
             .nodes
             .iter()
@@ -211,7 +211,7 @@ mod cases {
             .unwrap()
             .follow("node_group")
             .unwrap();
-        let tree = ba_blend::material::NodeTree::from_value(group);
+        let tree = ba_data_abi::blend::material::NodeTree::from_value(group);
         let dist = tree
             .nodes
             .iter()
@@ -336,12 +336,12 @@ mod cases {
     #[test]
     fn pc44_constraint_and_instance_membership() -> Result<()> {
         let instances = Blend::parse(include_bytes!(
-            "../../crates/ba-blend/tests/instances.blend"
+            "../../blood/ba-blend/testdata/instances.blend"
         ))?;
         let mut members: Vec<_> = instances.objects().collect();
         let empty = members.iter().position(|o| o.name == "Instance").unwrap();
         let roots = std::collections::HashSet::from([members[empty].old]);
-        let particles = Blend::parse(include_bytes!("../../crates/ba-blend/tests/surfaces.blend"))?;
+        let particles = Blend::parse(include_bytes!("../../blood/ba-blend/testdata/surfaces.blend"))?;
         let emitter = particles.objects().find(|o| o.name == "Emitter").unwrap();
         let mut plane = particles.mesh(emitter.data)?;
         for i in 0..TRIALS {

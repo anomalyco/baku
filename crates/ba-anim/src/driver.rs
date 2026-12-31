@@ -9,7 +9,7 @@
 use crate::action::Values;
 pub use crate::driver_vm::{CompileError, CompiledExpr, EvalError, MAX_EXPRESSION_BYTES};
 use anyhow::{Context, bail};
-use ba_blend::{Endian, Value};
+use ba_data_abi::blend::{Endian, Value};
 use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
 
 const FCURVE_MUTED: i64 = 1 << 4;
@@ -84,7 +84,7 @@ struct Twist {
 struct Driver {
     path: String,
     index: i32,
-    remap: Option<ba_blend::rig::FCurve>,
+    remap: Option<ba_data_abi::blend::rig::FCurve>,
     modifiers: Option<DriverModifiers>,
     kind: DriverKind,
     vars: Vec<f64>,
@@ -271,7 +271,7 @@ impl Drivers {
             let modifiers = DriverModifiers::read(curve);
             let remap = if curve.int("totvert") > 0 {
                 let mut remap =
-                    ba_blend::rig::driver_curve(curve).context("invalid driver remapping curve")?;
+                    ba_data_abi::blend::rig::driver_curve(curve).context("invalid driver remapping curve")?;
                 // evaluate_fcurve_ex rounds an integer curve once, after
                 // its modifiers, and DriverModifiers owns Cycles evaluation.
                 if modifiers.is_some() {
@@ -656,7 +656,7 @@ impl DriverModifiers {
 
     pub(crate) fn evaluate_fcurve(
         &self,
-        curve: &ba_blend::rig::FCurve,
+        curve: &ba_data_abi::blend::rig::FCurve,
         frame: f32,
     ) -> anyhow::Result<f32> {
         if curve.cycles.is_some() {
@@ -671,7 +671,7 @@ impl DriverModifiers {
     fn evaluate_driver_curve(
         &self,
         evaltime: f32,
-        remap: Option<&ba_blend::rig::FCurve>,
+        remap: Option<&ba_data_abi::blend::rig::FCurve>,
     ) -> anyhow::Result<f32> {
         let mut cvalue = 0.0f32;
         if remap.is_none() {
@@ -912,7 +912,7 @@ impl DriverModifiers {
 }
 
 fn eval_cycles_time(
-    remap: Option<&ba_blend::rig::FCurve>,
+    remap: Option<&ba_data_abi::blend::rig::FCurve>,
     mut evaltime: f32,
     before_mode: i64,
     after_mode: i64,
@@ -1201,7 +1201,7 @@ impl Budget {
                 .unsupported
                 .extend(written(&path).map(|(property, _)| property));
         }
-        let data = ba_blend::rig::anim_data(adt).context("invalid animation data")?;
+        let data = ba_data_abi::blend::rig::anim_data(adt).context("invalid animation data")?;
         let strips = data.tracks.iter().flat_map(|track| &track.strips);
         let actions = [data.action, adt.ptr("tmpact")]
             .into_iter()
@@ -1217,7 +1217,7 @@ impl Budget {
             }
             properties.actions.push(file_key(source));
             if let Entry::Vacant(entry) = self.actions.entry(file_key(source)) {
-                let action = ba_blend::rig::action(source)
+                let action = ba_data_abi::blend::rig::action(source)
                     .context("unreadable action of a driver target")?;
                 let mut curves = ActionCurves::default();
                 for curve in action.all_fcurves() {
@@ -1850,7 +1850,7 @@ fn resolve_node_tree_value(
     let (socket_path, comp) = split_trailing_component(rel_path);
     let (node_name, is_output, selector) =
         crate::binding::parse_node_socket_default_path(socket_path).ok()??;
-    let mut tree = ba_blend::material::NodeTree::from_value(tree_val);
+    let mut tree = ba_data_abi::blend::material::NodeTree::from_value(tree_val);
     let sampled = sample_datablock_at(tree_val, frame, visited);
     for ((p, idx), &v) in &sampled {
         let _ = crate::binding::apply_node_tree(&mut tree, p, *idx, v);
@@ -1873,14 +1873,14 @@ fn resolve_node_tree_value(
     };
     let idx = comp.unwrap_or(0) as usize;
     match &sock.default {
-        ba_blend::material::SocketValue::Float(v) if comp.unwrap_or(0) == 0 => Some(f64::from(*v)),
-        ba_blend::material::SocketValue::Int(v) if comp.unwrap_or(0) == 0 => Some(f64::from(*v)),
-        ba_blend::material::SocketValue::Menu(v) if comp.unwrap_or(0) == 0 => Some(f64::from(*v)),
-        ba_blend::material::SocketValue::Bool(v) if comp.unwrap_or(0) == 0 => {
+        ba_data_abi::blend::material::SocketValue::Float(v) if comp.unwrap_or(0) == 0 => Some(f64::from(*v)),
+        ba_data_abi::blend::material::SocketValue::Int(v) if comp.unwrap_or(0) == 0 => Some(f64::from(*v)),
+        ba_data_abi::blend::material::SocketValue::Menu(v) if comp.unwrap_or(0) == 0 => Some(f64::from(*v)),
+        ba_data_abi::blend::material::SocketValue::Bool(v) if comp.unwrap_or(0) == 0 => {
             Some(if *v { 1.0 } else { 0.0 })
         }
-        ba_blend::material::SocketValue::Color(c) => c.get(idx).copied().map(f64::from),
-        ba_blend::material::SocketValue::Vector(v) if idx < 3 => v.get(idx).copied().map(f64::from),
+        ba_data_abi::blend::material::SocketValue::Color(c) => c.get(idx).copied().map(f64::from),
+        ba_data_abi::blend::material::SocketValue::Vector(v) if idx < 3 => v.get(idx).copied().map(f64::from),
         _ => None,
     }
 }
@@ -2357,7 +2357,7 @@ fn resolve_view_layer_prop(vl: Value<'_>, path: &str) -> Option<f64> {
     }
 }
 
-fn active_scene_of<'a>(file: &'a ba_blend::Blend<'a>) -> Option<Value<'a>> {
+fn active_scene_of<'a>(file: &'a ba_data_abi::blend::Blend<'a>) -> Option<Value<'a>> {
     file.ids("GLOB")
         .next()
         .and_then(|g| g.follow("curscene"))
@@ -2366,7 +2366,7 @@ fn active_scene_of<'a>(file: &'a ba_blend::Blend<'a>) -> Option<Value<'a>> {
 }
 
 fn active_view_layer_of<'a>(
-    file: &'a ba_blend::Blend<'a>,
+    file: &'a ba_data_abi::blend::Blend<'a>,
     scene: Value<'a>,
 ) -> Option<Value<'a>> {
     let layers = list_values(scene, "view_layers").ok()?;

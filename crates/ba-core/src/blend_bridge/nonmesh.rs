@@ -10,7 +10,7 @@ pub(in crate::blend_bridge) use collection_geometry::{
 #[path = "polygon_caps.rs"]
 pub(super) mod polygon_caps;
 
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     mesh::Mesh,
     scene::{Object, ObjectType},
@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 /// blocks have distinct global addresses. Use the first user's OB address
 /// so the ME entry is still available to users with modifiers.
 pub(in crate::blend_bridge) fn prepare(file: &Blend<'_>, objects: &mut [Object]) {
-    let render = file.evaluation() == ba_blend::scene::InstanceMode::Render;
+    let render = file.evaluation() == ba_data_abi::blend::scene::InstanceMode::Render;
     if render {
         collection_geometry::bind(file, objects);
         super::particle_geometry::bind(file, objects);
@@ -48,7 +48,7 @@ pub(in crate::blend_bridge) fn prepare(file: &Blend<'_>, objects: &mut [Object])
             && let Some((_, old)) = super::node_curve::evaluate(file, m.old, &mut nodes_budget)
             && !o.material_slots.iter().any(|slot| slot.material == old)
         {
-            o.material_slots.push(ba_blend::scene::MaterialSlot {
+            o.material_slots.push(ba_data_abi::blend::scene::MaterialSlot {
                 index: o.material_slots.len(),
                 material: old,
                 name: String::new(),
@@ -85,7 +85,7 @@ pub(in crate::blend_bridge) fn collect(
     objects: &[Object],
     out: &mut BTreeMap<u64, Mesh>,
 ) {
-    if file.evaluation() == ba_blend::scene::InstanceMode::Render {
+    if file.evaluation() == ba_data_abi::blend::scene::InstanceMode::Render {
         collection_geometry::collect(file, objects, out);
     }
     let mut visited = std::collections::HashSet::new();
@@ -106,10 +106,10 @@ pub(in crate::blend_bridge) fn collect(
                 out.insert(o.data, mesh);
                 continue;
             }
-            "Curve" if o.object_type == 4 => ba_blend::font::tessellate(file, o.data),
-            "Curve" => ba_blend::curves::tessellate(file, o.data),
-            "Curves" => ba_blend::strands::render_proxy(file, o.data),
-            "MetaBall" => ba_blend::metaballs::tessellate(file, o.data),
+            "Curve" if o.object_type == 4 => ba_data_abi::blend::font::tessellate(file, o.data),
+            "Curve" => ba_data_abi::blend::curves::tessellate(file, o.data),
+            "Curves" => ba_data_abi::blend::strands::render_proxy(file, o.data),
+            "MetaBall" => ba_data_abi::blend::metaballs::tessellate(file, o.data),
             _ => continue,
         };
         let Some(mut mesh) = mesh else { continue };

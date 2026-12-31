@@ -679,3 +679,30 @@ pub unsafe extern "C" fn ba_eng_install_cp_hook(cp_cb: u64, ctx: u64) {
         ba_core::engine_abi::cp_hook::install(hook);
     });
 }
+
+// ---------------------------------------------------------------------------
+// 20: Core-data hook installation (pure-Blood ba_data <-> ba-data-abi)
+// ---------------------------------------------------------------------------
+
+/// Install (or clear, when `data_cb == 0`) the pure-Blood `ba_data` callback.
+///
+/// # Safety
+/// Non-zero `data_cb` must be a valid, thread-safe C ABI function pointer matching
+/// `ba_data_abi::hook::DataHookFn` that remains live until uninstalled.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_eng_install_data_hook(data_cb: u64, ctx: u64) {
+    guard_unit(|| {
+        let hook = if data_cb == 0 {
+            None
+        } else {
+            // SAFETY: caller guarantees `data_cb` is a valid `DataHookFn`.
+            let cb: ba_data_abi::hook::DataHookFn = unsafe {
+                std::mem::transmute_copy::<usize, ba_data_abi::hook::DataHookFn>(
+                    &(data_cb as usize),
+                )
+            };
+            Some((cb, ctx))
+        };
+        ba_data_abi::hook::install(hook);
+    });
+}

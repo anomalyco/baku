@@ -6,7 +6,7 @@
 
 use crate::HandlerRegistry;
 use ba_core::dom::{Kind, NativeEngine};
-use ba_ext::native_v2::{NativeExtError, NativeExtInfo};
+use ba_data_abi::ext::native_v2::{NativeExtError, NativeExtInfo};
 use ba_ffi::ext::native_ext_registry;
 use ba_ffi::host::ext_state_idprop_key;
 use ba_core::engine_abi::{CommandError, ErrorCode};
@@ -120,7 +120,7 @@ pub fn write_engine_state_slot(
     let reg = native_ext_registry();
     match reg.validate_state(slot_id, bytes) {
         Ok(()) => {}
-        Err(ba_ext::native_v2::NativeExtError::NotFound { .. }) => {}
+        Err(ba_data_abi::ext::native_v2::NativeExtError::NotFound { .. }) => {}
         Err(err) => {
             return Err(CommandError::new(
                 ErrorCode::ValidationError,

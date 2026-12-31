@@ -1,5 +1,5 @@
 //! Camera and light lowering helpers with Blender's evaluated semantics.
-use ba_blend::scene::{Camera, Light, LightType};
+use ba_data_abi::blend::scene::{Camera, Light, LightType};
 use glam::Mat4;
 
 /// The focus object's distance is measured parallel to the optical axis.
@@ -54,7 +54,7 @@ pub(super) fn power(light: &Light, pose: Mat4) -> f32 {
 /// even when the saved Euler transform is already close to the target.
 /// Preserve Blender's project/normalize order (constraint.cc::vectomat).
 /// Returns `(owner_old, BACAM001_payload)`.
-fn track_to(file: &ba_blend::Blend<'_>) -> Option<(u64, Vec<u8>)> {
+fn track_to(file: &ba_data_abi::blend::Blend<'_>) -> Option<(u64, Vec<u8>)> {
     use glam::Vec3;
     let scene = file
         .ids("GLOB")
@@ -140,13 +140,13 @@ fn track_to(file: &ba_blend::Blend<'_>) -> Option<(u64, Vec<u8>)> {
 /// The active render camera whose static Track To is staged as `BACAM001`.
 /// `constraints::solve` leaves its authored scene transform untouched so the
 /// native worker keeps applying the staged evaluated pose.
-pub(super) fn tracked_camera(file: &ba_blend::Blend<'_>) -> Option<u64> {
+pub(super) fn tracked_camera(file: &ba_data_abi::blend::Blend<'_>) -> Option<u64> {
     track_to(file).map(|(old, _)| old)
 }
 
-pub(super) fn stage_camera(file: &ba_blend::Blend<'_>, scene: &mut ba_scene_graph::Scene) {
+pub(super) fn stage_camera(file: &ba_data_abi::blend::Blend<'_>, scene: &mut ba_data_abi::scene_graph::Scene) {
     if let Some((_, bytes)) = track_to(file) {
-        let hash = ba_scene_graph::wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
+        let hash = ba_data_abi::scene_graph::wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
         scene.assets.0.insert(hash[..16].try_into().unwrap(), bytes);
     }
 }
@@ -154,7 +154,7 @@ pub(super) fn stage_camera(file: &ba_blend::Blend<'_>, scene: &mut ba_scene_grap
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_blend::{Blend, Compression, writer};
+    use ba_data_abi::blend::{Blend, Compression, writer};
     use glam::Vec3;
 
     #[test]

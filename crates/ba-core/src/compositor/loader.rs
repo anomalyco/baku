@@ -1,5 +1,5 @@
 //! Reads Blender 5.3 compositor node trees (`compositor_effects`,
-//! `compositing_node_group`, and legacy `nodetree`) from `ba_blend::Blend`,
+//! `compositing_node_group`, and legacy `nodetree`) from `ba_data_abi::blend::Blend`,
 //! including nested `CompositorNodeGroup` subtrees and both 5.3 socket-based
 //! and legacy DNA `storage` parameters.
 
@@ -11,7 +11,7 @@ use super::{
     CompNode, CompositorGraph, FileOutputFormat, FileOutputItemSpec, FileOutputSpec, ImageNodeSpec,
     InputSocket, LinkSource, NodeData, NodeTreeIr, OutputSocket,
 };
-use ba_blend::{Blend, Value};
+use ba_data_abi::blend::{Blend, Value};
 use glam::Vec2;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

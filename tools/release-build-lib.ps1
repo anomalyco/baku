@@ -28,7 +28,7 @@ $name = "baku-lib-$Version-windows-x64"
 $temp = Join-Path ([IO.Path]::GetTempPath()) "baku-lib-$([guid]::NewGuid())"
 $stage = if ($StageOnly -or $Pack) { Join-Path $Out "stage\$name" } else { Join-Path $temp $name }
 $bindings = 'baku.blood', 'package.blood', 'smoke.blood'
-$files = @('bin\ba_ffi.dll', 'lib\ba_ffi.dll.lib', 'lib\pkgconfig\baku.pc', 'include\baku.h', 'LICENSE')
+$files = @('bin\ba_ffi.dll', 'bin\ba_data.dll', 'lib\ba_ffi.dll.lib', 'lib\pkgconfig\baku.pc', 'include\baku.h', 'LICENSE')
 $files += $bindings | ForEach-Object { "bindings\blood\$_" }
 # As tools/release-build.ps1: the CPython C API is exported undecorated, boost::python mangled.
 $PyExportPattern = '(?i)^(Py_|_Py[A-Z_]|PyObject|PyInit_|PyType_|PyLong_|PyErr_|PyGIL|BPY_)|@python@|boost.*python'
@@ -185,6 +185,28 @@ try {
             New-Item -ItemType Directory -Force -Path "$stage\$dir" | Out-Null
         }
         Copy-Item "$target\release\ba_ffi.dll" "$stage\bin\"
+        $bloodBin = if ($env:BLOOD) { $env:BLOOD } else { $env:BA_BLOOD_BIN }
+        if ([string]::IsNullOrWhiteSpace($bloodBin)) {
+            $localDefault = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs\Blood\bin\blood.exe' } else { '' }
+            if ($localDefault -and (Test-Path -LiteralPath $localDefault -PathType Leaf)) {
+                $bloodBin = $localDefault
+            } else {
+                $cmd = Get-Command 'blood.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($cmd) { $bloodBin = $cmd.Source }
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($bloodBin)) {
+            $bloodInstall = Join-Path $temp 'blood-toolchain'
+            $bloodBin = (& (Join-Path $PSScriptRoot 'ci-install-blood.ps1') $bloodInstall | Out-String).Trim()
+            if ($LASTEXITCODE -or [string]::IsNullOrWhiteSpace($bloodBin)) { throw 'ci-install-blood.ps1 failed' }
+        }
+        if ((Test-Path -LiteralPath (Join-Path $root 'package.lock') -PathType Leaf) -and $env:BLOOD_OFFLINE -ne '1' -and $env:BLOOD_OFFLINE -ne 'true') {
+            & $bloodBin --no-color pkg fetch
+            if ($LASTEXITCODE) { throw 'blood pkg fetch failed' }
+        }
+        $dataDb = Join-Path $temp 'blood-data-db'
+        & $bloodBin --db $dataDb --no-color build blood/ba-data --release --emit cdylib --rt-prefix badata -o "$stage\bin\ba_data.dll"
+        if ($LASTEXITCODE) { throw 'blood build blood/ba-data failed' }
         Copy-Item "$target\release\ba_ffi.dll.lib" "$stage\lib\"
         Copy-Item 'crates\ba-ffi\include\baku.h' "$stage\include\"
         foreach ($file in $bindings) { Copy-Item "bindings\blood\$file" "$stage\bindings\blood\" }

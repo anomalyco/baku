@@ -25,7 +25,7 @@ fn parity_track5a() {
 #[cfg(feature = "standalone-mbt")]
 mod pc14 {
     use crate::blend_bridge::{lower, matrix};
-    use ba_blend::Blend;
+    use ba_data_abi::blend::Blend;
     use glam::{Mat4, Vec3};
 
     /// P-PC-14. A straight circular profile along Z and a tetrahedron in
@@ -34,7 +34,7 @@ mod pc14 {
     #[test]
     fn tube_and_collection_world_bounds() -> anyhow::Result<()> {
         let mut file = Blend::parse(include_bytes!(
-            "../../crates/ba-blend/tests/instances.blend"
+            "../../blood/ba-blend/testdata/instances.blend"
         ))?;
         let lookup = |name: &str| file.objects().find(|o| o.name == name).unwrap();
         let tube = lookup("Tube");
@@ -109,7 +109,7 @@ mod pc16 {
     use crate::{SceneStore, blend_bridge::load_blend_to_store, scene};
     use anyhow::{Context, Result, ensure};
     use ba_anim::rig::Rig;
-    use ba_scene_graph::Scene;
+    use ba_data_abi::scene_graph::Scene;
     use glam::{Mat4, Vec3};
     use std::fs;
 
@@ -129,7 +129,7 @@ mod pc16 {
         }
     }
 
-    fn patch(file: &mut ba_blend::Blend<'_>, old: u64, key: &str, bytes: &[u8]) -> Result<()> {
+    fn patch(file: &mut ba_data_abi::blend::Blend<'_>, old: u64, key: &str, bytes: &[u8]) -> Result<()> {
         let field = file
             .get(old)
             .context("block")?
@@ -153,7 +153,7 @@ mod pc16 {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("pc16.blend");
 
-        let mut b = ba_blend::Blend::parse(FIXTURE)?;
+        let mut b = ba_data_abi::blend::Blend::parse(FIXTURE)?;
         let sc = b.ids("SC").next().context("scene")?.old();
         let lift = b
             .ids("KE")
@@ -206,7 +206,7 @@ mod pc16 {
             let shape = curval.clamp(0., 1.);
 
             // Direct Rig evaluation: shape coefficients and B-Bone rest rings.
-            let file = ba_blend::Blend::parse(b.as_bytes())?;
+            let file = ba_data_abi::blend::Blend::parse(b.as_bytes())?;
             let rig = Rig::read(&file, "Rig", &["Skin"])?;
             let n = segments as usize;
             ensure!(
@@ -437,7 +437,7 @@ mod pc15 {
 
 #[cfg(feature = "standalone-mbt")]
 mod pc17 {
-    use ba_scene_graph::{Entity, MaterialGraph, Mesh, Scene};
+    use ba_data_abi::scene_graph::{Entity, MaterialGraph, Mesh, Scene};
     use glam::Vec3;
 
     /// P-PC-17. Independently decode the GLB and consume each expected

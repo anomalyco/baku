@@ -7,13 +7,13 @@
 
 use super::bake_maps::{Staging, destination};
 use super::{Host, NativeContext, invalid, scene, state};
-use ba_blend::mesh::Mesh as BlendMesh;
+use ba_data_abi::blend::mesh::Mesh as BlendMesh;
 use ba_core::dom::NativeEngine;
 use ba_core::dom::eval::EvaluatedMesh;
 use ba_core::dom::media::ImagePixels;
 use ba_core::engine_abi::{CommandError, ErrorCode};
-use ba_scene_graph::shader::{Link, MaterialGraph, Node, Value as ShaderValue};
-use ba_scene_graph::{Affine, Id, NULL, Scene, Snapshot, wire};
+use ba_data_abi::scene_graph::shader::{Link, MaterialGraph, Node, Value as ShaderValue};
+use ba_data_abi::scene_graph::{Affine, Id, NULL, Scene, Snapshot, wire};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -718,12 +718,12 @@ fn project(scene: &mut Scene, target: Id) {
             candidate += 1;
         }
         let id = candidate.to_le_bytes();
-        let mut entity = ba_scene_graph::Entity::new(id);
+        let mut entity = ba_data_abi::scene_graph::Entity::new(id);
         entity.transform[11] = 10.;
         scene.entities.insert(id, entity);
         scene.cameras.insert(
             id,
-            ba_scene_graph::Camera {
+            ba_data_abi::scene_graph::Camera {
                 entity: id,
                 projection: 1,
                 fit: 0,
@@ -1393,7 +1393,7 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
                         }
                     }
                 }
-                let mut transform: Affine = ba_scene_graph::IDENTITY;
+                let mut transform: Affine = ba_data_abi::scene_graph::IDENTITY;
                 if let Ok(mat_val) = engine.get_json(cage_handle, "matrix_world")
                     && let Some(rows) = mat_val.as_array()
                     && rows.len() >= 3
@@ -1433,13 +1433,13 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
                     blake3::hash(&[&b"bake cage geom"[..], cage_name.as_bytes()].concat());
                 let mut cage_geo: Id = [0; 16];
                 cage_geo.copy_from_slice(&cage_geo_hash.as_bytes()[..16]);
-                let mut sg_mesh = ba_scene_graph::Mesh {
+                let mut sg_mesh = ba_data_abi::scene_graph::Mesh {
                     positions: cage_mesh.positions.clone(),
                     indices,
                     ..Default::default()
                 };
                 sg_mesh.slots.push(fallback_slot);
-                let mut sg_ent = ba_scene_graph::Entity::new(cage_id);
+                let mut sg_ent = ba_data_abi::scene_graph::Entity::new(cage_id);
                 sg_ent.geometry = cage_geo;
                 sg_ent.visibility = 0;
                 sg_ent.transform = transform;
@@ -2883,7 +2883,7 @@ mod tests {
             cube.positions[0].map(|value| value / 16.)
         );
         assert_eq!(mesh.uv, cube.uvs);
-        assert_eq!(unit_scale(&ba_scene_graph::IDENTITY), 1.);
+        assert_eq!(unit_scale(&ba_data_abi::scene_graph::IDENTITY), 1.);
 
         // A second miniature object on the same mesh: neither can have the units changed.
         let cube = scene::object(&engine, "Cube").unwrap();
@@ -2907,7 +2907,7 @@ mod tests {
 
     #[test]
     fn meshes_that_shaders_or_assets_find_by_position_keep_their_units() {
-        use ba_scene_graph::{Entity, MaterialGraph, Mesh, shader::Node};
+        use ba_data_abi::scene_graph::{Entity, MaterialGraph, Mesh, shader::Node};
         let first_x = |node: Option<&'static str>, asset: Option<&[u8]>| -> f32 {
             let (entity, geometry, material) = ([1; 16], [2; 16], [3; 16]);
             let mut scene = Scene::default();

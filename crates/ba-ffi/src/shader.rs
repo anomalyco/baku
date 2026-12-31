@@ -1,7 +1,7 @@
 //! Direct editing of the material stored in the scene. Node zero is the
 //! implicit output. Unconnected work-in-progress branches stay editable.
 use super::*;
-use ba_scene_graph::{
+use ba_data_abi::scene_graph::{
     MaterialGraph,
     shader::{Link, LinkKind, Node, Value},
 };
@@ -500,7 +500,7 @@ pub unsafe extern "C" fn ba_shader_set_ramp(
             d.textures.curves.insert((mat as usize, id), data);
             return Ok(());
         }
-        let hash = ba_scene_graph::wire::slab_hash(13, 8, 16, 257, &data);
+        let hash = ba_data_abi::scene_graph::wire::slab_hash(13, 8, 16, 257, &data);
         set(graph(d, mat)?, id, "color_ramp", Value::Array(hash))?;
         d.textures.arrays.insert(hash, data);
         Ok(())
@@ -561,7 +561,7 @@ pub(super) fn publish(
     g: &MaterialGraph,
     mat: usize,
     textures: &scene::Textures,
-    assets: &mut ba_scene_graph::AssetIndex,
+    assets: &mut ba_data_abi::scene_graph::AssetIndex,
 ) -> anyhow::Result<MaterialGraph> {
     let mut graph = reachable(g);
     let curves: Vec<_> = graph

@@ -6,8 +6,8 @@
 //! single linear combination of fixed-size delta streams.
 
 use anyhow::{Result, ensure};
-use ba_blend::mesh::Mesh;
-use ba_blend::shape::{KeyBlock, ShapeKeys};
+use ba_data_abi::blend::mesh::Mesh;
+use ba_data_abi::blend::shape::{KeyBlock, ShapeKeys};
 use glam::Vec3;
 
 const INTERP_LINEAR: i32 = 0;
@@ -19,8 +19,8 @@ const INTERP_CATMULL_ROM: i32 = 3;
 ///
 /// Delegates to the SDNA snapshot in ba-blend; Key.ctime stays in raw scene
 /// frames (absolute evaluation divides by 100 to match KeyBlock.pos).
-pub fn shape_keys(mesh: ba_blend::Value<'_>) -> ba_blend::Result<Option<ShapeKeys>> {
-    ba_blend::shape::shape_keys(mesh)
+pub fn shape_keys(mesh: ba_data_abi::blend::Value<'_>) -> ba_data_abi::blend::Result<Option<ShapeKeys>> {
+    ba_data_abi::blend::shape::shape_keys(mesh)
 }
 
 /// Prepared shape-key streams in mesh vertex order. There is one delta stream

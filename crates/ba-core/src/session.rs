@@ -4,7 +4,7 @@ use crate::{
     ActorRole, SceneStore, Subscription,
     cycles_live::{LiveConfig, LiveRenderer},
 };
-use ba_scene_graph::{self as graph, Affine, Entity, H, Id, Snapshot, lease::Epoch};
+use ba_data_abi::scene_graph::{self as graph, Affine, Entity, H, Id, Snapshot, lease::Epoch};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -107,7 +107,7 @@ impl From<graph::ConflictError> for ConflictError {
             cause: match e.cause {
                 StaleBase => Cause::StaleBase,
                 DeletedIdReuse => Cause::DeletedIdReuse,
-                Invalid(msg) => Cause::Invalid(msg.into()),
+                Invalid(msg) => Cause::Invalid(msg),
                 RevisionExhausted => Cause::RevisionExhausted,
             },
         }

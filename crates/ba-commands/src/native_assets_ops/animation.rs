@@ -9,8 +9,8 @@ use super::{
     gltf_rig::{ExportedMorph, RigExports},
     scene::resource_name,
 };
-use ba_blend::Value;
-use ba_blend::rig::{Action, NlaStrip, FCurve};
+use ba_data_abi::blend::Value;
+use ba_data_abi::blend::rig::{Action, NlaStrip, FCurve};
 use ba_core::dom::{Handle, Kind, NativeEngine};
 use ba_core::engine_abi::CommandError;
 use glam::{DMat4, DQuat, DVec3};
@@ -28,7 +28,7 @@ pub(super) fn transforms(engine: &NativeEngine) -> Result<HashMap<String, Affine
     let snapshot = engine.snapshot();
     let mut out = HashMap::new();
     for entity in ba_core::scene::entities(&snapshot) {
-        if entity.name == ba_scene_graph::NULL {
+        if entity.name == ba_data_abi::scene_graph::NULL {
             continue;
         }
         if let Some(name) = resource_name(snapshot.bytes(entity.name)) {
@@ -370,7 +370,7 @@ fn parse_all_actions(engine: &NativeEngine) -> Result<Vec<ActionEntry>, CommandE
     let mut out = Vec::new();
     for handle in engine.items(Kind::Action) {
         let value = engine.value(handle).map_err(dom)?;
-        let Some(action) = ba_blend::rig::action(value) else {
+        let Some(action) = ba_data_abi::blend::rig::action(value) else {
             continue;
         };
         out.push(ActionEntry {
@@ -581,7 +581,7 @@ fn eval_fcurve(curve: &FCurve, frame: f32) -> f32 {
     }
 }
 
-fn eval_bezier(a: &ba_blend::rig::Keyframe, b: &ba_blend::rig::Keyframe, frame: f32) -> f32 {
+fn eval_bezier(a: &ba_data_abi::blend::rig::Keyframe, b: &ba_data_abi::blend::rig::Keyframe, frame: f32) -> f32 {
     let x0 = a.frame;
     let x3 = b.frame;
     let len = x3 - x0;
@@ -1579,7 +1579,7 @@ fn emit_nla(
         let Some(adt_value) = value.follow("adt").filter(|adt| adt.ty() == "AnimData") else {
             return Ok(());
         };
-        let Some(adt) = ba_blend::rig::anim_data(value) else {
+        let Some(adt) = ba_data_abi::blend::rig::anim_data(value) else {
             return Ok(());
         };
         let track_values: Vec<Value> = if adt_value.field("track_array").is_some() {
@@ -2422,7 +2422,7 @@ pub fn sample_morph_weights_at(
         && let Ok(Some(key_h)) = engine.ptr(mesh_data, "key")
         && let Ok(Some((action, _))) = engine.bound_action(key_h)
         && let Ok(act_rec) = engine.value(action)
-        && let Some(parsed) = ba_blend::rig::action(act_rec)
+        && let Some(parsed) = ba_data_abi::blend::rig::action(act_rec)
     {
         for fcu in parsed
             .layers

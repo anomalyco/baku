@@ -1,0 +1,1181 @@
+namespace ba_frames
+
+// Pure-Blood PNG validation, decoding, statistics and encoding.
+
+pub struct PngImage {
+    pub width: u32
+    pub height: u32
+    pub channels: u8
+    pub bits: u8
+    pub alpha: bool
+    pub pixels: Vec<u8>
+}
+
+// ---------------------------------- byte helpers ----------------------------------
+
+priv fn png_read_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1u64].to_u32() << 16u32)
+        | (data[off + 2u64].to_u32() << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+priv fn png_read_u16_be(data: [u8], off: u64) -> u16 {
+    (data[off].to_u16() << 8u16) | data[off + 1u64].to_u16()
+}
+
+priv fn png_read_u16_le(data: [u8], off: u64) -> u16 {
+    data[off].to_u16() | (data[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn png_u16_to_u8(v: u16) -> u8 {
+    (((v.to_u32() + 128u32) / 257u32) & 255u32).to_u8()
+}
+
+priv fn png_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push_byte((v & 255u16).to_u8())
+    out.push_byte((v >> 8u16).to_u8())
+}
+
+priv fn png_has_signature(data: [u8]) -> bool {
+    if data.len() < 8u64 {
+        return false
+    }
+    data[0u64] == 0x89u8 && data[1u64] == 80u8 && data[2u64] == 78u8 && data[3u64] == 71u8
+        && data[4u64] == 13u8 && data[5u64] == 10u8 && data[6u64] == 26u8 && data[7u64] == 10u8
+}
+
+priv fn png_kind_eq(kind: [u8], a: u8, b: u8, c: u8, d: u8) -> bool {
+    kind.len() == 4u64 && kind[0u64] == a && kind[1u64] == b && kind[2u64] == c && kind[3u64] == d
+}
+
+priv fn png_is_color_chunk(kind: [u8]) -> bool {
+    png_kind_eq(kind, 103u8, 65u8, 77u8, 65u8)
+        || png_kind_eq(kind, 99u8, 72u8, 82u8, 77u8)
+        || png_kind_eq(kind, 105u8, 67u8, 67u8, 80u8)
+        || png_kind_eq(kind, 115u8, 82u8, 71u8, 66u8)
+        || png_kind_eq(kind, 99u8, 73u8, 67u8, 80u8)
+        || png_kind_eq(kind, 115u8, 66u8, 73u8, 84u8)
+}
+
+priv fn png_chunk_crc(kind: [u8], body: [u8]) -> u32 {
+    let buf = Vec.with_capacity<u8>(kind.len() + body.len())
+    buf.push_bytes(kind)
+    buf.push_bytes(body)
+    std.hash.crc32(buf.view_of())
+}
+
+priv fn png_push_chunk(mut out: Vec<u8>, kind: [u8], body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(kind)
+    out.push_bytes(body)
+    out.push_u32_be(png_chunk_crc(kind, body))
+}
+
+priv fn png_checked_mul(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 {
+        return .Some(0u64)
+    }
+    if a > std.u64.MAX / b {
+        return .None
+    }
+    .Some(a * b)
+}
+
+priv fn png_checked_add(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b {
+        return .None
+    }
+    .Some(a + b)
+}
+
+// ---------------------------------- PNG raster geometry ----------------------------------
+
+priv fn png_channels_of(color: u8) -> Result<u64, str> {
+    if color == 0u8 {
+        return .Ok(1u64)
+    }
+    if color == 2u8 {
+        return .Ok(3u64)
+    }
+    if color == 4u8 {
+        return .Ok(2u64)
+    }
+    if color == 6u8 {
+        return .Ok(4u64)
+    }
+    .Err("unsupported PNG color")
+}
+
+priv fn png_pass_len(w: u64, h: u64, stride: u64, x: u64, y: u64, dx: u64, dy: u64)
+    -> Result<u64, str>
+{
+    if w <= x {
+        return .Ok(0u64)
+    }
+    let pw = ((w - x) + (dx - 1u64)) / dx
+    if pw == 0u64 {
+        return .Ok(0u64)
+    }
+    let ph: u64 = if h > y {
+        ((h - y) + (dy - 1u64)) / dy
+    } else {
+        0u64
+    }
+    let row = match png_checked_mul(pw, stride) {
+        .Some(v) => v
+        .None => { return .Err("oversized PNG raster") }
+    }
+    let scan = match png_checked_add(1u64, row) {
+        .Some(v) => v
+        .None => { return .Err("oversized PNG raster") }
+    }
+    match png_checked_mul(scan, ph) {
+        .Some(v) => .Ok(v)
+        .None => .Err("oversized PNG raster")
+    }
+}
+
+priv fn png_expected_len(w: u32, h: u32, depth: u8, color: u8, interlace: u8)
+    -> Result<u64, str>
+{
+    let channels = png_channels_of(color)?
+    let bps: u64 = if depth == 16u8 { 2u64 } else { 1u64 }
+    let stride = channels * bps
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    if interlace == 0u8 {
+        return png_pass_len(w64, h64, stride, 0u64, 0u64, 1u64, 1u64)
+    }
+    let total: u64 = 0u64
+    let part = png_pass_len(w64, h64, stride, 0u64, 0u64, 8u64, 8u64)?
+    total = match png_checked_add(total, part) {
+        .Some(v) => v
+        .None => { return .Err("oversized PNG raster") }
+    }
+    let part = png_pass_len(w64, h64, stride, 4u64, 0u64, 8u64, 8u64)?
+    total = match png_checked_add(total, part) {
+        .Some(v) => v
+        .None => { return .Err("oversized PNG raster") }
+    }
+    let part = png_pass_len(w64, h64, stride, 0u64, 4u64, 4u64, 8u64)?
+    total = match png_checked_add(total, part) {
+        .Some(v) => v
+        .None => { return .Err("oversized PNG raster") }
+    }
+    let part = png_pass_len(w64, h64, stride, 2u64, 0u64, 4u64, 4u64)?
+    total = match png_checked_add(total, part) {
+        .Some(v) => v
+        .None => { return .Err("oversized PNG raster") }
+    }
+    let part = png_pass_len(w64, h64, stride, 0u64, 2u64, 2u64, 4u64)?
+    total = match png_checked_add(total, part) {
+        .Some(v) => v
+        .None => { return .Err("oversized PNG raster") }
+    }
+    let part = png_pass_len(w64, h64, stride, 1u64, 0u64, 2u64, 2u64)?
+    total = match png_checked_add(total, part) {
+        .Some(v) => v
+        .None => { return .Err("oversized PNG raster") }
+    }
+    let part = png_pass_len(w64, h64, stride, 0u64, 1u64, 1u64, 2u64)?
+    match png_checked_add(total, part) {
+        .Some(v) => .Ok(v)
+        .None => .Err("oversized PNG raster")
+    }
+}
+
+// ---------------------------------- PNG raster inflate ----------------------------------
+
+priv fn png_inflate_idat(idat: [u8], expected: u64) -> Result<Vec<u8>, str> {
+    let opts = std.compress.deflate.Options.default()
+    opts.max_out = expected
+    opts.max_blocks = std.u64.MAX
+    opts.size_hint = 0u64
+    let raw = Vec.new<u8>()
+    let inflated = try {
+        std.compress.deflate.inflate_zlib_consumed_into(idat, opts, mut raw)?
+    } catch {
+        std.compress.deflate.Error.OutputTooLarge => { return .Err("oversized PNG image data") }
+        std.compress.deflate.Error.Truncated => { return .Err("incomplete PNG zlib stream") }
+        _ => { return .Err("bad PNG zlib stream") }
+    }
+    if inflated.consumed < idat.len() {
+        return .Err("trailing PNG image data")
+    }
+    if inflated.written > expected {
+        return .Err("oversized PNG image data")
+    }
+    if inflated.written != expected {
+        return .Err("wrong PNG scanline count")
+    }
+    .Ok(raw)
+}
+
+// ---------------------------------- PNG unfiltering ----------------------------------
+
+priv fn png_paeth(a: u32, b: u32, c: u32) -> u32 {
+    let p = a.to_i64() + b.to_i64() - c.to_i64()
+    let pa = png_abs64(p - a.to_i64())
+    let pb = png_abs64(p - b.to_i64())
+    let pc = png_abs64(p - c.to_i64())
+    if pa <= pb && pa <= pc {
+        return a
+    }
+    if pb <= pc {
+        return b
+    }
+    c
+}
+
+priv fn png_abs64(v: i64) -> i64 {
+    if v < 0i64 { -v } else { v }
+}
+
+priv fn png_unfilter_fast(raw: [u8], width: u32, height: u32, channels: u64)
+    -> Option<Vec<u8>>
+{
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let stride = match png_checked_mul(w, channels) {
+        .Some(v) => v
+        .None => { return .None }
+    }
+    let row_stride = match png_checked_add(1u64, stride) {
+        .Some(v) => v
+        .None => { return .None }
+    }
+    let total = match png_checked_mul(h, row_stride) {
+        .Some(v) => v
+        .None => { return .None }
+    }
+    if raw.len() != total {
+        return .None
+    }
+    let out = Vec.with_capacity<u8>(match png_checked_mul(h, stride) {
+        .Some(v) => v
+        .None => { return .None }
+    })
+    let y: u64 = 0u64
+    while y < h {
+        let base = y * row_stride
+        let raw_filter = raw[base]
+        let kind: u8 = if y == 0u64 && raw_filter == 2u8 {
+            0u8
+        } else if y == 0u64 && raw_filter == 4u8 {
+            1u8
+        } else {
+            raw_filter
+        }
+        if kind > 4u8 {
+            return .None
+        }
+        let row_out = out.len()
+        let prev_base: u64 = if y > 0u64 { row_out - stride } else { 0u64 }
+        let x: u64 = 0u64
+        while x < stride {
+            let rb = raw[base + 1u64 + x].to_u32()
+            let left: u32 = if x >= channels {
+                out[row_out + x - channels].to_u32()
+            } else {
+                0u32
+            }
+            let up: u32 = if y > 0u64 {
+                out[prev_base + x].to_u32()
+            } else {
+                0u32
+            }
+            let diag: u32 = if y > 0u64 && x >= channels {
+                out[prev_base + x - channels].to_u32()
+            } else {
+                0u32
+            }
+            let pred: u32 = if kind == 0u8 {
+                0u32
+            } else if kind == 1u8 {
+                left
+            } else if kind == 2u8 {
+                up
+            } else if kind == 3u8 {
+                (left + up) / 2u32
+            } else {
+                png_paeth(left, up, diag)
+            }
+            let val = (rb + pred) & 255u32
+            out.push(val.to_u8())
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    .Some(out)
+}
+
+priv fn png_unfilter_pass(raw: [u8], mut pos: u64, mut full: Vec<u8>, w: u64, h: u64,
+    x0: u64, y0: u64, dx: u64, dy: u64, pixel_bytes: u64) -> Result<(), str>
+{
+    if w <= x0 {
+        return .Ok(())
+    }
+    let pw = ((w - x0) + (dx - 1u64)) / dx
+    if pw == 0u64 || h <= y0 {
+        return .Ok(())
+    }
+    let ph = ((h - y0) + (dy - 1u64)) / dy
+    let row_len = match png_checked_mul(pw, pixel_bytes) {
+        .Some(v) => v
+        .None => { return .Err("failed to decode PNG: raster overflow") }
+    }
+    let prev = Vec.filled<u8>(row_len, 0u8)
+    let cur = Vec.filled<u8>(row_len, 0u8)
+    let direct = dx == 1u64 && dy == 1u64 && x0 == 0u64 && y0 == 0u64
+    let r: u64 = 0u64
+    while r < ph {
+        if pos >= raw.len() {
+            return .Err("wrong PNG scanline count")
+        }
+        let filter = raw[pos]
+        pos = pos + 1u64
+        if filter > 4u8 {
+            return .Err("failed to decode PNG: invalid row filter")
+        }
+        if pos > raw.len() || row_len > raw.len() - pos {
+            return .Err("wrong PNG scanline count")
+        }
+        let i: u64 = 0u64
+        while i < row_len {
+            let rb = raw[pos + i].to_u32()
+            let left: u32 = if i >= pixel_bytes {
+                cur[i - pixel_bytes].to_u32()
+            } else {
+                0u32
+            }
+            let up: u32 = prev[i].to_u32()
+            let diag: u32 = if i >= pixel_bytes {
+                prev[i - pixel_bytes].to_u32()
+            } else {
+                0u32
+            }
+            let pred: u32 = if filter == 0u8 {
+                0u32
+            } else if filter == 1u8 {
+                left
+            } else if filter == 2u8 {
+                up
+            } else if filter == 3u8 {
+                (left + up) / 2u32
+            } else {
+                png_paeth(left, up, diag)
+            }
+            cur[i] = ((rb + pred) & 255u32).to_u8()
+            i = i + 1u64
+        }
+        pos = pos + row_len
+        if direct {
+            let dst = r * row_len
+            let k: u64 = 0u64
+            while k < row_len {
+                full[dst + k] = cur[k]
+                k = k + 1u64
+            }
+        } else {
+            let col: u64 = 0u64
+            while col < pw {
+                let x = x0 + col * dx
+                let y = y0 + r * dy
+                let src = col * pixel_bytes
+                let dst = (y * w + x) * pixel_bytes
+                let k: u64 = 0u64
+                while k < pixel_bytes {
+                    full[dst + k] = cur[src + k]
+                    k = k + 1u64
+                }
+                col = col + 1u64
+            }
+        }
+        let tmp = prev
+        prev = cur
+        cur = tmp
+        r = r + 1u64
+    }
+    .Ok(())
+}
+
+priv fn png_unfilter_all(raw: [u8], width: u32, height: u32, depth: u8, color: u8,
+    interlace: u8) -> Result<Vec<u8>, str>
+{
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let channels = png_channels_of(color)?
+    let bps: u64 = if depth == 16u8 { 2u64 } else { 1u64 }
+    let pixel_bytes = channels * bps
+    let pixels = match png_checked_mul(w, h) {
+        .Some(v) => v
+        .None => { return .Err("oversized PNG raster") }
+    }
+    let total = match png_checked_mul(pixels, pixel_bytes) {
+        .Some(v) => v
+        .None => { return .Err("oversized PNG raster") }
+    }
+    let full = Vec.filled<u8>(total, 0u8)
+    let pos: u64 = 0u64
+    if interlace == 0u8 {
+        png_unfilter_pass(raw, mut pos, mut full, w, h, 0u64, 0u64, 1u64, 1u64, pixel_bytes)?
+    } else {
+        png_unfilter_pass(raw, mut pos, mut full, w, h, 0u64, 0u64, 8u64, 8u64, pixel_bytes)?
+        png_unfilter_pass(raw, mut pos, mut full, w, h, 4u64, 0u64, 8u64, 8u64, pixel_bytes)?
+        png_unfilter_pass(raw, mut pos, mut full, w, h, 0u64, 4u64, 4u64, 8u64, pixel_bytes)?
+        png_unfilter_pass(raw, mut pos, mut full, w, h, 2u64, 0u64, 4u64, 4u64, pixel_bytes)?
+        png_unfilter_pass(raw, mut pos, mut full, w, h, 0u64, 2u64, 2u64, 4u64, pixel_bytes)?
+        png_unfilter_pass(raw, mut pos, mut full, w, h, 1u64, 0u64, 2u64, 2u64, pixel_bytes)?
+        png_unfilter_pass(raw, mut pos, mut full, w, h, 0u64, 1u64, 1u64, 2u64, pixel_bytes)?
+    }
+    if pos != raw.len() {
+        return .Err("wrong PNG scanline count")
+    }
+    .Ok(full)
+}
+
+// ---------------------------------- check_png ----------------------------------
+
+pub fn png_check_png(data: [u8], size: [u32; 2], decode: bool, mut color: Vec<u8>)
+    -> Result<Option<PngImage>, str>
+{
+    if !png_has_signature(data) {
+        return .Err("empty or invalid PNG")
+    }
+    let end = data.len()
+    let pos: u64 = 8u64
+    let ihdr_seen = false
+    let ihdr_first = false
+    let depth: u8 = 0u8
+    let header_color: u8 = 0u8
+    let comp: u8 = 0u8
+    let filt: u8 = 0u8
+    let interlace: u8 = 0u8
+    let expected: u64 = 0u64
+    let retain = false
+    let idat_total: u64 = 0u64
+    let has_trns = false
+    let after_data = false
+    let idat = Vec.new<u8>()
+    while pos < end {
+        if end - pos < 12u64 {
+            return .Err("truncated PNG: missing IEND")
+        }
+        let n = png_read_u32_be(data, pos).to_u64()
+        if n > (end - pos) - 12u64 {
+            return .Err("truncated PNG chunk")
+        }
+        let chunk_len = 12u64 + n
+        let chunk_end = pos + chunk_len
+        let stored = png_read_u32_be(data, pos + 8u64 + n)
+        let computed = std.hash.crc32(data[pos + 4u64..pos + 8u64 + n])
+        if computed != stored {
+            return .Err("PNG CRC mismatch")
+        }
+        let kind = data[pos + 4u64..pos + 8u64]
+        let is_idat = png_kind_eq(kind, 73u8, 68u8, 65u8, 84u8)
+        let is_iend = png_kind_eq(kind, 73u8, 69u8, 78u8, 68u8)
+        if ihdr_seen && idat_total != 0u64 && !is_idat && !is_iend {
+            after_data = true
+        }
+        if png_kind_eq(kind, 73u8, 72u8, 68u8, 82u8) {
+            let w_ok = png_read_u32_be(data, pos + 8u64) == size[0]
+            let h_ok = png_read_u32_be(data, pos + 12u64) == size[1]
+            if n != 13u64 || !w_ok || !h_ok {
+                return .Err("expected PNG dimensions ${size[0]}x${size[1]}")
+            }
+            if ihdr_seen {
+                return .Err("duplicate PNG header")
+            }
+            let d = data[pos + 16u64]
+            let c = data[pos + 17u64]
+            let cm = data[pos + 18u64]
+            let fm = data[pos + 19u64]
+            let im = data[pos + 20u64]
+            let ch = png_channels_of(c)?
+            if !(d == 8u8 || d == 16u8) || im > 1u8 || size[0] == 0u32 || size[1] == 0u32 {
+                return .Err("invalid PNG raster")
+            }
+            let exp = png_expected_len(size[0], size[1], d, c, im)?
+            ihdr_seen = true
+            ihdr_first = pos == 8u64
+            depth = d
+            header_color = c
+            comp = cm
+            filt = fm
+            interlace = im
+            expected = exp
+            retain = decode && d == 8u8 && im == 0u8 && (c == 2u8 || c == 6u8)
+            // ch only validates the color code above.
+            if ch == 0u64 {
+                return .Err("unsupported PNG color")
+            }
+            color.push_bytes(data[pos + 8u64..pos + 18u64])
+        } else if is_idat {
+            if !ihdr_seen {
+                return .Err("missing PNG header")
+            }
+            idat.push_bytes(data[pos + 8u64..pos + 8u64 + n])
+            idat_total = idat_total + n
+        } else if png_is_color_chunk(kind) {
+            color.push_bytes(data[pos..chunk_end])
+        } else if png_kind_eq(kind, 97u8, 99u8, 84u8, 76u8) {
+            return .Err("animated PNG is not a single source frame")
+        } else if is_iend {
+            if n != 0u64 || (end - pos) != 12u64 {
+                return .Err("invalid PNG end")
+            }
+            if !ihdr_seen {
+                return .Err("missing PNG header")
+            }
+            let raw = png_inflate_idat(idat.view_of(), expected)?
+            if retain && !after_data && !has_trns && comp == 0u8 && filt == 0u8 && ihdr_first {
+                let ch: u64 = if header_color == 2u8 { 3u64 } else { 4u64 }
+                match png_unfilter_fast(raw.view_of(), size[0], size[1], ch) {
+                    .Some(pix) => {
+                        return .Ok(.Some(PngImage {
+                            width: size[0]
+                            height: size[1]
+                            channels: ch.to_u8()
+                            bits: 8u8
+                            alpha: header_color == 6u8
+                            pixels: pix
+                        }))
+                    }
+                    .None => { return .Ok(.None) }
+                }
+            }
+            return .Ok(.None)
+        } else if png_kind_eq(kind, 116u8, 82u8, 78u8, 83u8) {
+            has_trns = true
+        }
+        pos = chunk_end
+    }
+    .Err("truncated PNG: missing IEND")
+}
+
+// ---------------------------------- general PNG decode ----------------------------------
+
+pub fn png_decode_image(data: [u8], size: [u32; 2]) -> Result<PngImage, str> {
+    if !png_has_signature(data) {
+        return .Err("empty or invalid PNG")
+    }
+    let end = data.len()
+    let pos: u64 = 8u64
+    let ihdr_seen = false
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let depth: u8 = 0u8
+    let color: u8 = 0u8
+    let interlace: u8 = 0u8
+    let trns_present = false
+    let trns_seen = false
+    let trns_g8: u8 = 0u8
+    let trns_r8: u8 = 0u8
+    let trns_b8: u8 = 0u8
+    let trns_g16: u16 = 0u16
+    let trns_r16: u16 = 0u16
+    let trns_b16: u16 = 0u16
+    let seen_iend = false
+    let idat = Vec.new<u8>()
+    while pos < end {
+        if end - pos < 12u64 {
+            return .Err("failed to decode PNG: truncated chunk")
+        }
+        let n = png_read_u32_be(data, pos).to_u64()
+        if n > (end - pos) - 12u64 {
+            return .Err("failed to decode PNG: truncated chunk")
+        }
+        let chunk_end = pos + 12u64 + n
+        let kind = data[pos + 4u64..pos + 8u64]
+        if png_kind_eq(kind, 73u8, 72u8, 68u8, 82u8) {
+            if ihdr_seen || pos != 8u64 {
+                return .Err("failed to decode PNG: invalid IHDR placement")
+            }
+            if n != 13u64 {
+                return .Err("failed to decode PNG: invalid IHDR")
+            }
+            let w = png_read_u32_be(data, pos + 8u64)
+            let h = png_read_u32_be(data, pos + 12u64)
+            if w != size[0] || h != size[1] {
+                return .Err("expected PNG dimensions ${size[0]}x${size[1]}")
+            }
+            let d = data[pos + 16u64]
+            let c = data[pos + 17u64]
+            let cm = data[pos + 18u64]
+            let fm = data[pos + 19u64]
+            let im = data[pos + 20u64]
+            if cm != 0u8 || fm != 0u8 || !(d == 8u8 || d == 16u8)
+                || !(c == 0u8 || c == 2u8 || c == 4u8 || c == 6u8) || im > 1u8
+            {
+                return .Err("failed to decode PNG: unsupported IHDR")
+            }
+            if w == 0u32 || h == 0u32 {
+                return .Err("invalid PNG raster")
+            }
+            ihdr_seen = true
+            width = w
+            height = h
+            depth = d
+            color = c
+            interlace = im
+        } else if png_kind_eq(kind, 73u8, 68u8, 65u8, 84u8) {
+            if !ihdr_seen {
+                return .Err("missing PNG header")
+            }
+            idat.push_bytes(data[pos + 8u64..pos + 8u64 + n])
+        } else if png_kind_eq(kind, 116u8, 82u8, 78u8, 83u8) {
+            if !ihdr_seen {
+                return .Err("failed to decode PNG: tRNS before IHDR")
+            }
+            if trns_seen {
+                return .Err("failed to decode PNG: duplicate tRNS")
+            }
+            if color == 0u8 {
+                if n < 2u64 {
+                    return .Err("failed to decode PNG: short tRNS")
+                }
+                if depth == 8u8 {
+                    trns_g8 = data[pos + 9u64]
+                } else {
+                    trns_g16 = png_read_u16_be(data, pos + 8u64)
+                }
+                trns_present = true
+                trns_seen = true
+            } else if color == 2u8 {
+                if n < 6u64 {
+                    return .Err("failed to decode PNG: short tRNS")
+                }
+                if depth == 8u8 {
+                    trns_r8 = data[pos + 9u64]
+                    trns_g8 = data[pos + 11u64]
+                    trns_b8 = data[pos + 13u64]
+                } else {
+                    trns_r16 = png_read_u16_be(data, pos + 8u64)
+                    trns_g16 = png_read_u16_be(data, pos + 10u64)
+                    trns_b16 = png_read_u16_be(data, pos + 12u64)
+                }
+                trns_present = true
+                trns_seen = true
+            } else {
+                return .Err("failed to decode PNG: tRNS on alpha color")
+            }
+        } else if png_kind_eq(kind, 73u8, 69u8, 78u8, 68u8) {
+            if n != 0u64 {
+                return .Err("invalid PNG end")
+            }
+            seen_iend = true
+            break
+        }
+        pos = chunk_end
+    }
+    if !ihdr_seen {
+        return .Err("missing PNG header")
+    }
+    if !seen_iend {
+        return .Err("truncated PNG: missing IEND")
+    }
+    let expected = png_expected_len(width, height, depth, color, interlace)?
+    let raw = png_inflate_idat(idat.view_of(), expected)?
+    let full = png_unfilter_all(raw.view_of(), width, height, depth, color, interlace)?
+    let channels: u64 = png_channels_of(color)?
+    let bps: u64 = if depth == 16u8 { 2u64 } else { 1u64 }
+    let has_trns = trns_present && (color == 0u8 || color == 2u8)
+    let alpha = color == 4u8 || color == 6u8 || has_trns
+    let out_ch: u64 = if color == 0u8 {
+        if has_trns { 2u64 } else { 1u64 }
+    } else if color == 2u8 {
+        if has_trns { 4u64 } else { 3u64 }
+    } else if color == 4u8 {
+        2u64
+    } else {
+        4u64
+    }
+    let pixel_count = match png_checked_mul(width.to_u64(), height.to_u64()) {
+        .Some(v) => v
+        .None => { return .Err("oversized PNG raster") }
+    }
+    let out_len = match png_checked_mul(match png_checked_mul(pixel_count, out_ch) {
+        .Some(v) => v
+        .None => { return .Err("oversized PNG raster") }
+    }, bps) {
+        .Some(v) => v
+        .None => { return .Err("oversized PNG raster") }
+    }
+    let out = Vec.with_capacity<u8>(out_len)
+    let in_pixel = channels * bps
+    let pi: u64 = 0u64
+    while pi < pixel_count {
+        let base = pi * in_pixel
+        if depth == 8u8 {
+            if color == 0u8 {
+                let l = full[base]
+                out.push_byte(l)
+                if has_trns {
+                    out.push_byte(if l == trns_g8 { 0u8 } else { 255u8 })
+                }
+            } else if color == 2u8 {
+                let r = full[base]
+                let g = full[base + 1u64]
+                let b = full[base + 2u64]
+                out.push_byte(r)
+                out.push_byte(g)
+                out.push_byte(b)
+                if has_trns {
+                    let match_trns = r == trns_r8 && g == trns_g8 && b == trns_b8
+                    out.push_byte(if match_trns { 0u8 } else { 255u8 })
+                }
+            } else if color == 4u8 {
+                out.push_byte(full[base])
+                out.push_byte(full[base + 1u64])
+            } else {
+                out.push_byte(full[base])
+                out.push_byte(full[base + 1u64])
+                out.push_byte(full[base + 2u64])
+                out.push_byte(full[base + 3u64])
+            }
+        } else {
+            if color == 0u8 {
+                let l = png_read_u16_be(full, base)
+                png_push_u16_le(mut out, l)
+                if has_trns {
+                    let a: u16 = if l == trns_g16 { 0u16 } else { 65535u16 }
+                    png_push_u16_le(mut out, a)
+                }
+            } else if color == 2u8 {
+                let r = png_read_u16_be(full, base)
+                let g = png_read_u16_be(full, base + 2u64)
+                let b = png_read_u16_be(full, base + 4u64)
+                png_push_u16_le(mut out, r)
+                png_push_u16_le(mut out, g)
+                png_push_u16_le(mut out, b)
+                if has_trns {
+                    let match_trns = r == trns_r16 && g == trns_g16 && b == trns_b16
+                    png_push_u16_le(mut out, if match_trns { 0u16 } else { 65535u16 })
+                }
+            } else if color == 4u8 {
+                png_push_u16_le(mut out, png_read_u16_be(full, base))
+                png_push_u16_le(mut out, png_read_u16_be(full, base + 2u64))
+            } else {
+                png_push_u16_le(mut out, png_read_u16_be(full, base))
+                png_push_u16_le(mut out, png_read_u16_be(full, base + 2u64))
+                png_push_u16_le(mut out, png_read_u16_be(full, base + 4u64))
+                png_push_u16_le(mut out, png_read_u16_be(full, base + 6u64))
+            }
+        }
+        pi = pi + 1u64
+    }
+    .Ok(PngImage {
+        width: width
+        height: height
+        channels: out_ch.to_u8()
+        bits: depth
+        alpha: alpha
+        pixels: out
+    })
+}
+
+// ---------------------------------- statistics ----------------------------------
+
+priv fn png_round4(value: f64) -> f32 {
+    std.f64.round(value * 10000.0f64).to_f32() / 10000.0f32
+}
+
+pub fn compute_stats_rgb8(width: u32, height: u32, rgb: [u8]) -> ImageStats {
+    let n = width.to_f64() * height.to_f64()
+    if n == 0.0f64 {
+        return ImageStats {
+            width: width
+            height: height
+            mean_luma: 0.0f32
+            min_luma: 0.0f32
+            max_luma: 0.0f32
+            std_luma: 0.0f32
+            clipped_pct: 0.0f32
+            is_blank: true
+        }
+    }
+    let count = width.to_u64() * height.to_u64()
+    let sum: f64 = 0.0f64
+    let sum_sq: f64 = 0.0f64
+    let min_l: f64 = 1.0f64
+    let max_l: f64 = 0.0f64
+    let clipped: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * 3u64
+        let r = rgb[base].to_f64()
+        let g = rgb[base + 1u64].to_f64()
+        let b = rgb[base + 2u64].to_f64()
+        let l = (0.2126f64 * r + 0.7152f64 * g + 0.0722f64 * b) / 255.0f64
+        sum = sum + l
+        sum_sq = sum_sq + l * l
+        if l < min_l {
+            min_l = l
+        }
+        if l > max_l {
+            max_l = l
+        }
+        if l >= 0.995f64 {
+            clipped = clipped + 1u64
+        }
+        i = i + 1u64
+    }
+    let mean = sum / n
+    let variance = std.f64.max(sum_sq / n - mean * mean, 0.0f64)
+    let stdv = std.f64.sqrt(variance)
+    let pct = std.f64.round((clipped.to_f64() / n * 100.0f64) * 100.0f64).to_f32() / 100.0f32
+    ImageStats {
+        width: width
+        height: height
+        mean_luma: png_round4(mean)
+        min_luma: png_round4(min_l)
+        max_luma: png_round4(max_l)
+        std_luma: png_round4(stdv)
+        clipped_pct: pct
+        is_blank: max_l < 0.002f64 || stdv < 1e-5f64
+    }
+}
+
+pub fn compute_stats_rgba8(width: u32, height: u32, rgba: [u8]) -> ImageStats {
+    let n = width.to_f64() * height.to_f64()
+    if n == 0.0f64 || rgba.len() < 4u64 {
+        return ImageStats {
+            width: width
+            height: height
+            mean_luma: 0.0f32
+            min_luma: 0.0f32
+            max_luma: 0.0f32
+            std_luma: 0.0f32
+            clipped_pct: 0.0f32
+            is_blank: true
+        }
+    }
+    let chunks = rgba.len() / 4u64
+    let sum: f64 = 0.0f64
+    let sum_sq: f64 = 0.0f64
+    let min_l: f64 = 1.0f64
+    let max_l: f64 = 0.0f64
+    let alpha_sum: f64 = 0.0f64
+    let alpha_sum_sq: f64 = 0.0f64
+    let max_alpha: u8 = 0u8
+    let clipped: u64 = 0u64
+    let i: u64 = 0u64
+    while i < chunks {
+        let base = i * 4u64
+        let r = rgba[base].to_f64()
+        let g = rgba[base + 1u64].to_f64()
+        let b = rgba[base + 2u64].to_f64()
+        let a = rgba[base + 3u64]
+        let af = a.to_f64() / 255.0f64
+        let l = (0.2126f64 * r + 0.7152f64 * g + 0.0722f64 * b) / 255.0f64 * af
+        sum = sum + l
+        sum_sq = sum_sq + l * l
+        alpha_sum = alpha_sum + af
+        alpha_sum_sq = alpha_sum_sq + af * af
+        if l < min_l {
+            min_l = l
+        }
+        if l > max_l {
+            max_l = l
+        }
+        if l >= 0.995f64 {
+            clipped = clipped + 1u64
+        }
+        if a > max_alpha {
+            max_alpha = a
+        }
+        i = i + 1u64
+    }
+    let mean = sum / n
+    let stdv = std.f64.sqrt(std.f64.max(sum_sq / n - mean * mean, 0.0f64))
+    let alpha_mean = alpha_sum / n
+    let alpha_std = std.f64.sqrt(std.f64.max(alpha_sum_sq / n - alpha_mean * alpha_mean, 0.0f64))
+    let max_alpha_f = max_alpha.to_f64() / 255.0f64
+    let visible_alpha = max_alpha_f >= 0.002f64
+    let visible_colour = max_l >= 0.002f64 && stdv >= 1e-5f64
+    let varied_alpha = visible_alpha && alpha_std >= 1e-5f64
+    let blank = max_alpha_f == 0.0f64 || !(visible_colour || varied_alpha)
+    let pct = std.f64.round((clipped.to_f64() / n * 100.0f64) * 100.0f64).to_f32() / 100.0f32
+    ImageStats {
+        width: width
+        height: height
+        mean_luma: png_round4(mean)
+        min_luma: png_round4(min_l)
+        max_luma: png_round4(max_l)
+        std_luma: png_round4(stdv)
+        clipped_pct: pct
+        is_blank: blank
+    }
+}
+
+priv fn png_image_stats(img: PngImage) -> ImageStats {
+    let w = img.width
+    let h = img.height
+    let pixel_count = w.to_u64() * h.to_u64()
+    let ch = img.channels.to_u64()
+    let bps: u64 = if img.bits == 16u8 { 2u64 } else { 1u64 }
+    let in_pixel = ch * bps
+    if !img.alpha {
+        let rgb = Vec.with_capacity<u8>(pixel_count * 3u64)
+        let i: u64 = 0u64
+        while i < pixel_count {
+            let base = i * in_pixel
+            if img.bits == 8u8 {
+                if ch == 1u64 {
+                    let l = img.pixels[base]
+                    rgb.push_byte(l)
+                    rgb.push_byte(l)
+                    rgb.push_byte(l)
+                } else {
+                    rgb.push_byte(img.pixels[base])
+                    rgb.push_byte(img.pixels[base + 1u64])
+                    rgb.push_byte(img.pixels[base + 2u64])
+                }
+            } else {
+                if ch == 1u64 {
+                    let l = png_u16_to_u8(png_read_u16_le(img.pixels, base))
+                    rgb.push_byte(l)
+                    rgb.push_byte(l)
+                    rgb.push_byte(l)
+                } else {
+                    rgb.push_byte(png_u16_to_u8(png_read_u16_le(img.pixels, base)))
+                    rgb.push_byte(png_u16_to_u8(png_read_u16_le(img.pixels, base + 2u64)))
+                    rgb.push_byte(png_u16_to_u8(png_read_u16_le(img.pixels, base + 4u64)))
+                }
+            }
+            i = i + 1u64
+        }
+        return compute_stats_rgb8(w, h, rgb.view_of())
+    }
+    let rgba = Vec.with_capacity<u8>(pixel_count * 4u64)
+    let i: u64 = 0u64
+    while i < pixel_count {
+        let base = i * in_pixel
+        if img.bits == 8u8 {
+            if ch == 2u64 {
+                let l = img.pixels[base]
+                rgba.push_byte(l)
+                rgba.push_byte(l)
+                rgba.push_byte(l)
+                rgba.push_byte(img.pixels[base + 1u64])
+            } else {
+                rgba.push_byte(img.pixels[base])
+                rgba.push_byte(img.pixels[base + 1u64])
+                rgba.push_byte(img.pixels[base + 2u64])
+                rgba.push_byte(img.pixels[base + 3u64])
+            }
+        } else {
+            if ch == 2u64 {
+                let l = png_u16_to_u8(png_read_u16_le(img.pixels, base))
+                rgba.push_byte(l)
+                rgba.push_byte(l)
+                rgba.push_byte(l)
+                rgba.push_byte(png_u16_to_u8(png_read_u16_le(img.pixels, base + 2u64)))
+            } else {
+                rgba.push_byte(png_u16_to_u8(png_read_u16_le(img.pixels, base)))
+                rgba.push_byte(png_u16_to_u8(png_read_u16_le(img.pixels, base + 2u64)))
+                rgba.push_byte(png_u16_to_u8(png_read_u16_le(img.pixels, base + 4u64)))
+                rgba.push_byte(png_u16_to_u8(png_read_u16_le(img.pixels, base + 6u64)))
+            }
+        }
+        i = i + 1u64
+    }
+    compute_stats_rgba8(w, h, rgba.view_of())
+}
+
+// ---------------------------------- verify_frame ----------------------------------
+
+pub fn verify_frame(proof: Frozen, frame: i32, data: [u8]) -> Result<Receipt, str> needs { FramesOs } {
+    let key = proof.frame_key(frame)?
+    if proof.file_format.is_exr() {
+        let info = fos_call_exr(data, .Some(proof.size))?
+        if proof.file_format == .OpenExrMultilayer && !info.has_named_layers {
+            return .Err("expected multilayer EXR with named layers")
+        }
+        return .Ok(Receipt {
+            frame: frame
+            key: key
+            blob: frm_sha256_hex(data)
+            pixels: info.pixels_hex.clone()
+            bytes: data.len()
+            depth: info.depth
+            alpha: info.alpha
+            format: proof.file_format
+            stats: info.stats
+        })
+    }
+    let color = Vec.new<u8>()
+    let fast = png_check_png(data, proof.size, true, mut color)?
+    let dec = match fast {
+        .Some(img) => img
+        .None => png_decode_image(data, proof.size)?
+    }
+    let sha = std.crypto.Sha256.new()
+    sha.update(std.bytes.of_str("pixels:v1"))
+    sha.update(color.view_of())
+    sha.update(dec.pixels.view_of())
+    let pixels_hex = std.enc.hex_32(sha.finish())
+    let alpha = dec.alpha
+    let stats = png_image_stats(dec)
+    .Ok(Receipt {
+        frame: frame
+        key: key
+        blob: frm_sha256_hex(data)
+        pixels: pixels_hex
+        bytes: data.len()
+        depth: data[24u64]
+        alpha: alpha
+        format: .Png
+        stats: stats
+    })
+}
+
+// ---------------------------------- PNG encode ----------------------------------
+
+priv fn png_filter_byte(f: u8, raw_b: u8, left: u8, up: u8, upleft: u8) -> u8 {
+    let pred: u32 = if f == 0u8 {
+        0u32
+    } else if f == 1u8 {
+        left.to_u32()
+    } else if f == 2u8 {
+        up.to_u32()
+    } else if f == 3u8 {
+        (left.to_u32() + up.to_u32()) / 2u32
+    } else {
+        png_paeth(left.to_u32(), up.to_u32(), upleft.to_u32())
+    }
+    ((raw_b.to_u32() + 256u32 - pred) & 255u32).to_u8()
+}
+
+pub fn encode_png_rgb8(width: u32, height: u32, rgb: [u8]) -> Result<Vec<u8>, str> needs { FramesOs } {
+    let want = match png_checked_mul(match png_checked_mul(width.to_u64(), height.to_u64()) {
+        .Some(v) => v
+        .None => { return .Err("failed to encode PNG: image size overflow") }
+    }, 3u64) {
+        .Some(v) => v
+        .None => { return .Err("failed to encode PNG: image size overflow") }
+    }
+    if rgb.len() != want {
+        return .Err("RGB buffer has ${rgb.len()} bytes for a ${width}x${height} image")
+    }
+    match fos_call_png_enc(width, height, 3u32, rgb) {
+        .Some(res) => { return res }
+        .None => {}
+    }
+    png_encode_8(width, height, rgb, 3u64)
+}
+
+pub fn encode_png_rgba8(width: u32, height: u32, rgba: [u8]) -> Result<Vec<u8>, str> needs { FramesOs } {
+    let want = match png_checked_mul(match png_checked_mul(width.to_u64(), height.to_u64()) {
+        .Some(v) => v
+        .None => { return .Err("failed to encode PNG: image size overflow") }
+    }, 4u64) {
+        .Some(v) => v
+        .None => { return .Err("failed to encode PNG: image size overflow") }
+    }
+    if rgba.len() != want {
+        return .Err("RGBA buffer has ${rgba.len()} bytes for a ${width}x${height} image")
+    }
+    match fos_call_png_enc(width, height, 4u32, rgba) {
+        .Some(res) => { return res }
+        .None => {}
+    }
+    png_encode_8(width, height, rgba, 4u64)
+}
+
+priv fn png_encode_8(width: u32, height: u32, pixels: [u8], channels: u64) -> Result<Vec<u8>, str> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let stride = match png_checked_mul(w, channels) {
+        .Some(v) => v
+        .None => { return .Err("failed to encode PNG: image size overflow") }
+    }
+    let scan_row = match png_checked_add(1u64, stride) {
+        .Some(v) => v
+        .None => { return .Err("failed to encode PNG: image size overflow") }
+    }
+    let filtered_len = match png_checked_mul(h, scan_row) {
+        .Some(v) => v
+        .None => { return .Err("failed to encode PNG: image size overflow") }
+    }
+    let filtered = Vec.with_capacity<u8>(filtered_len)
+    let y: u64 = 0u64
+    while y < h {
+        let row_base = y * stride
+        let best_f: u8 = 0u8
+        let best_score: u64 = 0u64
+        let first = true
+        let f: u8 = 0u8
+        while f < 5u8 {
+            let score: u64 = 0u64
+            let x: u64 = 0u64
+            while x < stride {
+                let raw_b = pixels[row_base + x]
+                let left: u8 = if x >= channels { pixels[row_base + x - channels] } else { 0u8 }
+                let up: u8 = if y > 0u64 { pixels[row_base - stride + x] } else { 0u8 }
+                let upleft: u8 = if y > 0u64 && x >= channels {
+                    pixels[row_base - stride + x - channels]
+                } else {
+                    0u8
+                }
+                let ob = png_filter_byte(f, raw_b, left, up, upleft)
+                let signed = ob.to_i32()
+                let mag: i32 = if signed < 128i32 { signed } else { 256i32 - signed }
+                score = score + mag.to_u64()
+                x = x + 1u64
+            }
+            if first || score < best_score {
+                best_f = f
+                best_score = score
+                first = false
+            }
+            f = f + 1u8
+        }
+        filtered.push_byte(best_f)
+        let x: u64 = 0u64
+        while x < stride {
+            let raw_b = pixels[row_base + x]
+            let left: u8 = if x >= channels { pixels[row_base + x - channels] } else { 0u8 }
+            let up: u8 = if y > 0u64 { pixels[row_base - stride + x] } else { 0u8 }
+            let upleft: u8 = if y > 0u64 && x >= channels {
+                pixels[row_base - stride + x - channels]
+            } else {
+                0u8
+            }
+            filtered.push_byte(png_filter_byte(best_f, raw_b, left, up, upleft))
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    let zdata = std.compress.deflate.deflate_zlib_level(filtered.view_of(), 1u8)
+    if zdata.len() > 4294967295u64 {
+        return .Err("failed to encode PNG: IDAT too large")
+    }
+    let out = Vec.with_capacity<u8>(zdata.len() + 128u64)
+    out.push_byte(0x89u8)
+    out.push_byte(80u8)
+    out.push_byte(78u8)
+    out.push_byte(71u8)
+    out.push_byte(13u8)
+    out.push_byte(10u8)
+    out.push_byte(26u8)
+    out.push_byte(10u8)
+    let ihdr = Vec.with_capacity<u8>(13u64)
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(if channels == 3u64 { 2u8 } else { 6u8 })
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    png_push_chunk(mut out, b"IHDR", ihdr.view_of())
+    let srgb = Vec.with_capacity<u8>(1u64)
+    srgb.push_byte(0u8)
+    png_push_chunk(mut out, b"sRGB", srgb.view_of())
+    png_push_chunk(mut out, b"IDAT", zdata.view_of())
+    let empty = Vec.new<u8>()
+    png_push_chunk(mut out, b"IEND", empty.view_of())
+    .Ok(out)
+}

@@ -5,7 +5,7 @@
 //! the lowered blend scene (UVs, transforms, mesh topology and materials).
 use crate::{SceneStore, blend_bridge::load_blend_to_store, scene};
 use anyhow::{Context, Result};
-use ba_scene_graph::{Entity, Id, MaterialGraph, NULL, Snapshot, shader::Value as ShaderValue};
+use ba_data_abi::scene_graph::{Entity, Id, MaterialGraph, NULL, Snapshot, shader::Value as ShaderValue};
 use glam::{DVec2, DVec3};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -13,7 +13,7 @@ use std::f64::consts::SQRT_2;
 use std::path::Path;
 
 pub fn lint(blend: &Path, options: &Value) -> Result<Value> {
-    let empty = ba_scene_graph::Scene::default()
+    let empty = ba_data_abi::scene_graph::Scene::default()
         .build()
         .context("build empty native scene")?;
     let mut store = SceneStore::new(empty);

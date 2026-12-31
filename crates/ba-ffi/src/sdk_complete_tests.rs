@@ -501,7 +501,7 @@ fn keyframed_lights_world_fog_camera_ex_constraints_and_fcurves() {
         assert_eq!(light_ent.visibility, 15);
         assert!(snap1.camera(snap1.render_settings().camera).unwrap().shift_x > 0.04);
         assert_eq!(snap1.camera(snap1.render_settings().camera).unwrap().blades, 7);
-        assert!(snap1.world().shader != ba_scene_graph::NULL);
+        assert!(snap1.world().shader != ba_data_abi::scene_graph::NULL);
         assert_eq!(ba_scene_free(s), BaStatus::Ok);
     }
 }
@@ -1397,7 +1397,7 @@ fn point_cloud_velocity_color_random_roundtrip_and_bapcld02() {
     let mut engine = NativeEngine::from_bytes(&bytes).unwrap();
     let object = engine.find(ba_core::dom::Kind::Object, "VelocityCloud").unwrap();
     let data = engine.ptr(object, "data").unwrap().unwrap();
-    let pc = ba_blend::strands::read_pointcloud_data(engine.document(), data.old()).unwrap();
+    let pc = ba_data_abi::blend::strands::read_pointcloud_data(engine.document(), data.old()).unwrap();
     assert_eq!(pc.count, 2);
     let mut expected_velocities = [[0.0f32; 3]; 2];
     for (point, chunk) in expected_velocities
@@ -1410,7 +1410,7 @@ fn point_cloud_velocity_color_random_roundtrip_and_bapcld02() {
         .attrs
         .iter()
         .find_map(|(name, values)| match (name.as_str(), values) {
-            ("velocity", ba_blend::strands::PointAttrValues::Float3(values)) => Some(values),
+            ("velocity", ba_data_abi::blend::strands::PointAttrValues::Float3(values)) => Some(values),
             _ => None,
         })
         .expect("velocity point attribute");

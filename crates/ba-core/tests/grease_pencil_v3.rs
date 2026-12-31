@@ -2,7 +2,7 @@
 //! evaluation, modifier stack, held-frame caching, and optional Cycles render
 //! parity tests against authentic Blender 5.3.1 fixtures.
 
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     grease_pencil::{
         GpBlendMode, GpCapType, GpFillStyle, GpModifierKind, GpStrokeStyle, read_gp_modifiers,
@@ -16,7 +16,7 @@ use ba_core::{
     dom::NativeEngine,
     scene,
 };
-use ba_scene_graph::SceneStore;
+use ba_data_abi::scene_graph::SceneStore;
 use std::{
     fs::File,
     path::{Path, PathBuf},
@@ -38,12 +38,12 @@ fn open_blend(name: &str) -> Blend<'static> {
         .expect("parse fixture")
 }
 
-fn entity_name(snap: &ba_scene_graph::Snapshot, h: ba_scene_graph::H) -> Option<&str> {
+fn entity_name(snap: &ba_data_abi::scene_graph::Snapshot, h: ba_data_abi::scene_graph::H) -> Option<&str> {
     snap.bytes(h)
         .and_then(|b| std::str::from_utf8(b.get(8..)?).ok())
 }
 
-fn entity_mesh_tris(snap: &ba_scene_graph::Snapshot, name: &str) -> Option<(u32, u32, u32)> {
+fn entity_mesh_tris(snap: &ba_data_abi::scene_graph::Snapshot, name: &str) -> Option<(u32, u32, u32)> {
     let ent = scene::entities(snap).find(|e| entity_name(snap, e.name) == Some(name))?;
     if ent.geometry == [0; 16] {
         return Some((ent.visibility, 0, 0));
@@ -136,7 +136,7 @@ fn lowers_strokes_fills_lights_and_3d_order() {
         "gp_3d_order.blend",
         "gp_noise.blend",
     ] {
-        let mut store = SceneStore::new(ba_scene_graph::Scene::default().build().unwrap());
+        let mut store = SceneStore::new(ba_data_abi::scene_graph::Scene::default().build().unwrap());
         let loaded = load_blend_to_store(fixture(name), &mut store)
             .unwrap_or_else(|e| panic!("load {name}: {e:#}"));
         assert!(
@@ -220,7 +220,7 @@ fn parses_and_evaluates_all_core_gp_modifiers() {
         );
     }
 
-    let mut store = SceneStore::new(ba_scene_graph::Scene::default().build().unwrap());
+    let mut store = SceneStore::new(ba_data_abi::scene_graph::Scene::default().build().unwrap());
     let loaded = load_blend_to_store(fixture("gp_modifiers.blend"), &mut store).unwrap();
     assert!(
         loaded.sidecar.warnings().is_empty(),
@@ -314,7 +314,7 @@ fn non_gp_scene_has_zero_gp_cache_activity() {
     let _guard = GP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let eval_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/eval/eval.blend");
     let before = gp_cache_stats();
-    let mut store = SceneStore::new(ba_scene_graph::Scene::default().build().unwrap());
+    let mut store = SceneStore::new(ba_data_abi::scene_graph::Scene::default().build().unwrap());
     let _ = load_blend_to_store(eval_path, &mut store).unwrap();
     let after = gp_cache_stats();
     assert_eq!(before.drawing_hits, after.drawing_hits);

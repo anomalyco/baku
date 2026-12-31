@@ -1,0 +1,25 @@
+Package {
+    name: "ba_ext"
+    version: "0.7.5"
+    caps: [.Fs, .Env]
+    test_caps: [.Fs, .Env, .Stdio, .Process]
+    deps: [
+        Dep { name: "toml", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["ba_exos_*", "@indirect"]
+        common: Link {
+            c_sources: ["ext_os.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+        }
+        linux: Link {
+            c_flags: ["-fPIC"]
+        }
+        macos: Link {
+            c_flags: ["-fPIC"]
+        }
+        windows: Link {
+            libs: ["kernel32"]
+        }
+    }
+}

@@ -1,6 +1,6 @@
 //! Only owned, evaluated data crosses the actor boundary. Never retain engine
 //! handles between requests or switch frames, visibility or modifier settings.
-use ba_blend::scene::ObjectType;
+use ba_data_abi::blend::scene::ObjectType;
 use ba_core::dom::NativeEngine;
 use ba_core::engine_abi::watch::{CHUNK, SCHEMA, TOTAL};
 use glam::{Mat4, Vec3};
@@ -62,7 +62,7 @@ pub struct RigidStamp {
     triangles: usize,
 }
 
-fn has_animation(id: ba_blend::Value<'_>) -> bool {
+fn has_animation(id: ba_data_abi::blend::Value<'_>) -> bool {
     id.follow("adt").is_some_and(|data| {
         data.ptr("action") != 0
             || data.list("drivers").next().is_some()
@@ -72,7 +72,7 @@ fn has_animation(id: ba_blend::Value<'_>) -> bool {
 
 /// Deforming meshes can keep the same evaluated geometry id, vertex and
 /// triangle counts across frames; never cache their bytes as rigid.
-fn rigid_mesh(ob: ba_blend::Value<'_>) -> bool {
+fn rigid_mesh(ob: ba_data_abi::blend::Value<'_>) -> bool {
     let Some(data) = ob.follow("data") else {
         return false;
     };
@@ -107,7 +107,7 @@ pub fn affine_to_mat4(a: &[f32; 12]) -> Mat4 {
 /// Encode an evaluated BSG1 mesh into the watch binary chunk wire layout.
 pub fn triangle_edge_masks(
     mesh: &ba_core::dom::eval::EvaluatedMesh,
-    authored: Option<&ba_blend::mesh::Mesh>,
+    authored: Option<&ba_data_abi::blend::mesh::Mesh>,
 ) -> Vec<u8> {
     let t = mesh.triangles.len();
     let Some(auth) = authored else {
@@ -192,7 +192,7 @@ pub fn triangle_edge_masks(
 }
 pub(super) fn encode_geometry(
     mesh: &ba_core::dom::eval::EvaluatedMesh,
-    authored: Option<&ba_blend::mesh::Mesh>,
+    authored: Option<&ba_data_abi::blend::mesh::Mesh>,
 ) -> Result<Vec<u8>, String> {
     let v = mesh.positions.len();
     let t = mesh.triangles.len();
@@ -278,8 +278,8 @@ pub fn capture(engine: &NativeEngine) -> Result<Snapshot, String> {
 }
 
 pub fn evaluated_cameras(
-    graph: &ba_scene_graph::Snapshot,
-) -> BTreeMap<String, ba_scene_graph::Camera> {
+    graph: &ba_data_abi::scene_graph::Snapshot,
+) -> BTreeMap<String, ba_data_abi::scene_graph::Camera> {
     let mut out = BTreeMap::new();
     for id in ba_core::scene::ids(graph, graph.root_record().cameras) {
         if let Some(cam) = graph.camera(id)
@@ -293,7 +293,7 @@ pub fn evaluated_cameras(
     out
 }
 
-pub fn collection_memberships(file: &ba_blend::Blend<'_>, root_old: u64) -> BTreeMap<String, Vec<String>> {
+pub fn collection_memberships(file: &ba_data_abi::blend::Blend<'_>, root_old: u64) -> BTreeMap<String, Vec<String>> {
     let mut by_object = BTreeMap::<String, Vec<String>>::new();
     let mut seen = BTreeSet::new();
     let mut stack = Vec::new();

@@ -24,7 +24,7 @@ pub(super) mod views;
 pub mod window;
 use super::render_console::{self, run_captured};
 use crate::{CommandContext, HandlerRegistry};
-use ba_blend::scene::ObjectType;
+use ba_data_abi::blend::scene::ObjectType;
 use ba_core::cycles_live::{self, LiveConfig};
 use ba_core::dom::render::RenderOutput;
 use ba_core::dom::{Checkpoint, Kind, NativeEngine, ShimError};
@@ -2910,7 +2910,7 @@ fn render_sequence_run(
         frame_cb,
         uncached,
         true,
-        ba_frames::FrameFormat::Png,
+        ba_data_abi::frames::FrameFormat::Png,
         None,
     )
 }
@@ -2925,7 +2925,7 @@ fn render_sequence_run_with(
     frame_cb: FrameCb,
     uncached: bool,
     restore_frame: bool,
-    format: ba_frames::FrameFormat,
+    format: ba_data_abi::frames::FrameFormat,
     explicit_passes: Option<&[(&'static str, &'static str)]>,
 ) -> Result<(AnimResult, Vec<f64>), CommandError> {
     ensure_render_device(eng, None)?;
@@ -2940,17 +2940,17 @@ fn render_sequence_run_with(
     let (display_view, wb_active) = scene_display_view(eng);
     let (vl_name, requested_aovs) = if format.is_exr() {
         match format {
-            ba_frames::FrameFormat::OpenExrMultilayer => {
+            ba_data_abi::frames::FrameFormat::OpenExrMultilayer => {
                 resolve_exr_aov_passes(eng, explicit_passes)
             }
-            ba_frames::FrameFormat::OpenExr => {
+            ba_data_abi::frames::FrameFormat::OpenExr => {
                 if let Some(list) = explicit_passes {
                     (active_view_layer_aov_passes(eng).0, list.to_vec())
                 } else {
                     (String::new(), Vec::new())
                 }
             }
-            ba_frames::FrameFormat::Png => (String::new(), Vec::new()),
+            ba_data_abi::frames::FrameFormat::Png => (String::new(), Vec::new()),
         }
     } else {
         (String::new(), Vec::new())
@@ -3023,7 +3023,7 @@ fn render_sequence_run_with(
             let prepare_frame =
                 |eng: &mut NativeEngine,
                  target: i32|
-                 -> Result<std::sync::Arc<ba_scene_graph::Snapshot>, CommandError> {
+                 -> Result<std::sync::Arc<ba_data_abi::scene_graph::Snapshot>, CommandError> {
                     let shot_cam = if CAMERA_OVERRIDE_DEPTH.get() == 0 {
                         crate::shots::scene_shots(eng, target, target)
                             .0
@@ -3060,7 +3060,7 @@ fn render_sequence_run_with(
                 }
                 let next_frame = frames.get(idx + 1).copied();
                 let mut next_snap_res: Option<
-                    Result<std::sync::Arc<ba_scene_graph::Snapshot>, CommandError>,
+                    Result<std::sync::Arc<ba_data_abi::scene_graph::Snapshot>, CommandError>,
                 > = None;
                 let token = eng.cancel_token();
                 super::jobs::install_render_cancel(move || token.cancel());
@@ -3101,7 +3101,7 @@ fn render_sequence_run_with(
                         extra_exr_passes: &[],
                     },
                 )?;
-                write_bytes(&ba_frames::path_for(stage, frame, format), &encoded)?;
+                write_bytes(&ba_data_abi::frames::path_for(stage, frame, format), &encoded)?;
                 notify(frame);
                 rendered += 1;
                 frame_cb(
@@ -3179,7 +3179,7 @@ fn render_sequence_run_with(
                     extra_exr_passes: &extra,
                 },
             )?;
-            write_bytes(&ba_frames::path_for(stage, frame, format), &encoded)?;
+            write_bytes(&ba_data_abi::frames::path_for(stage, frame, format), &encoded)?;
             notify(frame);
             rendered += 1;
             frame_cb(
@@ -7125,7 +7125,7 @@ fn cache_report(sr: &ShotRender, cache: &crate::shots::TileCache) -> Value {
 // --------------------------------------------------------------------------- //
 
 fn frame_png_path(out_dir: &Path, frame: i32) -> PathBuf {
-    ba_frames::path(out_dir, frame)
+    ba_data_abi::frames::path(out_dir, frame)
 }
 
 /// The sequence's frame rate as scene.render gives it, (fps, fps_base): the fps param, else the
@@ -7225,7 +7225,7 @@ pub static SEQUENCE_FREEZES: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Default)]
 struct SequenceFreezeOpts<'a> {
-    format: ba_frames::FrameFormat,
+    format: ba_data_abi::frames::FrameFormat,
     camera: Option<&'a str>,
     passes: &'a [String],
     film_transparent: Option<bool>,
@@ -7244,7 +7244,7 @@ fn freeze_sequence(
     samples: Option<i32>,
     device: &str,
     sealed: Option<&[u8]>,
-) -> anyhow::Result<ba_frames::Frozen> {
+) -> anyhow::Result<ba_data_abi::frames::Frozen> {
     freeze_sequence_with(
         ctx,
         size,
@@ -7265,7 +7265,7 @@ fn freeze_sequence_with(
     device: &str,
     sealed: Option<&[u8]>,
     opts: SequenceFreezeOpts<'_>,
-) -> anyhow::Result<ba_frames::Frozen> {
+) -> anyhow::Result<ba_data_abi::frames::Frozen> {
     #[cfg(feature = "test-hooks")]
     SEQUENCE_FREEZES.fetch_add(1, Ordering::Relaxed);
     let build = crate::BUILD
@@ -7377,10 +7377,10 @@ fn freeze_sequence_with(
         );
         // Match the settings, not only the raster: a driver can distinguish
         // 1920 at 50 percent from 960 at 100 percent.
-        return ba_frames::Frozen::new(size, &(scene, active, resolution, samples), &cohort);
+        return ba_data_abi::frames::Frozen::new(size, &(scene, active, resolution, samples), &cohort);
     }
     // Extended / EXR proof: packed little-endian binary SHA-256 (zero JSON).
-    let mut sh = ba_frames::KeyHasher::new("scene:bin:v2");
+    let mut sh = ba_data_abi::frames::KeyHasher::new("scene:bin:v2");
     sh.bytes(&scene)
         .str(&active)
         .i32(resolution[0])
@@ -7396,7 +7396,7 @@ fn freeze_sequence_with(
     if opts.engine.is_some() || opts.preset.is_some() {
         sh.opt_str(opts.engine).opt_str(opts.preset);
     }
-    let mut rh = ba_frames::KeyHasher::new("renderer:bin:v2");
+    let mut rh = ba_data_abi::frames::KeyHasher::new("renderer:bin:v2");
     rh.str("sequence-machine:v2")
         .str(build.0)
         .str(build.1)
@@ -7411,7 +7411,7 @@ fn freeze_sequence_with(
         .str(std::env::consts::ARCH)
         .i32(PNG_COMPRESSION);
     Ok(
-        ba_frames::Frozen::from_digests(size, sh.finish_hex(), rh.finish_hex())
+        ba_data_abi::frames::Frozen::from_digests(size, sh.finish_hex(), rh.finish_hex())
             .with_format(opts.format)
             .with_camera(opts.camera.map(str::to_owned))
             .with_passes(opts.passes.iter().cloned()),
@@ -7430,10 +7430,10 @@ fn sequence_color() -> anyhow::Result<String> {
         })
         .collect();
     if let Some(ocio) = std::env::var_os("OCIO").filter(|v| !v.is_empty()) {
-        let hash = ba_frames::file_hash(Path::new(&ocio))?;
+        let hash = ba_data_abi::frames::file_hash(Path::new(&ocio))?;
         vars.insert("OCIO_SHA256".into(), hash.into_bytes());
     }
-    ba_frames::key("color:native-agx:v1", &vars)
+    ba_data_abi::frames::key("color:native-agx:v1", &vars)
 }
 
 fn sequence_error(error: anyhow::Error) -> CommandError {
@@ -7943,10 +7943,10 @@ fn resolved_sequence_frames(
     Ok((frames, step))
 }
 
-fn parse_sequence_format(params: &Value) -> Result<ba_frames::FrameFormat, CommandError> {
+fn parse_sequence_format(params: &Value) -> Result<ba_data_abi::frames::FrameFormat, CommandError> {
     match get_str(params, "file_format")? {
-        None => Ok(ba_frames::FrameFormat::Png),
-        Some(raw) => ba_frames::FrameFormat::parse(raw).map_err(|_| {
+        None => Ok(ba_data_abi::frames::FrameFormat::Png),
+        Some(raw) => ba_data_abi::frames::FrameFormat::parse(raw).map_err(|_| {
             invalid(
                 format!("Unsupported file_format '{raw}'"),
                 "Use one of: PNG, OPEN_EXR, OPEN_EXR_MULTILAYER.",
@@ -8071,8 +8071,8 @@ fn bin_device_str(tag: u8) -> Result<&'static str, CommandError> {
     }
 }
 
-fn bin_format(tag: u8) -> Result<ba_frames::FrameFormat, CommandError> {
-    ba_frames::FrameFormat::from_tag(tag).map_err(|_| {
+fn bin_format(tag: u8) -> Result<ba_data_abi::frames::FrameFormat, CommandError> {
+    ba_data_abi::frames::FrameFormat::from_tag(tag).map_err(|_| {
         invalid(
             format!("Unknown binary file_format tag {tag}"),
             "Use 0 (PNG), 1 (OPEN_EXR), or 2 (OPEN_EXR_MULTILAYER).",
@@ -8215,7 +8215,7 @@ pub fn render_frame_binary(
     let _preview_beauty_exr = PreviewBeautyExrGuard::apply(is_preview);
     let _preview_device =
         PreviewDeviceGuard::apply(is_preview.then(|| bin_preview_device(req.device)));
-    if !remote_pinned && req.use_cache && ba_frames::Store::from_env().is_some() {
+    if !remote_pinned && req.use_cache && ba_data_abi::frames::Store::from_env().is_some() {
         let cache_dir = || {
             ctx.state
                 .scratch_dir
@@ -8260,7 +8260,7 @@ pub fn render_frame_binary(
                 ensure_parent(&dst)?;
                 let data = std::fs::read(&final_path)
                     .map_err(|e| io_err(format!("Read cached frame: {e}"), ""))?;
-                ba_frames::atomic(&dst, &data)
+                ba_data_abi::frames::atomic(&dst, &data)
                     .map_err(|e| io_err(format!("Write frame {}: {e}", dst.display()), ""))?;
                 final_path = dst;
             }
@@ -8661,7 +8661,7 @@ fn render_sequence_remote(
     let mut chunk_intervals = Vec::new();
     let mut total_frames = 0i32;
     let span = ProgressSpan::of(frames.len() as i32);
-    let mut render = |run: &[i32], stage: &Path| -> anyhow::Result<ba_frames::Provenance> {
+    let mut render = |run: &[i32], stage: &Path| -> anyhow::Result<ba_data_abi::frames::Provenance> {
         if super::jobs::is_cancelled() {
             return Err(cancelled_render().into());
         }
@@ -8682,9 +8682,9 @@ fn render_sequence_remote(
         )
         .into())
     };
-    let progress = |event: ba_frames::Event<'_>| -> anyhow::Result<()> {
+    let progress = |event: ba_data_abi::frames::Event<'_>| -> anyhow::Result<()> {
         use super::jobs;
-        use ba_frames::Event;
+        use ba_data_abi::frames::Event;
         match event {
             Event::Hit(_) => {}
             Event::Pending(missing) => {
@@ -8700,7 +8700,7 @@ fn render_sequence_remote(
         }
         Ok(())
     };
-    let stats = ba_frames::render_once_with_format(
+    let stats = ba_data_abi::frames::render_once_with_format(
         &source,
         size,
         format,
@@ -8720,7 +8720,7 @@ fn render_sequence_remote(
         .zip(stats)
         .map(|(&frame, s)| {
             json!({
-                "frame":frame, "path":ba_frames::path_for(&out_dir,frame,format).to_string_lossy(),
+                "frame":frame, "path":ba_data_abi::frames::path_for(&out_dir,frame,format).to_string_lossy(),
                 "mean_luma":s.mean_luma, "clipped_pct":s.clipped_pct, "is_blank":s.is_blank,
             })
         })
@@ -8805,7 +8805,7 @@ fn render_sequence_remote(
         .iter()
         .map(|&f| BinaryRenderedFrame {
             frame: f,
-            path: ba_frames::path_for(&out_dir, f, format)
+            path: ba_data_abi::frames::path_for(&out_dir, f, format)
                 .to_string_lossy()
                 .into_owned(),
             cached: false,
@@ -9519,7 +9519,7 @@ fn render_sequence_inner(
     let store = if !use_cache || unsealed_external || worker.is_some() {
         None
     } else {
-        ba_frames::Store::from_env()
+        ba_data_abi::frames::Store::from_env()
     };
     let mut cache_off = match (&store, size) {
         _ if !use_cache => Some("cache_disabled".to_owned()),
@@ -9600,7 +9600,7 @@ fn render_sequence_inner(
     let resume_active =
         format.is_png() && is_replica && metal_watchdog::active_tile_cap().is_some();
     let mut completed_in_stage = BTreeSet::new();
-    let mut render = |run: &[i32], stage: &Path| -> anyhow::Result<ba_frames::Provenance> {
+    let mut render = |run: &[i32], stage: &Path| -> anyhow::Result<ba_data_abi::frames::Provenance> {
         let eng: &mut NativeEngine = ctx.engine;
         if super::jobs::is_cancelled() {
             return Err(cancelled_render().into());
@@ -9664,7 +9664,7 @@ fn render_sequence_inner(
                     "elapsed_ms": 0.0,
                     "first_frame_ms": Value::Null,
                 }));
-                return Ok(ba_frames::Provenance::Exact);
+                return Ok(ba_data_abi::frames::Provenance::Exact);
             }
             if pending_frames.len() < run.len() {
                 remaining_owned = Some(pending_frames);
@@ -9672,7 +9672,7 @@ fn render_sequence_inner(
         }
         let target_run: &[i32] = remaining_owned.as_deref().unwrap_or(run);
         let sub_runs: Vec<&[i32]> = if remaining_owned.is_some() {
-            ba_frames::runs(target_run, step, target_run.len()).collect()
+            ba_data_abi::frames::runs(target_run, step, target_run.len()).collect()
         } else {
             vec![target_run]
         };
@@ -9798,7 +9798,7 @@ fn render_sequence_inner(
         }
         // Blender's sign padding for negative frame numbers differs by build.
         for &f in run {
-            let dst = ba_frames::path_for(stage, f, format);
+            let dst = ba_data_abi::frames::path_for(stage, f, format);
             if !dst.exists()
                 && format.is_png()
                 && let Some(src) = find_anim_file(stage, "frame_", f)
@@ -9814,21 +9814,21 @@ fn render_sequence_inner(
                 return Err(CommandError::new(ErrorCode::BlenderError, format!(
                     "Blender returned success but emitted no {} for frame {f} ({}). Check the renderer log and scene output settings.",
                     format.as_str(),
-                    ba_frames::path_for(&out_dir, f, format).display()
+                    ba_data_abi::frames::path_for(&out_dir, f, format).display()
                 )).into());
             }
         }
         Ok(if before == denoise::fallbacks() {
-            ba_frames::Provenance::Exact
+            ba_data_abi::frames::Provenance::Exact
         } else {
             // A CPU-denoised repair must never populate a GPU frame key.
-            ba_frames::Provenance::Mixed
+            ba_data_abi::frames::Provenance::Mixed
         })
     };
     let hit_frames = std::cell::RefCell::new(BTreeSet::new());
-    let progress = |event: ba_frames::Event<'_>| -> anyhow::Result<()> {
+    let progress = |event: ba_data_abi::frames::Event<'_>| -> anyhow::Result<()> {
         use super::jobs;
-        use ba_frames::Event;
+        use ba_data_abi::frames::Event;
         match event {
             Event::Hit(frame) => {
                 hit_frames.borrow_mut().insert(frame);
@@ -9879,7 +9879,7 @@ fn render_sequence_inner(
             .into_iter()
             .map(|r| r.stats)
             .collect(),
-        None => ba_frames::render_once_with_format(
+        None => ba_data_abi::frames::render_once_with_format(
             source,
             size,
             format,
@@ -9909,7 +9909,7 @@ fn render_sequence_inner(
         .zip(stats)
         .map(|(&frame, s)| {
             json!({
-                "frame":frame, "path":ba_frames::path_for(&out_dir,frame,format).to_string_lossy(),
+                "frame":frame, "path":ba_data_abi::frames::path_for(&out_dir,frame,format).to_string_lossy(),
                 "mean_luma":s.mean_luma, "clipped_pct":s.clipped_pct, "is_blank":s.is_blank,
             })
         })
@@ -10040,7 +10040,7 @@ fn render_sequence_inner(
         .iter()
         .map(|&f| BinaryRenderedFrame {
             frame: f,
-            path: ba_frames::path_for(&out_dir, f, format)
+            path: ba_data_abi::frames::path_for(&out_dir, f, format)
                 .to_string_lossy()
                 .into_owned(),
             cached: hits.contains(&f),
@@ -11001,7 +11001,7 @@ mod tests {
     #[test]
     fn sequence_chunks_carry_range_and_step() {
         let frames: Vec<i32> = (1..=7).step_by(2).collect();
-        let chunks = |size| ba_frames::runs(&frames, 2, size).collect::<Vec<_>>();
+        let chunks = |size| ba_data_abi::frames::runs(&frames, 2, size).collect::<Vec<_>>();
         assert_eq!(chunks(3), [&[1, 3, 5][..], &[7]]);
         assert_eq!(chunks(10), [&[1, 3, 5, 7][..]]);
         assert_eq!(chunks(1), [&[1], &[3], &[5], &[7]]);
@@ -12183,7 +12183,7 @@ mod tests {
             registered_commands: no_cmds,
         };
         let proof = freeze_sequence(&mut ctx, [32, 24], [32, 24, 100], None, "CPU", None).unwrap();
-        let store = ba_frames::Store::new(&store_dir);
+        let store = ba_data_abi::frames::Store::new(&store_dir);
         let (_, first) = store
             .resolve(&proof, &[1, 2], 1, 10, Some(&out_dir), |run, stage| {
                 render_sequence_run(
@@ -12333,7 +12333,7 @@ mod tests {
             .unwrap();
         eng.rna_set_f32_array("D.objects[\"Cam_B\"].location", &[5.0, 0.0, 2.0])
             .unwrap();
-        let store = ba_frames::Store::new(dir.path().join("store"));
+        let store = ba_data_abi::frames::Store::new(dir.path().join("store"));
         let out_a = dir.path().join("out_a");
         let out_b = dir.path().join("out_b");
         let no_cmds: &[String] = &[];
@@ -12347,7 +12347,7 @@ mod tests {
 
         let freeze_cam = |ctx: &mut CommandContext<'_>,
                           cam: &str,
-                          fmt: ba_frames::FrameFormat,
+                          fmt: ba_data_abi::frames::FrameFormat,
                           passes: &[String]| {
             freeze_sequence_with(
                 ctx,
@@ -12368,9 +12368,9 @@ mod tests {
             .unwrap()
         };
 
-        let proof_a1 = freeze_cam(&mut ctx, "Cam_A", ba_frames::FrameFormat::OpenExr, &[]);
+        let proof_a1 = freeze_cam(&mut ctx, "Cam_A", ba_data_abi::frames::FrameFormat::OpenExr, &[]);
         let hits_before = ctx.state.digest_cache.hits;
-        let proof_b1 = freeze_cam(&mut ctx, "Cam_B", ba_frames::FrameFormat::OpenExr, &[]);
+        let proof_b1 = freeze_cam(&mut ctx, "Cam_B", ba_data_abi::frames::FrameFormat::OpenExr, &[]);
         // Second camera reuses the cached SequenceCameraDigests without re-hashing the .blend.
         assert_eq!(ctx.state.digest_cache.hits, hits_before + 1);
         assert_ne!(
@@ -12379,7 +12379,7 @@ mod tests {
         );
 
         let render_exr =
-            |eng: &mut NativeEngine, run: &[i32], stage: &Path, fmt: ba_frames::FrameFormat| {
+            |eng: &mut NativeEngine, run: &[i32], stage: &Path, fmt: ba_data_abi::frames::FrameFormat| {
                 render_sequence_run_with(
                     eng,
                     run,
@@ -12399,14 +12399,14 @@ mod tests {
         // Sparse frames [1, 4] for Cam_A and Cam_B.
         let (_, ra1) = store
             .resolve(&proof_a1, &[1, 4], 1, 10, Some(&out_a), |run, stage| {
-                render_exr(ctx.engine, run, stage, ba_frames::FrameFormat::OpenExr)
+                render_exr(ctx.engine, run, stage, ba_data_abi::frames::FrameFormat::OpenExr)
             })
             .unwrap();
         assert_eq!((ra1.rendered, ra1.hit_verified), (2, 0));
         assert_eq!(ra1.runs, vec![[1, 1, 1], [4, 4, 1]]);
         let (_, rb1) = store
             .resolve(&proof_b1, &[1, 4], 1, 10, Some(&out_b), |run, stage| {
-                render_exr(ctx.engine, run, stage, ba_frames::FrameFormat::OpenExr)
+                render_exr(ctx.engine, run, stage, ba_data_abi::frames::FrameFormat::OpenExr)
             })
             .unwrap();
         assert_eq!((rb1.rendered, rb1.hit_verified), (2, 0));
@@ -12434,7 +12434,7 @@ mod tests {
         let (_, rb_expand) = store
             .resolve(&proof_b1, &[1, 2, 4], 1, 10, Some(&out_b), |run, stage| {
                 assert_eq!(run, &[2]);
-                render_exr(ctx.engine, run, stage, ba_frames::FrameFormat::OpenExr)
+                render_exr(ctx.engine, run, stage, ba_data_abi::frames::FrameFormat::OpenExr)
             })
             .unwrap();
         assert_eq!((rb_expand.rendered, rb_expand.hit_verified), (1, 2));
@@ -12445,8 +12445,8 @@ mod tests {
             .unwrap();
         ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
 
-        let proof_a2 = freeze_cam(&mut ctx, "Cam_A", ba_frames::FrameFormat::OpenExr, &[]);
-        let proof_b2 = freeze_cam(&mut ctx, "Cam_B", ba_frames::FrameFormat::OpenExr, &[]);
+        let proof_a2 = freeze_cam(&mut ctx, "Cam_A", ba_data_abi::frames::FrameFormat::OpenExr, &[]);
+        let proof_b2 = freeze_cam(&mut ctx, "Cam_B", ba_data_abi::frames::FrameFormat::OpenExr, &[]);
         assert_ne!(
             proof_a2.frame_key(1).unwrap(),
             proof_a1.frame_key(1).unwrap()
@@ -12465,7 +12465,7 @@ mod tests {
 
         let (_, ra_miss) = store
             .resolve(&proof_a2, &[1, 4], 1, 10, Some(&out_a), |run, stage| {
-                render_exr(ctx.engine, run, stage, ba_frames::FrameFormat::OpenExr)
+                render_exr(ctx.engine, run, stage, ba_data_abi::frames::FrameFormat::OpenExr)
             })
             .unwrap();
         assert_eq!((ra_miss.rendered, ra_miss.hit_verified), (2, 0));
@@ -12475,7 +12475,7 @@ mod tests {
         let proof_ml = freeze_cam(
             &mut ctx,
             "Cam_B",
-            ba_frames::FrameFormat::OpenExrMultilayer,
+            ba_data_abi::frames::FrameFormat::OpenExrMultilayer,
             &passes,
         );
         let out_ml = dir.path().join("out_ml");
@@ -12490,7 +12490,7 @@ mod tests {
                     on_timed_frame,
                     false,
                     true,
-                    ba_frames::FrameFormat::OpenExrMultilayer,
+                    ba_data_abi::frames::FrameFormat::OpenExrMultilayer,
                     Some(&[("depth", "Depth")]),
                 )
                 .map(|_| ())
@@ -12498,7 +12498,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!((rml1.rendered, rml1.hit_verified), (1, 0));
-        assert!(out_ml.join(ba_frames::binary::MANIFEST_FILE).is_file());
+        assert!(out_ml.join(ba_data_abi::frames::binary::MANIFEST_FILE).is_file());
         assert!(!out_ml.join("frames.json").exists());
         let (_, rml2) = store
             .resolve(&proof_ml, &[1], 1, 10, Some(&out_ml), |_, _| {
@@ -12516,7 +12516,7 @@ mod tests {
             "CPU",
             None,
             SequenceFreezeOpts {
-                format: ba_frames::FrameFormat::OpenExr,
+                format: ba_data_abi::frames::FrameFormat::OpenExr,
                 camera: Some("Cam_B"),
                 passes: &[],
                 film_transparent: None,
@@ -12533,7 +12533,7 @@ mod tests {
             "CPU",
             None,
             SequenceFreezeOpts {
-                format: ba_frames::FrameFormat::OpenExr,
+                format: ba_data_abi::frames::FrameFormat::OpenExr,
                 camera: Some("Cam_B"),
                 passes: &[],
                 film_transparent: None,

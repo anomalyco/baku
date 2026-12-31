@@ -2,7 +2,7 @@
 //! The host verifies a full SDNA round-trip before publishing the draft.
 use crate::{SceneStore, blend_bridge};
 use anyhow::{Context, Result, ensure};
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     scene::{LightType, ObjectType},
 };
@@ -21,7 +21,7 @@ for (const item of params.objects) {
 "#;
 
 pub fn import(path: &Path) -> Result<Value> {
-    let mut store = SceneStore::new(ba_scene_graph::Scene::default().build()?);
+    let mut store = SceneStore::new(ba_data_abi::scene_graph::Scene::default().build()?);
     let loaded = blend_bridge::load_blend_to_store(path, &mut store)?;
     let blend = loaded.sidecar.blend();
     let mut materials = vec![];
@@ -52,7 +52,7 @@ pub fn import(path: &Path) -> Result<Value> {
     let meshes = blend
         .meshes()
         .map(|m| m.map(|m| (m.old, m)))
-        .collect::<ba_blend::Result<std::collections::HashMap<_, _>>>()?;
+        .collect::<ba_data_abi::blend::Result<std::collections::HashMap<_, _>>>()?;
     let mut objects = vec![];
     for object in blend.objects() {
         if matches!(object.ty, ObjectType::Camera | ObjectType::Light)

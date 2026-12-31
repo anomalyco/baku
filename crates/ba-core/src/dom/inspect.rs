@@ -5,9 +5,9 @@
 //! and `ba_external_paths_json`.
 
 use super::{NativeEngine, Result, ShimError};
-use ba_blend::scene::{Camera, Light, Object};
-use ba_blend::{Blend, Value};
-use ba_scene_graph::Snapshot;
+use ba_data_abi::blend::scene::{Camera, Light, Object};
+use ba_data_abi::blend::{Blend, Value};
+use ba_data_abi::scene_graph::Snapshot;
 use serde_json::{Map, Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -420,7 +420,7 @@ fn snapshot_entities_map(
     file: &Blend<'_>,
     scene: Option<Value<'_>>,
     snapshot: &Snapshot,
-) -> HashMap<u64, ba_scene_graph::Entity> {
+) -> HashMap<u64, ba_data_abi::scene_graph::Entity> {
     let mut by_name = HashMap::new();
     for entity in crate::scene::entities(snapshot) {
         let Some(bytes) = snapshot.bytes(entity.name) else {
@@ -484,7 +484,7 @@ fn affine_json(t: &[f32; 12]) -> Json {
 
 fn snapshot_bbox(
     snapshot: &Snapshot,
-    entity: &ba_scene_graph::Entity,
+    entity: &ba_data_abi::scene_graph::Entity,
 ) -> Option<([f32; 3], [f32; 3])> {
     let view = snapshot.mesh_view(entity.geometry)?;
     if view.positions.is_empty() {
@@ -531,7 +531,7 @@ fn dom_mesh_bbox(file: &Blend<'_>, object: &Object) -> Option<([f32; 3], [f32; 3
 fn world_bbox_json(
     file: &Blend<'_>,
     snapshot: &Snapshot,
-    snap_map: &HashMap<u64, ba_scene_graph::Entity>,
+    snap_map: &HashMap<u64, ba_data_abi::scene_graph::Entity>,
     object: &Object,
 ) -> Option<Json> {
     let bbox = snap_map
@@ -543,7 +543,7 @@ fn world_bbox_json(
 
 fn world_matrix_json(
     _snapshot: &Snapshot,
-    snap_map: &HashMap<u64, ba_scene_graph::Entity>,
+    snap_map: &HashMap<u64, ba_data_abi::scene_graph::Entity>,
     object: &Object,
 ) -> Json {
     if let Some(entity) = snap_map.get(&object.old) {
@@ -579,7 +579,7 @@ fn constraints_json(file: &Blend<'_>, raw: Option<Value<'_>>) -> Vec<Json> {
     let Some(raw) = raw else {
         return Vec::new();
     };
-    let Ok(constraints) = ba_blend::pose::constraints(raw) else {
+    let Ok(constraints) = ba_data_abi::blend::pose::constraints(raw) else {
         return Vec::new();
     };
     constraints
@@ -786,7 +786,7 @@ fn action_fcurves_json(file: &Blend<'_>, raw_object: Option<Value<'_>>) -> Vec<J
     let Some(raw_object) = raw_object else {
         return Vec::new();
     };
-    let Some(adt) = ba_blend::rig::anim_data(raw_object) else {
+    let Some(adt) = ba_data_abi::blend::rig::anim_data(raw_object) else {
         return Vec::new();
     };
     if adt.action == 0 {
@@ -795,7 +795,7 @@ fn action_fcurves_json(file: &Blend<'_>, raw_object: Option<Value<'_>>) -> Vec<J
     let Some(action_value) = file.get(adt.action) else {
         return Vec::new();
     };
-    let Some(action) = ba_blend::rig::action(action_value) else {
+    let Some(action) = ba_data_abi::blend::rig::action(action_value) else {
         return Vec::new();
     };
     let mut curves: Vec<_> = action.slot_fcurves(adt.slot_handle).collect();
@@ -915,7 +915,7 @@ fn object_has_world_offset(object: &Object, raw: Option<Value<'_>>) -> bool {
     if object.rotmode != 1 {
         return false;
     }
-    let local = ba_blend::scene::mat4_from_trs(object.loc, object.rot, object.scale);
+    let local = ba_data_abi::blend::scene::mat4_from_trs(object.loc, object.rot, object.scale);
     for (r, row) in local.iter().enumerate() {
         for (c, &v) in row.iter().enumerate() {
             if (v - object.matrix_world[r][c]).abs() > 1e-5 {
@@ -927,9 +927,9 @@ fn object_has_world_offset(object: &Object, raw: Option<Value<'_>>) -> bool {
 }
 
 fn linked_socket_json(
-    tree: &ba_blend::material::NodeTree,
-    node: &ba_blend::material::Node,
-    socket: &ba_blend::material::Socket,
+    tree: &ba_data_abi::blend::material::NodeTree,
+    node: &ba_data_abi::blend::material::Node,
+    socket: &ba_data_abi::blend::material::Socket,
 ) -> Option<Json> {
     let link = tree.links.iter().find(|link| {
         link.to_node == node.old
@@ -950,7 +950,7 @@ fn world_value(_file: &Blend<'_>, scene: Value<'_>) -> Json {
     let Some(tree_value) = world.follow("nodetree").filter(|t| t.ty() == "bNodeTree") else {
         return Json::Object(out);
     };
-    let tree = ba_blend::material::NodeTree::from_value(tree_value);
+    let tree = ba_data_abi::blend::material::NodeTree::from_value(tree_value);
     let Some(output) = tree.nodes_of("ShaderNodeOutputWorld").next() else {
         return Json::Object(out);
     };
@@ -1032,7 +1032,7 @@ fn full_object_row(
     file: &Blend<'_>,
     eval_file: &Blend<'_>,
     snapshot: &Snapshot,
-    snap_map: &HashMap<u64, ba_scene_graph::Entity>,
+    snap_map: &HashMap<u64, ba_data_abi::scene_graph::Entity>,
     object: &Object,
     include_bounds: bool,
 ) -> Json {
@@ -1096,7 +1096,7 @@ fn full_object_row(
         );
     }
     if let Some(data) = raw.and_then(|r| r.follow("data"))
-        && let Ok(Some(keys)) = ba_blend::shape::shape_keys(data)
+        && let Ok(Some(keys)) = ba_data_abi::blend::shape::shape_keys(data)
     {
         row.insert("key_blocks_count".into(), json!(keys.blocks.len() as i64));
     }
@@ -1326,7 +1326,7 @@ fn sample_object_transform(file: &Blend<'_>, object: &mut Object, frame: f32) {
     let Some(raw) = file.get(object.old) else {
         return;
     };
-    let Some(data) = ba_blend::rig::anim_data(raw) else {
+    let Some(data) = ba_data_abi::blend::rig::anim_data(raw) else {
         return;
     };
     if data.action == 0 && data.tracks.is_empty() {
@@ -1375,7 +1375,7 @@ fn sample_object_transform(file: &Blend<'_>, object: &mut Object, frame: f32) {
 
 fn sample_shape_key_values(
     blend: &Blend<'_>,
-    keys: &ba_blend::shape::ShapeKeys,
+    keys: &ba_data_abi::blend::shape::ShapeKeys,
     frame: f32,
 ) -> Vec<f32> {
     let base: Vec<f32> = keys.blocks.iter().map(|block| block.value).collect();
@@ -1385,7 +1385,7 @@ fn sample_shape_key_values(
     let Some(key) = blend.get(keys.old).filter(|value| value.ty() == "Key") else {
         return base;
     };
-    let Some(data) = ba_blend::rig::anim_data(key) else {
+    let Some(data) = ba_data_abi::blend::rig::anim_data(key) else {
         return base;
     };
     let actions: Vec<_> = blend.actions().collect();
@@ -1579,7 +1579,7 @@ fn object_detail_value(
     );
     let data = raw.and_then(|r| r.follow("data"));
     if let Some(data) = data
-        && let Ok(Some(keys)) = ba_blend::shape::shape_keys(data)
+        && let Ok(Some(keys)) = ba_data_abi::blend::shape::shape_keys(data)
     {
         let sampled = evaluate
             .then(|| sample_shape_key_values(eval_file.unwrap_or(file), &keys, sample_frame));
@@ -1906,7 +1906,7 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
         if !controls.is_empty() {
             ad.insert("controls".into(), Json::Array(controls));
         }
-        if let Some(adt) = raw.and_then(|r| ba_blend::rig::anim_data(r))
+        if let Some(adt) = raw.and_then(|r| ba_data_abi::blend::rig::anim_data(r))
             && adt.action != 0
             && let Some(name) = name_of_old(file, adt.action)
         {
@@ -1922,7 +1922,7 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
     }
 
     let mut action_users: HashMap<u64, Vec<String>> = HashMap::new();
-    if let Some(adt) = ba_blend::rig::anim_data(scene)
+    if let Some(adt) = ba_data_abi::blend::rig::anim_data(scene)
         && adt.action != 0
     {
         action_users
@@ -1932,7 +1932,7 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
     }
     for object in &objects {
         if let Some(raw) = file.get(object.old) {
-            if let Some(adt) = ba_blend::rig::anim_data(raw)
+            if let Some(adt) = ba_data_abi::blend::rig::anim_data(raw)
                 && adt.action != 0
             {
                 action_users
@@ -1941,7 +1941,7 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
                     .push(object.name.clone());
             }
             if let Some(data) = raw.follow("data")
-                && let Some(adt) = ba_blend::rig::anim_data(data)
+                && let Some(adt) = ba_data_abi::blend::rig::anim_data(data)
                 && adt.action != 0
             {
                 action_users
@@ -2238,7 +2238,7 @@ impl NativeEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_blend::{Compression, writer};
+    use ba_data_abi::blend::{Compression, writer};
 
     fn cube_engine() -> Result<NativeEngine> {
         let positions = vec![

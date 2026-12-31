@@ -1,7 +1,7 @@
 //! Blender 5.3 `MOD_meshdeform.cc` evaluator for bound static and dynamic
 //! Mesh Deform cages (`bindcagecos`, `bindinfluences`/`bindoffsets`,
 //! `bindweights` legacy fallback, and `dyngrid`/`dyninfluences`/`dynverts`).
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     mesh::Mesh,
     scene::{Object, ObjectType},

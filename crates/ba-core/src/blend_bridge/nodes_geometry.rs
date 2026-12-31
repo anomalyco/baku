@@ -6,7 +6,7 @@
 //! None so the caller can fall through to the other native paths.
 
 use anyhow::{Result, anyhow, bail, ensure};
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     material::{Link, Node, NodeTree, Socket, SocketValue},
     mesh::Mesh as BlendMesh,
@@ -1612,8 +1612,8 @@ pub(in crate::blend_bridge) fn bind(file: &Blend<'_>, objects: &mut [Object]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_blend::Compression;
-    use ba_blend::writer;
+    use ba_data_abi::blend::Compression;
+    use ba_data_abi::blend::writer;
 
     fn socket(
         old: u64,

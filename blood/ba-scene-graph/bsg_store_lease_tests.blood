@@ -1,0 +1,1443 @@
+namespace ba_scene_graph
+
+// Native Blood tests for the pure MVCC scene store, BSG1 lease descriptors,
+// and live capability-backed region/epoch transport.
+
+priv fn tb3_id(n: u32) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    out[0] = (n & 0xffu32).to_u8()
+    out[1] = ((n >> 8u32) & 0xffu32).to_u8()
+    out[2] = ((n >> 16u32) & 0xffu32).to_u8()
+    out[3] = ((n >> 24u32) & 0xffu32).to_u8()
+    out
+}
+
+priv fn tb3_ids1(a: [u8; 16]) -> Vec<[u8; 16]> {
+    let v = Vec.new<[u8; 16]>()
+    v.push(a)
+    v
+}
+
+priv fn tb3_ids2(a: [u8; 16], b: [u8; 16]) -> Vec<[u8; 16]> {
+    let v = Vec.new<[u8; 16]>()
+    v.push(a)
+    v.push(b)
+    v
+}
+
+priv fn tb3_vec_eq_ids(a: Vec<[u8; 16]>, b: Vec<[u8; 16]>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if !id_eq(a[i], b[i]) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn tb3_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn tb3_hashes_eq(a: Vec<[u8; 32]>, b: Vec<[u8; 32]>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if !h_eq(a[i], b[i]) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn tb3_has_pair(v: Vec<([u8; 16], str)>, id: [u8; 16], field: str) -> bool {
+    let i: u64 = 0u64
+    while i < v.len() {
+        match v.get_view(i) {
+            .Some(p) => {
+                if id_eq(p.0, id) && p.1 == field {
+                    return true
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn tb3_empty_ops() -> Vec<SceneOp> {
+    Vec.new<SceneOp>()
+}
+
+priv fn tb3_one(op: SceneOp) -> Vec<SceneOp> {
+    let v = Vec.new<SceneOp>()
+    v.push(op.clone())
+    v
+}
+
+priv fn tb3_fields1(edit: FieldEdit) -> Vec<FieldEdit> {
+    let v = Vec.new<FieldEdit>()
+    v.push(edit.clone())
+    v
+}
+
+priv fn tb3_put(id: [u8; 16], x: f32) -> SceneOp {
+    let e = Entity.new(id)
+    e.transform[3] = x
+    SceneOp.Put { entity: e }
+}
+
+priv fn tb3_del(id: [u8; 16]) -> SceneOp {
+    SceneOp.Delete { id: id }
+}
+
+priv fn tb3_field_transform(id: [u8; 16], x: f32) -> FieldEdit {
+    let t = identity_affine()
+    t[3] = x
+    FieldEdit.Transform { id: id, transform: t }
+}
+
+priv fn tb3_field_visibility(id: [u8; 16], v: u32) -> FieldEdit {
+    FieldEdit.Visibility { id: id, visibility: v }
+}
+
+priv fn tb3_init_color(mut scene: Scene) {
+    match scene.resources.string("scene_linear") {
+        .Ok(h) => { scene.color.linear_space = h }
+        .Err(_) => assert false,
+    }
+    match scene.resources.string("sRGB") {
+        .Ok(h) => { scene.color.display = h }
+        .Err(_) => assert false,
+    }
+    match scene.resources.string("Standard") {
+        .Ok(h) => { scene.color.view = h }
+        .Err(_) => assert false,
+    }
+}
+
+priv fn tb3_empty_snapshot() -> Snapshot {
+    let scene = Scene { resources: Resources.new() }
+    tb3_init_color(mut scene)
+    match scene.build() {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            Snapshot {}
+        }
+    }
+}
+
+priv fn tb3_scene_snapshot() -> Snapshot {
+    let a = tb3_id(1u32)
+    let b = tb3_id(2u32)
+    let scene = Scene { resources: Resources.new() }
+    tb3_init_color(mut scene)
+    let ea = Entity.new(a)
+    ea.transform[3] = 1.5f32
+    ea.visibility = 7u32
+    scene.entities.insert(id_to_key(a), ea)
+    let eb = Entity.new(b)
+    eb.transform[3] = 2.25f32
+    scene.entities.insert(id_to_key(b), eb)
+    match scene.build() {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            Snapshot {}
+        }
+    }
+}
+
+priv fn tb3_receipt(res: Result<CommitReceipt, ConflictError>) -> CommitReceipt {
+    match res {
+        .Ok(v) => v.clone(),
+        .Err(_) => {
+            assert false
+            CommitReceipt {}
+        }
+    }
+}
+
+priv fn tb3_conflict(res: Result<CommitReceipt, ConflictError>) -> ConflictError {
+    match res {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            assert false
+            ConflictError {}
+        }
+    }
+}
+
+priv fn tb3_snap_ok(res: Result<Snapshot, BsgError>) -> Snapshot {
+    match res {
+        .Ok(v) => v.clone(),
+        .Err(_) => {
+            assert false
+            Snapshot {}
+        }
+    }
+}
+
+priv fn tb3_snap_err(res: Result<Snapshot, BsgError>) -> BsgError {
+    match res {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            assert false
+            BsgError.Invalid { msg: "unexpected ok" }
+        }
+    }
+}
+
+priv fn tb3_delta(res: Option<RevisionDelta>) -> RevisionDelta {
+    match res {
+        .Some(v) => v.clone(),
+        .None => {
+            assert false
+            RevisionDelta {}
+        }
+    }
+}
+
+priv fn tb3_round(n: u64, block: u64) -> u64 {
+    let base = if n < 1u64 { 1u64 } else { n }
+    let rem = base % block
+    if rem == 0u64 {
+        base
+    } else {
+        base + (block - rem)
+    }
+}
+
+priv fn tb3_locator_eq(a: Locator, b: Locator) -> bool {
+    h_eq(a.hash, b.hash)
+        && a.region_slot == b.region_slot
+        && a.flags == b.flags
+        && a.offset == b.offset
+        && a.allocation_len == b.allocation_len
+}
+
+priv fn tb3_desc_bytes(res: Result<Vec<u8>, BsgError>) -> Vec<u8> {
+    match res {
+        .Ok(v) => v.clone(),
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        }
+    }
+}
+
+priv fn tb3_desc_ok(res: Result<LeaseDescriptor, BsgError>) -> LeaseDescriptor {
+    match res {
+        .Ok(v) => v.clone(),
+        .Err(_) => {
+            assert false
+            LeaseDescriptor {
+                lease_id: 0u64,
+                revision: 0u64,
+                root: [0u8; 32],
+                entries: Vec.new<Locator>(),
+            }
+        }
+    }
+}
+
+priv fn tb3_desc_err(res: Result<LeaseDescriptor, BsgError>) -> BsgError {
+    match res {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            assert false
+            BsgError.Invalid { msg: "unexpected ok" }
+        }
+    }
+}
+
+priv fn tb3_ranges_ok(res: Result<(u64, Vec<LeaseRange>), BsgError>) -> (u64, Vec<LeaseRange>) {
+    match res {
+        .Ok(v) => (v.0, v.1.clone()),
+        .Err(_) => {
+            assert false
+            (0u64, Vec.new<LeaseRange>())
+        }
+    }
+}
+
+priv fn tb3_ranges_err(res: Result<(u64, Vec<LeaseRange>), BsgError>) -> BsgError {
+    match res {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            assert false
+            BsgError.Invalid { msg: "unexpected ok" }
+        }
+    }
+}
+
+priv fn tb3_region_ok(res: Result<Region, BsgError>) -> Region {
+    match res {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Region { handle: 0u64 }
+        }
+    }
+}
+
+priv fn tb3_region_err(res: Result<Region, BsgError>) -> BsgError {
+    match res {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            assert false
+            BsgError.Invalid { msg: "unexpected ok" }
+        }
+    }
+}
+
+priv fn tb3_map_ptr_ok(res: Result<u64, BsgError>) -> u64 {
+    match res {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            0u64
+        }
+    }
+}
+
+priv fn tb3_map_ptr_err(res: Result<u64, BsgError>) -> BsgError {
+    match res {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            assert false
+            BsgError.Invalid { msg: "unexpected ok" }
+        }
+    }
+}
+
+priv fn tb3_unit_err(res: Result<(), BsgError>) -> BsgError {
+    match res {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            assert false
+            BsgError.Invalid { msg: "unexpected ok" }
+        }
+    }
+}
+
+priv fn tb3_map_err(res: Result<ReadLease, BsgError>) -> BsgError {
+    match res {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            assert false
+            BsgError.Invalid { msg: "unexpected ok" }
+        }
+    }
+}
+
+priv fn tb3_lease_desc_aligned(align: Alignment, root: [u8; 32], h1: [u8; 32], h2: [u8; 32], h3: [u8; 32]) -> LeaseDescriptor {
+    let block = Alignment.bytes(align)
+    let l1 = tb3_round(10u64, block)
+    let l2 = tb3_round(64u64, block)
+    let l3 = tb3_round(0u64, block)
+    let entries = Vec.new<Locator>()
+    entries.push(Locator {
+        hash: h1,
+        region_slot: 0u32,
+        flags: 0u32,
+        offset: 0u64,
+        allocation_len: l1,
+    })
+    entries.push(Locator {
+        hash: h2,
+        region_slot: 0u32,
+        flags: 0u32,
+        offset: l1,
+        allocation_len: l2,
+    })
+    entries.push(Locator {
+        hash: h3,
+        region_slot: 0u32,
+        flags: 0u32,
+        offset: l1 + l2,
+        allocation_len: l3,
+    })
+    LeaseDescriptor {
+        lease_id: 9u64,
+        revision: 5u64,
+        root: root,
+        entries: entries,
+    }
+}
+
+test "bsg store stale disjoint rebase, format strings, and subscriptions" {
+    let a = tb3_id(1u32)
+    let b = tb3_id(2u32)
+    let c = tb3_id(3u32)
+    let d = tb3_id(4u32)
+    let initial = tb3_empty_snapshot()
+    let store = SceneStoreState.new(initial)
+    let sub = store.subscribe("cursor")
+    assert sub.subscriber_id() == "cursor"
+    assert sub.cursor() == 0u64
+    assert store.head().revision() == 0u64
+    match store.pin(0u64) {
+        .Some(p) => assert p.revision() == 0u64,
+        .None => assert false,
+    }
+    match store.pin(99u64) {
+        .None => {}
+        .Some(_) => assert false,
+    }
+
+    let first = tb3_receipt(store.commit(CommitRequest.new(0u64, "test", tb3_one(tb3_put(a, 1.0f32)))))
+    assert first.revision == 1u64
+    assert first.bytes_written > 0u64
+    assert store.head().revision() == 1u64
+    assert h_eq(store.head().root(), first.root)
+    match store.head().entity(a) {
+        .Some(e) => assert e.transform[3] == 1.0f32,
+        .None => assert false,
+    }
+
+    let second = tb3_receipt(store.commit(CommitRequest.new(0u64, "test", tb3_one(tb3_put(b, 2.0f32)))))
+    assert second.revision == 2u64
+    assert store.head().revision() == 2u64
+    match store.head().entity(a) {
+        .Some(e) => assert e.transform[3] == 1.0f32,
+        .None => assert false,
+    }
+    match store.head().entity(b) {
+        .Some(e) => assert e.transform[3] == 2.0f32,
+        .None => assert false,
+    }
+
+    let third = tb3_receipt(store.commit(CommitRequest.new(2u64, "test", tb3_one(tb3_put(a, 9.0f32)))))
+    assert third.revision == 3u64
+
+    let conflict_ops = Vec.new<SceneOp>()
+    conflict_ops.push(tb3_put(a, 4.0f32))
+    conflict_ops.push(tb3_put(c, 3.0f32))
+    let conflict = tb3_conflict(store.commit(CommitRequest.new(1u64, "test", conflict_ops)))
+    assert conflict.base_revision == 1u64
+    assert conflict.head_revision == 3u64
+    assert ConflictCause.format(conflict.cause) == "stale base revision"
+    assert conflict.conflicting_entities.len() == 1u64
+    assert id_eq(conflict.conflicting_entities[0u64], a)
+    assert ConflictError.format(conflict) == "stale base revision (base revision 1, head revision 3, 1 conflicting entities)"
+
+    let fourth = tb3_receipt(store.commit(CommitRequest.new(1u64, "test", tb3_one(tb3_put(c, 3.0f32)))))
+    assert fourth.revision == 4u64
+    assert store.head().revision() == 4u64
+
+    let ce_stale = ConflictError {
+        base_revision: 1u64,
+        head_revision: 3u64,
+        conflicting_entities: tb3_ids2(a, b),
+        cause: ConflictCause.StaleBase,
+    }
+    assert ConflictError.format(ce_stale) == "stale base revision (base revision 1, head revision 3, 2 conflicting entities)"
+    let ce_reuse = ConflictError {
+        base_revision: 2u64,
+        head_revision: 2u64,
+        conflicting_entities: tb3_ids1(d),
+        cause: ConflictCause.DeletedIdReuse,
+    }
+    assert ConflictError.format(ce_reuse) == "deleted ID reuse (base revision 2, head revision 2, 1 conflicting entities)"
+    let ce_invalid = ConflictError {
+        base_revision: 0u64,
+        head_revision: 5u64,
+        conflicting_entities: tb3_ids1(a),
+        cause: ConflictCause.Invalid { reason: "unknown entity" },
+    }
+    assert ConflictError.format(ce_invalid) == "invalid operation: unknown entity (base revision 0, head revision 5, 1 conflicting entities)"
+    let ce_exhausted = ConflictError {
+        base_revision: 7u64,
+        head_revision: 8u64,
+        conflicting_entities: Vec.new<[u8; 16]>(),
+        cause: ConflictCause.RevisionExhausted,
+    }
+    assert ConflictError.format(ce_exhausted) == "revision counter exhausted (base revision 7, head revision 8, 0 conflicting entities)"
+    assert ConflictCause.format(ConflictCause.StaleBase) == "stale base revision"
+    assert ConflictCause.format(ConflictCause.DeletedIdReuse) == "deleted ID reuse"
+    assert ConflictCause.format(ConflictCause.Invalid { reason: "unknown entity" }) == "invalid operation: unknown entity"
+    assert ConflictCause.format(ConflictCause.RevisionExhausted) == "revision counter exhausted"
+
+    let d1 = tb3_delta(sub.try_recv(store))
+    assert d1.revision == 1u64
+    assert d1.parent_revision == 0u64
+    assert h_eq(d1.root, first.root)
+    assert d1.actor_id == "test"
+    assert tb3_vec_eq_ids(d1.added_entities, tb3_ids1(a))
+    assert d1.modified_entities.len() == 0u64
+    assert d1.removed_entities.len() == 0u64
+    assert tb3_hashes_eq(d1.changed_slabs, first.changed_slabs)
+    assert tb3_has_pair(d1.changed_fields, a, "added")
+
+    let d2 = tb3_delta(sub.try_recv(store))
+    assert d2.revision == 2u64
+    assert d2.parent_revision == 1u64
+    assert h_eq(d2.root, second.root)
+    assert tb3_vec_eq_ids(d2.added_entities, tb3_ids1(b))
+
+    let d3 = tb3_delta(sub.try_recv(store))
+    assert d3.revision == 3u64
+    assert d3.parent_revision == 2u64
+    assert h_eq(d3.root, third.root)
+    assert tb3_vec_eq_ids(d3.modified_entities, tb3_ids1(a))
+    assert d3.added_entities.len() == 0u64
+    assert d3.removed_entities.len() == 0u64
+    assert tb3_has_pair(d3.changed_fields, a, "transform")
+
+    let d4 = tb3_delta(sub.try_recv(store))
+    assert d4.revision == 4u64
+    assert d4.parent_revision == 3u64
+    assert h_eq(d4.root, fourth.root)
+    assert tb3_vec_eq_ids(d4.added_entities, tb3_ids1(c))
+    assert sub.cursor() == 4u64
+    match sub.try_recv(store) {
+        .None => {}
+        .Some(_) => assert false,
+    }
+    match store.delta_after(0u64) {
+        .Some(v) => assert v.revision == 1u64,
+        .None => assert false,
+    }
+    match store.delta_after(4u64) {
+        .None => {}
+        .Some(_) => assert false,
+    }
+    match store.delta_after(std.u64.MAX) {
+        .None => {}
+        .Some(_) => assert false,
+    }
+    match store.pin(2u64) {
+        .Some(p) => assert h_eq(p.root(), second.root),
+        .None => assert false,
+    }
+}
+
+test "bsg store checkout ABA, pins, and unknown revision" {
+    let a = tb3_id(1u32)
+    let b = tb3_id(2u32)
+    let c = tb3_id(3u32)
+    let store = SceneStoreState.new(tb3_empty_snapshot())
+    let rev0 = match store.pin(0u64) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        }
+    }
+    let sub = store.subscribe("cursor")
+    let first = tb3_receipt(store.commit(CommitRequest.new(0u64, "test", tb3_one(tb3_put(a, 1.0f32)))))
+    let second = tb3_receipt(store.commit(CommitRequest.new(1u64, "test", tb3_one(tb3_put(b, 2.0f32)))))
+    let checked = tb3_snap_ok(store.checkout_revision(0u64))
+    assert checked.revision() == 3u64
+    assert h_eq(checked.root(), rev0.root())
+    match checked.entity(a) {
+        .None => {}
+        .Some(_) => assert false,
+    }
+    assert store.head().revision() == 3u64
+    assert h_eq(store.head().root(), rev0.root())
+    let p1 = match store.pin(1u64) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert h_eq(p1.root(), first.root)
+    let p2 = match store.pin(2u64) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert h_eq(p2.root(), second.root)
+
+    let d1 = tb3_delta(sub.try_recv(store))
+    assert d1.revision == 1u64
+    assert d1.parent_revision == 0u64
+    let d2 = tb3_delta(sub.try_recv(store))
+    assert d2.revision == 2u64
+    assert d2.parent_revision == 1u64
+    let d3 = tb3_delta(sub.try_recv(store))
+    assert d3.revision == 3u64
+    assert d3.parent_revision == 2u64
+    assert h_eq(d3.root, rev0.root())
+    assert d3.actor_id == "checkout"
+    match d3.checkout_from {
+        .Some(src) => assert src == 0u64,
+        .None => assert false,
+    }
+    assert d3.added_entities.len() == 0u64
+    assert d3.modified_entities.len() == 0u64
+    assert d3.removed_entities.len() == 0u64
+    assert d3.changed_slabs.len() == 0u64
+    match sub.try_recv(store) {
+        .None => {}
+        .Some(_) => assert false,
+    }
+
+    let stale = tb3_conflict(store.commit(CommitRequest.new(2u64, "test", tb3_one(tb3_del(a)))))
+    assert stale.base_revision == 2u64
+    assert stale.head_revision == 3u64
+    assert ConflictCause.format(stale.cause) == "stale base revision"
+    assert stale.conflicting_entities.len() == 1u64
+    assert id_eq(stale.conflicting_entities[0u64], a)
+    assert ConflictError.format(stale) == "stale base revision (base revision 2, head revision 3, 1 conflicting entities)"
+
+    let rebased = tb3_receipt(store.commit(CommitRequest.new(2u64, "test", tb3_one(tb3_put(c, 3.0f32)))))
+    assert rebased.revision == 4u64
+    match store.head().entity(a) {
+        .None => {}
+        .Some(_) => assert false,
+    }
+    match store.head().entity(c) {
+        .Some(e) => assert e.transform[3] == 3.0f32,
+        .None => assert false,
+    }
+
+    let undo = tb3_snap_ok(store.checkout_revision(1u64))
+    assert undo.revision() == 5u64
+    assert h_eq(undo.root(), first.root)
+    match undo.entity(a) {
+        .Some(e) => assert e.transform[3] == 1.0f32,
+        .None => assert false,
+    }
+    match undo.entity(c) {
+        .None => {}
+        .Some(_) => assert false,
+    }
+    let redo = tb3_snap_ok(store.checkout_revision(3u64))
+    assert redo.revision() == 6u64
+    assert h_eq(redo.root(), rev0.root())
+    match redo.entity(a) {
+        .None => {}
+        .Some(_) => assert false,
+    }
+    let same = tb3_snap_ok(store.checkout_revision(6u64))
+    assert same.revision() == 6u64
+    assert h_eq(same.root(), rev0.root())
+    assert store.head().revision() == 6u64
+    let err = tb3_snap_err(store.checkout_revision(99u64))
+    assert BsgError.format(err) == "BSG1: unknown revision"
+}
+
+test "bsg store deleted id reuse and restored edit" {
+    let d = tb3_id(4u32)
+    let store = SceneStoreState.new(tb3_empty_snapshot())
+    let first = tb3_receipt(store.commit(CommitRequest.new(0u64, "test", tb3_one(tb3_put(d, 1.0f32)))))
+    assert first.revision == 1u64
+    let second = tb3_receipt(store.commit(CommitRequest.new(1u64, "test", tb3_one(tb3_del(d)))))
+    assert second.revision == 2u64
+    assert store.head().revision() == 2u64
+    match store.head().entity(d) {
+        .None => {}
+        .Some(_) => assert false,
+    }
+    let conflict = tb3_conflict(store.commit(CommitRequest.new(2u64, "test", tb3_one(tb3_put(d, 2.0f32)))))
+    assert conflict.base_revision == 2u64
+    assert conflict.head_revision == 2u64
+    assert ConflictCause.format(conflict.cause) == "deleted ID reuse"
+    assert conflict.conflicting_entities.len() == 1u64
+    assert id_eq(conflict.conflicting_entities[0u64], d)
+    assert ConflictError.format(conflict) == "deleted ID reuse (base revision 2, head revision 2, 1 conflicting entities)"
+
+    let restored = tb3_snap_ok(store.checkout_revision(1u64))
+    assert restored.revision() == 3u64
+    match restored.entity(d) {
+        .Some(e) => assert e.transform[3] == 1.0f32,
+        .None => assert false,
+    }
+    let edited = tb3_receipt(store.commit(CommitRequest.new(3u64, "test", tb3_one(tb3_put(d, 4.0f32)))))
+    assert edited.revision == 4u64
+    match store.head().entity(d) {
+        .Some(e) => assert e.transform[3] == 4.0f32,
+        .None => assert false,
+    }
+    match store.pin(1u64) {
+        .Some(p) => match p.entity(d) {
+            .Some(e) => assert e.transform[3] == 1.0f32,
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    match store.pin(2u64) {
+        .Some(p) => match p.entity(d) {
+            .None => {}
+            .Some(_) => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+test "bsg store three-way field merge and role precedence" {
+    let a = tb3_id(1u32)
+    let store = SceneStoreState.new(tb3_empty_snapshot())
+    let first = tb3_receipt(store.commit(CommitRequest.new(0u64, "test", tb3_one(tb3_put(a, 1.0f32)))))
+    assert first.revision == 1u64
+    let base_e = match store.head().entity(a) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        }
+    }
+    let left = base_e.clone()
+    let right = base_e.clone()
+    left.transform[3] = 8.0f32
+    right.visibility = 2u32
+    let r2 = tb3_receipt(store.commit(CommitRequest.new(1u64, "test", tb3_one(SceneOp.Put { entity: left }))))
+    let r3 = tb3_receipt(store.commit(CommitRequest.new(1u64, "test", tb3_one(SceneOp.Put { entity: right }))))
+    assert r2.revision == 2u64
+    assert r3.revision == 3u64
+    let merged = match store.head().entity(a) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert merged.transform[3] == 8.0f32
+    assert merged.visibility == 2u32
+    let back = merged.clone()
+    back.transform[3] = 0.0f32
+    let r4 = tb3_receipt(store.commit(CommitRequest.new(3u64, "test", tb3_one(SceneOp.Put { entity: back }))))
+    assert r4.revision == 4u64
+    let stale_e = match store.pin(1u64) {
+        .Some(p) => match p.entity(a) {
+            .Some(v) => v,
+            .None => {
+                assert false
+                return
+            }
+        },
+        .None => {
+            assert false
+            return
+        }
+    }
+    stale_e.transform[3] = 99.0f32
+    let conflict = tb3_conflict(store.commit(CommitRequest.new(1u64, "test", tb3_one(SceneOp.Put { entity: stale_e }))))
+    assert conflict.base_revision == 1u64
+    assert conflict.head_revision == 4u64
+    assert ConflictCause.format(conflict.cause) == "stale base revision"
+    assert conflict.conflicting_entities.len() == 1u64
+    assert id_eq(conflict.conflicting_entities[0u64], a)
+    match store.pin(1u64) {
+        .Some(p) => match p.entity(a) {
+            .Some(e) => assert e.transform[3] == 1.0f32,
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+
+    let vis_ok = tb3_receipt(store.commit_as(CommitRequest.new(4u64, "ui", tb3_empty_ops()), ActorRole.Ui, tb3_fields1(tb3_field_visibility(a, 5u32))))
+    assert vis_ok.revision == 5u64
+    let tr_ok = tb3_receipt(store.commit_as(CommitRequest.new(4u64, "agent", tb3_empty_ops()), ActorRole.Agent, tb3_fields1(tb3_field_transform(a, 6.0f32))))
+    assert tr_ok.revision == 6u64
+    match store.head().entity(a) {
+        .Some(e) => {
+            assert e.visibility == 5u32
+            assert e.transform[3] == 6.0f32
+        }
+        .None => assert false,
+    }
+    let same = tb3_conflict(store.commit_as(CommitRequest.new(5u64, "agent", tb3_empty_ops()), ActorRole.Agent, tb3_fields1(tb3_field_transform(a, 7.0f32))))
+    assert same.base_revision == 5u64
+    assert same.head_revision == 6u64
+    assert ConflictCause.format(same.cause) == "stale base revision"
+    assert same.conflicting_entities.len() == 1u64
+    assert id_eq(same.conflicting_entities[0u64], a)
+    assert ConflictError.format(same) == "stale base revision (base revision 5, head revision 6, 1 conflicting entities)"
+
+    let s2 = SceneStoreState.new(tb3_empty_snapshot())
+    let _init2 = tb3_receipt(s2.commit(CommitRequest.new(0u64, "test", tb3_one(tb3_put(a, 1.0f32)))))
+    let sub = s2.subscribe("w")
+    let ui = tb3_receipt(s2.commit_as(CommitRequest.new(1u64, "ui", tb3_empty_ops()), ActorRole.Ui, tb3_fields1(tb3_field_transform(a, 2.0f32))))
+    assert ui.revision == 2u64
+    let d_ui = tb3_delta(sub.try_recv(s2))
+    assert d_ui.revision == 2u64
+    assert tb3_has_pair(d_ui.changed_fields, a, "transform")
+    assert d_ui.superseded.len() == 0u64
+    let agent = tb3_receipt(s2.commit_as(CommitRequest.new(1u64, "agent", tb3_empty_ops()), ActorRole.Agent, tb3_fields1(tb3_field_transform(a, 3.0f32))))
+    assert agent.revision == 3u64
+    let d_agent = tb3_delta(sub.try_recv(s2))
+    assert d_agent.revision == 3u64
+    assert tb3_has_pair(d_agent.changed_fields, a, "transform")
+    assert tb3_has_pair(d_agent.superseded, a, "transform")
+    match s2.head().entity(a) {
+        .Some(e) => assert e.transform[3] == 3.0f32,
+        .None => assert false,
+    }
+
+    let s3 = SceneStoreState.new(tb3_empty_snapshot())
+    let _init3 = tb3_receipt(s3.commit(CommitRequest.new(0u64, "test", tb3_one(tb3_put(a, 1.0f32)))))
+    let sub3 = s3.subscribe("w")
+    let a_ok = tb3_receipt(s3.commit_as(CommitRequest.new(1u64, "agent", tb3_empty_ops()), ActorRole.Agent, tb3_fields1(tb3_field_transform(a, 2.0f32))))
+    assert a_ok.revision == 2u64
+    let ui_same = tb3_receipt(s3.commit_as(CommitRequest.new(1u64, "ui", tb3_empty_ops()), ActorRole.Ui, tb3_fields1(tb3_field_transform(a, 2.0f32))))
+    assert ui_same.revision == 3u64
+    let a_conflict = tb3_conflict(s3.commit_as(CommitRequest.new(1u64, "agent", tb3_empty_ops()), ActorRole.Agent, tb3_fields1(tb3_field_transform(a, 3.0f32))))
+    assert ConflictCause.format(a_conflict.cause) == "stale base revision"
+    assert a_conflict.conflicting_entities.len() == 1u64
+    let d_a = tb3_delta(sub3.try_recv(s3))
+    assert d_a.revision == 2u64
+    assert d_a.superseded.len() == 0u64
+    let d_converged = tb3_delta(sub3.try_recv(s3))
+    assert d_converged.revision == 3u64
+    assert d_converged.changed_fields.len() == 0u64
+    assert d_converged.superseded.len() == 0u64
+    match sub3.try_recv(s3) {
+        .None => {}
+        .Some(_) => assert false,
+    }
+
+    let s4 = SceneStoreState.new(tb3_empty_snapshot())
+    let _init4 = tb3_receipt(s4.commit(CommitRequest.new(0u64, "test", tb3_one(tb3_put(a, 1.0f32)))))
+    let _ui4 = tb3_receipt(s4.commit_as(CommitRequest.new(1u64, "ui", tb3_empty_ops()), ActorRole.Ui, tb3_fields1(tb3_field_transform(a, 2.0f32))))
+    let confirm4 = tb3_receipt(s4.commit_as(CommitRequest.new(1u64, "agent", tb3_empty_ops()), ActorRole.Agent, tb3_fields1(tb3_field_transform(a, 2.0f32))))
+    assert confirm4.revision == 3u64
+    match s4.head().entity(a) {
+        .Some(e) => assert e.transform[3] == 2.0f32,
+        .None => assert false,
+    }
+    let blocked4 = tb3_conflict(s4.commit_as(CommitRequest.new(2u64, "ui", tb3_empty_ops()), ActorRole.Ui, tb3_fields1(tb3_field_transform(a, 3.0f32))))
+    assert ConflictCause.format(blocked4.cause) == "stale base revision"
+    assert blocked4.conflicting_entities.len() == 1u64
+}
+
+test "bsg store invalid operations and revision exhausted" {
+    let a = tb3_id(1u32)
+    let store = SceneStoreState.new(tb3_empty_snapshot())
+    let invalid_del = tb3_conflict(store.commit(CommitRequest.new(0u64, "test", tb3_one(tb3_del(a)))))
+    assert invalid_del.base_revision == 0u64
+    assert invalid_del.head_revision == 0u64
+    assert ConflictCause.format(invalid_del.cause) == "invalid operation: delete missing entity"
+    assert invalid_del.conflicting_entities.len() == 1u64
+    assert id_eq(invalid_del.conflicting_entities[0u64], a)
+    assert ConflictError.format(invalid_del) == "invalid operation: delete missing entity (base revision 0, head revision 0, 1 conflicting entities)"
+
+    let unknown_base = tb3_conflict(store.commit(CommitRequest.new(99u64, "test", tb3_one(tb3_put(a, 1.0f32)))))
+    assert unknown_base.base_revision == 99u64
+    assert unknown_base.head_revision == 0u64
+    assert ConflictCause.format(unknown_base.cause) == "stale base revision"
+    assert unknown_base.conflicting_entities.len() == 1u64
+    assert id_eq(unknown_base.conflicting_entities[0u64], a)
+    assert ConflictError.format(unknown_base) == "stale base revision (base revision 99, head revision 0, 1 conflicting entities)"
+
+    let dup_ops = Vec.new<SceneOp>()
+    dup_ops.push(tb3_put(a, 1.0f32))
+    dup_ops.push(tb3_put(a, 2.0f32))
+    let dup = tb3_conflict(store.commit(CommitRequest.new(0u64, "test", dup_ops)))
+    assert ConflictCause.format(dup.cause) == "invalid operation: multiple operations on one ID"
+    assert dup.conflicting_entities.len() == 1u64
+    assert id_eq(dup.conflicting_entities[0u64], a)
+    assert ConflictError.format(dup) == "invalid operation: multiple operations on one ID (base revision 0, head revision 0, 1 conflicting entities)"
+
+    let unknown_ent = tb3_conflict(store.commit_as(CommitRequest.new(0u64, "test", tb3_empty_ops()), ActorRole.Agent, tb3_fields1(tb3_field_transform(a, 1.0f32))))
+    assert ConflictCause.format(unknown_ent.cause) == "invalid operation: unknown entity"
+    assert unknown_ent.conflicting_entities.len() == 1u64
+    assert id_eq(unknown_ent.conflicting_entities[0u64], a)
+
+    let created = tb3_receipt(store.commit(CommitRequest.new(0u64, "test", tb3_one(tb3_put(a, 1.0f32)))))
+    assert created.revision == 1u64
+    let dup_fields = Vec.new<FieldEdit>()
+    dup_fields.push(tb3_field_transform(a, 2.0f32))
+    dup_fields.push(tb3_field_transform(a, 3.0f32))
+    let dupf = tb3_conflict(store.commit_as(CommitRequest.new(1u64, "test", tb3_empty_ops()), ActorRole.Agent, dup_fields))
+    assert ConflictCause.format(dupf.cause) == "invalid operation: duplicate field"
+    assert dupf.base_revision == 1u64
+    assert dupf.head_revision == 1u64
+    assert dupf.conflicting_entities.len() == 1u64
+    assert id_eq(dupf.conflicting_entities[0u64], a)
+    assert ConflictError.format(dupf) == "invalid operation: duplicate field (base revision 1, head revision 1, 1 conflicting entities)"
+
+    let amb_ops = Vec.new<SceneOp>()
+    let ae = match store.head().entity(a) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        }
+    }
+    amb_ops.push(SceneOp.Put { entity: ae })
+    let amb = tb3_conflict(store.commit_as(CommitRequest.new(1u64, "test", amb_ops), ActorRole.Agent, tb3_fields1(tb3_field_transform(a, 2.0f32))))
+    assert ConflictCause.format(amb.cause) == "invalid operation: ambiguous entity edit"
+    assert amb.conflicting_entities.len() == 1u64
+    assert id_eq(amb.conflicting_entities[0u64], a)
+
+    let max_base = tb3_empty_snapshot()
+    let max_snap = tb3_snap_ok(max_base.with_revision(std.u64.MAX))
+    let max_store = SceneStoreState.new(max_snap)
+    assert max_store.head().revision() == std.u64.MAX
+    let exhausted = tb3_conflict(max_store.commit(CommitRequest.new(std.u64.MAX, "test", tb3_one(tb3_put(a, 1.0f32)))))
+    assert ConflictCause.format(exhausted.cause) == "revision counter exhausted"
+    assert exhausted.base_revision == std.u64.MAX
+    assert exhausted.head_revision == std.u64.MAX
+    assert exhausted.conflicting_entities.len() == 0u64
+    assert ConflictError.format(exhausted) == "revision counter exhausted (base revision 18446744073709551615, head revision 18446744073709551615, 0 conflicting entities)"
+}
+
+test "bsg lease descriptor encode decode and validation" {
+    let root: [u8; 32] = [0x11u8; 32]
+    let h1: [u8; 32] = [0x21u8; 32]
+    let h2: [u8; 32] = [0x22u8; 32]
+    let exp0 = Locator {
+        hash: h1,
+        region_slot: 0u32,
+        flags: 0u32,
+        offset: 0u64,
+        allocation_len: 64u64,
+    }
+    let exp1 = Locator {
+        hash: h2,
+        region_slot: 2u32,
+        flags: 3u32,
+        offset: 64u64,
+        allocation_len: 128u64,
+    }
+    let entries = Vec.new<Locator>()
+    entries.push(exp0)
+    entries.push(exp1)
+    let desc = LeaseDescriptor {
+        lease_id: 42u64,
+        revision: 7u64,
+        root: root,
+        entries: entries,
+    }
+    let encoded = tb3_desc_bytes(desc.encode())
+    assert encoded.len() == 52u64 + 56u64 * 2u64
+    assert std.bytes.load_u64_le(encoded.view_of(), 0u64) == 42u64
+    assert std.bytes.load_u64_le(encoded.view_of(), 8u64) == 7u64
+    assert std.bytes.load_u32_le(encoded.view_of(), 48u64) == 2u32
+    assert std.bytes.load_u32_le(encoded.view_of(), 84u64) == 0u32
+    assert std.bytes.load_u32_le(encoded.view_of(), 88u64) == 0u32
+    assert std.bytes.load_u64_le(encoded.view_of(), 92u64) == 0u64
+    assert std.bytes.load_u64_le(encoded.view_of(), 100u64) == 64u64
+    assert std.bytes.load_u32_le(encoded.view_of(), 140u64) == 2u32
+    assert std.bytes.load_u32_le(encoded.view_of(), 144u64) == 3u32
+    assert std.bytes.load_u64_le(encoded.view_of(), 148u64) == 64u64
+    assert std.bytes.load_u64_le(encoded.view_of(), 156u64) == 128u64
+    let decoded = tb3_desc_ok(LeaseDescriptor.decode(encoded.view_of()))
+    assert decoded.lease_id == 42u64
+    assert decoded.revision == 7u64
+    assert h_eq(decoded.root, root)
+    assert decoded.entries.len() == 2u64
+    assert tb3_locator_eq(decoded.entries[0u64], exp0)
+    assert tb3_locator_eq(decoded.entries[1u64], exp1)
+
+    let empty_desc = LeaseDescriptor {
+        lease_id: 5u64,
+        revision: 0u64,
+        root: root,
+        entries: Vec.new<Locator>(),
+    }
+    let empty_encoded = tb3_desc_bytes(empty_desc.encode())
+    assert empty_encoded.len() == 52u64
+    let empty_decoded = tb3_desc_ok(LeaseDescriptor.decode(empty_encoded.view_of()))
+    assert empty_decoded.lease_id == 5u64
+    assert empty_decoded.revision == 0u64
+    assert h_eq(empty_decoded.root, root)
+    assert empty_decoded.entries.len() == 0u64
+
+    let none: Vec<u8> = []
+    let none_err = tb3_desc_err(LeaseDescriptor.decode(none.view_of()))
+    assert BsgError.format(none_err) == "BSG1 size or resource limit"
+    let short = tb3_desc_err(LeaseDescriptor.decode(encoded.view_range(0u64, 51u64)))
+    assert BsgError.format(short) == "BSG1 size or resource limit"
+    let trunc = tb3_desc_err(LeaseDescriptor.decode(encoded.view_range(0u64, encoded.len() - 1u64)))
+    assert BsgError.format(trunc) == "BSG1 size or resource limit"
+    let longer = encoded.clone()
+    longer.push(0u8)
+    let trail = tb3_desc_err(LeaseDescriptor.decode(longer.view_of()))
+    assert BsgError.format(trail) == "BSG1 size or resource limit"
+    let bad_count = encoded.clone()
+    bad_count[48u64] = 9u8
+    let bc = tb3_desc_err(LeaseDescriptor.decode(bad_count.view_of()))
+    assert BsgError.format(bc) == "BSG1 size or resource limit"
+    let huge = encoded.clone()
+    huge[48u64] = 0xffu8
+    huge[49u64] = 0xffu8
+    huge[50u64] = 0xffu8
+    huge[51u64] = 0xffu8
+    let hc = tb3_desc_err(LeaseDescriptor.decode(huge.view_of()))
+    assert BsgError.format(hc) == "BSG1 size or resource limit"
+}
+
+test "bsg lease descriptor ranges and alignment modes" {
+    let wire_root: [u8; 32] = [0x33u8; 32]
+    let wh1: [u8; 32] = [0x41u8; 32]
+    let wh2: [u8; 32] = [0x42u8; 32]
+    let wh3: [u8; 32] = [0x43u8; 32]
+    let wentries = Vec.new<Entry>()
+    wentries.push(Entry {
+        hash: wh1,
+        kind: 3u16,
+        format: 1u16,
+        stride: 1u32,
+        count: 10u64,
+        byte_len: 10u64,
+    })
+    wentries.push(Entry {
+        hash: wh2,
+        kind: 3u16,
+        format: 1u16,
+        stride: 1u32,
+        count: 64u64,
+        byte_len: 64u64,
+    })
+    wentries.push(Entry {
+        hash: wh3,
+        kind: 3u16,
+        format: 1u16,
+        stride: 1u32,
+        count: 0u64,
+        byte_len: 0u64,
+    })
+    let wire = wire_encode(5u64, wire_root, wentries.view_of())
+    assert wire.len() == 128u64 + 64u64 * 3u64
+    assert Alignment.bytes(Alignment.Cpu) == 64u64
+    assert Alignment.bytes(Alignment.Metal) == 16384u64
+    assert Alignment.bytes(Alignment.Windows) == 65536u64
+
+    let dcpu = tb3_lease_desc_aligned(Alignment.Cpu, wire_root, wh1, wh2, wh3)
+    assert dcpu.entries[0u64].allocation_len == 64u64
+    assert dcpu.entries[1u64].offset == 64u64
+    assert dcpu.entries[2u64].offset == 128u64
+    assert dcpu.entries[2u64].allocation_len == 64u64
+    let res_cpu = tb3_ranges_ok(dcpu.ranges(wire.view_of(), Alignment.Cpu))
+    assert res_cpu.0 == 192u64
+    assert res_cpu.1.len() == 3u64
+    assert res_cpu.1[0u64].start == 0u64
+    assert res_cpu.1[0u64].end == 10u64
+    assert res_cpu.1[1u64].start == 64u64
+    assert res_cpu.1[1u64].end == 128u64
+    assert res_cpu.1[2u64].start == 128u64
+    assert res_cpu.1[2u64].end == 128u64
+
+    let dmetal = tb3_lease_desc_aligned(Alignment.Metal, wire_root, wh1, wh2, wh3)
+    assert dmetal.entries[1u64].offset == 16384u64
+    assert dmetal.entries[2u64].offset == 32768u64
+    let res_metal = tb3_ranges_ok(dmetal.ranges(wire.view_of(), Alignment.Metal))
+    assert res_metal.0 == 49152u64
+    assert res_metal.1[0u64].start == 0u64
+    assert res_metal.1[0u64].end == 10u64
+    assert res_metal.1[1u64].start == 16384u64
+    assert res_metal.1[1u64].end == 16448u64
+    assert res_metal.1[2u64].start == 32768u64
+    assert res_metal.1[2u64].end == 32768u64
+
+    let dwin = tb3_lease_desc_aligned(Alignment.Windows, wire_root, wh1, wh2, wh3)
+    assert dwin.entries[1u64].offset == 65536u64
+    assert dwin.entries[2u64].offset == 131072u64
+    let res_win = tb3_ranges_ok(dwin.ranges(wire.view_of(), Alignment.Windows))
+    assert res_win.0 == 196608u64
+    assert res_win.1[0u64].start == 0u64
+    assert res_win.1[0u64].end == 10u64
+    assert res_win.1[1u64].start == 65536u64
+    assert res_win.1[1u64].end == 65600u64
+    assert res_win.1[2u64].start == 131072u64
+    assert res_win.1[2u64].end == 131072u64
+
+    let bad_id = dcpu.clone()
+    bad_id.lease_id = 0u64
+    assert BsgError.format(tb3_ranges_err(bad_id.ranges(wire.view_of(), Alignment.Cpu))) == "BSG1: lease identity/count"
+    let bad_rev = dcpu.clone()
+    bad_rev.revision = 6u64
+    assert BsgError.format(tb3_ranges_err(bad_rev.ranges(wire.view_of(), Alignment.Cpu))) == "BSG1: lease identity/count"
+    let bad_root = dcpu.clone()
+    bad_root.root[0u64] = bad_root.root[0u64] ^ 0xffu8
+    assert BsgError.format(tb3_ranges_err(bad_root.ranges(wire.view_of(), Alignment.Cpu))) == "BSG1: lease identity/count"
+    let bad_count = dcpu.clone()
+    bad_count.entries.truncate(2u64)
+    assert BsgError.format(tb3_ranges_err(bad_count.ranges(wire.view_of(), Alignment.Cpu))) == "BSG1: lease identity/count"
+    let bad_hash = dcpu.clone()
+    bad_hash.entries[1u64].hash[0u64] = bad_hash.entries[1u64].hash[0u64] ^ 0xffu8
+    assert BsgError.format(tb3_ranges_err(bad_hash.ranges(wire.view_of(), Alignment.Cpu))) == "BSG1: lease range"
+    let bad_slot = dcpu.clone()
+    bad_slot.entries[1u64].region_slot = 1u32
+    assert BsgError.format(tb3_ranges_err(bad_slot.ranges(wire.view_of(), Alignment.Cpu))) == "BSG1: lease range"
+    let bad_flags = dcpu.clone()
+    bad_flags.entries[1u64].flags = 1u32
+    assert BsgError.format(tb3_ranges_err(bad_flags.ranges(wire.view_of(), Alignment.Cpu))) == "BSG1: lease range"
+    let bad_off = dcpu.clone()
+    bad_off.entries[1u64].offset = 1u64
+    assert BsgError.format(tb3_ranges_err(bad_off.ranges(wire.view_of(), Alignment.Cpu))) == "BSG1: lease range"
+    let bad_alloc = dcpu.clone()
+    bad_alloc.entries[1u64].allocation_len = 1u64
+    assert BsgError.format(tb3_ranges_err(bad_alloc.ranges(wire.view_of(), Alignment.Cpu))) == "BSG1: lease range"
+    assert BsgError.format(tb3_ranges_err(dcpu.ranges(wire.view_of(), Alignment.Metal))) == "BSG1: lease range"
+
+    let wire6 = wire_encode(6u64, wire_root, wentries.view_of())
+    assert BsgError.format(tb3_ranges_err(dcpu.ranges(wire6.view_of(), Alignment.Cpu))) == "BSG1: lease identity/count"
+    let bad_wire = wire.clone()
+    bad_wire[96u64] = bad_wire[96u64] ^ 0x01u8
+    assert BsgError.format(tb3_ranges_err(dcpu.ranges(bad_wire.view_of(), Alignment.Cpu))) == "BSG1 digest mismatch"
+    assert BsgError.format(tb3_ranges_err(dcpu.ranges(wire.view_range(0u64, 8u64), Alignment.Cpu))) == "BSG1 size or resource limit"
+}
+
+test "bsg lease region sealed readback fd import and errors" {
+    provide { BsgOs } {
+        let r = tb3_region_ok(Region.begin(32u64))
+        assert r.handle != 0u64
+        let wp = tb3_map_ptr_ok(r.writable_ptr())
+        assert wp != 0u64
+        let payload = Vec.with_capacity<u8>(32u64)
+        let i: u64 = 0u64
+        while i < 32u64 {
+            payload.push((i * 3u64 + 1u64).to_u8())
+            i = i + 1u64
+        }
+        assert BsgOs.copy_from_ptr(wp, 32u64, 0u64, payload.view_of()) == 0i32
+        match r.commit() {
+            .Ok(_) => {}
+            .Err(_) => assert false,
+        }
+        assert BsgError.format(tb3_map_ptr_err(r.writable_ptr())) == "region already committed"
+        assert BsgError.format(tb3_unit_err(r.commit())) == "region already committed"
+        assert BsgError.format(tb3_map_ptr_err(r.map_ro(31u64))) == "mapping length"
+        let ro = tb3_map_ptr_ok(r.map_ro(32u64))
+        assert ro != 0u64
+        let back = Vec.filled<u8>(32u64, 0u8)
+        assert BsgOs.read_bytes(ro, 32u64, 0u64, mut back, 32u64) == 0i32
+        assert tb3_bytes_eq(back.view_of(), payload.view_of())
+        assert BsgOs.unmap_ro(ro, 32u64) == 0i32
+
+        let os_id = std.os.target_os()
+        if os_id != 2u8 {
+            let fd = match r.dup_fd() {
+                .Ok(v) => v,
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            assert fd >= 0i64
+            let imported = tb3_region_ok(Region.from_fd(fd))
+            assert imported.handle != 0u64
+            let ro2 = tb3_map_ptr_ok(imported.map_ro(32u64))
+            let back2 = Vec.filled<u8>(32u64, 0u8)
+            assert BsgOs.read_bytes(ro2, 32u64, 0u64, mut back2, 32u64) == 0i32
+            assert tb3_bytes_eq(back2.view_of(), payload.view_of())
+            assert BsgOs.unmap_ro(ro2, 32u64) == 0i32
+            imported.close()
+        }
+        r.close()
+        assert BsgError.format(tb3_region_err(Region.begin(0u64))) == "region length"
+        assert BsgError.format(tb3_region_err(Region.from_fd(-1i64))) == "invalid region descriptor"
+        match Region.from_handle(0u64) {
+            .Err(_) => {}
+            .Ok(rh) => rh.close(),
+        }
+    }
+}
+
+test "bsg lease epoch guard map and tampered ticket rejection" {
+    provide { BsgOs } {
+        let snap = tb3_scene_snapshot()
+        let epoch = EpochState.new()
+        assert epoch.live_leases() == 0u64
+        assert epoch.live_regions() == 0u64
+        match epoch.pin() {
+            .None => {}
+            .Some(_) => assert false,
+        }
+        let aligns = Vec.new<Alignment>()
+        aligns.push(Alignment.Cpu)
+        aligns.push(Alignment.Metal)
+        aligns.push(Alignment.Windows)
+        let ai: u64 = 0u64
+        while ai < aligns.len() {
+            let align = aligns[ai]
+            let block = Alignment.bytes(align)
+            let guard = match epoch.lease(snap, align) {
+                .Ok(g) => g,
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            let reg = guard.region()
+            assert reg.handle != 0u64
+            let ticket = guard.ticket()
+            assert ticket.lease_id != 0u64
+            assert ticket.revision == snap.revision()
+            assert h_eq(ticket.root, snap.root())
+            let slabs = snap.slabs()
+            assert ticket.entries.len() == slabs.len()
+            let descriptor_vec = guard.descriptor().to_vec()
+            let snap_wire = snap.descriptor()
+            assert tb3_bytes_eq(descriptor_vec.view_of(), snap_wire.view_of())
+            let offset: u64 = 0u64
+            let idx: u64 = 0u64
+            for slab in slabs {
+                let be = slab.entry
+                let rounded = tb3_round(be.byte_len, block)
+                let loc = ticket.entries[idx]
+                assert h_eq(loc.hash, be.hash)
+                assert loc.region_slot == 0u32
+                assert loc.flags == 0u32
+                assert loc.offset == offset
+                assert loc.allocation_len == rounded
+                offset = offset + rounded
+                idx = idx + 1u64
+            }
+            let parsed = tb3_ranges_ok(ticket.ranges(descriptor_vec.view_of(), align))
+            let total = parsed.0
+            let ranges = parsed.1
+            assert total == offset
+            assert ranges.len() == slabs.len()
+            let expected_off: u64 = 0u64
+            let ri: u64 = 0u64
+            for slab in slabs {
+                let end = expected_off + slab.entry.byte_len
+                assert ranges[ri].start == expected_off
+                assert ranges[ri].end == end
+                expected_off = expected_off + tb3_round(slab.entry.byte_len, block)
+                ri = ri + 1u64
+            }
+            let lease = match guard.map() {
+                .Ok(v) => v,
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            assert lease.revision() == snap.revision()
+            assert h_eq(lease.root(), snap.root())
+            assert lease.size() == total
+            assert lease.ptr() != 0u64
+            assert lease.ptr() % 64u64 == 0u64
+            let read_off: u64 = 0u64
+            for slab in slabs {
+                let h = slab.entry.hash
+                match lease.range(h) {
+                    .Some(rr) => {
+                        assert rr.start == read_off
+                        assert rr.end == read_off + slab.entry.byte_len
+                    }
+                    .None => assert false,
+                }
+                match lease.bytes(h) {
+                    .Some(bs) => assert tb3_bytes_eq(bs.view_of(), slab.bytes()),
+                    .None => assert false,
+                }
+                read_off = read_off + tb3_round(slab.entry.byte_len, block)
+            }
+            let missing: [u8; 32] = [0xeeu8; 32]
+            match lease.range(missing) {
+                .None => {}
+                .Some(_) => assert false,
+            }
+            match lease.bytes(missing) {
+                .None => {}
+                .Some(_) => assert false,
+            }
+
+            assert ticket.entries.len() >= 2u64
+            let bad_rev = ticket.clone()
+            bad_rev.revision = ticket.revision + 1u64
+            assert BsgError.format(tb3_map_err(ReadLease.map(reg, bad_rev, descriptor_vec.view_of(), align))) == "BSG1: lease identity/count"
+            let bad_id = ticket.clone()
+            bad_id.lease_id = 0u64
+            assert BsgError.format(tb3_map_err(ReadLease.map(reg, bad_id, descriptor_vec.view_of(), align))) == "BSG1: lease identity/count"
+            let bad_root = ticket.clone()
+            bad_root.root[0u64] = bad_root.root[0u64] ^ 0xffu8
+            assert BsgError.format(tb3_map_err(ReadLease.map(reg, bad_root, descriptor_vec.view_of(), align))) == "BSG1: lease identity/count"
+            let bad_off = ticket.clone()
+            bad_off.entries[1u64].offset = bad_off.entries[0u64].offset
+            assert BsgError.format(tb3_map_err(ReadLease.map(reg, bad_off, descriptor_vec.view_of(), align))) == "BSG1: lease range"
+            let bad_alloc = ticket.clone()
+            bad_alloc.entries[1u64].allocation_len = bad_alloc.entries[1u64].allocation_len + block
+            assert BsgError.format(tb3_map_err(ReadLease.map(reg, bad_alloc, descriptor_vec.view_of(), align))) == "BSG1: lease range"
+            let bad_hash = ticket.clone()
+            bad_hash.entries[1u64].hash[0u64] = bad_hash.entries[1u64].hash[0u64] ^ 0xffu8
+            assert BsgError.format(tb3_map_err(ReadLease.map(reg, bad_hash, descriptor_vec.view_of(), align))) == "BSG1: lease range"
+            let bad_slot = ticket.clone()
+            bad_slot.entries[1u64].region_slot = 1u32
+            assert BsgError.format(tb3_map_err(ReadLease.map(reg, bad_slot, descriptor_vec.view_of(), align))) == "BSG1: lease range"
+            let bad_flags = ticket.clone()
+            bad_flags.entries[1u64].flags = 1u32
+            assert BsgError.format(tb3_map_err(ReadLease.map(reg, bad_flags, descriptor_vec.view_of(), align))) == "BSG1: lease range"
+            let bad_wire = descriptor_vec.clone()
+            bad_wire[96u64] = bad_wire[96u64] ^ 0x01u8
+            assert BsgError.format(tb3_map_err(ReadLease.map(reg, ticket, bad_wire.view_of(), align))) == "BSG1 digest mismatch"
+            let short_vec = descriptor_vec.clone()
+            short_vec.truncate(8u64)
+            assert BsgError.format(tb3_map_err(ReadLease.map(reg, ticket, short_vec.view_of(), align))) == "BSG1 size or resource limit"
+            match align {
+                .Cpu => {
+                    assert BsgError.format(tb3_map_err(ReadLease.map(reg, ticket, descriptor_vec.view_of(), Alignment.Metal))) == "BSG1: lease range"
+                }
+                _ => {}
+            }
+            lease.close()
+            assert lease.ptr() == 0u64
+            lease.close()
+            guard.close()
+            ai = ai + 1u64
+        }
+        assert epoch.live_leases() == 3u64
+        assert epoch.live_regions() == 3u64
+    }
+}
+
+test "bsg lease epoch publish pin retire and read lease close" {
+    provide { BsgOs } {
+        let snap = tb3_scene_snapshot()
+        let snap1 = tb3_snap_ok(snap.with_revision(1u64))
+        let epoch = EpochState.new()
+        let guard0 = match epoch.lease(snap, Alignment.Cpu) {
+            .Ok(g) => g,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let lease0 = match guard0.map() {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert epoch.live_leases() == 1u64
+        assert epoch.live_regions() == 1u64
+        guard0.close()
+        assert epoch.publish(move lease0)
+        let pinned0 = match epoch.pin() {
+            .Some(v) => v,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert pinned0.revision() == 0u64
+        assert h_eq(pinned0.root(), snap.root())
+        assert pinned0.ptr() != 0u64
+        match pinned0.bytes(snap.root()) {
+            .Some(bs) => match snap.bytes(snap.root()) {
+                .Some(expected) => assert tb3_bytes_eq(bs.view_of(), expected.view_of()),
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+        let guard1 = match epoch.lease(snap1, Alignment.Metal) {
+            .Ok(g) => g,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let lease1 = match guard1.map() {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        guard1.close()
+        assert epoch.publish(move lease1)
+        let pinned1 = match epoch.pin() {
+            .Some(v) => v,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert pinned1.revision() == 1u64
+        assert h_eq(pinned1.root(), snap1.root())
+        assert pinned1.ptr() != 0u64
+
+        let guard2 = match epoch.lease(snap, Alignment.Windows) {
+            .Ok(g) => g,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let lease2 = match guard2.map() {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        guard2.close()
+        assert !epoch.publish(move lease2)
+        let still1 = match epoch.pin() {
+            .Some(v) => v,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert still1.revision() == 1u64
+        assert epoch.live_leases() == 3u64
+        assert epoch.live_regions() == 3u64
+        epoch.retire()
+        match epoch.pin() {
+            .None => {}
+            .Some(_) => assert false,
+        }
+
+        let guard3 = match epoch.lease(snap, Alignment.Cpu) {
+            .Ok(g) => g,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let lease3 = match guard3.map() {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        guard3.close()
+        assert epoch.publish(move lease3)
+        let pinned3 = match epoch.pin() {
+            .Some(v) => v,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert pinned3.revision() == 0u64
+        epoch.retire()
+        match epoch.pin() {
+            .None => {}
+            .Some(_) => assert false,
+        }
+        pinned0.close()
+        assert pinned0.ptr() == 0u64
+        pinned0.close()
+        pinned1.close()
+        assert pinned1.ptr() == 0u64
+        pinned1.close()
+        pinned3.close()
+        assert epoch.live_leases() == 4u64
+        assert epoch.live_regions() == 4u64
+    }
+}

@@ -88,7 +88,7 @@ enum Domain {
 
 /// Whether a mesh keeps an attribute named `name` in the per-domain layers of an older file
 /// format.
-fn layered(mesh: ba_blend::Value<'_>, name: &str) -> bool {
+fn layered(mesh: ba_data_abi::blend::Value<'_>, name: &str) -> bool {
     layers(mesh)
         .into_iter()
         .any(|(_, layer)| layer.string("name") == name)
@@ -1056,7 +1056,7 @@ mod tests {
         h.engine = NativeEngine::from_bytes(&bytes).unwrap();
     }
 
-    fn attribute<'a>(engine: &'a NativeEngine, object: &str, name: &str) -> ba_blend::Value<'a> {
+    fn attribute<'a>(engine: &'a NativeEngine, object: &str, name: &str) -> ba_data_abi::blend::Value<'a> {
         let mesh = author::mesh_handle(engine, object).unwrap();
         let mesh = engine.value(mesh).unwrap();
         let found = mesh
@@ -1389,13 +1389,13 @@ mod tests {
             "/../ba-blend/tests/cube293.blend"
         );
         let read = std::fs::read(path).unwrap();
-        ba_blend::Blend::parse(&read).unwrap().as_bytes().to_vec()
+        ba_data_abi::blend::Blend::parse(&read).unwrap().as_bytes().to_vec()
     }
 
     #[test]
     fn layers_of_an_older_file_are_counted_not_scanned() {
         let bytes = older_file();
-        let file = ba_blend::Blend::parse(&bytes).unwrap();
+        let file = ba_data_abi::blend::Blend::parse(&bytes).unwrap();
         let mesh = file.ids("ME").next().unwrap();
         for name in ["UVMap", "NGon Face-Vertex", "NGon Face"] {
             assert!(layered(mesh, name), "{name}");
@@ -1407,7 +1407,7 @@ mod tests {
         let at = count.as_ptr() as usize - file.as_bytes().as_ptr() as usize;
         let mut fewer = bytes.clone();
         fewer[at..at + 4].copy_from_slice(&1i32.to_le_bytes());
-        let file = ba_blend::Blend::parse(&fewer).unwrap();
+        let file = ba_data_abi::blend::Blend::parse(&fewer).unwrap();
         let mesh = file.ids("ME").next().unwrap();
         assert!(layered(mesh, "UVMap"));
         assert!(!layered(mesh, "NGon Face-Vertex"));
@@ -1420,7 +1420,7 @@ mod tests {
         let at = text.as_ptr() as usize - file.as_bytes().as_ptr() as usize;
         let mut renamed = bytes.clone();
         renamed[at..at + REGION_ID.len() + 1].copy_from_slice(b"regionId\0");
-        let file = ba_blend::Blend::parse(&renamed).unwrap();
+        let file = ba_data_abi::blend::Blend::parse(&renamed).unwrap();
         assert!(layered(file.ids("ME").next().unwrap(), REGION_ID));
     }
 

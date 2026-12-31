@@ -12,7 +12,7 @@ use super::gn_volume;
 use super::gn_zones::SceneTiming;
 use super::mesh_nodes::{Data, Domain, Geo};
 use super::nodes_mesh::{self, Input, NodesContext};
-use ba_blend::Blend;
+use ba_data_abi::blend::Blend;
 use std::collections::HashMap;
 use std::time::Instant;
 

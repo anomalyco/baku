@@ -316,7 +316,7 @@ impl sim::Stepper for Solid {
 fn settings_of<'a>(
     engine: &'a NativeEngine,
     subject: &Subject,
-) -> sim::Result<(ba_blend::Value<'a>, ba_blend::Value<'a>)> {
+) -> sim::Result<(ba_data_abi::blend::Value<'a>, ba_data_abi::blend::Value<'a>)> {
     let object = scene::object(engine, &subject.name)?;
     let object = sim::value(engine, object, "reading an object")?;
     let soft = object.follow("soft").ok_or_else(|| {
@@ -515,7 +515,7 @@ mod tests {
     use super::super::cloth::{point_cache, sim::check};
     use super::super::{registry, testing};
     use super::*;
-    use ba_blend::mesh::cache::{PointCacheKind, parse_bphys};
+    use ba_data_abi::blend::mesh::cache::{PointCacheKind, parse_bphys};
 
     const BLOB: &str = "Blob";
 

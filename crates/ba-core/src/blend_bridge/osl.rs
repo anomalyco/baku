@@ -16,11 +16,11 @@
 //!    them through Cycles' `OSLManager` / `OSLShaderManager` when built with
 //!    `WITH_CYCLES_OSL`.
 
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     material::{Node as BlenderNode, SOCK_FLOAT, SOCK_RGBA, SOCK_VECTOR, Socket, SocketValue},
 };
-use ba_scene_graph::{
+use ba_data_abi::scene_graph::{
     H, MaterialGraph,
     shader::{Link, LinkKind, Node, Value},
     wire,
@@ -286,7 +286,7 @@ pub fn load_script_source(
     }
 }
 
-fn read_c_string_ptr(owner: ba_blend::Value<'_>, field: &str) -> Option<String> {
+fn read_c_string_ptr(owner: ba_data_abi::blend::Value<'_>, field: &str) -> Option<String> {
     if owner.ptr(field) == 0 {
         return None;
     }

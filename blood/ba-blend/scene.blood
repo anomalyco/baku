@@ -1,0 +1,1765 @@
+namespace ba_blend
+
+// Typed scene objects, cameras, lights and worlds over SDNA values.
+//
+// All records are snapshots copied from the file; edits go through the
+// fixed-size transform setters on BlendOwned.
+
+/// Identity transform in Blender row-major Mat4 layout.
+pub fn mat4_identity() -> [[f32; 4]; 4] {
+    [
+        [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    ]
+}
+
+/// Standard row-vector product of two 4x4 matrices.
+pub fn mat4_mul(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let out: [[f32; 4]; 4] = [[0.0f32; 4]; 4]
+    let i = 0u64
+    while i < 4u64 {
+        let j = 0u64
+        while j < 4u64 {
+            out[i][j] = (((a[i][0u64] * b[0u64][j] + a[i][1u64] * b[1u64][j]) + a[i][2u64] * b[2u64][j]) + a[i][3u64] * b[3u64][j])
+            j += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Apply an affine 4x4 matrix to a point.
+pub fn mat4_point(m: [[f32; 4]; 4], p: [f32; 3]) -> [f32; 3] {
+    return [
+        p[0u64] * m[0u64][0u64] + p[1u64] * m[1u64][0u64] + p[2u64] * m[2u64][0u64] + m[3u64][0u64],
+        p[0u64] * m[0u64][1u64] + p[1u64] * m[1u64][1u64] + p[2u64] * m[2u64][1u64] + m[3u64][1u64],
+        p[0u64] * m[0u64][2u64] + p[1u64] * m[1u64][2u64] + p[2u64] * m[2u64][2u64] + m[3u64][2u64],
+    ]
+}
+
+/// Translation stored in row 3 of a 4x4 matrix.
+pub fn mat4_translation(m: [[f32; 4]; 4]) -> [f32; 3] {
+    return [m[3u64][0u64], m[3u64][1u64], m[3u64][2u64]]
+}
+
+/// Build a local matrix from XYZ Euler rotation (radians), scale and location.
+pub fn mat4_from_trs(loc: [f32; 3], rot: [f32; 3], scale: [f32; 3]) -> [[f32; 4]; 4] {
+    return scn_local_from_parts(loc, scale, scn_euler_matrix(rot, 1i32))
+}
+
+priv fn scn_mat3_mul(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    let out: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]]
+    let i = 0u64
+    while i < 3u64 {
+        let j = 0u64
+        while j < 3u64 {
+            out[i][j] = a[i][0u64] * b[0u64][j] + a[i][1u64] * b[1u64][j] + a[i][2u64] * b[2u64][j]
+            j += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn scn_local_from_parts(loc: [f32; 3], scale: [f32; 3], rot: [[f32; 3]; 3]) -> [[f32; 4]; 4] {
+    let m: [[f32; 4]; 4] = [[0.0f32; 4]; 4]
+    let i = 0u64
+    while i < 3u64 {
+        let j = 0u64
+        while j < 3u64 {
+            m[i][j] = scale[i] * rot[i][j]
+            j += 1u64
+        }
+        i += 1u64
+    }
+    m[3u64][0u64] = loc[0u64]
+    m[3u64][1u64] = loc[1u64]
+    m[3u64][2u64] = loc[2u64]
+    m[3u64][3u64] = 1.0f32
+    return m
+}
+
+priv fn scn_euler_matrix(rot: [f32; 3], mode: i32) -> [[f32; 3]; 3] {
+    let axes: [u64; 3] = [0u64, 1u64, 2u64]
+    let parity = false
+    if mode == 2i32 {
+        axes = [0u64, 2u64, 1u64]
+        parity = true
+    } else if mode == 3i32 {
+        axes = [1u64, 0u64, 2u64]
+        parity = true
+    } else if mode == 4i32 {
+        axes = [1u64, 2u64, 0u64]
+        parity = false
+    } else if mode == 5i32 {
+        axes = [2u64, 0u64, 1u64]
+        parity = false
+    } else if mode == 6i32 {
+        axes = [2u64, 1u64, 0u64]
+        parity = true
+    }
+    let i = axes[0u64]
+    let j = axes[1u64]
+    let k = axes[2u64]
+    let ti = rot[i].to_f64()
+    let tj = rot[j].to_f64()
+    let th = rot[k].to_f64()
+    let ti2 = if parity { -ti } else { ti }
+    let tj2 = if parity { -tj } else { tj }
+    let th2 = if parity { -th } else { th }
+    let si = std.f64.sin(ti2)
+    let ci = std.f64.cos(ti2)
+    let sj = std.f64.sin(tj2)
+    let cj = std.f64.cos(tj2)
+    let sh = std.f64.sin(th2)
+    let ch = std.f64.cos(th2)
+    let cc = ci * ch
+    let cs = ci * sh
+    let sc = si * ch
+    let ss = si * sh
+    let m: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]]
+    m[i][i] = (cj * ch).to_f32()
+    m[j][i] = (sj * sc - cs).to_f32()
+    m[k][i] = (sj * cc + ss).to_f32()
+    m[i][j] = (cj * sh).to_f32()
+    m[j][j] = (sj * ss + cc).to_f32()
+    m[k][j] = (sj * cs - sc).to_f32()
+    m[i][k] = (-sj).to_f32()
+    m[j][k] = (cj * si).to_f32()
+    m[k][k] = (cj * ci).to_f32()
+    return m
+}
+
+priv fn scn_quat_matrix(q: [f32; 4]) -> [[f32; 3]; 3] {
+    let norm = std.f32.sqrt(q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64])
+    let n: [f64; 4] = [0.0f64, 1.0f64, 0.0f64, 0.0f64]
+    if std.f32.is_finite(norm) && norm > 1.0e-12f32 {
+        n[0u64] = (q[0u64] / norm).to_f64()
+        n[1u64] = (q[1u64] / norm).to_f64()
+        n[2u64] = (q[2u64] / norm).to_f64()
+        n[3u64] = (q[3u64] / norm).to_f64()
+    }
+    let s = 1.4142135623730951f64
+    let q0 = s * n[0u64]
+    let q1 = s * n[1u64]
+    let q2 = s * n[2u64]
+    let q3 = s * n[3u64]
+    let qda = q0 * q1
+    let qdb = q0 * q2
+    let qdc = q0 * q3
+    let qaa = q1 * q1
+    let qab = q1 * q2
+    let qac = q1 * q3
+    let qbb = q2 * q2
+    let qbc = q2 * q3
+    let qcc = q3 * q3
+    return [
+        [(1.0f64 - qbb - qcc).to_f32(), (qdc + qab).to_f32(), (-qdb + qac).to_f32()],
+        [(-qdc + qab).to_f32(), (1.0f64 - qaa - qcc).to_f32(), (qda + qbc).to_f32()],
+        [(qdb + qac).to_f32(), (-qda + qbc).to_f32(), (1.0f64 - qaa - qbb).to_f32()],
+    ]
+}
+
+priv fn scn_axis_angle_matrix(axis: [f32; 3], angle: f32) -> [[f32; 3]; 3] {
+    let len = std.f32.sqrt(axis[0u64] * axis[0u64] + axis[1u64] * axis[1u64] + axis[2u64] * axis[2u64])
+    if !std.f32.is_finite(len) || len <= 1.0e-12f32 || angle == 0.0f32 {
+        return [[1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32]]
+    }
+    let half = angle * 0.5f32
+    let s = std.f32.sin(half) / len
+    return scn_quat_matrix([std.f32.cos(half), axis[0u64] * s, axis[1u64] * s, axis[2u64] * s])
+}
+
+priv fn scn_floats3_or(v: Value, name: str, default: [f32; 3]) -> [f32; 3] {
+    if v.field(name) is .Some(_) {
+        return v.floats3(name)
+    }
+    return default
+}
+
+priv fn scn_floats4_or(v: Value, name: str, default: [f32; 4]) -> [f32; 4] {
+    if v.field(name) is .Some(_) {
+        return v.floats4(name)
+    }
+    return default
+}
+
+priv fn scn_float_or(v: Value, name: str, default: f32) -> f32 {
+    if v.field(name) is .Some(_) {
+        return v.float(name)
+    }
+    return default
+}
+
+priv fn scn_f32_any(v: Value, names: [str], default: f32) -> f32 {
+    let i = 0u64
+    while i < names.len() {
+        if v.field(names[i]) is .Some(f) {
+            return f.float("")
+        }
+        i += 1u64
+    }
+    return default
+}
+
+priv fn scn_int_any(v: Value, names: [str], default: i64) -> i64 {
+    let i = 0u64
+    while i < names.len() {
+        if v.field(names[i]) is .Some(f) {
+            return f.int("")
+        }
+        i += 1u64
+    }
+    return default
+}
+
+priv fn scn_read_rotation(v: Value, delta: bool) -> [[f32; 3]; 3] {
+    let mode = 1i32
+    if v.field("rotmode") is .Some(_) {
+        mode = v.int("rotmode").to_i32()
+    }
+    if mode == 0i32 {
+        let q: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+        if delta {
+            q = scn_floats4_or(v, "dquat", [1.0f32, 0.0f32, 0.0f32, 0.0f32])
+        } else {
+            q = scn_floats4_or(v, "quat", [1.0f32, 0.0f32, 0.0f32, 0.0f32])
+        }
+        return scn_quat_matrix(q)
+    } else if mode < 0i32 {
+        let axis: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+        let angle = 0.0f32
+        if delta {
+            axis = scn_floats3_or(v, "drotAxis", [0.0f32, 1.0f32, 0.0f32])
+            angle = scn_float_or(v, "drotAngle", 0.0f32)
+        } else {
+            axis = scn_floats3_or(v, "rotAxis", [0.0f32, 1.0f32, 0.0f32])
+            angle = scn_float_or(v, "rotAngle", 0.0f32)
+        }
+        return scn_axis_angle_matrix(axis, angle)
+    }
+    let e: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    if delta {
+        e = scn_floats3_or(v, "drot", [0.0f32, 0.0f32, 0.0f32])
+    } else {
+        e = scn_floats3_or(v, "rot", [0.0f32, 0.0f32, 0.0f32])
+    }
+    return scn_euler_matrix(e, mode)
+}
+
+/// Local transform from location, delta location, rotation, delta rotation, scale and delta scale.
+pub fn scn_local_matrix(v: Value) -> [[f32; 4]; 4] {
+    let loc = scn_floats3_or(v, "loc", [0.0f32, 0.0f32, 0.0f32])
+    let dloc = scn_floats3_or(v, "dloc", [0.0f32, 0.0f32, 0.0f32])
+    let scale: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    if v.field("scale") is .Some(_) {
+        scale = v.floats3("scale")
+    } else if v.field("size") is .Some(_) {
+        scale = v.floats3("size")
+    }
+    let dscale = scn_floats3_or(v, "dscale", [1.0f32, 1.0f32, 1.0f32])
+    let rot = scn_mat3_mul(scn_read_rotation(v, false), scn_read_rotation(v, true))
+    let loc_sum: [f32; 3] = [loc[0u64] + dloc[0u64], loc[1u64] + dloc[1u64], loc[2u64] + dloc[2u64]]
+    let loc_ok = std.f32.is_finite(loc_sum[0u64]) && std.f32.is_finite(loc_sum[1u64]) && std.f32.is_finite(loc_sum[2u64])
+    let final_loc: [f32; 3] = if loc_ok { loc_sum } else { [0.0f32, 0.0f32, 0.0f32] }
+    let final_scale: [f32; 3] = [
+        scale[0u64] * dscale[0u64],
+        scale[1u64] * dscale[1u64],
+        scale[2u64] * dscale[2u64],
+    ]
+    return scn_local_from_parts(final_loc, final_scale, rot)
+}
+
+/// Parent inverse matrix from the object's parentinv field.
+pub fn scn_read_parent_inverse(v: Value) -> [[f32; 4]; 4] {
+    let .Some(f) = v.field("parentinv") else {
+        return mat4_identity()
+    }
+    let values = f.floats16("")
+    let all_zero = true
+    let z = 0u64
+    while z < 16u64 {
+        if values[z] != 0.0f32 {
+            all_zero = false
+        }
+        z += 1u64
+    }
+    if all_zero {
+        return mat4_identity()
+    }
+    let m: [[f32; 4]; 4] = [[0.0f32; 4]; 4]
+    let r = 0u64
+    while r < 4u64 {
+        let c = 0u64
+        while c < 4u64 {
+            m[r][c] = values[r * 4u64 + c]
+            c += 1u64
+        }
+        r += 1u64
+    }
+    return m
+}
+
+pub fn scn_mul_parent_entry(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let out: [[f32; 4]; 4] = [[0.0f32; 4]; 4]
+    let i = 0u64
+    while i < 4u64 {
+        let j = 0u64
+        while j < 4u64 {
+            out[i][j] = (b[i][0u64] * a[0u64][j] + b[i][1u64] * a[1u64][j]) + (b[i][2u64] * a[2u64][j] + b[i][3u64] * a[3u64][j])
+            j += 1u64
+        }
+        i += 1u64
+    }
+    return out
+}
+
+pub fn scn_world_matrix(blend: Blend, v: Value, mut path: Set<u64>) -> [[f32; 4]; 4] {
+    let chain: Vec<([[f32; 4]; 4], [[f32; 4]; 4])> = Vec.new<([[f32; 4]; 4], [[f32; 4]; 4])>()
+    let current = v
+    let world = scn_local_matrix(current)
+    let done = false
+    while !done {
+        let local = scn_local_matrix(current)
+        let parent = current.ptr("parent")
+        let here = current.old
+        if parent == 0u64 || parent == here || path.contains(parent) {
+            world = local
+            done = true
+            break
+        }
+        let parent_found = false
+        let parent_value = current
+        if blend.get(parent) is .Some(pv) {
+            if pv.ty == "Object" {
+                parent_value = pv
+                parent_found = true
+            }
+        }
+        if !parent_found {
+            world = local
+            done = true
+            break
+        }
+        path.insert(here)
+        chain.push((local, scn_read_parent_inverse(current)))
+        current = parent_value
+    }
+    let idx = chain.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let pair = chain[idx]
+        let local = pair.0
+        let parent_inverse = pair.1
+        world = scn_mul_parent_entry(scn_mul_parent_entry(world, parent_inverse), local)
+    }
+    return world
+}
+
+/// Object type from Object.type.
+@derive(Copy, Eq, Hash, Show)
+pub enum ObjectType {
+    Empty,
+    Mesh,
+    Curve,
+    Surface,
+    Font,
+    Metaball,
+    Light,
+    Camera,
+    Speaker,
+    LightProbe,
+    Lattice,
+    Armature,
+    GreasePencilLegacy,
+    Curves,
+    PointCloud,
+    Volume,
+    GreasePencil,
+    Other(i16),
+}
+
+/// Decode the stored numeric object type.
+pub fn ObjectType.from_raw(raw: i16) -> ObjectType {
+    match raw {
+        0i16 => ObjectType.Empty,
+        1i16 => ObjectType.Mesh,
+        2i16 => ObjectType.Curve,
+        3i16 => ObjectType.Surface,
+        4i16 => ObjectType.Font,
+        5i16 => ObjectType.Metaball,
+        10i16 => ObjectType.Light,
+        11i16 => ObjectType.Camera,
+        12i16 => ObjectType.Speaker,
+        13i16 => ObjectType.LightProbe,
+        22i16 => ObjectType.Lattice,
+        25i16 => ObjectType.Armature,
+        26i16 => ObjectType.GreasePencilLegacy,
+        27i16 => ObjectType.Curves,
+        28i16 => ObjectType.PointCloud,
+        29i16 => ObjectType.Volume,
+        30i16 => ObjectType.GreasePencil,
+        other => ObjectType.Other(other),
+    }
+}
+
+/// Blender RNA-style type name.
+pub fn ObjectType.as_str(o: ObjectType) -> str {
+    match o {
+        .Empty => "EMPTY",
+        .Mesh => "MESH",
+        .Curve => "CURVE",
+        .Surface => "SURFACE",
+        .Font => "FONT",
+        .Metaball => "META",
+        .Light => "LIGHT",
+        .Camera => "CAMERA",
+        .Speaker => "SPEAKER",
+        .LightProbe => "LIGHT_PROBE",
+        .Lattice => "LATTICE",
+        .Armature => "ARMATURE",
+        .GreasePencilLegacy => "GPENCIL",
+        .Curves => "CURVES",
+        .PointCloud => "POINTCLOUD",
+        .Volume => "VOLUME",
+        .GreasePencil => "GREASEPENCIL",
+        .Other(_) => "OTHER",
+    }
+}
+
+/// Stored numeric type.
+pub fn ObjectType.raw(o: ObjectType) -> i16 {
+    match o {
+        .Empty => 0i16,
+        .Mesh => 1i16,
+        .Curve => 2i16,
+        .Surface => 3i16,
+        .Font => 4i16,
+        .Metaball => 5i16,
+        .Light => 10i16,
+        .Camera => 11i16,
+        .Speaker => 12i16,
+        .LightProbe => 13i16,
+        .Lattice => 22i16,
+        .Armature => 25i16,
+        .GreasePencilLegacy => 26i16,
+        .Curves => 27i16,
+        .PointCloud => 28i16,
+        .Volume => 29i16,
+        .GreasePencil => 30i16,
+        .Other(v) => v,
+    }
+}
+
+/// Case-insensitive type-name comparison including Blender legacy aliases.
+pub fn ObjectType.matches_name(o: ObjectType, other: str) -> bool {
+    if std.text.eq_ignore_ascii_case(o.as_str(), other) {
+        return true
+    }
+    match o {
+        .Light => return std.text.eq_ignore_ascii_case(other, "lamp"),
+        .Metaball => return std.text.eq_ignore_ascii_case(other, "mball"),
+        _ => return false,
+    }
+}
+
+/// Object display/render visibility flags from Object.visibility_flag
+/// (stored as restrictflag in older 5.x files).
+@derive(Copy, Eq, Show, Default)
+pub struct Visibility {
+    pub hide_viewport: bool,
+    pub hide_select: bool,
+    pub hide_render: bool,
+    pub hide_camera: bool,
+    pub hide_diffuse: bool,
+    pub hide_glossy: bool,
+    pub hide_transmission: bool,
+    pub hide_volume_scatter: bool,
+    pub hide_shadow: bool,
+    pub holdout: bool,
+    pub shadow_catcher: bool,
+    pub hide_probe_volume: bool,
+    pub hide_probe_cubemap: bool,
+    pub hide_probe_planar: bool,
+    pub hide_surface_pick: bool,
+    pub hide_raycast: bool,
+}
+
+pub fn Visibility.from_bits(bits: i64) -> Visibility {
+    return Visibility {
+        hide_viewport: (bits & 1i64) != 0i64,
+        hide_select: (bits & 2i64) != 0i64,
+        hide_render: (bits & 4i64) != 0i64,
+        hide_camera: (bits & 8i64) != 0i64,
+        hide_diffuse: (bits & 16i64) != 0i64,
+        hide_glossy: (bits & 32i64) != 0i64,
+        hide_transmission: (bits & 64i64) != 0i64,
+        hide_volume_scatter: (bits & 128i64) != 0i64,
+        hide_shadow: (bits & 256i64) != 0i64,
+        holdout: (bits & 512i64) != 0i64,
+        shadow_catcher: (bits & 1024i64) != 0i64,
+        hide_probe_volume: (bits & 2048i64) != 0i64,
+        hide_probe_cubemap: (bits & 4096i64) != 0i64,
+        hide_probe_planar: (bits & 8192i64) != 0i64,
+        hide_surface_pick: (bits & 16384i64) != 0i64,
+        hide_raycast: (bits & 32768i64) != 0i64,
+    }
+}
+
+/// Not hidden in the viewport.
+pub fn Visibility.viewport(v: Visibility) -> bool {
+    return !v.hide_viewport
+}
+
+/// Not hidden in renders.
+pub fn Visibility.render(v: Visibility) -> bool {
+    return !v.hide_render
+}
+
+/// Visible to camera rays unless it is a holdout.
+pub fn Visibility.camera(v: Visibility) -> bool {
+    return !v.hide_camera && !v.holdout
+}
+
+/// One resolved object material slot.
+pub struct MaterialSlot {
+    pub index: u64,
+    /// Material ID address, or 0 for an empty slot.
+    pub material: u64,
+    pub name: str,
+    /// True when the slot is linked to the object rather than its data.
+    pub linked_to_object: bool,
+}
+
+pub fn MaterialSlot.is_empty(s: MaterialSlot) -> bool {
+    return s.material == 0u64
+}
+
+priv fn scn_read_material_slots(blend: Blend, v: Value) -> Vec<MaterialSlot> {
+    let data_value: Option<Value> = v.follow("data")
+    let data_totcol: i64 = 0i64
+    if data_value is .Some(d) {
+        if d.ty == "GreasePencil" {
+            if d.field("material_array_num") is .Some(_) {
+                data_totcol = d.int("material_array_num")
+            } else {
+                data_totcol = d.int("material_array_size")
+            }
+        } else {
+            data_totcol = d.int("totcol")
+        }
+    }
+    let totcol = v.int("totcol")
+    if data_totcol > totcol {
+        totcol = data_totcol
+    }
+    if totcol <= 0i64 {
+        return Vec.new<MaterialSlot>()
+    }
+    let obj_ptrs = v.pointers("mat")
+    let matbits: Vec<u8> = Vec.new<u8>()
+    if v.data_bytes("matbits") is .Some(mb) {
+        matbits = mb.to_vec()
+    }
+    let data_ptrs: Vec<u64> = Vec.new<u64>()
+    if data_value is .Some(d) {
+        if d.ty == "GreasePencil" {
+            data_ptrs = d.pointers("material_array")
+        } else {
+            data_ptrs = d.pointers("mat")
+        }
+    }
+    let available = obj_ptrs.len()
+    if data_ptrs.len() > available {
+        available = data_ptrs.len()
+    }
+    if matbits.len() > available {
+        available = matbits.len()
+    }
+    let tc = totcol.to_u64()
+    let count = if tc < available { tc } else { available }
+    let out: Vec<MaterialSlot> = Vec.with_capacity<MaterialSlot>(count)
+    let index = 0u64
+    while index < count {
+        let obj_mat = obj_ptrs.get_cloned(index) ?? 0u64
+        let data_mat = data_ptrs.get_cloned(index) ?? 0u64
+        let linked = (matbits.get_cloned(index) ?? 0u8) != 0u8
+        let material = if linked { obj_mat } else { data_mat }
+        let name: str = ""
+        if material != 0u64 {
+            if blend.get(material) is .Some(m) {
+                name = m.id_name()
+            }
+        }
+        out.push(MaterialSlot {
+            index: index,
+            material: material,
+            name: name,
+            linked_to_object: linked,
+        })
+        index += 1u64
+    }
+    return out
+}
+
+/// Concise modifier summary with common settings decoded when present.
+pub struct ModifierSummary {
+    /// Address of the modifier record.
+    pub old: u64,
+    pub name: str,
+    /// Modifier type name, e.g. SUBSURF, ARRAY, MIRROR.
+    pub kind: str,
+    /// Alias of kind.
+    pub ty: str,
+    pub type_id: i32,
+    pub mode: u32,
+    /// Viewport and render evaluation are both enabled.
+    pub enabled: bool,
+    pub show_viewport: bool,
+    pub show_render: bool,
+    pub show_in_editmode: bool,
+    pub show_on_cage: bool,
+    pub persistent_uid: i32,
+    pub error: str,
+    /// Object target for modifiers that reference one.
+    pub target: Option<u64>,
+    /// Node group for a geometry-nodes modifier.
+    pub node_group: Option<u64>,
+    /// Subdivision levels (viewport) for SUBSURF.
+    pub levels: Option<u32>,
+    /// Subdivision levels (render) for SUBSURF.
+    pub render_levels: Option<u32>,
+    /// True for simple (non-Catmull-Clark) subdivision.
+    pub simple: bool,
+    /// Duplicate count for ARRAY.
+    pub count: Option<u32>,
+    /// Bevel width for BEVEL.
+    pub width: Option<f32>,
+    /// Bevel segments for BEVEL.
+    pub segments: Option<u32>,
+    /// Thickness for SOLIDIFY.
+    pub thickness: Option<f32>,
+    /// Relative/constant offset vector for ARRAY.
+    pub offset: Option<[f32; 3]>,
+    /// Enabled mirror axes (X, Y, Z) for MIRROR.
+    pub axes: Option<[bool; 3]>,
+    /// Mirror clipping flag.
+    pub clipping: bool,
+}
+
+priv fn scn_modifier_kind(id: i32) -> str {
+    match id {
+        1i32 => "SUBSURF",
+        2i32 => "LATTICE",
+        3i32 => "CURVE",
+        4i32 => "BUILD",
+        5i32 => "MIRROR",
+        6i32 => "DECIMATE",
+        7i32 => "WAVE",
+        8i32 => "ARMATURE",
+        9i32 => "HOOK",
+        10i32 => "SOFT_BODY",
+        11i32 => "BOOLEAN",
+        12i32 => "ARRAY",
+        13i32 => "EDGE_SPLIT",
+        14i32 => "DISPLACE",
+        15i32 => "UV_PROJECT",
+        16i32 => "SMOOTH",
+        17i32 => "CAST",
+        18i32 => "MESH_DEFORM",
+        19i32 => "PARTICLE_SYSTEM",
+        20i32 => "PARTICLE_INSTANCE",
+        21i32 => "EXPLODE",
+        22i32 => "CLOTH",
+        23i32 => "COLLISION",
+        24i32 => "BEVEL",
+        25i32 => "SHRINKWRAP",
+        26i32 => "FLUID_SIM",
+        27i32 => "MASK",
+        28i32 => "SIMPLE_DEFORM",
+        29i32 => "MULTIRES",
+        30i32 => "SURFACE",
+        32i32 => "SHAPE_KEY",
+        33i32 => "SOLIDIFY",
+        34i32 => "SCREW",
+        35i32 => "WARP",
+        36i32 => "WEIGHT_VG_EDIT",
+        37i32 => "WEIGHT_VG_MIX",
+        38i32 => "WEIGHT_VG_PROXIMITY",
+        39i32 => "OCEAN",
+        40i32 => "DYNAMIC_PAINT",
+        41i32 => "REMESH",
+        42i32 => "SKIN",
+        43i32 => "LAPLACIAN_SMOOTH",
+        44i32 => "TRIANGULATE",
+        45i32 => "UV_WARP",
+        46i32 => "MESH_CACHE",
+        47i32 => "LAPLACIAN_DEFORM",
+        48i32 => "WIREFRAME",
+        49i32 => "DATA_TRANSFER",
+        50i32 => "NORMAL_EDIT",
+        51i32 => "CORRECTIVE_SMOOTH",
+        52i32 => "MESH_SEQUENCE_CACHE",
+        53i32 => "SURFACE_DEFORM",
+        54i32 => "WEIGHTED_NORMAL",
+        55i32 => "WELD",
+        56i32 => "FLUID",
+        57i32 => "NODES",
+        58i32 => "MESH_TO_VOLUME",
+        59i32 => "VOLUME_DISPLACE",
+        60i32 => "VOLUME_TO_MESH",
+        61i32 => "GP_OPACITY",
+        62i32 => "GP_SUBDIV",
+        63i32 => "GP_COLOR",
+        64i32 => "GP_TINT",
+        65i32 => "GP_SMOOTH",
+        66i32 => "GP_OFFSET",
+        67i32 => "GP_NOISE",
+        68i32 => "GP_MIRROR",
+        69i32 => "GP_THICKNESS",
+        70i32 => "GP_LATTICE",
+        71i32 => "GP_DASH",
+        72i32 => "GP_MULTIPLY",
+        73i32 => "GP_LENGTH",
+        74i32 => "GP_WEIGHT_ANGLE",
+        75i32 => "GP_ARRAY",
+        76i32 => "GP_WEIGHT_PROXIMITY",
+        77i32 => "GP_HOOK",
+        78i32 => "GP_LINEART",
+        79i32 => "GP_ARMATURE",
+        80i32 => "GP_TIME",
+        81i32 => "GP_ENVELOPE",
+        82i32 => "GP_OUTLINE",
+        83i32 => "GP_SHRINKWRAP",
+        84i32 => "GP_BUILD",
+        85i32 => "GP_SIMPLIFY",
+        86i32 => "GP_TEXTURE",
+        _ => "OTHER",
+    }
+}
+
+priv fn scn_modifier_f32(v: Value, name: str) -> Option<f32> {
+    if v.field(name) is .Some(f) {
+        return .Some(f.float(""))
+    }
+    return .None
+}
+
+priv fn scn_modifier_i64(v: Value, name: str) -> Option<i64> {
+    if v.field(name) is .Some(f) {
+        return .Some(f.int(""))
+    }
+    return .None
+}
+
+priv fn scn_modifier_ptr(v: Value, name: str) -> Option<u64> {
+    let p = v.ptr(name)
+    if p == 0u64 {
+        return .None
+    }
+    return .Some(p)
+}
+
+priv fn scn_clamp_u32(x: i64) -> u32 {
+    if x < 0i64 {
+        return 0u32
+    }
+    if x > 4294967295i64 {
+        return std.u32.MAX
+    }
+    return x.to_u32()
+}
+
+priv fn scn_modifier_summary(v: Value) -> ModifierSummary {
+    let base = v
+    if v.field("modifier") is .Some(m) {
+        base = m
+    }
+    let name = base.string("name")
+    let type_id = base.int("type").to_i32()
+    let kind = scn_modifier_kind(type_id)
+    let mode = base.int("mode").to_u32()
+    let temporary = (mode & (1u32 << 31u32)) != 0u32
+    let show_viewport = !temporary && (mode & 1u32) != 0u32
+    let show_render = !temporary && (mode & 2u32) != 0u32
+    let show_in_editmode = (mode & 4u32) != 0u32
+    let show_on_cage = (mode & 8u32) != 0u32
+    let persistent_uid = base.int("persistent_uid").to_i32()
+    let error = base.string("error")
+    let target: Option<u64> = .None
+    if kind == "MIRROR" {
+        target = scn_modifier_ptr(v, "mirror_ob")
+    } else if kind != "NODES" {
+        target = scn_modifier_ptr(v, "object")
+    }
+    let node_group: Option<u64> = .None
+    if kind == "NODES" {
+        node_group = scn_modifier_ptr(v, "node_group")
+    }
+    let levels: Option<u32> = .None
+    if kind == "SUBSURF" {
+        if scn_modifier_i64(v, "levels") is .Some(x) {
+            levels = .Some(scn_clamp_u32(x))
+        }
+    }
+    let render_levels: Option<u32> = .None
+    if kind == "SUBSURF" {
+        let rl: Option<i64> = .None
+        if scn_modifier_i64(v, "renderLevels") is .Some(x) {
+            rl = .Some(x)
+        } else if scn_modifier_i64(v, "render_levels") is .Some(x) {
+            rl = .Some(x)
+        }
+        if rl is .Some(x) {
+            render_levels = .Some(scn_clamp_u32(x))
+        }
+    }
+    let simple = false
+    if kind == "SUBSURF" {
+        if (scn_modifier_i64(v, "subdivType") ?? 0i64) == 1i64 {
+            simple = true
+        }
+    }
+    let count: Option<u32> = .None
+    if kind == "ARRAY" {
+        if scn_modifier_i64(v, "count") is .Some(x) {
+            count = .Some(scn_clamp_u32(x))
+        }
+    }
+    let width: Option<f32> = .None
+    if kind == "BEVEL" {
+        width = scn_modifier_f32(v, "value")
+    }
+    let segments: Option<u32> = .None
+    if kind == "BEVEL" {
+        if scn_modifier_i64(v, "res") is .Some(x) {
+            segments = .Some(scn_clamp_u32(x))
+        }
+    }
+    let thickness: Option<f32> = .None
+    if kind == "SOLIDIFY" {
+        if scn_modifier_f32(v, "thickness") is .Some(t) {
+            thickness = .Some(t)
+        } else if scn_modifier_f32(v, "offset") is .Some(t) {
+            thickness = .Some(t)
+        }
+    }
+    let offset: Option<[f32; 3]> = .None
+    if kind == "ARRAY" {
+        if v.field("offset") is .Some(f) {
+            offset = .Some(f.floats3(""))
+        }
+    }
+    let axes: Option<[bool; 3]> = .None
+    let clipping = false
+    if kind == "MIRROR" {
+        let flag = scn_modifier_i64(v, "flag") ?? 0i64
+        axes = .Some([
+            (flag & 8i64) != 0i64,
+            (flag & 16i64) != 0i64,
+            (flag & 32i64) != 0i64,
+        ])
+        clipping = (flag & 1i64) != 0i64
+    }
+    let kind_ty = kind.clone()
+    return ModifierSummary {
+        old: v.old,
+        name: name,
+        kind: kind,
+        ty: kind_ty,
+        type_id: type_id,
+        mode: mode,
+        enabled: show_viewport && show_render,
+        show_viewport: show_viewport,
+        show_render: show_render,
+        show_in_editmode: show_in_editmode,
+        show_on_cage: show_on_cage,
+        persistent_uid: persistent_uid,
+        error: error,
+        target: target,
+        node_group: node_group,
+        levels: levels,
+        render_levels: render_levels,
+        simple: simple,
+        count: count,
+        width: width,
+        segments: segments,
+        thickness: thickness,
+        offset: offset,
+        axes: axes,
+        clipping: clipping,
+    }
+}
+
+priv fn scn_read_modifiers(v: Value) -> Vec<ModifierSummary> {
+    let raw = v.list("modifiers")
+    let out: Vec<ModifierSummary> = Vec.with_capacity<ModifierSummary>(raw.len())
+    let i = 0u64
+    while i < raw.len() {
+        out.push(scn_modifier_summary(raw[i]))
+        i += 1u64
+    }
+    return out
+}
+
+/// Typed object record copied from an OB block.
+pub struct Object {
+    pub old: u64,
+    pub name: str,
+    pub kind: str,
+    pub ty: ObjectType,
+    pub object_type: i32,
+    pub parent: Option<u64>,
+    /// Raw parent address (0 when unparented).
+    pub parent_old: u64,
+    pub matrix_world: [[f32; 4]; 4],
+    pub loc: [f32; 3],
+    pub rot: [f32; 3],
+    pub quat: [f32; 4],
+    pub scale: [f32; 3],
+    pub rotmode: i32,
+    pub visibility: Visibility,
+    pub hide_viewport: bool,
+    pub hide_select: bool,
+    pub hide_render: bool,
+    pub hide_camera: bool,
+    pub holdout: bool,
+    pub shadow_catcher: bool,
+    /// Visible in both viewport and render.
+    pub visible: bool,
+    /// Effective data block address.
+    pub data: u64,
+    pub data_name: Option<str>,
+    pub material_slots: Vec<MaterialSlot>,
+    pub modifiers: Vec<ModifierSummary>,
+    /// Raw Object.transflag bits (e.g. collection instancing).
+    pub transflag: i16,
+    /// Raw Object.duplicator_visibility_flag bits.
+    pub duplicator_visibility_flag: u8,
+    /// Object.instance_collection address, or 0.
+    pub instance_collection: u64,
+    /// Legacy Object.instance_type, or -1 when the field is absent.
+    pub instance_type: i32,
+}
+
+pub fn scn_object_from_value(blend: Blend, v: Value) -> Object {
+    let old = v.old
+    let name = v.id_name()
+    let raw_type = v.int("type").to_i16()
+    let ty = ObjectType.from_raw(raw_type)
+    let kind = ty.as_str()
+    let parent_ptr = v.ptr("parent")
+    let parent: Option<u64> = .None
+    if parent_ptr != 0u64 {
+        parent = .Some(parent_ptr)
+    }
+    let loc = scn_floats3_or(v, "loc", [0.0f32, 0.0f32, 0.0f32])
+    let rot = scn_floats3_or(v, "rot", [0.0f32, 0.0f32, 0.0f32])
+    let quat = scn_floats4_or(v, "quat", [1.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let scale: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    if v.field("scale") is .Some(_) {
+        scale = v.floats3("scale")
+    } else if v.field("size") is .Some(_) {
+        scale = v.floats3("size")
+    }
+    let rotmode = scn_int_any(v, ["rotmode"], 1i64).to_i32()
+    let raw_bits: i64 = 0i64
+    if v.field("visibility_flag") is .Some(_) {
+        raw_bits = v.int("visibility_flag")
+    } else {
+        raw_bits = v.int("restrictflag")
+    }
+    let visibility = Visibility.from_bits(raw_bits)
+    let visible = visibility.viewport() && visibility.render()
+    let data = v.ptr("data")
+    let data_name: Option<str> = .None
+    if data != 0u64 {
+        if blend.get(data) is .Some(d) {
+            let dn = d.id_name()
+            if !dn.is_empty() {
+                data_name = .Some(dn)
+            }
+        }
+    }
+    let material_slots = scn_read_material_slots(blend, v)
+    let modifiers = scn_read_modifiers(v)
+    let transflag = scn_int_any(v, ["transflag"], 0i64).to_i16()
+    let duplicator_visibility_flag = scn_int_any(v, ["duplicator_visibility_flag"], 3i64).to_u8()
+    let instance_collection: u64 = 0u64
+    if v.ptr("instance_collection") != 0u64 {
+        instance_collection = v.ptr("instance_collection")
+    } else if v.ptr("dup_group") != 0u64 {
+        instance_collection = v.ptr("dup_group")
+    } else if v.ptr("dupli_group") != 0u64 {
+        instance_collection = v.ptr("dupli_group")
+    }
+    let effective_data = data
+    if ty == ObjectType.Empty && data == 0u64 && (transflag & OB_DUPLICOLLECTION) != 0i16 {
+        effective_data = instance_collection
+    }
+    let instance_type: i32 = -1i32
+    if v.field("instance_type") is .Some(_) {
+        instance_type = v.int("instance_type").to_i32()
+    }
+    let path: Set<u64> = Set.new<u64>()
+    let matrix_world = scn_world_matrix(blend, v, mut path)
+    return Object {
+        old: old,
+        name: name,
+        kind: kind,
+        ty: ty,
+        object_type: raw_type.to_i32(),
+        parent: parent,
+        parent_old: parent_ptr,
+        matrix_world: matrix_world,
+        loc: loc,
+        rot: rot,
+        quat: quat,
+        scale: scale,
+        rotmode: rotmode,
+        visibility: visibility,
+        hide_viewport: visibility.hide_viewport,
+        hide_select: visibility.hide_select,
+        hide_render: visibility.hide_render,
+        hide_camera: visibility.hide_camera,
+        holdout: visibility.holdout,
+        shadow_catcher: visibility.shadow_catcher,
+        visible: visible,
+        data: effective_data,
+        data_name: data_name,
+        material_slots: material_slots,
+        modifiers: modifiers,
+        transflag: transflag,
+        duplicator_visibility_flag: duplicator_visibility_flag,
+        instance_collection: instance_collection,
+        instance_type: instance_type,
+    }
+}
+
+/// True for an Empty that Blender expands as a collection instance.
+pub fn Object.is_collection_instance(o: Object) -> bool {
+    return o.object_type == 0i32 && o.instance_collection != 0u64 && (o.transflag & OB_DUPLICOLLECTION) != 0i16 && (o.instance_type < 0i32 || o.instance_type == 3i32)
+}
+
+/// Camera sensor fit mode.
+@derive(Copy, Eq, Hash, Show)
+pub enum SensorFit {
+    Auto,
+    Horizontal,
+    Vertical,
+}
+
+pub fn SensorFit.from_raw(raw: i64) -> SensorFit {
+    if raw == 1i64 {
+        return SensorFit.Horizontal
+    }
+    if raw == 2i64 {
+        return SensorFit.Vertical
+    }
+    return SensorFit.Auto
+}
+
+pub fn SensorFit.as_str(s: SensorFit) -> str {
+    match s {
+        .Auto => "AUTO",
+        .Horizontal => "HORIZONTAL",
+        .Vertical => "VERTICAL",
+    }
+}
+
+pub fn SensorFit.matches_name(s: SensorFit, other: str) -> bool {
+    return std.text.eq_ignore_ascii_case(s.as_str(), other)
+}
+
+/// Depth-of-field settings from CameraDOFSettings.
+pub struct DofSettings {
+    pub enabled: bool,
+    pub focus_object: Option<u64>,
+    pub focus_object_name: Option<str>,
+    pub focus_subtarget: str,
+    pub focus_distance: f32,
+    pub aperture_fstop: f32,
+    pub aperture_rotation: f32,
+    pub aperture_ratio: f32,
+    pub aperture_blades: i32,
+}
+
+/// Typed camera record copied from a CA block.
+pub struct Camera {
+    pub old: u64,
+    pub name: str,
+    /// PERSP, ORTHO, PANO or CUSTOM.
+    pub kind: str,
+    /// Alias of kind.
+    pub ty: str,
+    pub camera_type: i32,
+    pub lens: f32,
+    pub sensor_x: f32,
+    pub sensor_y: f32,
+    /// Alias of sensor_x.
+    pub sensor_width: f32,
+    /// Alias of sensor_y.
+    pub sensor_height: f32,
+    pub sensor_fit: SensorFit,
+    pub shift_x: f32,
+    pub shift_y: f32,
+    /// Alias of shift_x.
+    pub shiftx: f32,
+    /// Alias of shift_y.
+    pub shifty: f32,
+    pub clip_start: f32,
+    pub clip_end: f32,
+    /// Alias of clip_start.
+    pub clipsta: f32,
+    /// Alias of clip_end.
+    pub clipend: f32,
+    pub ortho_scale: f32,
+    pub use_dof: bool,
+    pub focus_object: Option<u64>,
+    pub focus_object_name: Option<str>,
+    pub focus_subtarget: str,
+    pub focus_distance: f32,
+    pub aperture_fstop: f32,
+    pub aperture_rotation: f32,
+    pub aperture_ratio: f32,
+    pub aperture_blades: i32,
+    pub dof: DofSettings,
+}
+
+pub fn Camera.from_value(blend: Blend, v: Value) -> Camera {
+    let camera_type = v.int("type").to_i32()
+    let kind: str = "OTHER"
+    if camera_type == 0i32 {
+        kind = "PERSP"
+    } else if camera_type == 1i32 {
+        kind = "ORTHO"
+    } else if camera_type == 2i32 {
+        kind = "PANO"
+    } else if camera_type == 3i32 {
+        kind = "CUSTOM"
+    }
+    let sensor_x = scn_f32_any(v, ["sensor_x"], 36.0f32)
+    let sensor_y = scn_f32_any(v, ["sensor_y"], 24.0f32)
+    let sensor_fit = SensorFit.from_raw(v.int("sensor_fit"))
+    let shift_x = scn_f32_any(v, ["shift_x", "shiftx"], 0.0f32)
+    let shift_y = scn_f32_any(v, ["shift_y", "shifty"], 0.0f32)
+    let clip_start = scn_f32_any(v, ["clip_start", "clipsta"], 0.1f32)
+    let clip_end = scn_f32_any(v, ["clip_end", "clipend"], 100.0f32)
+    let dof_value: Option<Value> = v.field("dof")
+    let flag: i64 = 0i64
+    let focus_object_ptr: u64 = 0u64
+    let focus_subtarget: str = ""
+    let focus_distance = 10.0f32
+    let aperture_fstop = 2.8f32
+    let aperture_rotation = 0.0f32
+    let aperture_ratio = 1.0f32
+    let aperture_blades: i32 = 0i32
+    if dof_value is .Some(d) {
+        flag = d.int("flag")
+        focus_object_ptr = d.ptr("focus_object")
+        focus_subtarget = d.string("focus_subtarget")
+        focus_distance = scn_f32_any(d, ["focus_distance"], 10.0f32)
+        aperture_fstop = scn_f32_any(d, ["aperture_fstop"], 2.8f32)
+        aperture_rotation = scn_f32_any(d, ["aperture_rotation"], 0.0f32)
+        aperture_ratio = scn_f32_any(d, ["aperture_ratio"], 1.0f32)
+        aperture_blades = d.int("aperture_blades").to_i32()
+    }
+    let use_dof = (flag & 1i64) != 0i64
+    let focus_object: Option<u64> = .None
+    if focus_object_ptr != 0u64 {
+        focus_object = .Some(focus_object_ptr)
+    }
+    let focus_object_name: Option<str> = .None
+    if focus_object is .Some(fold) {
+        if blend.get(fold) is .Some(o) {
+            let on = o.id_name()
+            if !on.is_empty() {
+                focus_object_name = .Some(on)
+            }
+        }
+    }
+    let lens = scn_f32_any(v, ["lens"], 50.0f32)
+    let dof = DofSettings {
+        enabled: use_dof,
+        focus_object: focus_object,
+        focus_object_name: focus_object_name.clone(),
+        focus_subtarget: focus_subtarget.clone(),
+        focus_distance: focus_distance,
+        aperture_fstop: aperture_fstop,
+        aperture_rotation: aperture_rotation,
+        aperture_ratio: aperture_ratio,
+        aperture_blades: aperture_blades,
+    }
+    let kind_ty = kind.clone()
+    return Camera {
+        old: v.old,
+        name: v.id_name(),
+        kind: kind,
+        ty: kind_ty,
+        camera_type: camera_type,
+        lens: lens,
+        sensor_x: sensor_x,
+        sensor_y: sensor_y,
+        sensor_width: sensor_x,
+        sensor_height: sensor_y,
+        sensor_fit: sensor_fit,
+        shift_x: shift_x,
+        shift_y: shift_y,
+        shiftx: shift_x,
+        shifty: shift_y,
+        clip_start: clip_start,
+        clip_end: clip_end,
+        clipsta: clip_start,
+        clipend: clip_end,
+        ortho_scale: scn_f32_any(v, ["ortho_scale"], 6.0f32),
+        use_dof: use_dof,
+        focus_object: focus_object,
+        focus_object_name: focus_object_name,
+        focus_subtarget: focus_subtarget,
+        focus_distance: focus_distance,
+        aperture_fstop: aperture_fstop,
+        aperture_rotation: aperture_rotation,
+        aperture_ratio: aperture_ratio,
+        aperture_blades: aperture_blades,
+        dof: dof,
+    }
+}
+
+/// True for orthographic cameras.
+pub fn Camera.is_ortho(c: Camera) -> bool {
+    return c.camera_type == 1i32
+}
+
+/// Light type from Lamp.type / Light.type.
+@derive(Copy, Eq, Hash, Show)
+pub enum LightType {
+    Point,
+    Sun,
+    Spot,
+    Area,
+    Other(i32),
+}
+
+pub fn LightType.from_raw(raw: i32) -> LightType {
+    match raw {
+        0i32 => LightType.Point,
+        1i32 => LightType.Sun,
+        2i32 => LightType.Spot,
+        4i32 => LightType.Area,
+        other => LightType.Other(other),
+    }
+}
+
+pub fn LightType.as_str(t: LightType) -> str {
+    match t {
+        .Point => "POINT",
+        .Sun => "SUN",
+        .Spot => "SPOT",
+        .Area => "AREA",
+        .Other(_) => "OTHER",
+    }
+}
+
+pub fn LightType.raw(t: LightType) -> i32 {
+    match t {
+        .Point => 0i32,
+        .Sun => 1i32,
+        .Spot => 2i32,
+        .Area => 4i32,
+        .Other(v) => v,
+    }
+}
+
+pub fn LightType.matches_name(t: LightType, other: str) -> bool {
+    if std.text.eq_ignore_ascii_case(t.as_str(), other) {
+        return true
+    }
+    match t {
+        .Point => return std.text.eq_ignore_ascii_case(other, "local"),
+        .Area => return std.text.eq_ignore_ascii_case(other, "rect"),
+        .Sun => return std.text.eq_ignore_ascii_case(other, "directional"),
+        _ => return false,
+    }
+}
+
+/// Typed light record copied from an LA (Lamp) block.
+pub struct Light {
+    pub old: u64,
+    pub name: str,
+    pub kind: str,
+    pub ty: LightType,
+    pub light_type: i32,
+    pub energy: f32,
+    pub exposure: f32,
+    pub temperature: f32,
+    pub color: [f32; 3],
+    pub rgb: [f32; 3],
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub radius: f32,
+    pub spot_size: f32,
+    pub spot_blend: f32,
+    pub spotsize: f32,
+    pub spotblend: f32,
+    pub sun_angle: f32,
+    pub area_shape: str,
+    pub area_shape_id: i32,
+    pub area_size: f32,
+    pub area_size_x: f32,
+    pub area_size_y: f32,
+    pub area_size_z: f32,
+    pub area_spread: f32,
+    pub use_shadow: bool,
+    pub use_soft_falloff: bool,
+    pub use_temperature: bool,
+    pub normalized: bool,
+    pub use_nodes: bool,
+    pub mode: u32,
+}
+
+pub fn Light.from_value(v: Value) -> Light {
+    let light_type = v.int("type").to_i32()
+    let ty = LightType.from_raw(light_type)
+    let kind = ty.as_str()
+    let energy = v.float("energy_deprecated")
+    if v.field("energy_new") is .Some(_) {
+        energy = v.float("energy_new")
+    } else if v.field("energy") is .Some(_) {
+        energy = v.float("energy")
+    }
+    let r = scn_f32_any(v, ["r"], 1.0f32)
+    let g = scn_f32_any(v, ["g"], 1.0f32)
+    let b = scn_f32_any(v, ["b"], 1.0f32)
+    let use_nodes = v.int("use_nodes") != 0i64
+    let mode = v.int("mode").to_u32()
+    let spot_size = scn_f32_any(v, ["spot_size", "spotsize"], std.f32.PI / 4.0f32)
+    let spot_blend = scn_f32_any(v, ["spot_blend", "spotblend"], 0.15f32)
+    let area_shape_id = v.int("area_shape").to_i32()
+    let area_shape: str = "OTHER"
+    if area_shape_id == 0i32 {
+        area_shape = "SQUARE"
+    } else if area_shape_id == 1i32 {
+        area_shape = "RECTANGLE"
+    } else if area_shape_id == 4i32 {
+        area_shape = "DISK"
+    } else if area_shape_id == 5i32 {
+        area_shape = "ELLIPSE"
+    }
+    let area_size = scn_f32_any(v, ["area_size", "size"], 0.25f32)
+    let area_size_y = scn_f32_any(v, ["area_size_y", "area_sizey", "size_y"], area_size)
+    let area_size_z = scn_f32_any(v, ["area_size_z", "area_sizez", "size_z"], area_size)
+    return Light {
+        old: v.old,
+        name: v.id_name(),
+        kind: kind,
+        ty: ty,
+        light_type: light_type,
+        energy: energy,
+        exposure: scn_f32_any(v, ["exposure"], 0.0f32),
+        temperature: scn_f32_any(v, ["temperature"], 6500.0f32),
+        color: [r, g, b],
+        rgb: [r, g, b],
+        r: r,
+        g: g,
+        b: b,
+        radius: scn_f32_any(v, ["radius"], 0.0f32),
+        spot_size: spot_size,
+        spot_blend: spot_blend,
+        spotsize: spot_size,
+        spotblend: spot_blend,
+        sun_angle: scn_f32_any(v, ["sun_angle"], 0.009_180_433f32),
+        area_shape: area_shape,
+        area_shape_id: area_shape_id,
+        area_size: area_size,
+        area_size_x: area_size,
+        area_size_y: area_size_y,
+        area_size_z: area_size_z,
+        area_spread: scn_f32_any(v, ["area_spread"], std.f32.PI),
+        use_shadow: (mode & 1u32) != 0u32,
+        use_soft_falloff: (mode & (1u32 << 21u32)) != 0u32,
+        use_temperature: (mode & (1u32 << 24u32)) != 0u32,
+        normalized: (mode & (1u32 << 25u32)) == 0u32,
+        use_nodes: use_nodes,
+        mode: mode,
+    }
+}
+
+pub fn Light.is_point(l: Light) -> bool {
+    return l.light_type == 0i32
+}
+
+pub fn Light.is_sun(l: Light) -> bool {
+    return l.light_type == 1i32
+}
+
+pub fn Light.is_spot(l: Light) -> bool {
+    return l.light_type == 2i32
+}
+
+pub fn Light.is_area(l: Light) -> bool {
+    return l.light_type == 4i32
+}
+
+/// Typed world record copied from a WO block.
+pub struct World {
+    pub old: u64,
+    pub name: str,
+    pub color: [f32; 3],
+    pub rgb: [f32; 3],
+    pub horr: f32,
+    pub horg: f32,
+    pub horb: f32,
+    pub exposure: f32,
+    pub exp: f32,
+    pub range: f32,
+    pub mode: i32,
+    pub flag: i32,
+    pub use_nodes: bool,
+    pub use_mist: bool,
+    pub mist_type: str,
+    pub mist_intensity: f32,
+    pub mist_start: f32,
+    pub mist_depth: f32,
+    pub mist_height: f32,
+    pub ao_distance: f32,
+    pub ao_energy: f32,
+    pub probe_resolution: i32,
+    pub sun_threshold: f32,
+    pub sun_angle: f32,
+    pub sun_shadow_maximum_resolution: f32,
+    pub sun_shadow_jitter_overblur: f32,
+    pub sun_shadow_filter_radius: f32,
+    pub use_sun_shadow: bool,
+}
+
+pub fn World.from_value(v: Value) -> World {
+    let horr = scn_f32_any(v, ["horr"], 0.05f32)
+    let horg = scn_f32_any(v, ["horg"], 0.05f32)
+    let horb = scn_f32_any(v, ["horb"], 0.05f32)
+    let mode = v.int("mode").to_i32()
+    let flag = v.int("flag").to_i32()
+    let mist_type: str = "QUADRATIC"
+    let mist_raw = v.int("mistype")
+    if mist_raw == 1i64 {
+        mist_type = "LINEAR"
+    } else if mist_raw == 2i64 {
+        mist_type = "INVERSE_QUADRATIC"
+    }
+    return World {
+        old: v.old,
+        name: v.id_name(),
+        color: [horr, horg, horb],
+        rgb: [horr, horg, horb],
+        horr: horr,
+        horg: horg,
+        horb: horb,
+        exposure: scn_f32_any(v, ["exposure"], 0.0f32),
+        exp: scn_f32_any(v, ["exp"], 0.0f32),
+        range: scn_f32_any(v, ["range"], 0.0f32),
+        mode: mode,
+        flag: flag,
+        use_nodes: v.int("use_nodes") != 0i64,
+        use_mist: (mode & 1i32) != 0i32,
+        mist_type: mist_type,
+        mist_intensity: scn_f32_any(v, ["misi"], 0.0f32),
+        mist_start: scn_f32_any(v, ["miststa"], 5.0f32),
+        mist_depth: scn_f32_any(v, ["mistdist"], 25.0f32),
+        mist_height: scn_f32_any(v, ["misthi"], 0.0f32),
+        ao_distance: scn_f32_any(v, ["aodist"], 10.0f32),
+        ao_energy: scn_f32_any(v, ["aoenergy"], 1.0f32),
+        probe_resolution: v.int("probe_resolution").to_i32(),
+        sun_threshold: scn_f32_any(v, ["sun_threshold"], 10.0f32),
+        sun_angle: scn_f32_any(v, ["sun_angle"], 0.009_180_433f32),
+        sun_shadow_maximum_resolution: scn_f32_any(v, ["sun_shadow_maximum_resolution"], 0.001f32),
+        sun_shadow_jitter_overblur: scn_f32_any(v, ["sun_shadow_jitter_overblur"], 0.0f32),
+        sun_shadow_filter_radius: scn_f32_any(v, ["sun_shadow_filter_radius"], 1.0f32),
+        use_sun_shadow: (flag & (1i32 << 4i32)) != 0i32,
+    }
+}
+
+/// Iterate typed objects in file order.
+pub fn Blend.objects(f: Blend) -> Vec<Object> {
+    let vals = f.ids("OB")
+    let out: Vec<Object> = Vec.with_capacity<Object>(vals.len())
+    let i = 0u64
+    while i < vals.len() {
+        out.push(scn_object_from_value(f, vals[i]))
+        i += 1u64
+    }
+    return out
+}
+
+/// Decode a single object by BHead address.
+pub fn Blend.object(f: Blend, old: u64) -> Option<Object> {
+    let .Some(block) = f.global_raw(old) else {
+        return .None
+    }
+    if block.code[0u64] != 79u8 || block.code[1u64] != 66u8 {
+        return .None
+    }
+    let .Some(value) = f.get(old) else {
+        return .None
+    }
+    if value.ty != "Object" {
+        return .None
+    }
+    return .Some(scn_object_from_value(f, value))
+}
+
+/// Resolve a static modifier reference without scanning the entire scene.
+pub fn Blend.object_world(f: Blend, old: u64) -> Option<[[f32; 4]; 4]> {
+    let .Some(v) = f.get(old) else {
+        return .None
+    }
+    if v.ty != "Object" {
+        return .None
+    }
+    let parent: Option<Value> = .Some(v)
+    let seen: Set<u64> = Set.new<u64>()
+    while parent is .Some(node) {
+        let fresh = seen.insert(node.old)
+        if !fresh || node.ptr("id.lib") != 0u64 || node.ptr("adt") != 0u64 || node.ptr("constraints.first") != 0u64 || (node.int("partype") & 15i64) != 0i64 {
+            return .None
+        }
+        let pp = node.ptr("parent")
+        if pp == 0u64 {
+            parent = .None
+        } else {
+            let pv = node.follow("parent")
+            let p_ok: Option<Value> = .None
+            if pv is .Some(p) {
+                if p.ty == "Object" {
+                    p_ok = .Some(p)
+                }
+            }
+            let .Some(p) = p_ok else {
+                return .None
+            }
+            parent = .Some(p)
+        }
+    }
+    let path: Set<u64> = Set.new<u64>()
+    return .Some(scn_world_matrix(f, v, mut path))
+}
+
+/// Iterate typed cameras in file order.
+pub fn Blend.cameras(f: Blend) -> Vec<Camera> {
+    let vals = f.ids("CA")
+    let out: Vec<Camera> = Vec.with_capacity<Camera>(vals.len())
+    let i = 0u64
+    while i < vals.len() {
+        out.push(Camera.from_value(f, vals[i]))
+        i += 1u64
+    }
+    return out
+}
+
+/// Decode one camera datablock by ID address.
+pub fn Blend.camera(f: Blend, old: u64) -> Option<Camera> {
+    let .Some(value) = f.get(old) else {
+        return .None
+    }
+    if value.ty != "Camera" {
+        return .None
+    }
+    return .Some(Camera.from_value(f, value))
+}
+
+/// Iterate typed lights in file order.
+pub fn Blend.lights(f: Blend) -> Vec<Light> {
+    let vals = f.ids("LA")
+    let out: Vec<Light> = Vec.with_capacity<Light>(vals.len())
+    let i = 0u64
+    while i < vals.len() {
+        out.push(Light.from_value(vals[i]))
+        i += 1u64
+    }
+    return out
+}
+
+/// Decode one light datablock by ID address.
+pub fn Blend.light(f: Blend, old: u64) -> Option<Light> {
+    let .Some(value) = f.get(old) else {
+        return .None
+    }
+    if value.ty != "Light" && value.ty != "Lamp" {
+        return .None
+    }
+    return .Some(Light.from_value(value))
+}
+
+/// Iterate typed worlds in file order.
+pub fn Blend.worlds(f: Blend) -> Vec<World> {
+    let vals = f.ids("WO")
+    let out: Vec<World> = Vec.with_capacity<World>(vals.len())
+    let i = 0u64
+    while i < vals.len() {
+        out.push(World.from_value(vals[i]))
+        i += 1u64
+    }
+    return out
+}
+
+priv fn scn_object_value(f: Blend, old: u64) -> Result<Value, BlendError> {
+    let .Some(v) = f.get(old) else {
+        return .Err(err_invalid("missing object block"))
+    }
+    if v.ty != "Object" {
+        return .Err(err_invalid("not an object block"))
+    }
+    return .Ok(v)
+}
+
+priv fn scn_field_first(v: Value, names: [str]) -> Option<Value> {
+    let i = 0u64
+    while i < names.len() {
+        if v.field(names[i]) is .Some(fld) {
+            return .Some(fld)
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+/// Validate an object float field and build little-endian patch bytes.
+pub fn scene_object_field_patch(f: Blend, old: u64, names: [str], values: [f32]) -> Result<(u64, Vec<u8>), BlendError> {
+    if values.len() == 0u64 {
+        return .Err(err_invalid("invalid transform value"))
+    }
+    let vi = 0u64
+    while vi < values.len() {
+        if !std.f32.is_finite(values[vi]) {
+            return .Err(err_invalid("invalid transform value"))
+        }
+        vi += 1u64
+    }
+    let v = scn_object_value(f, old)?
+    let .Some(fld) = scn_field_first(v, names) else {
+        return .Err(err_invalid("missing transform field"))
+    }
+    let size = fld.data.len()
+    let .Some(expect) = bl_checked_mul(values.len(), 4u64) else {
+        return .Err(err_invalid("unexpected transform field size"))
+    }
+    if size != expect {
+        return .Err(err_invalid("unexpected transform field size"))
+    }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(size)
+    let i = 0u64
+    while i < values.len() {
+        bl_push_f32_le(mut bytes, values[i])
+        i += 1u64
+    }
+    return .Ok((fld.offset, bytes))
+}
+
+priv fn scn_object_i16_field_offset(f: Blend, old: u64, names: [str]) -> Result<u64, BlendError> {
+    let v = scn_object_value(f, old)?
+    let .Some(fld) = scn_field_first(v, names) else {
+        return .Err(err_invalid("missing object field"))
+    }
+    if fld.data.len() != 2u64 {
+        return .Err(err_invalid("unexpected object field size"))
+    }
+    return .Ok(fld.offset)
+}
+
+priv fn scn_set_object_floats(mut b: BlendOwned, old: u64, names: [str], values: [f32]) -> Result<(), BlendError> {
+    let vi = 0u64
+    while vi < values.len() {
+        if !std.f32.is_finite(values[vi]) {
+            return .Err(err_invalid("invalid transform value"))
+        }
+        vi += 1u64
+    }
+    let patch = scene_object_field_patch(BlendOwned.as_view(b), old, names, values)?
+    let offset = patch.0
+    let bytes = patch.1
+    return BlendOwned.patch_bytes_in(mut b, 0u64, old, offset, bytes)
+}
+
+priv fn scn_write_i16_field(mut b: BlendOwned, old: u64, names: [str], value: i16) -> Result<(), BlendError> {
+    let offset = scn_object_i16_field_offset(BlendOwned.as_view(b), old, names)?
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(2u64)
+    let raw = value.to_u16()
+    bytes.push((raw & 0xffu16).to_u8())
+    bytes.push(((raw >> 8u16) & 0xffu16).to_u8())
+    return BlendOwned.patch_bytes_in(mut b, 0u64, old, offset, bytes)
+}
+
+/// Write an object's loc field in place.
+pub fn BlendOwned.set_location(mut b: BlendOwned, old: u64, xyz: [f32; 3]) -> Result<(), BlendError> {
+    return scn_set_object_floats(mut b, old, ["loc"], xyz)
+}
+
+/// Alias of set_location.
+pub fn BlendOwned.set_translation(mut b: BlendOwned, old: u64, xyz: [f32; 3]) -> Result<(), BlendError> {
+    return BlendOwned.set_location(mut b, old, xyz)
+}
+
+/// Write an object's stored Euler rotation rot field in radians.
+pub fn BlendOwned.set_rotation(mut b: BlendOwned, old: u64, xyz: [f32; 3]) -> Result<(), BlendError> {
+    return scn_set_object_floats(mut b, old, ["rot"], xyz)
+}
+
+/// Alias of set_rotation.
+pub fn BlendOwned.set_rotation_euler(mut b: BlendOwned, old: u64, xyz: [f32; 3]) -> Result<(), BlendError> {
+    return BlendOwned.set_rotation(mut b, old, xyz)
+}
+
+/// Alias of set_rotation.
+pub fn BlendOwned.set_rot(mut b: BlendOwned, old: u64, xyz: [f32; 3]) -> Result<(), BlendError> {
+    return BlendOwned.set_rotation(mut b, old, xyz)
+}
+
+/// Write an object's scale array (scale in 5.4, size in 5.3 SDNA).
+pub fn BlendOwned.set_scale(mut b: BlendOwned, old: u64, xyz: [f32; 3]) -> Result<(), BlendError> {
+    return scn_set_object_floats(mut b, old, ["scale", "size"], xyz)
+}
+
+/// Write quat (WXYZ) and switch the object to quaternion rotation mode.
+pub fn BlendOwned.set_rotation_quat(mut b: BlendOwned, old: u64, wxyz: [f32; 4]) -> Result<(), BlendError> {
+    scn_set_object_floats(mut b, old, ["quat"], wxyz)?
+    return scn_write_i16_field(mut b, old, ["rotmode"], 0i16)
+}
+
+/// Alias of set_rotation_quat.
+pub fn BlendOwned.set_quat(mut b: BlendOwned, old: u64, wxyz: [f32; 4]) -> Result<(), BlendError> {
+    return BlendOwned.set_rotation_quat(mut b, old, wxyz)
+}
+
+/// Write axis-angle rotation and switch to axis-angle mode.
+pub fn BlendOwned.set_rotation_axis_angle(mut b: BlendOwned, old: u64, axis: [f32; 3], angle: f32) -> Result<(), BlendError> {
+    if !std.f32.is_finite(angle) {
+        return .Err(err_invalid("non-finite transform value"))
+    }
+    scn_set_object_floats(mut b, old, ["rotAxis"], axis)?
+    scn_set_object_floats(mut b, old, ["rotAngle"], [angle])?
+    return scn_write_i16_field(mut b, old, ["rotmode"], -1i16)
+}
+
+/// Set location, Euler rotation and scale together.
+pub fn BlendOwned.set_transform(mut b: BlendOwned, old: u64, loc: [f32; 3], rot: [f32; 3], scale: [f32; 3]) -> Result<(), BlendError> {
+    let bad = false
+    let i = 0u64
+    while i < 3u64 {
+        if !std.f32.is_finite(loc[i]) || !std.f32.is_finite(rot[i]) || !std.f32.is_finite(scale[i]) {
+            bad = true
+        }
+        i += 1u64
+    }
+    if bad {
+        return .Err(err_invalid("non-finite transform"))
+    }
+    BlendOwned.set_location(mut b, old, loc)?
+    BlendOwned.set_rotation(mut b, old, rot)?
+    return BlendOwned.set_scale(mut b, old, scale)
+}
+
+/// Write the raw rotmode value.
+pub fn BlendOwned.set_rotation_mode(mut b: BlendOwned, old: u64, mode: i16) -> Result<(), BlendError> {
+    return scn_write_i16_field(mut b, old, ["rotmode"], mode)
+}

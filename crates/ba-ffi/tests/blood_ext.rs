@@ -99,7 +99,9 @@ fn compile_fixture(blood: &Path) -> (tempfile::TempDir, PathBuf) {
         &Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
-            .join("ba-ext/testdata/blood_ext"),
+            .parent()
+            .unwrap()
+            .join("blood/ba-ext/testdata/blood_ext"),
         &root,
     );
     let target = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);

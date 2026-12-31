@@ -498,8 +498,8 @@ fn remove_bases_from_scene(
 
 #[allow(clippy::too_many_arguments)]
 fn scan_pointer_struct(
-    dna: &ba_blend::Dna,
-    endian: ba_blend::Endian,
+    dna: &ba_data_abi::blend::Dna,
+    endian: ba_data_abi::blend::Endian,
     pointer_size: usize,
     bytes: &[u8],
     sdna: usize,
@@ -561,7 +561,7 @@ fn scan_pointer_struct(
 }
 
 fn find_pointer_reference(
-    file: &ba_blend::Blend<'_>,
+    file: &ba_data_abi::blend::Blend<'_>,
     target: u64,
     skip_owner: u64,
     skip_entries: &HashSet<(u64, u64)>,
@@ -614,7 +614,7 @@ fn find_pointer_reference(
     Ok(None)
 }
 
-fn material_slot_reference(file: &ba_blend::Blend<'_>, target: u64) -> Option<String> {
+fn material_slot_reference(file: &ba_data_abi::blend::Blend<'_>, target: u64) -> Option<String> {
     let header = file.header();
     let pointer_size = header.pointer_size;
     for code in ["OB", "ME", "CU", "CV", "VO", "MB"] {
@@ -1006,7 +1006,7 @@ fn creatable(kind: Kind) -> bool {
     )
 }
 
-fn object_type_for_value(value: ba_blend::Value<'_>) -> Option<i64> {
+fn object_type_for_value(value: ba_data_abi::blend::Value<'_>) -> Option<i64> {
     match value.ty() {
         "Curve" => match value.int("type") {
             3 => Some(3),

@@ -7,7 +7,7 @@
 //! cache's frame files and undoes what a native bake switched off.
 
 use super::{NativeContext, cloth, fluid, registry, rigid, scene, snow, softbody};
-use ba_blend::Value as Sdna;
+use ba_data_abi::blend::Value as Sdna;
 use ba_core::dom::{Kind, NativeEngine};
 use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Value, json};

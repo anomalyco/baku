@@ -1,7 +1,7 @@
 //! Scene-owned pixels. Only bound images are interned into the worker snapshot.
 use super::*;
 use ba_imaging::texture::{self as cpu, Lighting, Photo, Region};
-use ba_scene_graph::shader::Value;
+use ba_data_abi::scene_graph::shader::Value;
 use glam::{Vec2, Vec3};
 use image::RgbaImage;
 

@@ -334,7 +334,7 @@ fn polygon_triangles(points: &[DVec3], out: &mut Vec<[usize; 3]>) {
 }
 
 /// The UV map a mesh is read with: the active one, else `UVMap`, else the first.
-fn read_uv_map(authored: &ba_blend::mesh::Mesh, active: &str) -> Option<String> {
+fn read_uv_map(authored: &ba_data_abi::blend::mesh::Mesh, active: &str) -> Option<String> {
     let maps = &authored.uv_maps;
     maps.iter()
         .find(|map| !active.is_empty() && map.name == active)

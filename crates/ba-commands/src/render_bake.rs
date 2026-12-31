@@ -11,7 +11,7 @@ use ba_core::dom::{
     Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, NativeEngine,
     media::ImagePixels,
 };
-use ba_blend::mesh::Mesh as BlendMesh;
+use ba_data_abi::blend::mesh::Mesh as BlendMesh;
 use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};

@@ -84,7 +84,7 @@ fn aligned_stems_and_source_events() -> Result<()> {
         let offset = a["start_offset_samples"].as_i64().unwrap();
         assert_eq!(offset, 0);
         let file = tree.join(a["path"].as_str().unwrap());
-        assert_eq!(a["sha256"], ba_frames::file_hash(&file)?);
+        assert_eq!(a["sha256"], ba_data_abi::frames::file_hash(&file)?);
         let mut w = hound::WavReader::open(file)?;
         assert_eq!(w.spec().bits_per_sample, 24);
         assert_eq!(w.spec().sample_rate, 48000);
@@ -198,7 +198,7 @@ fn cached_taps_follow_the_dry_dialogue_bus_and_repair_corruption() -> Result<()>
 fn audio_only_does_not_resolve_unrendered_scene_handles() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let p = Project::open(dir.path())?;
-    let frozen = ba_frames::Frozen::new([32, 24], &"missing", &"no-renderer")?;
+    let frozen = ba_data_abi::frames::Frozen::new([32, 24], &"missing", &"no-renderer")?;
     p.init(serde_json::from_value(json!({
         "schema":"baku.edit/1","rate":[24,1],"canvas":[32,24],
         "shots":{"s":{"pick":"v","takes":{"v":{"available":[0,24],"source":{"kind":"scene","frozen":frozen}}}}},

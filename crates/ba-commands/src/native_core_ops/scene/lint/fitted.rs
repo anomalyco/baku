@@ -2,7 +2,7 @@
 //! entire evaluated detail, including faces missed by the depth sampler.
 use super::mesh::{Authored, Local, Mesh};
 use super::pose::skeleton;
-use ba_blend::{Blend, Value, scene::Object};
+use ba_data_abi::blend::{Blend, Value, scene::Object};
 use glam::{DMat4, DQuat, DVec3};
 use std::{collections::HashMap, ops::Range, sync::OnceLock};
 

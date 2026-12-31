@@ -14,7 +14,7 @@
 //! formulas on straight alpha, leaving alpha untouched.
 
 use anyhow::{Context, Result, bail, ensure};
-use ba_blend::{Blend, Value};
+use ba_data_abi::blend::{Blend, Value};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 

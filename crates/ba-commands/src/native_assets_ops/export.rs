@@ -1452,7 +1452,7 @@ fn base_color_from_socket(
 
 #[derive(Clone)]
 struct PlannedMaterial {
-    id: ba_scene_graph::Id,
+    id: ba_data_abi::scene_graph::Id,
     name: String,
     base_color: Option<(ImageRef, Binding)>,
     base_color_factor: [f32; 4],
@@ -2837,8 +2837,8 @@ fn material_notes(
 }
 
 fn authored_corner_map(
-    authored: &ba_blend::mesh::Mesh,
-    mesh: &ba_scene_graph::Mesh,
+    authored: &ba_data_abi::blend::mesh::Mesh,
+    mesh: &ba_data_abi::scene_graph::Mesh,
 ) -> Option<Vec<(usize, usize, usize)>> {
     let offsets = &authored.face_offsets;
     if offsets.len() < 2 {
@@ -2881,8 +2881,8 @@ fn authored_corner_map(
 /// and one of its incident corners/faces so secondary UVs, vertex colors and custom attributes
 /// survive instead of being silently wiped.
 fn nearest_corner_map(
-    authored: &ba_blend::mesh::Mesh,
-    mesh: &ba_scene_graph::Mesh,
+    authored: &ba_data_abi::blend::mesh::Mesh,
+    mesh: &ba_data_abi::scene_graph::Mesh,
 ) -> Option<Vec<(usize, usize, usize)>> {
     if authored.positions.is_empty() || authored.face_offsets.len() < 2 || mesh.indices.is_empty() {
         return None;
@@ -2933,15 +2933,15 @@ fn nearest_corner_map(
 fn expand_floats(
     data: &[f32],
     width: usize,
-    domain: ba_blend::mesh::MeshDomain,
+    domain: ba_data_abi::blend::mesh::MeshDomain,
     map: &[(usize, usize, usize)],
 ) -> Option<Vec<f32>> {
     let mut out = Vec::with_capacity(map.len() * width);
     for &(corner, face, vertex) in map {
         let element = match domain {
-            ba_blend::mesh::MeshDomain::Point => vertex,
-            ba_blend::mesh::MeshDomain::Face => face,
-            ba_blend::mesh::MeshDomain::Corner => corner,
+            ba_data_abi::blend::mesh::MeshDomain::Point => vertex,
+            ba_data_abi::blend::mesh::MeshDomain::Face => face,
+            ba_data_abi::blend::mesh::MeshDomain::Corner => corner,
             _ => return None,
         };
         let start = element.checked_mul(width)?;
@@ -2957,15 +2957,15 @@ fn expand_floats(
 
 fn expand_pairs<T: Copy + Default>(
     data: &[T],
-    domain: ba_blend::mesh::MeshDomain,
+    domain: ba_data_abi::blend::mesh::MeshDomain,
     map: &[(usize, usize, usize)],
 ) -> Option<Vec<T>> {
     let mut out = Vec::with_capacity(map.len());
     for &(corner, face, vertex) in map {
         let element = match domain {
-            ba_blend::mesh::MeshDomain::Point => vertex,
-            ba_blend::mesh::MeshDomain::Face => face,
-            ba_blend::mesh::MeshDomain::Corner => corner,
+            ba_data_abi::blend::mesh::MeshDomain::Point => vertex,
+            ba_data_abi::blend::mesh::MeshDomain::Face => face,
+            ba_data_abi::blend::mesh::MeshDomain::Corner => corner,
             _ => return None,
         };
         out.push(*data.get(element)?);
@@ -2998,8 +2998,8 @@ fn color_order_rank(name: &str) -> u32 {
 
 fn build_entity_notes(
     engine: &NativeEngine,
-    scene: &ba_scene_graph::Scene,
-    name_of: &impl Fn(ba_scene_graph::H) -> String,
+    scene: &ba_data_abi::scene_graph::Scene,
+    name_of: &impl Fn(ba_data_abi::scene_graph::H) -> String,
     params: &GltfParams,
     warnings: &mut Vec<String>,
 ) -> Result<(EntityNotes, Vec<String>, usize), CommandError> {
@@ -3080,7 +3080,7 @@ fn build_entity_notes(
             if let Some(map) = &map {
                 if !authored.uv_maps.is_empty() {
                     for layer in &authored.uv_maps {
-                        if layer.domain != ba_blend::mesh::MeshDomain::Corner
+                        if layer.domain != ba_data_abi::blend::mesh::MeshDomain::Corner
                             || layer.values.len() != authored.corner_verts.len()
                         {
                             continue;
@@ -3093,7 +3093,7 @@ fn build_entity_notes(
                     && authored.uvs.len() == authored.corner_verts.len()
                     && let Some(values) = expand_pairs(
                         authored.uvs.as_ref(),
-                        ba_blend::mesh::MeshDomain::Corner,
+                        ba_data_abi::blend::mesh::MeshDomain::Corner,
                         map,
                     )
                 {
@@ -3131,7 +3131,7 @@ fn build_entity_notes(
                         && let Some(tree_val) = mat_val.follow("nodetree")
                         && tree_val.ty() == "bNodeTree"
                     {
-                        let tree = ba_blend::material::NodeTree::from_value(tree_val);
+                        let tree = ba_data_abi::blend::material::NodeTree::from_value(tree_val);
                         for node in &tree.nodes {
                             if node.idname == "ShaderNodeVertexColor" {
                                 let layer_name = engine
@@ -3250,9 +3250,9 @@ fn build_entity_notes(
                     if let Some(layer) = authored.colors.get(index)
                         && matches!(
                             layer.domain,
-                            ba_blend::mesh::MeshDomain::Point
-                                | ba_blend::mesh::MeshDomain::Corner
-                                | ba_blend::mesh::MeshDomain::Face
+                            ba_data_abi::blend::mesh::MeshDomain::Point
+                                | ba_data_abi::blend::mesh::MeshDomain::Corner
+                                | ba_data_abi::blend::mesh::MeshDomain::Face
                         )
                         && let Some(values) = expand_pairs(&layer.values, layer.domain, map)
                     {
@@ -3281,32 +3281,32 @@ fn build_entity_notes(
                     };
                     if let Ok((generic, _)) = engine.document().generic_attributes(&authored) {
                         for attr in generic {
-                            if skip(&attr.name) || attr.domain == ba_blend::mesh::MeshDomain::Edge {
+                            if skip(&attr.name) || attr.domain == ba_data_abi::blend::mesh::MeshDomain::Edge {
                                 continue;
                             }
                             let (values, width) = match &attr.values {
-                                ba_blend::mesh::AttributeValues::Bool(values) => (
+                                ba_data_abi::blend::mesh::AttributeValues::Bool(values) => (
                                     values
                                         .iter()
                                         .map(|v| if *v { 1.0 } else { 0.0 })
                                         .collect::<Vec<f32>>(),
                                     1,
                                 ),
-                                ba_blend::mesh::AttributeValues::Int(values) => {
+                                ba_data_abi::blend::mesh::AttributeValues::Int(values) => {
                                     (values.iter().map(|v| *v as f32).collect::<Vec<f32>>(), 1)
                                 }
-                                ba_blend::mesh::AttributeValues::Float(values) => {
+                                ba_data_abi::blend::mesh::AttributeValues::Float(values) => {
                                     (values.clone(), 1)
                                 }
-                                ba_blend::mesh::AttributeValues::Vector(values) => {
+                                ba_data_abi::blend::mesh::AttributeValues::Vector(values) => {
                                     (values.iter().flat_map(|v| *v).collect::<Vec<f32>>(), 3)
                                 }
                             };
                             let values = if attr.single && values.len() == width {
                                 let count = match attr.domain {
-                                    ba_blend::mesh::MeshDomain::Point => authored.positions.len(),
-                                    ba_blend::mesh::MeshDomain::Face => authored.face_count(),
-                                    ba_blend::mesh::MeshDomain::Corner => {
+                                    ba_data_abi::blend::mesh::MeshDomain::Point => authored.positions.len(),
+                                    ba_data_abi::blend::mesh::MeshDomain::Face => authored.face_count(),
+                                    ba_data_abi::blend::mesh::MeshDomain::Corner => {
                                         authored.corner_verts.len()
                                     }
                                     _ => 0,
@@ -3329,8 +3329,8 @@ fn build_entity_notes(
                         if skip(&layer.name)
                             || matches!(
                                 layer.domain,
-                                ba_blend::mesh::MeshDomain::Edge
-                                    | ba_blend::mesh::MeshDomain::Other
+                                ba_data_abi::blend::mesh::MeshDomain::Edge
+                                    | ba_data_abi::blend::mesh::MeshDomain::Other
                             )
                         {
                             continue;
@@ -3477,11 +3477,11 @@ fn parse_gltf_params(params: &Value) -> Result<GltfParams, CommandError> {
     })
 }
 
-fn apply_linked_staging(scene: &mut ba_scene_graph::Scene) {
+fn apply_linked_staging(scene: &mut ba_data_abi::scene_graph::Scene) {
     use std::collections::HashMap;
-    let mut link_bindings: HashMap<String, Vec<(usize, ba_scene_graph::Id)>> = HashMap::new();
+    let mut link_bindings: HashMap<String, Vec<(usize, ba_data_abi::scene_graph::Id)>> = HashMap::new();
     let mut uv_bindings: HashMap<String, ([u8; 32], Vec<[f32; 2]>)> = HashMap::new();
-    let mut neutral_hash: Option<ba_scene_graph::H> = None;
+    let mut neutral_hash: Option<ba_data_abi::scene_graph::H> = None;
 
     for blob in scene.assets.0.values() {
         if blob.starts_with(b"BALINK01") && blob.len() >= 40 {
@@ -3499,7 +3499,7 @@ fn apply_linked_staging(scene: &mut ba_scene_graph::Scene) {
                     let sidx =
                         u32::from_le_bytes(blob[pos + nlen..pos + nlen + 4].try_into().unwrap())
                             as usize;
-                    let mid: ba_scene_graph::Id =
+                    let mid: ba_data_abi::scene_graph::Id =
                         blob[pos + nlen + 4..pos + nlen + 20].try_into().unwrap();
                     link_bindings
                         .entry(nm.to_owned())
@@ -3532,11 +3532,11 @@ fn apply_linked_staging(scene: &mut ba_scene_graph::Scene) {
         return;
     }
 
-    let entity_ids: Vec<ba_scene_graph::Id> = scene.entities.keys().copied().collect();
+    let entity_ids: Vec<ba_data_abi::scene_graph::Id> = scene.entities.keys().copied().collect();
     for eid in entity_ids {
         let (ename, geom_id, cur_override) = {
             let ent = &scene.entities[&eid];
-            if ent.geometry == [0; 16] || ent.name == ba_scene_graph::NULL {
+            if ent.geometry == [0; 16] || ent.name == ba_data_abi::scene_graph::NULL {
                 continue;
             }
             let Some(nb) = scene.resources.bytes(ent.name) else {
@@ -3561,7 +3561,7 @@ fn apply_linked_staging(scene: &mut ba_scene_graph::Scene) {
                 .flat_map(u32::to_le_bytes)
                 .collect();
             let actual =
-                ba_scene_graph::wire::slab_hash(13, 9, 12, mesh.indices.len() as u64, &idx_bytes);
+                ba_data_abi::scene_graph::wire::slab_hash(13, 9, 12, mesh.indices.len() as u64, &idx_bytes);
             if &actual == topo {
                 let mut cloned = mesh.clone();
                 cloned.uv = uvs.clone();
@@ -3580,7 +3580,7 @@ fn apply_linked_staging(scene: &mut ba_scene_graph::Scene) {
             && let Some(mesh) = scene.meshes.get(&geom_id)
         {
             let max_slot = binds.iter().map(|(i, _)| *i).max().unwrap_or(0);
-            let mut slots: Vec<ba_scene_graph::Id> = if cur_override != ba_scene_graph::NULL
+            let mut slots: Vec<ba_data_abi::scene_graph::Id> = if cur_override != ba_data_abi::scene_graph::NULL
                 && let Some(bytes) = scene.resources.bytes(cur_override)
             {
                 bytes.as_chunks::<16>().0.to_vec()
@@ -3627,9 +3627,9 @@ fn apply_linked_staging(scene: &mut ba_scene_graph::Scene) {
 /// Write the evaluated frame as a GLB beside `destination`; returns the staged
 /// file, `ba_core::glb`'s measurements and the names of the entities written.
 fn bsg_from_authored(
-    authored: &ba_blend::mesh::Mesh,
-    existing_slots: &[ba_scene_graph::Id],
-) -> ba_scene_graph::Mesh {
+    authored: &ba_data_abi::blend::mesh::Mesh,
+    existing_slots: &[ba_data_abi::scene_graph::Id],
+) -> ba_data_abi::scene_graph::Mesh {
     let positions: Vec<[f32; 3]> = authored.positions.clone();
     let mut indices = Vec::new();
     let mut tri_material = Vec::new();
@@ -3674,7 +3674,7 @@ fn bsg_from_authored(
         }
     }
     let tri_flags = vec![0u8; indices.len()];
-    ba_scene_graph::Mesh {
+    ba_data_abi::scene_graph::Mesh {
         positions,
         indices,
         normals,
@@ -3684,8 +3684,8 @@ fn bsg_from_authored(
         tri_flags,
         attrs: Vec::new(),
         slots: existing_slots.to_vec(),
-        author_topology: ba_scene_graph::NULL,
-        deform: ba_scene_graph::NULL,
+        author_topology: ba_data_abi::scene_graph::NULL,
+        deform: ba_data_abi::scene_graph::NULL,
     }
 }
 
@@ -3701,7 +3701,7 @@ fn stage_glb(
     let error = |e: anyhow::Error| failed(format!("glTF export failed: {e:#}"));
     let snapshot = engine.snapshot();
     let name_of = |name| {
-        (name != ba_scene_graph::NULL)
+        (name != ba_data_abi::scene_graph::NULL)
             .then(|| scene::resource_name(snapshot.bytes(name)))
             .flatten()
             .unwrap_or_default()
@@ -3723,7 +3723,7 @@ fn stage_glb(
     // The evaluated frame carries a mesh's material slot table; a script that
     // appends a material to the mesh data leaves the object's slot table alone,
     // so keep the written mesh's slots in step with the authored datablocks.
-    let entity_ids: Vec<ba_scene_graph::Id> = scene.entities.keys().copied().collect();
+    let entity_ids: Vec<ba_data_abi::scene_graph::Id> = scene.entities.keys().copied().collect();
     for eid in entity_ids {
         let (geom, ename) = {
             let entity = &scene.entities[&eid];

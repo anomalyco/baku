@@ -1,0 +1,271 @@
+namespace ba_ext
+
+// OS/ABI glue for pure-Blood ba-ext (ext_os.c). All symbols are ba_exos_*.
+// Low-level only: dynamic library loading, host lookup default/trampoline,
+// BaExtBuffer callbacks, registration recording, and trap-firewalled invocation.
+
+pub const EXO_OS_LINUX: u8 = 0u8
+pub const EXO_OS_MACOS: u8 = 1u8
+pub const EXO_OS_WINDOWS: u8 = 2u8
+
+pub const EXO_ARCH_X86_64: u8 = 0u8
+pub const EXO_ARCH_AARCH64: u8 = 1u8
+pub const EXO_ARCH_OTHER: u8 = 2u8
+
+pub shareable extern service ExtOs {
+    fn host_os() -> u8 = "ba_exos_host_os";
+    fn host_arch() -> u8 = "ba_exos_host_arch";
+
+    fn set_default_host_lookup(fp: u64) = "ba_exos_set_default_host_lookup";
+    fn default_host_lookup() -> u64 = "ba_exos_default_host_lookup";
+
+    fn lib_open(path: [u8]) -> u64 = "ba_exos_lib_open";
+    fn lib_sym(handle: u64, name: [u8]) -> u64 = "ba_exos_lib_sym";
+    fn lib_close(handle: u64) -> i32 = "ba_exos_lib_close";
+    fn probe_library_loadable(path: [u8]) -> i32 = "ba_exos_probe_library_loadable";
+    fn last_error_len() -> u64 = "ba_exos_last_error_len";
+    fn last_error_copy(mut dst: [u8]) -> u64 = "ba_exos_last_error_copy";
+
+    fn run_init(
+        init_fn: u64,
+        abi_version: u32,
+        assets_dir: [u8],
+        host_lookup: u64,
+        lib_path: [u8],
+        enter_fp: u64,
+        leave_fp: u64,
+        cdylib_trap_fp: u64,
+        trap_code_fp: u64,
+        trap_msg_fp: u64,
+    ) -> i32 = "ba_exos_run_init";
+
+    fn reg_len() -> u64 = "ba_exos_reg_len";
+    fn reg_copy(mut dst: [u8]) -> u64 = "ba_exos_reg_copy";
+    fn reg_first_error() -> i32 = "ba_exos_reg_first_error";
+
+    fn trap_code() -> i32 = "ba_exos_trap_code";
+    fn trap_msg_len() -> u64 = "ba_exos_trap_msg_len";
+    fn trap_msg_copy(mut dst: [u8]) -> u64 = "ba_exos_trap_msg_copy";
+
+    fn out_len() -> u64 = "ba_exos_out_len";
+    fn out_copy(mut dst: [u8]) -> u64 = "ba_exos_out_copy";
+
+    fn invoke_shutdown(
+        fn_ptr: u64,
+        ctx: u64,
+        enter_fp: u64,
+        leave_fp: u64,
+        cdylib_trap_fp: u64,
+        trap_code_fp: u64,
+        trap_msg_fp: u64,
+    ) -> i32 = "ba_exos_invoke_shutdown";
+
+    fn invoke_op(
+        fn_ptr: u64,
+        ctx: u64,
+        enter_fp: u64,
+        leave_fp: u64,
+        cdylib_trap_fp: u64,
+        trap_code_fp: u64,
+        trap_msg_fp: u64,
+        scene_handle: u64,
+        req: [u8],
+    ) -> i32 = "ba_exos_invoke_op";
+
+    fn invoke_slot_default(
+        fn_ptr: u64,
+        ctx: u64,
+        enter_fp: u64,
+        leave_fp: u64,
+        cdylib_trap_fp: u64,
+        trap_code_fp: u64,
+        trap_msg_fp: u64,
+    ) -> i32 = "ba_exos_invoke_slot_default";
+
+    fn invoke_slot_validate(
+        fn_ptr: u64,
+        ctx: u64,
+        enter_fp: u64,
+        leave_fp: u64,
+        cdylib_trap_fp: u64,
+        trap_code_fp: u64,
+        trap_msg_fp: u64,
+        data: [u8],
+    ) -> i32 = "ba_exos_invoke_slot_validate";
+
+    fn invoke_slot_blend(
+        fn_ptr: u64,
+        ctx: u64,
+        enter_fp: u64,
+        leave_fp: u64,
+        cdylib_trap_fp: u64,
+        trap_code_fp: u64,
+        trap_msg_fp: u64,
+        a: [u8],
+        b: [u8],
+        t: f32,
+    ) -> i32 = "ba_exos_invoke_slot_blend";
+
+    fn invoke_eval(
+        fn_ptr: u64,
+        ctx: u64,
+        enter_fp: u64,
+        leave_fp: u64,
+        cdylib_trap_fp: u64,
+        trap_code_fp: u64,
+        trap_msg_fp: u64,
+        slot_bytes: [u8],
+        frame: f32,
+        inputs: [u8],
+    ) -> i32 = "ba_exos_invoke_eval";
+
+    fn invoke_panel_build(
+        fn_ptr: u64,
+        ctx: u64,
+        enter_fp: u64,
+        leave_fp: u64,
+        cdylib_trap_fp: u64,
+        trap_code_fp: u64,
+        trap_msg_fp: u64,
+        slot_bytes: [u8],
+    ) -> i32 = "ba_exos_invoke_panel_build";
+
+    fn invoke_overlay_build(
+        fn_ptr: u64,
+        ctx: u64,
+        enter_fp: u64,
+        leave_fp: u64,
+        cdylib_trap_fp: u64,
+        trap_code_fp: u64,
+        trap_msg_fp: u64,
+        slot_bytes: [u8],
+        frame: f32,
+    ) -> i32 = "ba_exos_invoke_overlay_build";
+
+    fn invoke_overlay_event(
+        fn_ptr: u64,
+        ctx: u64,
+        enter_fp: u64,
+        leave_fp: u64,
+        cdylib_trap_fp: u64,
+        trap_code_fp: u64,
+        trap_msg_fp: u64,
+        slot_bytes: [u8],
+        event_bytes: [u8],
+    ) -> i32 = "ba_exos_invoke_overlay_event";
+
+    fn invoke_actor_setup(
+        fn_ptr: u64,
+        ctx: u64,
+        enter_fp: u64,
+        leave_fp: u64,
+        cdylib_trap_fp: u64,
+        trap_code_fp: u64,
+        trap_msg_fp: u64,
+        scene_handle: u64,
+        entity_z: [u8],
+        state: [u8],
+    ) -> i32 = "ba_exos_invoke_actor_setup";
+
+    fn invoke_library_list(
+        fn_ptr: u64,
+        ctx: u64,
+        enter_fp: u64,
+        leave_fp: u64,
+        cdylib_trap_fp: u64,
+        trap_code_fp: u64,
+        trap_msg_fp: u64,
+    ) -> i32 = "ba_exos_invoke_library_list";
+
+    fn invoke_library_apply(
+        fn_ptr: u64,
+        ctx: u64,
+        enter_fp: u64,
+        leave_fp: u64,
+        cdylib_trap_fp: u64,
+        trap_code_fp: u64,
+        trap_msg_fp: u64,
+        item_z: [u8],
+        state: [u8],
+    ) -> i32 = "ba_exos_invoke_library_apply";
+}
+
+
+pub fn exo_last_error() -> str needs { ExtOs } {
+    let n = ExtOs.last_error_len()
+    if n == 0u64 {
+        return ""
+    }
+    let buf = Vec.filled<u8>(n, 0u8)
+    let _ = ExtOs.last_error_copy(mut buf)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+pub fn exo_reg_bytes() -> Vec<u8> needs { ExtOs } {
+    let n = ExtOs.reg_len()
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled<u8>(n, 0u8)
+    let _ = ExtOs.reg_copy(mut buf)
+    buf
+}
+
+pub fn exo_out_bytes() -> Vec<u8> needs { ExtOs } {
+    let n = ExtOs.out_len()
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled<u8>(n, 0u8)
+    let _ = ExtOs.out_copy(mut buf)
+    buf
+}
+
+pub fn exo_trap_msg() -> str needs { ExtOs } {
+    let n = ExtOs.trap_msg_len()
+    if n == 0u64 {
+        return ""
+    }
+    let buf = Vec.filled<u8>(n, 0u8)
+    let _ = ExtOs.trap_msg_copy(mut buf)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+pub fn exo_host_os() -> u8 needs { ExtOs } {
+    ExtOs.host_os()
+}
+
+pub fn exo_host_arch() -> u8 needs { ExtOs } {
+    ExtOs.host_arch()
+}
+
+pub fn exo_is_linux() -> bool needs { ExtOs } {
+    ExtOs.host_os() == EXO_OS_LINUX
+}
+
+pub fn exo_is_macos() -> bool needs { ExtOs } {
+    ExtOs.host_os() == EXO_OS_MACOS
+}
+
+pub fn exo_is_windows() -> bool needs { ExtOs } {
+    ExtOs.host_os() == EXO_OS_WINDOWS
+}
+
+pub fn exo_lib_open(path: str) -> u64 needs { ExtOs } {
+    let bytes = std.bytes.of_str(path)
+    ExtOs.lib_open(bytes.view_of())
+}
+
+pub fn exo_lib_sym(handle: u64, name: str) -> u64 needs { ExtOs } {
+    let bytes = std.bytes.of_str(name)
+    ExtOs.lib_sym(handle, bytes.view_of())
+}
+
+pub fn exo_probe_library_loadable(path: str) -> Result<(), str> needs { ExtOs } {
+    let bytes = std.bytes.of_str(path)
+    let rc = ExtOs.probe_library_loadable(bytes.view_of())
+    if rc == 0i32 {
+        return .Ok(())
+    }
+    .Err(exo_last_error())
+}

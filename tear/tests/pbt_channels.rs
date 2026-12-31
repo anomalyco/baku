@@ -2,7 +2,7 @@
 
 mod adversarial_channels {
     use ba_core::dom::NativeEngine;
-    use ba_ext::native_v2::{host_target_triple, target_lib_filenames};
+    use ba_data_abi::ext::native_v2::{host_target_triple, target_lib_filenames};
     use ba_ffi::*;
     use std::ffi::{CStr, CString};
     use std::path::{Path, PathBuf};
@@ -116,7 +116,7 @@ mod adversarial_channels {
             let dir = tempfile::tempdir().unwrap();
             let blood = find_blood().expect("blood >= 0.0.26 not found via BLOOD_BIN or PATH");
             let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-            let source = repo.join("crates/ba-ext/testdata/actor_ext");
+            let source = repo.join("blood/ba-ext/testdata/actor_ext");
             copy_dir(&source, dir.path());
             let target = host_target_triple();
             let filename = target_lib_filenames("baku_test_actor", &target)

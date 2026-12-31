@@ -8,7 +8,7 @@
 //! another datablock, or of the file's globals, points at it. A pointer Blender does not count
 //! as a user keeps its target too, so nothing written points at a datablock that was left out.
 
-use ba_blend::{Blend, Block, Dna, Endian};
+use ba_data_abi::blend::{Blend, Block, Dna, Endian};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -616,7 +616,7 @@ impl<W: std::io::Write> std::io::Write for PatchSkipWriter<'_, W> {
 pub(super) fn write_stream(
     file: &Blend<'_>,
     out: &mut impl std::io::Write,
-) -> Result<u64, ba_blend::Error> {
+) -> Result<u64, ba_data_abi::blend::Error> {
     let plan = plan_save(file);
     let mut writer = PatchSkipWriter {
         inner: out,

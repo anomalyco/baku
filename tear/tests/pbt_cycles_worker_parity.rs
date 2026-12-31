@@ -89,7 +89,7 @@ fn assert_script_array(actual: &Value, expected: &[Value], keys: &[&str]) {
     }
 }
 
-fn string_resource(scene: &ba_scene_graph::Scene, hash: ba_scene_graph::H) -> String {
+fn string_resource(scene: &ba_data_abi::scene_graph::Scene, hash: ba_data_abi::scene_graph::H) -> String {
     let bytes = scene.resources.bytes(hash).expect("string resource");
     assert!(bytes.len() >= 8, "truncated string slab");
     let len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;

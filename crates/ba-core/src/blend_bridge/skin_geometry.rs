@@ -2,7 +2,7 @@
 //! each edge transports the frame by the shortest rotation. Branch hulls
 //! and disconnected islands must not be treated as independent tubes.
 use super::{Mesh, stack_geometry};
-use ba_blend::{Blend, Value};
+use ba_data_abi::blend::{Blend, Value};
 use glam::{Quat, Vec2, Vec3};
 
 pub(super) fn apply(

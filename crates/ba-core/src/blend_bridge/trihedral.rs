@@ -4,7 +4,7 @@
 //! (profile 0.5, subdivide 2 -> 4, resample to 3, project to unit sphere).
 //! Each corner reuses nine boundary points and inserts three inner points.
 use anyhow::{Result, ensure};
-use ba_blend::mesh::Mesh;
+use ba_data_abi::blend::mesh::Mesh;
 use ba_geonodes_gpu::{Engine, Mesh as Cage, Topology};
 use glam::{Vec2, Vec3};
 

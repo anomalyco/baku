@@ -6,7 +6,7 @@
 //! unseen paths unverified so a render fails closed if a script wrote a path it
 //! never loaded.
 use super::*;
-use ba_blend::{Blend, Value as Record};
+use ba_data_abi::blend::{Blend, Value as Record};
 use ba_core::dom::NativeEngine;
 use std::io::Read;
 
@@ -169,7 +169,7 @@ fn scan_libraries(eng: &NativeEngine, blend: &Path) -> Result<BTreeSet<PathBuf>,
 }
 
 fn is_simulation_modifier_type(ty: i64) -> bool {
-    // Exact Blender 5.3 ModifierType values (matching ba_blend::scene):
+    // Exact Blender 5.3 ModifierType values (matching ba_data_abi::blend::scene):
     // SOFT_BODY(10), PARTICLE_SYSTEM(19), PARTICLE_INSTANCE(20), EXPLODE(21),
     // CLOTH(22), FLUID_SIM(26), OCEAN(39), DYNAMIC_PAINT(40),
     // MESH_CACHE(46), MESH_SEQUENCE_CACHE(52), FLUID(56).
@@ -462,7 +462,7 @@ impl Inputs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_blend::Block;
+    use ba_data_abi::blend::Block;
 
     fn write_cstr(dst: &mut [u8], text: &str) {
         let bytes = text.as_bytes();
@@ -625,7 +625,7 @@ mod tests {
             lib_str,
             lib_str,
             &[img_old],
-            ba_blend::linker::Mode::Override,
+            ba_data_abi::blend::linker::Mode::Override,
         )
         .unwrap();
 

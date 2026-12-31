@@ -1,0 +1,362 @@
+namespace ba_data
+
+// Packed little-endian RPC codec for ba_data <-> crates/ba-data-abi.
+// All byte/string/array lengths are u64 LE (zero artificial 32-bit/size caps).
+
+pub struct W {
+    pub buf: std.bytes.Bytes
+}
+
+pub fn W.new() -> W {
+    W { buf: std.bytes.Bytes.new() }
+}
+
+pub fn W.with_cap(n: u64) -> W {
+    W { buf: std.bytes.Bytes.with_capacity(n) }
+}
+
+pub fn W.into_vec(move w: W) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn W.view_of(w: W) -> [u8] from { w } {
+    w.buf.view_of()
+}
+
+pub fn W.u8(mut w: W, v: u8) { w.buf.push_byte(v) }
+pub fn W.i8(mut w: W, v: i8) { w.buf.push_byte(v.to_u8()) }
+pub fn W.bool(mut w: W, v: bool) { w.buf.push_byte(if v { 1u8 } else { 0u8 }) }
+pub fn W.u16(mut w: W, v: u16) { w.buf.push_u16_le(v) }
+pub fn W.i16(mut w: W, v: i16) { w.buf.push_u16_le(v.to_u16()) }
+pub fn W.u32(mut w: W, v: u32) { w.buf.push_u32_le(v) }
+pub fn W.i32(mut w: W, v: i32) { w.buf.push_u32_le(v.to_u32()) }
+pub fn W.u64(mut w: W, v: u64) { w.buf.push_u64_le(v) }
+pub fn W.i64(mut w: W, v: i64) { w.buf.push_u64_le(v.to_u64()) }
+pub fn W.f32(mut w: W, v: f32) { w.buf.push_u32_le(std.f32.to_bits(v)) }
+pub fn W.f64(mut w: W, v: f64) { w.buf.push_u64_le(std.f64.to_bits(v)) }
+pub fn W.raw(mut w: W, bs: [u8]) { w.buf.push_bytes(bs) }
+
+pub fn W.bytes(mut w: W, bs: [u8]) {
+    w.buf.push_u64_le(bs.len())
+    w.buf.push_bytes(bs)
+}
+
+pub fn W.str(mut w: W, s: str) {
+    w.buf.push_u64_le(s.len())
+    w.buf.push_str(s)
+}
+
+pub fn W.opt_str(mut w: W, s: Option<str>) {
+    match s {
+        .Some(v) => { w.buf.push_byte(1u8); w.str(v) }
+        .None => w.buf.push_byte(0u8)
+    }
+}
+
+pub fn W.opt_u64(mut w: W, v: Option<u64>) {
+    match v {
+        .Some(x) => { w.buf.push_byte(1u8); w.buf.push_u64_le(x) }
+        .None => w.buf.push_byte(0u8)
+    }
+}
+
+pub fn W.opt_f32(mut w: W, v: Option<f32>) {
+    match v {
+        .Some(x) => { w.buf.push_byte(1u8); w.f32(x) }
+        .None => w.buf.push_byte(0u8)
+    }
+}
+
+pub fn W.f32_2(mut w: W, v: [f32; 2]) { w.f32(v[0]); w.f32(v[1]) }
+pub fn W.f32_3(mut w: W, v: [f32; 3]) { w.f32(v[0]); w.f32(v[1]); w.f32(v[2]) }
+pub fn W.f32_4(mut w: W, v: [f32; 4]) { w.f32(v[0]); w.f32(v[1]); w.f32(v[2]); w.f32(v[3]) }
+pub fn W.mat3(mut w: W, m: [[f32; 3]; 3]) { w.f32_3(m[0]); w.f32_3(m[1]); w.f32_3(m[2]) }
+pub fn W.mat4(mut w: W, m: [[f32; 4]; 4]) { w.f32_4(m[0]); w.f32_4(m[1]); w.f32_4(m[2]); w.f32_4(m[3]) }
+pub fn W.b4(mut w: W, v: [u8; 4]) { w.buf.push_bytes(v) }
+pub fn W.b16(mut w: W, v: [u8; 16]) { w.buf.push_bytes(v) }
+pub fn W.b32(mut w: W, v: [u8; 32]) { w.buf.push_bytes(v) }
+
+pub fn W.strs(mut w: W, xs: [str]) {
+    w.u64(xs.len())
+    for s in xs { w.str(s) }
+}
+
+pub fn W.f32s(mut w: W, xs: [f32]) {
+    w.u64(xs.len())
+    for x in xs { w.f32(x) }
+}
+
+pub fn W.f32_2s(mut w: W, xs: [[f32; 2]]) {
+    w.u64(xs.len())
+    for x in xs { w.f32_2(x) }
+}
+
+pub fn W.f32_3s(mut w: W, xs: [[f32; 3]]) {
+    w.u64(xs.len())
+    for x in xs { w.f32_3(x) }
+}
+
+pub fn W.f32_4s(mut w: W, xs: [[f32; 4]]) {
+    w.u64(xs.len())
+    for x in xs { w.f32_4(x) }
+}
+
+pub fn W.i32s(mut w: W, xs: [i32]) {
+    w.u64(xs.len())
+    for x in xs { w.i32(x) }
+}
+
+pub fn W.u32s(mut w: W, xs: [u32]) {
+    w.u64(xs.len())
+    for x in xs { w.u32(x) }
+}
+
+pub fn W.u64s(mut w: W, xs: [u64]) {
+    w.u64(xs.len())
+    for x in xs { w.u64(x) }
+}
+
+pub fn W.bools(mut w: W, xs: [bool]) {
+    w.u64(xs.len())
+    for x in xs { w.bool(x) }
+}
+
+@derive(Copy)
+pub struct R {
+    pub data: [u8]
+    pub pos: u64
+}
+
+pub fn R.new(data: [u8]) -> R from { data } {
+    R { data, pos: 0u64 }
+}
+
+pub fn R.rem(r: R) -> u64 {
+    if r.pos >= r.data.len() { 0u64 } else { r.data.len() - r.pos }
+}
+
+pub fn R.take(mut r: R, n: u64) -> Result<[u8], str> from { r } {
+    if n > r.rem() { return .Err("truncated ba_data payload") }
+    let start = r.pos
+    r.pos = start + n
+    .Ok(r.data[start..r.pos])
+}
+
+pub fn R.u8(mut r: R) -> Result<u8, str> {
+    if r.rem() < 1u64 { return .Err("truncated ba_data u8") }
+    let v = r.data[r.pos]
+    r.pos = r.pos + 1u64
+    .Ok(v)
+}
+
+pub fn R.i8(mut r: R) -> Result<i8, str> {
+    match r.u8() { .Ok(v) => .Ok(v.to_i8()), .Err(e) => .Err(e) }
+}
+
+pub fn R.bool(mut r: R) -> Result<bool, str> {
+    let v = r.u8()?
+    if v == 0u8 { .Ok(false) }
+    else if v == 1u8 { .Ok(true) }
+    else { .Err("invalid ba_data bool") }
+}
+
+pub fn R.u16(mut r: R) -> Result<u16, str> {
+    if r.rem() < 2u64 { return .Err("truncated ba_data u16") }
+    let v = std.bytes.load_u16_le(r.data, r.pos)
+    r.pos = r.pos + 2u64
+    .Ok(v)
+}
+
+pub fn R.i16(mut r: R) -> Result<i16, str> {
+    match r.u16() { .Ok(v) => .Ok(v.to_i16()), .Err(e) => .Err(e) }
+}
+
+pub fn R.u32(mut r: R) -> Result<u32, str> {
+    if r.rem() < 4u64 { return .Err("truncated ba_data u32") }
+    let v = std.bytes.load_u32_le(r.data, r.pos)
+    r.pos = r.pos + 4u64
+    .Ok(v)
+}
+
+pub fn R.i32(mut r: R) -> Result<i32, str> {
+    match r.u32() { .Ok(v) => .Ok(v.to_i32()), .Err(e) => .Err(e) }
+}
+
+pub fn R.u64(mut r: R) -> Result<u64, str> {
+    if r.rem() < 8u64 { return .Err("truncated ba_data u64") }
+    let v = std.bytes.load_u64_le(r.data, r.pos)
+    r.pos = r.pos + 8u64
+    .Ok(v)
+}
+
+pub fn R.i64(mut r: R) -> Result<i64, str> {
+    match r.u64() { .Ok(v) => .Ok(v.to_i64()), .Err(e) => .Err(e) }
+}
+
+pub fn R.f32(mut r: R) -> Result<f32, str> {
+    match r.u32() { .Ok(v) => .Ok(std.f32.from_bits(v)), .Err(e) => .Err(e) }
+}
+
+pub fn R.f64(mut r: R) -> Result<f64, str> {
+    match r.u64() { .Ok(v) => .Ok(std.f64.from_bits(v)), .Err(e) => .Err(e) }
+}
+
+pub fn R.bytes_vec(mut r: R) -> Result<Vec<u8>, str> {
+    let n = r.u64()?
+    if n > r.rem() { return .Err("truncated ba_data bytes") }
+    let start = r.pos
+    r.pos = start + n
+    .Ok(r.data[start..r.pos].to_vec())
+}
+
+pub fn R.bytes_view(mut r: R) -> Result<[u8], str> from { r } {
+    let n = r.u64()?
+    r.take(n)
+}
+
+pub fn R.str(mut r: R) -> Result<str, str> {
+    let n = r.u64()?
+    if n > r.rem() { return .Err("truncated ba_data str") }
+    let start = r.pos
+    r.pos = start + n
+    match (try std.text.from_utf8_slice(r.data[start..r.pos])) {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err("invalid UTF-8 in ba_data str")
+    }
+}
+
+pub fn R.opt_str(mut r: R) -> Result<Option<str>, str> {
+    if r.bool()? { .Ok(.Some(r.str()?)) } else { .Ok(.None) }
+}
+
+pub fn R.opt_u64(mut r: R) -> Result<Option<u64>, str> {
+    if r.bool()? { .Ok(.Some(r.u64()?)) } else { .Ok(.None) }
+}
+
+pub fn R.opt_f32(mut r: R) -> Result<Option<f32>, str> {
+    if r.bool()? { .Ok(.Some(r.f32()?)) } else { .Ok(.None) }
+}
+
+pub fn R.f32_2(mut r: R) -> Result<[f32; 2], str> {
+    let a = r.f32()?
+    let b = r.f32()?
+    .Ok([a, b])
+}
+
+pub fn R.f32_3(mut r: R) -> Result<[f32; 3], str> {
+    let a = r.f32()?
+    let b = r.f32()?
+    let c = r.f32()?
+    .Ok([a, b, c])
+}
+
+pub fn R.f32_4(mut r: R) -> Result<[f32; 4], str> {
+    let a = r.f32()?
+    let b = r.f32()?
+    let c = r.f32()?
+    let d = r.f32()?
+    .Ok([a, b, c, d])
+}
+
+pub fn R.mat3(mut r: R) -> Result<[[f32; 3]; 3], str> {
+    .Ok([r.f32_3()?, r.f32_3()?, r.f32_3()?])
+}
+
+pub fn R.mat4(mut r: R) -> Result<[[f32; 4]; 4], str> {
+    .Ok([r.f32_4()?, r.f32_4()?, r.f32_4()?, r.f32_4()?])
+}
+
+pub fn R.b4(mut r: R) -> Result<[u8; 4], str> {
+    if r.rem() < 4u64 { return .Err("truncated ba_data b4") }
+    let p = r.pos
+    r.pos = p + 4u64
+    .Ok([r.data[p], r.data[p + 1u64], r.data[p + 2u64], r.data[p + 3u64]])
+}
+
+pub fn R.b16(mut r: R) -> Result<[u8; 16], str> {
+    if r.rem() < 16u64 { return .Err("truncated ba_data b16") }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { out[i] = r.data[r.pos + i] }
+    r.pos = r.pos + 16u64
+    .Ok(out)
+}
+
+pub fn R.b32(mut r: R) -> Result<[u8; 32], str> {
+    if r.rem() < 32u64 { return .Err("truncated ba_data b32") }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = r.data[r.pos + i] }
+    r.pos = r.pos + 32u64
+    .Ok(out)
+}
+
+pub fn R.strs(mut r: R) -> Result<Vec<str>, str> {
+    let n = r.u64()?
+    if n > r.rem() / 8u64 { return .Err("truncated ba_data strs") }
+    let out = Vec.with_capacity<str>(n)
+    for _ in 0u64..n { out.push(r.str()?) }
+    .Ok(out)
+}
+
+pub fn R.u64s(mut r: R) -> Result<Vec<u64>, str> {
+    let n = r.u64()?
+    if n > r.rem() / 8u64 { return .Err("truncated ba_data u64s") }
+    let out = Vec.with_capacity<u64>(n)
+    for _ in 0u64..n { out.push(r.u64()?) }
+    .Ok(out)
+}
+
+pub fn R.u32s(mut r: R) -> Result<Vec<u32>, str> {
+    let n = r.u64()?
+    if n > r.rem() / 4u64 { return .Err("truncated ba_data u32s") }
+    let out = Vec.with_capacity<u32>(n)
+    for _ in 0u64..n { out.push(r.u32()?) }
+    .Ok(out)
+}
+
+pub fn R.i32s(mut r: R) -> Result<Vec<i32>, str> {
+    let n = r.u64()?
+    if n > r.rem() / 4u64 { return .Err("truncated ba_data i32s") }
+    let out = Vec.with_capacity<i32>(n)
+    for _ in 0u64..n { out.push(r.i32()?) }
+    .Ok(out)
+}
+
+pub fn R.f32s(mut r: R) -> Result<Vec<f32>, str> {
+    let n = r.u64()?
+    if n > r.rem() / 4u64 { return .Err("truncated ba_data f32s") }
+    let out = Vec.with_capacity<f32>(n)
+    for _ in 0u64..n { out.push(r.f32()?) }
+    .Ok(out)
+}
+
+pub fn R.f32_2s(mut r: R) -> Result<Vec<[f32; 2]>, str> {
+    let n = r.u64()?
+    if n > r.rem() / 8u64 { return .Err("truncated ba_data f32_2s") }
+    let out = Vec.with_capacity<[f32; 2]>(n)
+    for _ in 0u64..n { out.push(r.f32_2()?) }
+    .Ok(out)
+}
+
+pub fn R.f32_3s(mut r: R) -> Result<Vec<[f32; 3]>, str> {
+    let n = r.u64()?
+    if n > r.rem() / 12u64 { return .Err("truncated ba_data f32_3s") }
+    let out = Vec.with_capacity<[f32; 3]>(n)
+    for _ in 0u64..n { out.push(r.f32_3()?) }
+    .Ok(out)
+}
+
+pub fn R.f32_4s(mut r: R) -> Result<Vec<[f32; 4]>, str> {
+    let n = r.u64()?
+    if n > r.rem() / 16u64 { return .Err("truncated ba_data f32_4s") }
+    let out = Vec.with_capacity<[f32; 4]>(n)
+    for _ in 0u64..n { out.push(r.f32_4()?) }
+    .Ok(out)
+}
+
+pub fn R.bools(mut r: R) -> Result<Vec<bool>, str> {
+    let n = r.u64()?
+    if n > r.rem() { return .Err("truncated ba_data bools") }
+    let out = Vec.with_capacity<bool>(n)
+    for _ in 0u64..n { out.push(r.bool()?) }
+    .Ok(out)
+}

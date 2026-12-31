@@ -154,15 +154,15 @@ impl From<anyhow::Error> for ShimError {
     }
 }
 
-impl From<ba_blend::Error> for ShimError {
-    fn from(error: ba_blend::Error) -> Self {
+impl From<ba_data_abi::blend::Error> for ShimError {
+    fn from(error: ba_data_abi::blend::Error) -> Self {
         match error {
-            ba_blend::Error::Invalid(message) => Self::new(
+            ba_data_abi::blend::Error::Invalid(message) => Self::new(
                 BA_ERR_BLENDER,
                 RNA_ERROR,
                 format!("invalid blend: {message}"),
             ),
-            ba_blend::Error::Io(error) => error.into(),
+            ba_data_abi::blend::Error::Io(error) => error.into(),
         }
     }
 }

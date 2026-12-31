@@ -11,7 +11,7 @@ use super::{
     BA_ERR_BLENDER, BA_ERR_DRIVER_UNSAFE, Handle, NativeEngine, RNA_CALL, RNA_TYPE, RNA_VALUE,
     Result, ShimError,
 };
-use ba_blend::{Dna, Header, Value};
+use ba_data_abi::blend::{Dna, Header, Value};
 use serde_json::{Value as JsonValue, json};
 use std::collections::HashSet;
 
@@ -732,13 +732,13 @@ fn pointer_bytes(header: Header, address: u64) -> Result<Vec<u8>> {
             let value = u32::try_from(address)
                 .map_err(|_| ShimError::range("pointer address does not fit 32 bits"))?;
             Ok(match header.endian {
-                ba_blend::Endian::Little => value.to_le_bytes().to_vec(),
-                ba_blend::Endian::Big => value.to_be_bytes().to_vec(),
+                ba_data_abi::blend::Endian::Little => value.to_le_bytes().to_vec(),
+                ba_data_abi::blend::Endian::Big => value.to_be_bytes().to_vec(),
             })
         }
         8 => Ok(match header.endian {
-            ba_blend::Endian::Little => address.to_le_bytes().to_vec(),
-            ba_blend::Endian::Big => address.to_be_bytes().to_vec(),
+            ba_data_abi::blend::Endian::Little => address.to_le_bytes().to_vec(),
+            ba_data_abi::blend::Endian::Big => address.to_be_bytes().to_vec(),
         }),
         _ => Err(ShimError::invalid("invalid pointer width")),
     }
@@ -746,8 +746,8 @@ fn pointer_bytes(header: Header, address: u64) -> Result<Vec<u8>> {
 
 fn int32_bytes(header: Header, value: i32) -> Vec<u8> {
     match header.endian {
-        ba_blend::Endian::Little => value.to_le_bytes().to_vec(),
-        ba_blend::Endian::Big => value.to_be_bytes().to_vec(),
+        ba_data_abi::blend::Endian::Little => value.to_le_bytes().to_vec(),
+        ba_data_abi::blend::Endian::Big => value.to_be_bytes().to_vec(),
     }
 }
 
@@ -816,12 +816,12 @@ fn write_target_int(
     let endian = e.file.header().endian;
     let bytes: Vec<u8> = match (field_size, endian) {
         (1, _) => vec![value as u8],
-        (2, ba_blend::Endian::Little) => (value as i16).to_le_bytes().to_vec(),
-        (2, ba_blend::Endian::Big) => (value as i16).to_be_bytes().to_vec(),
-        (4, ba_blend::Endian::Little) => (value as i32).to_le_bytes().to_vec(),
-        (4, ba_blend::Endian::Big) => (value as i32).to_be_bytes().to_vec(),
-        (8, ba_blend::Endian::Little) => value.to_le_bytes().to_vec(),
-        (8, ba_blend::Endian::Big) => value.to_be_bytes().to_vec(),
+        (2, ba_data_abi::blend::Endian::Little) => (value as i16).to_le_bytes().to_vec(),
+        (2, ba_data_abi::blend::Endian::Big) => (value as i16).to_be_bytes().to_vec(),
+        (4, ba_data_abi::blend::Endian::Little) => (value as i32).to_le_bytes().to_vec(),
+        (4, ba_data_abi::blend::Endian::Big) => (value as i32).to_be_bytes().to_vec(),
+        (8, ba_data_abi::blend::Endian::Little) => value.to_le_bytes().to_vec(),
+        (8, ba_data_abi::blend::Endian::Big) => value.to_be_bytes().to_vec(),
         _ => {
             return Err(ShimError::invalid(
                 "unsupported driver target integer width",
@@ -924,7 +924,7 @@ impl NativeEngine {
         let owner_value = file
             .get(owner_old)
             .ok_or_else(|| ShimError::removed("missing owning ID"))?;
-        let search_tree = |tree: ba_blend::Value<'_>, target_key: Key| -> Option<(Key, String)> {
+        let search_tree = |tree: ba_data_abi::blend::Value<'_>, target_key: Key| -> Option<(Key, String)> {
             for node in tree.list("nodes") {
                 if ty == "bNode" {
                     if node.old() == h.old() {
@@ -2348,7 +2348,7 @@ impl NativeEngine {
     fn active_action_name(&self, target_key: Key, data_path: &str, index: i32) -> Option<String> {
         let file = self.document();
         let target = target_key.value(file).ok()?;
-        let data = ba_blend::rig::anim_data(target)?;
+        let data = ba_data_abi::blend::rig::anim_data(target)?;
         let action_old = data.action;
         if action_old == 0 {
             return None;
@@ -2473,7 +2473,7 @@ fn validate_variable_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn curve_matches(curve: &ba_blend::rig::FCurve, data_path: &str, index: i32) -> bool {
+fn curve_matches(curve: &ba_data_abi::blend::rig::FCurve, data_path: &str, index: i32) -> bool {
     if curve.flag & (FCURVE_MUTED | FCURVE_DISABLED) != 0 {
         return false;
     }
@@ -2484,7 +2484,7 @@ fn curve_matches(curve: &ba_blend::rig::FCurve, data_path: &str, index: i32) -> 
 }
 
 fn action_animates(
-    action: &ba_blend::rig::Action,
+    action: &ba_data_abi::blend::rig::Action,
     slot_handle: i32,
     data_path: &str,
     index: i32,

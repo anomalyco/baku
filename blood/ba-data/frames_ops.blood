@@ -1,0 +1,1129 @@
+namespace ba_data
+
+// Pure-Blood RPC dispatcher for ba_frames (opcodes 0x0600..=0x0627).
+// Every frame-store, PNG/EXR verification, BAFR/BAFM/BAFP codec, key,
+// validation-set and staging operation executes in ba_frames; this file only
+// marshals packed little-endian W/R payloads, owns the Versions handle table
+// (SLOT_FRAMES_VERSIONS) and bridges synchronous closures via dos_call_rust.
+
+priv const DF_OP_SHA256_HEX: u32 = 0x0600u32
+priv const DF_OP_FILE_HASH: u32 = 0x0601u32
+priv const DF_OP_KEY_RAW: u32 = 0x0602u32
+priv const DF_OP_SYNC_DIR: u32 = 0x0603u32
+priv const DF_OP_ATOMIC_WRITE: u32 = 0x0604u32
+priv const DF_OP_FRAME_PATH_FOR: u32 = 0x0605u32
+priv const DF_OP_FRAME_RUNS: u32 = 0x0606u32
+priv const DF_OP_VERIFY_FRAME: u32 = 0x0607u32
+priv const DF_OP_PASSES_DIGEST: u32 = 0x0608u32
+priv const DF_OP_TAKE_ID: u32 = 0x0609u32
+priv const DF_OP_FRAME_KEY: u32 = 0x060Au32
+priv const DF_OP_KEYHASHER_FINISH: u32 = 0x060Bu32
+priv const DF_OP_ENCODE_RECEIPT: u32 = 0x060Cu32
+priv const DF_OP_DECODE_RECEIPT: u32 = 0x060Du32
+priv const DF_OP_ENCODE_MANIFEST: u32 = 0x060Eu32
+priv const DF_OP_DECODE_MANIFEST: u32 = 0x060Fu32
+priv const DF_OP_ENCODE_REPORT: u32 = 0x0610u32
+priv const DF_OP_DECODE_REPORT: u32 = 0x0611u32
+priv const DF_OP_COMPRESS_STAGED: u32 = 0x0612u32
+priv const DF_OP_VERSIONS_NEW: u32 = 0x0613u32
+priv const DF_OP_VERSIONS_DROP: u32 = 0x0614u32
+priv const DF_OP_VERSIONS_HAS_PREVIOUS: u32 = 0x0615u32
+priv const DF_OP_VERSIONS_UNCHANGED: u32 = 0x0616u32
+priv const DF_OP_VERSIONS_COPY: u32 = 0x0617u32
+priv const DF_OP_VERSIONS_PUBLISHED: u32 = 0x0618u32
+priv const DF_OP_VERSIONS_RESTORE: u32 = 0x0619u32
+priv const DF_OP_VERSIONS_SNAPSHOT: u32 = 0x061Au32
+priv const DF_OP_VERSIONS_VERIFY: u32 = 0x061Bu32
+priv const DF_OP_STORE_SWEEP: u32 = 0x061Cu32
+priv const DF_OP_STORE_FROM_ENV: u32 = 0x061Du32
+priv const DF_OP_STORE_BLOB: u32 = 0x061Eu32
+priv const DF_OP_STORE_PRUNE: u32 = 0x061Fu32
+priv const DF_OP_STORE_RESOLVE_PROVENANCE: u32 = 0x0620u32
+priv const DF_OP_STORE_RESOLVE_PINNED_WITH: u32 = 0x0621u32
+priv const DF_OP_DELIVERY_SIDECARS: u32 = 0x0622u32
+priv const DF_OP_RETIRE_DELIVERY: u32 = 0x0623u32
+priv const DF_OP_RENDER_ONCE: u32 = 0x0624u32
+priv const DF_OP_HASH_GET: u32 = 0x0625u32
+priv const DF_OP_HASH_SET: u32 = 0x0626u32
+priv const DF_OP_FROZEN_WITH_PASSES: u32 = 0x0627u32
+
+priv const DF_OP_FIRST: u32 = 0x0600u32
+priv const DF_OP_LAST: u32 = 0x0627u32
+
+priv const DF_CB_RENDER: u32 = 1u32
+priv const DF_CB_NOTIFY: u32 = 2u32
+priv const DF_CB_PINNED: u32 = 3u32
+priv const DF_CB_RESTORE: u32 = 4u32
+priv const DF_CB_CHECK: u32 = 5u32
+priv const DF_CB_REPLACE: u32 = 6u32
+
+// -----------------------------------------------------------------------------
+// Packed RPC helpers for ba_frames values
+// -----------------------------------------------------------------------------
+
+priv fn df_empty() -> Vec<u8> {
+    Vec.new<u8>()
+}
+
+priv fn df_w_stats(mut w: W, s: ba_frames.ImageStats) {
+    w.u32(s.width)
+    w.u32(s.height)
+    w.f32(s.mean_luma)
+    w.f32(s.min_luma)
+    w.f32(s.max_luma)
+    w.f32(s.std_luma)
+    w.f32(s.clipped_pct)
+    w.bool(s.is_blank)
+}
+
+priv fn df_r_stats(mut r: R) -> Result<ba_frames.ImageStats, str> {
+    let width = r.u32()?
+    let height = r.u32()?
+    let mean_luma = r.f32()?
+    let min_luma = r.f32()?
+    let max_luma = r.f32()?
+    let std_luma = r.f32()?
+    let clipped_pct = r.f32()?
+    let is_blank = r.bool()?
+    .Ok(ba_frames.ImageStats {
+        width: width
+        height: height
+        mean_luma: mean_luma
+        min_luma: min_luma
+        max_luma: max_luma
+        std_luma: std_luma
+        clipped_pct: clipped_pct
+        is_blank: is_blank
+    })
+}
+
+priv fn df_w_receipt(mut w: W, r: ba_frames.Receipt) {
+    w.i32(r.frame)
+    w.str(r.key)
+    w.str(r.blob)
+    w.str(r.pixels)
+    w.u64(r.bytes)
+    w.u8(r.depth)
+    w.bool(r.alpha)
+    w.u8(ba_frames.FrameFormat.tag(r.format))
+    df_w_stats(mut w, r.stats)
+}
+
+priv fn df_r_receipt(mut r: R) -> Result<ba_frames.Receipt, str> {
+    let frame = r.i32()?
+    let key = r.str()?
+    let blob = r.str()?
+    let pixels = r.str()?
+    let bytes = r.u64()?
+    let depth = r.u8()?
+    let alpha = r.bool()?
+    let format = ba_frames.FrameFormat.from_tag(r.u8()?)?
+    let stats = df_r_stats(mut r)?
+    .Ok(ba_frames.Receipt {
+        frame: frame
+        key: key
+        blob: blob
+        pixels: pixels
+        bytes: bytes
+        depth: depth
+        alpha: alpha
+        format: format
+        stats: stats
+    })
+}
+
+priv fn df_w_frozen(mut w: W, f: ba_frames.Frozen) {
+    w.str(f.scene)
+    w.str(f.renderer)
+    w.u32(f.size[0])
+    w.u32(f.size[1])
+    w.u8(ba_frames.FrameFormat.tag(f.file_format))
+    w.opt_str(f.camera)
+    w.strs(f.passes.view_of())
+    let keys = Vec.new<i32>()
+    for k in f.mapped.keys_view() {
+        keys.push(k)
+    }
+    keys.sort()
+    w.u64(keys.len())
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let frame: i32 = keys[i]
+        w.i32(frame)
+        let hash = f.mapped.lookup(frame) ?? ""
+        w.str(hash)
+        i = i + 1u64
+    }
+}
+
+priv fn df_r_frozen(mut r: R) -> Result<ba_frames.Frozen, str> {
+    let scene = r.str()?
+    let renderer = r.str()?
+    let width = r.u32()?
+    let height = r.u32()?
+    let file_format = ba_frames.FrameFormat.from_tag(r.u8()?)?
+    let camera = r.opt_str()?
+    let passes = r.strs()?
+    let map_count = r.u64()?
+    if map_count > r.rem() / 8u64 {
+        return .Err("truncated frame proof")
+    }
+    let mapped = Map.new<i32, str>()
+    let i: u64 = 0u64
+    while i < map_count {
+        let frame = r.i32()?
+        let hash = r.str()?
+        if mapped.contains(frame) {
+            return .Err("duplicate mapped frame ${frame}")
+        }
+        mapped.insert(frame, hash)
+        i = i + 1u64
+    }
+    .Ok(ba_frames.Frozen {
+        scene: scene
+        renderer: renderer
+        size: [width, height]
+        file_format: file_format
+        camera: camera
+        passes: passes
+        mapped: mapped
+    })
+}
+
+priv fn df_w_manifest(mut w: W, m: ba_frames.Manifest) {
+    df_w_frozen(mut w, m.frozen)
+    w.u64(m.frames.len())
+    let i: u64 = 0u64
+    while i < m.frames.len() {
+        df_w_receipt(mut w, m.frames[i].clone())
+        i = i + 1u64
+    }
+}
+
+priv fn df_r_manifest(mut r: R) -> Result<ba_frames.Manifest, str> {
+    let frozen = df_r_frozen(mut r)?
+    let frame_count = r.u64()?
+    if frame_count > r.rem() / 4u64 {
+        return .Err("truncated manifest frames")
+    }
+    let frames = Vec.with_capacity<ba_frames.Receipt>(frame_count)
+    let i: u64 = 0u64
+    while i < frame_count {
+        frames.push(df_r_receipt(mut r)?)
+        i = i + 1u64
+    }
+    .Ok(ba_frames.Manifest {
+        frozen: frozen
+        frames: frames
+    })
+}
+
+priv fn df_w_report(mut w: W, rep: ba_frames.Report) {
+    w.u64(rep.requested)
+    w.u64(rep.hit_verified)
+    w.u64(rep.rematerialized)
+    w.u64(rep.rendered)
+    w.u64(rep.rejected)
+    w.u64(rep.runs.len())
+    let i: u64 = 0u64
+    while i < rep.runs.len() {
+        let tri = rep.runs[i]
+        w.i32(tri[0])
+        w.i32(tri[1])
+        w.i32(tri[2])
+        i = i + 1u64
+    }
+}
+
+priv fn df_r_report(mut r: R) -> Result<ba_frames.Report, str> {
+    let requested = r.u64()?
+    let hit_verified = r.u64()?
+    let rematerialized = r.u64()?
+    let rendered = r.u64()?
+    let rejected = r.u64()?
+    let count = r.u64()?
+    if count > r.rem() / 12u64 {
+        return .Err("truncated report runs")
+    }
+    let runs = Vec.with_capacity<[i32; 3]>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let a = r.i32()?
+        let b = r.i32()?
+        let s = r.i32()?
+        runs.push([a, b, s])
+        i = i + 1u64
+    }
+    .Ok(ba_frames.Report {
+        requested: requested
+        hit_verified: hit_verified
+        rematerialized: rematerialized
+        rendered: rendered
+        rejected: rejected
+        runs: runs
+    })
+}
+
+priv fn df_w_size_opt(mut w: W, s: Option<[u32; 2]>) {
+    match s {
+        .Some(v) => {
+            w.bool(true)
+            w.u32(v[0])
+            w.u32(v[1])
+        }
+        .None => w.bool(false)
+    }
+}
+
+priv fn df_r_size_opt(mut r: R) -> Result<Option<[u32; 2]>, str> {
+    if r.bool()? {
+        let width = r.u32()?
+        let height = r.u32()?
+        return .Ok(.Some([width, height]))
+    }
+    .Ok(.None)
+}
+
+// -----------------------------------------------------------------------------
+// Synchronous Rust callback bridge
+// -----------------------------------------------------------------------------
+
+priv fn df_cb_text(bs: [u8]) -> str {
+    match (try std.text.from_utf8_slice(bs)) {
+        .Ok(s) => s
+        .Err(_) => "frame callback failed"
+    }
+}
+
+priv fn df_call_cb(cb_fp: u64, cb_ctx: u64, kind: u32, input: [u8]) -> Result<Vec<u8>, str> needs { DataOs } {
+    let (rc, resp) = dos_call_rust(cb_fp, cb_ctx, kind, input)
+    if rc == 0i32 {
+        return .Ok(resp)
+    }
+    if resp.len() == 0u64 {
+        return .Err("frame callback failed")
+    }
+    .Err(df_cb_text(resp.view_of()))
+}
+
+priv fn df_cb_render(cb_fp: u64, cb_ctx: u64, run: [i32], stage: str) -> Result<ba_frames.Provenance, str> needs { DataOs } {
+    let w = W.new()
+    w.i32s(run)
+    w.str(stage)
+    let resp = df_call_cb(cb_fp, cb_ctx, DF_CB_RENDER, W.view_of(w))?
+    let rd = R.new(resp.view_of())
+    let tag = rd.u8()?
+    if tag == 0u8 {
+        return .Ok(.Exact)
+    }
+    if tag == 1u8 {
+        return .Ok(.Mixed)
+    }
+    .Err("invalid frame provenance from callback")
+}
+
+priv fn df_cb_notify(cb_fp: u64, cb_ctx: u64, ev: ba_frames.FrameEvent) -> Result<(), str> needs { DataOs } {
+    let w = W.new()
+    match ev {
+        .Hit { frame } => {
+            w.u8(0u8)
+            w.i32(frame)
+        }
+        .Pending { frames } => {
+            w.u8(1u8)
+            w.i32s(frames.view_of())
+        }
+        .Rendered => w.u8(2u8)
+        .Verified { frame } => {
+            w.u8(3u8)
+            w.i32(frame)
+        }
+    }
+    let _resp = df_call_cb(cb_fp, cb_ctx, DF_CB_NOTIFY, W.view_of(w))?
+    .Ok(())
+}
+
+priv fn df_cb_pinned(cb_fp: u64, cb_ctx: u64, frame: i32) -> Result<ba_frames.Receipt, str> needs { DataOs } {
+    let w = W.new()
+    w.i32(frame)
+    let resp = df_call_cb(cb_fp, cb_ctx, DF_CB_PINNED, W.view_of(w))?
+    let rd = R.new(resp.view_of())
+    df_r_receipt(mut rd)
+}
+
+priv fn df_cb_restore(cb_fp: u64, cb_ctx: u64, frame: i32) -> Result<Vec<u8>, str> needs { DataOs } {
+    let w = W.new()
+    w.i32(frame)
+    df_call_cb(cb_fp, cb_ctx, DF_CB_RESTORE, W.view_of(w))
+}
+
+priv fn df_cb_check(cb_fp: u64, cb_ctx: u64) -> Result<(), str> needs { DataOs } {
+    let w = W.new()
+    let _resp = df_call_cb(cb_fp, cb_ctx, DF_CB_CHECK, W.view_of(w))?
+    .Ok(())
+}
+
+priv fn df_cb_replace(cb_fp: u64, cb_ctx: u64, src: str, dst: str) -> Result<(), str> needs { DataOs } {
+    let w = W.new()
+    w.str(src)
+    w.str(dst)
+    let _resp = df_call_cb(cb_fp, cb_ctx, DF_CB_REPLACE, W.view_of(w))?
+    .Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Versions handle table (SLOT_FRAMES_VERSIONS)
+// -----------------------------------------------------------------------------
+
+priv fn df_release_root(move root: std.sync.Shared<std.sync.Mutex<MutexTable<ba_frames.Versions>>>) {
+    std.sync.Shared.release_mutex_with<MutexTable<ba_frames.Versions>>(move root, { move tbl => mt_drop(move tbl) })
+}
+
+priv fn df_versions_insert(move v: ba_frames.Versions) -> u64 needs { DataOs } {
+    let root = mt_root<ba_frames.Versions>(SLOT_FRAMES_VERSIONS)
+    let id = std.sync.Shared.with_mutex(root, { mut tbl => mt_insert(mut tbl, move v) })
+    df_release_root(move root)
+    id
+}
+
+priv fn df_versions_cell(handle: u64) -> Option<std.sync.Shared<std.sync.Mutex<ba_frames.Versions>>> needs { DataOs } {
+    let root = mt_root<ba_frames.Versions>(SLOT_FRAMES_VERSIONS)
+    let opt = std.sync.Shared.with_mutex(root, { mut tbl => mt_get(tbl, handle) })
+    df_release_root(move root)
+    opt
+}
+
+priv fn df_versions_take(handle: u64) -> Option<std.sync.Shared<std.sync.Mutex<ba_frames.Versions>>> needs { DataOs } {
+    let root = mt_root<ba_frames.Versions>(SLOT_FRAMES_VERSIONS)
+    let taken = std.sync.Shared.with_mutex(root, { mut tbl => mt_take(mut tbl, handle) })
+    df_release_root(move root)
+    taken
+}
+
+// -----------------------------------------------------------------------------
+// Pinned-reel resolution helpers (lock-per-verify so pinned/restore closures
+// may reenter Versions on the same handle without deadlocking)
+// -----------------------------------------------------------------------------
+
+priv fn df_receipt_clone(r: ba_frames.Receipt) -> ba_frames.Receipt {
+    ba_frames.Receipt {
+        frame: r.frame
+        key: r.key.clone()
+        blob: r.blob.clone()
+        pixels: r.pixels.clone()
+        bytes: r.bytes
+        depth: r.depth
+        alpha: r.alpha
+        format: r.format
+        stats: r.stats
+    }
+}
+
+priv fn df_frozen_clone(f: ba_frames.Frozen) -> ba_frames.Frozen {
+    let passes = Vec.with_capacity<str>(f.passes.len())
+    let i: u64 = 0u64
+    while i < f.passes.len() {
+        passes.push(f.passes[i].clone())
+        i = i + 1u64
+    }
+    let mapped = Map.new<i32, str>()
+    let keys = Vec.new<i32>()
+    for k in f.mapped.keys_view() {
+        keys.push(k)
+    }
+    keys.sort()
+    let j: u64 = 0u64
+    while j < keys.len() {
+        let frame: i32 = keys[j]
+        let hash = f.mapped.lookup(frame) ?? ""
+        mapped.insert(frame, hash)
+        j = j + 1u64
+    }
+    let camera: Option<str> = match f.camera.clone() {
+        .Some(c) => .Some(c)
+        .None => .None
+    }
+    ba_frames.Frozen {
+        scene: f.scene.clone()
+        renderer: f.renderer.clone()
+        size: f.size
+        file_format: f.file_format
+        camera: camera
+        passes: passes
+        mapped: mapped
+    }
+}
+
+priv fn df_receipt_path(root: str, proof: ba_frames.Frozen, key: str) -> str {
+    let ext: str = if ba_frames.Frozen.is_legacy_png(proof) { "json" } else { ba_frames.RECEIPT_EXT }
+    let flavor = std.path.host_flavor()
+    let frames = std.path.join_in(flavor, root, "frames")
+    std.path.join_in(flavor, frames, "${key}.${ext}")
+}
+
+priv fn df_jstr(s: str) -> str {
+    std.json.encode(std.json.Value.Str { value: s.clone() })
+}
+
+priv fn df_receipt_compact(r: ba_frames.Receipt) -> str {
+    let out = std.text.with_capacity(512u64)
+    out.push("{\"frame\":")
+    out.push("${r.frame}")
+    out.push(",\"key\":")
+    out.push(df_jstr(r.key))
+    out.push(",\"blob\":")
+    out.push(df_jstr(r.blob))
+    out.push(",\"pixels\":")
+    out.push(df_jstr(r.pixels))
+    out.push(",\"bytes\":${r.bytes}")
+    out.push(",\"depth\":${r.depth.to_u64()}")
+    out.push(",\"alpha\":")
+    if r.alpha { out.push("true") } else { out.push("false") }
+    if r.format != .Png {
+        out.push(",\"format\":")
+        out.push(df_jstr(ba_frames.FrameFormat.as_str(r.format)))
+    }
+    out.push(",\"stats\":{\"width\":${r.stats.width.to_u64()}")
+    out.push(",\"height\":${r.stats.height.to_u64()}")
+    out.push(",\"mean_luma\":")
+    out.push(std.json.encode(r.stats.mean_luma))
+    out.push(",\"min_luma\":")
+    out.push(std.json.encode(r.stats.min_luma))
+    out.push(",\"max_luma\":")
+    out.push(std.json.encode(r.stats.max_luma))
+    out.push(",\"std_luma\":")
+    out.push(std.json.encode(r.stats.std_luma))
+    out.push(",\"clipped_pct\":")
+    out.push(std.json.encode(r.stats.clipped_pct))
+    out.push(",\"is_blank\":")
+    if r.stats.is_blank { out.push("true") } else { out.push("false") }
+    out.push("}}")
+    out
+}
+
+priv fn df_receipt_pin(proof: ba_frames.Frozen, r: ba_frames.Receipt) -> Result<str, str> needs { ba_frames.FramesOs } {
+    if ba_frames.Frozen.is_legacy_png(proof) {
+        let compact = df_receipt_compact(r)
+        let json_bytes = std.bytes.of_str(compact)
+        return .Ok(ba_frames.frm_key_raw("sealed-receipt:v1", json_bytes.view_of()))
+    }
+    let enc = ba_frames.bin_encode_receipt(r)?
+    .Ok(ba_frames.frm_sha256_hex(enc.view_of()))
+}
+
+priv fn df_read_frame(path: str, format: ba_frames.FrameFormat) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let meta = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    if !(meta.kind is .File) || meta.len < 1u64 {
+        if format.is_png() {
+            return .Err("empty or oversized PNG")
+        }
+        return .Err("empty or invalid EXR")
+    }
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    if bytes.len() < 1u64 {
+        if format.is_png() {
+            return .Err("empty or oversized PNG")
+        }
+        return .Err("empty or invalid EXR")
+    }
+    .Ok(bytes)
+}
+
+priv fn df_replace(path: str, bytes: [u8]) -> Result<(), str> needs { ba_frames.FramesOs, std.sys.Fs } {
+    let parent = match std.path.parent_view_in(std.path.host_flavor(), path.clone()) {
+        .Some(p) => p.to_owned()
+        .None => { return .Err("missing store directory") }
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    let tmp = ba_frames.fos_write_temp_in(parent, bytes)?
+    try {
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            try {
+                std.sys.Fs.remove(tmp)?
+            } catch {
+                std.sys.IoError { kind: cleanup_kind, .. } => { return .Err(std.sys.IoKind.message(cleanup_kind)) }
+            }
+            return .Err(std.sys.IoKind.message(kind))
+        }
+    }
+    .Ok(())
+}
+
+priv fn df_blob_ok(blob_path: str, format: ba_frames.FrameFormat, r: ba_frames.Receipt) -> Result<(), str> needs { ba_frames.FramesOs, std.sys.Fs } {
+    let bytes = df_read_frame(blob_path, format)?
+    if bytes.len() != r.bytes {
+        return .Err("changed frame blob")
+    }
+    if ba_frames.frm_sha256_hex(bytes.view_of()) != r.blob {
+        return .Err("changed frame blob")
+    }
+    .Ok(())
+}
+
+priv fn df_hit(s: ba_frames.Store, proof: ba_frames.Frozen, f: i32, path: str) -> Result<(ba_frames.Receipt, Vec<u8>), str> needs { ba_frames.FramesOs, std.sys.Fs } {
+    let receipt = ba_frames.fst_read_receipt_file(path)?
+    let blob = s.blob(receipt)?
+    let bytes = df_read_frame(blob, proof.file_format)?
+    let expected = ba_frames.verify_frame(proof, f, bytes.view_of())?
+    if !ba_frames.fst_receipt_eq(receipt, expected) {
+        return .Err("stale receipt at frame ${f}")
+    }
+    .Ok((receipt, bytes))
+}
+
+priv fn df_v_check_receipt(handle: u64, path: str, expected: str, r: ba_frames.Receipt) -> Result<(), str> needs { DataOs, ba_frames.FramesOs, std.sys.Fs } {
+    let .Some(cell) = df_versions_cell(handle) else { return .Err("unknown frame versions handle") }
+    let res = std.sync.Shared.with_mutex(cell, { mut v => v.verify(path.clone(), expected.clone(), { =>
+        match ba_frames.fst_read_receipt_file(path.clone()) {
+            .Ok(found) => {
+                if ba_frames.fst_receipt_eq(found, r) {
+                    .Ok(())
+                } else {
+                    .Err("different receipt")
+                }
+            }
+            .Err(e) => .Err(e)
+        }
+    }) })
+    std.sync.Shared.release_mutex(cell)
+    res
+}
+
+priv fn df_v_check_blob(handle: u64, blob_path: str, expected: str, r: ba_frames.Receipt, format: ba_frames.FrameFormat) -> Result<(), str> needs { DataOs, ba_frames.FramesOs, std.sys.Fs } {
+    let .Some(cell) = df_versions_cell(handle) else { return .Err("unknown frame versions handle") }
+    let res = std.sync.Shared.with_mutex(cell, { mut v => v.verify(blob_path.clone(), expected.clone(), { =>
+        df_blob_ok(blob_path.clone(), format, r)
+    }) })
+    std.sync.Shared.release_mutex(cell)
+    res
+}
+
+priv fn df_pinned_resolve(root_path: str, proof: ba_frames.Frozen, frames: [i32], handle: u64, cb_fp: u64, cb_ctx: u64) -> Result<(ba_frames.Manifest, ba_frames.Report), str> needs { DataOs, ba_frames.FramesOs, std.sys.Fs } {
+    if frames.len() == 0u64 {
+        return .Err("expected ordered unique frames")
+    }
+    let oi: u64 = 1u64
+    while oi < frames.len() {
+        if !(frames[oi - 1u64] < frames[oi]) {
+            return .Err("expected ordered unique frames")
+        }
+        oi = oi + 1u64
+    }
+    let s = ba_frames.Store.new(root_path)
+    let id = ba_frames.Frozen.take_id(proof)?
+    let pin_handle = s.pin()?
+    defer ba_frames.Store.unpin(pin_handle)
+    let flavor = std.path.host_flavor()
+    let leases_dir = std.path.join_in(flavor, root_path, "leases")
+    let lease_path = std.path.join_in(flavor, leases_dir, id)
+    let lease_handle = ba_frames.fos_lock_open(lease_path, ba_frames.FOS_LOCK_EXCL)?
+    defer ba_frames.fos_lock_close(lease_handle)
+    let report = ba_frames.Report {
+        requested: frames.len()
+        hit_verified: 0u64
+        rematerialized: 0u64
+        rendered: 0u64
+        rejected: 0u64
+        runs: Vec.new<[i32; 3]>()
+    }
+    let restored = Vec.new<i32>()
+    let receipts = Vec.with_capacity<ba_frames.Receipt>(frames.len())
+    for f in frames {
+        let r = df_cb_pinned(cb_fp, cb_ctx, f)?
+        let expected_key = ba_frames.Frozen.frame_key(proof, f)?
+        if r.frame != f || r.key != expected_key {
+            return .Err("wrong pinned frame ${f}")
+        }
+        let path = df_receipt_path(root_path, proof, r.key)
+        let blob = s.blob(r)?
+        let pin = df_receipt_pin(proof, r)?
+        let rec_ok = df_v_check_receipt(handle, path, pin, r).is_ok()
+        if rec_ok {
+            if df_v_check_blob(handle, blob, r.blob, r, proof.file_format).is_ok() {
+                receipts.push(df_receipt_clone(r))
+                report.hit_verified = report.hit_verified + 1u64
+                continue
+            }
+        } else {
+            match df_hit(s, proof, f, path) {
+                .Ok(pair) => {
+                    let other = pair.0
+                    if other.pixels != r.pixels {
+                        return .Err("pixel drift at frame ${f}")
+                    }
+                    receipts.push(other)
+                    report.hit_verified = report.hit_verified + 1u64
+                    continue
+                }
+                .Err(_) => {}
+            }
+        }
+        let rejected = try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let bytes = df_cb_restore(cb_fp, cb_ctx, f)?
+        let verified = ba_frames.verify_frame(proof, f, bytes.view_of())?
+        if !ba_frames.fst_receipt_eq(verified, r) {
+            return .Err("changed pinned frame ${f}")
+        }
+        if df_v_check_blob(handle, blob, r.blob, r, proof.file_format).is_err() {
+            df_replace(blob, bytes.view_of())?
+            let _ = df_v_check_blob(handle, blob, r.blob, r, proof.file_format)?
+        }
+        let enc = ba_frames.fst_encode_receipt_for(proof, r)?
+        df_replace(path, enc.view_of())?
+        let _ = df_v_check_receipt(handle, path, pin, r)?
+        receipts.push(df_receipt_clone(r))
+        restored.push(f)
+        if rejected {
+            report.rejected = report.rejected + 1u64
+        } else {
+            report.hit_verified = report.hit_verified + 1u64
+        }
+    }
+    report.rendered = restored.len()
+    let run_parts = ba_frames.frm_frame_runs(restored.view_of(), 1i32, 48u64)
+    for run in run_parts {
+        let first = run[0]
+        let last = run[run.len() - 1u64]
+        report.runs.push([first, last, 1i32])
+    }
+    let manifest = ba_frames.Manifest { frozen: df_frozen_clone(proof), frames: receipts }
+    .Ok((manifest, report))
+}
+
+// -----------------------------------------------------------------------------
+// Opcode handlers
+// -----------------------------------------------------------------------------
+
+priv fn df_run(op: u32, input: [u8]) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Env, DataOs, ba_frames.FramesOs } {
+    if op == DF_OP_SHA256_HEX {
+        let hex = ba_frames.frm_sha256_hex(input)
+        return .Ok(std.bytes.of_str(hex))
+    }
+    if op == DF_OP_FILE_HASH {
+        let rd = R.new(input)
+        let path = rd.str()?
+        let hex = ba_frames.frm_file_hash(path)?
+        return .Ok(std.bytes.of_str(hex))
+    }
+    if op == DF_OP_KEY_RAW {
+        let rd = R.new(input)
+        let domain = rd.str()?
+        let n = rd.rem()
+        let json_bytes = rd.take(n)?
+        let hex = ba_frames.frm_key_raw(domain, json_bytes)
+        return .Ok(std.bytes.of_str(hex))
+    }
+    if op == DF_OP_SYNC_DIR {
+        let rd = R.new(input)
+        let path = rd.str()?
+        ba_frames.frm_sync_dir(path)?
+        return .Ok(df_empty())
+    }
+    if op == DF_OP_ATOMIC_WRITE {
+        let rd = R.new(input)
+        let path = rd.str()?
+        let n = rd.rem()
+        let bytes = rd.take(n)?
+        ba_frames.frm_atomic_write(path, bytes)?
+        return .Ok(df_empty())
+    }
+    if op == DF_OP_FRAME_PATH_FOR {
+        let rd = R.new(input)
+        let dir = rd.str()?
+        let frame = rd.i32()?
+        let format = ba_frames.FrameFormat.from_tag(rd.u8()?)?
+        let path = ba_frames.frm_frame_path_for(dir, frame, format)
+        return .Ok(std.bytes.of_str(path))
+    }
+    if op == DF_OP_FRAME_RUNS {
+        let rd = R.new(input)
+        let frames = rd.i32s()?
+        let step = rd.i32()?
+        let limit = rd.u64()?
+        let runs = ba_frames.frm_frame_runs(frames.view_of(), step, limit)
+        let lengths = Vec.with_capacity<u64>(runs.len())
+        for run in runs {
+            lengths.push(run.len())
+        }
+        let w = W.new()
+        w.u64s(lengths.view_of())
+        return .Ok(W.into_vec(move w))
+    }
+    if op == DF_OP_VERIFY_FRAME {
+        let rd = R.new(input)
+        let proof = df_r_frozen(mut rd)?
+        let frame = rd.i32()?
+        let n = rd.rem()
+        let data = rd.take(n)?
+        let receipt = ba_frames.verify_frame(proof, frame, data)?
+        let w = W.new()
+        df_w_receipt(mut w, receipt)
+        return .Ok(W.into_vec(move w))
+    }
+    if op == DF_OP_PASSES_DIGEST {
+        let rd = R.new(input)
+        let proof = df_r_frozen(mut rd)?
+        let opt = ba_frames.Frozen.passes_digest(proof)
+        let w = W.new()
+        w.opt_str(opt)
+        return .Ok(W.into_vec(move w))
+    }
+    if op == DF_OP_TAKE_ID {
+        let rd = R.new(input)
+        let proof = df_r_frozen(mut rd)?
+        let id = ba_frames.Frozen.take_id(proof)?
+        return .Ok(std.bytes.of_str(id))
+    }
+    if op == DF_OP_FRAME_KEY {
+        let rd = R.new(input)
+        let proof = df_r_frozen(mut rd)?
+        let frame = rd.i32()?
+        let key = ba_frames.Frozen.frame_key(proof, frame)?
+        return .Ok(std.bytes.of_str(key))
+    }
+    if op == DF_OP_KEYHASHER_FINISH {
+        let rd = R.new(input)
+        let domain = rd.str()?
+        let ops = rd.bytes_vec()?
+        let h = ba_frames.KeyHasher.new(domain)
+        let or = R.new(ops.view_of())
+        while or.rem() > 0u64 {
+            let tag = or.u8()?
+            if tag == 1u8 {
+                let v = or.u8()?
+                ba_frames.KeyHasher.u8(mut h, v)
+            } else if tag == 2u8 {
+                let v = or.i32()?
+                ba_frames.KeyHasher.i32(mut h, v)
+            } else if tag == 3u8 {
+                let v = or.u32()?
+                ba_frames.KeyHasher.u32(mut h, v)
+            } else if tag == 4u8 {
+                let v = or.u64()?
+                ba_frames.KeyHasher.u64(mut h, v)
+            } else if tag == 5u8 {
+                let v = or.bytes_vec()?
+                ba_frames.KeyHasher.bytes(mut h, v.view_of())
+            } else if tag == 6u8 {
+                let present = or.bool()?
+                let v: Option<str> = if present { .Some(or.str()?) } else { .None }
+                ba_frames.KeyHasher.opt_str(mut h, v)
+            } else if tag == 7u8 {
+                let present = or.bool()?
+                let v: Option<i32> = if present { .Some(or.i32()?) } else { .None }
+                ba_frames.KeyHasher.opt_i32(mut h, v)
+            } else if tag == 8u8 {
+                let present = or.bool()?
+                let v: Option<bool> = if present { .Some(or.bool()?) } else { .None }
+                ba_frames.KeyHasher.opt_bool(mut h, v)
+            } else {
+                return .Err("invalid key hasher op tag ${tag}")
+            }
+        }
+        let hex = ba_frames.KeyHasher.finish_hex(move h)
+        return .Ok(std.bytes.of_str(hex))
+    }
+    if op == DF_OP_ENCODE_RECEIPT {
+        let rd = R.new(input)
+        let receipt = df_r_receipt(mut rd)?
+        let bytes = ba_frames.bin_encode_receipt(receipt)?
+        return .Ok(bytes)
+    }
+    if op == DF_OP_DECODE_RECEIPT {
+        let receipt = ba_frames.bin_decode_receipt(input)?
+        let w = W.new()
+        df_w_receipt(mut w, receipt)
+        return .Ok(W.into_vec(move w))
+    }
+    if op == DF_OP_ENCODE_MANIFEST {
+        let rd = R.new(input)
+        let manifest = df_r_manifest(mut rd)?
+        let bytes = ba_frames.bin_encode_manifest(manifest)?
+        return .Ok(bytes)
+    }
+    if op == DF_OP_DECODE_MANIFEST {
+        let manifest = ba_frames.bin_decode_manifest(input)?
+        let w = W.new()
+        df_w_manifest(mut w, manifest)
+        return .Ok(W.into_vec(move w))
+    }
+    if op == DF_OP_ENCODE_REPORT {
+        let rd = R.new(input)
+        let report = df_r_report(mut rd)?
+        let bytes = ba_frames.bin_encode_report(report)?
+        return .Ok(bytes)
+    }
+    if op == DF_OP_DECODE_REPORT {
+        let report = ba_frames.bin_decode_report(input)?
+        let w = W.new()
+        df_w_report(mut w, report)
+        return .Ok(W.into_vec(move w))
+    }
+    if op == DF_OP_COMPRESS_STAGED {
+        let rd = R.new(input)
+        let path = rd.str()?
+        let width = rd.u32()?
+        let height = rd.u32()?
+        let cb_fp = rd.u64()?
+        let cb_ctx = rd.u64()?
+        let res = ba_frames.compress_staged(path, [width, height], { src, dst => df_cb_replace(cb_fp, cb_ctx, src, dst) })
+        let _ = res?
+        return .Ok(df_empty())
+    }
+    if op == DF_OP_VERSIONS_NEW {
+        let v = ba_frames.Versions.new()
+        let handle = df_versions_insert(move v)
+        let w = W.new()
+        w.u64(handle)
+        return .Ok(W.into_vec(move w))
+    }
+    if op == DF_OP_VERSIONS_DROP {
+        let rd = R.new(input)
+        let handle = rd.u64()?
+        let taken = df_versions_take(handle)
+        match taken {
+            .Some(cell) => std.sync.Shared.release_mutex(cell)
+            .None => {}
+        }
+        return .Ok(df_empty())
+    }
+    if op == DF_OP_VERSIONS_HAS_PREVIOUS {
+        let rd = R.new(input)
+        let handle = rd.u64()?
+        let .Some(cell) = df_versions_cell(handle) else { return .Err("unknown frame versions handle") }
+        let b = std.sync.Shared.with_mutex(cell, { v => ba_frames.Versions.has_previous(v) })
+        std.sync.Shared.release_mutex(cell)
+        let w = W.new()
+        w.bool(b)
+        return .Ok(W.into_vec(move w))
+    }
+    if op == DF_OP_VERSIONS_UNCHANGED {
+        let rd = R.new(input)
+        let handle = rd.u64()?
+        let path = rd.str()?
+        let expected = rd.str()?
+        let .Some(cell) = df_versions_cell(handle) else { return .Err("unknown frame versions handle") }
+        let b = std.sync.Shared.with_mutex(cell, { v => ba_frames.Versions.unchanged(v, path.clone(), expected.clone()) })
+        std.sync.Shared.release_mutex(cell)
+        let w = W.new()
+        w.bool(b)
+        return .Ok(W.into_vec(move w))
+    }
+    if op == DF_OP_VERSIONS_COPY {
+        let rd = R.new(input)
+        let handle = rd.u64()?
+        let source = rd.str()?
+        let stage = rd.str()?
+        let expected = rd.str()?
+        let .Some(cell) = df_versions_cell(handle) else { return .Err("unknown frame versions handle") }
+        let res = std.sync.Shared.with_mutex(cell, { v => ba_frames.Versions.copy_checked(v, source.clone(), stage.clone(), expected.clone()) })
+        std.sync.Shared.release_mutex(cell)
+        let b = res?
+        let w = W.new()
+        w.bool(b)
+        return .Ok(W.into_vec(move w))
+    }
+    if op == DF_OP_VERSIONS_PUBLISHED {
+        let rd = R.new(input)
+        let handle = rd.u64()?
+        let stage = rd.str()?
+        let dest = rd.str()?
+        let expected = rd.str()?
+        let .Some(cell) = df_versions_cell(handle) else { return .Err("unknown frame versions handle") }
+        let _ = std.sync.Shared.with_mutex(cell, { mut v => ba_frames.Versions.published(mut v, stage.clone(), dest.clone(), expected.clone()) })
+        std.sync.Shared.release_mutex(cell)
+        return .Ok(df_empty())
+    }
+    if op == DF_OP_VERSIONS_RESTORE {
+        let v = ba_frames.Versions.restore(input)?
+        let handle = df_versions_insert(move v)
+        let w = W.new()
+        w.u64(handle)
+        return .Ok(W.into_vec(move w))
+    }
+    if op == DF_OP_VERSIONS_SNAPSHOT {
+        let rd = R.new(input)
+        let handle = rd.u64()?
+        let .Some(cell) = df_versions_cell(handle) else { return .Err("unknown frame versions handle") }
+        let bytes = std.sync.Shared.with_mutex(cell, { v => ba_frames.Versions.snapshot(v) })
+        std.sync.Shared.release_mutex(cell)
+        return .Ok(bytes)
+    }
+    if op == DF_OP_VERSIONS_VERIFY {
+        let rd = R.new(input)
+        let handle = rd.u64()?
+        let path = rd.str()?
+        let expected = rd.str()?
+        let cb_fp = rd.u64()?
+        let cb_ctx = rd.u64()?
+        let .Some(cell) = df_versions_cell(handle) else { return .Err("unknown frame versions handle") }
+        let res = std.sync.Shared.with_mutex(cell, { mut v => ba_frames.Versions.verify(mut v, path.clone(), expected.clone(), { => df_cb_check(cb_fp, cb_ctx) }) })
+        std.sync.Shared.release_mutex(cell)
+        let _ = res?
+        return .Ok(df_empty())
+    }
+    if op == DF_OP_STORE_SWEEP {
+        let rd = R.new(input)
+        let root = rd.str()?
+        ba_frames.sweep(root)
+        return .Ok(df_empty())
+    }
+    if op == DF_OP_STORE_FROM_ENV {
+        let opt = ba_frames.Store.from_env()
+        let root: Option<str> = match opt {
+            .Some(s) => .Some(s.root.clone())
+            .None => .None
+        }
+        let w = W.new()
+        w.opt_str(root)
+        return .Ok(W.into_vec(move w))
+    }
+    if op == DF_OP_STORE_BLOB {
+        let rd = R.new(input)
+        let root = rd.str()?
+        let receipt = df_r_receipt(mut rd)?
+        let s = ba_frames.Store.new(root)
+        let path = s.blob(receipt)?
+        return .Ok(std.bytes.of_str(path))
+    }
+    if op == DF_OP_STORE_PRUNE {
+        let rd = R.new(input)
+        let root = rd.str()?
+        let max_bytes = rd.u64()?
+        let s = ba_frames.Store.new(root)
+        let retained = s.prune(max_bytes)?
+        let w = W.new()
+        w.u64(retained)
+        return .Ok(W.into_vec(move w))
+    }
+    if op == DF_OP_STORE_RESOLVE_PROVENANCE {
+        let rd = R.new(input)
+        let root = rd.str()?
+        let proof = df_r_frozen(mut rd)?
+        let frames = rd.i32s()?
+        let step = rd.i32()?
+        let chunk = rd.u64()?
+        let out = rd.opt_str()?
+        let cb_fp = rd.u64()?
+        let cb_ctx = rd.u64()?
+        let s = ba_frames.Store.new(root)
+        let res = s.resolve_with_provenance(proof, frames, step, chunk, out,
+            { run, stage => df_cb_render(cb_fp, cb_ctx, run, stage) },
+            { ev => df_cb_notify(cb_fp, cb_ctx, ev) })
+        match res {
+            .Ok(pair) => {
+                let manifest = pair.0
+                let report = pair.1
+                let w = W.new()
+                df_w_manifest(mut w, manifest)
+                df_w_report(mut w, report)
+                return .Ok(W.into_vec(move w))
+            }
+            .Err(e) => return .Err(e)
+        }
+    }
+    if op == DF_OP_STORE_RESOLVE_PINNED_WITH {
+        let rd = R.new(input)
+        let root = rd.str()?
+        let proof = df_r_frozen(mut rd)?
+        let frames = rd.i32s()?
+        let handle = rd.u64()?
+        let cb_fp = rd.u64()?
+        let cb_ctx = rd.u64()?
+        let (manifest, report) = df_pinned_resolve(root, proof, frames.view_of(), handle, cb_fp, cb_ctx)?
+        let w = W.new()
+        df_w_manifest(mut w, manifest)
+        df_w_report(mut w, report)
+        return .Ok(W.into_vec(move w))
+    }
+    if op == DF_OP_DELIVERY_SIDECARS {
+        let rd = R.new(input)
+        let dir = rd.str()?
+        let paths = ba_frames.delivery_sidecars(dir)?
+        let w = W.new()
+        w.strs(paths.view_of())
+        return .Ok(W.into_vec(move w))
+    }
+    if op == DF_OP_RETIRE_DELIVERY {
+        let rd = R.new(input)
+        let dir = rd.str()?
+        ba_frames.retire_delivery(dir)?
+        return .Ok(df_empty())
+    }
+    if op == DF_OP_RENDER_ONCE {
+        let rd = R.new(input)
+        let out = rd.str()?
+        let size = df_r_size_opt(mut rd)?
+        let format = ba_frames.FrameFormat.from_tag(rd.u8()?)?
+        let frames = rd.i32s()?
+        let step = rd.i32()?
+        let chunk = rd.u64()?
+        let cb_fp = rd.u64()?
+        let cb_ctx = rd.u64()?
+        let res = ba_frames.render_once_with_format(out, size, format, frames, step, chunk,
+            { run, stage => {
+                let _prov = df_cb_render(cb_fp, cb_ctx, run, stage)?
+                .Ok(())
+            } },
+            { ev => df_cb_notify(cb_fp, cb_ctx, ev) })
+        let stats = res?
+        let w = W.new()
+        w.u64(stats.len())
+        for s in stats {
+            df_w_stats(mut w, s)
+        }
+        return .Ok(W.into_vec(move w))
+    }
+    if op == DF_OP_HASH_GET {
+        let v = ba_frames.fos_hash_get()
+        let w = W.new()
+        w.u64(v)
+        return .Ok(W.into_vec(move w))
+    }
+    if op == DF_OP_HASH_SET {
+        let rd = R.new(input)
+        let v = rd.u64()?
+        ba_frames.fos_hash_set(v)
+        return .Ok(df_empty())
+    }
+    if op == DF_OP_FROZEN_WITH_PASSES {
+        let rd = R.new(input)
+        let proof = df_r_frozen(mut rd)?
+        let passes = rd.strs()?
+        let out = ba_frames.Frozen.with_passes(move proof, passes.view_of())
+        let w = W.new()
+        df_w_frozen(mut w, out)
+        return .Ok(W.into_vec(move w))
+    }
+    .Err("unknown frames opcode ${op}")
+}
+
+pub fn dispatch_frames(op: u32, input: [u8], aux1: [u8], aux2: [u8], wfp: u64, wctx: u64) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, DataOs, ba_frames.FramesOs } {
+    let _ = aux1
+    let _ = aux2
+    if op < DF_OP_FIRST || op > DF_OP_LAST {
+        return dos_proto_err(wfp, wctx, "unknown frames opcode ${op}")
+    }
+    match df_run(op, input) {
+        .Ok(out) => dos_ok(wfp, wctx, out.view_of())
+        .Err(e) => dos_err(wfp, wctx, 0u8, e)
+    }
+}

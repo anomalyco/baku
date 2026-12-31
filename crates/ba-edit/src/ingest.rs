@@ -9,7 +9,7 @@ use crate::{
     time::SAMPLE_RATE,
 };
 use anyhow::{Context, Result, bail, ensure};
-use ba_frames::{key, sha256};
+use ba_data_abi::frames::{key, sha256};
 use hound::WavReader;
 use std::{
     fs::File,

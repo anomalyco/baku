@@ -1,6 +1,6 @@
 //! Blender 5.3 `MOD_displace.cc` evaluator for packed image textures and
 //! vertex-group-masked normal/axis displacement.
-use ba_blend::{Blend, Value, mesh::Mesh};
+use ba_data_abi::blend::{Blend, Value, mesh::Mesh};
 use glam::Vec3;
 
 const DIR_X: i64 = 0;

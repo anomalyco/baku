@@ -6,7 +6,7 @@
 //! Photometric intensities use the glTF exporter's SPEC mode (683 lm/W);
 //! BSG1 light energy has already folded in light area and exposure.
 use anyhow::{Context, Result, bail, ensure};
-use ba_scene_graph::{Camera, Entity, Light, RenderSettings, Scene};
+use ba_data_abi::scene_graph::{Camera, Entity, Light, RenderSettings, Scene};
 use glam::DVec3;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -478,7 +478,7 @@ fn quaternion(axes: [DVec3; 3]) -> Option<[f64; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_scene_graph::{Id, NULL, Scene};
+    use ba_data_abi::scene_graph::{Id, NULL, Scene};
 
     fn id(n: u32) -> Id {
         let mut id = [0; 16];

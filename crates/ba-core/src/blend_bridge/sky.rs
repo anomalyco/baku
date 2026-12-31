@@ -2,8 +2,8 @@
 //! The worker builds the Cycles sky node so its sun disc remains available
 //! to background importance sampling at the original angular resolution.
 use super::{BlenderNode, Definition, Value, texture_definition};
-use ba_blend::Blend;
-use ba_scene_graph::{Scene, wire};
+use ba_data_abi::blend::Blend;
+use ba_data_abi::scene_graph::{Scene, wire};
 
 pub(super) fn environment(
     file: &Blend<'_>,

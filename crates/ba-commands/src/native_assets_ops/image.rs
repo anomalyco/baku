@@ -436,7 +436,7 @@ fn stored_pixels(
             } else {
                 library.string("name")
             };
-            ba_blend::linked::resolve_library_path(Some(&document), path)
+            ba_data_abi::blend::linked::resolve_library_path(Some(&document), path)
         }
         None => document,
     };
@@ -448,7 +448,7 @@ fn stored_pixels(
                 format!("'{stored}' is relative to a document that has no path"),
             ));
         }
-        ba_blend::linked::resolve_library_path(Some(&owner), &stored)
+        ba_data_abi::blend::linked::resolve_library_path(Some(&owner), &stored)
     } else {
         stored
     };

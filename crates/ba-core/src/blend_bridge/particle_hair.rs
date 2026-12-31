@@ -5,8 +5,8 @@
 use super::geometry::color_bytes;
 use crate::blend_bridge::{ObjectType, key};
 use anyhow::Result;
-use ba_blend::{Blend, mesh::MeshDomain};
-use ba_scene_graph::{Id, MaterialGraph, Scene, wire};
+use ba_data_abi::blend::{Blend, mesh::MeshDomain};
+use ba_data_abi::scene_graph::{Id, MaterialGraph, Scene, wire};
 use std::path::Path;
 
 fn srgb_to_linear(byte: u8) -> f32 {
@@ -76,7 +76,7 @@ fn tex_value_blend(def: f32, out: f32, tex: f32, fac: f32, blend: i64) -> f32 {
     }
 }
 
-fn load_mtex_image(ima: ba_blend::Value<'_>, dir: &Path) -> Option<image::RgbaImage> {
+fn load_mtex_image(ima: ba_data_abi::blend::Value<'_>, dir: &Path) -> Option<image::RgbaImage> {
     if let Some(pf) = ima
         .list("packedfiles")
         .next()
@@ -110,8 +110,8 @@ fn load_mtex_image(ima: ba_blend::Value<'_>, dir: &Path) -> Option<image::RgbaIm
 }
 
 fn build_hair_mtex(
-    part: ba_blend::Value<'_>,
-    mesh: &ba_blend::mesh::Mesh,
+    part: ba_data_abi::blend::Value<'_>,
+    mesh: &ba_data_abi::blend::mesh::Mesh,
     dir: &Path,
 ) -> Vec<HairMtexSlot> {
     let mut slots = Vec::new();
@@ -172,7 +172,7 @@ fn build_hair_mtex(
 
 fn sample_hair_mtex(
     slots: &[HairMtexSlot],
-    mesh: &ba_blend::mesh::Mesh,
+    mesh: &ba_data_abi::blend::mesh::Mesh,
     face: usize,
     fuv: &[f32; 4],
 ) -> (f32, f32) {
@@ -231,7 +231,7 @@ fn sample_hair_mtex(
 
 #[inline]
 fn corner_indices(
-    mesh: &ba_blend::mesh::Mesh,
+    mesh: &ba_data_abi::blend::mesh::Mesh,
     face: usize,
     explicit: Option<[u32; 4]>,
 ) -> [u32; 4] {
@@ -265,10 +265,10 @@ pub(super) fn stage_curves_asset(
     scene: &mut Scene,
     entity: Id,
     material: Id,
-    owner: &ba_blend::scene::Object,
+    owner: &ba_data_abi::blend::scene::Object,
     shape: u8,
-    mesh: &ba_blend::mesh::Mesh,
-    rest_mesh: &ba_blend::mesh::Mesh,
+    mesh: &ba_data_abi::blend::mesh::Mesh,
+    rest_mesh: &ba_data_abi::blend::mesh::Mesh,
     positions: &[[f32; 3]],
     radii: &[f32],
     offsets: &[u32],
@@ -461,7 +461,7 @@ pub(super) fn stage_pointcloud_asset(
     scene: &mut Scene,
     entity: Id,
     material: Id,
-    owner: &ba_blend::scene::Object,
+    owner: &ba_data_abi::blend::scene::Object,
     points: &[[f32; 4]],
 ) {
     if points.is_empty() || points.len() > i32::MAX as usize {
@@ -497,13 +497,13 @@ pub(in crate::blend_bridge) fn stage(
     file: &Blend<'_>,
     dir: &Path,
     scene: &mut Scene,
-    objects: &[ba_blend::scene::Object],
-    namespace: ba_scene_graph::Id,
+    objects: &[ba_data_abi::blend::scene::Object],
+    namespace: ba_data_abi::scene_graph::Id,
     frame: f32,
     remaining: &mut usize,
     nodes: &super::nodes_mesh::NodesContext,
 ) -> Result<()> {
-    if file.evaluation() != ba_blend::scene::InstanceMode::Render {
+    if file.evaluation() != ba_data_abi::blend::scene::InstanceMode::Render {
         return Ok(());
     }
     let render = file
@@ -600,14 +600,14 @@ pub(in crate::blend_bridge) fn stage(
                 .then(|| ow_inv.to_cols_array_2d());
             let sampler_fn =
                 |face: usize, fuv: &[f32; 4]| sample_hair_mtex(&mtex_slots, mesh, face, fuv);
-            let sampler_opt: Option<ba_blend::hair::HairTexSampler<'_>> =
+            let sampler_opt: Option<ba_data_abi::blend::hair::HairTexSampler<'_>> =
                 (!mtex_slots.is_empty()).then_some(&sampler_fn);
-            let Some(strands) = ba_blend::hair::particle_strands_with_options(
+            let Some(strands) = ba_data_abi::blend::hair::particle_strands_with_options(
                 raw,
                 mesh,
                 rest_mesh,
                 deformed_only,
-                ba_blend::hair::HairEvalOptions {
+                ba_data_abi::blend::hair::HairEvalOptions {
                     simplify_child,
                     use_simplify,
                     use_render_params: true,

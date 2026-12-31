@@ -7,7 +7,7 @@
 //! shares the mesh, and leaves no index or material pointer dangling.
 use super::edit::{Edit, Key};
 use super::{BA_ERR_INVALID_ARG, Handle, Kind, NativeEngine, RNA_INDEX, Result, ShimError};
-use ba_blend::{Blend, Endian, Header, Value};
+use ba_data_abi::blend::{Blend, Endian, Header, Value};
 
 const MAX_MATERIAL_SLOTS: usize = i16::MAX as usize;
 
@@ -1723,7 +1723,7 @@ mod tests {
 
     #[test]
     fn material_slot_edits_respect_linked_mesh_and_users() -> Result<()> {
-        use ba_blend::{Compression, writer};
+        use ba_data_abi::blend::{Compression, writer};
         use serde_json::json;
 
         let dir = tempfile::tempdir()?;

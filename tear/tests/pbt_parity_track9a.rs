@@ -29,7 +29,7 @@ mod cases {
     use ba_geonodes_gpu::{Axis, FieldExpr};
     use glam::Vec3;
     const TRIALS: usize = 1024;
-    const DATA: &[u8] = include_bytes!("../../crates/ba-blend/tests/geometry.blend");
+    const DATA: &[u8] = include_bytes!("../../blood/ba-blend/testdata/geometry.blend");
 
     fn rng(seed: usize) -> impl FnMut() -> u32 {
         let mut s = (seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;

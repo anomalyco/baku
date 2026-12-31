@@ -1,8 +1,8 @@
 //! Hair curves and extension actors on an engine-backed scene.
 
 use ba_core::dom::{Kind, NativeEngine};
-use ba_ext::eval_v3::decode_eval;
-use ba_ext::native_v2::{host_target_triple, target_lib_filenames};
+use ba_data_abi::ext::eval_v3::decode_eval;
+use ba_data_abi::ext::native_v2::{host_target_triple, target_lib_filenames};
 use ba_ffi::*;
 use std::ffi::{CString, c_char};
 use std::path::{Path, PathBuf};
@@ -101,8 +101,8 @@ fn c(text: &str) -> CString {
 }
 
 fn build(out: &Path, package: &str, library: &str, blood: &Path) -> PathBuf {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let source = crates.join("ba-ext/testdata").join(package);
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    let source = repo.join("blood/ba-ext/testdata").join(package);
     let dir = out.join(library);
     copy_dir(&source, &dir);
     let target = host_target_triple();
@@ -544,7 +544,7 @@ fn libraries_list_and_apply() {
     let mut bytes = vec![0u8; 4096];
     let mut len = 0;
     ok(unsafe { ba_ext_library(library.as_ptr(), bytes.as_mut_ptr(), bytes.len(), &mut len) });
-    let items = ba_ext::eval_v3::decode_library(&bytes[..len]).unwrap();
+    let items = ba_data_abi::ext::eval_v3::decode_library(&bytes[..len]).unwrap();
     assert_eq!(items.len(), 3);
     assert_eq!((items[1].id.as_str(), items[1].category.as_str()), ("lean", "Still"));
     assert_eq!(items[0].thumb.len(), 4);
@@ -784,7 +784,7 @@ fn an_edited_document_is_the_file_it_saves() {
     let mut engine = NativeEngine::new().unwrap();
     on(&mut engine, hair);
     let file = engine.document();
-    let parsed = ba_blend::Blend::parse(file.as_bytes()).unwrap();
+    let parsed = ba_data_abi::blend::Blend::parse(file.as_bytes()).unwrap();
     assert_eq!(file.blocks(), parsed.blocks());
     assert_eq!(file.as_bytes(), engine.exact_save());
 }
@@ -888,7 +888,7 @@ fn append(engine: &mut NativeEngine, with_parts: bool) {
     let mut other = NativeEngine::new().unwrap();
     bind(&mut other, "Leaner", 12);
     let bytes = other.exact_save();
-    let source = ba_blend::Blend::parse(bytes).unwrap();
+    let source = ba_data_abi::blend::Blend::parse(bytes).unwrap();
     let roots: Vec<u64> = source
         .ids("OB")
         .filter(|object| with_parts || object.id_name() == "Leaner")
@@ -896,7 +896,7 @@ fn append(engine: &mut NativeEngine, with_parts: bool) {
         .collect();
     let scene = engine.active_scene().unwrap();
     let master = engine.ptr(scene, "master_collection").unwrap().unwrap();
-    let mode = ba_blend::linker::Mode::Append;
+    let mode = ba_data_abi::blend::linker::Mode::Append;
     for object in engine.load_ids(&source, "other.blend", &roots, mode).unwrap() {
         engine.link_object(master, object).unwrap();
     }

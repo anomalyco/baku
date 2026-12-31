@@ -24,7 +24,7 @@ fn parity_track7b() {
 #[cfg(feature = "standalone-mbt")]
 mod cases {
     use super::super::*;
-    use ba_blend::Block;
+    use ba_data_abi::blend::Block;
 
     const N: usize = 1024;
     const SOURCE: &[u8] = include_bytes!("../../crates/ba-core/tests/fixtures/eval/eval.blend");

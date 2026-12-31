@@ -246,7 +246,7 @@ mod tests {
             )
             .unwrap();
         let data = std::fs::read(result["path"].as_str().unwrap()).unwrap();
-        let expected = ba_blend::mesh::cache::pc2_positions(&data, POINTS, 1, 3., 24., 0).unwrap();
+        let expected = ba_data_abi::blend::mesh::cache::pc2_positions(&data, POINTS, 1, 3., 24., 0).unwrap();
         assert!(Vec3::from(expected[0]).length() < 1e-5);
         assert!(expected[SEGMENTS][2] < 0.);
         session.engine.save(&path).unwrap();

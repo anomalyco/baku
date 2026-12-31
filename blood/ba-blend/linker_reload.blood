@@ -1,0 +1,3604 @@
+namespace ba_blend
+
+// Library reload: resync local IDOverrideLibrary datablocks against fresh linked
+// masters while preserving local override edits, transitive linked dependency
+// updates, stale ID removal, and deterministic block layout.
+
+@derive(Copy, Eq, Hash, Show)
+priv struct lrr_owner_data {
+    owner: u64,
+    old: u64,
+}
+
+@derive(Copy, Show)
+priv struct lrr_ptr {
+    offset: u64,
+    array: bool,
+    global: bool,
+    clear: bool,
+}
+
+@derive(Copy, Show)
+priv struct lrr_reloc {
+    offset: u64,
+    dest: Option<u64>,
+}
+
+@derive(Copy, Show)
+priv struct lrr_range {
+    start: u64,
+    end: u64,
+}
+
+@derive(Eq, Hash, Show)
+priv struct lrr_source_key {
+    code: str,
+    name: str,
+}
+
+@derive(Eq, Hash, Show)
+priv struct lrr_linked_key {
+    lib: u64,
+    code: str,
+    name: str,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct lrr_hier_key {
+    lib: u64,
+    root: u64,
+}
+
+@derive(Show)
+priv struct lrr_override_entry {
+    ov_idx: u64,
+    ref_idx: u64,
+    code: str,
+    name: str,
+}
+
+@derive(Show)
+priv struct lrr_linked_entry {
+    code: str,
+    name: str,
+    idx: u64,
+}
+
+@derive(Copy, Show)
+priv struct lrr_lib_owner {
+    lib: u64,
+    idx: u64,
+}
+
+@derive(Copy, Show)
+priv struct lrr_ov_pair {
+    ov: u64,
+    ref_idx: u64,
+}
+
+@derive(Copy, Show)
+priv struct lrr_child_link {
+    child: u64,
+    ancestor: u64,
+}
+
+@derive(Copy, Show)
+priv struct lrr_obj_link {
+    object: u64,
+    parent: u64,
+    fallback: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct lrr_collection_add {
+    collection: u64,
+    object: u64,
+}
+
+@derive(Show)
+priv struct lrr_emitted_payload {
+    sdna: u64,
+    payload: Vec<u8>,
+}
+
+@derive(Copy, Show)
+priv struct lrr_nested_ref {
+    src_ref_idx: u64,
+    target_ref_old: u64,
+}
+
+priv struct lrr_cloned_block {
+    old: u64,
+    sdna: u64,
+    count: u64,
+    payload: Vec<u8>,
+}
+
+priv struct lrr_cloned_subgraph {
+    root_addr: u64,
+    blocks: Vec<lrr_cloned_block>,
+}
+
+priv struct lrr_alloc {
+    used: Set<u64>,
+    next_addr: u64,
+}
+
+priv struct lrr_plan {
+    ids: Map<u64, u64>,
+    data: Map<lrr_owner_data, u64>,
+    owners_map: Map<u64, u64>,
+    owners_order: Vec<u64>,
+    roots: Set<u64>,
+    reloc: Map<u64, Vec<lrr_reloc>>,
+    layouts: Map<u64, Vec<lrr_ptr>>,
+}
+
+priv struct lrr_loaded {
+    lib_old: u64,
+    resolved: str,
+    bytes: Vec<u8>,
+}
+
+priv struct lrr_qitem {
+    owner: u64,
+    root: u64,
+}
+
+priv fn lrr_CODE_DATA() -> [u8; 4] {
+    [68u8, 65u8, 84u8, 65u8]
+}
+
+priv fn lrr_CODE_OB() -> [u8; 4] {
+    [79u8, 66u8, 0u8, 0u8]
+}
+
+priv fn lrr_CODE_DNA1() -> [u8; 4] {
+    [68u8, 78u8, 65u8, 49u8]
+}
+
+priv fn lrr_code_eq(c: [u8; 4], b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    c[0] == b0 && c[1] == b1 && c[2] == b2 && c[3] == b3
+}
+
+priv fn lrr_is_data(c: [u8; 4]) -> bool {
+    lrr_code_eq(c, 68u8, 65u8, 84u8, 65u8)
+}
+
+priv fn lrr_is_ob(c: [u8; 4]) -> bool {
+    lrr_code_eq(c, 79u8, 66u8, 0u8, 0u8)
+}
+
+priv fn lrr_is_dna1(c: [u8; 4]) -> bool {
+    lrr_code_eq(c, 68u8, 78u8, 65u8, 49u8)
+}
+
+priv fn lrr_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn lrr_bytes_eq_vec(a: Vec<u8>, b: Vec<u8>) -> bool {
+    lrr_bytes_eq(a.view_of(), b.view_of())
+}
+
+priv fn lrr_ascii2(s: str) -> bool {
+    s.len() >= 2u64 && s.byte(0u64) < 128u8 && s.byte(1u64) < 128u8
+}
+
+priv fn lrr_make_source_key(full: str) -> lrr_source_key {
+    lrr_source_key {
+        code: full[0u64..2u64].clone(),
+        name: full[2u64..full.len()].clone(),
+    }
+}
+
+priv fn lrr_cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b {
+        return std.Ordering.Less
+    }
+    if a > b {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+priv fn lrr_cmp_hier(a: lrr_hier_key, b: lrr_hier_key) -> std.Ordering {
+    let c = lrr_cmp_u64(a.lib, b.lib)
+    if c != std.Ordering.Equal {
+        return c
+    }
+    lrr_cmp_u64(a.root, b.root)
+}
+
+priv fn lrr_cmp_child_link(a: lrr_child_link, b: lrr_child_link) -> std.Ordering {
+    let c = lrr_cmp_u64(a.child, b.child)
+    if c != std.Ordering.Equal {
+        return c
+    }
+    lrr_cmp_u64(a.ancestor, b.ancestor)
+}
+
+priv fn lrr_cmp_obj_link(a: lrr_obj_link, b: lrr_obj_link) -> std.Ordering {
+    let c = lrr_cmp_u64(a.object, b.object)
+    if c != std.Ordering.Equal {
+        return c
+    }
+    let c2 = lrr_cmp_u64(a.parent, b.parent)
+    if c2 != std.Ordering.Equal {
+        return c2
+    }
+    lrr_cmp_u64(a.fallback, b.fallback)
+}
+
+priv fn lrr_cmp_collection_add(a: lrr_collection_add, b: lrr_collection_add) -> std.Ordering {
+    let c = lrr_cmp_u64(a.collection, b.collection)
+    if c != std.Ordering.Equal {
+        return c
+    }
+    lrr_cmp_u64(a.object, b.object)
+}
+
+priv fn lrr_sort_dedup_u64(move v: Vec<u64>) -> Vec<u64> {
+    v.sort()
+    let out = Vec.with_capacity<u64>(v.len())
+    let i: u64 = 0u64
+    while i < v.len() {
+        if i == 0u64 || v[i] != v[i - 1u64] {
+            out.push(v[i])
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn lrr_sort_dedup_child_links(move v: Vec<lrr_child_link>) -> Vec<lrr_child_link> {
+    v.sort_by { a, b => lrr_cmp_child_link(a, b) }
+    let out = Vec.with_capacity<lrr_child_link>(v.len())
+    let i: u64 = 0u64
+    while i < v.len() {
+        let item = v[i]
+        if i == 0u64 {
+            out.push(item)
+        } else {
+            let prev = v[i - 1u64]
+            if prev.child != item.child || prev.ancestor != item.ancestor {
+                out.push(item)
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn lrr_sort_dedup_obj_links(move v: Vec<lrr_obj_link>) -> Vec<lrr_obj_link> {
+    v.sort_by { a, b => lrr_cmp_obj_link(a, b) }
+    let out = Vec.with_capacity<lrr_obj_link>(v.len())
+    let i: u64 = 0u64
+    while i < v.len() {
+        let item = v[i]
+        if i == 0u64 {
+            out.push(item)
+        } else {
+            let prev = v[i - 1u64]
+            if prev.object != item.object || prev.parent != item.parent || prev.fallback != item.fallback {
+                out.push(item)
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn lrr_read_ptr_at(bytes: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_le(bytes, at)
+}
+
+priv fn lrr_write_ptr_vec(mut dst: Vec<u8>, at: u64, value: u64, width: u64) -> Result<(), BlendError> {
+    if width > 8u64 {
+        return .Err(err_invalid("bad pointer field"))
+    }
+    if at > dst.len() || width > dst.len() - at {
+        return .Err(err_invalid("field outside block"))
+    }
+    let i: u64 = 0u64
+    while i < width {
+        dst[at + i] = ((value >> (i * 8u64)) & 255u64).to_u8()
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn lrr_field_range_slice(dna: Dna, sdna_start: u64, payload_len: u64, path: str) -> Option<lrr_range> {
+    let segs = path.split(".")
+    if segs.len() == 0u64 {
+        return .None
+    }
+    let sdna = sdna_start
+    let cur_start: u64 = 0u64
+    let cur_len: u64 = payload_len
+    let si: u64 = 0u64
+    while si < segs.len() {
+        let field = match Dna.field(dna, sdna, segs[si]) {
+            .Some(f) => f,
+            .None => return .None,
+        }
+        if field.offset > cur_len {
+            return .None
+        }
+        if field.size > cur_len - field.offset {
+            return .None
+        }
+        let abs = match bl_checked_add(cur_start, field.offset) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if si + 1u64 < segs.len() {
+            if field.pointer {
+                return .None
+            }
+            sdna = match Dna.find(dna, Dna.type_name(dna, field.ty)) {
+                .Some(sub) => sub,
+                .None => return .None,
+            }
+            cur_start = abs
+            cur_len = field.size
+        } else {
+            let end = match bl_checked_add(abs, field.size) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            return .Some(lrr_range { start: abs, end: end })
+        }
+        si += 1u64
+    }
+    .None
+}
+
+priv fn lrr_field_bytes(dna: Dna, sdna: u64, payload: [u8], path: str) -> Option<Vec<u8>> {
+    let .Some(rng) = lrr_field_range_slice(dna, sdna, payload.len(), path) else {
+        return .None
+    }
+    let out = Vec.with_capacity<u8>(rng.end - rng.start)
+    out.push_bytes(payload[rng.start..rng.end])
+    return .Some(out)
+}
+
+priv fn lrr_field_mut_range(dna: Dna, sdna_start: u64, payload_len: u64, path: str) -> Result<lrr_range, BlendError> {
+    let segs = path.split(".")
+    let sdna = sdna_start
+    let cur_start: u64 = 0u64
+    let cur_len: u64 = payload_len
+    let si: u64 = 0u64
+    while si < segs.len() {
+        let field = match Dna.field(dna, sdna, segs[si]) {
+            .Some(f) => f,
+            .None => return .Err(err_invalid("missing SDNA field")),
+        }
+        if field.offset > cur_len {
+            return .Err(err_invalid("field outside block"))
+        }
+        if field.size > cur_len - field.offset {
+            return .Err(err_invalid("field outside block"))
+        }
+        let abs = match bl_checked_add(cur_start, field.offset) {
+            .Some(v) => v,
+            .None => return .Err(err_invalid("field outside block")),
+        }
+        if si + 1u64 < segs.len() {
+            if field.pointer {
+                return .Err(err_invalid("expected inline record"))
+            }
+            sdna = match Dna.find(dna, Dna.type_name(dna, field.ty)) {
+                .Some(sub) => sub,
+                .None => return .Err(err_invalid("missing inline type")),
+            }
+            cur_start = abs
+            cur_len = field.size
+        } else {
+            let end = match bl_checked_add(abs, field.size) {
+                .Some(v) => v,
+                .None => return .Err(err_invalid("field outside block")),
+            }
+            return .Ok(lrr_range { start: abs, end: end })
+        }
+        si += 1u64
+    }
+    .Err(err_invalid("missing SDNA field"))
+}
+
+priv fn lrr_write_int_field(dna: Dna, sdna: u64, mut payload: Vec<u8>, path: str, value: u64) -> Result<(), BlendError> {
+    let rng = lrr_field_mut_range(dna, sdna, payload.len(), path)?
+    let width = rng.end - rng.start
+    if !(width == 1u64 || width == 2u64 || width == 4u64 || width == 8u64) {
+        return .Err(err_invalid("bad integer field"))
+    }
+    let i: u64 = 0u64
+    while i < width {
+        payload[rng.start + i] = ((value >> (i * 8u64)) & 255u64).to_u8()
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn lrr_write_ptr_field(dna: Dna, sdna: u64, mut payload: Vec<u8>, path: str, value: u64, h: Header) -> Result<(), BlendError> {
+    let rng = lrr_field_mut_range(dna, sdna, payload.len(), path)?
+    let width = rng.end - rng.start
+    if width != h.pointer_size {
+        return .Err(lrr_err_invalid_ptr())
+    }
+    let i: u64 = 0u64
+    while i < width {
+        payload[rng.start + i] = ((value >> (i * 8u64)) & 255u64).to_u8()
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn lrr_err_invalid_ptr() -> BlendError {
+    err_invalid("bad pointer field")
+}
+
+priv fn lrr_write_text_field(dna: Dna, sdna: u64, mut payload: Vec<u8>, path: str, text: str) -> Result<(), BlendError> {
+    let rng = lrr_field_mut_range(dna, sdna, payload.len(), path)?
+    let flen = rng.end - rng.start
+    let has_nul = false
+    let i: u64 = 0u64
+    while i < text.len() {
+        if text.byte(i) == 0u8 {
+            has_nul = true
+        }
+        i += 1u64
+    }
+    if text.len() >= flen || has_nul {
+        return .Err(err_invalid("invalid or oversized ID name/path"))
+    }
+    let k: u64 = 0u64
+    while k < flen {
+        payload[rng.start + k] = 0u8
+        k += 1u64
+    }
+    let j: u64 = 0u64
+    while j < text.len() {
+        payload[rng.start + j] = text.byte(j)
+        j += 1u64
+    }
+    .Ok(())
+}
+
+pub fn lrr_payload_ptr_field(dna: Dna, sdna: u64, payload: [u8], path: str, h: Header) -> Option<u64> {
+    let .Some(bytes) = lrr_field_bytes(dna, sdna, payload, path) else {
+        return .None
+    }
+    if bytes.len() != h.pointer_size {
+        return .None
+    }
+    .Some(lrr_read_ptr_at(bytes.view_of(), 0u64))
+}
+
+priv fn lrr_make_override_payload(dna: Dna, h: Header, reference: u64, root: u64) -> Result<Vec<u8>, BlendError> {
+    let sdna = match Dna.find(dna, "IDOverrideLibrary") {
+        .Some(v) => v,
+        .None => return .Err(err_invalid("missing IDOverrideLibrary")),
+    }
+    let size = match Dna.structure(dna, sdna) {
+        .Some(st) => st.size,
+        .None => return .Err(err_invalid("missing IDOverrideLibrary")),
+    }
+    let bytes = Vec.filled<u8>(size, 0u8)
+    lrr_write_ptr_field(dna, sdna, mut bytes, "reference", reference, h)?
+    lrr_write_ptr_field(dna, sdna, mut bytes, "hierarchy_root", root, h)?
+    .Ok(bytes)
+}
+
+priv fn lrr_id_value(file: Blend, b: Block) -> Option<Value> from { file } {
+    let .Some(value) = Value.from_raw(file, b, 0u64) else {
+        return .None
+    }
+    if Value.ty_eq(value, "ID") {
+        return .Some(value)
+    }
+    let .Some(sdna) = file.dna.find(value.ty) else {
+        return .None
+    }
+    let .Some(f) = file.dna.field(sdna, "id") else {
+        return .None
+    }
+    if f.pointer {
+        return .None
+    }
+    let tname = file.dna.type_name(f.ty)
+    if tname != "ID" {
+        return .None
+    }
+    let payload = Blend.payload_raw(file, b)
+    let .Some(end) = bl_checked_add(f.offset, f.size) else {
+        return .None
+    }
+    if end > payload.len() {
+        return .None
+    }
+    let data = payload[f.offset..end]
+    return .Some(Value {
+        file: file,
+        old: b.old,
+        start: b.start,
+        offset: f.offset,
+        data: data,
+        ty: "ID",
+        count: f.count,
+        pointer: false,
+    })
+}
+
+priv fn lrr_alloc_next(mut a: lrr_alloc) -> Result<u64, BlendError> {
+    while a.used.contains(a.next_addr) {
+        a.next_addr = match bl_checked_add(a.next_addr, 8u64) {
+            .Some(v) => v,
+            .None => return .Err(err_invalid("address space exhausted")),
+        }
+    }
+    let addr = a.next_addr
+    let _ = a.used.insert(addr)
+    .Ok(addr)
+}
+
+priv fn lrr_emit_block(mut out: Vec<u8>, code: [u8; 4], old: u64, sdna: u64, count: u64, payload: [u8], h: Header) -> Result<(), BlendError> {
+    let block = Block {
+        code: code,
+        old: old,
+        sdna: sdna,
+        count: count,
+        len: payload.len(),
+        start: 0u64,
+    }
+    Block.encode_into(block, h, mut out)?
+    out.push_bytes(payload)
+    .Ok(())
+}
+
+priv fn lrr_bare_ident(name: str) -> str {
+    let n = name.len()
+    let start: u64 = 0u64
+    let pos = start
+    while pos < n && name.byte(pos) == 42u8 {
+        pos += 1u64
+    }
+    let end: u64 = n
+    let i: u64 = pos
+    while i < n {
+        if name.byte(i) == 91u8 {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    name[pos..end].clone()
+}
+
+priv fn lrr_pointers_rec(dna: Dna, sdna: u64, base: u64, mut out: Vec<lrr_ptr>, mut active: Set<u64>) -> Result<(), BlendError> {
+    if !active.insert(sdna) {
+        return .Err(err_invalid("SDNA nesting cycle"))
+    }
+    let st = match Dna.structure(dna, sdna) {
+        .Some(s) => s,
+        .None => return .Err(err_invalid("bad SDNA index")),
+    }
+    let fi: u64 = 0u64
+    while fi < st.fields.len() {
+        let field = st.fields[fi]
+        let ty = Dna.type_name(dna, field.ty)
+        let member = Dna.field_name(dna, field)
+        if field.pointer {
+            let clear = st.name == "ID" && lrr_clear_pointer_name(lrr_bare_ident(member))
+            let array = member.starts_with("**")
+            let global = ty == "ID"
+            if !global {
+                if Dna.find(dna, ty) is .Some(i) {
+                    if Dna.field(dna, i, "id") is .Some(f) {
+                        if !f.pointer && Dna.type_name(dna, f.ty) == "ID" {
+                            global = true
+                        }
+                    }
+                }
+            }
+            let k: u64 = 0u64
+            while k < field.count {
+                out.push(lrr_ptr {
+                    offset: base + field.offset + k * dna.pointer_size,
+                    array: array,
+                    global: global,
+                    clear: clear,
+                })
+                k += 1u64
+            }
+        } else if Dna.find(dna, ty) is .Some(sub) {
+            let width = Dna.type_size(dna, field.ty)
+            if width != 0u64 {
+                let k2: u64 = 0u64
+                while k2 < field.count {
+                    let off = match bl_checked_add(field.offset, k2 * width) {
+                        .Some(v) => v,
+                        .None => return .Err(err_invalid("bad SDNA index")),
+                    }
+                    let nb = match bl_checked_add(base, off) {
+                        .Some(v) => v,
+                        .None => return .Err(err_invalid("bad SDNA index")),
+                    }
+                    lrr_pointers_rec(dna, sub, nb, mut out, mut active)?
+                    k2 += 1u64
+                }
+            }
+        }
+        fi += 1u64
+    }
+    let _ = active.remove(sdna)
+    .Ok(())
+}
+
+priv fn lrr_clear_pointer_name(name: str) -> bool {
+    name == "lib" || name == "next" || name == "prev" || name == "newid" || name == "orig_id" || name == "override_library"
+}
+
+priv fn lrr_layout_for(mut layouts: Map<u64, Vec<lrr_ptr>>, dna: Dna, sdna: u64) -> Vec<lrr_ptr> {
+    if layouts.contains(sdna) {
+        let .Some(v) = layouts.lookup(sdna) else {
+            return Vec.new<lrr_ptr>()
+        }
+        return v
+    }
+    let out = Vec.new<lrr_ptr>()
+    let active = Set.new<u64>()
+    let res = lrr_pointers_rec(dna, sdna, 0u64, mut out, mut active)
+    match res {
+        .Ok(_) => {
+            layouts.insert(sdna, move out)
+        },
+        .Err(_) => {
+            layouts.insert(sdna, Vec.new<lrr_ptr>())
+        },
+    }
+    let .Some(got) = layouts.lookup(sdna) else {
+        return Vec.new<lrr_ptr>()
+    }
+    got
+}
+
+priv fn lrr_plan_new(file: Blend) -> Result<lrr_plan, BlendError> {
+    let blocks = Blend.blocks_vec(file)
+    let ids = Map.new<u64, u64>()
+    let data = Map.new<lrr_owner_data, u64>()
+    let owner = 0u64
+    let i: u64 = 0u64
+    while i < blocks.len() {
+        let b = blocks[i]
+        if lrr_is_data(b.code) {
+            if b.old != 0u64 {
+                data.insert(lrr_owner_data { owner: owner, old: b.old }, i)
+            }
+        } else {
+            owner = i
+            if b.old != 0u64 && lrr_id_value(file, b) is .Some(_) {
+                ids.insert(b.old, i)
+            }
+        }
+        i += 1u64
+    }
+    .Ok(lrr_plan {
+        ids: ids,
+        data: data,
+        owners_map: Map.new<u64, u64>(),
+        owners_order: Vec.new<u64>(),
+        roots: Set.new<u64>(),
+        reloc: Map.new<u64, Vec<lrr_reloc>>(),
+        layouts: Map.new<u64, Vec<lrr_ptr>>(),
+    })
+}
+
+priv fn lrr_plan_resolve(plan: lrr_plan, owner: u64, addr: u64, global: bool) -> Option<u64> {
+    let local = plan.data.lookup(lrr_owner_data { owner: owner, old: addr })
+    let global_id = plan.ids.lookup(addr)
+    if global {
+        match global_id {
+            .Some(v) => return .Some(v),
+            .None => return local,
+        }
+    }
+    match local {
+        .Some(v) => .Some(v),
+        .None => global_id,
+    }
+}
+
+priv fn lrr_push_reloc(mut reloc: Map<u64, Vec<lrr_reloc>>, idx: u64, item: lrr_reloc) {
+    let .Some(v) = reloc.remove(idx) else {
+        let nv = Vec.new<lrr_reloc>()
+        nv.push(item)
+        reloc.insert(idx, move nv)
+        return
+    }
+    v.push(item)
+    reloc.insert(idx, move v)
+}
+
+priv fn lrr_plan_name(plan: lrr_plan, file: Blend, i: u64) -> Result<str, BlendError> {
+    let blocks = Blend.blocks_vec(file)
+    if i >= blocks.len() {
+        return .Err(err_invalid("missing source ID"))
+    }
+    let b = blocks[i]
+    let .Some(id) = lrr_id_value(file, b) else {
+        return .Err(err_invalid("missing source ID"))
+    }
+    let name = Value.string(id, "name")
+    let bad = name.len() <= 2u64 || !lrr_ascii2(name)
+    if !bad {
+        if Value.ptr(id, "lib") == 0u64 {
+            if name.byte(0u64) != b.code[0u8] || name.byte(1u64) != b.code[1u8] {
+                bad = true
+            }
+        }
+    }
+    if !bad && name.starts_with("LI") {
+        bad = true
+    }
+    if bad {
+        return .Err(err_invalid("invalid or unresolved library ID"))
+    }
+    .Ok(name)
+}
+
+priv fn lrr_plan_is_override_owner(file: Blend, owner: u64) -> bool {
+    let blocks = Blend.blocks_vec(file)
+    if owner >= blocks.len() {
+        return false
+    }
+    let block = blocks[owner]
+    let c0 = block.code[0]
+    let c1 = block.code[1]
+    if (c0 == 79u8 && c1 == 66u8) || (c0 == 71u8 && c1 == 82u8) || (c0 == 75u8 && c1 == 69u8) || (c0 == 65u8 && c1 == 67u8) || (c0 == 67u8 && c1 == 65u8) || (c0 == 76u8 && c1 == 65u8) {
+        return true
+    }
+    if c0 == 77u8 && c1 == 69u8 {
+        if Value.from_raw(file, block, 0u64) is .Some(value) {
+            return Value.ptr(value, "key") != 0u64
+        }
+    }
+    false
+}
+
+priv fn lrr_group_range(blocks: [Block], owner: u64) -> lrr_range {
+    let n = blocks.len()
+    let count: u64 = 0u64
+    let i = owner + 1u64
+    while i < n && lrr_is_data(blocks[i].code) {
+        count += 1u64
+        i += 1u64
+    }
+    lrr_range { start: owner, end: owner + 1u64 + count }
+}
+
+pub fn lrr_block_owner_index(file: Blend, idx_in: u64) -> u64 {
+    let blocks = Blend.blocks_vec(file)
+    let idx = idx_in
+    while idx > 0u64 && lrr_is_data(blocks[idx].code) {
+        idx -= 1u64
+    }
+    idx
+}
+
+priv fn lrr_block_group(file: Blend, owner: u64) -> lrr_range {
+    let blocks = Blend.blocks_vec(file)
+    lrr_group_range(blocks, owner)
+}
+
+priv fn lrr_plan_collect(mut plan: lrr_plan, file: Blend, roots: [u64]) -> Result<(), BlendError> {
+    let blocks = Blend.blocks_vec(file)
+    let h = file.header
+    let root_set = Set.new<u64>()
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        let _ = root_set.insert(roots[ri])
+        ri += 1u64
+    }
+    plan.roots = root_set.clone()
+    let queue = Vec.new<lrr_qitem>()
+    let j: u64 = 0u64
+    while j < roots.len() {
+        let r = roots[j]
+        let top = r
+        let seen = Set.new<u64>()
+        while seen.insert(top) {
+            let b = blocks[top]
+            if !lrr_is_ob(b.code) {
+                break
+            }
+            let parent_addr_opt: Option<u64> = match Value.from_raw(file, b, 0u64) {
+                .Some(v) => .Some(Value.ptr(v, "parent")),
+                .None => .None,
+            }
+            let parent_addr: u64 = 0u64
+            if parent_addr_opt is .Some(pa) {
+                parent_addr = pa
+            }
+            if parent_addr == 0u64 {
+                break
+            }
+            let parent_idx_opt = plan.ids.lookup(parent_addr)
+            let .Some(parent_idx) = parent_idx_opt else {
+                break
+            }
+            if !root_set.contains(parent_idx) {
+                break
+            }
+            top = parent_idx
+        }
+        queue.push(lrr_qitem { owner: r, root: top })
+        j += 1u64
+    }
+    let arrays = Set.new<u64>()
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let item = queue[head]
+        head += 1u64
+        let owner = item.owner
+        let root = item.root
+        if plan.owners_map.contains(owner) {
+            continue
+        }
+        let _name = lrr_plan_name(plan, file, owner)?
+        plan.owners_map.insert(owner, root)
+        plan.owners_order.push(owner)
+        let skip_owner = false
+        if lrr_id_value(file, blocks[owner]) is .Some(ov) {
+            if Value.ptr(ov, "lib") != 0u64 {
+                skip_owner = true
+            }
+        }
+        if skip_owner {
+            continue
+        }
+        let group = lrr_group_range(blocks, owner)
+        let gi = group.start
+        while gi < group.end {
+            let block = blocks[gi]
+            if block.sdna != 0u64 {
+                if !plan.layouts.contains(block.sdna) {
+                    let layout = Vec.new<lrr_ptr>()
+                    let active = Set.new<u64>()
+                    match lrr_pointers_rec(file.dna, block.sdna, 0u64, mut layout, mut active) {
+                        .Ok(_) => {},
+                        .Err(e) => return .Err(e),
+                    }
+                    plan.layouts.insert(block.sdna, move layout)
+                }
+                let .Some(ptrs) = plan.layouts.lookup(block.sdna) else {
+                    gi += 1u64
+                    continue
+                }
+                let width = block.len / block.count
+                let payload = Blend.payload_raw(file, block)
+                let pi: u64 = 0u64
+                while pi < ptrs.len() {
+                    let p = ptrs[pi]
+                    let n: u64 = 0u64
+                    while n < block.count {
+                        let at = match bl_checked_add(n * width, p.offset) {
+                            .Some(v) => v,
+                            .None => return .Err(err_invalid("pointer outside block")),
+                        }
+                        let end = match bl_checked_add(at, h.pointer_size) {
+                            .Some(v) => v,
+                            .None => return .Err(err_invalid("pointer outside block")),
+                        }
+                        if end > payload.len() {
+                            return .Err(err_invalid("pointer outside block"))
+                        }
+                        let addr = lrr_read_ptr_at(payload, at)
+                        if addr != 0u64 {
+                            let dest: Option<u64> = .None
+                            if !p.clear {
+                                dest = lrr_plan_resolve(plan, owner, addr, p.global && !p.array)
+                            }
+                            lrr_push_reloc(mut plan.reloc, gi, lrr_reloc { offset: at, dest: dest })
+                            if dest is .Some(dest_idx) {
+                                let target = blocks[dest_idx]
+                                if !lrr_is_data(target.code) {
+                                    queue.push(lrr_qitem { owner: dest_idx, root: root })
+                                } else if p.array && target.sdna == 0u64 && arrays.insert(dest_idx) {
+                                    if !(target.len % h.pointer_size == 0u64) {
+                                        return .Err(err_invalid("truncated pointer array"))
+                                    }
+                                    let tpay = Blend.payload_raw(file, target)
+                                    let words = target.len / h.pointer_size
+                                    let k: u64 = 0u64
+                                    while k < words {
+                                        let word_at = k * h.pointer_size
+                                        let waddr = lrr_read_ptr_at(tpay, word_at)
+                                        if waddr != 0u64 {
+                                            let to_opt = lrr_plan_resolve(plan, owner, waddr, p.global)
+                                            let .Some(to) = to_opt else {
+                                                return .Err(err_invalid("dangling library pointer array"))
+                                            }
+                                            if !lrr_is_data(blocks[to].code) {
+                                                queue.push(lrr_qitem { owner: to, root: root })
+                                            }
+                                            lrr_push_reloc(mut plan.reloc, dest_idx, lrr_reloc { offset: word_at, dest: .Some(to) })
+                                        }
+                                        k += 1u64
+                                    }
+                                }
+                            }
+                        }
+                        n += 1u64
+                    }
+                    pi += 1u64
+                }
+            }
+            gi += 1u64
+        }
+    }
+    plan.owners_order.sort()
+    .Ok(())
+}
+
+priv fn lrr_compatible_type(src: Dna, dst: Dna, sdna: u64, mut checked: Set<u64>) -> Result<u64, BlendError> {
+    let st = match Dna.structure(src, sdna) {
+        .Some(s) => s,
+        .None => return .Err(err_invalid("bad source type")),
+    }
+    let target = match Dna.find(dst, st.name) {
+        .Some(t) => t,
+        .None => return .Err(err_invalid("missing destination type")),
+    }
+    if !checked.insert(sdna) {
+        return .Ok(target)
+    }
+    let other = match Dna.structure(dst, target) {
+        .Some(s) => s,
+        .None => return .Err(err_invalid("missing destination type")),
+    }
+    if st.size != other.size || st.fields.len() != other.fields.len() {
+        return .Err(err_invalid("incompatible SDNA"))
+    }
+    let fi: u64 = 0u64
+    while fi < st.fields.len() {
+        let a = st.fields[fi]
+        let b = other.fields[fi]
+        if a.offset != b.offset || a.size != b.size || a.count != b.count || a.pointer != b.pointer || Dna.field_name(src, a) != Dna.field_name(dst, b) || Dna.type_name(src, a.ty) != Dna.type_name(dst, b.ty) {
+            return .Err(err_invalid("incompatible SDNA field"))
+        }
+        if !a.pointer {
+            let sub_opt = Dna.find(src, Dna.type_name(src, a.ty))
+            if sub_opt is .Some(sub) {
+                let _ = lrr_compatible_type(src, dst, sub, mut checked)?
+            }
+        }
+        fi += 1u64
+    }
+    .Ok(target)
+}
+
+priv fn lrr_normalize_block_for_diff(dna: Dna, block: Block, payload: [u8], mut layouts: Map<u64, Vec<lrr_ptr>>) -> Vec<u8> {
+    let out = payload.to_vec()
+    if block.sdna == 0u64 || block.count == 0u64 {
+        return out
+    }
+    let ptrs = lrr_layout_for(mut layouts, dna, block.sdna)
+    let width = block.len / block.count
+    let ptr_size = dna.pointer_size
+    let id_start: u64 = 0u64
+    let id_len: u64 = 0u64
+    let has_id = false
+    if Dna.structure(dna, block.sdna) is .Some(st) {
+        if st.name == "ID" {
+            has_id = true
+            id_start = 0u64
+            id_len = st.size
+        } else if Dna.field(dna, block.sdna, "id") is .Some(f) {
+            if !f.pointer && Dna.type_name(dna, f.ty) == "ID" {
+                has_id = true
+                id_start = f.offset
+                id_len = f.size
+            }
+        }
+    }
+    let n: u64 = 0u64
+    while n < block.count {
+        let base = n * width
+        if has_id {
+            let s = match bl_checked_add(base, id_start) {
+                .Some(v) => v,
+                .None => 0u64,
+            }
+            let e = match bl_checked_add(s, id_len) {
+                .Some(v) => v,
+                .None => 0u64,
+            }
+            if s <= out.len() && e <= out.len() {
+                let k = s
+                while k < e {
+                    out[k] = 0u8
+                    k += 1u64
+                }
+            }
+        }
+        let pi: u64 = 0u64
+        while pi < ptrs.len() {
+            let s = match bl_checked_add(base, ptrs[pi].offset) {
+                .Some(v) => v,
+                .None => 0u64,
+            }
+            let e = match bl_checked_add(s, ptr_size) {
+                .Some(v) => v,
+                .None => 0u64,
+            }
+            if s <= out.len() && e <= out.len() {
+                let k2 = s
+                while k2 < e {
+                    out[k2] = 0u8
+                    k2 += 1u64
+                }
+            }
+            pi += 1u64
+        }
+        n += 1u64
+    }
+    out
+}
+
+priv fn lrr_collect_data_subgraph(file: Blend, owner: u64, root_addr: u64, mut layouts: Map<u64, Vec<lrr_ptr>>) -> Vec<u64> {
+    let order = Vec.new<u64>()
+    if root_addr == 0u64 {
+        return order
+    }
+    let blocks = Blend.blocks_vec(file)
+    let group = lrr_group_range(blocks, owner)
+    let by_addr = Map.new<u64, u64>()
+    let idx = group.start + 1u64
+    while idx < group.end {
+        let b = blocks[idx]
+        if b.old != 0u64 {
+            by_addr.insert(b.old, idx)
+        }
+        idx += 1u64
+    }
+    let .Some(start_idx) = by_addr.lookup(root_addr) else {
+        return order
+    }
+    let h = file.header
+    let dna = file.dna
+    let visited = Set.new<u64>()
+    let queue = Vec.new<u64>()
+    let _ = visited.insert(start_idx)
+    queue.push(start_idx)
+    let head = 0u64
+    while head < queue.len() {
+        let bi = queue[head]
+        head += 1u64
+        order.push(bi)
+        let b = blocks[bi]
+        if b.sdna == 0u64 || b.count == 0u64 {
+            continue
+        }
+        let ptrs = lrr_layout_for(mut layouts, dna, b.sdna)
+        let width = b.len / b.count
+        let payload = Blend.payload_raw(file, b)
+        let n: u64 = 0u64
+        while n < b.count {
+            let pi: u64 = 0u64
+            while pi < ptrs.len() {
+                let at_opt = bl_checked_add(n * width, ptrs[pi].offset)
+                if at_opt is .Some(at) {
+                    let end_opt = bl_checked_add(at, h.pointer_size)
+                    if end_opt is .Some(end) {
+                        if at <= payload.len() && end <= payload.len() {
+                            let addr = lrr_read_ptr_at(payload, at)
+                            if addr != 0u64 {
+                                if by_addr.lookup(addr) is .Some(next) {
+                                    if visited.insert(next) {
+                                        queue.push(next)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                pi += 1u64
+            }
+            n += 1u64
+        }
+    }
+    order
+}
+
+priv fn lrr_ob_inline_fields() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("loc")
+    out.push("dloc")
+    out.push("rot")
+    out.push("drot")
+    out.push("quat")
+    out.push("dquat")
+    out.push("rotAxis")
+    out.push("rotAngle")
+    out.push("drotAxis")
+    out.push("drotAngle")
+    out.push("rotmode")
+    out.push("scale")
+    out.push("size")
+    out.push("dscale")
+    out.push("obmat")
+    out.push("parentinv")
+    out.push("visibility_flag")
+    out.push("restrictflag")
+    out.push("partype")
+    out.push("parsubstr")
+    out.push("col")
+    out.push("empty_drawsize")
+    out.push("empty_drawtype")
+    out.push("pass_index")
+    out
+}
+
+priv fn lrr_nested_override_reference(source: Blend, plan: lrr_plan, src_owner: u64, nested_addr_by_owner: Map<u64, u64>) -> Option<lrr_nested_ref> {
+    let blocks = Blend.blocks_vec(source)
+    let .Some(block) = Value.from_raw(source, blocks[src_owner], 0u64) else {
+        return .None
+    }
+    let ov_addr = Value.ptr(block, "id.override_library")
+    if ov_addr == 0u64 {
+        return .None
+    }
+    let group = lrr_group_range(blocks, src_owner)
+    let data_idx: u64 = 0u64
+    let found = false
+    let gi = group.start + 1u64
+    while gi < group.end {
+        let b = blocks[gi]
+        if lrr_is_data(b.code) && b.old == ov_addr {
+            data_idx = gi
+            found = true
+            break
+        }
+        gi += 1u64
+    }
+    if !found {
+        return .None
+    }
+    let .Some(dv) = Value.from_raw(source, blocks[data_idx], 0u64) else {
+        return .None
+    }
+    let ref_old = Value.ptr(dv, "reference")
+    if ref_old == 0u64 {
+        return .None
+    }
+    let .Some(ref_idx) = plan.ids.lookup(ref_old) else {
+        return .None
+    }
+    let .Some(ref_id) = lrr_id_value(source, blocks[ref_idx]) else {
+        return .None
+    }
+    if Value.ptr(ref_id, "lib") == 0u64 {
+        return .None
+    }
+    let .Some(target_ref_old) = nested_addr_by_owner.lookup(ref_idx) else {
+        return .None
+    }
+    if target_ref_old == 0u64 {
+        return .None
+    }
+    .Some(lrr_nested_ref { src_ref_idx: ref_idx, target_ref_old: target_ref_old })
+}
+
+priv fn lrr_inherit_nested_override_fields(source: Blend, source_owner_idx: u64, source_ref_idx: u64, target: Blend, emitted_payloads: Map<u64, lrr_emitted_payload>, target_by_old: Map<u64, u64>, target_ref_old: u64, owner_sdna: u64, mut owner_payload: Vec<u8>) -> Result<(), BlendError> {
+    let source_blocks = Blend.blocks_vec(source)
+    let owner_block = source_blocks[source_owner_idx]
+    let ref_block = source_blocks[source_ref_idx]
+    let owner_source = Blend.payload_raw(source, owner_block)
+    let ref_source = Blend.payload_raw(source, ref_block)
+    let ref_sdna: u64 = 0u64
+    let ref_payload = Vec.new<u8>()
+    let has_ref = false
+    if emitted_payloads.lookup(target_ref_old) is .Some(ep) {
+        ref_sdna = ep.sdna
+        ref_payload = ep.payload
+        has_ref = true
+    } else if target_by_old.lookup(target_ref_old) is .Some(idx) {
+        let target_blocks = Blend.blocks_vec(target)
+        let tb = target_blocks[idx]
+        ref_sdna = tb.sdna
+        ref_payload = Blend.payload_raw(target, tb).to_vec()
+        has_ref = true
+    }
+    if !has_ref {
+        return .Ok(())
+    }
+    let fields = lrr_ob_inline_fields()
+    let fi: u64 = 0u64
+    while fi < fields.len() {
+        let field_path = fields[fi]
+        let o_opt = lrr_field_bytes(source.dna, owner_block.sdna, owner_source, field_path)
+        let r_opt = lrr_field_bytes(source.dna, ref_block.sdna, ref_source, field_path)
+        let same = false
+        if o_opt is .Some(ob) && r_opt is .Some(rb) {
+            if lrr_bytes_eq_vec(ob, rb) {
+                same = true
+            }
+        }
+        if same {
+            let new_opt = lrr_field_bytes(target.dna, ref_sdna, ref_payload, field_path)
+            if new_opt is .Some(nb) {
+                let rng_res = lrr_field_mut_range(target.dna, owner_sdna, owner_payload.len(), field_path)
+                if rng_res is .Ok(rng) {
+                    if rng.end - rng.start == nb.len() {
+                        let k: u64 = 0u64
+                        while k < nb.len() {
+                            owner_payload[rng.start + k] = nb[k]
+                            k += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        fi += 1u64
+    }
+    .Ok(())
+}
+
+priv fn lrr_override_payload_subgraph(file: Blend, owner: u64, mut layouts: Map<u64, Vec<lrr_ptr>>) -> Set<u64> {
+    let result = Set.new<u64>()
+    let blocks = Blend.blocks_vec(file)
+    if owner >= blocks.len() {
+        return result
+    }
+    let .Some(value) = Value.from_raw(file, blocks[owner], 0u64) else {
+        return result
+    }
+    let addr = Value.ptr(value, "id.override_library")
+    if addr == 0u64 {
+        return result
+    }
+    let order = lrr_collect_data_subgraph(file, owner, addr, mut layouts)
+    let i: u64 = 0u64
+    while i < order.len() {
+        let _ = result.insert(order[i])
+        i += 1u64
+    }
+    result
+}
+
+priv fn lrr_data_subgraphs_equal(file: Blend, owner_a: u64, root_a: u64, owner_b: u64, root_b: u64, mut layouts: Map<u64, Vec<lrr_ptr>>) -> bool {
+    if root_a == 0u64 && root_b == 0u64 {
+        return true
+    }
+    if root_a == 0u64 || root_b == 0u64 {
+        return false
+    }
+    let sub_a = lrr_collect_data_subgraph(file, owner_a, root_a, mut layouts)
+    let sub_b = lrr_collect_data_subgraph(file, owner_b, root_b, mut layouts)
+    if sub_a.len() != sub_b.len() {
+        return false
+    }
+    let dna = file.dna
+    let blocks = Blend.blocks_vec(file)
+    let i: u64 = 0u64
+    while i < sub_a.len() {
+        let ia = sub_a[i]
+        let ib = sub_b[i]
+        let ba = blocks[ia]
+        let bb = blocks[ib]
+        if ba.sdna != bb.sdna || ba.count != bb.count || ba.len != bb.len {
+            return false
+        }
+        let na = lrr_normalize_block_for_diff(dna, ba, Blend.payload_raw(file, ba), mut layouts)
+        let nb = lrr_normalize_block_for_diff(dna, bb, Blend.payload_raw(file, bb), mut layouts)
+        if !lrr_bytes_eq_vec(na, nb) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn lrr_clone_data_subgraph(file: Blend, old_owner: u64, root_addr: u64, mut alloc: lrr_alloc, id_remap: Map<u64, u64>, mut layouts: Map<u64, Vec<lrr_ptr>>) -> Result<Option<lrr_cloned_subgraph>, BlendError> {
+    let nodes = lrr_collect_data_subgraph(file, old_owner, root_addr, mut layouts)
+    if nodes.is_empty() {
+        return .Ok(.None)
+    }
+    let h = file.header
+    let dna = file.dna
+    let blocks = Blend.blocks_vec(file)
+    let addr_map = Map.with_capacity<u64, u64>(nodes.len())
+    let ni: u64 = 0u64
+    while ni < nodes.len() {
+        let idx = nodes[ni]
+        let old = blocks[idx].old
+        let fresh = lrr_alloc_next(mut alloc)?
+        addr_map.insert(old, fresh)
+        ni += 1u64
+    }
+    let emitted = Vec.with_capacity<lrr_cloned_block>(nodes.len())
+    let ei: u64 = 0u64
+    while ei < nodes.len() {
+        let idx = nodes[ei]
+        let b = blocks[idx]
+        let payload = Blend.payload_raw(file, b).to_vec()
+        if b.sdna != 0u64 && b.count != 0u64 {
+            let ptrs = lrr_layout_for(mut layouts, dna, b.sdna)
+            let width = b.len / b.count
+            let n: u64 = 0u64
+            while n < b.count {
+                let pi: u64 = 0u64
+                while pi < ptrs.len() {
+                    let at = match bl_checked_add(n * width, ptrs[pi].offset) {
+                        .Some(v) => v,
+                        .None => payload.len() + 1u64,
+                    }
+                    let end = match bl_checked_add(at, h.pointer_size) {
+                        .Some(v) => v,
+                        .None => payload.len() + 1u64,
+                    }
+                    if at <= payload.len() && end <= payload.len() {
+                        let addr = lrr_read_ptr_at(payload, at)
+                        if addr != 0u64 {
+                            let mapped: Option<u64> = addr_map.lookup(addr)
+                            if mapped is .None {
+                                mapped = id_remap.lookup(addr)
+                            }
+                            if mapped is .Some(new_addr) {
+                                lrr_write_ptr_vec(mut payload, at, new_addr, h.pointer_size)?
+                            }
+                        }
+                    }
+                    pi += 1u64
+                }
+                n += 1u64
+            }
+        }
+        let new_old: u64 = 0u64
+        if addr_map.lookup(b.old) is .Some(na) {
+            new_old = na
+        }
+        emitted.push(lrr_cloned_block { old: new_old, sdna: b.sdna, count: b.count, payload: payload })
+        ei += 1u64
+    }
+    let root_new: u64 = 0u64
+    if addr_map.lookup(root_addr) is .Some(rn) {
+        root_new = rn
+    }
+    .Ok(.Some(lrr_cloned_subgraph { root_addr: root_new, blocks: emitted }))
+}
+
+priv fn lrr_collect_pointer_array_blocks(file: Blend, owner: u64, mut layouts: Map<u64, Vec<lrr_ptr>>) -> Set<u64> {
+    let arrays = Set.new<u64>()
+    let blocks = Blend.blocks_vec(file)
+    let group = lrr_group_range(blocks, owner)
+    let by_addr = Map.new<u64, u64>()
+    let idx = group.start + 1u64
+    while idx < group.end {
+        let b = blocks[idx]
+        if b.old != 0u64 {
+            by_addr.insert(b.old, idx)
+        }
+        idx += 1u64
+    }
+    let h = file.header
+    let dna = file.dna
+    let bi = group.start
+    while bi < group.end {
+        let b = blocks[bi]
+        if b.sdna != 0u64 && b.count != 0u64 {
+            let ptrs = lrr_layout_for(mut layouts, dna, b.sdna)
+            let width = b.len / b.count
+            let payload = Blend.payload_raw(file, b)
+            let n: u64 = 0u64
+            while n < b.count {
+                let pi: u64 = 0u64
+                while pi < ptrs.len() {
+                    if ptrs[pi].array {
+                        let at = match bl_checked_add(n * width, ptrs[pi].offset) {
+                            .Some(v) => v,
+                            .None => payload.len() + 1u64,
+                        }
+                        let end = match bl_checked_add(at, h.pointer_size) {
+                            .Some(v) => v,
+                            .None => payload.len() + 1u64,
+                        }
+                        if at <= payload.len() && end <= payload.len() {
+                            let addr = lrr_read_ptr_at(payload, at)
+                            if addr != 0u64 {
+                                if by_addr.lookup(addr) is .Some(target_idx) {
+                                    if blocks[target_idx].sdna == 0u64 {
+                                        let _ = arrays.insert(target_idx)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    pi += 1u64
+                }
+                n += 1u64
+            }
+        }
+        bi += 1u64
+    }
+    arrays
+}
+
+priv fn lrr_canonical_id_address(file: Blend, addr: u64) -> Option<u64> {
+    if addr == 0u64 {
+        return .None
+    }
+    let .Some(value) = Blend.get(file, addr) else {
+        return .None
+    }
+    let id: Value = value
+    if !Value.ty_eq(value, "ID") {
+        let .Some(f) = Value.field(value, "id") else {
+            return .None
+        }
+        if !Value.ty_eq(f, "ID") {
+            return .None
+        }
+        id = f
+    }
+    let reference: u64 = 0u64
+    if Value.follow(id, "override_library") is .Some(over) {
+        reference = Value.ptr(over, "reference")
+    }
+    if reference != 0u64 {
+        .Some(reference)
+    } else {
+        .Some(addr)
+    }
+}
+
+priv fn lrr_pointer_arrays_match(file: Blend, ov_idx: u64, ref_idx: u64) -> bool {
+    let h = file.header
+    let blocks = Blend.blocks_vec(file)
+    let ov_payload = Blend.payload_raw(file, blocks[ov_idx])
+    let ref_payload = Blend.payload_raw(file, blocks[ref_idx])
+    if ov_payload.len() != ref_payload.len() || !(ov_payload.len() % h.pointer_size == 0u64) {
+        return false
+    }
+    let words = ov_payload.len() / h.pointer_size
+    let k: u64 = 0u64
+    while k < words {
+        let off = k * h.pointer_size
+        let va = lrr_read_ptr_at(ov_payload, off)
+        let vb = lrr_read_ptr_at(ref_payload, off)
+        if va != vb {
+            if (va == 0u64) != (vb == 0u64) {
+                return false
+            }
+            let ca = lrr_canonical_id_address(file, va)
+            let cb = lrr_canonical_id_address(file, vb)
+            let ok = false
+            if ca is .Some(ca_v) && cb is .Some(cb_v) {
+                if ca_v == cb_v {
+                    ok = true
+                }
+            } else if ca is .None && cb is .None {
+                ok = true
+            }
+            if !ok {
+                return false
+            }
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn lrr_is_override_locally_modified(file: Blend, ov_owner: u64, ref_owner: u64, mut layouts: Map<u64, Vec<lrr_ptr>>) -> bool {
+    let blocks = Blend.blocks_vec(file)
+    let ov_block = blocks[ov_owner]
+    let ref_block = blocks[ref_owner]
+    let .Some(ov_val) = Value.from_raw(file, ov_block, 0u64) else {
+        return true
+    }
+    if Value.follow(ov_val, "id.override_library") is .Some(over) {
+        if Value.ptr(over, "properties.first") != 0u64 {
+            return true
+        }
+    }
+    if ov_block.sdna != ref_block.sdna || ov_block.count != ref_block.count || ov_block.len != ref_block.len {
+        return true
+    }
+    let dna = file.dna
+    let na = lrr_normalize_block_for_diff(dna, ov_block, Blend.payload_raw(file, ov_block), mut layouts)
+    let nb = lrr_normalize_block_for_diff(dna, ref_block, Blend.payload_raw(file, ref_block), mut layouts)
+    if !lrr_bytes_eq_vec(na, nb) {
+        return true
+    }
+    let ov_ptr = Value.ptr(ov_val, "id.override_library")
+    let skipped = lrr_collect_data_subgraph(file, ov_owner, ov_ptr, mut layouts)
+    let skip = Set.new<u64>()
+    let ski: u64 = 0u64
+    while ski < skipped.len() {
+        let _ = skip.insert(skipped[ski])
+        ski += 1u64
+    }
+    let ov_ptr_arrays = lrr_collect_pointer_array_blocks(file, ov_owner, mut layouts)
+    let ref_ptr_arrays = lrr_collect_pointer_array_blocks(file, ref_owner, mut layouts)
+    let ov_group = lrr_group_range(blocks, ov_owner)
+    let ref_group = lrr_group_range(blocks, ref_owner)
+    let ov_data = Vec.new<u64>()
+    let idxa = ov_group.start + 1u64
+    while idxa < ov_group.end {
+        if !skip.contains(idxa) {
+            ov_data.push(idxa)
+        }
+        idxa += 1u64
+    }
+    let ref_data = Vec.new<u64>()
+    let idxb = ref_group.start + 1u64
+    while idxb < ref_group.end {
+        ref_data.push(idxb)
+        idxb += 1u64
+    }
+    if ov_data.len() != ref_data.len() {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < ov_data.len() {
+        let ia = ov_data[i]
+        let ib = ref_data[i]
+        let ba = blocks[ia]
+        let bb = blocks[ib]
+        if ba.sdna != bb.sdna || ba.count != bb.count || ba.len != bb.len {
+            return true
+        }
+        if ov_ptr_arrays.contains(ia) && ref_ptr_arrays.contains(ib) {
+            if !lrr_pointer_arrays_match(file, ia, ib) {
+                return true
+            }
+            i += 1u64
+            continue
+        }
+        let na2 = lrr_normalize_block_for_diff(dna, ba, Blend.payload_raw(file, ba), mut layouts)
+        let nb2 = lrr_normalize_block_for_diff(dna, bb, Blend.payload_raw(file, bb), mut layouts)
+        if !lrr_bytes_eq_vec(na2, nb2) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn lrr_push_u64_vec_map(mut map: Map<u64, Vec<u64>>, key: u64, val: u64) {
+    let .Some(v) = map.remove(key) else {
+        let nv = Vec.new<u64>()
+        nv.push(val)
+        map.insert(key, move nv)
+        return
+    }
+    v.push(val)
+    map.insert(key, move v)
+}
+
+priv fn lrr_push_linked_entry(mut map: Map<u64, Vec<lrr_linked_entry>>, key: u64, entry: lrr_linked_entry) {
+    let .Some(v) = map.remove(key) else {
+        let nv = Vec.new<lrr_linked_entry>()
+        nv.push(entry.clone())
+        map.insert(key, move nv)
+        return
+    }
+    v.push(entry.clone())
+    map.insert(key, move v)
+}
+
+priv fn lrr_push_override_entry(mut map: Map<lrr_hier_key, Vec<lrr_override_entry>>, key: lrr_hier_key, entry: lrr_override_entry) {
+    let .Some(v) = map.remove(key) else {
+        let nv = Vec.new<lrr_override_entry>()
+        nv.push(entry.clone())
+        map.insert(key, move nv)
+        return
+    }
+    v.push(entry.clone())
+    map.insert(key, move v)
+}
+
+priv fn lrr_push_hier_vec(mut map: Map<lrr_linked_key, Vec<lrr_hier_key>>, key: lrr_linked_key, val: lrr_hier_key) {
+    let .Some(v) = map.remove(key.clone()) else {
+        let nv = Vec.new<lrr_hier_key>()
+        nv.push(val)
+        map.insert(key.clone(), move nv)
+        return
+    }
+    v.push(val)
+    map.insert(key.clone(), move v)
+}
+
+priv fn lrr_push_key_u64_map(mut map: Map<lrr_source_key, Vec<u64>>, key: lrr_source_key, val: u64) {
+    let .Some(v) = map.remove(key.clone()) else {
+        let nv = Vec.new<u64>()
+        nv.push(val)
+        map.insert(key.clone(), move nv)
+        return
+    }
+    v.push(val)
+    map.insert(key.clone(), move v)
+}
+
+priv fn lrr_add_owner_data(mut map: Map<u64, Set<u64>>, owner: u64, old: u64) {
+    let .Some(s) = map.remove(owner) else {
+        let ns = Set.new<u64>()
+        let _ = ns.insert(old)
+        map.insert(owner, move ns)
+        return
+    }
+    let _ = s.insert(old)
+    map.insert(owner, move s)
+}
+
+priv fn lrr_sort_dedup_map_children(mut map: Map<lrr_hier_key, Vec<u64>>) {
+    let keys = map.keys_view().to_vec()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        let .Some(v) = map.remove(k) else {
+            i += 1u64
+            continue
+        }
+        let sorted = lrr_sort_dedup_u64(move v)
+        map.insert(k, move sorted)
+        i += 1u64
+    }
+}
+
+
+priv fn lrr_push_hier_u64_map(mut map: Map<lrr_hier_key, Vec<u64>>, key: lrr_hier_key, val: u64) {
+    let .Some(v) = map.remove(key) else {
+        let nv = Vec.new<u64>()
+        nv.push(val)
+        map.insert(key, move nv)
+        return
+    }
+    v.push(val)
+    map.insert(key, move v)
+}
+
+priv fn lrr_err_invalid_lib_dep() -> BlendError {
+    err_invalid("missing library dependency")
+}
+
+priv fn lrr_err_invalid_local_dep() -> BlendError {
+    err_invalid("missing local override dependency")
+}
+
+priv fn lrr_parent_mapped_fallback(source: Blend, plan: lrr_plan, blocks: [Block], src_child: u64, map: Map<u64, u64>, fallback: u64) -> u64 {
+    let .Some(v) = Value.from_raw(source, blocks[src_child], 0u64) else {
+        return fallback
+    }
+    let addr = Value.ptr(v, "parent")
+    let .Some(pidx) = plan.ids.lookup(addr) else {
+        return fallback
+    }
+    map.lookup(pidx) ?? fallback
+}
+
+pub fn linker_reload_libraries(target: Blend, doc_path: str) -> Result<Option<Vec<u8>>, BlendError> needs { std.sys.Fs } {
+    let doc_canon: Option<str> = .None
+    let canon_res: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(doc_path.clone())
+    match canon_res {
+        .Ok(c) => {
+            doc_canon = .Some(c)
+        },
+        .Err(_) => {},
+    }
+    linker_reload_libraries_with(target, .Some(doc_path.clone()), { resolved =>
+        let skip = false
+        if doc_canon is .Some(dc) {
+            let rc_res: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(resolved.clone())
+            if rc_res is .Ok(rc) {
+                if rc == dc {
+                    skip = true
+                }
+            }
+        }
+        if skip {
+            .Ok(.None)
+        } else {
+            let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(resolved.clone())
+            match read_res {
+                .Ok(bytes) => .Ok(.Some(bytes)),
+                .Err(e) => {
+                    if e.kind is .NotFound {
+                        .Ok(.None)
+                    } else {
+                        .Err(err_io(std.sys.IoKind.message(e.kind)))
+                    }
+                },
+            }
+        }
+    })
+}
+
+pub fn linker_reload_libraries_with(target: Blend, doc_path: Option<str>, read: (str) -> Result<Option<Vec<u8>>, BlendError>) -> Result<Option<Vec<u8>>, BlendError> {
+    let libs = Blend.libraries(target)
+    if libs.is_empty() {
+        return .Ok(.None)
+    }
+    let doc_str: Option<str> = doc_path.clone()
+    let loaded_libs = Vec.new<lrr_loaded>()
+    let li = 0u64
+    while li < libs.len() {
+        let lib_old = libs[li].old
+        let raw_path = libs[li].path.clone()
+        let resolved = resolve_library_path(doc_str, raw_path)
+        if !resolved.is_empty() {
+            let rr = read(resolved.clone())
+            match rr {
+                .Ok(opt) => {
+                    match opt {
+                        .Some(bytes) => {
+                            loaded_libs.push(lrr_loaded { lib_old: lib_old, resolved: resolved.clone(), bytes: bytes })
+                        },
+                        .None => {},
+                    }
+                },
+                .Err(e) => {
+                    return .Err(e)
+                },
+            }
+        }
+        li += 1u64
+    }
+    if loaded_libs.is_empty() {
+        return .Ok(.None)
+    }
+    let h = target.header
+    let dna = target.dna
+
+    // Validate every loaded library parses and matches the target pointer layout.
+    let vi = 0u64
+    while vi < loaded_libs.len() {
+        let probe = BlendOwned.parse(loaded_libs[vi].bytes.clone())?
+        if probe.header.pointer_size != h.pointer_size || probe.header.endian != h.endian {
+            return .Err(err_invalid("linked library has incompatible blend pointer layout"))
+        }
+        vi += 1u64
+    }
+
+    let target_lib_by_resolved = Map.new<str, u64>()
+    let ti = 0u64
+    while ti < libs.len() {
+        let resolved2 = resolve_library_path(doc_str, libs[ti].path.clone())
+        if !resolved2.is_empty() {
+            if !target_lib_by_resolved.contains(resolved2) {
+                target_lib_by_resolved.insert(resolved2.clone(), libs[ti].old)
+            }
+        }
+        ti += 1u64
+    }
+
+    let target_blocks = Blend.blocks_vec(target)
+    let linked_by_lib = Map.new<u64, Vec<lrr_linked_entry>>()
+    let linked_key_to_idx = Map.new<lrr_linked_key, u64>()
+    let linked_owner_by_addr = Map.new<u64, lrr_lib_owner>()
+    let bi = 0u64
+    while bi < target_blocks.len() {
+        let b = target_blocks[bi]
+        if !lrr_is_data(b.code) {
+            if lrr_id_value(target, b) is .Some(id) {
+                let lib_ptr = Value.ptr(id, "lib")
+                if lib_ptr != 0u64 {
+                    let full = Value.string(id, "name")
+                    if full.len() > 2u64 && lrr_ascii2(full) {
+                        let code = full[0u64..2u64].clone()
+                        let name = full[2u64..full.len()].clone()
+                        lrr_push_linked_entry(mut linked_by_lib, lib_ptr, lrr_linked_entry { code: code.clone(), name: name.clone(), idx: bi })
+                        let lk = lrr_linked_key { lib: lib_ptr, code: code.clone(), name: name.clone() }
+                        if !linked_key_to_idx.contains(lk.clone()) {
+                            linked_key_to_idx.insert(lk, bi)
+                        }
+                        linked_owner_by_addr.insert(b.old, lrr_lib_owner { lib: lib_ptr, idx: bi })
+                    }
+                }
+            }
+        }
+        bi += 1u64
+    }
+
+    let overrides_by_hierarchy = Map.new<lrr_hier_key, Vec<lrr_override_entry>>()
+    bi = 0u64
+    while bi < target_blocks.len() {
+        let b = target_blocks[bi]
+        if !lrr_is_data(b.code) {
+            if lrr_id_value(target, b) is .Some(id) {
+                if Value.ptr(id, "lib") == 0u64 {
+                    if Value.follow(id, "override_library") is .Some(over) {
+                        let ref_addr = Value.ptr(over, "reference")
+                        if linked_owner_by_addr.lookup(ref_addr) is .Some(owner_info) {
+                            let ref_idx = owner_info.idx
+                            if lrr_id_value(target, target_blocks[ref_idx]) is .Some(ref_id) {
+                                let ref_full = Value.string(ref_id, "name")
+                                if ref_full.len() > 2u64 {
+                                    let hier = Value.ptr(over, "hierarchy_root")
+                                    let root_key = if hier != 0u64 { hier } else { b.old }
+                                    let hk = lrr_hier_key { lib: owner_info.lib, root: root_key }
+                                    lrr_push_override_entry(mut overrides_by_hierarchy, hk, lrr_override_entry {
+                                        ov_idx: bi,
+                                        ref_idx: ref_idx,
+                                        code: ref_full[0u64..2u64].clone(),
+                                        name: ref_full[2u64..ref_full.len()].clone(),
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        bi += 1u64
+    }
+
+    let override_hier_by_key = Map.new<lrr_linked_key, Vec<lrr_hier_key>>()
+    let hk_list = overrides_by_hierarchy.keys_view().to_vec()
+    hk_list.sort_by { a, b => lrr_cmp_hier(a, b) }
+    let mut_hki: u64 = 0u64
+    while mut_hki < hk_list.len() {
+        let hk = hk_list[mut_hki]
+        let .Some(entries) = overrides_by_hierarchy.lookup(hk) else {
+            mut_hki += 1u64
+            continue
+        }
+        let ei = 0u64
+        while ei < entries.len() {
+            let ent = entries[ei]
+            let lk = lrr_linked_key { lib: hk.lib, code: ent.code.clone(), name: ent.name.clone() }
+            lrr_push_hier_vec(mut override_hier_by_key, lk, hk)
+            ei += 1u64
+        }
+        mut_hki += 1u64
+    }
+    let all_lks = override_hier_by_key.keys_view().to_vec()
+    let lki = 0u64
+    while lki < all_lks.len() {
+        let lk = all_lks[lki].clone()
+        let .Some(v) = override_hier_by_key.remove(lk.clone()) else {
+            lki += 1u64
+            continue
+        }
+        v.sort_by { a, b => lrr_cmp_hier(a, b) }
+        let dedup = Vec.new<lrr_hier_key>()
+        let dv: u64 = 0u64
+        while dv < v.len() {
+            if dv == 0u64 || lrr_cmp_hier(v[dv - 1u64], v[dv]) != std.Ordering.Equal {
+                dedup.push(v[dv])
+            }
+            dv += 1u64
+        }
+        override_hier_by_key.insert(lk, move dedup)
+        lki += 1u64
+    }
+
+    let target_by_old = Map.new<u64, u64>()
+    bi = 0u64
+    while bi < target_blocks.len() {
+        let b = target_blocks[bi]
+        if !lrr_is_data(b.code) && b.old != 0u64 {
+            if !target_by_old.contains(b.old) {
+                target_by_old.insert(b.old, bi)
+            }
+        }
+        bi += 1u64
+    }
+
+    let used = Set.new<u64>()
+    bi = 0u64
+    while bi < target_blocks.len() {
+        let _ = used.insert(target_blocks[bi].old)
+        bi += 1u64
+    }
+    let alloc = lrr_alloc { used: used, next_addr: 0x10000u64 }
+
+    let replaced_target_owners = Set.new<u64>()
+    let removed_target_owners = Set.new<u64>()
+    let removed_id_addrs = Set.new<u64>()
+    let override_blocks_out = Vec.new<u8>()
+    let linked_blocks_out = Vec.new<u8>()
+    let target_layouts = Map.new<u64, Vec<lrr_ptr>>()
+    let target_block_edits = Map.new<u64, Vec<u8>>()
+    let group_data_out = Map.new<u64, Vec<u8>>()
+    let new_object_links = Vec.new<lrr_obj_link>()
+    let emitted_payloads = Map.new<u64, lrr_emitted_payload>()
+    let any_reloaded = false
+
+    // Detect stale linked IDs and overrides whose master ID disappeared from a
+    // successfully parsed library.
+    let sti = 0u64
+    while sti < loaded_libs.len() {
+        let lib_old_s = loaded_libs[sti].lib_old
+        let src_owned_s = BlendOwned.parse(loaded_libs[sti].bytes.clone())?
+        let source_s = BlendOwned.as_view(src_owned_s)
+        let src_blocks_s = Blend.blocks_vec(source_s)
+        let keys = Set.new<lrr_source_key>()
+        let sb_i = 0u64
+        while sb_i < src_blocks_s.len() {
+            let sb = src_blocks_s[sb_i]
+            if !lrr_is_data(sb.code) {
+                if lrr_id_value(source_s, sb) is .Some(sid) {
+                    if Value.ptr(sid, "lib") == 0u64 {
+                        let full = Value.string(sid, "name")
+                        if full.len() > 2u64 && lrr_ascii2(full) {
+                            let _ = keys.insert(lrr_make_source_key(full))
+                        }
+                    }
+                }
+            }
+            sb_i += 1u64
+        }
+        let stale_refs = Set.new<u64>()
+        if linked_by_lib.lookup(lib_old_s) is .Some(entries) {
+            let eni = 0u64
+            while eni < entries.len() {
+                let e = entries[eni]
+                let key = lrr_source_key { code: e.code.clone(), name: e.name.clone() }
+                if !keys.contains(key) {
+                    let _ = stale_refs.insert(e.idx)
+                }
+                eni += 1u64
+            }
+        }
+        let ov_keys = overrides_by_hierarchy.keys_view().to_vec()
+        let oki = 0u64
+        while oki < ov_keys.len() {
+            let hk = ov_keys[oki]
+            oki += 1u64
+            if hk.lib != lib_old_s {
+                continue
+            }
+            let .Some(entries) = overrides_by_hierarchy.lookup(hk) else {
+                continue
+            }
+            let eni2 = 0u64
+            while eni2 < entries.len() {
+                let ent = entries[eni2]
+                let key = lrr_source_key { code: ent.code.clone(), name: ent.name.clone() }
+                if stale_refs.contains(ent.ref_idx) || !keys.contains(key) {
+                    if removed_target_owners.insert(ent.ov_idx) {
+                        let _ = removed_id_addrs.insert(target_blocks[ent.ov_idx].old)
+                        any_reloaded = true
+                    }
+                }
+                eni2 += 1u64
+            }
+        }
+        let stale_list = stale_refs.items_view().to_vec()
+        let sli = 0u64
+        while sli < stale_list.len() {
+            let stale_idx = stale_list[sli]
+            if removed_target_owners.insert(stale_idx) {
+                let _ = removed_id_addrs.insert(target_blocks[stale_idx].old)
+                any_reloaded = true
+            }
+            sli += 1u64
+        }
+        sti += 1u64
+    }
+
+    let id_sdna = match Dna.find(dna, "ID") {
+        .Some(v) => v,
+        .None => return .Err(err_invalid("missing ID structure")),
+    }
+    let id_name_field = match Dna.field(dna, id_sdna, "name") {
+        .Some(f) => f,
+        .None => return .Err(err_invalid("missing ID name")),
+    }
+    let id_name_size = id_name_field.size
+    let local_names = Set.new<str>()
+    bi = 0u64
+    while bi < target_blocks.len() {
+        let b = target_blocks[bi]
+        if !lrr_is_data(b.code) {
+            if lrr_id_value(target, b) is .Some(id) {
+                if Value.ptr(id, "lib") == 0u64 {
+                    let _ = local_names.insert(Value.string(id, "name"))
+                }
+            }
+        }
+        bi += 1u64
+    }
+
+    let li2 = 0u64
+    while li2 < loaded_libs.len() {
+        let lib_old = loaded_libs[li2].lib_old
+        let resolved_lib = loaded_libs[li2].resolved.clone()
+        let src_owned = BlendOwned.parse(loaded_libs[li2].bytes.clone())?
+        let source = BlendOwned.as_view(src_owned)
+        let source_blocks = Blend.blocks_vec(source)
+        let source_local_by_key = Map.new<lrr_source_key, u64>()
+        let source_by_old = Map.new<u64, u64>()
+        let si = 0u64
+        while si < source_blocks.len() {
+            let b = source_blocks[si]
+            if !lrr_is_data(b.code) {
+                if lrr_id_value(source, b) is .Some(id) {
+                    let full = Value.string(id, "name")
+                    source_by_old.insert(b.old, si)
+                    if Value.ptr(id, "lib") == 0u64 && full.len() > 2u64 && lrr_ascii2(full) {
+                        let key = lrr_make_source_key(full)
+                        if !source_local_by_key.contains(key.clone()) {
+                            source_local_by_key.insert(key, si)
+                        }
+                    }
+                }
+            }
+            si += 1u64
+        }
+        let existing_linked_keys = Set.new<lrr_source_key>()
+        let matched_roots = Vec.new<u64>()
+        if linked_by_lib.lookup(lib_old) is .Some(entries) {
+            let eni = 0u64
+            while eni < entries.len() {
+                let e = entries[eni]
+                eni += 1u64
+                if removed_target_owners.contains(e.idx) {
+                    continue
+                }
+                let key = lrr_source_key { code: e.code.clone(), name: e.name.clone() }
+                let _ = existing_linked_keys.insert(lrr_source_key { code: e.code.clone(), name: e.name.clone() })
+                if source_local_by_key.lookup(key) is .Some(src_idx) {
+                    if !matched_roots.contains(src_idx) {
+                        matched_roots.push(src_idx)
+                    }
+                }
+            }
+        }
+
+        // Discover source-local OB descendants newly parented under an already linked object.
+        let new_children_by_hier = Map.new<lrr_hier_key, Vec<u64>>()
+        let new_link_children = Vec.new<lrr_child_link>()
+        let new_roots = Vec.new<u64>()
+        let di = 0u64
+        while di < source_blocks.len() {
+            let b = source_blocks[di]
+            if lrr_is_ob(b.code) {
+                if lrr_id_value(source, b) is .Some(id) {
+                    if Value.ptr(id, "lib") == 0u64 {
+                        let full = Value.string(id, "name")
+                        if full.len() > 2u64 && lrr_ascii2(full) {
+                            let key = lrr_make_source_key(full)
+                            if key.code == "OB" && !existing_linked_keys.contains(key.clone()) {
+                                let cur = di
+                                let seen = Set.new<u64>()
+                                let ancestor: Option<u64> = .None
+                                let override_hier: Option<Vec<lrr_hier_key>> = .None
+                                while seen.insert(cur) {
+                                    let parent_addr: u64 = 0u64
+                                    if Value.from_raw(source, source_blocks[cur], 0u64) is .Some(v) {
+                                        parent_addr = Value.ptr(v, "parent")
+                                    }
+                                    if parent_addr == 0u64 {
+                                        break
+                                    }
+                                    let .Some(parent_idx) = source_by_old.lookup(parent_addr) else {
+                                        break
+                                    }
+                                    let .Some(parent_id) = lrr_id_value(source, source_blocks[parent_idx]) else {
+                                        break
+                                    }
+                                    let prefix = Value.string(parent_id, "name")
+                                    if prefix.len() <= 2u64 || !lrr_ascii2(prefix) {
+                                        break
+                                    }
+                                    let pkey = lrr_make_source_key(prefix)
+                                    if existing_linked_keys.contains(pkey.clone()) {
+                                        ancestor = .Some(parent_idx)
+                                        let lk = lrr_linked_key { lib: lib_old, code: pkey.code.clone(), name: pkey.name.clone() }
+                                        override_hier = override_hier_by_key.lookup(lk)
+                                        break
+                                    }
+                                    if !lrr_is_ob(source_blocks[parent_idx].code) || Value.ptr(parent_id, "lib") != 0u64 {
+                                        break
+                                    }
+                                    cur = parent_idx
+                                }
+                                if ancestor is .Some(ancestor_idx) {
+                                    if override_hier is .Some(hks) {
+                                        let hki = 0u64
+                                        while hki < hks.len() {
+                                            lrr_push_hier_u64_map(mut new_children_by_hier, hks[hki], di)
+                                            hki += 1u64
+                                        }
+                                    } else {
+                                        new_link_children.push(lrr_child_link { child: di, ancestor: ancestor_idx })
+                                    }
+                                    new_roots.push(di)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            di += 1u64
+        }
+        let new_roots_s = lrr_sort_dedup_u64(move new_roots)
+        lrr_sort_dedup_map_children(mut new_children_by_hier)
+        let new_link_children_s = lrr_sort_dedup_child_links(move new_link_children)
+        let nri = 0u64
+        while nri < new_roots_s.len() {
+            let root = new_roots_s[nri]
+            if !matched_roots.contains(root) {
+                matched_roots.push(root)
+            }
+            nri += 1u64
+        }
+        let matched_roots_s = lrr_sort_dedup_u64(move matched_roots)
+        if matched_roots_s.is_empty() {
+            li2 += 1u64
+            continue
+        }
+
+        let plan = lrr_plan_new(source)?
+        lrr_plan_collect(mut plan, source, matched_roots_s)?
+        let checked = Set.new<u64>()
+        let source_layouts = Map.new<u64, Vec<lrr_ptr>>()
+        let source_lib_paths = Map.new<u64, str>()
+        let slibs = Blend.libraries(source)
+        let sli = 0u64
+        while sli < slibs.len() {
+            source_lib_paths.insert(slibs[sli].old, slibs[sli].path.clone())
+            sli += 1u64
+        }
+        let nested_addr_by_owner = Map.new<u64, u64>()
+        let oi = 0u64
+        while oi < plan.owners_order.len() {
+            let src_owner = plan.owners_order[oi]
+            oi += 1u64
+            if lrr_id_value(source, source_blocks[src_owner]) is .Some(id) {
+                let src_lib_ptr = Value.ptr(id, "lib")
+                if src_lib_ptr != 0u64 {
+                    if source_lib_paths.lookup(src_lib_ptr) is .Some(raw) {
+                        let resolved = resolve_library_path(.Some(resolved_lib.clone()), raw)
+                        let full = lrr_plan_name(plan, source, src_owner)?
+                        let key = lrr_make_source_key(full)
+                        let addr: u64 = 0u64
+                        if target_lib_by_resolved.lookup(resolved) is .Some(tlib) {
+                            let lk = lrr_linked_key { lib: tlib, code: key.code.clone(), name: key.name.clone() }
+                            if linked_key_to_idx.lookup(lk) is .Some(idx) {
+                                if !removed_target_owners.contains(idx) {
+                                    addr = target_blocks[idx].old
+                                }
+                            }
+                        }
+                        nested_addr_by_owner.insert(src_owner, addr)
+                    }
+                }
+            }
+        }
+
+        let linked_map = nested_addr_by_owner.clone()
+        let emit_linked = Vec.new<u64>()
+        oi = 0u64
+        while oi < plan.owners_order.len() {
+            let src_owner = plan.owners_order[oi]
+            oi += 1u64
+            if nested_addr_by_owner.contains(src_owner) {
+                continue
+            }
+            let full = lrr_plan_name(plan, source, src_owner)?
+            let key = lrr_make_source_key(full)
+            let lk = lrr_linked_key { lib: lib_old, code: key.code.clone(), name: key.name.clone() }
+            let owner_addr: u64 = 0u64
+            let reused = false
+            if linked_key_to_idx.lookup(lk) is .Some(t_idx) {
+                if !removed_target_owners.contains(t_idx) {
+                    let _ = replaced_target_owners.insert(t_idx)
+                    owner_addr = target_blocks[t_idx].old
+                    reused = true
+                }
+            }
+            if !reused {
+                owner_addr = lrr_alloc_next(mut alloc)?
+            }
+            linked_map.insert(src_owner, owner_addr)
+            let group = lrr_group_range(source_blocks, src_owner)
+            let gd = group.start + 1u64
+            while gd < group.end {
+                let fresh = lrr_alloc_next(mut alloc)?
+                linked_map.insert(gd, fresh)
+                gd += 1u64
+            }
+            emit_linked.push(src_owner)
+        }
+
+        // Emit fresh linked reference blocks only for source-local IDs.
+        let eli = 0u64
+        while eli < emit_linked.len() {
+            let src_owner = emit_linked[eli]
+            eli += 1u64
+            let skipped = lrr_override_payload_subgraph(source, src_owner, mut source_layouts)
+            let nested_ref = lrr_nested_override_reference(source, plan, src_owner, nested_addr_by_owner)
+            let group = lrr_group_range(source_blocks, src_owner)
+            let gi = group.start
+            while gi < group.end {
+                let i = gi
+                gi += 1u64
+                if skipped.contains(i) {
+                    continue
+                }
+                let b = source_blocks[i]
+                let payload = Blend.payload_raw(source, b).to_vec()
+                let sdna: u64 = if b.sdna == 0u64 {
+                    0u64
+                } else {
+                    lrr_compatible_type(source.dna, dna, b.sdna, mut checked)?
+                }
+                if plan.reloc.lookup(i) is .Some(relocs) {
+                    let ri = 0u64
+                    while ri < relocs.len() {
+                        let rel = relocs[ri]
+                        let addr: u64 = 0u64
+                        if rel.dest is .Some(index) {
+                            let .Some(mapped) = linked_map.lookup(index) else {
+                                return .Err(lrr_err_invalid_lib_dep())
+                            }
+                            addr = mapped
+                        }
+                        lrr_write_ptr_vec(mut payload, rel.offset, addr, h.pointer_size)?
+                        ri += 1u64
+                    }
+                }
+                if i == src_owner {
+                    let src_name = lrr_plan_name(plan, source, src_owner)?
+                    lrr_write_text_field(dna, sdna, mut payload, "id.name", src_name)?
+                    lrr_write_ptr_field(dna, sdna, mut payload, "id.lib", lib_old, h)?
+                }
+                if i == src_owner && nested_ref is .Some(nref) {
+                    lrr_inherit_nested_override_fields(source, src_owner, nref.src_ref_idx, target, emitted_payloads, target_by_old, nref.target_ref_old, sdna, mut payload)?
+                }
+                let out_addr = linked_map.lookup(i) ?? 0u64
+                lrr_emit_block(mut linked_blocks_out, b.code, out_addr, sdna, b.count, payload, h)?
+                if !lrr_is_data(b.code) {
+                    emitted_payloads.insert(out_addr, lrr_emitted_payload { sdna: sdna, payload: payload })
+                }
+            }
+        }
+
+        let nli = 0u64
+        while nli < new_link_children_s.len() {
+            let item = new_link_children_s[nli]
+            nli += 1u64
+            let .Some(object) = linked_map.lookup(item.child) else {
+                continue
+            }
+            let parent = lrr_parent_mapped_fallback(source, plan, source_blocks, item.child, linked_map, 0u64)
+            let fallback = linked_map.lookup(item.ancestor) ?? parent
+            if parent != 0u64 {
+                new_object_links.push(lrr_obj_link { object: object, parent: parent, fallback: fallback })
+            }
+        }
+
+        // Resync every local override hierarchy referencing this library.
+        let hier_keys_raw = overrides_by_hierarchy.keys_view().to_vec()
+        let hier_keys = Vec.new<lrr_hier_key>()
+        let hki2 = 0u64
+        while hki2 < hier_keys_raw.len() {
+            if hier_keys_raw[hki2].lib == lib_old {
+                hier_keys.push(hier_keys_raw[hki2])
+            }
+            hki2 += 1u64
+        }
+        hier_keys.sort_by { a, b => lrr_cmp_hier(a, b) }
+        let lib_ov_by_name = Map.new<lrr_source_key, Vec<u64>>()
+        let hki3 = 0u64
+        while hki3 < hier_keys.len() {
+            let hk = hier_keys[hki3]
+            hki3 += 1u64
+            let .Some(entries) = overrides_by_hierarchy.lookup(hk) else {
+                continue
+            }
+            let eni = 0u64
+            while eni < entries.len() {
+                let ent = entries[eni]
+                eni += 1u64
+                if removed_target_owners.contains(ent.ov_idx) || removed_target_owners.contains(ent.ref_idx) {
+                    continue
+                }
+                let key = lrr_source_key { code: ent.code.clone(), name: ent.name.clone() }
+                lrr_push_key_u64_map(mut lib_ov_by_name, key, target_blocks[ent.ov_idx].old)
+            }
+        }
+        let src_local_by_name = Map.new<lrr_source_key, u64>()
+        let sli2 = 0u64
+        while sli2 < plan.owners_order.len() {
+            let src_owner = plan.owners_order[sli2]
+            sli2 += 1u64
+            if nested_addr_by_owner.contains(src_owner) {
+                continue
+            }
+            let full = lrr_plan_name(plan, source, src_owner)?
+            let key = lrr_make_source_key(full)
+            src_local_by_name.insert(key, src_owner)
+        }
+
+        let hi = 0u64
+        while hi < hier_keys.len() {
+            let hier_key = hier_keys[hi]
+            hi += 1u64
+            let hier_root_old = hier_key.root
+            let hierarchy_removed = removed_id_addrs.contains(hier_root_old)
+            let ov_by_name = Map.new<lrr_source_key, lrr_ov_pair>()
+            let ref_to_ov_addr = Map.new<u64, u64>()
+            let live_entries: u64 = 0u64
+            let .Some(h_entries) = overrides_by_hierarchy.lookup(hier_key) else {
+                continue
+            }
+            let hei = 0u64
+            while hei < h_entries.len() {
+                let ent = h_entries[hei]
+                hei += 1u64
+                if removed_target_owners.contains(ent.ov_idx) || removed_target_owners.contains(ent.ref_idx) {
+                    continue
+                }
+                live_entries += 1u64
+                let key = lrr_source_key { code: ent.code.clone(), name: ent.name.clone() }
+                ov_by_name.insert(key, lrr_ov_pair { ov: ent.ov_idx, ref_idx: ent.ref_idx })
+                ref_to_ov_addr.insert(target_blocks[ent.ref_idx].old, target_blocks[ent.ov_idx].old)
+            }
+            if live_entries == 0u64 && !new_children_by_hier.contains(hier_key) {
+                continue
+            }
+
+            let hier_emit = Vec.new<u64>()
+            let hier_seen = Set.new<u64>()
+            let hier_queue = Vec.new<u64>()
+            let local_map = nested_addr_by_owner.clone()
+            let seeds = Vec.new<u64>()
+            let ov_keys = ov_by_name.keys_view().to_vec()
+            let oki = 0u64
+            while oki < ov_keys.len() {
+                if src_local_by_name.lookup(ov_keys[oki]) is .Some(src_idx) {
+                    seeds.push(src_idx)
+                }
+                oki += 1u64
+            }
+            if new_children_by_hier.lookup(hier_key) is .Some(children) {
+                let ci = 0u64
+                while ci < children.len() {
+                    seeds.push(children[ci])
+                    ci += 1u64
+                }
+            }
+            let seeds_s = lrr_sort_dedup_u64(move seeds)
+            let sdi = 0u64
+            while sdi < seeds_s.len() {
+                let src_owner = seeds_s[sdi]
+                sdi += 1u64
+                if hier_seen.insert(src_owner) {
+                    hier_queue.push(src_owner)
+                }
+            }
+            let qhead = 0u64
+            while qhead < hier_queue.len() {
+                let src_owner = hier_queue[qhead]
+                qhead += 1u64
+                if nested_addr_by_owner.contains(src_owner) {
+                    if !local_map.contains(src_owner) {
+                        local_map.insert(src_owner, nested_addr_by_owner.lookup(src_owner) ?? 0u64)
+                    }
+                    continue
+                }
+                let full = lrr_plan_name(plan, source, src_owner)?
+                let key = lrr_make_source_key(full)
+                let group = lrr_group_range(source_blocks, src_owner)
+                let emit_local = false
+                let matched_ov = false
+                if ov_by_name.lookup(key.clone()) is .Some(pair) {
+                    local_map.insert(src_owner, target_blocks[pair.ov].old)
+                    emit_local = true
+                    matched_ov = true
+                }
+                if !matched_ov {
+                    let reused_other = false
+                    if lib_ov_by_name.lookup(key.clone()) is .Some(others) {
+                        if others.len() == 1u64 {
+                            local_map.insert(src_owner, others[0])
+                            reused_other = true
+                        }
+                    }
+                    if reused_other {
+                        continue
+                    }
+                    if lrr_plan_is_override_owner(source, src_owner) {
+                        let fresh = lrr_alloc_next(mut alloc)?
+                        local_map.insert(src_owner, fresh)
+                        emit_local = true
+                    } else {
+                        let gd2 = group.start
+                        while gd2 < group.end {
+                            if linked_map.lookup(gd2) is .Some(addr) {
+                                local_map.insert(gd2, addr)
+                            }
+                            gd2 += 1u64
+                        }
+                        let gi2 = group.start
+                        while gi2 < group.end {
+                            if plan.reloc.lookup(gi2) is .Some(relocs) {
+                                let ri = 0u64
+                                while ri < relocs.len() {
+                                    if relocs[ri].dest is .Some(dep) {
+                                        if plan.owners_map.contains(dep) && !nested_addr_by_owner.contains(dep) && hier_seen.insert(dep) {
+                                            hier_queue.push(dep)
+                                        }
+                                    }
+                                    ri += 1u64
+                                }
+                            }
+                            gi2 += 1u64
+                        }
+                        continue
+                    }
+                }
+                if emit_local {
+                    hier_emit.push(src_owner)
+                    let gd3 = group.start + 1u64
+                    while gd3 < group.end {
+                        let fresh = lrr_alloc_next(mut alloc)?
+                        local_map.insert(gd3, fresh)
+                        gd3 += 1u64
+                    }
+                }
+                let gi3 = group.start
+                while gi3 < group.end {
+                    if plan.reloc.lookup(gi3) is .Some(relocs) {
+                        let ri2 = 0u64
+                        while ri2 < relocs.len() {
+                            if relocs[ri2].dest is .Some(dep) {
+                                if plan.owners_map.contains(dep) && !nested_addr_by_owner.contains(dep) && hier_seen.insert(dep) {
+                                    hier_queue.push(dep)
+                                }
+                            }
+                            ri2 += 1u64
+                        }
+                    }
+                    gi3 += 1u64
+                }
+            }
+            hier_emit.sort()
+
+            if new_children_by_hier.lookup(hier_key) is .Some(children) {
+                let ci2 = 0u64
+                while ci2 < children.len() {
+                    let src_child = children[ci2]
+                    ci2 += 1u64
+                    if local_map.lookup(src_child) is .Some(object) {
+                        let parent = lrr_parent_mapped_fallback(source, plan, source_blocks, src_child, local_map, hier_root_old)
+                        new_object_links.push(lrr_obj_link { object: object, parent: parent, fallback: hier_root_old })
+                    }
+                }
+            }
+
+            let hemit = 0u64
+            while hemit < hier_emit.len() {
+                let src_owner = hier_emit[hemit]
+                hemit += 1u64
+                let full = lrr_plan_name(plan, source, src_owner)?
+                let code = full[0u64..2u64].clone()
+                let key = lrr_source_key { code: code.clone(), name: full[2u64..full.len()].clone() }
+                let existing_opt = ov_by_name.lookup(key)
+                let kept_local = false
+                if existing_opt is .Some(pair_lm) {
+                    if code != "OB" && code != "GR" && lrr_is_override_locally_modified(target, pair_lm.ov, pair_lm.ref_idx, mut target_layouts) {
+                        kept_local = true
+                        if hierarchy_removed {
+                            if Value.from_raw(target, target_blocks[pair_lm.ov], 0u64) is .Some(old_ov_val_lm) {
+                                if Value.ptr(old_ov_val_lm, "id.override_library") != 0u64 {
+                                    let patch_layouts = Map.new<u64, Vec<lrr_ptr>>()
+                                    let subgraph = lrr_collect_data_subgraph(target, pair_lm.ov, Value.ptr(old_ov_val_lm, "id.override_library"), mut patch_layouts)
+                                    if !subgraph.is_empty() {
+                                        let root_idx = subgraph[0u64]
+                                        let block_r = target_blocks[root_idx]
+                                        let payload_r = match target_block_edits.remove(root_idx) {
+                                            .Some(v) => v,
+                                            .None => Blend.payload_raw(target, block_r).to_vec(),
+                                        }
+                                        lrr_write_ptr_field(dna, block_r.sdna, mut payload_r, "hierarchy_root", target_blocks[pair_lm.ov].old, h)?
+                                        target_block_edits.insert(root_idx, payload_r)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if kept_local {
+                    continue
+                }
+                if existing_opt is .Some(pair_rep) {
+                    let _ = replaced_target_owners.insert(pair_rep.ov)
+                }
+
+                let owner_block = source_blocks[src_owner]
+                let owner_sdna = lrr_compatible_type(source.dna, dna, owner_block.sdna, mut checked)?
+                let owner_payload = Blend.payload_raw(source, owner_block).to_vec()
+                if plan.reloc.lookup(src_owner) is .Some(relocs) {
+                    let ri3 = 0u64
+                    while ri3 < relocs.len() {
+                        let rel = relocs[ri3]
+                        let addr: u64 = 0u64
+                        if rel.dest is .Some(index) {
+                            let .Some(mapped) = local_map.lookup(index) else {
+                                return .Err(lrr_err_invalid_local_dep())
+                            }
+                            addr = mapped
+                        }
+                        lrr_write_ptr_vec(mut owner_payload, rel.offset, addr, h.pointer_size)?
+                        ri3 += 1u64
+                    }
+                }
+
+                let local_name = full.clone()
+                if existing_opt is .Some(pair_nm) {
+                    if lrr_id_value(target, target_blocks[pair_nm.ov]) is .Some(id_nm) {
+                        local_name = Value.string(id_nm, "name")
+                    }
+                } else {
+                    local_name = lrr_unique_local_name(mut local_names, full, id_name_size)?
+                }
+                lrr_write_text_field(dna, owner_sdna, mut owner_payload, "id.name", local_name)?
+                lrr_write_ptr_field(dna, owner_sdna, mut owner_payload, "id.lib", 0u64, h)?
+
+                let extra_data = Vec.new<lrr_cloned_block>()
+                if code == "OB" {
+                    let nested_ref2 = lrr_nested_override_reference(source, plan, src_owner, nested_addr_by_owner)
+                    if nested_ref2 is .Some(nref2) {
+                        lrr_inherit_nested_override_fields(source, src_owner, nref2.src_ref_idx, target, emitted_payloads, target_by_old, nref2.target_ref_old, owner_sdna, mut owner_payload)?
+                    }
+                }
+
+                if code == "OB" && existing_opt is .Some(pair_ob) {
+                    let t_ov_idx = pair_ob.ov
+                    let t_ref_idx = pair_ob.ref_idx
+                    let old_ov_b = target_blocks[t_ov_idx]
+                    let old_ref_b = target_blocks[t_ref_idx]
+                    let old_ov_payload = Blend.payload_raw(target, old_ov_b)
+                    let old_ref_payload = Blend.payload_raw(target, old_ref_b)
+                    let inline_fields = lrr_ob_inline_fields()
+                    let ifi = 0u64
+                    while ifi < inline_fields.len() {
+                        let field_path = inline_fields[ifi]
+                        ifi += 1u64
+                        let ov_b_opt = lrr_field_bytes(dna, old_ov_b.sdna, old_ov_payload, field_path)
+                        let rf_b_opt = lrr_field_bytes(dna, old_ref_b.sdna, old_ref_payload, field_path)
+                        if ov_b_opt is .Some(ov_bytes) && rf_b_opt is .Some(ref_bytes) {
+                            if !lrr_bytes_eq_vec(ov_bytes, ref_bytes) {
+                                let rng_res = lrr_field_mut_range(dna, owner_sdna, owner_payload.len(), field_path)
+                                if rng_res is .Ok(rng) {
+                                    if rng.end - rng.start == ov_bytes.len() {
+                                        let k: u64 = 0u64
+                                        while k < ov_bytes.len() {
+                                            owner_payload[rng.start + k] = ov_bytes[k]
+                                            k += 1u64
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let ov_val_opt = Value.from_raw(target, old_ov_b, 0u64)
+                    let ref_val_opt = Value.from_raw(target, old_ref_b, 0u64)
+                    if ov_val_opt is .Some(old_ov_val) && ref_val_opt is .Some(old_ref_val) {
+                        // Local parent override.
+                        let ov_parent = Value.ptr(old_ov_val, "parent")
+                        let ref_parent = Value.ptr(old_ref_val, "parent")
+                        let expected_parent = ref_to_ov_addr.lookup(ref_parent) ?? ref_parent
+                        if ov_parent != expected_parent && !removed_id_addrs.contains(ov_parent) {
+                            let _ = lrr_write_ptr_field(dna, owner_sdna, mut owner_payload, "parent", ov_parent, h)
+                        }
+
+                        // Local data replacement.
+                        let ov_data = Value.ptr(old_ov_val, "data")
+                        let ref_data = Value.ptr(old_ref_val, "data")
+                        let local_has = false
+                        let local_lib: u64 = 0u64
+                        let over_ref: u64 = 0u64
+                        if Blend.get(target, ov_data) is .Some(lv) {
+                            let id_opt: Option<Value> = .None
+                            if Value.ty_eq(lv, "ID") {
+                                id_opt = .Some(lv)
+                            } else {
+                                id_opt = Value.field(lv, "id")
+                            }
+                            if id_opt is .Some(lid) {
+                                if Value.ty_eq(lid, "ID") {
+                                    local_has = true
+                                    local_lib = Value.ptr(lid, "lib")
+                                    if Value.follow(lid, "override_library") is .Some(over_lid) {
+                                        over_ref = Value.ptr(over_lid, "reference")
+                                    }
+                                }
+                            }
+                        }
+                        if ov_data != 0u64 && !removed_id_addrs.contains(ov_data) && local_has && local_lib == 0u64 {
+                            if over_ref == 0u64 || over_ref != ref_data {
+                                let _ = lrr_write_ptr_field(dna, owner_sdna, mut owner_payload, "data", ov_data, h)
+                            }
+                        }
+
+                        let empty_remap = Map.new<u64, u64>()
+
+                        // Local AnimData (adt, pointing to local bAction / NLA / drivers).
+                        let ov_adt = Value.ptr(old_ov_val, "adt")
+                        let ref_adt = Value.ptr(old_ref_val, "adt")
+                        let ov_adt_act_opt: Option<u64> = match Value.follow(old_ov_val, "adt") {
+                            .Some(a) => .Some(Value.ptr(a, "action")),
+                            .None => .None,
+                        }
+                        let ref_adt_act_opt: Option<u64> = match Value.follow(old_ref_val, "adt") {
+                            .Some(a) => {
+                                let act = Value.ptr(a, "action")
+                                let mapped = ref_to_ov_addr.lookup(act) ?? act
+                                .Some(mapped)
+                            },
+                            .None => .None,
+                        }
+                        let adt_action_changed = false
+                        if ov_adt_act_opt is .Some(oa) && ref_adt_act_opt is .Some(ra) {
+                            if oa != ra {
+                                adt_action_changed = true
+                            }
+                        } else if ov_adt_act_opt is .Some(_) && ref_adt_act_opt is .None {
+                            adt_action_changed = true
+                        } else if ov_adt_act_opt is .None && ref_adt_act_opt is .Some(_) {
+                            adt_action_changed = true
+                        }
+                        if ov_adt != 0u64 && (ref_adt == 0u64 || adt_action_changed || !lrr_data_subgraphs_equal(target, t_ov_idx, ov_adt, t_ref_idx, ref_adt, mut target_layouts)) {
+                            let cloned_adt = lrr_clone_data_subgraph(target, t_ov_idx, ov_adt, mut alloc, empty_remap, mut target_layouts)?
+                            if cloned_adt is .Some(cloned) {
+                                let _ = lrr_write_ptr_field(dna, owner_sdna, mut owner_payload, "adt", cloned.root_addr, h)
+                                let cbi = 0u64
+                                while cbi < cloned.blocks.len() {
+                                    extra_data.push(cloned.blocks[cbi].clone())
+                                    cbi += 1u64
+                                }
+                            }
+                        }
+
+                        // Local custom IDProperties (id.properties).
+                        let ov_props = Value.ptr(old_ov_val, "id.properties")
+                        let ref_props = Value.ptr(old_ref_val, "id.properties")
+                        if ov_props != 0u64 && !lrr_data_subgraphs_equal(target, t_ov_idx, ov_props, t_ref_idx, ref_props, mut target_layouts) {
+                            let cloned_props = lrr_clone_data_subgraph(target, t_ov_idx, ov_props, mut alloc, empty_remap, mut target_layouts)?
+                            if cloned_props is .Some(cloned) {
+                                let _ = lrr_write_ptr_field(dna, owner_sdna, mut owner_payload, "id.properties", cloned.root_addr, h)
+                                let cbi = 0u64
+                                while cbi < cloned.blocks.len() {
+                                    extra_data.push(cloned.blocks[cbi].clone())
+                                    cbi += 1u64
+                                }
+                            }
+                        }
+
+                        // Local armature pose.
+                        let ov_pose = Value.ptr(old_ov_val, "pose")
+                        let ref_pose = Value.ptr(old_ref_val, "pose")
+                        if ov_pose != 0u64 && !lrr_data_subgraphs_equal(target, t_ov_idx, ov_pose, t_ref_idx, ref_pose, mut target_layouts) {
+                            let cloned_pose = lrr_clone_data_subgraph(target, t_ov_idx, ov_pose, mut alloc, empty_remap, mut target_layouts)?
+                            if cloned_pose is .Some(cloned) {
+                                let _ = lrr_write_ptr_field(dna, owner_sdna, mut owner_payload, "pose", cloned.root_addr, h)
+                                let cbi = 0u64
+                                while cbi < cloned.blocks.len() {
+                                    extra_data.push(cloned.blocks[cbi].clone())
+                                    cbi += 1u64
+                                }
+                            }
+                        }
+
+                        // Local object-level material slot overrides (matbits[s] != 0).
+                        let ov_matbits_opt = Value.data_bytes(old_ov_val, "matbits")
+                        let ref_matbits_opt = Value.data_bytes(old_ref_val, "matbits")
+                        let has_local_mat_override = false
+                        if ov_matbits_opt is .Some(mb) {
+                            let any_nz = false
+                            let mi = 0u64
+                            while mi < mb.len() {
+                                if mb[mi] != 0u8 {
+                                    any_nz = true
+                                }
+                                mi += 1u64
+                            }
+                            if any_nz {
+                                if ref_matbits_opt is .Some(rb) {
+                                    if !lrr_bytes_eq(mb, rb) {
+                                        has_local_mat_override = true
+                                    }
+                                } else {
+                                    has_local_mat_override = true
+                                }
+                            }
+                        }
+                        if has_local_mat_override {
+                            let ov_tot_opt = lrr_field_bytes(dna, old_ov_b.sdna, old_ov_payload, "totcol")
+                            if ov_tot_opt is .Some(ov_tot) {
+                                let rng_res = lrr_field_mut_range(dna, owner_sdna, owner_payload.len(), "totcol")
+                                if rng_res is .Ok(rng) {
+                                    if rng.end - rng.start == ov_tot.len() {
+                                        let k: u64 = 0u64
+                                        while k < ov_tot.len() {
+                                            owner_payload[rng.start + k] = ov_tot[k]
+                                            k += 1u64
+                                        }
+                                    }
+                                }
+                            }
+                            let cloned_mat = lrr_clone_data_subgraph(target, t_ov_idx, Value.ptr(old_ov_val, "mat"), mut alloc, empty_remap, mut target_layouts)?
+                            if cloned_mat is .Some(cloned) {
+                                let _ = lrr_write_ptr_field(dna, owner_sdna, mut owner_payload, "mat", cloned.root_addr, h)
+                                let cbi = 0u64
+                                while cbi < cloned.blocks.len() {
+                                    extra_data.push(cloned.blocks[cbi].clone())
+                                    cbi += 1u64
+                                }
+                            }
+                            let cloned_mb = lrr_clone_data_subgraph(target, t_ov_idx, Value.ptr(old_ov_val, "matbits"), mut alloc, empty_remap, mut target_layouts)?
+                            if cloned_mb is .Some(cloned) {
+                                let _ = lrr_write_ptr_field(dna, owner_sdna, mut owner_payload, "matbits", cloned.root_addr, h)
+                                let cbi = 0u64
+                                while cbi < cloned.blocks.len() {
+                                    extra_data.push(cloned.blocks[cbi].clone())
+                                    cbi += 1u64
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Attach IDOverrideLibrary (preserving existing property operations when present).
+                let override_attached = false
+                if existing_opt is .Some(pair_att) {
+                    if Value.from_raw(target, target_blocks[pair_att.ov], 0u64) is .Some(old_ov_val_att) {
+                        if Value.ptr(old_ov_val_att, "id.override_library") != 0u64 {
+                            let id_remap = Map.new<u64, u64>()
+                            id_remap.insert(target_blocks[pair_att.ref_idx].old, linked_map.lookup(src_owner) ?? 0u64)
+                            if hierarchy_removed {
+                                id_remap.insert(hier_root_old, local_map.lookup(src_owner) ?? 0u64)
+                            }
+                            let cloned_att = lrr_clone_data_subgraph(target, pair_att.ov, Value.ptr(old_ov_val_att, "id.override_library"), mut alloc, id_remap, mut target_layouts)?
+                            if cloned_att is .Some(cloned) {
+                                lrr_write_ptr_field(dna, owner_sdna, mut owner_payload, "id.override_library", cloned.root_addr, h)?
+                                let cbi = 0u64
+                                while cbi < cloned.blocks.len() {
+                                    extra_data.push(cloned.blocks[cbi].clone())
+                                    cbi += 1u64
+                                }
+                                override_attached = true
+                            }
+                        }
+                    }
+                }
+                if !override_attached {
+                    let ov_addr = lrr_alloc_next(mut alloc)?
+                    lrr_write_ptr_field(dna, owner_sdna, mut owner_payload, "id.override_library", ov_addr, h)?
+                    let ov_sdna = match Dna.find(dna, "IDOverrideLibrary") {
+                        .Some(v) => v,
+                        .None => return .Err(err_invalid("missing IDOverrideLibrary")),
+                    }
+                    let hierarchy_root = if hierarchy_removed {
+                        local_map.lookup(src_owner) ?? 0u64
+                    } else {
+                        hier_root_old
+                    }
+                    let ov_linked = linked_map.lookup(src_owner) ?? 0u64
+                    let ov_payload = lrr_make_override_payload(dna, h, ov_linked, hierarchy_root)?
+                    extra_data.push(lrr_cloned_block { old: ov_addr, sdna: ov_sdna, count: 1u64, payload: ov_payload })
+                }
+
+                // Emit the refreshed local override ID block, its fresh source DATA blocks,
+                // and any preserved local DATA subgraphs.
+                let lmap_addr = local_map.lookup(src_owner) ?? 0u64
+                lrr_emit_block(mut override_blocks_out, owner_block.code, lmap_addr, owner_sdna, owner_block.count, owner_payload, h)?
+                if !lrr_is_data(owner_block.code) {
+                    emitted_payloads.insert(lmap_addr, lrr_emitted_payload { sdna: owner_sdna, payload: owner_payload })
+                }
+                let skipped_source = lrr_override_payload_subgraph(source, src_owner, mut source_layouts)
+                let ogroup = lrr_group_range(source_blocks, src_owner)
+                let od = ogroup.start + 1u64
+                while od < ogroup.end {
+                    let d = od
+                    od += 1u64
+                    if skipped_source.contains(d) {
+                        continue
+                    }
+                    let b = source_blocks[d]
+                    let payload = Blend.payload_raw(source, b).to_vec()
+                    let sdna: u64 = if b.sdna == 0u64 {
+                        0u64
+                    } else {
+                        lrr_compatible_type(source.dna, dna, b.sdna, mut checked)?
+                    }
+                    if plan.reloc.lookup(d) is .Some(relocs) {
+                        let ri4 = 0u64
+                        while ri4 < relocs.len() {
+                            let rel = relocs[ri4]
+                            let addr: u64 = 0u64
+                            if rel.dest is .Some(index) {
+                                let .Some(mapped) = local_map.lookup(index) else {
+                                    return .Err(lrr_err_invalid_local_dep())
+                                }
+                                addr = mapped
+                            }
+                            lrr_write_ptr_vec(mut payload, rel.offset, addr, h.pointer_size)?
+                            ri4 += 1u64
+                        }
+                    }
+                    let out_addr = local_map.lookup(d) ?? 0u64
+                    lrr_emit_block(mut override_blocks_out, b.code, out_addr, sdna, b.count, payload, h)?
+                }
+                let exi = 0u64
+                while exi < extra_data.len() {
+                    let ex_payload = extra_data[exi].payload.clone()
+                    lrr_emit_block(mut override_blocks_out, lrr_CODE_DATA(), extra_data[exi].old, extra_data[exi].sdna, extra_data[exi].count, ex_payload, h)?
+                    exi += 1u64
+                }
+            }
+        }
+        any_reloaded = true
+        li2 += 1u64
+    }
+
+    if !any_reloaded {
+        return .Ok(.None)
+    }
+
+    let dna_idx: u64 = 0u64
+    let dna_found = false
+    let di2 = 0u64
+    while di2 < target_blocks.len() {
+        if lrr_is_dna1(target_blocks[di2].code) {
+            dna_idx = di2
+            dna_found = true
+            break
+        }
+        di2 += 1u64
+    }
+    if !dna_found {
+        return .Err(err_invalid("missing DNA1 block"))
+    }
+    let removed_blocks = Set.new<u64>()
+    let removed_owners = removed_target_owners.items_view().to_vec()
+    let roi = 0u64
+    while roi < removed_owners.len() {
+        let owner = removed_owners[roi]
+        roi += 1u64
+        let grp = lrr_group_range(target_blocks, owner)
+        let gbi = grp.start
+        while gbi < grp.end {
+            let _ = removed_blocks.insert(gbi)
+            gbi += 1u64
+        }
+    }
+    lrr_prune_removed_target(target, replaced_target_owners, removed_target_owners, removed_id_addrs, mut removed_blocks, mut target_block_edits, dna_idx)?
+
+    if !new_object_links.is_empty() {
+        new_object_links = lrr_sort_dedup_obj_links(move new_object_links)
+        let new_parent = Map.new<u64, u64>()
+        let nli2 = 0u64
+        while nli2 < new_object_links.len() {
+            let lk = new_object_links[nli2]
+            nli2 += 1u64
+            if !new_parent.contains(lk.object) {
+                new_parent.insert(lk.object, lk.parent)
+            }
+        }
+        let membership = Map.new<u64, Vec<u64>>()
+        let mbi = 0u64
+        while mbi < target_blocks.len() {
+            let idx = mbi
+            mbi += 1u64
+            if removed_blocks.contains(idx) {
+                continue
+            }
+            let b = target_blocks[idx]
+            let .Some(value) = Value.from_raw(target, b, 0u64) else {
+                continue
+            }
+            if !Value.ty_eq(value, "Collection") {
+                continue
+            }
+            let .Some(id) = lrr_id_value(target, b) else {
+                continue
+            }
+            if Value.ptr(id, "lib") != 0u64 || Value.ptr(id, "override_library") != 0u64 {
+                continue
+            }
+            let owner = lrr_block_owner_index(target, idx)
+            if replaced_target_owners.contains(owner) || removed_target_owners.contains(owner) {
+                continue
+            }
+            let links = Value.list(value, "gobject")
+            let gli = 0u64
+            while gli < links.len() {
+                let ob = Value.ptr(links[gli], "ob")
+                gli += 1u64
+                if ob != 0u64 && !removed_id_addrs.contains(ob) {
+                    let exists = false
+                    if membership.lookup(ob) is .Some(cols) {
+                        if cols.contains(idx) {
+                            exists = true
+                        }
+                    }
+                    if !exists {
+                        lrr_push_u64_vec_map(mut membership, ob, idx)
+                    }
+                }
+            }
+        }
+        let additions = Vec.new<lrr_collection_add>()
+        let seen_additions = Set.new<lrr_collection_add>()
+        let ali = 0u64
+        while ali < new_object_links.len() {
+            let link = new_object_links[ali]
+            ali += 1u64
+            let anchor = link.object
+            let seen_anchor = Set.new<u64>()
+            let walking = true
+            while walking {
+                if new_parent.lookup(anchor) is .Some(parent) {
+                    if !seen_anchor.insert(anchor) {
+                        break
+                    }
+                    anchor = parent
+                } else {
+                    walking = false
+                }
+            }
+            let cands: [u64; 2] = [anchor, link.fallback]
+            let ci = 0u64
+            while ci < 2u64 {
+                let candidate = cands[ci]
+                ci += 1u64
+                if candidate == 0u64 {
+                    continue
+                }
+                if membership.lookup(candidate) is .Some(cols) {
+                    let cli = 0u64
+                    while cli < cols.len() {
+                        let collection = cols[cli]
+                        cli += 1u64
+                        let add = lrr_collection_add { collection: collection, object: link.object }
+                        if seen_additions.insert(add) {
+                            additions.push(add)
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        additions.sort_by { a, b => lrr_cmp_collection_add(a, b) }
+        let co_sdna = match Dna.find(dna, "CollectionObject") {
+            .Some(v) => v,
+            .None => return .Err(err_invalid("missing CollectionObject")),
+        }
+        let co_size = match Dna.structure(dna, co_sdna) {
+            .Some(st) => st.size,
+            .None => return .Err(err_invalid("missing CollectionObject")),
+        }
+        let pos = 0u64
+        while pos < additions.len() {
+            let collection_idx = additions[pos].collection
+            let end = pos + 1u64
+            while end < additions.len() && additions[end].collection == collection_idx {
+                end += 1u64
+            }
+            let objects_raw = Vec.new<u64>()
+            let oi2 = pos
+            while oi2 < end {
+                objects_raw.push(additions[oi2].object)
+                oi2 += 1u64
+            }
+            pos = end
+            let owner_idx = lrr_block_owner_index(target, collection_idx)
+            let collection_block = target_blocks[collection_idx]
+            let col_sdna = collection_block.sdna
+            let col_payload = match target_block_edits.lookup(collection_idx) {
+                .Some(v) => v,
+                .None => Blend.payload_raw(target, collection_block).to_vec(),
+            }
+            let old_first = lrr_payload_ptr_field(dna, col_sdna, col_payload, "gobject.first", h) ?? 0u64
+            let old_last = lrr_payload_ptr_field(dna, col_sdna, col_payload, "gobject.last", h) ?? 0u64
+            let existing_objs = Set.new<u64>()
+            if Value.from_raw(target, collection_block, 0u64) is .Some(cv) {
+                let clist = Value.list(cv, "gobject")
+                let cli2 = 0u64
+                while cli2 < clist.len() {
+                    let ob = Value.ptr(clist[cli2], "ob")
+                    cli2 += 1u64
+                    if ob != 0u64 {
+                        let _ = existing_objs.insert(ob)
+                    }
+                }
+            }
+            let objects = Vec.new<u64>()
+            let ofi = 0u64
+            while ofi < objects_raw.len() {
+                let ob = objects_raw[ofi]
+                ofi += 1u64
+                if !existing_objs.contains(ob) {
+                    objects.push(ob)
+                }
+            }
+            if objects.is_empty() {
+                continue
+            }
+            let link_addrs = Vec.with_capacity<u64>(objects.len())
+            let lai = 0u64
+            while lai < objects.len() {
+                let fresh = lrr_alloc_next(mut alloc)?
+                link_addrs.push(fresh)
+                lai += 1u64
+            }
+            if old_last != 0u64 {
+                let lgroup = lrr_block_group(target, owner_idx)
+                let last_idx: u64 = 0u64
+                let last_found = false
+                let lgi = lgroup.start
+                while lgi < lgroup.end {
+                    let lb = target_blocks[lgi]
+                    if lrr_is_data(lb.code) && lb.old == old_last {
+                        last_idx = lgi
+                        last_found = true
+                        break
+                    }
+                    lgi += 1u64
+                }
+                if !last_found {
+                    return .Err(err_invalid("missing collection object link"))
+                }
+                let last_block = target_blocks[last_idx]
+                let last_payload = match target_block_edits.remove(last_idx) {
+                    .Some(v) => v,
+                    .None => Blend.payload_raw(target, last_block).to_vec(),
+                }
+                lrr_write_ptr_field(dna, last_block.sdna, mut last_payload, "next", link_addrs[0u64], h)?
+                target_block_edits.insert(last_idx, last_payload)
+            }
+            if old_first == 0u64 {
+                lrr_write_ptr_field(dna, col_sdna, mut col_payload, "gobject.first", link_addrs[0u64], h)?
+            }
+            let last_link_addr = link_addrs[link_addrs.len() - 1u64]
+            lrr_write_ptr_field(dna, col_sdna, mut col_payload, "gobject.last", last_link_addr, h)?
+            target_block_edits.insert(collection_idx, col_payload)
+            let appended = Vec.new<u8>()
+            let k = 0u64
+            while k < link_addrs.len() {
+                let addr = link_addrs[k]
+                let object = objects[k]
+                let payload = Vec.filled<u8>(co_size, 0u8)
+                let next_addr = if k + 1u64 < link_addrs.len() { link_addrs[k + 1u64] } else { 0u64 }
+                lrr_write_ptr_field(dna, co_sdna, mut payload, "next", next_addr, h)?
+                let prev_addr = if k == 0u64 { old_last } else { link_addrs[k - 1u64] }
+                lrr_write_ptr_field(dna, co_sdna, mut payload, "prev", prev_addr, h)?
+                lrr_write_ptr_field(dna, co_sdna, mut payload, "ob", object, h)?
+                if Dna.field(dna, co_sdna, "sort_index") is .Some(_) {
+                    lrr_write_int_field(dna, co_sdna, mut payload, "sort_index", std.u64.MAX)?
+                }
+                if Dna.field(dna, co_sdna, "parented_sort_index") is .Some(_) {
+                    lrr_write_int_field(dna, co_sdna, mut payload, "parented_sort_index", std.u64.MAX)?
+                }
+                lrr_emit_block(mut appended, lrr_CODE_DATA(), addr, co_sdna, 1u64, payload, h)?
+                k += 1u64
+            }
+            let combined = match group_data_out.remove(owner_idx) {
+                .Some(v) => v,
+                .None => Vec.new<u8>(),
+            }
+            combined.push_bytes(appended.view_of())
+            group_data_out.insert(owner_idx, combined)
+        }
+    }
+
+    // Reassemble the target blend stream: keep all non-replaced block groups verbatim,
+    // emit refreshed local overrides before refreshed linked references, then append DNA1..ENDB.
+    let header_len = if target_blocks.len() > 0u64 {
+        let s = target_blocks[0u64].start
+        if s > h.block_size() { s - h.block_size() } else { 0u64 }
+    } else {
+        0u64
+    }
+    let dna_start = target_blocks[dna_idx].start - h.block_size()
+    let raw = Blend.to_raw_bytes(target)?
+    let result = Vec.with_capacity<u8>(raw.len() + override_blocks_out.len() + linked_blocks_out.len())
+    result.push_bytes(raw[0u64..header_len])
+    let idx = 0u64
+    while idx < dna_idx {
+        let group = lrr_group_range(target_blocks, idx)
+        let group_end = if group.end < dna_idx { group.end } else { dna_idx }
+        if !replaced_target_owners.contains(idx) && !removed_target_owners.contains(idx) {
+            let needs_split = false
+            let sbi = idx
+            while sbi < group_end {
+                if removed_blocks.contains(sbi) || target_block_edits.contains(sbi) {
+                    needs_split = true
+                    break
+                }
+                sbi += 1u64
+            }
+            if !needs_split {
+                let start_byte = target_blocks[idx].start - h.block_size()
+                let last = target_blocks[group_end - 1u64]
+                let end_byte = last.start + last.len
+                result.push_bytes(raw[start_byte..end_byte])
+            } else {
+                let bi3 = idx
+                while bi3 < group_end {
+                    if removed_blocks.contains(bi3) {
+                        bi3 += 1u64
+                        continue
+                    }
+                    let b = target_blocks[bi3]
+                    if target_block_edits.contains(bi3) {
+                        let payload = target_block_edits.lookup(bi3) ?? []
+                        lrr_emit_block(mut result, b.code, b.old, b.sdna, b.count, payload, h)?
+                    } else {
+                        let start_byte = b.start - h.block_size()
+                        result.push_bytes(raw[start_byte..b.start + b.len])
+                    }
+                    bi3 += 1u64
+                }
+            }
+        }
+        if group_data_out.lookup(idx) is .Some(extra) {
+            result.push_bytes(extra.view_of())
+        }
+        idx = group_end
+    }
+    result.push_bytes(override_blocks_out.view_of())
+    result.push_bytes(linked_blocks_out.view_of())
+    result.push_bytes(raw[dna_start..raw.len()])
+    .Ok(.Some(result))
+}
+
+priv fn lrr_floor_char_boundary(s: str, limit_in: u64) -> u64 {
+    let n = s.len()
+    let idx = if limit_in > n { n } else { limit_in }
+    let pos = idx
+    while pos > 0u64 && pos < n {
+        let b = s.byte(pos)
+        if (b & 192u8) != 128u8 {
+            break
+        }
+        pos -= 1u64
+    }
+    pos
+}
+
+pub fn lrr_unique_local_name(mut names: Set<str>, base: str, field_size: u64) -> Result<str, BlendError> {
+    if names.insert(base.clone()) {
+        return .Ok(base.clone())
+    }
+    let n = base.len()
+    let last_dot: Option<u64> = .None
+    let si = 0u64
+    while si < n {
+        if base.byte(si) == 46u8 {
+            last_dot = .Some(si)
+        }
+        si += 1u64
+    }
+    let stem = base.clone()
+    if last_dot is .Some(dot) {
+        if dot + 1u64 < n {
+            let all_digits = true
+            let j = dot + 1u64
+            while j < n {
+                let b = base.byte(j)
+                if b < 48u8 || b > 57u8 {
+                    all_digits = false
+                }
+                j += 1u64
+            }
+            if all_digits {
+                stem = base[0u64..dot].clone()
+            }
+        }
+    }
+    let limit = names.len() + 1u64
+    let i = 1u64
+    while i <= limit {
+        let suffix = if i < 10u64 {
+            ".00${i}"
+        } else if i < 100u64 {
+            ".0${i}"
+        } else {
+            ".${i}"
+        }
+        let slen = suffix.len()
+        let sub = if field_size > slen + 1u64 { field_size - slen - 1u64 } else { 0u64 }
+        let max_end = if stem.len() < sub { stem.len() } else { sub }
+        let end = lrr_floor_char_boundary(stem, max_end)
+        let prefix = if end == stem.len() {
+            stem.clone()
+        } else {
+            stem[0u64..end].clone()
+        }
+        let candidate = "${prefix}${suffix}"
+        if names.insert(candidate.clone()) {
+            return .Ok(candidate)
+        }
+        i += 1u64
+    }
+    .Err(err_invalid("no free ID name"))
+}
+
+pub fn lrr_block_ptr_of(target: Blend, payload_patches: Map<u64, Vec<u8>>, idx: u64, path: str) -> u64 {
+    let blocks = Blend.blocks_vec(target)
+    if idx >= blocks.len() {
+        return 0u64
+    }
+    let b = blocks[idx]
+    let payload = match payload_patches.lookup(idx) {
+        .Some(v) => v,
+        .None => Blend.payload_raw(target, b).to_vec(),
+    }
+    let .Some(slice) = lrr_field_bytes(target.dna, b.sdna, payload, path) else {
+        return 0u64
+    }
+    let h = target.header
+    if slice.len() < h.pointer_size {
+        return 0u64
+    }
+    lrr_read_ptr_at(slice.view_of(), 0u64)
+}
+
+pub fn lrr_set_block_ptr(target: Blend, mut payload_patches: Map<u64, Vec<u8>>, idx: u64, path: str, value: u64) -> Result<(), BlendError> {
+    let blocks = Blend.blocks_vec(target)
+    if idx >= blocks.len() {
+        return .Err(err_invalid("missing block"))
+    }
+    let b = blocks[idx]
+    let payload = match payload_patches.remove(idx) {
+        .Some(v) => v,
+        .None => Blend.payload_raw(target, b).to_vec(),
+    }
+    lrr_write_ptr_field(target.dna, b.sdna, mut payload, path, value, target.header)?
+    payload_patches.insert(idx, payload)
+    .Ok(())
+}
+
+pub fn lrr_prune_list(target: Blend, group_map: Map<u64, u64>, removed_blocks: Set<u64>, mut payload_patches: Map<u64, Vec<u8>>, parent_idx: u64, path: str) -> Result<(), BlendError> {
+    let first_path = "${path}.first"
+    let last_path = "${path}.last"
+    let first = lrr_block_ptr_of(target, payload_patches, parent_idx, first_path)
+    let last = lrr_block_ptr_of(target, payload_patches, parent_idx, last_path)
+    if first == 0u64 && last == 0u64 {
+        return .Ok(())
+    }
+    let kept = Vec.new<u64>()
+    let cur = first
+    let seen = Set.new<u64>()
+    let removed_here: u64 = 0u64
+    while cur != 0u64 && seen.insert(cur) {
+        let .Some(node_idx) = group_map.lookup(cur) else {
+            break
+        }
+        let next = lrr_block_ptr_of(target, payload_patches, node_idx, "next")
+        if removed_blocks.contains(node_idx) {
+            removed_here += 1u64
+        } else {
+            kept.push(cur)
+        }
+        cur = next
+    }
+    if removed_here == 0u64 {
+        return .Ok(())
+    }
+    let new_first = if kept.len() > 0u64 { kept[0u64] } else { 0u64 }
+    let new_last = if kept.len() > 0u64 { kept[kept.len() - 1u64] } else { 0u64 }
+    if new_first != first {
+        lrr_set_block_ptr(target, mut payload_patches, parent_idx, first_path, new_first)?
+    }
+    if new_last != last {
+        lrr_set_block_ptr(target, mut payload_patches, parent_idx, last_path, new_last)?
+    }
+    let i = 0u64
+    while i < kept.len() {
+        let node_old = kept[i]
+        let node_idx = group_map.lookup(node_old) ?? 0u64
+        let next = if i + 1u64 < kept.len() { kept[i + 1u64] } else { 0u64 }
+        let prev = if i == 0u64 { 0u64 } else { kept[i - 1u64] }
+        if lrr_block_ptr_of(target, payload_patches, node_idx, "next") != next {
+            lrr_set_block_ptr(target, mut payload_patches, node_idx, "next", next)?
+        }
+        if lrr_block_ptr_of(target, payload_patches, node_idx, "prev") != prev {
+            lrr_set_block_ptr(target, mut payload_patches, node_idx, "prev", prev)?
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn lrr_list_fields_for(ty: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if ty == "Collection" {
+        out.push("gobject")
+        out.push("children")
+    } else if ty == "ViewLayer" {
+        out.push("object_bases")
+        out.push("layer_collections")
+    } else if ty == "LayerCollection" {
+        out.push("layer_collections")
+    } else if ty == "Scene" {
+        out.push("base")
+    }
+    out
+}
+
+pub fn lrr_prune_removed_target(target: Blend, replaced_target_owners: Set<u64>, removed_target_owners: Set<u64>, removed_id_addrs: Set<u64>, mut removed_blocks: Set<u64>, mut payload_patches: Map<u64, Vec<u8>>, dna_idx: u64) -> Result<(), BlendError> {
+    let blocks = Blend.blocks_vec(target)
+    let h = target.header
+    let dna = target.dna
+    let removed_data_by_owner = Map.new<u64, Set<u64>>()
+
+    // Pass 1: drop structural link nodes pointing at eliminated IDs.
+    let idx = 0u64
+    while idx < dna_idx {
+        let group = lrr_block_group(target, idx)
+        let group_end = if group.end < dna_idx { group.end } else { dna_idx }
+        if !replaced_target_owners.contains(idx) && !removed_target_owners.contains(idx) {
+            let group_map = Map.new<u64, u64>()
+            let gbi = group.start + 1u64
+            while gbi < group_end {
+                let b = blocks[gbi]
+                if lrr_is_data(b.code) && b.old != 0u64 {
+                    group_map.insert(b.old, gbi)
+                }
+                gbi += 1u64
+            }
+            let bi = group.start
+            while bi < group_end {
+                if !removed_blocks.contains(bi) {
+                    let b = blocks[bi]
+                    if b.sdna != 0u64 {
+                        if Dna.structure(dna, b.sdna) is .Some(st) {
+                            let drop = false
+                            if st.name == "CollectionObject" || st.name == "GroupObject" {
+                                if Value.from_raw(target, b, 0u64) is .Some(v) {
+                                    if removed_id_addrs.contains(Value.ptr(v, "ob")) {
+                                        drop = true
+                                    }
+                                }
+                            } else if st.name == "CollectionChild" {
+                                if Value.from_raw(target, b, 0u64) is .Some(v) {
+                                    if removed_id_addrs.contains(Value.ptr(v, "collection")) {
+                                        drop = true
+                                    }
+                                }
+                            } else if st.name == "Base" {
+                                if Value.from_raw(target, b, 0u64) is .Some(v) {
+                                    if removed_id_addrs.contains(Value.ptr(v, "object")) {
+                                        drop = true
+                                    }
+                                }
+                            } else if st.name == "LayerCollection" {
+                                if Value.from_raw(target, b, 0u64) is .Some(v) {
+                                    if removed_id_addrs.contains(Value.ptr(v, "collection")) {
+                                        drop = true
+                                    }
+                                }
+                            }
+                            if drop {
+                                let _ = removed_blocks.insert(bi)
+                                lrr_add_owner_data(mut removed_data_by_owner, idx, b.old)
+                                if st.name == "LayerCollection" {
+                                    let queue = Vec.new<u64>()
+                                    queue.push(bi)
+                                    let head = 0u64
+                                    while head < queue.len() {
+                                        let lc_idx = queue[head]
+                                        head += 1u64
+                                        let lc = blocks[lc_idx]
+                                        if Value.from_raw(target, lc, 0u64) is .Some(value) {
+                                            let links = Value.list(value, "layer_collections")
+                                            let lk_i = 0u64
+                                            while lk_i < links.len() {
+                                                let child = links[lk_i].old
+                                                lk_i += 1u64
+                                                if child != 0u64 {
+                                                    if group_map.lookup(child) is .Some(child_idx) {
+                                                        if removed_blocks.insert(child_idx) {
+                                                            lrr_add_owner_data(mut removed_data_by_owner, idx, blocks[child_idx].old)
+                                                            queue.push(child_idx)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                bi += 1u64
+            }
+        }
+        idx = group_end
+    }
+
+    // Pass 2: repair all ListBase chains that lost nodes.
+    idx = 0u64
+    while idx < dna_idx {
+        let group = lrr_block_group(target, idx)
+        let group_end = if group.end < dna_idx { group.end } else { dna_idx }
+        if !replaced_target_owners.contains(idx) && !removed_target_owners.contains(idx) {
+            let group_map2 = Map.new<u64, u64>()
+            let gbi2 = group.start + 1u64
+            while gbi2 < group_end {
+                let b = blocks[gbi2]
+                if lrr_is_data(b.code) && b.old != 0u64 {
+                    group_map2.insert(b.old, gbi2)
+                }
+                gbi2 += 1u64
+            }
+            let bi2 = group.start
+            while bi2 < group_end {
+                if !removed_blocks.contains(bi2) {
+                    let b = blocks[bi2]
+                    if b.sdna != 0u64 {
+                        if Dna.structure(dna, b.sdna) is .Some(st) {
+                            let fields = lrr_list_fields_for(st.name)
+                            let fi = 0u64
+                            while fi < fields.len() {
+                                let path = fields[fi]
+                                fi += 1u64
+                                let first_path = "${path}.first"
+                                let exists = lrr_field_bytes(dna, b.sdna, Blend.payload_raw(target, b), first_path).is_some()
+                                if exists {
+                                    lrr_prune_list(target, group_map2.clone(), removed_blocks, mut payload_patches, bi2, path)?
+                                }
+                            }
+                        }
+                    }
+                }
+                bi2 += 1u64
+            }
+        }
+        idx = group_end
+    }
+
+    // Pass 3: clear active pointers to removed nodes and scrub dangling pointers/arrays.
+    let layouts = Map.new<u64, Vec<lrr_ptr>>()
+    idx = 0u64
+    while idx < dna_idx {
+        let group = lrr_block_group(target, idx)
+        let group_end = if group.end < dna_idx { group.end } else { dna_idx }
+        if !replaced_target_owners.contains(idx) && !removed_target_owners.contains(idx) {
+            let removed_data_opt: Option<Set<u64>> = removed_data_by_owner.lookup(idx)
+            let arrays = lrr_collect_pointer_array_blocks(target, idx, mut layouts)
+            let bi3 = group.start
+            while bi3 < group_end {
+                if !removed_blocks.contains(bi3) {
+                    let b = blocks[bi3]
+                    if b.sdna != 0u64 {
+                        let is_view_scene = match Dna.structure(dna, b.sdna) {
+                            .Some(st) => st.name == "ViewLayer" || st.name == "Scene",
+                            .None => false,
+                        }
+                        if is_view_scene {
+                            let paths = Vec.new<str>()
+                            paths.push("basact")
+                            paths.push("active_collection")
+                            let pi = 0u64
+                            while pi < paths.len() {
+                                let path = paths[pi]
+                                pi += 1u64
+                                let exists = lrr_field_bytes(dna, b.sdna, Blend.payload_raw(target, b), path).is_some()
+                                if exists {
+                                    let cur = lrr_block_ptr_of(target, payload_patches, bi3, path)
+                                    if cur != 0u64 {
+                                        if removed_data_opt is .Some(set) {
+                                            if set.contains(cur) {
+                                                lrr_set_block_ptr(target, mut payload_patches, bi3, path, 0u64)?
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if b.count != 0u64 && b.len / b.count != 0u64 {
+                            let ptrs = lrr_layout_for(mut layouts, dna, b.sdna)
+                            let width = b.len / b.count
+                            let offsets = Vec.new<u64>()
+                            let bytes = match payload_patches.lookup(bi3) {
+                                .Some(v) => v,
+                                .None => Blend.payload_raw(target, b).to_vec(),
+                            }
+                            let n = 0u64
+                            while n < b.count {
+                                let pi2 = 0u64
+                                while pi2 < ptrs.len() {
+                                    let at_opt = bl_checked_add(n * width, ptrs[pi2].offset)
+                                    if at_opt is .Some(at) {
+                                        if bl_checked_add(at, h.pointer_size) is .Some(end) {
+                                            if at <= bytes.len() && end <= bytes.len() {
+                                                let addr = lrr_read_ptr_at(bytes, at)
+                                                if addr != 0u64 {
+                                                    let hit = removed_id_addrs.contains(addr)
+                                                    if removed_data_opt is .Some(set) {
+                                                        if set.contains(addr) {
+                                                            hit = true
+                                                        }
+                                                    }
+                                                    if hit {
+                                                        offsets.push(at)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    pi2 += 1u64
+                                }
+                                n += 1u64
+                            }
+                            if !offsets.is_empty() {
+                                let payload = match payload_patches.remove(bi3) {
+                                    .Some(v) => v,
+                                    .None => Blend.payload_raw(target, b).to_vec(),
+                                }
+                                let oi = 0u64
+                                while oi < offsets.len() {
+                                    lrr_write_ptr_vec(mut payload, offsets[oi], 0u64, h.pointer_size)?
+                                    oi += 1u64
+                                }
+                                payload_patches.insert(bi3, payload)
+                            }
+                        }
+                        if arrays.contains(bi3) {
+                            let offsets2 = Vec.new<u64>()
+                            let bytes2 = match payload_patches.lookup(bi3) {
+                                .Some(v) => v,
+                                .None => Blend.payload_raw(target, b).to_vec(),
+                            }
+                            let words = bytes2.len() / h.pointer_size
+                            let k = 0u64
+                            while k < words {
+                                let at = k * h.pointer_size
+                                let addr = lrr_read_ptr_at(bytes2, at)
+                                if addr != 0u64 {
+                                    let hit2 = removed_id_addrs.contains(addr)
+                                    if removed_data_opt is .Some(set) {
+                                        if set.contains(addr) {
+                                            hit2 = true
+                                        }
+                                    }
+                                    if hit2 {
+                                        offsets2.push(at)
+                                    }
+                                }
+                                k += 1u64
+                            }
+                            if !offsets2.is_empty() {
+                                let payload2 = match payload_patches.remove(bi3) {
+                                    .Some(v) => v,
+                                    .None => Blend.payload_raw(target, b).to_vec(),
+                                }
+                                let oi2 = 0u64
+                                while oi2 < offsets2.len() {
+                                    lrr_write_ptr_vec(mut payload2, offsets2[oi2], 0u64, h.pointer_size)?
+                                    oi2 += 1u64
+                                }
+                                payload_patches.insert(bi3, payload2)
+                            }
+                        }
+                    }
+                }
+                bi3 += 1u64
+            }
+        }
+        idx = group_end
+    }
+    .Ok(())
+}

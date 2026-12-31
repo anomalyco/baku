@@ -3,7 +3,7 @@
 
 use crate::bmot::{BmotClip, KeyProvenance, RigKind};
 use anyhow::{Result, anyhow, bail, ensure};
-use ba_blend::rig::Armature;
+use ba_data_abi::blend::rig::Armature;
 use flate2::read::DeflateDecoder;
 use glam::{Mat3, Quat, Vec3};
 use std::collections::HashMap;

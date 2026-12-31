@@ -258,8 +258,8 @@ pub fn read_shape_keys(engine: &NativeEngine, mesh_data: Handle) -> Option<Shape
         let mut pts = Vec::with_capacity(count);
         for chunk in bytes.as_chunks::<12>().0.iter().take(count) {
             let rd = |b: [u8; 4]| match endian {
-                ba_blend::Endian::Little => f32::from_le_bytes(b),
-                ba_blend::Endian::Big => f32::from_be_bytes(b),
+                ba_data_abi::blend::Endian::Little => f32::from_le_bytes(b),
+                ba_data_abi::blend::Endian::Big => f32::from_be_bytes(b),
             };
             let x = rd([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let y = rd([chunk[4], chunk[5], chunk[6], chunk[7]]);
@@ -289,7 +289,7 @@ fn exact_positions(points: &[[f32; 3]]) -> HashMap<[u32; 3], usize> {
     exact
 }
 
-fn affine_gltf(affine: ba_scene_graph::Affine, to_gltf: DMat4) -> DMat4 {
+fn affine_gltf(affine: ba_data_abi::scene_graph::Affine, to_gltf: DMat4) -> DMat4 {
     let t = affine.map(f64::from);
     let matrix = DMat4::from_cols_array(&[
         t[0], t[4], t[8], 0., t[1], t[5], t[9], 0., t[2], t[6], t[10], 0., t[3], t[7], t[11], 1.,
@@ -821,7 +821,7 @@ pub fn sample_morph_weights_at(
         && let Ok(Some(key_h)) = engine.ptr(mesh_data, "key")
         && let Ok(Some((action, _))) = engine.bound_action(key_h)
         && let Ok(act_rec) = engine.value(action)
-        && let Some(parsed) = ba_blend::rig::action(act_rec)
+        && let Some(parsed) = ba_data_abi::blend::rig::action(act_rec)
     {
         for fcu in parsed
             .layers
@@ -848,7 +848,7 @@ pub fn sample_morph_weights_at(
     out
 }
 
-fn eval_keyframes_linear(keys: &[ba_blend::rig::Keyframe], frame: f32) -> Option<f32> {
+fn eval_keyframes_linear(keys: &[ba_data_abi::blend::rig::Keyframe], frame: f32) -> Option<f32> {
     if keys.is_empty() {
         return None;
     }

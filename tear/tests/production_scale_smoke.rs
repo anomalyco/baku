@@ -1194,7 +1194,7 @@ fn object_first_material(scene: u64, name: &str) -> u32 {
     slots[0]
 }
 
-fn decode_exported_snapshot(descriptor: &[u8], arena: &[u8]) -> ba_scene_graph::Snapshot {
+fn decode_exported_snapshot(descriptor: &[u8], arena: &[u8]) -> ba_data_abi::scene_graph::Snapshot {
     assert!(descriptor.len() >= 128 && &descriptor[..4] == b"BSG1");
     let count = u32::from_le_bytes(descriptor[24..28].try_into().unwrap()) as usize;
     assert_eq!(descriptor.len(), 128 + count * 64);
@@ -1212,7 +1212,7 @@ fn decode_exported_snapshot(descriptor: &[u8], arena: &[u8]) -> ba_scene_graph::
         offset += length + padding;
     }
     assert_eq!(offset, arena.len());
-    ba_scene_graph::Snapshot::read_payloads(
+    ba_data_abi::scene_graph::Snapshot::read_payloads(
         descriptor,
         std::io::Cursor::new(&payloads),
         payloads.len() as u64,
@@ -1224,7 +1224,7 @@ fn export_scene_snapshot(
     engine: &mut NativeEngine,
     overlay: &mut EngineOverlay,
     frame: u32,
-) -> ba_scene_graph::Snapshot {
+) -> ba_data_abi::scene_graph::Snapshot {
     let temp = tempfile::tempdir().unwrap();
     let descriptor_path = temp.path().join("scene.bsg1");
     let arena_path = temp.path().join("scene.arena");
@@ -1244,7 +1244,7 @@ fn export_scene_snapshot(
     decode_exported_snapshot(&descriptor, &arena)
 }
 
-fn snapshot_string(snapshot: &ba_scene_graph::Snapshot, hash: ba_scene_graph::H) -> Option<String> {
+fn snapshot_string(snapshot: &ba_data_abi::scene_graph::Snapshot, hash: ba_data_abi::scene_graph::H) -> Option<String> {
     let bytes = snapshot.bytes(hash)?;
     if bytes.len() < 8 {
         return None;
@@ -1256,14 +1256,14 @@ fn snapshot_string(snapshot: &ba_scene_graph::Snapshot, hash: ba_scene_graph::H)
 }
 
 fn snapshot_entity_named(
-    snapshot: &ba_scene_graph::Snapshot,
+    snapshot: &ba_data_abi::scene_graph::Snapshot,
     name: &str,
-) -> Option<ba_scene_graph::Entity> {
+) -> Option<ba_data_abi::scene_graph::Entity> {
     ba_core::scene::entities(snapshot)
         .find(|entity| snapshot_string(snapshot, entity.name).as_deref() == Some(name))
 }
 
-fn entity_world_position(snapshot: &ba_scene_graph::Snapshot, name: &str) -> [f32; 3] {
+fn entity_world_position(snapshot: &ba_data_abi::scene_graph::Snapshot, name: &str) -> [f32; 3] {
     let e = snapshot_entity_named(snapshot, name).unwrap_or_else(|| panic!("missing {name}"));
     [e.transform[3], e.transform[7], e.transform[11]]
 }

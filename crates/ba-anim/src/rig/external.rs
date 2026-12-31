@@ -4,7 +4,7 @@
 use super::{ObjectSpace, Rig};
 use crate::armature::convert_local;
 use anyhow::{Context, Result, ensure};
-use ba_blend::{
+use ba_data_abi::blend::{
     Value,
     pose::{self, Constraint},
 };

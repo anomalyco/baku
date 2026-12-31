@@ -25,7 +25,7 @@ fn png(path: &Path, id: u8, frame: u8) {
 fn sequence(dir: &Path, id: u8) {
     fs::create_dir_all(dir).unwrap();
     for f in [1, 2] {
-        png(&ba_frames::path(dir, f), id, f as u8);
+        png(&ba_data_abi::frames::path(dir, f), id, f as u8);
     }
 }
 
@@ -36,7 +36,7 @@ fn check_frames(p: &Project, take: &Take, dir: &Path) {
     for (f, pinned) in [1, 2].into_iter().zip(frames) {
         assert_eq!(
             pinned.blob.sha256,
-            ba_frames::file_hash(&ba_frames::path(dir, f)).unwrap()
+            ba_data_abi::frames::file_hash(&ba_data_abi::frames::path(dir, f)).unwrap()
         );
         p.check_blob(&pinned.blob).unwrap();
     }
@@ -198,8 +198,8 @@ fn p_auto_take_paths() {
         reject(&rel);
         fs::write(dir.join("frame_0001.png"), b"not a png").unwrap();
         reject(&rel);
-        png(&ba_frames::path(&dir, 1), 2, 1);
-        png(&ba_frames::path(&dir, gap), 2, 2);
+        png(&ba_data_abi::frames::path(&dir, 1), 2, 1);
+        png(&ba_data_abi::frames::path(&dir, gap), 2, 2);
         reject(&rel);
         let valid = rel.join("frame_0001.png");
         reject(&root.join(&valid));

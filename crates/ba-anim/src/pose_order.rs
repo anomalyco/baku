@@ -9,7 +9,7 @@
 //! matter: every bone on a cycle has to keep its saved matrix through all
 //! of its evaluation stages. A pose with an IK solver is not ordered here.
 use anyhow::{Context, Result, ensure};
-use ba_blend::{Value, pose::Pose, rig::Armature};
+use ba_data_abi::blend::{Value, pose::Pose, rig::Armature};
 use glam::Mat4;
 use std::collections::{HashMap, VecDeque};
 

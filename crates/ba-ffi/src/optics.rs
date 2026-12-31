@@ -14,7 +14,7 @@ use ba_fluid_gpu::{
     materials::{BeerLambertLiquidShader as Look, liquid_material_preset},
     precipitation::{PuddlePreset, RainConfig},
 };
-use ba_scene_graph::{
+use ba_data_abi::scene_graph::{
     MaterialGraph,
     shader::{Link, Node, Value::*},
 };
@@ -373,7 +373,7 @@ fn build_body_graph(d: &mut Document, l: &Look, bo: &BodyOptics) -> Result<Mater
                 [bo.color_thin[0], bo.color_thin[1], bo.color_thin[2], 1.0],
             ],
         )?;
-        let hash = ba_scene_graph::wire::slab_hash(13, 8, 16, 257, &ramp_data);
+        let hash = ba_data_abi::scene_graph::wire::slab_hash(13, 8, 16, 257, &ramp_data);
         shader::set(&mut g, ramp_id, "color_ramp", Array(hash))?;
         d.textures.arrays.insert(hash, ramp_data);
         shader::link(&mut g, pigment, "result", ramp_id, "fac")?;

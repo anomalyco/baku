@@ -3,8 +3,8 @@
 //! carry the two varying inputs; the worker restores the closure before SVM
 //! compilation. No file name or arbitrary socket name comes from the asset.
 use super::{BlenderNode, Definition, MaterialGraph, Node, Value, texture_definition};
-use ba_blend::Blend;
-use ba_scene_graph::{H, shader::Link, wire};
+use ba_data_abi::blend::Blend;
+use ba_data_abi::scene_graph::{H, shader::Link, wire};
 
 /// Every socket stays linkable: strand attributes and textures drive melanin,
 /// tint and the random terms as often as color.

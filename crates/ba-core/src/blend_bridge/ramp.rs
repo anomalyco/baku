@@ -2,8 +2,8 @@
 //! Mirrors `BKE_colorband_evaluate` so HSV/HSL, B-spline, cardinal, ease and
 //! constant interpolation match the Cycles color-ramp node.
 use anyhow::{Result, ensure};
-use ba_blend::material::ColorRamp;
-use ba_scene_graph::{Scene, shader::Value};
+use ba_data_abi::blend::material::ColorRamp;
+use ba_data_abi::scene_graph::{Scene, shader::Value};
 
 const BLEND_RGB: u8 = 0;
 const BLEND_HSV: u8 = 1;
@@ -311,7 +311,7 @@ pub(super) fn ramp(scene: &mut Scene, band: &ColorRamp) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_blend::material::RampStop;
+    use ba_data_abi::blend::material::RampStop;
 
     fn band(interp: u8, hue: u8, mode: u8, stops: &[(f32, [f32; 4])]) -> ColorRamp {
         ColorRamp {

@@ -1,7 +1,7 @@
 //! Cycles uses geometric normals for entirely flat surfaces. A custom
 //! split-normal layer takes precedence even when all faces are sharp.
-use ba_blend::{Blend, Value};
-use ba_scene_graph::{Scene, wire};
+use ba_data_abi::blend::{Blend, Value};
+use ba_data_abi::scene_graph::{Scene, wire};
 use std::collections::HashSet;
 
 fn split(mesh: Value<'_>) -> bool {

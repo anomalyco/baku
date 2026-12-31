@@ -7,7 +7,7 @@
 //! blend bridge, so every edit here is real `.blend` animation data.
 
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError, unique_name};
-use ba_blend::{Blend, Endian, Value};
+use ba_data_abi::blend::{Blend, Endian, Value};
 use std::collections::HashSet;
 
 const DEFAULT_FRAME_START: f32 = -1_048_574.0;
@@ -51,7 +51,7 @@ impl KeyData {
         }
     }
 
-    fn from_keyframe(key: &ba_blend::rig::Keyframe) -> Self {
+    fn from_keyframe(key: &ba_data_abi::blend::rig::Keyframe) -> Self {
         Self {
             frame: key.frame,
             value: key.value,
@@ -982,7 +982,7 @@ fn finalize_container(e: &mut Edit<'_>, container: &Container) -> Result<()> {
 
 fn curve_spec_from_file(
     action_value: Value<'_>,
-    curve: &ba_blend::rig::FCurve,
+    curve: &ba_data_abi::blend::rig::FCurve,
     path_field: &str,
 ) -> CurveSpec {
     let (path_old, bezt_old) = action_value
@@ -1027,7 +1027,7 @@ fn plan_layered(
         .get(action_old)
         .filter(|value| value.ty() == "bAction")
         .ok_or_else(|| ShimError::missing(format!("missing action {action_old:#x}")))?;
-    let parsed = ba_blend::rig::action(action_value)
+    let parsed = ba_data_abi::blend::rig::action(action_value)
         .ok_or_else(|| ShimError::invalid("invalid action block"))?;
     let path_field = fcurve_path_field(file)?;
     let slot_addrs = value_addr_array(file, action_value, "slot_array", "slot_array_num");
@@ -1266,7 +1266,7 @@ impl NativeEngine {
             target = tree;
             namespace_owner = tree_namespace;
             if !action_path.starts_with("nodes[") {
-                let parsed = ba_blend::material::NodeTree::from_value(tree);
+                let parsed = ba_data_abi::blend::material::NodeTree::from_value(tree);
                 if ty == "bNodeSocket" {
                     let found = parsed.nodes.iter().find_map(|node| {
                         if let Some(index) = node
@@ -1373,7 +1373,7 @@ impl NativeEngine {
             && target.ty() == "bNodeTree"
             && let Ok(owner_handle) = self.handle(target_key)
             && let Ok((record, leaf)) = self.resolve_record(owner_handle, &action_path)
-            && let Some(action) = file.get(action_old).and_then(ba_blend::rig::action)
+            && let Some(action) = file.get(action_old).and_then(ba_data_abi::blend::rig::action)
             && !action
                 .slot_fcurves(slot_handle)
                 .any(|c| c.rna_path == action_path)
@@ -1809,7 +1809,7 @@ impl NativeEngine {
                 return Ok(());
             };
             let owner = action.owner();
-            let action = ba_blend::rig::action(engine.value(action)?)
+            let action = ba_data_abi::blend::rig::action(engine.value(action)?)
                 .ok_or_else(|| ShimError::invalid("invalid action data"))?;
             let curves: Vec<u64> = (action.slot_fcurves(slot))
                 .filter(|curve| channels.iter().any(|(path, _)| *path == curve.rna_path))
@@ -2165,7 +2165,7 @@ impl NativeEngine {
                 && engine
                     .document()
                     .get(act)
-                    .and_then(ba_blend::rig::action)
+                    .and_then(ba_data_abi::blend::rig::action)
                     .is_some_and(|action| !action.slots.is_empty())
             {
                 action_old = act;
@@ -2218,7 +2218,7 @@ impl NativeEngine {
                 .get(action_old)
                 .filter(|value| value.ty() == "bAction")
                 .ok_or_else(|| ShimError::missing("new NLA action is missing"))?;
-            let parsed = ba_blend::rig::action(action_value)
+            let parsed = ba_data_abi::blend::rig::action(action_value)
                 .ok_or_else(|| ShimError::invalid("invalid NLA action block"))?;
             let slot = parsed
                 .slots
@@ -2878,7 +2878,7 @@ fn prepared_container(e: &mut Edit<'_>, owner: &AnimOwner) -> Result<Container> 
                 owner.action_old
             )));
         };
-        let parsed = ba_blend::rig::action(action_value)
+        let parsed = ba_data_abi::blend::rig::action(action_value)
             .ok_or_else(|| ShimError::invalid("invalid action block"))?;
         let use_layered = !parsed.layers.is_empty() || (parsed.fcurves.is_empty() && supported);
         if !use_layered {
@@ -3109,7 +3109,7 @@ fn existing_container(file: &Blend<'_>, owner: &AnimOwner) -> Result<Option<Cont
         .get(owner.action_old)
         .filter(|value| value.ty() == "bAction")
         .ok_or_else(|| ShimError::missing(format!("missing action {:#x}", owner.action_old)))?;
-    let parsed = ba_blend::rig::action(action_value)
+    let parsed = ba_data_abi::blend::rig::action(action_value)
         .ok_or_else(|| ShimError::invalid("invalid action block"))?;
     let path_field = fcurve_path_field(file)?;
     if parsed.layers.is_empty() && !parsed.fcurves.is_empty() {
@@ -3385,7 +3385,7 @@ mod tests {
         [transform[3], transform[7], transform[11]]
     }
 
-    fn action_curves(engine: &NativeEngine, slot: i32) -> Vec<ba_blend::rig::FCurve> {
+    fn action_curves(engine: &NativeEngine, slot: i32) -> Vec<ba_data_abi::blend::rig::FCurve> {
         let action = engine.document().actions().next().expect("action exists");
         action.slot_fcurves(slot).cloned().collect()
     }
@@ -3936,7 +3936,7 @@ mod nla_layer_tests {
         let action_old = {
             let file = engine.document();
             let value = file.get(object.old()).unwrap();
-            let data = ba_blend::rig::anim_data(value).expect("anim data");
+            let data = ba_data_abi::blend::rig::anim_data(value).expect("anim data");
             assert_eq!(data.tracks.len(), 1);
             assert_eq!(data.tracks[0].strips.len(), 1);
             let s = &data.tracks[0].strips[0];
@@ -3975,7 +3975,7 @@ mod nla_layer_tests {
         assert_eq!(replaced, strip);
         let file = engine.document();
         let value = file.get(object.old()).unwrap();
-        let data = ba_blend::rig::anim_data(value).expect("anim data");
+        let data = ba_data_abi::blend::rig::anim_data(value).expect("anim data");
         assert_eq!(data.tracks.len(), 1);
         assert_eq!(data.tracks[0].strips.len(), 1);
         let s = &data.tracks[0].strips[0];

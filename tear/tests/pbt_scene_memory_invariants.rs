@@ -2,7 +2,7 @@
 //! duplication across `.blend` streaming saves, `CachedLower` BSG1 reuse, lazy
 //! `PreviewPolygons`, single-parse opens, and direct local `CYCLES` dispatch.
 
-use ba_blend::{AddedBlockSpec, Blend, BlockDelta, Compression};
+use ba_data_abi::blend::{AddedBlockSpec, Blend, BlockDelta, Compression};
 use ba_commands::render_executor::{self, Operation, Outcome, RenderExecutor, Task};
 use ba_commands::{CommandContext, HandlerRegistry, SessionState};
 use ba_core::dom::{Kind, NativeEngine, ResetSpec};
@@ -265,7 +265,7 @@ fn p_mem_2_cached_lower_reuse_parity_without_mesh_copies() {
 
             let fresh = NativeEngine::open(&path).unwrap();
             let fresh_snap = fresh.snapshot();
-            let streams = |s: &ba_scene_graph::Snapshot| {
+            let streams = |s: &ba_data_abi::scene_graph::Snapshot| {
                 let mut v: Vec<_> = s
                     .directory_hashes(s.root_record().geometry)
                     .unwrap()

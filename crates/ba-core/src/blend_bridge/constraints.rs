@@ -4,8 +4,8 @@
 use super::animation;
 use super::rigs::Pose;
 use super::{Id, Scene, matrix};
-use ba_blend::pose::Constraint;
-use ba_blend::{Blend, Value};
+use ba_data_abi::blend::pose::Constraint;
+use ba_data_abi::blend::{Blend, Value};
 use glam::{Mat4, Vec3};
 use std::collections::{HashMap, HashSet};
 
@@ -281,7 +281,7 @@ pub(super) fn solve(
         }
         let mut ok = true;
         if object.ptr("constraints.first") != 0 {
-            match ba_blend::pose::constraints(object) {
+            match ba_data_abi::blend::pose::constraints(object) {
                 Err(_) => ok = false,
                 Ok(constraints) => {
                     let raw: Vec<_> = object.list("constraints").collect();
@@ -351,7 +351,7 @@ pub(super) fn solve(
 }
 
 pub(super) fn constraint_targets(object: Value<'_>) -> Option<Vec<u64>> {
-    let constraints = ba_blend::pose::constraints(object).ok()?;
+    let constraints = ba_data_abi::blend::pose::constraints(object).ok()?;
     let raw: Vec<_> = object.list("constraints").collect();
     if raw.len() != constraints.len() {
         return None;
@@ -546,7 +546,7 @@ fn floor_constraint(
         .ok()?;
     if c.influence < 1.0 {
         let mut c_blend = c.clone();
-        c_blend.kind = ba_blend::pose::COPY_TRANSFORMS;
+        c_blend.kind = ba_data_abi::blend::pose::COPY_TRANSFORMS;
         c_blend.data_flags = 0;
         ba_anim::constraints::apply(&c_blend, owner, Some(solved)).ok()
     } else {
@@ -719,7 +719,7 @@ fn apply_distance_limit(
 #[cfg(test)]
 fn damped_track(pose: Mat4, target: Mat4, track_axis: i32) -> Option<Mat4> {
     let constraint = Constraint {
-        kind: ba_blend::pose::DAMPED_TRACK,
+        kind: ba_data_abi::blend::pose::DAMPED_TRACK,
         track_axis,
         ..Default::default()
     };
@@ -754,7 +754,7 @@ mod tests {
             let pose = translate * rotation(xyz) * scale;
             let expected = translate * rotation(xyz.map(|a| a.clamp(-0.45, 0.45))) * scale;
             let constraint = Constraint {
-                kind: ba_blend::pose::LIMIT_ROTATION,
+                kind: ba_data_abi::blend::pose::LIMIT_ROTATION,
                 data_flags: 7,
                 euler_order: 1,
                 min: [-0.45; 3],
@@ -771,7 +771,7 @@ mod tests {
         let pose = Mat4::from_translation(Vec3::new(1., 2., 3.));
         let target = Mat4::from_translation(Vec3::new(5., 0., 0.));
         let constraint = Constraint {
-            kind: ba_blend::pose::CHILD_OF,
+            kind: ba_data_abi::blend::pose::CHILD_OF,
             data_flags: 0x1ff,
             inverse: Mat4::from_translation(Vec3::new(-1., 0., 0.)).to_cols_array_2d(),
             influence: 0.5,

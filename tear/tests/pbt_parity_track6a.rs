@@ -295,7 +295,7 @@ mod pc23 {
     use crate::{SceneStore, blend_bridge::load_blend_to_store, scene};
     use anyhow::{Context, ensure};
     use ba_anim::rig::Rig;
-    use ba_scene_graph::Scene;
+    use ba_data_abi::scene_graph::Scene;
     use glam::{Mat4, Vec3};
     use std::fs;
 
@@ -314,7 +314,7 @@ mod pc23 {
         }
     }
 
-    fn patch(file: &mut ba_blend::Blend<'_>, old: u64, key: &str, bytes: &[u8]) -> Result<()> {
+    fn patch(file: &mut ba_data_abi::blend::Blend<'_>, old: u64, key: &str, bytes: &[u8]) -> Result<()> {
         let field = file
             .get(old)
             .context("block")?
@@ -332,7 +332,7 @@ mod pc23 {
         let mut rng = Rng(0x23_7a_9c_41);
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("pc23.blend");
-        let mut b = ba_blend::Blend::parse(FIXTURE)?;
+        let mut b = ba_data_abi::blend::Blend::parse(FIXTURE)?;
         let sc = b.ids("SC").next().context("scene")?.old();
         let lift = b
             .ids("KE")
@@ -368,9 +368,9 @@ mod pc23 {
         let actions: Vec<_> = b.actions().collect();
         let mut nla = ba_anim::action::anim_data(rig_obj).context("rig animation")?;
         let key = (r#"pose.bones["Bone"].location"#.to_string(), 0);
-        nla.tracks = vec![ba_blend::rig::NlaTrack {
+        nla.tracks = vec![ba_data_abi::blend::rig::NlaTrack {
             flags: 0,
-            strips: vec![ba_blend::rig::NlaStrip {
+            strips: vec![ba_data_abi::blend::rig::NlaStrip {
                 action: nla.action,
                 slot_handle: nla.slot_handle,
                 start: 10.,
@@ -389,7 +389,7 @@ mod pc23 {
         }];
         nla.action = 0;
         let mut twist_file =
-            Blend::parse(include_bytes!("../../crates/ba-blend/tests/surfaces.blend"))?;
+            Blend::parse(include_bytes!("../../blood/ba-blend/testdata/surfaces.blend"))?;
         let owner = twist_file
             .ids("OB")
             .find(|o| o.id_name() == "Twist Rig")
@@ -454,7 +454,7 @@ mod pc23 {
             let time = frame as f32 + sub - 1.;
             let x = time.min(max_x);
             let shape = curval.clamp(0., 1.);
-            let file = ba_blend::Blend::parse(b.as_bytes())?;
+            let file = ba_data_abi::blend::Blend::parse(b.as_bytes())?;
             let rig = Rig::read(&file, "Rig", &["Skin"])?;
             let n = segments as usize;
             ensure!(
@@ -586,7 +586,7 @@ mod pc23 {
 mod pc24 {
     use super::super::*;
     use anyhow::Context;
-    use ba_blend::scene::InstanceLimits;
+    use ba_data_abi::blend::scene::InstanceLimits;
     use glam::Mat4;
 
     /// P-PC-24: 1024 seeded collection instance offsets and signed scales,
@@ -594,7 +594,7 @@ mod pc24 {
     #[test]
     fn collection_instance_offset_hierarchy_determinism() -> Result<()> {
         let mut file = Blend::parse(include_bytes!(
-            "../../crates/ba-blend/tests/instances.blend"
+            "../../blood/ba-blend/testdata/instances.blend"
         ))?;
         let instance = file.objects().find(|o| o.name == "Instance").unwrap();
         let local = file.objects().find(|o| o.name == "Local").unwrap();
@@ -644,13 +644,13 @@ mod pc24 {
             let a = file.collection_instances_with(
                 &objects,
                 &roots,
-                ba_blend::scene::InstanceMode::Render,
+                ba_data_abi::blend::scene::InstanceMode::Render,
                 limits,
             )?;
             let b = file.collection_instances_with(
                 &objects,
                 &roots,
-                ba_blend::scene::InstanceMode::Render,
+                ba_data_abi::blend::scene::InstanceMode::Render,
                 limits,
             )?;
             assert_eq!(a.len(), 1);
@@ -712,7 +712,7 @@ mod pc24 {
 #[cfg(feature = "standalone-mbt")]
 mod pc25 {
     use anyhow::{Context, Result, ensure};
-    use ba_blend::{Blend, mesh::Mesh};
+    use ba_data_abi::blend::{Blend, mesh::Mesh};
     use glam::Vec3;
     fn bounds(mesh: &Mesh) -> (Vec3, Vec3) {
         assert!(!mesh.positions.is_empty() && mesh.face_count() > 0);
@@ -732,9 +732,9 @@ mod pc25 {
     /// Patch the authored fields, then test all four generators each trial.
     #[test]
     fn hair_curves_text_metaball_finite_bounded() -> Result<()> {
-        let mut file = Blend::parse(include_bytes!("../../crates/ba-blend/tests/surfaces.blend"))?;
+        let mut file = Blend::parse(include_bytes!("../../blood/ba-blend/testdata/surfaces.blend"))?;
         let mut curve = Blend::parse(include_bytes!(
-            "../../crates/ba-blend/tests/instances.blend"
+            "../../blood/ba-blend/testdata/instances.blend"
         ))?;
         let tube = curve
             .objects()
@@ -795,7 +795,7 @@ mod pc25 {
                 0.005 + unit() * 0.025,
             ];
             file.patch_in(hair, radius_data, 0, &radii)?;
-            let strands = ba_blend::strands::tessellate(&file, hair).context("hair")?;
+            let strands = ba_data_abi::blend::strands::tessellate(&file, hair).context("hair")?;
             assert_eq!(strands.positions.len(), 18);
             for (i, ring) in strands.positions.as_chunks::<6>().0.iter().enumerate() {
                 for &p in ring {
@@ -809,7 +809,7 @@ mod pc25 {
             let diameter = 0.01 + 0.04 * unit();
             file.patch_f32(part, scale, &[diameter])?;
             let parents =
-                ba_blend::strands::particle_paths(file.get(modifier).unwrap(), &plane, &mut 10000)
+                ba_data_abi::blend::strands::particle_paths(file.get(modifier).unwrap(), &plane, &mut 10000)
                     .context("parent hairs")?;
             assert_eq!(parents.positions.len(), 54);
             for strand in parents.positions.as_chunks::<18>().0 {
@@ -824,7 +824,7 @@ mod pc25 {
             }
             let tube_radius = 0.02 + unit() * 0.45;
             curve.patch_f32(tube, depth, &[tube_radius])?;
-            let (a, b) = bounds(&ba_blend::curves::tessellate(&curve, tube).context("curve")?);
+            let (a, b) = bounds(&ba_data_abi::blend::curves::tessellate(&curve, tube).context("curve")?);
             assert!(
                 (b.z - 2.).abs() < 1e-5 && a.z.abs() < 1e-5 && (b.x - tube_radius).abs() < 1e-5
             );
@@ -832,7 +832,7 @@ mod pc25 {
             let extrude = 0.04 + unit() * 0.15;
             file.patch_f32(text, text_size, &[size])?;
             file.patch_f32(text, text_depth, &[extrude])?;
-            let (a, b) = bounds(&ba_blend::font::tessellate(&file, text).context("text")?);
+            let (a, b) = bounds(&ba_data_abi::blend::font::tessellate(&file, text).context("text")?);
             assert!(
                 (b.z - a.z - 2. * extrude).abs() < 1e-5
                     && (b.y - a.y) > 0.4 * size
@@ -840,7 +840,7 @@ mod pc25 {
             );
             let r = 0.8 + unit() * 0.5;
             file.patch_in(ball, elem, rad, &[r])?;
-            let blob = ba_blend::metaballs::tessellate(&file, ball).context("metaball")?;
+            let blob = ba_data_abi::blend::metaballs::tessellate(&file, ball).context("metaball")?;
             let (a, b) = bounds(&blob);
             let extent = r * (1. - (0.5f32 / 2.).cbrt()).sqrt();
             assert!(
@@ -856,7 +856,7 @@ mod pc26 {
     use crate::glb;
     use crate::scene;
     use anyhow::Result;
-    use ba_scene_graph::{Entity, MaterialGraph, Mesh, Scene};
+    use ba_data_abi::scene_graph::{Entity, MaterialGraph, Mesh, Scene};
     use glam::Vec3;
 
     fn id(n: u32) -> [u8; 16] {

@@ -3,7 +3,7 @@
 //! cancellation or error) so no frame seek or temporary modifier mute ever leaks.
 use super::{jobs, watch};
 use ba_anim::rig::Rig as AnimRig;
-use ba_blend::{Value as BlendValue, scene::ObjectType};
+use ba_data_abi::blend::{Value as BlendValue, scene::ObjectType};
 use ba_core::dom::{Handle, Kind, NativeEngine};
 use ba_core::engine_abi::watch::{
     TOTAL,
@@ -872,9 +872,9 @@ fn align_quat_hemisphere(q: glam::Quat, prev: glam::Quat) -> glam::Quat {
 /// Build split `BSG1` attribute slabs (`positions`, `normals`, `indices`, `uv`, `edge`)
 /// from an evaluated mesh and its BSG1 snapshot.
 pub fn split_evaluated_mesh(
-    graph: &ba_scene_graph::Snapshot,
+    graph: &ba_data_abi::scene_graph::Snapshot,
     mesh: &ba_core::dom::eval::EvaluatedMesh,
-    authored: Option<&ba_blend::mesh::Mesh>,
+    authored: Option<&ba_data_abi::blend::mesh::Mesh>,
 ) -> Result<BsgSplitMesh> {
     use std::sync::Arc;
 
@@ -1327,10 +1327,10 @@ fn capture_rest_skins_inner(
 struct ResolvedClipSource<'a> {
     rig_name: String,
     rig_ob: BlendValue<'a>,
-    armature: ba_blend::rig::Armature,
+    armature: ba_data_abi::blend::rig::Armature,
     clip_name: String,
     action_name: String,
-    action: Option<(i32, ba_blend::rig::Action)>,
+    action: Option<(i32, ba_data_abi::blend::rig::Action)>,
     start_frame: i32,
     end_frame: i32,
     fps: f32,
@@ -1340,7 +1340,7 @@ struct ResolvedClipSource<'a> {
 
 fn resolve_primary_rig<'a>(
     engine: &'a NativeEngine,
-) -> Option<(String, String, BlendValue<'a>, ba_blend::rig::Armature)> {
+) -> Option<(String, String, BlendValue<'a>, ba_data_abi::blend::rig::Armature)> {
     let file = engine.document();
     let scene_h = engine.active_scene().ok()?;
     let scene = engine.value(scene_h).ok()?;
@@ -1395,12 +1395,12 @@ fn resolve_primary_rig<'a>(
 }
 
 fn find_action_for_clip(
-    file: &ba_blend::Blend<'_>,
+    file: &ba_data_abi::blend::Blend<'_>,
     actor_name: &str,
     rig_name: &str,
     requested: &str,
     studio_action_hint: Option<&str>,
-) -> Option<(String, i32, ba_blend::rig::Action)> {
+) -> Option<(String, i32, ba_data_abi::blend::rig::Action)> {
     let candidates = [
         studio_action_hint.unwrap_or(""),
         requested,
@@ -1416,7 +1416,7 @@ fn find_action_for_clip(
         if let Some(raw) = file
             .ids("AC")
             .find(|a| a.id_name() == cand || a.id_name().eq_ignore_ascii_case(cand))
-            && let Some(act) = ba_blend::rig::action(raw)
+            && let Some(act) = ba_data_abi::blend::rig::action(raw)
         {
             let ob_slot = format!("OB{rig_name}");
             let slot_handle = act
@@ -1477,12 +1477,12 @@ fn resolve_clip_source<'a>(
         studio_active_clip = Some(ac.to_owned());
     }
 
-    let bound_pair = ba_blend::rig::anim_data(rig_ob).and_then(|ad| {
+    let bound_pair = ba_data_abi::blend::rig::anim_data(rig_ob).and_then(|ad| {
         if ad.action == 0 {
             return None;
         }
         let raw = file.get(ad.action)?;
-        let act = ba_blend::rig::action(raw)?;
+        let act = ba_data_abi::blend::rig::action(raw)?;
         let slot = if ad.slot_handle != 0 {
             ad.slot_handle
         } else {
@@ -1696,7 +1696,7 @@ pub fn clip_cache_signature(
                 hasher.update(&k.handle_right[1].to_le_bytes());
             }
         }
-    } else if let Ok(Some(pose)) = ba_blend::pose::pose(src.rig_ob) {
+    } else if let Ok(Some(pose)) = ba_data_abi::blend::pose::pose(src.rig_ob) {
         for ch in &pose.channels {
             hasher.update(ch.name.as_bytes());
             for f in ch.location {
@@ -1814,7 +1814,7 @@ pub fn capture_bmot_chunks(
 
     // Determine whether the requested action is currently bound on `src.rig_ob` so `AnimRig::read`
     // evaluates it directly; otherwise sample F-curves directly against the rig's rest skeleton.
-    let bound_act_name = ba_blend::rig::anim_data(src.rig_ob)
+    let bound_act_name = ba_data_abi::blend::rig::anim_data(src.rig_ob)
         .and_then(|ad| (ad.action != 0).then(|| engine.document().get(ad.action)).flatten())
         .map(|v| v.id_name().to_owned());
     let can_use_anim_rig = src.action.is_none()
@@ -1834,12 +1834,12 @@ pub fn capture_bmot_chunks(
     } else {
         None
     };
-    let pose_opt = ba_blend::pose::pose(src.rig_ob).ok().flatten();
-    let curves_vec: Vec<&ba_blend::rig::FCurve> = match src.action {
+    let pose_opt = ba_data_abi::blend::pose::pose(src.rig_ob).ok().flatten();
+    let curves_vec: Vec<&ba_data_abi::blend::rig::FCurve> = match src.action {
         Some((slot_h, ref act)) => act.fcurves.iter().chain(act.slot_fcurves(slot_h)).collect(),
         None => Vec::new(),
     };
-    let mut curve_map: HashMap<(&str, i32), &ba_blend::rig::FCurve> = HashMap::new();
+    let mut curve_map: HashMap<(&str, i32), &ba_data_abi::blend::rig::FCurve> = HashMap::new();
     for c in &curves_vec {
         curve_map.insert((c.rna_path.as_str(), c.array_index), *c);
     }

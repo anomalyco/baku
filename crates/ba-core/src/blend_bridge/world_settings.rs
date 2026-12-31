@@ -1,7 +1,7 @@
 //! Scene-level settings associated with the active Blender 5.0+ world.
 use anyhow::Result;
-use ba_blend::{Blend, Value};
-use ba_scene_graph::{Scene, wire};
+use ba_data_abi::blend::{Blend, Value};
+use ba_data_abi::scene_graph::{Scene, wire};
 use std::cell::Cell;
 use std::fmt::Write;
 
@@ -162,7 +162,7 @@ fn view(scene: &mut Scene, settings: Value<'_>) -> Result<()> {
     }
     let look = settings.string("look");
     scene.color.look = if look.is_empty() || look == "None" {
-        ba_scene_graph::NULL
+        ba_data_abi::scene_graph::NULL
     } else {
         scene.resources.string(look)?
     };

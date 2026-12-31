@@ -4,7 +4,7 @@
 //! All properties run directly against `NativeEngine`, `ba_blend`, `ba_core::blend_bridge`,
 //! `ba_scene_graph`, and `ba_ffi` with zero Blender runtime.
 
-use ba_blend::Blend;
+use ba_data_abi::blend::Blend;
 use ba_core::dom::{
     Handle, Kind, NativeEngine,
     frame_data::{self, BINDING_KEY, DeformSample, FrameEvaluator},
@@ -14,7 +14,7 @@ use ba_ffi::{
     BA_INVALID_ID, BaStatus, ba_curves_set_attribute, ba_curves_update, ba_scene_curves_shape,
     ba_scene_curves_uv, ba_scene_materials, with_engine_scene,
 };
-use ba_scene_graph::{Id, MaterialGraph, Scene, Snapshot, shader::Value as ShaderValue};
+use ba_data_abi::scene_graph::{Id, MaterialGraph, Scene, Snapshot, shader::Value as ShaderValue};
 use serde_json::json;
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -318,12 +318,12 @@ fn p_hair_1_bahair03_named_attributes_widths_domains_and_surface_uv() {
         prop_assert!(edited);
         engine.flush_deferred().unwrap();
 
-        // 1. Round-trip through exact .blend bytes and ba_blend::strands::attributes.
+        // 1. Round-trip through exact .blend bytes and ba_data_abi::blend::strands::attributes.
         let saved = engine.exact_save().to_vec();
         let blend = Blend::parse(&saved).expect("parse saved blend");
         let cv = blend.ids("CV").next().expect("Curves ID present");
         let (pts, strs, parsed_attrs) =
-            ba_blend::strands::attributes(cv).expect("strands::attributes");
+            ba_data_abi::blend::strands::attributes(cv).expect("strands::attributes");
         prop_assert_eq!(pts, point_count);
         prop_assert_eq!(strs, strand_count);
         let found = parsed_attrs

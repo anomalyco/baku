@@ -1,6 +1,6 @@
 use super::*;
 use crate::{Op, PinnedFrame, Source, reel::Reel};
-use ba_frames::{Frozen, verify};
+use ba_data_abi::frames::{Frozen, verify};
 use image::{DynamicImage, ImageFormat, imageops::FilterType};
 
 fn png(image: DynamicImage, [w, h]: [u32; 2]) -> Result<Vec<u8>> {

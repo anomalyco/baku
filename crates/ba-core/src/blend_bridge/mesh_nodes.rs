@@ -4,7 +4,7 @@
 //! mesh joining. Element order follows Blender exactly.
 
 use anyhow::{Context, Result, bail, ensure};
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     mesh::{AttributeValues, Mesh as BlendMesh, MeshDomain},
 };
@@ -675,12 +675,12 @@ impl Geo {
         let mut decoded_custom_normal: Option<(Domain, Vec<[f32; 3]>)> = None;
         let custom_normals = match &mesh.custom_normals {
             None => false,
-            Some(ba_blend::mesh::CustomNormals::Encoded(_, v))
+            Some(ba_data_abi::blend::mesh::CustomNormals::Encoded(_, v))
                 if v.iter().all(|n| *n == [0, 0]) =>
             {
                 true
             }
-            Some(ba_blend::mesh::CustomNormals::Float(dom, vals)) => {
+            Some(ba_data_abi::blend::mesh::CustomNormals::Float(dom, vals)) => {
                 let d = match dom {
                     MeshDomain::Point => Some(Domain::Point),
                     MeshDomain::Face => Some(Domain::Face),
@@ -692,7 +692,7 @@ impl Geo {
                 }
                 true
             }
-            Some(ba_blend::mesh::CustomNormals::Encoded(MeshDomain::Corner, pairs))
+            Some(ba_data_abi::blend::mesh::CustomNormals::Encoded(MeshDomain::Corner, pairs))
                 if pairs.len() == mesh.corner_verts.len() =>
             {
                 let tmp_geo = Geo {
@@ -1108,12 +1108,12 @@ impl Geo {
             {
                 let arc: std::sync::Arc<[[f32; 2]]> =
                     v.iter().map(|&[x, y, _]| [x, y]).collect::<Vec<_>>().into();
-                uv_maps.push(ba_blend::mesh::Float2Attribute {
+                uv_maps.push(ba_data_abi::blend::mesh::Float2Attribute {
                     name: name.to_owned(),
                     domain: MeshDomain::Corner,
                     values: arc.clone(),
                 });
-                float2_attributes.push(ba_blend::mesh::Float2Attribute {
+                float2_attributes.push(ba_data_abi::blend::mesh::Float2Attribute {
                     name: name.to_owned(),
                     domain: MeshDomain::Corner,
                     values: arc,
@@ -1123,7 +1123,7 @@ impl Geo {
             {
                 let arc: std::sync::Arc<[[f32; 2]]> =
                     v.iter().map(|&[x, y, _]| [x, y]).collect::<Vec<_>>().into();
-                float2_attributes.push(ba_blend::mesh::Float2Attribute {
+                float2_attributes.push(ba_data_abi::blend::mesh::Float2Attribute {
                     name: name.to_owned(),
                     domain: to_mesh_dom(attr.domain),
                     values: arc,
@@ -1143,7 +1143,7 @@ impl Geo {
                     .enumerate()
                     .map(|(i, &[r, g, b])| [r, g, b, alpha.map_or(1.0, |f| f[i])])
                     .collect();
-                colors.push(ba_blend::mesh::ColorAttribute {
+                colors.push(ba_data_abi::blend::mesh::ColorAttribute {
                     name: name.to_owned(),
                     domain: to_mesh_dom(attr.domain),
                     values: vals,
@@ -1166,31 +1166,31 @@ impl Geo {
             let n = self.domain_size(attr.domain);
             match &attr.data {
                 Data::Float(f) if f.len() == n => {
-                    colors.push(ba_blend::mesh::ColorAttribute {
+                    colors.push(ba_data_abi::blend::mesh::ColorAttribute {
                         name: format!(".ba_pf.{}", attr.name),
                         domain: dom,
                         values: f.iter().map(|&v| [v, 0.0, 0.0, 1.0]).collect(),
                     });
-                    colors.push(ba_blend::mesh::ColorAttribute {
+                    colors.push(ba_data_abi::blend::mesh::ColorAttribute {
                         name: attr.name.clone(),
                         domain: dom,
                         values: f.iter().map(|&v| [v, v, v, 1.0]).collect(),
                     });
                 }
                 Data::Vector(v) if v.len() == n => {
-                    colors.push(ba_blend::mesh::ColorAttribute {
+                    colors.push(ba_data_abi::blend::mesh::ColorAttribute {
                         name: format!(".ba_pv.{}", attr.name),
                         domain: dom,
                         values: v.iter().map(|&[x, y, z]| [x, y, z, 1.0]).collect(),
                     });
-                    colors.push(ba_blend::mesh::ColorAttribute {
+                    colors.push(ba_data_abi::blend::mesh::ColorAttribute {
                         name: attr.name.clone(),
                         domain: dom,
                         values: v.iter().map(|&[x, y, z]| [x, y, z, 1.0]).collect(),
                     });
                 }
                 Data::Int(ints) if ints.len() == n => {
-                    colors.push(ba_blend::mesh::ColorAttribute {
+                    colors.push(ba_data_abi::blend::mesh::ColorAttribute {
                         name: format!(".ba_pi.{}", attr.name),
                         domain: dom,
                         values: ints
@@ -1198,7 +1198,7 @@ impl Geo {
                             .map(|&v| [f32::from_bits(v as u32), 0.0, 0.0, 1.0])
                             .collect(),
                     });
-                    colors.push(ba_blend::mesh::ColorAttribute {
+                    colors.push(ba_data_abi::blend::mesh::ColorAttribute {
                         name: attr.name.clone(),
                         domain: dom,
                         values: ints
@@ -1211,14 +1211,14 @@ impl Geo {
                     });
                 }
                 Data::Color(cols) if cols.len() == n => {
-                    colors.push(ba_blend::mesh::ColorAttribute {
+                    colors.push(ba_data_abi::blend::mesh::ColorAttribute {
                         name: attr.name.clone(),
                         domain: dom,
                         values: cols.clone(),
                     });
                 }
                 Data::Bool(bools) if bools.len() == n => {
-                    colors.push(ba_blend::mesh::ColorAttribute {
+                    colors.push(ba_data_abi::blend::mesh::ColorAttribute {
                         name: format!(".ba_pb.{}", attr.name),
                         domain: dom,
                         values: bools
@@ -1226,7 +1226,7 @@ impl Geo {
                             .map(|&b| [if b { 1.0 } else { 0.0 }, 0.0, 0.0, 1.0])
                             .collect(),
                     });
-                    colors.push(ba_blend::mesh::ColorAttribute {
+                    colors.push(ba_data_abi::blend::mesh::ColorAttribute {
                         name: attr.name.clone(),
                         domain: dom,
                         values: bools
@@ -1272,7 +1272,7 @@ impl Geo {
                         if matches!(a.domain, Domain::Point | Domain::Face | Domain::Corner)
                             && v.len() == self.domain_size(a.domain) =>
                     {
-                        Some(ba_blend::mesh::CustomNormals::Float(
+                        Some(ba_data_abi::blend::mesh::CustomNormals::Float(
                             to_mesh_dom(a.domain),
                             v.iter().map(|&n| normalize(n)).collect(),
                         ))

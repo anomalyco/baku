@@ -1098,7 +1098,7 @@ mod tests {
         let quad = author::object_handle(&h.engine, "Quad").unwrap();
         let mesh = h.engine.mesh_read(quad).unwrap();
         match mesh.custom_normals {
-            Some(ba_blend::mesh::CustomNormals::Float(ba_blend::mesh::MeshDomain::Point, cn)) => {
+            Some(ba_data_abi::blend::mesh::CustomNormals::Float(ba_data_abi::blend::mesh::MeshDomain::Point, cn)) => {
                 assert_eq!(cn.len(), 9);
                 for n in cn {
                     assert!((n[2] - 1.0).abs() < 1e-4, "normal={n:?}");

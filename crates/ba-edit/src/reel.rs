@@ -3,7 +3,7 @@
 //! so undo, redo and page reads stay small.
 use crate::{Blob, Project, Source, Take};
 use anyhow::{Context, Result, ensure};
-use ba_frames::{Frozen, Manifest, Receipt, sha256, verify};
+use ba_data_abi::frames::{Frozen, Manifest, Receipt, sha256, verify};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

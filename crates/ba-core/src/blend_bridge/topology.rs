@@ -2,7 +2,7 @@
 //!
 //! `ba_blend` edits fixed-size payloads in place, which cannot change vertex,
 //! edge, corner or face counts. The replacement geometry is encoded by the
-//! public [`ba_blend::writer::Scene`] writer, then its Mesh DATA group is
+//! public [`ba_data_abi::blend::writer::Scene`] writer, then its Mesh DATA group is
 //! transplanted into the original file with fresh addresses and remapped SDNA
 //! block indexes. Every unrelated block and ID remains byte-for-byte intact.
 //!
@@ -16,8 +16,8 @@
 //! carried across a topology change.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use ba_blend::{Blend, Block, Compression, Dna, Endian, Header, writer};
-use ba_scene_graph::MeshView;
+use ba_data_abi::blend::{Blend, Block, Compression, Dna, Endian, Header, writer};
+use ba_data_abi::scene_graph::MeshView;
 use std::collections::{HashMap, HashSet};
 
 /// Replace the Mesh ID at address `old` with topology from `mesh`.
@@ -481,7 +481,7 @@ fn ensure_compatible(
     Ok(())
 }
 
-fn resolve_field(dna: &Dna, sdna: usize, path: &str) -> Result<(usize, ba_blend::dna::Field)> {
+fn resolve_field(dna: &Dna, sdna: usize, path: &str) -> Result<(usize, ba_data_abi::blend::dna::Field)> {
     let mut index = sdna;
     let mut offset = 0usize;
     let parts: Vec<&str> = path.split('.').collect();
@@ -549,9 +549,9 @@ fn set_int(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_blend::Value;
-    use ba_blend::writer::{Geometry, MeshObject, Scene, Shader};
-    use ba_scene_graph::{Id, MeshRecord, NULL};
+    use ba_data_abi::blend::Value;
+    use ba_data_abi::blend::writer::{Geometry, MeshObject, Scene, Shader};
+    use ba_data_abi::scene_graph::{Id, MeshRecord, NULL};
 
     fn encode3(values: &[[f32; 3]]) -> Vec<[u8; 12]> {
         values

@@ -1,6 +1,6 @@
 //! Action, Locked Track, Limit Distance and Floor pose constraints.
 //!
-//! `ba_blend::pose::Constraint` carries only the common fields for these
+//! `ba_data_abi::blend::pose::Constraint` carries only the common fields for these
 //! kinds, so the binder reads their data blocks from the raw constraint.
 //! The solvers mirror `actcon_get_tarmat`/`actcon_evaluate`,
 //! `locktrack_evaluate`, `distlimit_evaluate` and `minmax_evaluate` in
@@ -9,7 +9,7 @@
 use super::{mat3_of, mat4_to_eul_ordered, mat4_to_size, mul_aligned_scale, mul_split_channels};
 use crate::{action::Values, armature::Transform, binding};
 use anyhow::{Context, Result, bail, ensure};
-use ba_blend::{
+use ba_data_abi::blend::{
     Value,
     pose::{Constraint, Pose},
     rig::{Action, FCurve},
@@ -197,7 +197,7 @@ pub fn decode_pose<'a>(
                                 Some(index) => index,
                                 None => {
                                     sources.push(key);
-                                    let decoded = ba_blend::rig::action(source)
+                                    let decoded = ba_data_abi::blend::rig::action(source)
                                         .context("expected constraint action")?;
                                     // `action_matrix` samples keys without
                                     // any F-Modifier.

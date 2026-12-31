@@ -1,13 +1,13 @@
 //! Decoding for Blender's Transformation pose constraint (kind 19).
 //!
-//! `ba_blend::pose::Constraint` does not yet carry the type-specific fields
+//! `ba_data_abi::blend::pose::Constraint` does not yet carry the type-specific fields
 //! of `bTransformConstraint`, so binding reads the raw constraint data block
 //! alongside the typed snapshot. Rotation and mix selectors absent in
 //! pre-2.90 files migrate to auto rotation and add/add/replace mixing.
 
 use anyhow::{Context, Result, ensure};
-use ba_blend::Value;
-use ba_blend::pose::Pose;
+use ba_data_abi::blend::Value;
+use ba_data_abi::blend::pose::Pose;
 
 /// Blender constraint type code for the Transformation constraint.
 pub const KIND: i32 = 19;
@@ -163,11 +163,11 @@ pub fn decode_pose(owner: Value<'_>, pose: &Pose) -> Result<Vec<Vec<Option<Decod
 }
 
 /// Decode a single raw Transformation constraint block.
-pub fn decode_constraint(raw: Value<'_>, c: &ba_blend::pose::Constraint) -> Result<Decoded> {
+pub fn decode_constraint(raw: Value<'_>, c: &ba_data_abi::blend::pose::Constraint) -> Result<Decoded> {
     decode_one(raw, c)
 }
 
-fn decode_one(raw: Value<'_>, c: &ba_blend::pose::Constraint) -> Result<Decoded> {
+fn decode_one(raw: Value<'_>, c: &ba_data_abi::blend::pose::Constraint) -> Result<Decoded> {
     ensure!(c.kind == KIND, "not a Transformation constraint");
     if raw.field("data").is_none() {
         anyhow::bail!("missing transform constraint data pointer");

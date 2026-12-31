@@ -1,4 +1,4 @@
-use ba_ext::native_v2::{
+use ba_data_abi::ext::native_v2::{
     decode_eval_v2, decode_overlay_v1, decode_panel_v2, host_target_triple, target_lib_filenames,
 };
 use ba_ffi::{
@@ -98,8 +98,8 @@ fn copy_dir(src: &Path, dst: &Path) {
 
 fn compile_test_ext(blood: &Path, out_dir: &Path) -> PathBuf {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let ext_crate = manifest_dir.parent().unwrap().join("ba-ext");
-    let src_dir = ext_crate.join("testdata/test_ext");
+    let ext_pkg = manifest_dir.parent().unwrap().parent().unwrap().join("blood/ba-ext");
+    let src_dir = ext_pkg.join("testdata/test_ext");
     let ext_dir = out_dir.join("test_ext");
     copy_dir(&src_dir, &ext_dir);
     let target = host_target_triple();

@@ -361,12 +361,12 @@ fn pbt_shape_shader_graph_and_rig_roundtrip_32() {
         let blend_path = dir.path().join("out.blend");
         engine.save(&blend_path).unwrap();
         let bytes = std::fs::read(&blend_path).unwrap();
-        let parsed = ba_blend::Blend::parse(&bytes).expect("Blend::parse");
+        let parsed = ba_data_abi::blend::Blend::parse(&bytes).expect("Blend::parse");
         let arms: Vec<_> = parsed.armatures().collect();
         assert_eq!(arms.len(), 1);
         assert_eq!(arms[0].bones.len(), chains);
         let mut store =
-            ba_core::SceneStore::new(ba_scene_graph::Scene::default().build().unwrap());
+            ba_core::SceneStore::new(ba_data_abi::scene_graph::Scene::default().build().unwrap());
         ba_core::blend_bridge::load_blend_to_store(&blend_path, &mut store)
             .expect("load_blend_to_store");
     }

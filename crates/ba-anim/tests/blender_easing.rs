@@ -2,7 +2,7 @@
 //! Keys (1,0), (11,1); free handles (9,.15) and (2,.7). Sample three
 //! off-center times to distinguish easing directions and period scaling.
 use ba_anim::fcurve;
-use ba_blend::rig::{FCurve, Keyframe};
+use ba_data_abi::blend::rig::{FCurve, Keyframe};
 
 #[test]
 fn crossing_handles_and_easing() {

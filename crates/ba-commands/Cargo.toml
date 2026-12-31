@@ -17,7 +17,7 @@ ba-edit = { path = "../ba-edit" }
 exr.workspace = true
 png = "0.18"
 memmap2 = "0.9"
-ba-frames = { path = "../ba-frames" }
+ba-data-abi = { path = "../ba-data-abi", features = ["frames"] }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 ba-snow-gpu = { path = "../ba-snow-gpu" }
 ba-rigid-gpu = { path = "../ba-rigid-gpu" }
@@ -30,12 +30,9 @@ ba-cloth-gpu = { path = "../ba-cloth-gpu" }
 ba-hair-gpu = { path = "../ba-hair-gpu" }
 ba-core = { path = "../ba-core", default-features = false }
 ba-ffi = { path = "../ba-ffi", default-features = false }
-ba-blend = { path = "../ba-blend" }
 ba-anim = { path = "../ba-anim" }
-ba-scene-graph = { path = "../ba-scene-graph" }
 sha2.workspace = true
 anyhow.workspace = true
-ba-ext = { path = "../ba-ext" }
 ba-imaging = { path = "../ba-imaging" }
 blake3 = "1"
 base64 = { workspace = true }
@@ -64,7 +61,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 
 [dev-dependencies]
 wgpu = "30"
-ba-frames = { path = "../ba-frames", features = ["test-hooks"] }
+ba-data-abi = { path = "../ba-data-abi", features = ["frames", "test-hooks"] }
 tempfile.workspace = true
 ba-commands = { path = ".", features = ["test-hooks"] }
 flate2 = "1"

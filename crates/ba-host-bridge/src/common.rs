@@ -192,7 +192,7 @@ pub(crate) fn runtime_dispatch(op: u32, payload: &[u8]) -> i32 {
                     }
                 }
             };
-            let (manifests, _errors) = ba_ext::native_v2::discover_manifests(&[], cwd.as_deref());
+            let (manifests, _errors) = ba_data_abi::ext::native_v2::discover_manifests(&[], cwd.as_deref());
             let mut pkgs: Vec<_> = manifests
                 .into_iter()
                 .filter_map(|m| m.blood_package)

@@ -12,8 +12,8 @@ use std::collections::HashSet;
 /// (`ID.next`, `ID.prev`) is not a use of its neighbour.
 #[allow(clippy::too_many_arguments)]
 fn pointer_offsets(
-    dna: &ba_blend::Dna,
-    endian: ba_blend::Endian,
+    dna: &ba_data_abi::blend::Dna,
+    endian: ba_data_abi::blend::Endian,
     pointer_size: usize,
     bytes: &[u8],
     sdna: usize,

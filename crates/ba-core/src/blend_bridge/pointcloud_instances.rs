@@ -5,11 +5,11 @@
 use super::{key, override_geometry_key};
 use crate::dom::NativeEngine;
 use anyhow::Result;
-use ba_blend::scene::Object;
-use ba_blend::scene::ObjectType;
-use ba_blend::strands::{PointAttrValues, read_pointcloud_data};
-use ba_blend::{Blend, Value};
-use ba_scene_graph::{Id, MaterialGraph, Scene, wire};
+use ba_data_abi::blend::scene::Object;
+use ba_data_abi::blend::scene::ObjectType;
+use ba_data_abi::blend::strands::{PointAttrValues, read_pointcloud_data};
+use ba_data_abi::blend::{Blend, Value};
+use ba_data_abi::scene_graph::{Id, MaterialGraph, Scene, wire};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 

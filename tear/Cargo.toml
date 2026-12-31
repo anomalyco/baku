@@ -43,12 +43,9 @@ ba-bake-gpu = { path = "../crates/ba-bake-gpu" }
 ba-cloth-gpu = { path = "../crates/ba-cloth-gpu" }
 ba-remesh-gpu = { path = "../crates/ba-remesh-gpu" }
 glam = "0.30"
-ba-frames = { path = "../crates/ba-frames" }
-ba-blend = { path = "../crates/ba-blend" }
-ba-scene-graph = { path = "../crates/ba-scene-graph" }
+ba-data-abi = { path = "../crates/ba-data-abi", features = ["frames"] }
 ba-anim = { path = "../crates/ba-anim" }
 ba-ffi = { path = "../crates/ba-ffi", default-features = false, features = ["test-hooks"] }
-ba-ext = { path = "../crates/ba-ext" }
 ba-geonodes-gpu = { path = "../crates/ba-geonodes-gpu" }
 ba-shape = { path = "../crates/ba-shape" }
 anyhow = "1"

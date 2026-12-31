@@ -1,7 +1,7 @@
 //! Camera and contact-sheet sidecar (`<image>.cam.json`, schema version 1).
 
 use crate::dom::geom::math::{V3, length, normalize, scale};
-use ba_scene_graph::{Entity, Snapshot};
+use ba_data_abi::scene_graph::{Entity, Snapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::ffi::OsString;

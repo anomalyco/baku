@@ -7,7 +7,7 @@
 //! or attributes whose element count would change) are refused before editing.
 
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
-use ba_blend::{Blend, Endian, Header, Value};
+use ba_data_abi::blend::{Blend, Endian, Header, Value};
 use glam::{Vec2, Vec3};
 use serde_json::{Value as Json, json};
 use std::collections::{HashMap, HashSet};
@@ -41,7 +41,7 @@ pub struct MeshGeometry {
 }
 
 impl MeshGeometry {
-    fn from_blend(mesh: &ba_blend::mesh::Mesh) -> Self {
+    fn from_blend(mesh: &ba_data_abi::blend::mesh::Mesh) -> Self {
         Self {
             positions: mesh.positions.clone(),
             edges: mesh.edges.clone(),
@@ -105,7 +105,7 @@ struct AttrSchema {
     single_data: usize,
 }
 
-fn schema_field(dna: &ba_blend::Dna, sdna: usize, name: &str) -> Result<usize> {
+fn schema_field(dna: &ba_data_abi::blend::Dna, sdna: usize, name: &str) -> Result<usize> {
     dna.field(sdna, name)
         .map(|field| field.offset)
         .ok_or_else(|| ShimError::unsupported(format!("blend schema has no field {name}")))
@@ -804,7 +804,7 @@ impl NativeEngine {
     }
 
     /// Read the authored mesh attached to an object or mesh handle.
-    pub fn mesh_read(&self, h: Handle) -> Result<ba_blend::mesh::Mesh> {
+    pub fn mesh_read(&self, h: Handle) -> Result<ba_data_abi::blend::mesh::Mesh> {
         let mesh = self.mesh_target_read(h)?;
         Ok(self.document().mesh(mesh.old())?)
     }
@@ -813,7 +813,7 @@ impl NativeEngine {
     pub fn mesh_generic_attributes(
         &self,
         h: Handle,
-    ) -> Result<Vec<ba_blend::mesh::GenericAttribute>> {
+    ) -> Result<Vec<ba_data_abi::blend::mesh::GenericAttribute>> {
         let mesh = self.mesh_read(h)?;
         let (attributes, _) = self.document().generic_attributes(&mesh)?;
         Ok(attributes)
@@ -1614,7 +1614,7 @@ fn mesh_summary(doc: &Blend<'_>, me: Value<'_>, schema: &AttrSchema) -> Result<M
     })
 }
 
-fn blend_mesh_to_bmesh(mesh: &ba_blend::mesh::Mesh) -> Result<crate::bmesh::Mesh> {
+fn blend_mesh_to_bmesh(mesh: &ba_data_abi::blend::mesh::Mesh) -> Result<crate::bmesh::Mesh> {
     let positions = mesh
         .positions
         .iter()
@@ -1859,7 +1859,7 @@ fn encode_attr_elems(
 fn populate_bmesh_attrs(
     doc: &Blend<'_>,
     me: Value<'_>,
-    authored: &ba_blend::mesh::Mesh,
+    authored: &ba_data_abi::blend::mesh::Mesh,
     out: &mut crate::bmesh::Mesh,
 ) -> Result<()> {
     use crate::bmesh::attrs::{
@@ -2276,7 +2276,7 @@ impl NativeEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_blend::{
+    use ba_data_abi::blend::{
         Compression,
         writer::{Geometry, MeshObject, Scene, Shader},
     };
@@ -2522,7 +2522,7 @@ mod tests {
     #[test]
     fn topology_rewrites_drop_transient_selection_attributes() -> Result<()> {
         let mut engine =
-            NativeEngine::from_bytes(include_bytes!("../../../ba-blend/tests/instances.blend"))?;
+            NativeEngine::from_bytes(include_bytes!("../../../../blood/ba-blend/testdata/instances.blend"))?;
         engine.bmesh_ops_json("Local", r#"[{"op":"triangulate"}]"#)?;
         let local = engine.find(Kind::Object, "Local")?;
         let local_mesh = engine.ptr(local, "data")?.expect("Local mesh");
@@ -2560,7 +2560,7 @@ mod tests {
         assert_eq!(engine.mesh_read(copies)?.positions.len(), 4);
 
         let mut engine =
-            NativeEngine::from_bytes(include_bytes!("../../../ba-blend/tests/geometry.blend"))?;
+            NativeEngine::from_bytes(include_bytes!("../../../../blood/ba-blend/testdata/geometry.blend"))?;
         engine.bmesh_ops_json("Subdivided grid", r#"[{"op":"triangulate"}]"#)?;
         let sculpt = engine.find(Kind::Object, "Subdivided grid")?;
         let sculpt_mesh = engine.ptr(sculpt, "data")?.expect("Subdivided grid mesh");

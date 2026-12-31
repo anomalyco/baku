@@ -1,7 +1,7 @@
 //! Custom properties read from the document: plain values, and values with the UI metadata a
 //! control panel shows (bounds, default, subtype, description).
 
-use ba_blend::Value as Record;
+use ba_data_abi::blend::Value as Record;
 use serde_json::{Map, Value, json};
 
 const STRING: i64 = 0;

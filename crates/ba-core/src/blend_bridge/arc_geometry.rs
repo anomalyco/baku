@@ -2,7 +2,7 @@
 //! Walk the oriented loop disk. A reflex sector contributes two boundary
 //! points and a curved side; coplanar spokes split that side, not the cap.
 use super::selective_bevel::bevel_geometry::{BevelGeometryOptions, BevelProfile};
-use ba_blend::mesh::Mesh;
+use ba_data_abi::blend::mesh::Mesh;
 use glam::{Vec2, Vec3};
 
 #[derive(Clone, Copy)]

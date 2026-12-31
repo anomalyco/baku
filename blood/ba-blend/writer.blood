@@ -1,0 +1,795 @@
+namespace ba_blend
+
+// Construct a 5.3 scene from typed data, without an input file or Blender.
+//
+// dna.bin.gz is the little-endian DNA1 payload from ba dev-75 (503.31).
+// defaults.bin.gz holds individual struct initializers from the same build:
+// (u32 SDNA index, TLEN bytes)*, with pointers cleared, no file paths,
+// session IDs or ID names. Neither contains BHeads, geometry or a scene graph.
+// All references, arrays, lists, shader connections and IDs are constructed here.
+
+/// Object transform: location, XYZ Euler rotation in radians and scale.
+@derive(Copy, Show)
+pub struct WriterTransform {
+    pub location: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    /// XYZ Euler angles, radians.
+    pub rotation: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub scale: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+}
+
+pub fn WriterTransform.default() -> WriterTransform {
+    WriterTransform {
+        location: [0.0f32, 0.0f32, 0.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+    }
+}
+
+/// One mesh object in a generated scene.
+pub struct WriterMeshObject {
+    pub name: str = ""
+    pub transform: WriterTransform = WriterTransform.default()
+    pub geometry: WriterGeometry = WriterGeometry.default()
+}
+
+pub fn WriterMeshObject.default() -> WriterMeshObject {
+    WriterMeshObject {
+        name: ""
+        transform: WriterTransform.default()
+        geometry: WriterGeometry.default()
+    }
+}
+
+/// Complete generated scene description.
+pub struct WriterScene {
+    /// Every mesh sees the shader slots in this order.
+    pub materials: Vec<WriterShader> = []
+    pub meshes: Vec<WriterMeshObject> = []
+    pub camera: WriterTransform = WriterTransform.default()
+    pub lens: f32 = 50.0f32
+    pub light: WriterTransform = WriterTransform.default()
+    pub energy: f32 = 1000.0f32
+    pub light_color: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    pub world_color: [f32; 3] = [0.05f32, 0.05f32, 0.05f32]
+}
+
+pub fn WriterScene.default() -> WriterScene {
+    WriterScene {
+        materials: []
+        meshes: []
+        camera: WriterTransform {
+            location: [0.0f32, 0.0f32, 6.0f32]
+            rotation: [0.0f32, 0.0f32, 0.0f32]
+            scale: [1.0f32, 1.0f32, 1.0f32]
+        }
+        lens: 50.0f32
+        light: WriterTransform {
+            location: [2.0f32, -2.0f32, 4.0f32]
+            rotation: [0.0f32, 0.0f32, 0.0f32]
+            scale: [1.0f32, 1.0f32, 1.0f32]
+        }
+        energy: 1000.0f32
+        light_color: [1.0f32, 1.0f32, 1.0f32]
+        world_color: [0.05f32, 0.05f32, 0.05f32]
+    }
+}
+
+pub fn WriterScene.encode(s: WriterScene, mode: Compression) -> Result<Vec<u8>, BlendError> {
+    let empty: [Option<str>] = []
+    s.encode_shared(mode, empty)
+}
+
+/// Encode the scene, optionally naming the shared mesh datablock of each
+/// mesh object. Objects with the same name share one ME datablock and its
+/// id.us user count; an absent name means the object owns its mesh.
+pub fn WriterScene.encode_shared(s: WriterScene, mode: Compression, data_names: [Option<str>]) -> Result<Vec<u8>, BlendError> {
+    if s.materials.len() > 32767u64 || s.lens <= 0.0f32 || s.energy < 0.0f32 {
+        return .Err(err_invalid("invalid scene parameters"))
+    }
+    let object_names: Set<str> = Set.new<str>()
+    object_names.insert("Camera")
+    object_names.insert("Light")
+    let mi_name: u64 = 0u64
+    while mi_name < s.meshes.len() {
+        if !object_names.insert(s.meshes[mi_name].name.clone()) {
+            return .Err(err_invalid("duplicate object name"))
+        }
+        mi_name += 1u64
+    }
+    let material_names: Set<str> = Set.new<str>()
+    let si_name: u64 = 0u64
+    while si_name < s.materials.len() {
+        if !material_names.insert(s.materials[si_name].name.clone()) {
+            return .Err(err_invalid("duplicate material name"))
+        }
+        si_name += 1u64
+    }
+
+    // Unique mesh datablocks in first-use order: name, canonical mesh, users.
+    let groups: Vec<wrt_MeshGroup> = Vec.new<wrt_MeshGroup>()
+    let group_of: Vec<u64> = Vec.with_capacity<u64>(s.meshes.len())
+    let by_key: Map<str, u64> = Map.new<str, u64>()
+    let i: u64 = 0u64
+    while i < s.meshes.len() {
+        let chosen: Option<str> = .None
+        if i < data_names.len() {
+            let entry = data_names[i].clone()
+            match entry {
+                .Some(n) => {
+                    if !n.is_empty() {
+                        chosen = .Some(n)
+                    }
+                }
+                .None => {}
+            }
+        }
+        let key = match chosen {
+            .Some(n) => n
+            .None => s.meshes[i].name.clone()
+        }
+        let found = by_key.lookup(key)
+        match found {
+            .Some(group) => {
+                groups[group].users += 1u64
+                group_of.push(group)
+            }
+            .None => {
+                let group = groups.len()
+                by_key.insert(key.clone(), group)
+                groups.push(wrt_MeshGroup {
+                    key: key
+                    canonical: i
+                    users: 1u64
+                })
+                group_of.push(group)
+            }
+        }
+        i += 1u64
+    }
+
+    let w = wrt_Writer.new()?
+    let objects = w.ids(2u64 + s.meshes.len())
+    let data = w.ids(2u64 + groups.len())
+    let materials = w.ids(s.materials.len())
+    let world = w.alloc()
+    w.scene(objects, world)?
+    w.object(objects[0], data[0], "Camera", 11i32, s.camera, 0u64)?
+    w.object(objects[1], data[1], "Light", 10i32, s.light, 0u64)?
+    let oi: u64 = 0u64
+    while oi < s.meshes.len() {
+        w.object(objects[oi + 2u64], data[2u64 + group_of[oi]], s.meshes[oi].name, 1i32, s.meshes[oi].transform, s.materials.len())?
+        oi += 1u64
+    }
+    let camera = w.record("Camera")?
+    camera.id(w.dna, "CA", "Camera")?
+    camera.floats(w.dna, "lens", [s.lens])?
+    w.emit("CA", data[0], move camera)
+    let lamp = w.record("Lamp")?
+    lamp.id(w.dna, "LA", "Light")?
+    lamp.floats(w.dna, "energy_new", [s.energy])?
+    lamp.floats(w.dna, "energy", [s.energy])?
+    lamp.floats(w.dna, "r", [s.light_color[0]])?
+    lamp.floats(w.dna, "g", [s.light_color[1]])?
+    lamp.floats(w.dna, "b", [s.light_color[2]])?
+    w.emit("LA", data[1], move lamp)
+    let gi: u64 = 0u64
+    while gi < groups.len() {
+        let id = data[2u64 + gi]
+        wrm_emit(mut w, id, groups[gi].key, s.meshes[groups[gi].canonical].geometry, materials)?
+        let users_u64 = groups[gi].users
+        if users_u64 > 2147483647u64 {
+            return .Err(err_invalid("too many mesh users"))
+        }
+        w.patch_int(id, "id.us", users_u64.to_i32())?
+        gi += 1u64
+    }
+    wrs_world(mut w, world, s.world_color)?
+    let mi: u64 = 0u64
+    while mi < s.materials.len() {
+        wrs_emit(mut w, materials[mi], s.materials[mi])?
+        mi += 1u64
+    }
+    w.finish(mode)
+}
+
+/// Only internal records from the pinned, validated schema reach the emitter.
+pub struct wrt_Record {
+    sdna: u64
+    bytes: Vec<u8>
+}
+
+priv fn wrt_field_offset(dna: Dna, sdna: u64, path: str) -> Result<(u64, u64), BlendError> {
+    let index = sdna
+    let base = 0u64
+    let parts = path.split(".")
+    let pi: u64 = 0u64
+    while pi < parts.len() {
+        let key = parts[pi]
+        let f = match dna.field(index, key) {
+            .Some(v) => v
+            .None => { return .Err(err_invalid("unknown writer field")) }
+        }
+        base = match bl_checked_add(base, f.offset) {
+            .Some(v) => v
+            .None => { return .Err(err_invalid("unknown writer field")) }
+        }
+        if pi + 1u64 == parts.len() {
+            return .Ok((base, f.size))
+        }
+        index = match dna.find(dna.type_name(f.ty)) {
+            .Some(v) => v
+            .None => { return .Err(err_invalid("not a struct")) }
+        }
+        pi += 1u64
+    }
+    .Err(err_invalid("unknown writer field"))
+}
+
+pub fn wrt_Record.ptr(mut r: wrt_Record, dna: Dna, path: str, v: u64) -> Result<(), BlendError> {
+    let (off, size) = wrt_field_offset(dna, r.sdna, path)?
+    if size != 8u64 {
+        return .Err(err_invalid("wrong pointer width"))
+    }
+    if off > r.bytes.len() || size > r.bytes.len() - off {
+        return .Err(err_invalid("unknown writer field"))
+    }
+    let bits = v
+    let bi: u64 = 0u64
+    while bi < 8u64 {
+        r.bytes[off + bi] = ((bits >> (bi * 8u64)) & 0xffu64).to_u8()
+        bi += 1u64
+    }
+    .Ok(())
+}
+
+pub fn wrt_Record.int(mut r: wrt_Record, dna: Dna, path: str, v: i32) -> Result<(), BlendError> {
+    let (off, size) = wrt_field_offset(dna, r.sdna, path)?
+    if size != 1u64 && size != 2u64 && size != 4u64 && size != 8u64 {
+        return .Err(err_invalid("wrong integer width"))
+    }
+    if off > r.bytes.len() || size > r.bytes.len() - off {
+        return .Err(err_invalid("unknown writer field"))
+    }
+    let bits = v.to_i64().to_u64()
+    let bi: u64 = 0u64
+    while bi < size {
+        r.bytes[off + bi] = ((bits >> (bi * 8u64)) & 0xffu64).to_u8()
+        bi += 1u64
+    }
+    .Ok(())
+}
+
+pub fn wrt_Record.floats(mut r: wrt_Record, dna: Dna, path: str, v: [f32]) -> Result<(), BlendError> {
+    let (off, size) = wrt_field_offset(dna, r.sdna, path)?
+    let want = match bl_checked_mul(v.len(), 4u64) {
+        .Some(x) => x
+        .None => return .Err(err_invalid("invalid float field"))
+    }
+    if size != want {
+        return .Err(err_invalid("invalid float field"))
+    }
+    if off > r.bytes.len() || size > r.bytes.len() - off {
+        return .Err(err_invalid("unknown writer field"))
+    }
+    let fi: u64 = 0u64
+    while fi < v.len() {
+        let x = v[fi]
+        if !std.f32.is_finite(x) {
+            return .Err(err_invalid("invalid float field"))
+        }
+        fi += 1u64
+    }
+    fi = 0u64
+    while fi < v.len() {
+        let bits = std.f32.to_bits(v[fi])
+        let base = off + fi * 4u64
+        r.bytes[base] = (bits & 0xffu32).to_u8()
+        r.bytes[base + 1u64] = ((bits >> 8u32) & 0xffu32).to_u8()
+        r.bytes[base + 2u64] = ((bits >> 16u32) & 0xffu32).to_u8()
+        r.bytes[base + 3u64] = ((bits >> 24u32) & 0xffu32).to_u8()
+        fi += 1u64
+    }
+    .Ok(())
+}
+
+pub fn wrt_Record.text(mut r: wrt_Record, dna: Dna, path: str, v: str) -> Result<(), BlendError> {
+    let (off, size) = wrt_field_offset(dna, r.sdna, path)?
+    if off > r.bytes.len() || size > r.bytes.len() - off {
+        return .Err(err_invalid("unknown writer field"))
+    }
+    if v.len() >= size {
+        return .Err(err_invalid("invalid text field"))
+    }
+    let vi: u64 = 0u64
+    while vi < v.len() {
+        if v.byte(vi) == 0u8 {
+            return .Err(err_invalid("invalid text field"))
+        }
+        vi += 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < size {
+        r.bytes[off + fi] = 0u8
+        fi += 1u64
+    }
+    vi = 0u64
+    while vi < v.len() {
+        r.bytes[off + vi] = v.byte(vi)
+        vi += 1u64
+    }
+    .Ok(())
+}
+
+pub fn wrt_Record.id(mut r: wrt_Record, dna: Dna, code: str, name: str) -> Result<(), BlendError> {
+    if name.is_empty() {
+        return .Err(err_invalid("empty ID name"))
+    }
+    let full = "${code}${name}"
+    r.text(dna, "id.name", full)
+}
+
+pub fn wrt_Record.list(mut r: wrt_Record, dna: Dna, path: str, ids: [u64]) -> Result<(), BlendError> {
+    let first_id: u64 = 0u64
+    let last_id: u64 = 0u64
+    if !ids.is_empty() {
+        first_id = ids[0u64]
+        last_id = ids[ids.len() - 1u64]
+    }
+    let p_first = "${path}.first"
+    r.ptr(dna, p_first, first_id)?
+    let p_last = "${path}.last"
+    r.ptr(dna, p_last, last_id)
+}
+
+pub fn wrt_Record.link(mut r: wrt_Record, dna: Dna, ids: [u64], i: u64) -> Result<(), BlendError> {
+    let next_id: u64 = 0u64
+    let next_idx = match bl_checked_add(i, 1u64) {
+        .Some(v) => v
+        .None => std.u64.MAX
+    }
+    if i < ids.len() && next_idx < ids.len() {
+        next_id = ids[next_idx]
+    }
+    let prev_id: u64 = 0u64
+    if i > 0u64 && i - 1u64 < ids.len() {
+        prev_id = ids[i - 1u64]
+    }
+    r.ptr(dna, "next", next_id)?
+    r.ptr(dna, "prev", prev_id)
+}
+
+priv struct wrt_Pending {
+    block: Block
+    bytes: Vec<u8>
+}
+
+priv struct wrt_MeshGroup {
+    key: str
+    canonical: u64
+    users: u64
+}
+
+/// Block emitter backed by the pinned 5.3 SDNA and struct initializers.
+pub struct wrt_Writer {
+    header: Header
+    dna: Dna
+    defaults: Map<u64, Vec<u8>>
+    next: u64
+    blocks: Vec<wrt_Pending>
+}
+
+priv fn wrt_writer_new() -> Result<wrt_Writer, BlendError> {
+    let header_bytes = std.bytes.of_str("BLENDER17-01v0503")
+    let header = Header.parse(header_bytes)?
+    let dna_raw = dna_embed_raw()?
+    let dna = Dna.parse(dna_raw.view_of(), header)?
+    let def_raw = defaults_embed_raw()?
+    let def_slice: [u8] = def_raw.view_of()
+    let defaults: Map<u64, Vec<u8>> = Map.new<u64, Vec<u8>>()
+    let pos: u64 = 0u64
+    while pos < def_slice.len() {
+        if def_slice.len() - pos < 4u64 {
+            return .Err(err_invalid("bad defaults"))
+        }
+        let key = std.bytes.load_u32_le(def_slice, pos).to_u64()
+        let st = match dna.structure(key) {
+            .Some(s) => s
+            .None => { return .Err(err_invalid("bad defaults")) }
+        }
+        let start = match bl_checked_add(pos, 4u64) {
+            .Some(v) => v
+            .None => { return .Err(err_invalid("bad defaults")) }
+        }
+        let end = match bl_checked_add(start, st.size) {
+            .Some(v) => v
+            .None => { return .Err(err_invalid("bad defaults")) }
+        }
+        if end > def_slice.len() {
+            return .Err(err_invalid("bad defaults"))
+        }
+        let copied = def_slice[start..end].to_vec()
+        defaults.insert(key, move copied)
+        pos = end
+    }
+    .Ok(wrt_Writer {
+        header: header
+        dna: dna
+        defaults: defaults
+        next: 0x1000u64
+        blocks: Vec.new<wrt_Pending>()
+    })
+}
+
+pub fn wrt_Writer.new() -> Result<wrt_Writer, BlendError> {
+    wrt_writer_new()
+}
+
+pub fn wrt_Writer.alloc(mut w: wrt_Writer) -> u64 {
+    w.next += 16u64
+    w.next
+}
+
+pub fn wrt_Writer.ids(mut w: wrt_Writer, n: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(w.alloc())
+        i += 1u64
+    }
+    out
+}
+
+pub fn wrt_Writer.record(w: wrt_Writer, ty: str) -> Result<wrt_Record, BlendError> {
+    let sdna = match w.dna.find(ty) {
+        .Some(v) => v
+        .None => { return .Err(err_invalid("missing writer type")) }
+    }
+    let size = match w.dna.structure(sdna) {
+        .Some(st) => st.size
+        .None => { return .Err(err_invalid("missing writer type")) }
+    }
+    let bytes = match w.defaults.lookup(sdna) {
+        .Some(b) => b
+        .None => Vec.filled(size, 0u8)
+    }
+    .Ok(wrt_Record {
+        sdna: sdna
+        bytes: bytes
+    })
+}
+
+priv fn wrt_Writer.push(mut w: wrt_Writer, key: str, old: u64, sdna: u64, count: u64, move bytes: Vec<u8>) {
+    let code: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let ki: u64 = 0u64
+    while ki < key.len() && ki < 4u64 {
+        code[ki] = key.byte(ki)
+        ki += 1u64
+    }
+    let len = bytes.len()
+    w.blocks.push(wrt_Pending {
+        block: Block {
+            code: code
+            old: old
+            sdna: sdna
+            count: count
+            len: len
+            start: 0u64
+        }
+        bytes: bytes
+    })
+}
+
+pub fn wrt_Writer.emit(mut w: wrt_Writer, code: str, id: u64, move rec: wrt_Record) {
+    w.push(code, id, rec.sdna, 1u64, move rec.bytes)
+}
+
+pub fn wrt_Writer.reserve(mut w: wrt_Writer, code: str, id: u64, ty: str) -> Result<u64, BlendError> {
+    let slot = w.blocks.len()
+    let rec = w.record(ty)?
+    w.push(code, id, rec.sdna, 1u64, move rec.bytes)
+    .Ok(slot)
+}
+
+pub fn wrt_Writer.fill(mut w: wrt_Writer, slot: u64, move rec: wrt_Record) {
+    let _ = std.mem.replace(mut w.blocks[slot].bytes, move rec.bytes)
+}
+
+pub fn wrt_Writer.raw(mut w: wrt_Writer, move bytes: Vec<u8>) -> u64 {
+    if bytes.is_empty() {
+        return 0u64
+    }
+    let id = w.alloc()
+    w.push("DATA", id, 0u64, 1u64, move bytes)
+    id
+}
+
+pub fn wrt_Writer.array(mut w: wrt_Writer, move records: Vec<wrt_Record>) -> Result<u64, BlendError> {
+    if records.is_empty() {
+        return .Ok(0u64)
+    }
+    let sdna = records[0u64].sdna
+    let count = records.len()
+    let i: u64 = 0u64
+    while i < count {
+        if records[i].sdna != sdna {
+            return .Err(err_invalid("mixed array types"))
+        }
+        i += 1u64
+    }
+    let out = Vec.with_capacity<u8>(1u64)
+    for rec in move records {
+        out.push_bytes(rec.bytes.view_of())
+    }
+    let id = w.alloc()
+    w.push("DATA", id, sdna, count, move out)
+    .Ok(id)
+}
+
+// A current scene without a screen is treated as a library. Give the
+// window one workspace with a single rectangular 3D viewport.
+priv fn wrt_Writer.layout(mut w: wrt_Writer, screen: u64, scene: u64, camera: u64) -> Result<(), BlendError> {
+    let manager = w.alloc()
+    let win = w.alloc()
+    let hook = w.alloc()
+    let stereo = w.alloc()
+    let workspace = w.alloc()
+    let layout = w.alloc()
+    let relation = w.alloc()
+    let wm = w.record("wmWindowManager")?
+    wm.id(w.dna, "WM", "WinMan")?
+    wm.ptr(w.dna, "windows.first", win)?
+    wm.ptr(w.dna, "windows.last", win)?
+    w.emit("WM", manager, move wm)
+    let window = w.record("wmWindow")?
+    window.ptr(w.dna, "scene", scene)?
+    window.ptr(w.dna, "unpinned_scene", scene)?
+    window.ptr(w.dna, "screen", screen)?
+    window.text(w.dna, "view_layer_name", "ViewLayer")?
+    window.ptr(w.dna, "workspace_hook", hook)?
+    window.ptr(w.dna, "stereo3d_format", stereo)?
+    window.int(w.dna, "winid", 1i32)?
+    w.emit("DATA", win, move window)
+    let active = w.record("WorkSpaceInstanceHook")?
+    active.ptr(w.dna, "active", workspace)?
+    active.ptr(w.dna, "act_layout", layout)?
+    w.emit("DATA", hook, move active)
+    let stereo_rec = w.record("Stereo3dFormat")?
+    w.emit("DATA", stereo, move stereo_rec)
+    let ws = w.record("WorkSpace")?
+    ws.id(w.dna, "WS", "Layout")?
+    ws.ptr(w.dna, "layouts.first", layout)?
+    ws.ptr(w.dna, "layouts.last", layout)?
+    ws.ptr(w.dna, "hook_layout_relations.first", relation)?
+    ws.ptr(w.dna, "hook_layout_relations.last", relation)?
+    w.emit("WS", workspace, move ws)
+    let item = w.record("WorkSpaceLayout")?
+    item.ptr(w.dna, "screen", screen)?
+    item.text(w.dna, "name", "Layout")?
+    w.emit("DATA", layout, move item)
+    let rel = w.record("WorkSpaceDataRelation")?
+    rel.ptr(w.dna, "parent", hook)?
+    rel.ptr(w.dna, "value", layout)?
+    rel.int(w.dna, "parentid", 1i32)?
+    w.emit("DATA", relation, move rel)
+
+    let verts = w.ids(4u64)
+    let edges = w.ids(4u64)
+    let area = w.alloc()
+    let space = w.alloc()
+    let region_id = w.alloc()
+    let rv = w.alloc()
+    let layout_rec = w.record("bScreen")?
+    layout_rec.id(w.dna, "SR", "Layout")?
+    layout_rec.int(w.dna, "winid", 1i32)?
+    layout_rec.list(w.dna, "vertbase", verts)?
+    layout_rec.list(w.dna, "edgebase", edges)?
+    layout_rec.ptr(w.dna, "areabase.first", area)?
+    layout_rec.ptr(w.dna, "areabase.last", area)?
+    w.emit("SN", screen, move layout_rec)
+    let corners: [[i32; 2]; 4] = [[0i32, 0i32], [0i32, 719i32], [1279i32, 719i32], [1279i32, 0i32]]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let corner = w.record("ScrVert")?
+        corner.link(w.dna, verts, ci)?
+        corner.int(w.dna, "vec.x", corners[ci][0])?
+        corner.int(w.dna, "vec.y", corners[ci][1])?
+        w.emit("DATA", verts[ci], move corner)
+        ci += 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < 4u64 {
+        let edge = w.record("ScrEdge")?
+        edge.link(w.dna, edges, ei)?
+        edge.ptr(w.dna, "v1", verts[ei])?
+        edge.ptr(w.dna, "v2", verts[(ei + 1u64) % 4u64])?
+        w.emit("DATA", edges[ei], move edge)
+        ei += 1u64
+    }
+    let viewport = w.record("ScrArea")?
+    viewport.ptr(w.dna, "v1", verts[0u64])?
+    viewport.ptr(w.dna, "v2", verts[1u64])?
+    viewport.ptr(w.dna, "v3", verts[2u64])?
+    viewport.ptr(w.dna, "v4", verts[3u64])?
+    viewport.int(w.dna, "spacetype", 1i32)?
+    viewport.ptr(w.dna, "spacedata.first", space)?
+    viewport.ptr(w.dna, "spacedata.last", space)?
+    viewport.ptr(w.dna, "regionbase.first", region_id)?
+    viewport.ptr(w.dna, "regionbase.last", region_id)?
+    w.emit("DATA", area, move viewport)
+    let window_region = w.record("ARegion")?
+    window_region.ptr(w.dna, "regiondata", rv)?
+    w.emit("DATA", region_id, move window_region)
+    let rv_rec = w.record("RegionView3D")?
+    w.emit("DATA", rv, move rv_rec)
+    let view3d = w.record("View3D")?
+    view3d.ptr(w.dna, "camera", camera)?
+    w.emit("DATA", space, move view3d)
+    .Ok(())
+}
+
+priv fn wrt_Writer.scene(mut w: wrt_Writer, objects: [u64], world: u64) -> Result<(), BlendError> {
+    let scene = w.alloc()
+    let view_layer = w.alloc()
+    let tools = w.alloc()
+    let lc_id = w.alloc()
+    let master = w.alloc()
+    let bases = w.ids(objects.len())
+    let members = w.ids(objects.len())
+    let screen = w.alloc()
+    let global = w.record("FileGlobal")?
+    global.ptr(w.dna, "curscreen", screen)?
+    global.ptr(w.dna, "curscene", scene)?
+    global.ptr(w.dna, "cur_view_layer", view_layer)?
+    w.emit("GLOB", 16u64, move global)
+    w.layout(screen, scene, objects[0u64])?
+    let sc = w.record("Scene")?
+    sc.id(w.dna, "SC", "Scene")?
+    sc.ptr(w.dna, "camera", objects[0u64])?
+    sc.ptr(w.dna, "world", world)?
+    sc.ptr(w.dna, "toolsettings", tools)?
+    sc.ptr(w.dna, "view_layers.first", view_layer)?
+    sc.ptr(w.dna, "view_layers.last", view_layer)?
+    sc.ptr(w.dna, "master_collection", master)?
+    // Cycles samples the default shutter curve even with motion blur
+    // disabled. Its inline CurveMap stores a count of three, but the
+    // samples themselves live in a separate DATA array.
+    let slot = w.reserve("SC", scene, "Scene")?
+    let points = Vec.with_capacity<wrt_Record>(3u64)
+    let xs: [f32; 3] = [0.0f32, 0.5f32, 1.0f32]
+    let xi: u64 = 0u64
+    while xi < 3u64 {
+        let x = xs[xi]
+        let point = w.record("CurveMapPoint")?
+        point.floats(w.dna, "x", [x])?
+        point.floats(w.dna, "y", [1.0f32])?
+        points.push(move point)
+        xi += 1u64
+    }
+    let points_old = w.array(move points)?
+    sc.ptr(w.dna, "r.mblur_shutter_curve.cm.curve", points_old)?
+    w.fill(slot, move sc)
+    let tools_rec = w.record("ToolSettings")?
+    w.emit("DATA", tools, move tools_rec)
+    let vl = w.record("ViewLayer")?
+    vl.list(w.dna, "object_bases", bases)?
+    vl.ptr(w.dna, "basact", bases[0u64])?
+    vl.ptr(w.dna, "layer_collections.first", lc_id)?
+    vl.ptr(w.dna, "layer_collections.last", lc_id)?
+    vl.ptr(w.dna, "active_collection", lc_id)?
+    w.emit("DATA", view_layer, move vl)
+    let bi: u64 = 0u64
+    while bi < objects.len() {
+        let object_id = objects[bi]
+        let base = w.record("Base")?
+        base.link(w.dna, bases, bi)?
+        base.ptr(w.dna, "object", object_id)?
+        w.emit("DATA", bases[bi], move base)
+        bi += 1u64
+    }
+    let lc = w.record("LayerCollection")?
+    lc.ptr(w.dna, "collection", master)?
+    w.emit("DATA", lc_id, move lc)
+    let coll = w.record("Collection")?
+    coll.id(w.dna, "GR", "Scene Collection")?
+    coll.ptr(w.dna, "owner_id", scene)?
+    coll.list(w.dna, "gobject", members)?
+    w.emit("DATA", master, move coll)
+    let mi: u64 = 0u64
+    while mi < objects.len() {
+        let object_id = objects[mi]
+        let member = w.record("CollectionObject")?
+        member.link(w.dna, members, mi)?
+        member.ptr(w.dna, "ob", object_id)?
+        w.emit("DATA", members[mi], move member)
+        mi += 1u64
+    }
+    .Ok(())
+}
+
+priv fn wrt_Writer.object(mut w: wrt_Writer, id: u64, data: u64, name: str, kind: i32, t: WriterTransform, slots: u64) -> Result<(), BlendError> {
+    let slot = w.reserve("OB", id, "Object")?
+    let ob = w.record("Object")?
+    ob.id(w.dna, "OB", name)?
+    ob.int(w.dna, "type", kind)?
+    ob.ptr(w.dna, "data", data)?
+    ob.floats(w.dna, "loc", t.location)?
+    ob.floats(w.dna, "rot", t.rotation)?
+    ob.floats(w.dna, "size", t.scale)?
+    ob.int(w.dna, "totcol", slots.to_i32())?
+    let actcol: i32 = 0i32
+    if slots != 0u64 {
+        actcol = 1i32
+    }
+    ob.int(w.dna, "actcol", actcol)?
+    let mat_len = match bl_checked_mul(slots, 8u64) {
+        .Some(v) => v
+        .None => { return .Err(err_invalid("invalid scene parameters")) }
+    }
+    let mat_bytes = Vec.filled(mat_len, 0u8)
+    ob.ptr(w.dna, "mat", w.raw(move mat_bytes))?
+    let matbits_bytes = Vec.filled(slots, 0u8)
+    ob.ptr(w.dna, "matbits", w.raw(move matbits_bytes))?
+    w.fill(slot, move ob)
+    .Ok(())
+}
+
+/// Replace one integer field of an already emitted record.
+priv fn wrt_Writer.patch_int(mut w: wrt_Writer, old: u64, path: str, value: i32) -> Result<(), BlendError> {
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < w.blocks.len() {
+        if w.blocks[i].block.old == old {
+            found = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let idx = match found {
+        .Some(v) => v
+        .None => { return .Err(err_invalid("missing emitted record")) }
+    }
+    let blk = w.blocks[idx].block
+    let (base, size) = wrt_field_offset(w.dna, blk.sdna, path)?
+    let len = w.blocks[idx].bytes.len()
+    if base > len || size > len - base {
+        return .Err(err_invalid("field outside record"))
+    }
+    let fits = match size {
+        1u64 => value >= -128i32 && value <= 127i32
+        2u64 => value >= -32768i32 && value <= 32767i32
+        4u64 => true
+        8u64 => true
+        _ => false
+    }
+    if !fits {
+        return .Err(err_invalid("wrong integer width"))
+    }
+    let bits = value.to_i64().to_u64()
+    let bi: u64 = 0u64
+    while bi < size {
+        w.blocks[idx].bytes[base + bi] = ((bits >> (bi * 8u64)) & 0xffu64).to_u8()
+        bi += 1u64
+    }
+    .Ok(())
+}
+
+priv fn wrt_Writer.finish(mut w: wrt_Writer, mode: Compression) -> Result<Vec<u8>, BlendError> {
+    let id = w.alloc()
+    let dna_bytes = w.dna.encode()?
+    w.push("DNA1", id, 0u64, 1u64, move dna_bytes)
+    let empty = Vec.new<u8>()
+    w.push("ENDB", 0u64, 0u64, 0u64, move empty)
+    let out = w.header.encode()?
+    let header = w.header
+    let bi: u64 = 0u64
+    while bi < w.blocks.len() {
+        let hb = w.blocks[bi].block.encode(header)?
+        out.push_bytes(hb.view_of())
+        out.push_bytes(w.blocks[bi].bytes.view_of())
+        bi += 1u64
+    }
+    match mode {
+        .Raw => .Ok(out)
+        .Zstd => comp_encode(out.view_of(), mode)
+    }
+}

@@ -1,0 +1,1653 @@
+namespace ba_blend
+
+// Depth-first resolution of linked libraries and library overrides.
+// Pure read-only analysis: external libraries are requested through a loader
+// callback, packed payloads are parsed inline, and paths are normalized
+// lexically without touching the filesystem.
+
+/// Library flag: virtual archive containing embedded IDs.
+pub const LIBRARY_FLAG_IS_ARCHIVE: u16 = 1u16
+/// Library flag: virtual external (non-blend) archive.
+pub const LIBRARY_FLAG_IS_EXTERNAL: u16 = 2u16
+
+/// Default maximum library nesting depth (root is depth zero).
+pub const DEFAULT_MAX_DEPTH: u64 = std.u64.MAX
+/// Default maximum number of files in a resolved graph, including the root.
+pub const DEFAULT_MAX_FILES: u64 = std.u64.MAX
+
+/// Raw operation value for a no-op.
+pub const OVERRIDE_OP_NOOP: i16 = 0i16
+/// Raw operation value for a replacement.
+pub const OVERRIDE_OP_REPLACE: i16 = 1i16
+/// Raw operation value for an addition.
+pub const OVERRIDE_OP_ADD: i16 = 2i16
+/// Raw operation value for a subtraction.
+pub const OVERRIDE_OP_SUBTRACT: i16 = 3i16
+/// Raw operation value for a multiplication.
+pub const OVERRIDE_OP_MULTIPLY: i16 = 4i16
+/// Raw operation value for insertion after a reference item.
+pub const OVERRIDE_OP_INSERT_AFTER: i16 = 5i16
+/// Raw operation value for insertion before a reference item.
+pub const OVERRIDE_OP_INSERT_BEFORE: i16 = 6i16
+/// Raw operation value for moving an item.
+pub const OVERRIDE_OP_MOVE: i16 = 7i16
+/// Raw operation value for removing an item.
+pub const OVERRIDE_OP_REMOVE: i16 = 8i16
+
+/// Alias for a no-op operation.
+pub const OVERRIDE_OPERATION_NOOP: i16 = 0i16
+/// Alias for a replacement operation.
+pub const OVERRIDE_OPERATION_REPLACE: i16 = 1i16
+/// Alias for an addition operation.
+pub const OVERRIDE_OPERATION_ADD: i16 = 2i16
+/// Alias for a subtraction operation.
+pub const OVERRIDE_OPERATION_SUBTRACT: i16 = 3i16
+/// Alias for a multiplication operation.
+pub const OVERRIDE_OPERATION_MULTIPLY: i16 = 4i16
+/// Alias for insertion after a reference item.
+pub const OVERRIDE_OPERATION_INSERT_AFTER: i16 = 5i16
+/// Alias for insertion before a reference item.
+pub const OVERRIDE_OPERATION_INSERT_BEFORE: i16 = 6i16
+/// Alias for moving an item.
+pub const OVERRIDE_OPERATION_MOVE: i16 = 7i16
+/// Alias for removing an item.
+pub const OVERRIDE_OPERATION_REMOVE: i16 = 8i16
+
+/// Identity of an ID datablock: two-character code and unprefixed name.
+@derive(Eq, Hash, Show)
+pub struct IdKey {
+    /// Two-letter Blender ID code (OB, AR, ME, IM, ...).
+    pub code: str,
+    /// Name with the two-character code removed.
+    pub name: str,
+}
+
+/// Construct a key from its code and unprefixed name.
+pub fn IdKey.new(code: str, name: str) -> IdKey {
+    return IdKey { code: code.clone(), name: name.clone() }
+}
+
+/// Formatted key (code followed by name).
+pub fn IdKey.to_str(k: IdKey) -> str {
+    return "${k.code}${k.name}"
+}
+
+/// A resolved ID address inside one file of the graph.
+@derive(Eq, Show)
+pub struct IdLocation {
+    /// File containing the ID block.
+    pub file: u64,
+    /// Block address in that file.
+    pub old: u64,
+    /// ID code and name at that address.
+    pub key: IdKey,
+}
+
+/// A persisted ID pointer plus its resolution within the file that stores it.
+@derive(Eq, Show)
+pub struct IdPointer {
+    /// Raw pointer value from DNA. Zero means null.
+    pub pointer: u64,
+    /// ID block in the same file addressed by pointer, when it exists.
+    pub id: Option<IdLocation>,
+    /// Ultimate defining ID after following library links, when resolved.
+    pub original: Option<IdLocation>,
+}
+
+priv fn lnk_id_pointer(pointer: u64) -> IdPointer {
+    return IdPointer { pointer: pointer, id: .None, original: .None }
+}
+
+/// Whether the raw pointer is null.
+pub fn IdPointer.is_null(p: IdPointer) -> bool {
+    return p.pointer == 0u64
+}
+
+/// One property operation in an IDOverrideLibraryProperty.
+@derive(Eq, Show)
+pub struct OverrideOperation {
+    /// Raw operation value.
+    pub operation: i16,
+    /// Raw operation flag value.
+    pub flag: i16,
+    /// Raw runtime/property tag value.
+    pub tag: i16,
+    /// Optional reference collection/array item name.
+    pub subitem_reference_name: Option<str>,
+    /// Optional local collection/array item name.
+    pub subitem_local_name: Option<str>,
+    /// Reference item index (-1 when unset).
+    pub subitem_reference_index: i32,
+    /// Local item index (-1 when unset).
+    pub subitem_local_index: i32,
+    /// Optional ID used to disambiguate the reference subitem.
+    pub subitem_reference_id: IdPointer,
+    /// Optional ID used to disambiguate the local subitem.
+    pub subitem_local_id: IdPointer,
+    /// Optional UI label.
+    pub label: Option<str>,
+    /// Optional UI tooltip.
+    pub tooltip: Option<str>,
+}
+
+/// Whether this operation inserts a collection item.
+pub fn OverrideOperation.is_insert(op: OverrideOperation) -> bool {
+    return op.operation == OVERRIDE_OP_INSERT_AFTER || op.operation == OVERRIDE_OP_INSERT_BEFORE
+}
+
+/// Whether this operation removes a collection item.
+pub fn OverrideOperation.is_remove(op: OverrideOperation) -> bool {
+    return op.operation == OVERRIDE_OP_REMOVE
+}
+
+/// One IDOverrideLibraryProperty and its parsed operation list.
+@derive(Eq, Show)
+pub struct OverrideProperty {
+    /// RNA path from the overridden ID to the property.
+    pub rna_path: str,
+    /// Raw rna_prop_type value.
+    pub rna_prop_type: i32,
+    /// Raw property tag.
+    pub tag: i16,
+    /// Parsed operations in list order.
+    pub operations: Vec<OverrideOperation>,
+    /// True if the operation list was truncated.
+    pub operations_truncated: bool,
+}
+
+/// Parsed IDOverrideLibrary data retained on a local override ID.
+@derive(Eq, Show)
+pub struct IdOverride {
+    /// Linked ID reference overridden by this local ID.
+    pub reference: IdPointer,
+    /// Override hierarchy root ID.
+    pub hierarchy_root: IdPointer,
+    /// Raw IDOverrideLibrary.flag.
+    pub flag: i32,
+    /// Parsed properties in list order.
+    pub properties: Vec<OverrideProperty>,
+    /// True if the property list was truncated.
+    pub properties_truncated: bool,
+}
+
+/// Why a linked ID could not be resolved to its defining file.
+@derive(Copy, Eq, Show)
+pub enum UnresolvedReason {
+    /// id.lib does not address a Library block in the same file.
+    BadLibrary,
+    /// The provider reported the file missing.
+    MissingLibrary,
+    /// The Library was not loaded because of depth/file limits.
+    LimitedLibrary,
+    /// The Library has an empty path, corrupt packed payload, or is otherwise unavailable.
+    UnavailableLibrary,
+    /// The referenced file loaded but has no ID with this code and name.
+    NotFound,
+    /// Following library/ID links revisited an ID already in the chain.
+    Cycle,
+}
+
+/// How an ID block relates to the file that defines its data.
+@derive(Copy, Eq, Show)
+pub enum IdResolution {
+    /// Local ID (id.lib is null); data lives in this file.
+    Local,
+    /// Linked ID whose defining ID was found in another file.
+    Resolved,
+    /// Linked to a virtual archive/external library; data stays embedded.
+    Embedded,
+    /// Link could not be resolved.
+    Unresolved(UnresolvedReason),
+}
+
+/// One ID block discovered in a file.
+@derive(Eq, Show)
+pub struct LinkedIdInfo {
+    /// Block address in this file.
+    pub old: u64,
+    /// ID code and unprefixed name.
+    pub key: IdKey,
+    /// True when id.lib is null.
+    pub local: bool,
+    /// Raw id.lib Library block address, zero for local IDs.
+    pub library: u64,
+    /// Resolution of this ID to its defining file.
+    pub resolution: IdResolution,
+    /// Defining ID location when resolved.
+    pub original: Option<IdLocation>,
+    /// Persisted id.orig_id pointer and its local/original resolution.
+    pub orig_id: IdPointer,
+    /// Local override data when id.override_library is non-null.
+    pub override_library: Option<IdOverride>,
+}
+
+/// Whether this record is a local override with retained override data.
+pub fn LinkedIdInfo.is_local_override(info: LinkedIdInfo) -> bool {
+    if !info.local {
+        return false
+    }
+    return info.override_library is .Some(_)
+}
+
+/// Whether the ID's defining data was found.
+pub fn LinkedIdInfo.is_resolved(info: LinkedIdInfo) -> bool {
+    return match info.resolution {
+        .Unresolved(_) => false,
+        _ => true,
+    }
+}
+
+/// Outcome of following one Library datablock.
+@derive(Copy, Eq, Show)
+pub enum LibraryStatus {
+    /// Loaded, or reused an already-loaded file; contains the target file.
+    Loaded(u64),
+    /// Points back to an ancestor currently being expanded; not revisited.
+    Cycle(u64),
+    /// Virtual archive/external library with embedded IDs; no file loaded.
+    Virtual,
+    /// Provider returned None (or the same path was already missing).
+    Missing,
+    /// Non-packed library has an empty path.
+    EmptyPath,
+    /// Not loaded because depth would exceed max_depth.
+    DepthLimited,
+    /// Not loaded because max_files would be exceeded.
+    FileLimit,
+    /// Packed library payload is missing, empty, or unreadable.
+    InvalidPacked,
+}
+
+/// Target file for Loaded and Cycle outcomes.
+pub fn LibraryStatus.target(s: LibraryStatus) -> Option<u64> {
+    return match s {
+        .Loaded(target) => .Some(target),
+        .Cycle(target) => .Some(target),
+        _ => .None,
+    }
+}
+
+/// Whether a file is available behind this outcome.
+pub fn LibraryStatus.is_available(s: LibraryStatus) -> bool {
+    return match s {
+        .Loaded(_) => true,
+        .Cycle(_) => true,
+        .Virtual => true,
+        _ => false,
+    }
+}
+
+/// One Library (LI) datablock in a file and its resolution outcome.
+@derive(Eq, Show)
+pub struct LibraryLink {
+    /// File containing this Library block.
+    pub file: u64,
+    /// Library block address in that file.
+    pub old: u64,
+    /// Library ID name with the LI prefix removed.
+    pub name: str,
+    /// Raw path stored in the blend.
+    pub raw_path: str,
+    /// Lexically resolved path used as the provider/cache key.
+    pub resolved_path: str,
+    /// Raw LibraryFlag bits.
+    pub flag: u16,
+    /// Parent archive Library address, zero for regular libraries.
+    pub archive_parent: u64,
+    /// Whether this Library carries a packed blend payload.
+    pub packed: bool,
+    /// Load/cycle/limit outcome.
+    pub status: LibraryStatus,
+}
+
+/// Whether this is a virtual archive Library.
+pub fn LibraryLink.is_archive(link: LibraryLink) -> bool {
+    return (link.flag & LIBRARY_FLAG_IS_ARCHIVE) != 0u16 || link.archive_parent != 0u64
+}
+
+/// Whether this is a virtual external Library.
+pub fn LibraryLink.is_external(link: LibraryLink) -> bool {
+    return (link.flag & LIBRARY_FLAG_IS_EXTERNAL) != 0u16
+}
+
+/// Target file for loaded or cyclic edges.
+pub fn LibraryLink.target(link: LibraryLink) -> Option<u64> {
+    return LibraryStatus.target(link.status)
+}
+
+/// Non-fatal issue found while snapshotting or resolving a graph.
+@derive(Eq, Show)
+pub enum LinkedWarningKind {
+    /// A library path points to an ancestor file; recursion stopped.
+    Cycle { path: str, target: u64 },
+    /// Library nesting exceeded max_depth.
+    DepthLimit { path: str, limit: u64 },
+    /// File count exceeded max_files.
+    FileLimit { path: str, limit: u64 },
+    /// Provider returned None for a library path.
+    MissingLibrary { path: str },
+    /// A non-packed Library has an empty filepath.
+    EmptyLibraryPath,
+    /// A packed Library payload is unreadable or empty.
+    InvalidPackedLibrary { path: str },
+    /// A linked ID could not be resolved; see the reason.
+    UnresolvedId { key: IdKey, reason: UnresolvedReason },
+    /// An ID block had a missing or malformed name.
+    InvalidIdName { name: str },
+    /// A second ID with the same code and name in one file was ignored.
+    DuplicateId { key: IdKey },
+    /// An override_library pointer did not address an IDOverrideLibrary struct.
+    InvalidOverridePointer { pointer: u64 },
+    /// A list entry had an unexpected DNA struct type.
+    InvalidListEntry { expected: str, found: str },
+    /// A linked list revisited an item address.
+    CyclicList { list: str },
+    /// A persisted ID pointer did not address an ID in the same file.
+    DanglingIdPointer { pointer: u64, context: str },
+    /// A ListBase first/next pointer did not address a readable item.
+    DanglingListLink { pointer: u64 },
+}
+
+/// A non-fatal resolution diagnostic.
+@derive(Eq, Show)
+pub struct LinkedWarning {
+    /// File where the issue was found.
+    pub file: u64,
+    /// Owning ID key, when the issue belongs to one ID.
+    pub id: Option<IdKey>,
+    /// Diagnostic details.
+    pub kind: LinkedWarningKind,
+}
+
+/// One file in a LinkedGraph.
+@derive(Eq, Show)
+pub struct LinkedFile {
+    /// Graph file index (equals its position in LinkedGraph.files).
+    pub id: u64,
+    /// Lexically normalized path; empty only when the root has no path.
+    pub path: str,
+    /// File that linked this file, or None for the root.
+    pub parent: Option<u64>,
+    /// Library nesting depth; root is zero.
+    pub depth: u64,
+    /// Library blocks in this file.
+    pub libraries: Vec<LibraryLink>,
+    /// Top-level ID blocks in block/file order.
+    pub ids: Vec<LinkedIdInfo>,
+}
+
+/// Fatal resolution error. Missing libraries, cycles, limits, and malformed
+/// internal lists are non-fatal and reported through graph status/warnings;
+/// explicit provider failures and invalid blend bytes are fatal.
+@derive(Eq, Show)
+pub enum LinkedError {
+    /// Provider returned Err(message) for a library path.
+    Provider { path: str, message: str },
+    /// Provider bytes for a linked file could not be parsed as a blend.
+    Blend { path: str, source: BlendError },
+}
+
+/// Format the exact linked-error message.
+pub fn LinkedError.format(e: LinkedError) -> str {
+    return match e {
+        .Provider { path, message } => "library provider failed for '${path}': ${message}",
+        .Blend { path, source } => "invalid linked blend '${path}': ${source.format()}",
+    }
+}
+
+/// Information passed for one external library load.
+pub struct LibraryRequest {
+    /// File index containing the Library block.
+    pub from_file: u64,
+    /// Path of the declaring blend file, if known.
+    pub from_path: Option<str>,
+    /// Raw Library.filepath.
+    pub raw_path: str,
+    /// Lexically resolved provider/cache path.
+    pub resolved_path: str,
+    /// Depth the loaded file will have (declaring depth + 1).
+    pub depth: u64,
+}
+
+/// Bounds and root path for recursive resolution.
+@derive(Eq, Show)
+pub struct ResolveOptions {
+    /// Known path of the root blend.
+    pub root_path: Option<str> = .None,
+    /// Maximum library nesting depth; root is depth zero.
+    pub max_depth: u64 = std.u64.MAX,
+    /// Maximum number of files including the root.
+    pub max_files: u64 = std.u64.MAX,
+}
+
+/// Options with a root path and otherwise default limits.
+pub fn ResolveOptions.with_root(root_path: str) -> ResolveOptions {
+    return ResolveOptions {
+        root_path: .Some(root_path.clone()),
+        max_depth: std.u64.MAX,
+        max_files: std.u64.MAX,
+    }
+}
+
+/// Result of recursive Library and override resolution.
+pub struct LinkedGraph {
+    /// All loaded files; index zero is always the root.
+    pub files: Vec<LinkedFile>,
+    /// Non-fatal diagnostics collected during resolution.
+    pub warnings: Vec<LinkedWarning>,
+    priv old_maps: Vec<Map<u64, u64>>,
+    priv key_maps: Vec<Map<IdKey, u64>>,
+}
+
+/// The root file (always present for a successfully resolved graph).
+pub fn LinkedGraph.root(g: LinkedGraph) -> LinkedFile {
+    return g.files[0u64].clone()
+}
+
+/// Look up a file by graph index.
+pub fn LinkedGraph.file(g: LinkedGraph, file: u64) -> Option<LinkedFile> {
+    return g.files.get_cloned(file)
+}
+
+/// Look up an ID record by file and block address.
+pub fn LinkedGraph.id(g: LinkedGraph, file: u64, old: u64) -> Option<LinkedIdInfo> {
+    if file >= g.old_maps.len() {
+        return .None
+    }
+    let .Some(index) = g.old_maps[file].lookup(old) else {
+        return .None
+    }
+    if file >= g.files.len() {
+        return .None
+    }
+    return g.files[file].ids.get_cloned(index)
+}
+
+/// Look up the preferred ID record in a file by code and name.
+pub fn LinkedGraph.find_id(g: LinkedGraph, file: u64, key: IdKey) -> Option<LinkedIdInfo> {
+    if file >= g.key_maps.len() {
+        return .None
+    }
+    let .Some(index) = g.key_maps[file].lookup(key) else {
+        return .None
+    }
+    if file >= g.files.len() {
+        return .None
+    }
+    return g.files[file].ids.get_cloned(index)
+}
+
+/// Every ID in a file with the given code and name.
+pub fn LinkedGraph.ids_for_key(g: LinkedGraph, file: u64, key: IdKey) -> Vec<LinkedIdInfo> {
+    let out: Vec<LinkedIdInfo> = []
+    if file >= g.files.len() {
+        return out
+    }
+    let ids = g.files[file].ids
+    for i in 0u64..ids.len() {
+        if ids[i].key == key {
+            out.push(ids[i].clone())
+        }
+    }
+    return out
+}
+
+/// Look up an ID record in a file by two-letter code and unprefixed name.
+pub fn LinkedGraph.find_id_by_name(g: LinkedGraph, file: u64, code: str, name: str) -> Option<LinkedIdInfo> {
+    let key = IdKey.new(code, name)
+    return LinkedGraph.find_id(g, file, key)
+}
+
+/// Look up the ID record at a resolved location, checking key and address.
+pub fn LinkedGraph.id_at(g: LinkedGraph, location: IdLocation) -> Option<LinkedIdInfo> {
+    let .Some(id) = LinkedGraph.id(g, location.file, location.old) else {
+        return .None
+    }
+    if id.key != location.key || id.old != location.old {
+        return .None
+    }
+    return .Some(id)
+}
+
+/// Local overrides in one file, in block order.
+pub fn LinkedGraph.local_overrides(g: LinkedGraph, file: u64) -> Vec<LinkedIdInfo> {
+    let out: Vec<LinkedIdInfo> = []
+    if file >= g.files.len() {
+        return out
+    }
+    let ids = g.files[file].ids
+    for i in 0u64..ids.len() {
+        if ids[i].local && ids[i].override_library is .Some(_) {
+            out.push(ids[i].clone())
+        }
+    }
+    return out
+}
+
+/// Warnings attached to one file.
+pub fn LinkedGraph.warnings_for(g: LinkedGraph, file: u64) -> Vec<LinkedWarning> {
+    let out: Vec<LinkedWarning> = []
+    for i in 0u64..g.warnings.len() {
+        if g.warnings[i].file == file {
+            out.push(g.warnings[i].clone())
+        }
+    }
+    return out
+}
+
+/// Resolve the root blend and its linked libraries recursively.
+pub fn LinkedGraph.resolve(blend: Blend, options: ResolveOptions, load: (LibraryRequest) -> Result<Option<Vec<u8>>, str>) -> Result<LinkedGraph, LinkedError> {
+    let res = lnk_resolve_inner(blend, options, load, false)
+    return match res {
+        .Ok(pair) => .Ok(pair.0),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Resolve while retaining decoded linked file data in discovery order.
+pub fn LinkedGraph.resolve_retaining(blend: Blend, options: ResolveOptions, load: (LibraryRequest) -> Result<Option<Vec<u8>>, str>) -> Result<(LinkedGraph, Vec<Option<BlendOwned>>), LinkedError> {
+    return lnk_resolve_inner(blend, options, load, true)
+}
+
+@derive(Eq, Hash, Show)
+priv struct lnk_seen_id {
+    key: IdKey,
+    local: bool,
+    library: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct lnk_visit_key {
+    file: u64,
+    index: u64,
+}
+
+priv enum lnk_list_end {
+    Complete,
+    Cycle,
+    Invalid(str),
+    Dangling(u64),
+}
+
+priv struct lnk_snap {
+    ids: Vec<LinkedIdInfo>,
+    libs: Vec<Library>,
+    packed: Vec<Option<Vec<u8>>>,
+}
+
+priv struct lnk_frame {
+    file_id: u64,
+    path: str,
+    libs: Vec<Library>,
+    packed: Vec<Option<Vec<u8>>>,
+    next: u64,
+}
+
+priv struct lnk_builder {
+    max_depth: u64,
+    max_files: u64,
+    anonymous_root: bool,
+    retain: bool,
+    files: Vec<LinkedFile>,
+    known: Map<str, u64>,
+    missing: Set<str>,
+    active: Set<u64>,
+    warnings: Vec<LinkedWarning>,
+    children: Vec<Option<BlendOwned>>,
+}
+
+priv fn lnk_slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+priv fn lnk_is_alpha(b: u8) -> bool {
+    return (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn lnk_i16_or_zero(x: i64) -> i16 {
+    if x < -32768i64 || x > 32767i64 {
+        return 0i16
+    }
+    return x.to_i16()
+}
+
+priv fn lnk_i32_or_zero(x: i64) -> i32 {
+    if x < -2147483648i64 || x > 2147483647i64 {
+        return 0i32
+    }
+    return x.to_i32()
+}
+
+priv fn lnk_optional_string(value: Value, field: str) -> Option<str> {
+    let text = value.string(field)
+    if text.is_empty() {
+        return .None
+    }
+    return .Some(text)
+}
+
+priv fn lnk_list_first(owner: Value, field: str) -> (Option<Value>, u64) from { owner } {
+    let pointer = owner.ptr("${field}.first")
+    if pointer == 0u64 {
+        return (.None, 0u64)
+    }
+    return (owner.get(pointer), pointer)
+}
+
+priv fn lnk_parse_operation(value: Value) -> OverrideOperation {
+    return OverrideOperation {
+        operation: lnk_i16_or_zero(value.int("operation")),
+        flag: lnk_i16_or_zero(value.int("flag")),
+        tag: lnk_i16_or_zero(value.int("tag")),
+        subitem_reference_name: lnk_optional_string(value, "subitem_reference_name"),
+        subitem_local_name: lnk_optional_string(value, "subitem_local_name"),
+        subitem_reference_index: lnk_i32_or_zero(value.int("subitem_reference_index")),
+        subitem_local_index: lnk_i32_or_zero(value.int("subitem_local_index")),
+        subitem_reference_id: lnk_id_pointer(value.ptr("subitem_reference_id")),
+        subitem_local_id: lnk_id_pointer(value.ptr("subitem_local_id")),
+        label: lnk_optional_string(value, "label"),
+        tooltip: lnk_optional_string(value, "tooltip"),
+    }
+}
+
+priv fn lnk_parse_override(owner: Value, file_id: u64, key: IdKey, pointer: u64, mut warnings: Vec<LinkedWarning>) -> Option<IdOverride> {
+    let .Some(value) = owner.get(pointer) else {
+        warnings.push(LinkedWarning { file: file_id, id: .Some(key.clone()), kind: LinkedWarningKind.InvalidOverridePointer { pointer: pointer } })
+        return .None
+    }
+    if value.ty != "IDOverrideLibrary" {
+        warnings.push(LinkedWarning { file: file_id, id: .Some(key.clone()), kind: LinkedWarningKind.InvalidOverridePointer { pointer: pointer } })
+        return .None
+    }
+    let reference = lnk_id_pointer(value.ptr("reference"))
+    let hierarchy_root = lnk_id_pointer(value.ptr("hierarchy_root"))
+    let flag = lnk_i32_or_zero(value.int("flag"))
+    let properties: Vec<OverrideProperty> = []
+    let properties_truncated: bool = false
+    let first_pair = lnk_list_first(value, "properties")
+    let first = first_pair.0
+    let first_pointer = first_pair.1
+    if first is .None && first_pointer != 0u64 {
+        properties_truncated = true
+        warnings.push(LinkedWarning { file: file_id, id: .Some(key.clone()), kind: LinkedWarningKind.DanglingListLink { pointer: first_pointer } })
+    }
+    let seen_properties: Set<u64> = Set.new<u64>()
+    let seen_operations: Set<u64> = Set.new<u64>()
+    let prop_end: lnk_list_end = lnk_list_end.Complete
+    let next_prop: Option<Value> = first
+    let prop_running: bool = true
+    while prop_running {
+        if next_prop is .None {
+            prop_running = false
+            continue
+        }
+        let .Some(item) = next_prop else {
+            prop_running = false
+            continue
+        }
+        if !seen_properties.insert(item.old) {
+            prop_end = lnk_list_end.Cycle
+            prop_running = false
+            continue
+        }
+        if item.ty != "IDOverrideLibraryProperty" {
+            prop_end = lnk_list_end.Invalid(item.ty.to_owned())
+            prop_running = false
+            continue
+        }
+        let rna_path = item.string("rna_path")
+        let rna_prop_type = lnk_i32_or_zero(item.int("rna_prop_type"))
+        let tag = lnk_i16_or_zero(item.int("tag"))
+        let operations: Vec<OverrideOperation> = []
+        let operations_truncated: bool = false
+        let first_op_pair = lnk_list_first(item, "operations")
+        let first_op = first_op_pair.0
+        let first_op_pointer = first_op_pair.1
+        if first_op is .None && first_op_pointer != 0u64 {
+            operations_truncated = true
+            warnings.push(LinkedWarning { file: file_id, id: .Some(key.clone()), kind: LinkedWarningKind.DanglingListLink { pointer: first_op_pointer } })
+        }
+        let op_end: lnk_list_end = lnk_list_end.Complete
+        let next_op: Option<Value> = first_op
+        let op_running: bool = true
+        while op_running {
+            if next_op is .None {
+                op_running = false
+                continue
+            }
+            let .Some(op_item) = next_op else {
+                op_running = false
+                continue
+            }
+            if !seen_operations.insert(op_item.old) {
+                op_end = lnk_list_end.Cycle
+                op_running = false
+                continue
+            }
+            if op_item.ty != "IDOverrideLibraryPropertyOperation" {
+                op_end = lnk_list_end.Invalid(op_item.ty.to_owned())
+                op_running = false
+                continue
+            }
+            operations.push(lnk_parse_operation(op_item))
+            let next_pointer = op_item.ptr("next")
+            if next_pointer == 0u64 {
+                next_op = .None
+            } else {
+                let next_link = op_item.get(next_pointer)
+                if next_link is .None {
+                    op_end = lnk_list_end.Dangling(next_pointer)
+                    op_running = false
+                } else {
+                    next_op = next_link
+                }
+            }
+        }
+        match op_end {
+            .Complete => {},
+            .Cycle => {
+                operations_truncated = true
+                warnings.push(LinkedWarning { file: file_id, id: .Some(key.clone()), kind: LinkedWarningKind.CyclicList { list: "override operations" } })
+            },
+            .Invalid(found) => {
+                operations_truncated = true
+                warnings.push(LinkedWarning { file: file_id, id: .Some(key.clone()), kind: LinkedWarningKind.InvalidListEntry { expected: "IDOverrideLibraryPropertyOperation", found: found } })
+            },
+            .Dangling(pointer2) => {
+                operations_truncated = true
+                warnings.push(LinkedWarning { file: file_id, id: .Some(key.clone()), kind: LinkedWarningKind.DanglingListLink { pointer: pointer2 } })
+            },
+        }
+        properties.push(OverrideProperty {
+            rna_path: rna_path,
+            rna_prop_type: rna_prop_type,
+            tag: tag,
+            operations: operations,
+            operations_truncated: operations_truncated,
+        })
+        let next_pointer = item.ptr("next")
+        if next_pointer == 0u64 {
+            next_prop = .None
+        } else {
+            let next_link = item.get(next_pointer)
+            if next_link is .None {
+                prop_end = lnk_list_end.Dangling(next_pointer)
+                prop_running = false
+            } else {
+                next_prop = next_link
+            }
+        }
+    }
+    match prop_end {
+        .Complete => {},
+        .Cycle => {
+            properties_truncated = true
+            warnings.push(LinkedWarning { file: file_id, id: .Some(key.clone()), kind: LinkedWarningKind.CyclicList { list: "override properties" } })
+        },
+        .Invalid(found) => {
+            properties_truncated = true
+            warnings.push(LinkedWarning { file: file_id, id: .Some(key.clone()), kind: LinkedWarningKind.InvalidListEntry { expected: "IDOverrideLibraryProperty", found: found } })
+        },
+        .Dangling(pointer2) => {
+            properties_truncated = true
+            warnings.push(LinkedWarning { file: file_id, id: .Some(key.clone()), kind: LinkedWarningKind.DanglingListLink { pointer: pointer2 } })
+        },
+    }
+    return .Some(IdOverride {
+        reference: reference,
+        hierarchy_root: hierarchy_root,
+        flag: flag,
+        properties: properties,
+        properties_truncated: properties_truncated,
+    })
+}
+
+priv fn lnk_snapshot_ids(blend: Blend, file_id: u64, mut warnings: Vec<LinkedWarning>) -> Vec<LinkedIdInfo> {
+    let ids: Vec<LinkedIdInfo> = []
+    let seen_records: Set<lnk_seen_id> = Set.new<lnk_seen_id>()
+    let blocks = Blend.blocks_vec(blend)
+    for block in blocks {
+        if bl_code_eq(block.code, 68u8, 65u8, 84u8, 65u8) {
+            continue
+        }
+        let .Some(value) = Value.from_raw(blend, block, 0u64) else {
+            continue
+        }
+        let id: Value = if value.ty == "ID" {
+            value
+        } else {
+            let .Some(inner) = value.field("id") else {
+                continue
+            }
+            if inner.ty != "ID" {
+                continue
+            }
+            inner
+        }
+        let full_name = id.string("name")
+        let valid_name: bool = true
+        if full_name.len() < 2u64 {
+            valid_name = false
+        } else if full_name.len() > 2u64 && (full_name.byte(2u64) & 0xc0u8) == 0x80u8 {
+            valid_name = false
+        }
+        if !valid_name {
+            warnings.push(LinkedWarning { file: file_id, id: .None, kind: LinkedWarningKind.InvalidIdName { name: full_name.clone() } })
+            continue
+        }
+        let code: str = full_name[0u64..2u64].clone()
+        let name: str = if full_name.len() > 2u64 {
+            full_name[2u64..full_name.len()].clone()
+        } else {
+            ""
+        }
+        if name.is_empty() {
+            warnings.push(LinkedWarning { file: file_id, id: .None, kind: LinkedWarningKind.InvalidIdName { name: full_name.clone() } })
+            continue
+        }
+        let key = IdKey { code: code, name: name }
+        let library = id.ptr("lib")
+        let local = library == 0u64
+        let seen_key = lnk_seen_id { key: key.clone(), local: local, library: if local { 0u64 } else { library } }
+        if !seen_records.insert(seen_key) {
+            warnings.push(LinkedWarning { file: file_id, id: .Some(key.clone()), kind: LinkedWarningKind.DuplicateId { key: key.clone() } })
+            continue
+        }
+        let override_pointer = id.ptr("override_library")
+        let override_library: Option<IdOverride> = if override_pointer != 0u64 {
+            lnk_parse_override(id, file_id, key, override_pointer, mut warnings)
+        } else {
+            .None
+        }
+        ids.push(LinkedIdInfo {
+            old: block.old,
+            key: key,
+            local: local,
+            library: library,
+            resolution: if local { IdResolution.Local } else { IdResolution.Unresolved(UnresolvedReason.BadLibrary) },
+            original: .None,
+            orig_id: lnk_id_pointer(id.ptr("orig_id")),
+            override_library: override_library,
+        })
+    }
+    return ids
+}
+
+priv fn lnk_packed_bytes(packed: Option<PackedFile>, blend: Blend) -> Option<Vec<u8>> {
+    if packed is .Some(p) {
+        if PackedFile.bytes(p, blend) is .Some(bs) {
+            return .Some(bs.to_vec())
+        }
+    }
+    return .None
+}
+
+priv fn lnk_snapshot(blend: Blend, file_id: u64, mut warnings: Vec<LinkedWarning>) -> lnk_snap {
+    let ids = lnk_snapshot_ids(blend, file_id, mut warnings)
+    let libs = Blend.libraries(blend)
+    let packed: Vec<Option<Vec<u8>>> = []
+    let i: u64 = 0u64
+    while i < libs.len() {
+        packed.push(lnk_packed_bytes(libs[i].packed, blend))
+        i += 1u64
+    }
+    return lnk_snap { ids: ids, libs: libs, packed: packed }
+}
+
+priv fn lnk_load_bytes(mut b: lnk_builder, root_bytes: [u8], key: str, path: str, parent: u64, depth: u64, bytes: [u8]) -> Result<(u64, Option<lnk_frame>), LinkedError> {
+    let parsed = BlendOwned.parse(bytes)
+    let owned = match parsed {
+        .Ok(o) => o,
+        .Err(source) => {
+            return .Err(LinkedError.Blend { path: path.clone(), source: source })
+        },
+    }
+    if b.anonymous_root && lnk_slice_eq(owned.bytes.view_of(), root_bytes) {
+        b.known.insert(key.clone(), 0u64)
+        return .Ok((0u64, .None))
+    }
+    let id = b.files.len()
+    let snap = {
+        let view = owned.as_view()
+        lnk_snapshot(view, id, mut b.warnings)
+    }
+    if b.retain {
+        b.children.push(.Some(owned))
+    } else {
+        b.children.push(.None)
+    }
+    b.files.push(LinkedFile {
+        id: id,
+        path: path.clone(),
+        parent: .Some(parent),
+        depth: depth,
+        libraries: [],
+        ids: snap.ids,
+    })
+    b.known.insert(key.clone(), id)
+    let frame = lnk_frame {
+        file_id: id,
+        path: path.clone(),
+        libs: snap.libs,
+        packed: snap.packed,
+        next: 0u64,
+    }
+    return .Ok((id, .Some(frame)))
+}
+
+priv fn lnk_resolve_library(
+    mut b: lnk_builder,
+    load: (LibraryRequest) -> Result<Option<Vec<u8>>, str>,
+    root_bytes: [u8],
+    from_file: u64,
+    declaring_path: str,
+    depth: u64,
+    library: Library,
+    move packed_bytes: Option<Vec<u8>>,
+) -> Result<(LibraryLink, Option<lnk_frame>), LinkedError> {
+    let raw_path = library.path.clone()
+    let declaring_opt: Option<str> = if declaring_path.is_empty() { .None } else { .Some(declaring_path.clone()) }
+    let resolved_path: str = if raw_path.is_empty() {
+        ""
+    } else {
+        resolve_library_path(declaring_opt, raw_path)
+    }
+    let packed_present: bool = library.packed is .Some(_)
+    let link = LibraryLink {
+        file: from_file,
+        old: library.old,
+        name: library.name.clone(),
+        raw_path: raw_path.clone(),
+        resolved_path: resolved_path.clone(),
+        flag: library.flag,
+        archive_parent: library.archive_parent,
+        packed: packed_present,
+        status: LibraryStatus.EmptyPath,
+    }
+    let is_virtual = (library.flag & (LIBRARY_FLAG_IS_ARCHIVE | LIBRARY_FLAG_IS_EXTERNAL)) != 0u16 || library.archive_parent != 0u64
+    if is_virtual {
+        link.status = LibraryStatus.Virtual
+        return .Ok((link, .None))
+    }
+    let key: str = if !resolved_path.is_empty() {
+        resolved_path.clone()
+    } else if packed_present {
+        "packed:${from_file}:${library.old}"
+    } else {
+        ""
+    }
+    if key.is_empty() {
+        link.status = LibraryStatus.EmptyPath
+        b.warnings.push(LinkedWarning { file: from_file, id: .None, kind: LinkedWarningKind.EmptyLibraryPath })
+        return .Ok((link, .None))
+    }
+    if b.known.lookup(key) is .Some(target) {
+        if b.active.contains(target) {
+            link.status = LibraryStatus.Cycle(target)
+            b.warnings.push(LinkedWarning { file: from_file, id: .None, kind: LinkedWarningKind.Cycle { path: resolved_path.clone(), target: target } })
+        } else {
+            link.status = LibraryStatus.Loaded(target)
+        }
+        return .Ok((link, .None))
+    }
+    let packed_invalid: bool = true
+    if packed_bytes is .Some(bs) {
+        if !bs.is_empty() {
+            packed_invalid = false
+        }
+    }
+    if packed_present && packed_invalid {
+        link.status = LibraryStatus.InvalidPacked
+        b.warnings.push(LinkedWarning { file: from_file, id: .None, kind: LinkedWarningKind.InvalidPackedLibrary { path: resolved_path.clone() } })
+        return .Ok((link, .None))
+    }
+    if !packed_present && b.missing.contains(key) {
+        link.status = LibraryStatus.Missing
+        return .Ok((link, .None))
+    }
+    let child_depth = if depth == std.u64.MAX { std.u64.MAX } else { depth + 1u64 }
+    if child_depth > b.max_depth {
+        link.status = LibraryStatus.DepthLimited
+        b.warnings.push(LinkedWarning { file: from_file, id: .None, kind: LinkedWarningKind.DepthLimit { path: resolved_path.clone(), limit: b.max_depth } })
+        return .Ok((link, .None))
+    }
+    let max_files = if b.max_files < 1u64 { 1u64 } else { b.max_files }
+    if b.files.len() >= max_files {
+        link.status = LibraryStatus.FileLimit
+        b.warnings.push(LinkedWarning { file: from_file, id: .None, kind: LinkedWarningKind.FileLimit { path: resolved_path.clone(), limit: max_files } })
+        return .Ok((link, .None))
+    }
+    let load_result: Result<(u64, Option<lnk_frame>), LinkedError> = if packed_bytes is .Some(bs) {
+        lnk_load_bytes(mut b, root_bytes, key, resolved_path, from_file, child_depth, bs)
+    } else {
+        let request = LibraryRequest {
+            from_file: from_file,
+            from_path: declaring_opt,
+            raw_path: raw_path,
+            resolved_path: resolved_path.clone(),
+            depth: child_depth,
+        }
+        let result = load(request)
+        let loaded_opt: Option<Vec<u8>> = match result {
+            .Ok(opt) => opt,
+            .Err(message) => {
+                return .Err(LinkedError.Provider { path: resolved_path.clone(), message: message })
+            },
+        }
+        if loaded_opt is .None {
+            let _ = b.missing.insert(key.clone())
+            link.status = LibraryStatus.Missing
+            b.warnings.push(LinkedWarning { file: from_file, id: .None, kind: LinkedWarningKind.MissingLibrary { path: resolved_path.clone() } })
+            return .Ok((link, .None))
+        }
+        let .Some(bytes) = loaded_opt else {
+            return .Ok((link, .None))
+        }
+        lnk_load_bytes(mut b, root_bytes, key, resolved_path, from_file, child_depth, bytes)
+    }
+    match load_result {
+        .Err(e) => return .Err(e),
+        .Ok(pair) => {
+            let child_id = pair.0
+            if child_id == 0u64 {
+                link.status = LibraryStatus.Cycle(0u64)
+                b.warnings.push(LinkedWarning { file: from_file, id: .None, kind: LinkedWarningKind.Cycle { path: resolved_path.clone(), target: 0u64 } })
+            } else {
+                link.status = LibraryStatus.Loaded(child_id)
+            }
+            return .Ok((link, pair.1))
+        },
+    }
+}
+
+priv fn lnk_resolve_inner(blend: Blend, options: ResolveOptions, load: (LibraryRequest) -> Result<Option<Vec<u8>>, str>, retain: bool) -> Result<(LinkedGraph, Vec<Option<BlendOwned>>), LinkedError> {
+    let rp_opt: Option<str> = options.root_path.clone()
+    let anonymous = retain && (rp_opt is .None)
+    let root_path: str = if rp_opt is .Some(rp) {
+        normalize_library_path(rp)
+    } else {
+        ""
+    }
+    let b = lnk_builder {
+        max_depth: options.max_depth,
+        max_files: options.max_files,
+        anonymous_root: anonymous,
+        retain: retain,
+        files: [],
+        known: Map.new<str, u64>(),
+        missing: Set.new<str>(),
+        active: Set.new<u64>(),
+        warnings: [],
+        children: [],
+    }
+    if !root_path.is_empty() {
+        b.known.insert(root_path.clone(), 0u64)
+    }
+    let _ = b.active.insert(0u64)
+    let root_snap = lnk_snapshot(blend, 0u64, mut b.warnings)
+    b.files.push(LinkedFile {
+        id: 0u64,
+        path: root_path.clone(),
+        parent: .None,
+        depth: 0u64,
+        libraries: [],
+        ids: root_snap.ids,
+    })
+    let base: str = if anonymous {
+        "<memory>"
+    } else {
+        root_path.clone()
+    }
+    let root_bytes: [u8] = blend.bytes
+    let pending: Vec<lnk_frame> = []
+    pending.push(lnk_frame {
+        file_id: 0u64,
+        path: base,
+        libs: root_snap.libs,
+        packed: root_snap.packed,
+        next: 0u64,
+    })
+    let stack_running: bool = true
+    while stack_running {
+        if pending.is_empty() {
+            stack_running = false
+            continue
+        }
+        let top = pending.len() - 1u64
+        let lib_count = pending[top].libs.len()
+        if pending[top].next >= lib_count {
+            let frame_id = pending[top].file_id
+            pending.truncate(top)
+            let _ = b.active.remove(frame_id)
+            continue
+        }
+        let lib_index = pending[top].next
+        pending[top].next += 1u64
+        let .Some(library) = pending[top].libs.get_cloned(lib_index) else {
+            continue
+        }
+        let packed_bytes: Option<Vec<u8>> = match pending[top].packed.get_view(lib_index) {
+            .Some(opt_v) => match opt_v.to_owned() {
+                .Some(bytes) => .Some(bytes.clone()),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let from_file = pending[top].file_id
+        let declaring = pending[top].path.clone()
+        let depth = b.files[from_file].depth
+        let res = lnk_resolve_library(mut b, load, root_bytes, from_file, declaring, depth, library, move packed_bytes)
+        match res {
+            .Err(e) => return .Err(e),
+            .Ok(pair) => {
+                b.files[from_file].libraries.push(pair.0)
+                if pair.1 is .Some(frame) {
+                    let .Some(fr) = pair.1 else {
+                        continue
+                    }
+                    let _ = b.active.insert(fr.file_id)
+                    pending.push(fr)
+                }
+            },
+        }
+    }
+    let graph = LinkedGraph {
+        files: b.files,
+        warnings: b.warnings,
+        old_maps: [],
+        key_maps: [],
+    }
+    lnk_finish_resolution(mut graph)
+    return .Ok((graph, b.children))
+}
+
+priv fn lnk_fill_pointer(
+    pointer: IdPointer,
+    file: u64,
+    owner: IdKey,
+    context: str,
+    old_maps: [Map<u64, u64>],
+    local_locations: [Map<u64, IdLocation>],
+    origins: Vec<Vec<Option<IdLocation>>>,
+    mut warnings: Vec<LinkedWarning>,
+) -> IdPointer {
+    let raw = pointer.pointer
+    if raw == 0u64 {
+        return IdPointer { pointer: 0u64, id: .None, original: .None }
+    }
+    let location_opt: Option<IdLocation> = .None
+    if file < local_locations.len() {
+        if local_locations[file].get_view(raw) is .Some(loc_v) {
+            location_opt = .Some(loc_v.to_owned())
+        }
+    }
+    if location_opt is .None {
+        warnings.push(LinkedWarning { file: file, id: .Some(owner.clone()), kind: LinkedWarningKind.DanglingIdPointer { pointer: raw, context: context.clone() } })
+        return IdPointer { pointer: raw, id: .None, original: .None }
+    }
+    let .Some(location) = location_opt else {
+        return IdPointer { pointer: raw, id: .None, original: .None }
+    }
+    let original_opt: Option<IdLocation> = .None
+    if file < old_maps.len() {
+        if old_maps[file].lookup(raw) is .Some(index) {
+            if file < origins.len() && index < origins[file].len() {
+                if origins[file][index] is .Some(loc) {
+                    original_opt = .Some(loc.clone())
+                }
+            }
+        }
+    }
+    return IdPointer { pointer: raw, id: .Some(location), original: original_opt }
+}
+
+priv fn lnk_finish_resolution(mut g: LinkedGraph) {
+    let file_count = g.files.len()
+    let old_maps: Vec<Map<u64, u64>> = Vec.with_capacity<Map<u64, u64>>(file_count)
+    let key_maps: Vec<Map<IdKey, u64>> = Vec.with_capacity<Map<IdKey, u64>>(file_count)
+    let local_locations: Vec<Map<u64, IdLocation>> = Vec.with_capacity<Map<u64, IdLocation>>(file_count)
+    let fi: u64 = 0u64
+    while fi < file_count {
+        let id_len = g.files[fi].ids.len()
+        let old_map: Map<u64, u64> = Map.new<u64, u64>()
+        let key_map: Map<IdKey, u64> = Map.new<IdKey, u64>()
+        let local_map: Map<u64, IdLocation> = Map.new<u64, IdLocation>()
+        let ii: u64 = 0u64
+        while ii < id_len {
+            let id_old = g.files[fi].ids[ii].old
+            let id_key = g.files[fi].ids[ii].key.clone()
+            let id_local = g.files[fi].ids[ii].local
+            old_map.insert(id_old, ii)
+            let replace: bool = true
+            if key_map.lookup(id_key) is .Some(existing_idx) {
+                if !(id_local && !g.files[fi].ids[existing_idx].local) {
+                    replace = false
+                }
+            }
+            if replace {
+                key_map.insert(id_key.clone(), ii)
+            }
+            local_map.insert(id_old, IdLocation { file: fi, old: id_old, key: id_key })
+            ii += 1u64
+        }
+        old_maps.push(old_map)
+        key_maps.push(key_map)
+        local_locations.push(local_map)
+        fi += 1u64
+    }
+
+    let library_status: Vec<Map<u64, LibraryStatus>> = Vec.with_capacity<Map<u64, LibraryStatus>>(file_count)
+    let fi2: u64 = 0u64
+    while fi2 < file_count {
+        let m: Map<u64, LibraryStatus> = Map.new<u64, LibraryStatus>()
+        let libs_len = g.files[fi2].libraries.len()
+        let li: u64 = 0u64
+        while li < libs_len {
+            m.insert(g.files[fi2].libraries[li].old, g.files[fi2].libraries[li].status)
+            li += 1u64
+        }
+        library_status.push(m)
+        fi2 += 1u64
+    }
+
+    let origins: Vec<Vec<Option<IdLocation>>> = Vec.with_capacity<Vec<Option<IdLocation>>>(file_count)
+    let resolutions: Vec<Vec<IdResolution>> = Vec.with_capacity<Vec<IdResolution>>(file_count)
+    let fi3: u64 = 0u64
+    while fi3 < file_count {
+        let id_len = g.files[fi3].ids.len()
+        let file_origins: Vec<Option<IdLocation>> = Vec.with_capacity<Option<IdLocation>>(id_len)
+        let file_res: Vec<IdResolution> = Vec.with_capacity<IdResolution>(id_len)
+        let ii: u64 = 0u64
+        while ii < id_len {
+            let local = g.files[fi3].ids[ii].local
+            if local {
+                let loc = IdLocation { file: fi3, old: g.files[fi3].ids[ii].old, key: g.files[fi3].ids[ii].key.clone() }
+                file_origins.push(.Some(loc))
+                file_res.push(IdResolution.Local)
+            } else {
+                let start_key = g.files[fi3].ids[ii].key.clone()
+                let origin_opt: Option<IdLocation> = .None
+                let resolution: IdResolution = IdResolution.Unresolved(UnresolvedReason.BadLibrary)
+                let current_file = fi3
+                let current_index = ii
+                let visited: Set<lnk_visit_key> = Set.new<lnk_visit_key>()
+                let _ = visited.insert(lnk_visit_key { file: fi3, index: ii })
+                let running: bool = true
+                while running {
+                    let cur_local = g.files[current_file].ids[current_index].local
+                    if cur_local {
+                        let loc = IdLocation { file: current_file, old: g.files[current_file].ids[current_index].old, key: g.files[current_file].ids[current_index].key.clone() }
+                        origin_opt = .Some(loc)
+                        resolution = IdResolution.Resolved
+                        running = false
+                        continue
+                    }
+                    let cur_library = g.files[current_file].ids[current_index].library
+                    let status_opt: Option<LibraryStatus> = .None
+                    if current_file < library_status.len() {
+                        status_opt = library_status[current_file].lookup(cur_library)
+                    }
+                    if status_opt is .None {
+                        origin_opt = .None
+                        resolution = IdResolution.Unresolved(UnresolvedReason.BadLibrary)
+                        running = false
+                        continue
+                    }
+                    let .Some(status) = status_opt else {
+                        running = false
+                        continue
+                    }
+                    match status {
+                        .Virtual => {
+                            let loc = IdLocation { file: current_file, old: g.files[current_file].ids[current_index].old, key: g.files[current_file].ids[current_index].key.clone() }
+                            origin_opt = .Some(loc)
+                            resolution = IdResolution.Embedded
+                            running = false
+                        },
+                        .Missing => {
+                            origin_opt = .None
+                            resolution = IdResolution.Unresolved(UnresolvedReason.MissingLibrary)
+                            running = false
+                        },
+                        .EmptyPath => {
+                            origin_opt = .None
+                            resolution = IdResolution.Unresolved(UnresolvedReason.UnavailableLibrary)
+                            running = false
+                        },
+                        .InvalidPacked => {
+                            origin_opt = .None
+                            resolution = IdResolution.Unresolved(UnresolvedReason.UnavailableLibrary)
+                            running = false
+                        },
+                        .DepthLimited => {
+                            origin_opt = .None
+                            resolution = IdResolution.Unresolved(UnresolvedReason.LimitedLibrary)
+                            running = false
+                        },
+                        .FileLimit => {
+                            origin_opt = .None
+                            resolution = IdResolution.Unresolved(UnresolvedReason.LimitedLibrary)
+                            running = false
+                        },
+                        .Loaded(target) => {
+                            let ti_opt: Option<u64> = .None
+                            if target < key_maps.len() {
+                                ti_opt = key_maps[target].lookup(start_key)
+                            }
+                            if ti_opt is .None {
+                                origin_opt = .None
+                                resolution = IdResolution.Unresolved(UnresolvedReason.NotFound)
+                                running = false
+                            } else {
+                                let .Some(ti) = ti_opt else {
+                                    running = false
+                                    continue
+                                }
+                                let vkey = lnk_visit_key { file: target, index: ti }
+                                if !visited.insert(vkey) {
+                                    origin_opt = .None
+                                    resolution = IdResolution.Unresolved(UnresolvedReason.Cycle)
+                                    running = false
+                                } else {
+                                    current_file = target
+                                    current_index = ti
+                                }
+                            }
+                        },
+                        .Cycle(target) => {
+                            let ti_opt: Option<u64> = .None
+                            if target < key_maps.len() {
+                                ti_opt = key_maps[target].lookup(start_key)
+                            }
+                            if ti_opt is .None {
+                                origin_opt = .None
+                                resolution = IdResolution.Unresolved(UnresolvedReason.NotFound)
+                                running = false
+                            } else {
+                                let .Some(ti) = ti_opt else {
+                                    running = false
+                                    continue
+                                }
+                                let vkey = lnk_visit_key { file: target, index: ti }
+                                if !visited.insert(vkey) {
+                                    origin_opt = .None
+                                    resolution = IdResolution.Unresolved(UnresolvedReason.Cycle)
+                                    running = false
+                                } else {
+                                    current_file = target
+                                    current_index = ti
+                                }
+                            }
+                        },
+                    }
+                }
+                file_origins.push(origin_opt)
+                file_res.push(resolution)
+            }
+            ii += 1u64
+        }
+        origins.push(file_origins)
+        resolutions.push(file_res)
+        fi3 += 1u64
+    }
+
+    let warnings: Vec<LinkedWarning> = g.warnings.clone()
+    let unres_warnings: Vec<LinkedWarning> = []
+    let dangling_warnings: Vec<LinkedWarning> = []
+    let new_files: Vec<LinkedFile> = Vec.with_capacity<LinkedFile>(file_count)
+    let fi4: u64 = 0u64
+    while fi4 < file_count {
+        let id_len = g.files[fi4].ids.len()
+        let new_ids: Vec<LinkedIdInfo> = Vec.with_capacity<LinkedIdInfo>(id_len)
+        let ii: u64 = 0u64
+        while ii < id_len {
+            let .Some(info0) = g.files[fi4].ids.get_cloned(ii) else {
+                ii += 1u64
+                continue
+            }
+            let info = info0
+            match origins[fi4][ii] {
+                .Some(loc) => {
+                    info.original = .Some(loc.clone())
+                },
+                .None => {
+                    info.original = .None
+                },
+            }
+            info.resolution = resolutions[fi4][ii]
+            if info.resolution is .Unresolved(reason) {
+                let key = info.key.clone()
+                unres_warnings.push(LinkedWarning { file: fi4, id: .Some(key.clone()), kind: LinkedWarningKind.UnresolvedId { key: key, reason: reason } })
+            }
+            let owner = info.key.clone()
+            info.orig_id = lnk_fill_pointer(info.orig_id, fi4, owner, "orig_id", old_maps, local_locations, origins, mut dangling_warnings)
+            if info.override_library is .Some(_) {
+                let .Some(over0) = info.override_library.clone() else {
+                    ii += 1u64
+                    continue
+                }
+                let over = over0
+                over.reference = lnk_fill_pointer(over.reference, fi4, owner, "override_library.reference", old_maps, local_locations, origins, mut dangling_warnings)
+                over.hierarchy_root = lnk_fill_pointer(over.hierarchy_root, fi4, owner, "override_library.hierarchy_root", old_maps, local_locations, origins, mut dangling_warnings)
+                let props: Vec<OverrideProperty> = []
+                let pi: u64 = 0u64
+                while pi < over.properties.len() {
+                    let .Some(prop0) = over.properties.get_cloned(pi) else {
+                        pi += 1u64
+                        continue
+                    }
+                    let prop = prop0
+                    let ops: Vec<OverrideOperation> = []
+                    let oi: u64 = 0u64
+                    while oi < prop.operations.len() {
+                        let .Some(op0) = prop.operations.get_cloned(oi) else {
+                            oi += 1u64
+                            continue
+                        }
+                        let op = op0
+                        op.subitem_reference_id = lnk_fill_pointer(op.subitem_reference_id, fi4, owner, "operation.subitem_reference_id", old_maps, local_locations, origins, mut dangling_warnings)
+                        op.subitem_local_id = lnk_fill_pointer(op.subitem_local_id, fi4, owner, "operation.subitem_local_id", old_maps, local_locations, origins, mut dangling_warnings)
+                        ops.push(op)
+                        oi += 1u64
+                    }
+                    prop.operations = ops
+                    props.push(prop)
+                    pi += 1u64
+                }
+                over.properties = props
+                info.override_library = .Some(over)
+            }
+            new_ids.push(info)
+            ii += 1u64
+        }
+        let file_id = g.files[fi4].id
+        let file_path = g.files[fi4].path.clone()
+        let file_parent = g.files[fi4].parent
+        let file_depth = g.files[fi4].depth
+        let file_libs = g.files[fi4].libraries.clone()
+        new_files.push(LinkedFile { id: file_id, path: file_path, parent: file_parent, depth: file_depth, libraries: file_libs, ids: new_ids })
+        fi4 += 1u64
+    }
+    let wi: u64 = 0u64
+    while wi < unres_warnings.len() {
+        warnings.push(unres_warnings[wi].clone())
+        wi += 1u64
+    }
+    let di: u64 = 0u64
+    while di < dangling_warnings.len() {
+        warnings.push(dangling_warnings[di].clone())
+        di += 1u64
+    }
+    g.files = new_files
+    g.warnings = warnings
+    g.old_maps = old_maps
+    g.key_maps = key_maps
+}
+
+/// Normalize path separators and . / .. segments without touching the
+/// filesystem. Leading // is preserved as a Blender relative-path prefix.
+pub fn normalize_library_path(path: str) -> str {
+    if path.is_empty() {
+        return ""
+    }
+    let windows: bool = path.len() >= 2u64 && ((path.byte(0u64) == 92u8 && path.byte(1u64) == 92u8) || (lnk_is_alpha(path.byte(0u64)) && path.byte(1u64) == 58u8))
+    let rest: str = if windows {
+        path.replace("\\", "/")
+    } else {
+        path.clone()
+    }
+    let prefix: str = ""
+    if windows && rest.len() >= 2u64 {
+        let b0 = rest.byte(0u64)
+        let b1 = rest.byte(1u64)
+        if b0 == 47u8 && b1 == 47u8 {
+            prefix = "//"
+            rest = rest[2u64..rest.len()].clone()
+        } else if lnk_is_alpha(b0) && b1 == 58u8 {
+            prefix = "${rest[0u64..2u64]}/"
+            rest = rest[2u64..rest.len()].clone()
+            if rest.starts_with("/") {
+                rest = rest[1u64..rest.len()].clone()
+            }
+        }
+    }
+    if prefix.is_empty() {
+        if rest.starts_with("//") {
+            prefix = "//"
+            rest = rest[2u64..rest.len()].clone()
+        } else if rest.starts_with("/") {
+            prefix = "/"
+            rest = rest[1u64..rest.len()].clone()
+        }
+    }
+    let stack: Vec<str> = []
+    for segment in rest.split("/") {
+        if segment.is_empty() || segment == "." {
+            continue
+        }
+        if segment == ".." {
+            let can_pop: bool = false
+            if !stack.is_empty() {
+                let last = stack[stack.len() - 1u64]
+                if last != ".." {
+                    can_pop = true
+                }
+            }
+            if can_pop {
+                stack.truncate(stack.len() - 1u64)
+            } else if prefix.is_empty() || prefix == "//" {
+                stack.push(segment.clone())
+            }
+        } else {
+            stack.push(segment.clone())
+        }
+    }
+    let joined = std.text.join(stack, "/")
+    if prefix.is_empty() {
+        return joined
+    }
+    if joined.is_empty() {
+        return prefix
+    }
+    if prefix.ends_with("/") {
+        return "${prefix}${joined}"
+    }
+    return "${prefix}/${joined}"
+}
+
+priv fn lnk_parent_dir(path: str) -> str {
+    let n = path.len()
+    let idx: u64 = 0u64
+    let found: bool = false
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            idx = i
+            found = true
+            break
+        }
+    }
+    if !found {
+        return ""
+    }
+    if idx == 0u64 {
+        return path[0u64..1u64].clone()
+    }
+    if idx == 1u64 && path.starts_with("//") {
+        return path[0u64..2u64].clone()
+    }
+    if idx == 2u64 && lnk_is_alpha(path.byte(0u64)) && path.byte(1u64) == 58u8 {
+        return path[0u64..3u64].clone()
+    }
+    return path[0u64..idx].clone()
+}
+
+priv fn lnk_join_path(dir: str, rest: str) -> str {
+    if dir.is_empty() {
+        return rest.clone()
+    }
+    if dir.ends_with("/") || dir.ends_with("\\") {
+        return "${dir}${rest}"
+    }
+    return "${dir}/${rest}"
+}
+
+priv fn lnk_is_absolute(path: str) -> bool {
+    if path.starts_with("/") || path.starts_with("\\") {
+        return true
+    }
+    return path.len() >= 2u64 && lnk_is_alpha(path.byte(0u64)) && path.byte(1u64) == 58u8
+}
+
+priv fn lnk_nonempty_path(opt: Option<str>) -> Option<str> {
+    if opt is .Some(p) {
+        if !p.is_empty() {
+            return .Some(p.clone())
+        }
+    }
+    return .None
+}
+
+/// Lexically resolve a library path against the declaring blend file path.
+/// Blender's // prefix is relative to the declaring file's directory. Plain
+/// relative paths are treated the same way; absolute paths are normalized in
+/// place. When declaring_path is None, // paths keep their // prefix.
+pub fn resolve_library_path(declaring_path: Option<str>, library_path: str) -> str {
+    if library_path.is_empty() {
+        return ""
+    }
+    if library_path.starts_with("//") {
+        let rest = library_path[2u64..library_path.len()].clone()
+        let base_opt: Option<str> = lnk_nonempty_path(declaring_path)
+        if base_opt is .Some(base) {
+            let joined = lnk_join_path(lnk_parent_dir(base), rest)
+            return normalize_library_path(joined)
+        }
+        let normalized = normalize_library_path(rest)
+        if normalized.is_empty() {
+            return "//"
+        }
+        return "//${normalized}"
+    }
+    if lnk_is_absolute(library_path) {
+        return normalize_library_path(library_path)
+    }
+    let base_opt: Option<str> = lnk_nonempty_path(declaring_path)
+    if base_opt is .Some(base) {
+        let joined = lnk_join_path(lnk_parent_dir(base), library_path)
+        return normalize_library_path(joined)
+    }
+    return normalize_library_path(library_path)
+}

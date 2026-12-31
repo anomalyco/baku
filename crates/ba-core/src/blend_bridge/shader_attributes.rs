@@ -2,12 +2,12 @@
 //! use auxiliary vertex/corner attributes, matched by the canonical mesh
 //! position and triangle digests. A topology edit cannot reuse old corners.
 use super::{BlenderNode, Definition, MaterialGraph, Scene, Value};
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     material::Material,
     mesh::{AttributeValues, Mesh, MeshDomain},
 };
-use ba_scene_graph::wire;
+use ba_data_abi::scene_graph::wire;
 use glam::Vec3;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -27,7 +27,7 @@ fn raw_generic_name(name: &str) -> &str {
     name.strip_prefix(ATTR).unwrap_or(name)
 }
 
-fn generic_attribute_to_rgba(attribute: &ba_blend::mesh::GenericAttribute) -> (MeshDomain, Vec<[f32; 4]>) {
+fn generic_attribute_to_rgba(attribute: &ba_data_abi::blend::mesh::GenericAttribute) -> (MeshDomain, Vec<[f32; 4]>) {
     let values = match &attribute.values {
         AttributeValues::Bool(values) => values
             .iter()
@@ -66,13 +66,13 @@ pub(in crate::blend_bridge) fn encode_rgba_bytes(values: &[[f32; 4]]) -> Vec<u8>
 }
 
 pub(in crate::blend_bridge) fn encode_baattr02_hashed(
-    positions_hash: ba_scene_graph::H,
-    indices_hash: ba_scene_graph::H,
-    entity_id: ba_scene_graph::Id,
+    positions_hash: ba_data_abi::scene_graph::H,
+    indices_hash: ba_data_abi::scene_graph::H,
+    entity_id: ba_data_abi::scene_graph::Id,
     emit_label: &str,
     corners: bool,
     raw_values_bytes: &[u8],
-) -> (ba_scene_graph::Id, ba_scene_graph::H, Vec<u8>) {
+) -> (ba_data_abi::scene_graph::Id, ba_data_abi::scene_graph::H, Vec<u8>) {
     let mut data = Vec::with_capacity(
         8 + 32 + 32 + 16 + 4 + emit_label.len() + 1 + raw_values_bytes.len(),
     );
@@ -89,13 +89,13 @@ pub(in crate::blend_bridge) fn encode_baattr02_hashed(
 }
 
 pub(in crate::blend_bridge) fn encode_baattr02(
-    positions_hash: ba_scene_graph::H,
-    indices_hash: ba_scene_graph::H,
-    entity_id: ba_scene_graph::Id,
+    positions_hash: ba_data_abi::scene_graph::H,
+    indices_hash: ba_data_abi::scene_graph::H,
+    entity_id: ba_data_abi::scene_graph::Id,
     emit_label: &str,
     corners: bool,
     raw_values_bytes: &[u8],
-) -> (ba_scene_graph::Id, Vec<u8>) {
+) -> (ba_data_abi::scene_graph::Id, Vec<u8>) {
     let (id, _, data) = encode_baattr02_hashed(
         positions_hash,
         indices_hash,
@@ -121,8 +121,8 @@ pub(in crate::blend_bridge) fn compute_pointiness_bytes(
 pub(in crate::blend_bridge) fn attribute_values_from_cached(
     mesh: &Mesh,
     name: &str,
-    extra_generic: Option<&[ba_blend::mesh::GenericAttribute]>,
-    file_generic: Option<&[ba_blend::mesh::GenericAttribute]>,
+    extra_generic: Option<&[ba_data_abi::blend::mesh::GenericAttribute]>,
+    file_generic: Option<&[ba_data_abi::blend::mesh::GenericAttribute]>,
 ) -> Option<(MeshDomain, Vec<[f32; 4]>)> {
     if let Some(extra) = extra_generic
         && let Some(attribute) = extra.iter().find(|attribute| attribute.name == name)
@@ -158,7 +158,7 @@ fn attribute_values(
     file: &Blend<'_>,
     mesh: &Mesh,
     name: &str,
-    extra_generic: Option<&[ba_blend::mesh::GenericAttribute]>,
+    extra_generic: Option<&[ba_data_abi::blend::mesh::GenericAttribute]>,
 ) -> Option<(MeshDomain, Vec<[f32; 4]>)> {
     if let Some(extra) = extra_generic
         && let Some(attribute) = extra.iter().find(|attribute| attribute.name == name)
@@ -401,7 +401,7 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
     let mut objects: Vec<_> = file
         .objects()
         .filter(|o| {
-            o.ty == ba_blend::scene::ObjectType::Mesh
+            o.ty == ba_data_abi::blend::scene::ObjectType::Mesh
                 && membership.as_ref().is_none_or(|ids| ids.contains(&o.old))
                 && o.material_slots.iter().any(|s| s.material == m.old)
         })
@@ -506,7 +506,7 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
                 }
                 let internal = format!("{STAGE_PREFIX}{label}");
                 mesh.colors.retain(|color| color.name != internal);
-                mesh.colors.push(ba_blend::mesh::ColorAttribute {
+                mesh.colors.push(ba_data_abi::blend::mesh::ColorAttribute {
                     name: internal.clone(),
                     domain,
                     values,
@@ -726,10 +726,10 @@ enum EvalVariant {
 
 #[allow(dead_code)]
 struct EvaluatedMesh {
-    lowered: ba_scene_graph::Mesh,
+    lowered: ba_data_abi::scene_graph::Mesh,
     cage: Option<Mesh>,
-    positions_hash: ba_scene_graph::H,
-    indices_hash: ba_scene_graph::H,
+    positions_hash: ba_data_abi::scene_graph::H,
+    indices_hash: ba_data_abi::scene_graph::H,
     generic_domains: HashMap<String, MeshDomain>,
 }
 
@@ -745,7 +745,7 @@ fn valid_attribute_name(name: &str) -> bool {
 #[allow(dead_code)]
 fn load_base_mesh(
     file: &Blend<'_>,
-    object: &ba_blend::scene::Object,
+    object: &ba_data_abi::blend::scene::Object,
     source_id: u64,
     evaluated_meshes: &BTreeMap<u64, Mesh>,
 ) -> Option<Mesh> {
@@ -767,7 +767,7 @@ fn load_base_mesh(
 #[allow(dead_code)]
 fn apply_shape_keys(
     file: &Blend<'_>,
-    object: &ba_blend::scene::Object,
+    object: &ba_data_abi::blend::scene::Object,
     mesh: &mut Mesh,
     skins: &HashMap<u64, Vec<[f32; 3]>>,
     frame: f32,
@@ -790,7 +790,7 @@ const STAGE_PREFIX: &str = ".ba_stage.";
 #[allow(clippy::too_many_arguments)]
 fn evaluate_attribute_mesh(
     file: &Blend<'_>,
-    object: &ba_blend::scene::Object,
+    object: &ba_data_abi::blend::scene::Object,
     source_id: u64,
     variant: &EvalVariant,
     generic_names: &[String],
@@ -801,7 +801,7 @@ fn evaluate_attribute_mesh(
     frame: f32,
     remaining: &mut usize,
     warnings: &mut Vec<String>,
-    generic_cache: &mut HashMap<u64, Vec<ba_blend::mesh::GenericAttribute>>,
+    generic_cache: &mut HashMap<u64, Vec<ba_data_abi::blend::mesh::GenericAttribute>>,
 ) -> Option<EvaluatedMesh> {
     let cached_entry = nodes_context
         .cache_meshes
@@ -848,7 +848,7 @@ fn evaluate_attribute_mesh(
             }
             let internal = format!("{STAGE_PREFIX}{raw_name}");
             mesh.colors.retain(|color| color.name != internal);
-            mesh.colors.push(ba_blend::mesh::ColorAttribute {
+            mesh.colors.push(ba_data_abi::blend::mesh::ColorAttribute {
                 name: internal,
                 domain,
                 values,
@@ -913,13 +913,13 @@ fn evaluate_attribute_mesh(
 #[allow(clippy::too_many_arguments)]
 pub(in crate::blend_bridge) fn stage_evaluated(
     file: &Blend<'_>,
-    materials: &mut BTreeMap<ba_scene_graph::Id, MaterialGraph>,
+    materials: &mut BTreeMap<ba_data_abi::scene_graph::Id, MaterialGraph>,
     blend_materials: &[Material],
-    objects: &[ba_blend::scene::Object],
+    objects: &[ba_data_abi::blend::scene::Object],
     membership: Option<&HashSet<u64>>,
     skins: &HashMap<u64, Vec<[f32; 3]>>,
     nodes_context: &super::super::eval::NodesContext<'_>,
-    key: &impl Fn(&[u8], u64) -> ba_scene_graph::Id,
+    key: &impl Fn(&[u8], u64) -> ba_data_abi::scene_graph::Id,
     scene: &mut Scene,
 ) {
     let fallback_membership;
@@ -945,7 +945,7 @@ pub(in crate::blend_bridge) fn stage_evaluated(
     let original_data: Vec<u64> = stage_objects.iter().map(|o| o.data).collect();
     let mut users_by_material: HashMap<u64, Vec<usize>> = HashMap::new();
     for (idx, o) in stage_objects.iter().enumerate() {
-        if o.ty != ba_blend::scene::ObjectType::Mesh {
+        if o.ty != ba_data_abi::blend::scene::ObjectType::Mesh {
             continue;
         }
         for slot in &o.material_slots {
@@ -956,7 +956,7 @@ pub(in crate::blend_bridge) fn stage_evaluated(
         }
     }
     struct MaterialPlan {
-        id: ba_scene_graph::Id,
+        id: ba_data_abi::scene_graph::Id,
         users: Vec<usize>,
         wanted: Vec<String>,
         staged_generic: BTreeSet<String>,
@@ -1068,7 +1068,7 @@ pub(in crate::blend_bridge) fn stage_evaluated(
     let mut budget = usize::MAX;
     let mut warnings = Vec::new();
     let mut eval_cache: HashMap<(u64, EvalVariant), Option<EvaluatedMesh>> = HashMap::new();
-    let mut generic_cache: HashMap<u64, Vec<ba_blend::mesh::GenericAttribute>> = HashMap::new();
+    let mut generic_cache: HashMap<u64, Vec<ba_data_abi::blend::mesh::GenericAttribute>> = HashMap::new();
     let mut staged: HashSet<(u64, String)> = HashSet::new();
     let mut attempted: HashSet<(u64, String)> = HashSet::new();
     for plan in &mut plans {
@@ -1303,7 +1303,7 @@ fn classify_uvs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_blend::mesh::{Float2Attribute, MeshDomain};
+    use ba_data_abi::blend::mesh::{Float2Attribute, MeshDomain};
     #[test]
     fn shared_uv_names_require_agreement_across_meshes() {
         let a = Float2Attribute {

@@ -619,13 +619,13 @@ fn f_b12_float_exr_hdr_image_colorspace_and_alpha() {
 
 #[test]
 fn f_b15_principled_emission_color_default_is_white() {
-    let g = ba_scene_graph::shader::MaterialGraph::principled([0.8; 3]);
+    let g = ba_data_abi::scene_graph::shader::MaterialGraph::principled([0.8; 3]);
     let node = g.nodes.get(&1).unwrap();
     assert_eq!(
         node.params.get("emission_color"),
-        Some(&ba_scene_graph::shader::Value::F3([1.0; 3]))
+        Some(&ba_data_abi::scene_graph::shader::Value::F3([1.0; 3]))
     );
-    let ws = ba_blend::writer::Shader::default();
+    let ws = ba_data_abi::blend::writer::Shader::default();
     assert_eq!(ws.emission_color, [1.0; 3]);
 }
 

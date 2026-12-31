@@ -584,7 +584,7 @@ type Triangle = [[u32; 3]; 3];
 // Count triangles from the exact snapshot supplied to Cycles. A multiset
 // cancels unchanged geometry even across object/index reordering and seams.
 fn collect_triangles(
-    g: &ba_scene_graph::Scene,
+    g: &ba_data_abi::scene_graph::Scene,
     triangles: &mut HashMap<Triangle, i64>,
     sign: i64,
 ) {

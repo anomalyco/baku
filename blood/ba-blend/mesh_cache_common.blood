@@ -1,0 +1,1102 @@
+namespace ba_blend
+
+// Shared native cache decoders (MDD, PC2, .bphys) and helpers for mesh
+// sequence caches (Alembic Ogawa and OpenUSD).
+
+@derive(Copy, Eq, Show)
+pub enum MeshCacheFormat {
+    Mdd,
+    Pc2,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PointCacheKind {
+    SoftBody,
+    Particles,
+    Cloth,
+}
+
+pub fn PointCacheKind.as_u32(k: PointCacheKind) -> u32 {
+    match k {
+        .SoftBody => 0u32,
+        .Particles => 1u32,
+        .Cloth => 2u32,
+    }
+}
+
+pub struct BphysParticleFrame {
+    pub totpoint: u64 = 0u64,
+    pub indices: Option<Vec<u32>> = .None,
+    pub locations: Option<Vec<[f32; 3]>> = .None,
+    pub velocities: Option<Vec<[f32; 3]>> = .None,
+    pub rotations: Option<Vec<[f32; 4]>> = .None,
+    pub avelocities: Option<Vec<[f32; 3]>> = .None,
+    pub sizes: Option<Vec<f32>> = .None,
+    pub times: Option<Vec<[f32; 3]>> = .None,
+}
+
+priv const mcc_FRAME_SNAP_EPS: f32 = 0.0001f32
+
+/// Read a regular cache file in full, validating sample spans in the decoder.
+pub fn read_file_bounded(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        return .None
+    }
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    return .Some(data)
+}
+
+@derive(Copy)
+priv struct mcc_Range {
+    index: [u64; 2],
+    factor: f32,
+}
+
+priv fn mcc_clamp_i64(value: i64, lo: i64, hi: i64) -> i64 {
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
+priv fn mcc_calc_range(frame: f32, interp: i32, frame_tot: u64) -> Option<mcc_Range> {
+    if frame_tot == 0u64 {
+        return .None
+    }
+    let last = frame_tot.to_i64() - 1i64
+    if interp == 0i32 {
+        let index = mcc_clamp_i64(std.f32.round(frame).to_i64(), 0i64, last).to_u64()
+        return .Some(mcc_Range { index: [index, index], factor: 1.0f32 })
+    }
+    let tframe = std.f32.floor(frame)
+    let frac = frame - tframe
+    let first = tframe.to_i64()
+    if frac <= mcc_FRAME_SNAP_EPS {
+        let index = mcc_clamp_i64(first, 0i64, last).to_u64()
+        return .Some(mcc_Range { index: [index, index], factor: 1.0f32 })
+    }
+    if first == std.i64.MAX {
+        return .None
+    }
+    let second = first + 1i64
+    if first >= frame_tot.to_i64() || second >= frame_tot.to_i64() {
+        let index = (frame_tot - 1u64)
+        return .Some(mcc_Range { index: [index, index], factor: 1.0f32 })
+    }
+    if first < 0i64 || second < 0i64 {
+        return .Some(mcc_Range { index: [0u64, 0u64], factor: 1.0f32 })
+    }
+    return .Some(mcc_Range { index: [first.to_u64(), second.to_u64()], factor: frac })
+}
+
+priv fn mcc_read_f32_at(data: [u8], pos: u64, big: bool) -> Option<f32> {
+    let .Some(end) = bl_checked_add(pos, 4u64) else {
+        return .None
+    }
+    if end > data.len() {
+        return .None
+    }
+    let bits = if big {
+        std.bytes.load_u32_be(data, pos)
+    } else {
+        std.bytes.load_u32_le(data, pos)
+    }
+    return .Some(std.f32.from_bits(bits))
+}
+
+priv fn mcc_read_frame(data: [u8], frame_offset: u64, verts: u64, bytes_per_vertex: u64, index: u64, big: bool) -> Option<Vec<[f32; 3]>> {
+    let .Some(stride) = bl_checked_mul(verts, bytes_per_vertex) else {
+        return .None
+    }
+    let .Some(index_off) = bl_checked_mul(index, stride) else {
+        return .None
+    }
+    let .Some(start) = bl_checked_add(frame_offset, index_off) else {
+        return .None
+    }
+    let .Some(end) = bl_checked_add(start, stride) else {
+        return .None
+    }
+    if end > data.len() {
+        return .None
+    }
+    let slice = data[start..end]
+    let out = Vec.with_capacity<[f32; 3]>(verts)
+    let i: u64 = 0u64
+    while i < verts {
+        let p = i * 12u64
+        let x = mcc_read_f32_at(slice, p, big)?
+        let y = mcc_read_f32_at(slice, p + 4u64, big)?
+        let z = mcc_read_f32_at(slice, p + 8u64, big)?
+        out.push([x, y, z])
+        i += 1u64
+    }
+    return .Some(out)
+}
+
+priv fn mcc_combine(move first: Vec<[f32; 3]>, move second: Vec<[f32; 3]>, factor: f32) -> Vec<[f32; 3]> {
+    if factor >= 1.0f32 || second.len() != first.len() {
+        return second
+    }
+    let inv = 1.0f32 - factor
+    let out = Vec.with_capacity<[f32; 3]>(first.len())
+    let i: u64 = 0u64
+    while i < first.len() {
+        let a = first[i]
+        let b = second[i]
+        out.push([
+            a[0] * inv + b[0] * factor,
+            a[1] * inv + b[1] * factor,
+            a[2] * inv + b[2] * factor,
+        ])
+        i += 1u64
+    }
+    return out
+}
+
+/// Read an MDD or PC2 mesh cache frame for `verts` vertices.
+pub fn mesh_cache_type_positions(data: [u8], format: MeshCacheFormat, verts: u64, interp: i32, time: f32, fps: f32, time_mode: i32) -> Option<Vec<[f32; 3]>> {
+    if verts == 0u64 || !std.f32.is_finite(time) {
+        return .None
+    }
+    match format {
+        .Mdd => mdd_positions(data, verts, interp, time, time_mode),
+        .Pc2 => pc2_positions(data, verts, interp, time, fps, time_mode),
+    }
+}
+
+/// Decode MDD (big endian header/timestamps/positions).
+pub fn mdd_positions(data: [u8], verts: u64, interp: i32, time: f32, time_mode: i32) -> Option<Vec<[f32; 3]>> {
+    if data.len() < 8u64 {
+        return .None
+    }
+    let frames = std.bytes.load_u32_be(data, 0u64).to_u64()
+    let file_verts = std.bytes.load_u32_be(data, 4u64).to_u64()
+    if file_verts != verts || frames == 0u64 {
+        return .None
+    }
+    let .Some(times_len) = bl_checked_mul(frames, 4u64) else {
+        return .None
+    }
+    let .Some(data_offset) = bl_checked_add(8u64, times_len) else {
+        return .None
+    }
+    let .Some(frame_bytes) = bl_checked_mul(verts, 12u64) else {
+        return .None
+    }
+    let .Some(frames_bytes) = bl_checked_mul(frames, frame_bytes) else {
+        return .None
+    }
+    let .Some(expected) = bl_checked_add(data_offset, frames_bytes) else {
+        return .None
+    }
+    if data.len() < expected {
+        return .None
+    }
+    let frame: f32 = if time_mode == 0i32 {
+        time
+    } else if time_mode == 1i32 {
+        let previous: f32 = std.f32.MAX
+        let found: f32 = (frames - 1u64).to_f32()
+        let done: bool = false
+        let i: u64 = 0u64
+        while i < frames && !done {
+            let stamp = mcc_read_f32_at(data, 8u64 + i * 4u64, true)?
+            if stamp >= time {
+                if previous == std.f32.MAX {
+                    found = 0.0f32
+                } else {
+                    let range = stamp - previous
+                    if range <= mcc_FRAME_SNAP_EPS {
+                        found = i.to_f32()
+                    } else {
+                        found = (i.to_f32() - 1.0f32) + (time - previous) / range
+                    }
+                }
+                done = true
+            } else {
+                previous = stamp
+                i += 1u64
+            }
+        }
+        found
+    } else {
+        std.f32.clamp(time, 0.0f32, 1.0f32) * frames.to_f32()
+    }
+    let .Some(range) = mcc_calc_range(frame, interp, frames) else {
+        return .None
+    }
+    let first = mcc_read_frame(data, data_offset, verts, 12u64, range.index[0], true)?
+    if range.index[0] == range.index[1] || range.factor >= 1.0f32 {
+        return .Some(first)
+    }
+    let second = mcc_read_frame(data, data_offset, verts, 12u64, range.index[1], true)?
+    return .Some(mcc_combine(move first, move second, range.factor))
+}
+
+priv fn mcc_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+/// Decode PC2 (little endian header/positions).
+pub fn pc2_positions(data: [u8], verts: u64, interp: i32, time: f32, fps: f32, time_mode: i32) -> Option<Vec<[f32; 3]>> {
+    if data.len() < 32u64 || !mcc_bytes_eq(data[0u64..12u64], b"POINTCACHE2\x00") {
+        return .None
+    }
+    let file_verts = std.bytes.load_i32_le(data, 16u64)
+    let start = mcc_read_f32_at(data, 20u64, false)?
+    let sampling = mcc_read_f32_at(data, 24u64, false)?
+    let frames_i = std.bytes.load_i32_le(data, 28u64)
+    if file_verts < 0i32 || file_verts.to_u64() != verts || frames_i <= 0i32 {
+        return .None
+    }
+    let frames = frames_i.to_u64()
+    let .Some(frame_bytes) = bl_checked_mul(verts, 12u64) else {
+        return .None
+    }
+    let .Some(frames_bytes) = bl_checked_mul(frames, frame_bytes) else {
+        return .None
+    }
+    let .Some(expected) = bl_checked_add(32u64, frames_bytes) else {
+        return .None
+    }
+    if data.len() < expected {
+        return .None
+    }
+    let frame: f32 = if time_mode == 0i32 {
+        time
+    } else if time_mode == 1i32 {
+        if !std.f32.is_finite(sampling) || sampling == 0.0f32 || !std.f32.is_finite(fps) || fps == 0.0f32 {
+            return .None
+        }
+        let f = ((time / fps - start) / sampling)
+        if f >= frames.to_f32() {
+            f = frames.to_f32() - 1.0f32
+        } else if f < 0.0f32 {
+            f = 0.0f32
+        }
+        f
+    } else {
+        std.f32.clamp(time, 0.0f32, 1.0f32) * frames.to_f32()
+    }
+    let .Some(range) = mcc_calc_range(frame, interp, frames) else {
+        return .None
+    }
+    let first = mcc_read_frame(data, 32u64, verts, 12u64, range.index[0], false)?
+    if range.index[0] == range.index[1] || range.factor >= 1.0f32 {
+        return .Some(first)
+    }
+    let second = mcc_read_frame(data, 32u64, verts, 12u64, range.index[1], false)?
+    return .Some(mcc_combine(move first, move second, range.factor))
+}
+
+priv fn mcc_zstd_decode(input: [u8], out_len: u64) -> Option<Vec<u8>> {
+    let decoded = try {
+        std.compress.zstd.decompress(input, out_len)?
+    } catch {
+        std.compress.zstd.Error.BadMagic
+        | std.compress.zstd.Error.Corrupt
+        | std.compress.zstd.Error.OutputTooLarge
+        | std.compress.zstd.Error.UnsupportedDict
+        | std.compress.zstd.Error.DictMismatch
+        | std.compress.zstd.Error.WindowTooLarge
+        | std.compress.zstd.Error.ChecksumMismatch
+        | std.compress.zstd.Error.Truncated => return .None,
+    }
+    if decoded.len() != out_len {
+        return .None
+    }
+    return .Some(decoded)
+}
+
+priv fn mcc_unfilter_transpose_delta(src: [u8], items: u64, item_size: u64) -> Option<Vec<u8>> {
+    let .Some(len) = bl_checked_mul(items, item_size) else {
+        return .None
+    }
+    if src.len() != len {
+        return .None
+    }
+    let out = Vec.filled<u8>(len, 0u8)
+    let byte: u64 = 0u64
+    while byte < item_size {
+        let previous: u8 = 0u8
+        let .Some(row) = bl_checked_mul(byte, items) else {
+            return .None
+        }
+        let item: u64 = 0u64
+        while item < items {
+            let v = std.u8.wrapping_add(src[row + item], previous)
+            previous = v
+            let .Some(dst) = bl_checked_add(bl_checked_mul(item, item_size)?, byte) else {
+                return .None
+            }
+            out[dst] = v
+            item += 1u64
+        }
+        byte += 1u64
+    }
+    return .Some(out)
+}
+
+priv fn mcc_bphys_size(data_type: u64) -> Option<u64> {
+    if data_type == 0u64 {
+        return .Some(4u64)
+    }
+    if data_type == 1u64 || data_type == 2u64 || data_type == 4u64 || data_type == 6u64 {
+        return .Some(12u64)
+    }
+    if data_type == 3u64 {
+        return .Some(16u64)
+    }
+    if data_type == 5u64 {
+        return .Some(4u64)
+    }
+    if data_type == 7u64 {
+        return .Some(20u64)
+    }
+    return .None
+}
+
+priv fn mcc_read_bphys_field(data: [u8], mut pos: u64, items: u64, item_size: u64, compressed: bool) -> Option<Vec<u8>> {
+    let .Some(out_len) = bl_checked_mul(items, item_size) else {
+        return .None
+    }
+    if compressed {
+        if pos >= data.len() {
+            return .None
+        }
+        let tag = data[pos]
+        pos += 1u64
+        if tag == 0u8 {
+            let .Some(end) = bl_checked_add(pos, out_len) else {
+                return .None
+            }
+            if end > data.len() {
+                return .None
+            }
+            let bytes = data[pos..end].to_vec()
+            pos = end
+            return .Some(bytes)
+        }
+        if tag == 3u8 || tag == 4u8 || tag == 8u8 {
+            let .Some(tag_end) = bl_checked_add(pos, 4u64) else {
+                return .None
+            }
+            if tag_end > data.len() {
+                return .None
+            }
+            let len = std.bytes.load_u32_le(data, pos).to_u64()
+            pos += 4u64
+            let .Some(end) = bl_checked_add(pos, len) else {
+                return .None
+            }
+            if end > data.len() {
+                return .None
+            }
+            let input = data[pos..end]
+            pos = end
+            if len == 0u64 {
+                if out_len == 0u64 {
+                    return .Some(Vec.new<u8>())
+                }
+                return .None
+            }
+            let decompressed = mcc_zstd_decode(input, out_len)?
+            if tag == 3u8 {
+                return mcc_unfilter_transpose_delta(decompressed, items, item_size)
+            }
+            return .Some(decompressed)
+        }
+        return .None
+    }
+    let .Some(end) = bl_checked_add(pos, out_len) else {
+        return .None
+    }
+    if end > data.len() {
+        return .None
+    }
+    let bytes = data[pos..end].to_vec()
+    return .Some(bytes)
+}
+
+priv struct mcc_BphysFields {
+    f0: Option<Vec<u8>>,
+    f1: Option<Vec<u8>>,
+    f2: Option<Vec<u8>>,
+    f3: Option<Vec<u8>>,
+    f4: Option<Vec<u8>>,
+    f5: Option<Vec<u8>>,
+    f6: Option<Vec<u8>>,
+    f7: Option<Vec<u8>>,
+}
+
+priv fn mcc_bphys_set(mut f: mcc_BphysFields, j: u64, move v: Vec<u8>) {
+    if j == 0u64 {
+        f.f0 = .Some(move v)
+    } else if j == 1u64 {
+        f.f1 = .Some(move v)
+    } else if j == 2u64 {
+        f.f2 = .Some(move v)
+    } else if j == 3u64 {
+        f.f3 = .Some(move v)
+    } else if j == 4u64 {
+        f.f4 = .Some(move v)
+    } else if j == 5u64 {
+        f.f5 = .Some(move v)
+    } else if j == 6u64 {
+        f.f6 = .Some(move v)
+    } else if j == 7u64 {
+        f.f7 = .Some(move v)
+    }
+}
+
+priv fn mcc_parse_bphys_fields(data: [u8], kind: PointCacheKind) -> Option<(u64, mcc_BphysFields)> {
+    if data.len() < 20u64 || !mcc_bytes_eq(data[0u64..8u64], b"BPHYSICS") {
+        return .None
+    }
+    let typeflag = std.bytes.load_u32_le(data, 8u64)
+    let file_type = typeflag & 0xffffu32
+    let flags = typeflag & 0xffff0000u32
+    if file_type != PointCacheKind.as_u32(kind) {
+        return .None
+    }
+    let compressed = (flags & (1u32 << 16u32)) != 0u32
+    let pos: u64 = 12u64
+    let totpoint = std.bytes.load_u32_le(data, pos).to_u64()
+    let data_types = std.bytes.load_u32_le(data, pos + 4u64)
+    pos = pos + 8u64
+    let fields = mcc_BphysFields {
+        f0: .None,
+        f1: .None,
+        f2: .None,
+        f3: .None,
+        f4: .None,
+        f5: .None,
+        f6: .None,
+        f7: .None,
+    }
+    if totpoint == 0u64 {
+        return .Some((0u64, fields))
+    }
+    if compressed {
+        let j: u64 = 0u64
+        while j < 8u64 {
+            let bit = 1u32 << j.to_u32()
+            if (data_types & bit) != 0u32 {
+                let .Some(size) = mcc_bphys_size(j) else {
+                    return .None
+                }
+                let bytes = mcc_read_bphys_field(data, mut pos, totpoint, size, true)?
+                mcc_bphys_set(mut fields, j, move bytes)
+            }
+            j += 1u64
+        }
+        return .Some((totpoint, fields))
+    }
+    let record_size: u64 = 0u64
+    let j: u64 = 0u64
+    while j < 8u64 {
+        let bit = 1u32 << j.to_u32()
+        if (data_types & bit) != 0u32 {
+            let .Some(size) = mcc_bphys_size(j) else {
+                return .None
+            }
+            let .Some(next) = bl_checked_add(record_size, size) else {
+                return .None
+            }
+            record_size = next
+        }
+        j += 1u64
+    }
+    let .Some(total) = bl_checked_mul(totpoint, record_size) else {
+        return .None
+    }
+    let .Some(end_all) = bl_checked_add(pos, total) else {
+        return .None
+    }
+    if end_all > data.len() {
+        return .None
+    }
+    j = 0u64
+    while j < 8u64 {
+        let bit = 1u32 << j.to_u32()
+        if (data_types & bit) != 0u32 {
+            let .Some(size) = mcc_bphys_size(j) else {
+                return .None
+            }
+            let field_offset: u64 = 0u64
+            let k: u64 = 0u64
+            while k < j {
+                let kbit = 1u32 << k.to_u32()
+                if (data_types & kbit) != 0u32 {
+                    let .Some(ksize) = mcc_bphys_size(k) else {
+                        return .None
+                    }
+                    let .Some(next) = bl_checked_add(field_offset, ksize) else {
+                        return .None
+                    }
+                    field_offset = next
+                }
+                k += 1u64
+            }
+            let .Some(field_len) = bl_checked_mul(totpoint, size) else {
+                return .None
+            }
+            let out = Vec.with_capacity<u8>(field_len)
+            let item: u64 = 0u64
+            while item < totpoint {
+                let .Some(item_off) = bl_checked_mul(item, record_size) else {
+                    return .None
+                }
+                let .Some(rel) = bl_checked_add(item_off, field_offset) else {
+                    return .None
+                }
+                let .Some(start) = bl_checked_add(pos, rel) else {
+                    return .None
+                }
+                let .Some(end) = bl_checked_add(start, size) else {
+                    return .None
+                }
+                if end > data.len() {
+                    return .None
+                }
+                out.push_bytes(data[start..end])
+                item += 1u64
+            }
+            mcc_bphys_set(mut fields, j, move out)
+        }
+        j += 1u64
+    }
+    return .Some((totpoint, fields))
+}
+
+priv fn mcc_decode_vec3(bytes: [u8], count: u64) -> Option<Vec<[f32; 3]>> {
+    let .Some(len) = bl_checked_mul(count, 12u64) else {
+        return .None
+    }
+    if bytes.len() != len {
+        return .None
+    }
+    let out = Vec.with_capacity<[f32; 3]>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let p = i * 12u64
+        let x = mcc_read_f32_at(bytes, p, false)?
+        let y = mcc_read_f32_at(bytes, p + 4u64, false)?
+        let z = mcc_read_f32_at(bytes, p + 8u64, false)?
+        out.push([x, y, z])
+        i += 1u64
+    }
+    return .Some(out)
+}
+
+priv fn mcc_decode_vec4(bytes: [u8], count: u64) -> Option<Vec<[f32; 4]>> {
+    let .Some(len) = bl_checked_mul(count, 16u64) else {
+        return .None
+    }
+    if bytes.len() != len {
+        return .None
+    }
+    let out = Vec.with_capacity<[f32; 4]>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let p = i * 16u64
+        let x = mcc_read_f32_at(bytes, p, false)?
+        let y = mcc_read_f32_at(bytes, p + 4u64, false)?
+        let z = mcc_read_f32_at(bytes, p + 8u64, false)?
+        let w = mcc_read_f32_at(bytes, p + 12u64, false)?
+        out.push([x, y, z, w])
+        i += 1u64
+    }
+    return .Some(out)
+}
+
+priv fn mcc_decode_u32_vec(bytes: [u8], count: u64) -> Option<Vec<u32>> {
+    let .Some(len) = bl_checked_mul(count, 4u64) else {
+        return .None
+    }
+    if bytes.len() != len {
+        return .None
+    }
+    let out = Vec.with_capacity<u32>(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(std.bytes.load_u32_le(bytes, i * 4u64))
+        i += 1u64
+    }
+    return .Some(out)
+}
+
+priv fn mcc_decode_f32_vec(bytes: [u8], count: u64) -> Option<Vec<f32>> {
+    let .Some(len) = bl_checked_mul(count, 4u64) else {
+        return .None
+    }
+    if bytes.len() != len {
+        return .None
+    }
+    let out = Vec.with_capacity<f32>(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(mcc_read_f32_at(bytes, i * 4u64, false)?)
+        i += 1u64
+    }
+    return .Some(out)
+}
+
+priv fn mcc_empty_particle_frame() -> BphysParticleFrame {
+    return BphysParticleFrame {
+        totpoint: 0u64,
+        indices: .None,
+        locations: .None,
+        velocities: .None,
+        rotations: .None,
+        avelocities: .None,
+        sizes: .None,
+        times: .None,
+    }
+}
+
+/// Decode a baked saved-frame `.bphys` point cache file into positions.
+pub fn parse_bphys(data: [u8], kind: PointCacheKind) -> Option<Vec<[f32; 3]>> {
+    let .Some(parsed) = mcc_parse_bphys_fields(data, kind) else {
+        return .None
+    }
+    let (totpoint, fields) = parsed
+    if totpoint == 0u64 {
+        return .None
+    }
+    let mcc_BphysFields { f0, f1, f2, f3, f4, f5, f6, f7 } = move fields
+    let .Some(bytes) = f1 else {
+        return .None
+    }
+    return mcc_decode_vec3(bytes, totpoint)
+}
+
+/// Decode a baked particle `.bphys` frame (including empty frames and sparse
+/// indexed records with velocity, rotation, angular velocity, size and times).
+pub fn parse_bphys_particles(data: [u8]) -> Option<BphysParticleFrame> {
+    let .Some(parsed) = mcc_parse_bphys_fields(data, .Particles) else {
+        return .None
+    }
+    let (totpoint, fields) = parsed
+    if totpoint == 0u64 {
+        return .Some(mcc_empty_particle_frame())
+    }
+    let mcc_BphysFields { f0, f1, f2, f3, f4, f5, f6, f7 } = move fields
+    let indices: Option<Vec<u32>> = match f0 {
+        .Some(bytes) => .Some(mcc_decode_u32_vec(bytes, totpoint)?),
+        .None => .None,
+    }
+    let sizes: Option<Vec<f32>> = match f5 {
+        .Some(bytes) => .Some(mcc_decode_f32_vec(bytes, totpoint)?),
+        .None => .None,
+    }
+    let locations: Option<Vec<[f32; 3]>> = match f1 {
+        .Some(bytes) => .Some(mcc_decode_vec3(bytes, totpoint)?),
+        .None => .None,
+    }
+    let velocities: Option<Vec<[f32; 3]>> = match f2 {
+        .Some(bytes) => .Some(mcc_decode_vec3(bytes, totpoint)?),
+        .None => .None,
+    }
+    let rotations: Option<Vec<[f32; 4]>> = match f3 {
+        .Some(bytes) => .Some(mcc_decode_vec4(bytes, totpoint)?),
+        .None => .None,
+    }
+    let avelocities: Option<Vec<[f32; 3]>> = match f4 {
+        .Some(bytes) => .Some(mcc_decode_vec3(bytes, totpoint)?),
+        .None => .None,
+    }
+    let times: Option<Vec<[f32; 3]>> = match f6 {
+        .Some(bytes) => .Some(mcc_decode_vec3(bytes, totpoint)?),
+        .None => .None,
+    }
+    return .Some(BphysParticleFrame {
+        totpoint: totpoint,
+        indices: indices,
+        locations: locations,
+        velocities: velocities,
+        rotations: rotations,
+        avelocities: avelocities,
+        sizes: sizes,
+        times: times,
+    })
+}
+
+/// Read options shared by Alembic Ogawa and USD `MESH_SEQUENCE_CACHE` readers.
+pub struct MeshSeqReadOptions {
+    pub read_vert: bool = true,
+    pub read_poly: bool = true,
+    pub read_uv: bool = true,
+    pub read_color: bool = true,
+    pub read_attributes: bool = true,
+    pub interpolate: bool = false,
+    /// Uniform scale applied to positions and velocities (1.0 preserves local cache space).
+    pub scale: f32 = 1.0f32,
+    /// Velocity attribute name from `CacheFile.velocity_name` (e.g. `".velocities"`, `"v"`).
+    /// Empty selects the format default.
+    pub velocity_name: str = "",
+    /// Multiplier converting cached velocity values to Blender's units/second.
+    pub velocity_factor: f32 = 1.0f32,
+    /// Material slot names on the owning Blender object, used to map Alembic
+    /// `FaceSet` and USD `GeomSubset` names to `material_indices`.
+    pub material_names: Vec<str> = [],
+}
+
+/// Blender `BKE_subdiv_sharpness_to_crease_f`: maps OpenSubdiv sharpness in
+/// `[0, 10]` (with `>= 10` or `+inf` as infinitely sharp) to Blender crease in `[0, 1]`.
+pub fn sharpness_to_crease(sharpness: f32) -> f32 {
+    if !std.f32.is_finite(sharpness) {
+        let bits = std.f32.to_bits(sharpness)
+        if (bits & 0x80000000u32) == 0u32 {
+            return 1.0f32
+        }
+        return 0.0f32
+    }
+    if sharpness <= 0.0f32 {
+        return 0.0f32
+    }
+    if sharpness >= 10.0f32 {
+        return 1.0f32
+    }
+    return std.f32.sqrt(sharpness * 0.1f32)
+}
+
+/// Undirected integer edge key matching Blender's ordered `(min, max)` edge pair.
+pub fn mcc_edge_key(a: i32, b: i32) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    return (lo.to_u32().to_u64() << 32u64) | hi.to_u32().to_u64()
+}
+
+/// Build explicit undirected edges and per-corner edge indices from CSR polygons.
+pub fn mcc_build_edges_from_faces(face_offsets: [i32], corner_verts: [i32]) -> (Vec<[i32; 2]>, Vec<i32>, Map<u64, i32>) {
+    let est = corner_verts.len() / 2u64 + 1u64
+    let edge_map: Map<u64, i32> = Map.new<u64, i32>()
+    let edges: Vec<[i32; 2]> = Vec.with_capacity<[i32; 2]>(est)
+    let corner_edges: Vec<i32> = Vec.with_capacity<i32>(corner_verts.len())
+    let fi: u64 = 0u64
+    while fi + 1u64 < face_offsets.len() {
+        let si = face_offsets[fi]
+        let ei = face_offsets[fi + 1u64]
+        if si >= 0i32 && ei >= 0i32 {
+            let start = si.to_u64()
+            let end = ei.to_u64()
+            if start <= end && end <= corner_verts.len() {
+                let flen = end - start
+                if flen > 0u64 {
+                    let k: u64 = 0u64
+                    while k < flen {
+                        let a = corner_verts[start + k]
+                        let next_k = if k + 1u64 == flen { 0u64 } else { k + 1u64 }
+                        let b = corner_verts[start + next_k]
+                        let key = mcc_edge_key(a, b)
+                        if edge_map.lookup(key) is .Some(found) {
+                            corner_edges.push(found)
+                        } else {
+                            let idx = edges.len().to_i32()
+                            edges.push([a, b])
+                            edge_map.insert(move key, move idx)
+                            corner_edges.push(idx)
+                        }
+                        k += 1u64
+                    }
+                }
+            }
+        }
+        fi += 1u64
+    }
+    return (edges, corner_edges, edge_map)
+}
+
+/// Reverse each polygon's contiguous slice in-place (used for Alembic CW->CCW
+/// and USD `leftHanded` winding conversion on `corner_verts` and face-varying data).
+pub fn mcc_reverse_per_face<T: std.Storable>(mut values: Vec<T>, face_offsets: [i32]) {
+    let fi: u64 = 0u64
+    while fi + 1u64 < face_offsets.len() {
+        let si = face_offsets[fi]
+        let ei = face_offsets[fi + 1u64]
+        if si >= 0i32 && ei >= 0i32 {
+            let start = si.to_u64()
+            let end = ei.to_u64()
+            if start <= end && end <= values.len() {
+                let lo: u64 = start
+                let hi: u64 = end
+                while lo + 1u64 < hi {
+                    hi -= 1u64
+                    std.Vec.swap(mut values, lo, hi)
+                    lo += 1u64
+                }
+            }
+        }
+        fi += 1u64
+    }
+}
+
+/// Decode IEEE-754 binary16 into `f32`.
+pub fn mcc_f16_to_f32(bits: u16) -> f32 {
+    let bits32 = bits.to_u32()
+    let sign = (bits32 & 0x8000u32) << 16u32
+    let exp = (bits32 >> 10u32) & 0x1fu32
+    let mant = bits32 & 0x3ffu32
+    let fbits: u32 = if exp == 0u32 {
+        if mant == 0u32 {
+            sign
+        } else {
+            let m: u32 = mant
+            let e: i32 = 1i32
+            while (m & 0x400u32) == 0u32 {
+                m = m << 1u32
+                e -= 1i32
+            }
+            m = m & 0x3ffu32
+            let ebits = (e + 127i32 - 15i32).to_u32()
+            sign | (ebits << 23u32) | (m << 13u32)
+        }
+    } else if exp == 31u32 {
+        sign | 0x7f800000u32 | (mant << 13u32)
+    } else {
+        let ebits = exp + 127u32 - 15u32
+        sign | (ebits << 23u32) | (mant << 13u32)
+    }
+    return std.f32.from_bits(fbits)
+}
+
+/// Append `crease_edge` and/or `crease_vert` generic attributes from OpenSubdiv
+/// crease/corner arrays (shared by Alembic SubD and USD `UsdGeomMesh`).
+pub fn mcc_append_crease_attributes(
+    edge_count: u64,
+    vert_count: u64,
+    edge_map: Map<u64, i32>,
+    crease_indices: Option<[i32]>,
+    crease_lengths: Option<[i32]>,
+    crease_sharpnesses: Option<[f32]>,
+    corner_indices: Option<[i32]>,
+    corner_sharpnesses: Option<[f32]>,
+    mut attrs: Vec<GenericAttribute>,
+) {
+    if crease_indices is .Some(indices)
+        && crease_lengths is .Some(lengths)
+        && crease_sharpnesses is .Some(sharpnesses)
+        && edge_count > 0u64
+        && !lengths.is_empty()
+        && !sharpnesses.is_empty()
+    {
+        let total_segs: u64 = 0u64
+        let li: u64 = 0u64
+        while li < lengths.len() {
+            let l = lengths[li]
+            if l >= 2i32 {
+                total_segs += (l - 1i32).to_u64()
+            }
+            li += 1u64
+        }
+        let per_crease = sharpnesses.len() == lengths.len()
+        let per_segment = !per_crease && sharpnesses.len() == total_segs
+        if per_crease || per_segment {
+            let creases = Vec.filled<f32>(edge_count, 0.0f32)
+            let any: bool = false
+            let cursor: u64 = 0u64
+            let seg_cursor: u64 = 0u64
+            let ci: u64 = 0u64
+            while ci < lengths.len() {
+                let len_i = lengths[ci]
+                if len_i < 0i32 {
+                    break
+                }
+                let len = len_i.to_u64()
+                let chain_end = cursor.saturating_add(len)
+                if cursor > indices.len() || chain_end > indices.len() {
+                    break
+                }
+                let chain_start = cursor
+                cursor = chain_end
+                if len >= 2u64 {
+                    let p: u64 = 0u64
+                    while p + 1u64 < len {
+                        let a = indices[chain_start + p]
+                        let b = indices[chain_start + p + 1u64]
+                        let raw = if per_crease {
+                            sharpnesses[ci]
+                        } else {
+                            sharpnesses[seg_cursor]
+                        }
+                        seg_cursor += 1u64
+                        let c = sharpness_to_crease(raw)
+                        if c > 0.0f32 {
+                            let key = mcc_edge_key(a, b)
+                            if edge_map.lookup(key) is .Some(ei) {
+                                if ei >= 0i32 {
+                                    let eu = ei.to_u64()
+                                    if eu < creases.len() {
+                                        creases[eu] = c
+                                        any = true
+                                    }
+                                }
+                            }
+                        }
+                        p += 1u64
+                    }
+                }
+                ci += 1u64
+            }
+            if any {
+                attrs.push(GenericAttribute {
+                    name: "crease_edge",
+                    domain: MeshDomain.Edge,
+                    values: AttributeValues.Float(creases),
+                    single: false,
+                })
+            }
+        }
+    }
+    if corner_indices is .Some(indices)
+        && corner_sharpnesses is .Some(sharpnesses)
+        && vert_count > 0u64
+        && !indices.is_empty()
+        && indices.len() == sharpnesses.len()
+    {
+        let creases = Vec.filled<f32>(vert_count, 0.0f32)
+        let any: bool = false
+        let i: u64 = 0u64
+        while i < indices.len() {
+            let vi = indices[i]
+            let raw = sharpnesses[i]
+            if vi >= 0i32 {
+                let u = vi.to_u64()
+                if u < vert_count {
+                    let c = sharpness_to_crease(raw)
+                    if c > 0.0f32 {
+                        creases[u] = c
+                        any = true
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if any {
+            attrs.push(GenericAttribute {
+                name: "crease_vert",
+                domain: MeshDomain.Point,
+                values: AttributeValues.Float(creases),
+                single: false,
+            })
+        }
+    }
+}
+
+priv fn mcc_index_to_i32(idx: u64) -> Option<i32> {
+    if idx <= 2147483647u64 {
+        return .Some(idx.to_i32())
+    }
+    return .None
+}
+
+priv fn mcc_find_material(names: [str], want: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == want {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+/// Resolve a `FaceSet` or `GeomSubset` name (plus optional bound material leaf
+/// name) to a Blender material slot index.
+pub fn mcc_resolve_material_slot(name: str, bound_material: Option<str>, fallback_idx: u64, material_names: [str]) -> Option<i32> {
+    if material_names.is_empty() {
+        return mcc_index_to_i32(fallback_idx)
+    }
+    if bound_material is .Some(mat) {
+        if mcc_find_material(material_names, mat) is .Some(pos) {
+            return mcc_index_to_i32(pos)
+        }
+    }
+    if mcc_find_material(material_names, name) is .Some(pos) {
+        return mcc_index_to_i32(pos)
+    }
+    return .None
+}
+
+priv fn mcc_axis(code: i64) -> Option<[f64; 3]> {
+    if code < 0i64 || code >= 6i64 {
+        return .None
+    }
+    let sign = if code < 3i64 { 1.0f64 } else { -1.0f64 }
+    let v: [f64; 3] = [0.0f64; 3]
+    let idx = (code % 3i64).to_u64()
+    v[idx] = sign
+    return .Some(v)
+}
+
+priv fn mcc_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    return [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Axis conversion matrix for MeshCache forward/up axes (source to Y/Z).
+pub fn axis_conversion(forward: i64, up: i64) -> Option<[[f32; 3]; 3]> {
+    let .Some(sf) = mcc_axis(forward) else {
+        return .None
+    }
+    let .Some(su) = mcc_axis(up) else {
+        return .None
+    }
+    let .Some(df) = mcc_axis(1i64) else {
+        return .None
+    }
+    let .Some(du) = mcc_axis(2i64) else {
+        return .None
+    }
+    if (forward % 3i64) == (up % 3i64) {
+        return .None
+    }
+    let cs = mcc_cross(sf, su)
+    let cd = mcc_cross(df, du)
+    let src: [[f64; 3]; 3] = [sf, su, cs]
+    let dst: [[f64; 3]; 3] = [df, du, cd]
+    let m: [[f32; 3]; 3] = [[0.0f32; 3]; 3]
+    let r: u64 = 0u64
+    while r < 3u64 {
+        let c: u64 = 0u64
+        while c < 3u64 {
+            let sum: f64 = 0.0f64
+            let k: u64 = 0u64
+            while k < 3u64 {
+                sum += dst[k][r] * src[k][c]
+                k += 1u64
+            }
+            m[r][c] = sum.to_f32()
+            c += 1u64
+        }
+        r += 1u64
+    }
+    return .Some(m)
+}

@@ -1,5 +1,5 @@
 //! Blender 5.3 `MOD_warp.cc` evaluator (`warpModifier_do`).
-use ba_blend::{Blend, mesh::Mesh, scene::Object};
+use ba_data_abi::blend::{Blend, mesh::Mesh, scene::Object};
 use glam::{Mat4, Vec3};
 
 const VOLUME_PRESERVE: i64 = 1 << 0;

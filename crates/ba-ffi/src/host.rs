@@ -5,7 +5,7 @@
 //! with O(1) atomic checkpoint/rollback and zero-spawn warm Cycles rendering.
 
 use super::*;
-use ba_blend::{
+use ba_data_abi::blend::{
     scene::{LightType, ObjectType},
     writer::{MeshObject, Shader},
 };
@@ -2134,7 +2134,7 @@ pub fn with_host_context<F, T>(
     f: impl FnOnce() -> T,
 ) -> T
 where
-    F: FnMut(Arc<ba_scene_graph::Snapshot>, u32, u32, u32, &str) -> anyhow::Result<image::RgbaImage>,
+    F: FnMut(Arc<ba_data_abi::scene_graph::Snapshot>, u32, u32, u32, &str) -> anyhow::Result<image::RgbaImage>,
 {
     struct DirGuard(Option<PathBuf>);
     impl Drop for DirGuard {
@@ -2159,7 +2159,7 @@ pub fn with_host_context_full<F, T>(
 ) -> T
 where
     F: FnMut(
-        Arc<ba_scene_graph::Snapshot>,
+        Arc<ba_data_abi::scene_graph::Snapshot>,
         u32,
         u32,
         u32,
@@ -2544,7 +2544,7 @@ impl LiveScene {
         }
 
         let mut mat_map = HashMap::new();
-        let mut graph_scratch = ba_scene_graph::Scene::default();
+        let mut graph_scratch = ba_data_abi::scene_graph::Scene::default();
         for material in blend.materials() {
             if material.name.is_empty()
                 || next.scene.materials.iter().any(|m| m.name == material.name)
@@ -2556,7 +2556,7 @@ impl LiveScene {
                 ba_core::blend_bridge::material_graph(blend, &material, &mut graph_scratch, base_dir)
             {
                 for value in mat_graph.nodes.values().flat_map(|n| n.params.values()) {
-                    if let ba_scene_graph::shader::Value::Array(hash) = value
+                    if let ba_data_abi::scene_graph::shader::Value::Array(hash) = value
                         && let Some(bytes) = graph_scratch.resources.bytes(*hash)
                     {
                         next.textures
@@ -3226,7 +3226,7 @@ impl LiveScene {
     }
 }
 
-fn mesh_geometry_digest(g: &ba_blend::writer::Geometry, smooth: bool) -> [u8; 32] {
+fn mesh_geometry_digest(g: &ba_data_abi::blend::writer::Geometry, smooth: bool) -> [u8; 32] {
     let mut payload = Vec::with_capacity(
         g.positions.len() * 12
             + g.corner_verts.len() * 4
@@ -3264,7 +3264,7 @@ fn mesh_geometry_digest(g: &ba_blend::writer::Geometry, smooth: bool) -> [u8; 32
     for &m in &g.material_indices {
         payload.extend_from_slice(&m.to_le_bytes());
     }
-    ba_scene_graph::wire::slab_hash(13, 1, 1, payload.len() as u64, &payload)
+    ba_data_abi::scene_graph::wire::slab_hash(13, 1, 1, payload.len() as u64, &payload)
 }
 
 fn truncate_id_name(engine: &NativeEngine, name: &str, fallback: &str) -> String {
@@ -3287,7 +3287,7 @@ fn sync_material_nodes(
     engine: &mut NativeEngine,
     mat_h: Handle,
     shader: &Shader,
-    mat_graph: Option<&ba_scene_graph::MaterialGraph>,
+    mat_graph: Option<&ba_data_abi::scene_graph::MaterialGraph>,
 ) -> DomResult<()> {
     engine.enable_nodes(mat_h)?;
     let Some(tree) = engine.node_tree(mat_h)? else {
@@ -3314,7 +3314,7 @@ fn sync_material_nodes(
         && let Some(node) = g.nodes.get(&1)
         && node.ty == "principled_bsdf"
     {
-        use ba_scene_graph::shader::Value as Sv;
+        use ba_data_abi::scene_graph::shader::Value as Sv;
         if let Some(Sv::F3([r, gr, b])) = node.params.get("base_color") {
             base_color = [*r, *gr, *b, 1.0];
         }
@@ -3765,7 +3765,7 @@ mod tests {
         let out_raw = CString::new(tmp.path().join("raw.png").to_str().unwrap()).unwrap();
         let out_dn = CString::new(tmp.path().join("dn.png").to_str().unwrap()).unwrap();
         let mut seen_denoise: Vec<bool> = Vec::new();
-        let mut hook = |_snap: std::sync::Arc<ba_scene_graph::Snapshot>,
+        let mut hook = |_snap: std::sync::Arc<ba_data_abi::scene_graph::Snapshot>,
                         w: u32,
                         h: u32,
                         _spp: u32,

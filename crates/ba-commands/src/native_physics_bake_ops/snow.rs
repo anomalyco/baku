@@ -2032,7 +2032,7 @@ mod tests {
         assert!(surface.nodes.values().any(|n| {
             n.ty == "principled_bsdf"
                 && n.params.get("subsurface_method")
-                    == Some(&ba_scene_graph::shader::Value::Enum(
+                    == Some(&ba_data_abi::scene_graph::shader::Value::Enum(
                         "random_walk".to_owned(),
                     ))
         }));

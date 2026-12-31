@@ -1,0 +1,590 @@
+namespace ba_blend
+
+// Blender 5.0+ DNA (SDNA) schema parsing and encoding (64-bit little-endian).
+//
+// The SDNA payload is a self-describing schema: interned member names,
+// interned type names, one size per type, and a layout per structure. Fields
+// store indexes into those tables rather than copied strings. Pointer and
+// function-pointer members use 8-byte 64-bit pointers, and any number of
+// nested array dimensions are folded into the field's element count and total
+// byte size.
+
+/// SDNA table indices are signed shorts in Blender.
+priv const dna_max_ids: u64 = 32767u64
+priv const dna_pointer_size: u64 = 8u64
+
+@derive(Copy, Eq, Show)
+pub struct Field {
+    pub name: u64,
+    pub offset: u64,
+    pub size: u64,
+    pub count: u64,
+    pub pointer: bool,
+    pub ty: u64,
+}
+
+pub struct Structure {
+    pub name: str,
+    pub size: u64,
+    pub ty: u64,
+    pub fields: Vec<Field>,
+    pub field_index: Map<str, u64>,
+}
+
+pub struct Dna {
+    pub names: Vec<str>,
+    pub bare_names: Vec<str>,
+    pub types: Vec<str>,
+    pub type_sizes: Vec<u64>,
+    pub structures: Vec<Structure>,
+    pub by_name: Map<str, u64>,
+    pub pointer_size: u64,
+    pub endian: Endian,
+}
+
+@derive(Copy)
+priv struct dna_name_meta {
+    count: u64,
+    pointer: bool,
+}
+
+@derive(Copy)
+priv struct dna_reader {
+    bytes: [u8],
+    pos: u64,
+}
+
+priv fn dna_reader_remaining(rd: dna_reader) -> u64 {
+    if rd.pos >= rd.bytes.len() {
+        0u64
+    } else {
+        rd.bytes.len() - rd.pos
+    }
+}
+
+priv fn dna_reader_advance(mut rd: dna_reader, count: u64) -> Result<(), BlendError> {
+    let end = match bl_checked_add(rd.pos, count) {
+        .Some(v) => v,
+        .None => { return .Err(err_invalid("SDNA offset overflow")) }
+    }
+    if end > rd.bytes.len() {
+        return .Err(err_invalid("truncated SDNA"))
+    }
+    rd.pos = end
+    .Ok(())
+}
+
+priv fn dna_reader_u16(mut rd: dna_reader) -> Result<u16, BlendError> {
+    let at = rd.pos
+    dna_reader_advance(mut rd, 2u64)?
+    .Ok(std.bytes.load_u16_le(rd.bytes, at))
+}
+
+priv fn dna_reader_u32(mut rd: dna_reader) -> Result<u32, BlendError> {
+    let at = rd.pos
+    dna_reader_advance(mut rd, 4u64)?
+    .Ok(std.bytes.load_u32_le(rd.bytes, at))
+}
+
+priv fn dna_reader_tag(mut rd: dna_reader, expected: str) -> Result<(), BlendError> {
+    let at = rd.pos
+    dna_reader_advance(mut rd, 4u64)?
+    if expected.len() < 4u64 {
+        return .Err(err_invalid("bad SDNA section tag"))
+    }
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if rd.bytes[at + i] != expected.byte(i) {
+            return .Err(err_invalid("bad SDNA section tag"))
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn dna_reader_align4(mut rd: dna_reader) -> Result<(), BlendError> {
+    let pad = (4u64 - (rd.pos & 3u64)) & 3u64
+    dna_reader_advance(mut rd, pad)
+}
+
+priv fn dna_reader_strings(mut rd: dna_reader, tag: str) -> Result<Vec<str>, BlendError> {
+    dna_reader_tag(mut rd, tag)?
+    let count = dna_reader_u32(mut rd)?.to_u64()
+    if count == 0u64 || count > dna_max_ids {
+        return .Err(err_invalid("invalid SDNA string count"))
+    }
+    if count > dna_reader_remaining(rd) {
+        return .Err(err_invalid("SDNA string count exceeds input"))
+    }
+    let strings = Vec.with_capacity<str>(count)
+    let ci: u64 = 0u64
+    while ci < count {
+        let remaining = dna_reader_remaining(rd)
+        let len: u64 = 0u64
+        let found = false
+        while len < remaining {
+            if rd.bytes[rd.pos + len] == 0u8 {
+                found = true
+                break
+            }
+            len += 1u64
+        }
+        if !found {
+            return .Err(err_invalid("unterminated SDNA string"))
+        }
+        if len == 0u64 {
+            return .Err(err_invalid("empty SDNA string"))
+        }
+        let value = try {
+            std.text.from_utf8_slice(rd.bytes[rd.pos..rd.pos + len])?
+        } catch {
+            _ => { return .Err(err_invalid("invalid UTF-8 in SDNA")) }
+        }
+        strings.push(value)
+        let advance = match bl_checked_add(len, 1u64) {
+            .Some(v) => v,
+            .None => { return .Err(err_invalid("SDNA offset overflow")) }
+        }
+        dna_reader_advance(mut rd, advance)?
+        ci += 1u64
+    }
+    dna_reader_align4(mut rd)?
+    .Ok(move strings)
+}
+
+priv fn dna_is_id_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn dna_bare_name(full: str) -> str {
+    let n = full.len()
+    let start: u64 = 0u64
+    let found = false
+    let i: u64 = 0u64
+    while i < n {
+        if dna_is_id_byte(full.byte(i)) {
+            start = i
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found {
+        return ""
+    }
+    let end: u64 = n
+    let j: u64 = start
+    while j < n {
+        if !dna_is_id_byte(full.byte(j)) {
+            end = j
+            break
+        }
+        j += 1u64
+    }
+    full[start..end].clone()
+}
+
+priv fn dna_parse_member_name(name: str) -> Result<dna_name_meta, BlendError> {
+    let pointer = name.starts_with("*") || name.starts_with("(*")
+    let n = name.len()
+    let count: u64 = 1u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = name.byte(i)
+        if b == 91u8 {
+            let cursor = i + 1u64
+            let digits: u64 = 0u64
+            let dim: u64 = 0u64
+            let terminated = false
+            while cursor < n {
+                let c = name.byte(cursor)
+                if c == 93u8 {
+                    terminated = true
+                    break
+                }
+                if c < 48u8 || c > 57u8 {
+                    return .Err(err_invalid("invalid SDNA array dimension"))
+                }
+                let digit = (c - 48u8).to_u64()
+                let times = match bl_checked_mul(dim, 10u64) {
+                    .Some(v) => v,
+                    .None => { return .Err(err_invalid("SDNA array dimension overflow")) }
+                }
+                dim = match bl_checked_add(times, digit) {
+                    .Some(v) => v,
+                    .None => { return .Err(err_invalid("SDNA array dimension overflow")) }
+                }
+                digits += 1u64
+                cursor += 1u64
+            }
+            if !terminated || digits == 0u64 || dim == 0u64 {
+                return .Err(err_invalid("invalid SDNA array dimension"))
+            }
+            count = match bl_checked_mul(count, dim) {
+                .Some(v) => v,
+                .None => { return .Err(err_invalid("SDNA array count overflow")) }
+            }
+            i = cursor + 1u64
+        } else if b == 93u8 {
+            return .Err(err_invalid("unbalanced SDNA array bracket"))
+        } else {
+            i += 1u64
+        }
+    }
+    .Ok(dna_name_meta { count: count, pointer: pointer })
+}
+
+pub fn Dna.parse(bytes: [u8], header: Header) -> Result<Dna, BlendError> {
+    Header.validate(header)?
+    let rd = dna_reader { bytes: bytes, pos: 0u64 }
+    dna_reader_tag(mut rd, "SDNA")?
+
+    let names = dna_reader_strings(mut rd, "NAME")?
+    let metas = Vec.with_capacity<dna_name_meta>(names.len())
+    let bare_names = Vec.with_capacity<str>(names.len())
+    let mi: u64 = 0u64
+    while mi < names.len() {
+        let meta = dna_parse_member_name(names[mi])?
+        metas.push(meta)
+        bare_names.push(dna_bare_name(names[mi]))
+        mi += 1u64
+    }
+
+    let types = dna_reader_strings(mut rd, "TYPE")?
+
+    dna_reader_tag(mut rd, "TLEN")?
+    let type_sizes = Vec.with_capacity<u64>(types.len())
+    let ti: u64 = 0u64
+    while ti < types.len() {
+        type_sizes.push(dna_reader_u16(mut rd)?.to_u64())
+        ti += 1u64
+    }
+    dna_reader_align4(mut rd)?
+
+    dna_reader_tag(mut rd, "STRC")?
+    let struct_count = dna_reader_u32(mut rd)?.to_u64()
+    if struct_count == 0u64 || struct_count > types.len() {
+        return .Err(err_invalid("invalid SDNA struct count"))
+    }
+    let min_struct_bytes = match bl_checked_mul(struct_count, 4u64) {
+        .Some(v) => v,
+        .None => { return .Err(err_invalid("SDNA struct count overflow")) }
+    }
+    if min_struct_bytes > dna_reader_remaining(rd) {
+        return .Err(err_invalid("truncated SDNA structs"))
+    }
+
+    let structures = Vec.with_capacity<Structure>(struct_count)
+    let seen_types = Set.new<u64>()
+
+    let si: u64 = 0u64
+    while si < struct_count {
+        let type_idx = dna_reader_u16(mut rd)?.to_u64()
+        let field_count = dna_reader_u16(mut rd)?.to_u64()
+        if type_idx >= types.len() {
+            return .Err(err_invalid("invalid SDNA struct type index"))
+        }
+        if seen_types.contains(type_idx) {
+            return .Err(err_invalid("duplicate SDNA struct type index"))
+        }
+        seen_types.insert(type_idx)
+
+        let field_bytes = match bl_checked_mul(field_count, 4u64) {
+            .Some(v) => v,
+            .None => { return .Err(err_invalid("SDNA field count overflow")) }
+        }
+        if field_bytes > dna_reader_remaining(rd) {
+            return .Err(err_invalid("truncated SDNA fields"))
+        }
+
+        let declared_size = type_sizes[type_idx]
+        let fields = Vec.with_capacity<Field>(field_count)
+        let field_index = Map.with_capacity<str, u64>(field_count)
+        let offset: u64 = 0u64
+        let fi: u64 = 0u64
+        while fi < field_count {
+            let fty = dna_reader_u16(mut rd)?.to_u64()
+            let name_idx = dna_reader_u16(mut rd)?.to_u64()
+            if fty >= types.len() {
+                return .Err(err_invalid("invalid SDNA field type index"))
+            }
+            if name_idx >= names.len() {
+                return .Err(err_invalid("invalid SDNA field name index"))
+            }
+            let meta_count = metas[name_idx].count
+            let meta_pointer = metas[name_idx].pointer
+            let unit = if meta_pointer { dna_pointer_size } else { type_sizes[fty] }
+            let size = match bl_checked_mul(unit, meta_count) {
+                .Some(v) => v,
+                .None => { return .Err(err_invalid("SDNA field size overflow")) }
+            }
+            let next = match bl_checked_add(offset, size) {
+                .Some(v) => v,
+                .None => { return .Err(err_invalid("SDNA field offset overflow")) }
+            }
+            if next > declared_size {
+                return .Err(err_invalid("SDNA field exceeds struct size"))
+            }
+            fields.push(Field {
+                name: name_idx,
+                offset: offset,
+                size: size,
+                count: meta_count,
+                pointer: meta_pointer,
+                ty: fty,
+            })
+            field_index.ensure_str(names[name_idx], fi)
+            field_index.ensure_str(bare_names[name_idx], fi)
+            offset = next
+            fi += 1u64
+        }
+        if offset != declared_size {
+            return .Err(err_invalid("SDNA struct size mismatch"))
+        }
+        structures.push(Structure {
+            name: types[type_idx].clone(),
+            size: declared_size,
+            ty: type_idx,
+            fields: move fields,
+            field_index: move field_index,
+        })
+        si += 1u64
+    }
+
+    if rd.pos != bytes.len() {
+        return .Err(err_invalid("trailing data in SDNA"))
+    }
+
+    let by_name = Map.with_capacity<str, u64>(structures.len())
+    let bi: u64 = 0u64
+    while bi < structures.len() {
+        by_name.ensure_str(structures[bi].name, bi)
+        bi += 1u64
+    }
+
+    .Ok(Dna {
+        names: move names,
+        bare_names: move bare_names,
+        types: move types,
+        type_sizes: move type_sizes,
+        structures: move structures,
+        by_name: move by_name,
+        pointer_size: dna_pointer_size,
+        endian: Endian.Little,
+    })
+}
+
+priv fn dna_pad4(mut out: Vec<u8>) {
+    let pad = (4u64 - (out.len() & 3u64)) & 3u64
+    let i: u64 = 0u64
+    while i < pad {
+        out.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+priv fn dna_str_has_nul(value: str) -> bool {
+    let n = value.len()
+    let i: u64 = 0u64
+    while i < n {
+        if value.byte(i) == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn dna_encode_strings(mut out: Vec<u8>, tag: str, values: Vec<str>) -> Result<(), BlendError> {
+    if values.is_empty() || values.len() > dna_max_ids {
+        return .Err(err_invalid("invalid SDNA table size"))
+    }
+    if values.len() > 0xffff_ffffu64 {
+        return .Err(err_invalid("SDNA string count overflow"))
+    }
+    out.push_str(tag)
+    out.push_u32_le(values.len().to_u32())
+    let vi: u64 = 0u64
+    while vi < values.len() {
+        let value = values[vi]
+        if value.len() == 0u64 || dna_str_has_nul(value) {
+            return .Err(err_invalid("invalid SDNA string"))
+        }
+        out.push_str(value)
+        out.push_byte(0u8)
+        vi += 1u64
+    }
+    dna_pad4(mut out)
+    .Ok(())
+}
+
+pub fn Dna.encode(d: Dna) -> Result<Vec<u8>, BlendError> {
+    if d.names.is_empty() || d.types.is_empty() || d.names.len() > dna_max_ids || d.types.len() > dna_max_ids {
+        return .Err(err_invalid("invalid SDNA table size"))
+    }
+    if d.structures.is_empty() || d.structures.len() > d.types.len() {
+        return .Err(err_invalid("invalid SDNA struct count"))
+    }
+    if d.type_sizes.len() != d.types.len() {
+        return .Err(err_invalid("SDNA type table length mismatch"))
+    }
+
+    let out = Vec.new<u8>()
+    out.push_str("SDNA")
+    dna_encode_strings(mut out, "NAME", d.names)?
+    dna_encode_strings(mut out, "TYPE", d.types)?
+
+    out.push_str("TLEN")
+    let ti: u64 = 0u64
+    while ti < d.type_sizes.len() {
+        let size = d.type_sizes[ti]
+        if size > 65535u64 {
+            return .Err(err_invalid("SDNA type size does not fit TLEN"))
+        }
+        out.push_u16_le(size.to_u16())
+        ti += 1u64
+    }
+    dna_pad4(mut out)
+
+    out.push_str("STRC")
+    if d.structures.len() > 0xffff_ffffu64 {
+        return .Err(err_invalid("SDNA struct count overflow"))
+    }
+    out.push_u32_le(d.structures.len().to_u32())
+
+    let seen_types = Set.new<u64>()
+    let si: u64 = 0u64
+    while si < d.structures.len() {
+        let st = d.structures[si]
+        if st.ty >= d.types.len() {
+            return .Err(err_invalid("invalid SDNA struct type index"))
+        }
+        if seen_types.contains(st.ty) {
+            return .Err(err_invalid("invalid SDNA struct type index"))
+        }
+        seen_types.insert(st.ty)
+        if st.ty > 65535u64 {
+            return .Err(err_invalid("SDNA struct type index overflow"))
+        }
+        let field_count = st.fields.len()
+        if field_count > 65535u64 {
+            return .Err(err_invalid("SDNA field count overflow"))
+        }
+        out.push_u16_le(st.ty.to_u16())
+        out.push_u16_le(field_count.to_u16())
+        let fi: u64 = 0u64
+        while fi < field_count {
+            let fty = st.fields[fi].ty
+            let fname = st.fields[fi].name
+            if fty >= d.types.len() || fname >= d.names.len() {
+                return .Err(err_invalid("invalid SDNA field index"))
+            }
+            if fty > 65535u64 {
+                return .Err(err_invalid("SDNA field type index overflow"))
+            }
+            if fname > 65535u64 {
+                return .Err(err_invalid("SDNA field name index overflow"))
+            }
+            out.push_u16_le(fty.to_u16())
+            out.push_u16_le(fname.to_u16())
+            fi += 1u64
+        }
+        si += 1u64
+    }
+    .Ok(move out)
+}
+
+pub fn Dna.structure(d: Dna, sdna: u64) -> Option<view Structure> from { d } {
+    d.structures.get_view(sdna)
+}
+
+pub fn Dna.find(d: Dna, name: str) -> Option<u64> {
+    d.by_name.lookup(name)
+}
+
+pub fn Dna.field(d: Dna, sdna: u64, name: str) -> Option<Field> {
+    if name.is_empty() {
+        return .None
+    }
+    let st = match d.structure(sdna) {
+        .Some(s) => s,
+        .None => { return .None }
+    }
+    let idx = match st.field_index.lookup(name) {
+        .Some(i) => i,
+        .None => { return .None }
+    }
+    st.fields.get_cloned(idx)
+}
+
+pub fn Dna.type_name(d: Dna, ty: u64) -> view str from { d } {
+    match d.types.get_view(ty) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+pub fn Dna.type_size(d: Dna, ty: u64) -> u64 {
+    match d.type_sizes.get_cloned(ty) {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+}
+
+pub fn Dna.member_name(d: Dna, index: u64) -> view str from { d } {
+    match d.names.get_view(index) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+pub fn Dna.field_name(d: Dna, f: Field) -> view str from { d } {
+    d.member_name(f.name)
+}
+
+pub fn dna_embed_raw() -> Result<Vec<u8>, BlendError> {
+    let encoded = std.bytes.of_str(EMBED_DNA_GZ_B64)
+    let gz = try {
+        std.enc.base64_decode_vec(encoded, std.enc.Base64.Standard)?
+    } catch {
+        _ => { return .Err(err_invalid("invalid embedded SDNA base64")) }
+    }
+    let raw = try {
+        std.compress.gzip.decompress(gz, std.u64.MAX)?
+    } catch {
+        _ => { return .Err(err_invalid("invalid embedded SDNA gzip")) }
+    }
+    .Ok(move raw)
+}
+
+pub fn defaults_embed_raw() -> Result<Vec<u8>, BlendError> {
+    let encoded = std.bytes.of_str(EMBED_DEFAULTS_GZ_B64)
+    let gz = try {
+        std.enc.base64_decode_vec(encoded, std.enc.Base64.Standard)?
+    } catch {
+        _ => { return .Err(err_invalid("invalid embedded defaults base64")) }
+    }
+    let raw = try {
+        std.compress.gzip.decompress(gz, std.u64.MAX)?
+    } catch {
+        _ => { return .Err(err_invalid("invalid embedded defaults gzip")) }
+    }
+    .Ok(move raw)
+}
+
+pub fn bfont_embed_raw() -> Result<Vec<u8>, BlendError> {
+    let encoded = std.bytes.of_str(EMBED_BFONT_B64)
+    let raw = try {
+        std.enc.base64_decode_vec(encoded, std.enc.Base64.Standard)?
+    } catch {
+        _ => { return .Err(err_invalid("invalid embedded font base64")) }
+    }
+    .Ok(move raw)
+}
+
+pub fn Dna.embed_decode() -> Result<Dna, BlendError> {
+    let raw = dna_embed_raw()?
+    let header_bytes = std.bytes.of_str("BLENDER17-01v0503")
+    let header = Header.parse(header_bytes)?
+    Dna.parse(raw, header)
+}

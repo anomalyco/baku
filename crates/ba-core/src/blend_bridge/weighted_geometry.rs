@@ -6,8 +6,8 @@
 //! faces, sharp edges, non-manifold edges, and opposite-winding faces all
 //! break a fan.
 
-use ba_blend::Value;
-use ba_blend::mesh::{CustomNormals, Mesh, MeshDomain};
+use ba_data_abi::blend::Value;
+use ba_data_abi::blend::mesh::{CustomNormals, Mesh, MeshDomain};
 use rayon::prelude::*;
 use std::collections::HashMap;
 

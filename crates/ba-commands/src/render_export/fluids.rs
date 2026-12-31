@@ -5,7 +5,7 @@ use super::policy::{self, ExportError};
 use super::{ASSET_OUTSIDE_ROOT, LOCAL_ONLY, MAX_EXPORT_BYTES, MISSING_DATA, TOO_LARGE};
 
 use anyhow::{Context, Result, ensure};
-use ba_blend::scene::ObjectType;
+use ba_data_abi::blend::scene::ObjectType;
 use ba_core::dom::{
     Checkpoint, Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues,
     NativeEngine,
@@ -2690,7 +2690,7 @@ fn pointcloud_spray_proxy_emits_bapcld02_with_velocities() {
 
 #[test]
 fn external_vdb_volume_uses_vo_code_and_preflights_vdb_track() {
-    use ba_blend::{Blend, Block};
+    use ba_data_abi::blend::{Blend, Block};
     let mut engine = NativeEngine::from_bytes(
         &ba_core::dom::ResetSpec {
             factory: true,

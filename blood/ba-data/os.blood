@@ -1,0 +1,282 @@
+namespace ba_data
+
+pub extern service DataOs {
+    fn slot_get(idx: u32) -> u64 = "ba_dos_slot_get";
+    fn slot_cas(idx: u32, expected: u64, desired: u64) -> i32 = "ba_dos_slot_cas";
+    fn next_id() -> u64 = "ba_dos_next_id";
+    fn yield_now() = "ba_dos_yield";
+    fn slice_ptr(data: [u8]) -> u64 = "ba_dos_slice_ptr";
+    fn invoke_rust_cb(cb_fp: u64, cb_ctx: u64, kind: u32, input: [u8]) -> i32 = "ba_dos_invoke_rust_cb";
+    fn cb_out_len() -> u64 = "ba_dos_cb_out_len";
+    fn cb_out_copy(mut dst: [u8]) -> u64 = "ba_dos_cb_out_copy";
+    fn cb_out_pop() = "ba_dos_cb_out_pop";
+    fn write_out(write_fp: u64, write_ctx: u64, data: [u8]) = "ba_dos_write_out";
+    fn call_hair_sampler(fp: u64, ctx: u64, face: u64, u0: f32, u1: f32, u2: f32, u3: f32) -> u64 = "ba_dos_call_hair_sampler";
+}
+
+/// Singleton std.hot slot indices in data_os.c.
+pub const SLOT_BLEND_DOCS: u32 = 0u32
+pub const SLOT_BLEND_DNAS: u32 = 1u32
+pub const SLOT_BLEND_LINKED: u32 = 2u32
+pub const SLOT_BLEND_DEFORM: u32 = 3u32
+pub const SLOT_BLEND_ABC: u32 = 4u32
+pub const SLOT_BLEND_USD: u32 = 5u32
+pub const SLOT_BSG_STORES: u32 = 6u32
+pub const SLOT_BSG_EPOCHS: u32 = 7u32
+pub const SLOT_BSG_LEASES: u32 = 8u32
+pub const SLOT_BSG_READ_LEASES: u32 = 9u32
+pub const SLOT_BSG_REGIONS: u32 = 10u32
+pub const SLOT_FRAMES_VERSIONS: u32 = 11u32
+pub const SLOT_EXT_REGISTRIES: u32 = 12u32
+pub const SLOT_BSG_SHADER_REG: u32 = 13u32
+pub const SLOT_BLEND_NOISE: u32 = 14u32
+
+/// Invoke a synchronous Rust callback and return (rc, response_bytes).
+pub fn dos_call_rust(cb_fp: u64, cb_ctx: u64, kind: u32, input: [u8]) -> (i32, Vec<u8>) needs { DataOs } {
+    let rc = DataOs.invoke_rust_cb(cb_fp, cb_ctx, kind, input)
+    if rc == -32768i32 {
+        return (-1i32, std.bytes.of_str("callback unavailable"))
+    }
+    let n = DataOs.cb_out_len()
+    let out = if n > 0u64 {
+        let buf = Vec.filled<u8>(n, 0u8)
+        let got = DataOs.cb_out_copy(mut buf.slice_mut(0u64, n))
+        buf.truncate(got)
+        buf
+    } else {
+        Vec.new<u8>()
+    }
+    DataOs.cb_out_pop()
+    if rc == -32767i32 {
+        return (-1i32, std.bytes.of_str("callback output allocation failed"))
+    }
+    (rc, out)
+}
+
+/// Write a tagged error payload: tag:u8 + UTF-8 msg bytes, returning rc = 1.
+pub fn dos_err(wfp: u64, wctx: u64, tag: u8, msg: str) -> i32 needs { DataOs } {
+    let raw = std.bytes.of_str(msg)
+    let b = Vec.with_capacity<u8>(1u64 + raw.len())
+    b.push(tag)
+    b.push_bytes(raw)
+    DataOs.write_out(wfp, wctx, b)
+    1i32
+}
+
+/// Write a fatal/protocol error payload, returning rc = -1.
+pub fn dos_proto_err(wfp: u64, wctx: u64, msg: str) -> i32 needs { DataOs } {
+    DataOs.write_out(wfp, wctx, std.bytes.of_str(msg))
+    -1i32
+}
+
+/// Write a success payload, returning rc = 0.
+pub fn dos_ok(wfp: u64, wctx: u64, data: [u8]) -> i32 needs { DataOs } {
+    if data.len() > 0u64 {
+        DataOs.write_out(wfp, wctx, data)
+    }
+    0i32
+}
+
+/// Unbounded handle table for non-linear `Portable + Shareable` values wrapped in `Shared<T>`.
+pub linear struct SharedTable<T: std.Portable + std.Shareable> {
+    pub next_id: u64
+    pub index: Map<u64, u64>
+    pub slots: Vec<Option<std.sync.Shared<T>>>
+    pub free: Vec<u64>
+}
+
+pub fn st_new<T: std.Portable + std.Shareable>() -> SharedTable<T> {
+    SharedTable {
+        next_id: 1u64,
+        index: Map.new<u64, u64>(),
+        slots: Vec.new_linear<Option<std.sync.Shared<T>>>(),
+        free: [],
+    }
+}
+
+pub fn st_drop<T: std.Portable + std.Shareable>(move t: SharedTable<T>) {
+    let SharedTable { next_id: _, index: _, slots, free: _ } = move t
+    slots.drain_with({ move opt => {
+        match move opt {
+            .Some(s) => s.release()
+            .None => {}
+        }
+    } })
+}
+
+pub fn st_insert<T: std.Portable + std.Shareable>(mut t: SharedTable<T>, move val: std.sync.Shared<T>) -> u64 {
+    let id = t.next_id
+    t.next_id = id + 1u64
+    let slot = if t.free.len() > 0u64 {
+        let s = t.free.pop() catch { _ => 0u64 }
+        let old = std.mem.replace(mut t.slots[s], Option.Some(move val))
+        match move old {
+            .Some(prev) => prev.release()
+            .None => {}
+        }
+        s
+    } else {
+        let s = t.slots.len_linear()
+        t.slots.push_linear(Option.Some(move val))
+        s
+    }
+    t.index.insert(id, slot)
+    id
+}
+
+pub fn st_get<T: std.Portable + std.Shareable>(t: SharedTable<T>, id: u64) -> Option<std.sync.Shared<T>> {
+    let .Some(slot) = t.index.lookup(id) else { return .None }
+    let v = t.slots.view_linear()
+    if slot >= v.len() { return .None }
+    match v[slot] {
+        .Some(s) => .Some(s.share())
+        .None => .None
+    }
+}
+
+pub fn st_remove<T: std.Portable + std.Shareable>(mut t: SharedTable<T>, id: u64) -> bool {
+    let .Some(slot) = t.index.remove(id) else { return false }
+    let old = std.mem.replace(mut t.slots[slot], Option<std.sync.Shared<T>>.None)
+    t.free.push(slot)
+    match move old {
+        .Some(prev) => { prev.release(); true }
+        .None => false
+    }
+}
+
+/// Unbounded handle table for mutable `Portable` values wrapped in `Shared<Mutex<T>>`.
+pub linear struct MutexTable<T: std.Portable> {
+    pub next_id: u64
+    pub index: Map<u64, u64>
+    pub slots: Vec<Option<std.sync.Shared<std.sync.Mutex<T>>>>
+    pub free: Vec<u64>
+}
+
+pub fn mt_new<T: std.Portable>() -> MutexTable<T> {
+    MutexTable {
+        next_id: 1u64,
+        index: Map.new<u64, u64>(),
+        slots: Vec.new_linear<Option<std.sync.Shared<std.sync.Mutex<T>>>>(),
+        free: [],
+    }
+}
+
+pub fn mt_drop<T: std.Portable>(move t: MutexTable<T>) {
+    let MutexTable { next_id: _, index: _, slots, free: _ } = move t
+    slots.drain_with({ move opt => {
+        match move opt {
+            .Some(s) => s.release_mutex()
+            .None => {}
+        }
+    } })
+}
+
+pub fn mt_insert<T: std.Portable>(mut t: MutexTable<T>, move val: T) -> u64 {
+    let id = t.next_id
+    t.next_id = id + 1u64
+    let m = std.sync.Shared.new_mutex(move val)
+    let slot = if t.free.len() > 0u64 {
+        let s = t.free.pop() catch { _ => 0u64 }
+        let old = std.mem.replace(mut t.slots[s], Option.Some(move m))
+        match move old {
+            .Some(prev) => prev.release_mutex()
+            .None => {}
+        }
+        s
+    } else {
+        let s = t.slots.len_linear()
+        t.slots.push_linear(Option.Some(move m))
+        s
+    }
+    t.index.insert(id, slot)
+    id
+}
+
+pub fn mt_get<T: std.Portable>(t: MutexTable<T>, id: u64) -> Option<std.sync.Shared<std.sync.Mutex<T>>> {
+    let .Some(slot) = t.index.lookup(id) else { return .None }
+    let v = t.slots.view_linear()
+    if slot >= v.len() { return .None }
+    match v[slot] {
+        .Some(s) => .Some(s.share())
+        .None => .None
+    }
+}
+
+pub fn mt_take<T: std.Portable>(mut t: MutexTable<T>, id: u64) -> Option<std.sync.Shared<std.sync.Mutex<T>>> {
+    let .Some(slot) = t.index.remove(id) else { return .None }
+    let old = std.mem.replace(mut t.slots[slot], Option<std.sync.Shared<std.sync.Mutex<T>>>.None)
+    t.free.push(slot)
+    old
+}
+
+/// Acquire a shared handle to the singleton `Shared<Mutex<SharedTable<T>>>` stored in `slot_idx`.
+pub fn st_root<T: std.Portable + std.Shareable>(slot_idx: u32) -> std.sync.Shared<std.sync.Mutex<SharedTable<T>>> needs { DataOs } {
+    let h = DataOs.slot_get(slot_idx)
+    if h == 0u64 {
+        let fresh = std.sync.Shared.new_mutex(st_new<T>())
+        let cand = match std.hot.try_box_new_shared(move fresh) {
+            .Ok(raw) => raw
+            .Err(f2) => {
+                f2.release_mutex_with({ move tbl => st_drop(move tbl) })
+                assert false
+                0u64
+            }
+        }
+        if DataOs.slot_cas(slot_idx, 0u64, cand) == 1i32 {
+            h = cand
+        } else {
+            match std.hot.try_box_into_inner<std.sync.Shared<std.sync.Mutex<SharedTable<T>>>>(cand) {
+                .Some(loser) => loser.release_mutex_with({ move tbl => st_drop(move tbl) })
+                .None => {}
+            }
+            h = DataOs.slot_get(slot_idx)
+        }
+    }
+    while true {
+        let got = std.hot.try_with_box<std.sync.Shared<std.sync.Mutex<SharedTable<T>>>, std.sync.Shared<std.sync.Mutex<SharedTable<T>>>>(
+            h, { s => s.share() }
+        )
+        match move got {
+            .Some(s) => return s
+            .None => DataOs.yield_now()
+        }
+    }
+    assert false
+    std.sync.Shared.new_mutex(st_new<T>())
+}
+
+/// Acquire a shared handle to the singleton `Shared<Mutex<MutexTable<T>>>` stored in `slot_idx`.
+pub fn mt_root<T: std.Portable>(slot_idx: u32) -> std.sync.Shared<std.sync.Mutex<MutexTable<T>>> needs { DataOs } {
+    let h = DataOs.slot_get(slot_idx)
+    if h == 0u64 {
+        let fresh = std.sync.Shared.new_mutex(mt_new<T>())
+        let cand = match std.hot.try_box_new_shared(move fresh) {
+            .Ok(raw) => raw
+            .Err(f2) => {
+                f2.release_mutex_with({ move tbl => mt_drop(move tbl) })
+                assert false
+                0u64
+            }
+        }
+        if DataOs.slot_cas(slot_idx, 0u64, cand) == 1i32 {
+            h = cand
+        } else {
+            match std.hot.try_box_into_inner<std.sync.Shared<std.sync.Mutex<MutexTable<T>>>>(cand) {
+                .Some(loser) => loser.release_mutex_with({ move tbl => mt_drop(move tbl) })
+                .None => {}
+            }
+            h = DataOs.slot_get(slot_idx)
+        }
+    }
+    while true {
+        let got = std.hot.try_with_box<std.sync.Shared<std.sync.Mutex<MutexTable<T>>>, std.sync.Shared<std.sync.Mutex<MutexTable<T>>>>(
+            h, { s => s.share() }
+        )
+        match move got {
+            .Some(s) => return s
+            .None => DataOs.yield_now()
+        }
+    }
+    assert false
+    std.sync.Shared.new_mutex(mt_new<T>())
+}

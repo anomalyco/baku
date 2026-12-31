@@ -57,7 +57,7 @@ pub(crate) struct EvalMeshCacheKey {
 #[derive(Clone)]
 pub(crate) struct CachedEvalMesh {
     key: EvalMeshCacheKey,
-    mesh: Arc<ba_blend::mesh::Mesh>,
+    mesh: Arc<ba_data_abi::blend::mesh::Mesh>,
 }
 #[cfg(feature = "test-hooks")]
 pub use overlay::overlay_materialize_calls;
@@ -658,7 +658,7 @@ impl EngineCtx<'_> {
         }
     }
 
-    pub(crate) fn cached_polygon_mesh(&self, object: Handle) -> Option<Arc<ba_blend::mesh::Mesh>> {
+    pub(crate) fn cached_polygon_mesh(&self, object: Handle) -> Option<Arc<ba_data_abi::blend::mesh::Mesh>> {
         let key = self.eval_mesh_cache_key(object);
         self.map
             .last_eval_mesh
@@ -672,7 +672,7 @@ impl EngineCtx<'_> {
     pub(crate) fn require_polygon_mesh_cached(
         &mut self,
         object: Handle,
-    ) -> std::result::Result<Arc<ba_blend::mesh::Mesh>, ShimError> {
+    ) -> std::result::Result<Arc<ba_data_abi::blend::mesh::Mesh>, ShimError> {
         let key = self.eval_mesh_cache_key(object);
         if let Some(entry) = self.map.last_eval_mesh.as_ref()
             && entry.key == key
@@ -989,7 +989,7 @@ impl EngineCtx<'_> {
         &self,
         object: Handle,
         frame: f32,
-        actions_cache: &mut Option<(Vec<ba_blend::rig::Action>, ba_anim::fmodifier::Stacks)>,
+        actions_cache: &mut Option<(Vec<ba_data_abi::blend::rig::Action>, ba_anim::fmodifier::Stacks)>,
     ) -> Option<Mat4> {
         let val = self.engine.value(object).ok()?;
         if val.list("constraints").next().is_some() {
@@ -1139,13 +1139,13 @@ impl EngineCtx<'_> {
     pub fn engine_snapshot_without_overlay(
         &mut self,
         frame: Option<u32>,
-    ) -> Result<Arc<ba_scene_graph::Snapshot>> {
+    ) -> Result<Arc<ba_data_abi::scene_graph::Snapshot>> {
         let target = frame
             .map(|target| i32::try_from(target).map_err(|_| invalid("frame outside scene range")))
             .transpose()?;
         let need_switch = target.is_some_and(|target| target != self.engine.frame());
         let checkpoint = need_switch.then(|| self.engine.checkpoint());
-        let result = (|| -> Result<Arc<ba_scene_graph::Snapshot>> {
+        let result = (|| -> Result<Arc<ba_data_abi::scene_graph::Snapshot>> {
             if let Some(target) = target.filter(|_| need_switch) {
                 self.engine.frame_set(target).map_err(shim_err)?;
             }
@@ -1245,7 +1245,7 @@ impl EngineCtx<'_> {
     pub fn snapshot_for_render(
         &mut self,
         frame: Option<u32>,
-    ) -> Result<Arc<ba_scene_graph::Snapshot>> {
+    ) -> Result<Arc<ba_data_abi::scene_graph::Snapshot>> {
         #[cfg(feature = "test-hooks")]
         SNAPSHOT_FOR_RENDER_CALLS.with(|c| c.set(c.get() + 1));
         let render_frame = frame.unwrap_or_else(|| self.engine.frame().max(0) as u32);
@@ -1273,8 +1273,8 @@ impl EngineCtx<'_> {
             })
             .flatten();
         type Rendered = (
-            Arc<ba_scene_graph::Snapshot>,
-            HashMap<String, ba_scene_graph::Id>,
+            Arc<ba_data_abi::scene_graph::Snapshot>,
+            HashMap<String, ba_data_abi::scene_graph::Id>,
             crate::garment::Exposed,
         );
         let result = (|| -> Result<Rendered> {

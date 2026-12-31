@@ -10,7 +10,7 @@ use super::{
     Mesh, cache_geometry,
     particle_geometry::{Rng, binary_search_sum, interp_quat, psys_frand, vec_to_quat},
 };
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend, Value,
     mesh::cache::{self, BphysParticleFrame},
     scene::Object,
@@ -870,7 +870,7 @@ fn distribute_births(
         1
     };
     let jit = if !from_vert && params.distr == PART_DISTR_JIT && jitlevel > 1 {
-        ba_blend::hair::init_mv_jit(jitlevel, params.seed as u32, params.jitfac)
+        ba_data_abi::blend::hair::init_mv_jit(jitlevel, params.seed as u32, params.jitfac)
     } else {
         Vec::new()
     };
@@ -896,7 +896,7 @@ fn distribute_births(
                 let _ = PART_DISTR_RAND;
                 (rng.float(), rng.float())
             };
-            let fuv = ba_blend::hair::mean_value_weights(u, v, f.n == 4);
+            let fuv = ba_data_abi::blend::hair::mean_value_weights(u, v, f.n == 4);
             let foffset = if params.from == PART_FROM_VOLUME {
                 let (loc, nor, _, _) = sample_face(mesh, vnormals, f, &fuv, false);
                 let depth = volume_depth(&mesh.positions, faces, loc - nor * 1e-4, -nor);
@@ -1307,9 +1307,9 @@ fn eval_force(
                 } else {
                     to_pt + eff.nor
                 };
-                let tx = -1.0 + 2.0 * ba_blend::hair::bli_turbulence(eff.size, tc.x, tc.y, tc.z, 2);
-                let ty = -1.0 + 2.0 * ba_blend::hair::bli_turbulence(eff.size, tc.y, tc.z, tc.x, 2);
-                let tz = -1.0 + 2.0 * ba_blend::hair::bli_turbulence(eff.size, tc.z, tc.x, tc.y, 2);
+                let tx = -1.0 + 2.0 * ba_data_abi::blend::hair::bli_turbulence(eff.size, tc.x, tc.y, tc.z, 2);
+                let ty = -1.0 + 2.0 * ba_data_abi::blend::hair::bli_turbulence(eff.size, tc.y, tc.z, tc.x, 2);
+                let tz = -1.0 + 2.0 * ba_data_abi::blend::hair::bli_turbulence(eff.size, tc.z, tc.x, tc.y, 2);
                 Vec3::new(tx, ty, tz) * (eff.strength * falloff)
             }
             PFIELD_DRAG => {
@@ -2307,7 +2307,7 @@ pub(super) fn evaluate_emitter_trajectories(
                 return None;
             }
             pts.push(co);
-            let mut r = ba_blend::hair::shape_radius(shape, rad_root, rad_tip, u);
+            let mut r = ba_data_abi::blend::hair::shape_radius(shape, rad_root, rad_tip, u);
             if close_tip && k == segments {
                 r = 0.0;
             }

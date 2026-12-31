@@ -1,6 +1,6 @@
 //! Saved-frame surface scatter. Recognize the connected geometry chain,
 //! including the two material branches, rather than node names or layout.
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     material::{Node, NodeTree, SocketValue},
     mesh::{CustomNormals, Mesh, MeshDomain},

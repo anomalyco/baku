@@ -573,7 +573,7 @@ fn sample_existing_animator_poses(
     let Ok(obj_val) = engine.value(rig_handle) else {
         return (preserved_locs, preserved_rots);
     };
-    let Some(anim) = ba_blend::rig::anim_data(obj_val) else {
+    let Some(anim) = ba_data_abi::blend::rig::anim_data(obj_val) else {
         return (preserved_locs, preserved_rots);
     };
     if anim.action == 0 {
@@ -582,11 +582,11 @@ fn sample_existing_animator_poses(
     let Some(act_raw) = engine.document().get(anim.action) else {
         return (preserved_locs, preserved_rots);
     };
-    let Some(action) = ba_blend::rig::action(act_raw) else {
+    let Some(action) = ba_data_abi::blend::rig::action(act_raw) else {
         return (preserved_locs, preserved_rots);
     };
 
-    let curves: Vec<&ba_blend::rig::FCurve> = action
+    let curves: Vec<&ba_data_abi::blend::rig::FCurve> = action
         .fcurves
         .iter()
         .chain(action.slot_fcurves(anim.slot_handle))
@@ -596,7 +596,7 @@ fn sample_existing_animator_poses(
     }
 
     // Index curves by `(data_path, array_index)`
-    let mut by_path: HashMap<(&str, i32), &ba_blend::rig::FCurve> = HashMap::new();
+    let mut by_path: HashMap<(&str, i32), &ba_data_abi::blend::rig::FCurve> = HashMap::new();
     let mut bone_names = BTreeSet::<String>::new();
     for c in &curves {
         by_path.insert((c.rna_path.as_str(), c.array_index), *c);
@@ -1215,15 +1215,15 @@ pub fn handle_export_bmot(
         .engine
         .value(resolved.rig_handle)
         .map_err(|e| io_err(e.to_string()))?;
-    let pose_opt = ba_blend::pose::pose(obj_val).ok().flatten();
+    let pose_opt = ba_data_abi::blend::pose::pose(obj_val).ok().flatten();
 
-    let anim_opt = ba_blend::rig::anim_data(obj_val);
+    let anim_opt = ba_data_abi::blend::rig::anim_data(obj_val);
     let action_pair = anim_opt.as_ref().and_then(|ad| {
         if ad.action == 0 {
             return None;
         }
         let raw = ctx.engine.document().get(ad.action)?;
-        let act = ba_blend::rig::action(raw)?;
+        let act = ba_data_abi::blend::rig::action(raw)?;
         Some((raw.id_name().to_owned(), ad.slot_handle, act))
     });
 
@@ -1265,11 +1265,11 @@ pub fn handle_export_bmot(
     let joint_count = skel.bones.len();
 
     // Index F-Curves by `(rna_path, array_index)`
-    let curves_vec: Vec<&ba_blend::rig::FCurve> = match action_pair {
+    let curves_vec: Vec<&ba_data_abi::blend::rig::FCurve> = match action_pair {
         Some((_, slot_h, ref act)) => act.fcurves.iter().chain(act.slot_fcurves(slot_h)).collect(),
         None => Vec::new(),
     };
-    let mut curve_map: HashMap<(&str, i32), &ba_blend::rig::FCurve> = HashMap::new();
+    let mut curve_map: HashMap<(&str, i32), &ba_data_abi::blend::rig::FCurve> = HashMap::new();
     for c in &curves_vec {
         curve_map.insert((c.rna_path.as_str(), c.array_index), *c);
     }

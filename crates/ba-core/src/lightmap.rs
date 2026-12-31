@@ -2,9 +2,9 @@
 //! to the worker's copy; authored per-corner coordinates always win.
 use crate::{SceneStore, blend_bridge, cycles_live::StagedInput, scene};
 use anyhow::{Context, Result, bail, ensure};
-use ba_blend::mesh::Mesh as BlendMesh;
-use ba_scene_graph::shader::{Link, MaterialGraph, Node, Value as ShaderValue};
-use ba_scene_graph::{Scene, wire};
+use ba_data_abi::blend::mesh::Mesh as BlendMesh;
+use ba_data_abi::scene_graph::shader::{Link, MaterialGraph, Node, Value as ShaderValue};
+use ba_data_abi::scene_graph::{Scene, wire};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::{fs, path::Path, process::Command};
@@ -615,12 +615,12 @@ pub fn bake(binary: &Path, blend: &Path, p: &Value) -> Result<Value> {
             candidate += 1;
         }
         let cam_id = candidate.to_le_bytes();
-        let mut cam_entity = ba_scene_graph::Entity::new(cam_id);
+        let mut cam_entity = ba_data_abi::scene_graph::Entity::new(cam_id);
         cam_entity.transform[11] = 10.;
         scene.entities.insert(cam_id, cam_entity);
         scene.cameras.insert(
             cam_id,
-            ba_scene_graph::Camera {
+            ba_data_abi::scene_graph::Camera {
                 entity: cam_id,
                 projection: 1,
                 fit: 0,
@@ -637,7 +637,7 @@ pub fn bake(binary: &Path, blend: &Path, p: &Value) -> Result<Value> {
                 aperture_ratio: 1.,
                 blade_rotation: 0.,
                 blades: 0,
-                options: ba_scene_graph::NULL,
+                options: ba_data_abi::scene_graph::NULL,
             },
         );
     }

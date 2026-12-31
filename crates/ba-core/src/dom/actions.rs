@@ -4,7 +4,7 @@ use super::{Handle, Kind, NativeEngine, Result, ShimError, edit::Key};
 /// An action with the handle of the slot an owner plays in it.
 pub type BoundAction = (Handle, i32);
 
-fn slot_field(adt: ba_blend::Value<'_>) -> &'static str {
+fn slot_field(adt: ba_data_abi::blend::Value<'_>) -> &'static str {
     if adt.field("slot_handle").is_some() {
         "slot_handle"
     } else {

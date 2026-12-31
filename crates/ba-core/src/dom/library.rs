@@ -1,12 +1,12 @@
 //! Native .blend library access: listing, append/link/override loading and
 //! reopen-loss reporting. This replaces the shim's ba_library_json on the
-//! native DOM and writes through ba_blend::linker::merge.
+//! native DOM and writes through ba_data_abi::blend::linker::merge.
 
 #[cfg(test)]
 use super::Edit;
 use super::{Key, NativeEngine, Result, ShimError};
-use ba_blend::Blend;
-use ba_blend::linker::{self, Mode};
+use ba_data_abi::blend::Blend;
+use ba_data_abi::blend::linker::{self, Mode};
 use serde_json::{Map, Value as Json, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -610,7 +610,7 @@ fn idprop_rna_path(name: &str) -> String {
 }
 
 /// Compare two `IDProperty` DNA records for value equality (scalars, strings, arrays, groups).
-fn idprop_equals(a: ba_blend::Value<'_>, b: ba_blend::Value<'_>) -> bool {
+fn idprop_equals(a: ba_data_abi::blend::Value<'_>, b: ba_data_abi::blend::Value<'_>) -> bool {
     let ta = a.int("type");
     if ta != b.int("type") {
         return false;
@@ -651,7 +651,7 @@ fn idprop_equals(a: ba_blend::Value<'_>, b: ba_blend::Value<'_>) -> bool {
 }
 
 /// Check if an ID has an F-Curve or driver targeting `rna_path`.
-fn id_has_animation_for_path(id: ba_blend::Value<'_>, rna_path: &str) -> bool {
+fn id_has_animation_for_path(id: ba_data_abi::blend::Value<'_>, rna_path: &str) -> bool {
     let Some(adt) = id.follow("adt") else {
         return false;
     };
@@ -685,9 +685,9 @@ fn id_has_animation_for_path(id: ba_blend::Value<'_>, rna_path: &str) -> bool {
 /// Collect custom properties on `local_group` that will revert on reopen (absent from
 /// `ref_group`, or differing without `IDP_FLAG_OVERRIDABLE_LIBRARY` and un-animated).
 fn collect_reset_custom_props(
-    owner_id: ba_blend::Value<'_>,
-    local_group: Option<ba_blend::Value<'_>>,
-    ref_group: Option<ba_blend::Value<'_>>,
+    owner_id: ba_data_abi::blend::Value<'_>,
+    local_group: Option<ba_data_abi::blend::Value<'_>>,
+    ref_group: Option<ba_data_abi::blend::Value<'_>>,
     prefix: &str,
     out: &mut Vec<String>,
 ) {
@@ -723,8 +723,8 @@ fn collect_reset_custom_props(
 ///    item currently stored in the collection (e.g. `materials`).
 fn collect_stale_operations(
     code: &str,
-    id: ba_blend::Value<'_>,
-    over: ba_blend::Value<'_>,
+    id: ba_data_abi::blend::Value<'_>,
+    over: ba_data_abi::blend::Value<'_>,
     out: &mut Vec<String>,
 ) {
     let mut material_op: HashMap<usize, usize> = HashMap::new();
@@ -789,9 +789,9 @@ fn collect_stale_operations(
 
 fn resolve_collection_item_id(
     code: &str,
-    id: ba_blend::Value<'_>,
+    id: ba_data_abi::blend::Value<'_>,
     rna_path: &str,
-    op: ba_blend::Value<'_>,
+    op: ba_data_abi::blend::Value<'_>,
 ) -> Option<u64> {
     if rna_path == "materials" && matches!(code, "ME" | "CU" | "MB") {
         let totcol = id.int("totcol").max(0) as usize;
@@ -827,9 +827,9 @@ fn resolve_collection_item_id(
 
 /// Resolve a linked reference ID block from its library file on disk (when present).
 fn resolve_reference_in_libraries<'a, 'b>(
-    resolved: &'a Option<(ba_blend::linked::LinkedGraph, Vec<ba_blend::Blend<'b>>)>,
+    resolved: &'a Option<(ba_data_abi::blend::linked::LinkedGraph, Vec<ba_data_abi::blend::Blend<'b>>)>,
     ref_old: u64,
-) -> Option<ba_blend::Value<'a>> {
+) -> Option<ba_data_abi::blend::Value<'a>> {
     let (graph, files) = resolved.as_ref()?;
     let loc = graph.id(0, ref_old)?.original.as_ref()?;
     files.get(loc.file)?.get(loc.old)
@@ -939,7 +939,7 @@ fn reopen_losses(engine: &NativeEngine, payload: &Map<String, Json>) -> Result<S
     let resolved_libs = file
         .libraries()
         .next()
-        .and_then(|_| ba_blend::library::resolve_file_libraries(file, base_dir));
+        .and_then(|_| ba_data_abi::blend::library::resolve_file_libraries(file, base_dir));
 
     let mut prop_losses: Vec<(String, String, String)> = Vec::new();
     let mut stale_losses: Vec<(String, String, String)> = Vec::new();
@@ -1139,7 +1139,7 @@ impl NativeEngine {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
-            let resolved_libs = ba_blend::library::resolve_file_libraries(file, base_dir);
+            let resolved_libs = ba_data_abi::blend::library::resolve_file_libraries(file, base_dir);
 
             for code in LINKABLE.iter().map(|&(code, _)| code) {
                 for value in file.ids(code) {
@@ -1344,7 +1344,7 @@ impl NativeEngine {
             stored_path,
             roots,
             mode,
-            |nested| std::fs::read(nested).map_err(ba_blend::Error::Io),
+            |nested| std::fs::read(nested).map_err(ba_data_abi::blend::Error::Io),
         )?;
         self.transaction(|engine| {
             engine.replace_bytes(merged.bytes)?;
@@ -1454,8 +1454,8 @@ mod tests {
     }
     use super::*;
     use crate::dom::Kind;
-    use ba_blend::Compression;
-    use ba_blend::writer;
+    use ba_data_abi::blend::Compression;
+    use ba_data_abi::blend::writer;
 
     fn source_scene(dir: &tempfile::TempDir) -> Result<String> {
         let path = dir.path().join("library.blend");
@@ -1480,12 +1480,12 @@ mod tests {
         let dna = base.dna();
         let endian = header.endian;
         let put_u32 = |value: u32| match endian {
-            ba_blend::Endian::Little => value.to_le_bytes(),
-            ba_blend::Endian::Big => value.to_be_bytes(),
+            ba_data_abi::blend::Endian::Little => value.to_le_bytes(),
+            ba_data_abi::blend::Endian::Big => value.to_be_bytes(),
         };
         let put_u64 = |value: u64| match endian {
-            ba_blend::Endian::Little => value.to_le_bytes(),
-            ba_blend::Endian::Big => value.to_be_bytes(),
+            ba_data_abi::blend::Endian::Little => value.to_le_bytes(),
+            ba_data_abi::blend::Endian::Big => value.to_be_bytes(),
         };
         let id_sdna = dna
             .find("ID")
@@ -1534,7 +1534,7 @@ mod tests {
             let mut code = [0u8; 4];
             code[..spec.code.len()].copy_from_slice(spec.code.as_bytes());
             let old = 0x1000 + (index as u64 + 1) * 0x100;
-            let block = ba_blend::Block {
+            let block = ba_data_abi::blend::Block {
                 code,
                 old,
                 sdna,

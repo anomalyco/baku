@@ -27,7 +27,7 @@ fn parity_track6b() {
 mod cases {
     use super::super::*;
     use crate::blend_bridge::{camera_light, image as images};
-    use ba_scene_graph::{Entity, IDENTITY, Mesh, Motion};
+    use ba_data_abi::scene_graph::{Entity, IDENTITY, Mesh, Motion};
     use glam::{Mat4, Vec2, Vec3};
     use std::borrow::Cow;
 
@@ -214,7 +214,7 @@ mod cases {
         } else {
             "restrictflag"
         };
-        let bytes = ba_blend::writer::Scene::default().encode(ba_blend::Compression::Raw)?;
+        let bytes = ba_data_abi::blend::writer::Scene::default().encode(ba_data_abi::blend::Compression::Raw)?;
         let mut light = Blend::parse(&bytes)?.lights().next().unwrap();
         let mut rng = Rng(0x6b28_1234);
         for i in 0..N {
@@ -262,7 +262,7 @@ mod cases {
             let mut invalid = params;
             invalid[i % 13] = f32::NAN;
             assert!(sky::asset(&mut scene, 2, false, invalid).is_none());
-            light.ty = ba_blend::scene::LightType::Area;
+            light.ty = ba_data_abi::blend::scene::LightType::Area;
             light.area_shape_id = 1;
             light.normalized = false;
             light.area_size_x = 0.1 + rng.unit();
@@ -392,7 +392,7 @@ mod cases {
             assert_eq!(
                 scene.color.look,
                 if look == "None" {
-                    ba_scene_graph::NULL
+                    ba_data_abi::scene_graph::NULL
                 } else {
                     scene.resources.string(look)?
                 }

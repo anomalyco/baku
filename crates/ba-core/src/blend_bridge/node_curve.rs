@@ -5,7 +5,7 @@
 //! Every node, link, socket default and storage enum on the path is checked.
 //! Anything outside this subset returns None so the caller can fail closed.
 
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     material::{Link, Node, NodeTree, Socket, SocketValue},
     mesh::Mesh,

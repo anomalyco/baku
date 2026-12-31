@@ -23,7 +23,7 @@ fn native_authoring_properties() {
 
 #[cfg(feature = "standalone-mbt")]
 mod native {
-    use ba_blend::{
+    use ba_data_abi::blend::{
         Blend, Compression,
         linker::{self, Mode},
         writer,
@@ -103,7 +103,7 @@ mod native {
                 payload.extend_from_slice(slab.bytes());
                 payload_len += slab.entry.byte_len;
             }
-            let parsed = ba_scene_graph::Snapshot::read_payloads(
+            let parsed = ba_data_abi::scene_graph::Snapshot::read_payloads(
                 &descriptor,
                 payload.as_slice(),
                 payload_len,

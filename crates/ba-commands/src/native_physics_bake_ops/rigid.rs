@@ -286,7 +286,7 @@ fn same_pose(a: ba_rigid_gpu::Pose, b: ba_rigid_gpu::Pose) -> bool {
 
 /// Triangles of the mesh's faces, concave polygons included; a triangle that repeats a
 /// vertex is refused.
-fn mesh_triangles(mesh: &ba_blend::mesh::Mesh, name: &str) -> Result<Vec<[u32; 3]>> {
+fn mesh_triangles(mesh: &ba_data_abi::blend::mesh::Mesh, name: &str) -> Result<Vec<[u32; 3]>> {
     let malformed = |what: &str| {
         CommandError::new(
             ErrorCode::BlenderError,
@@ -311,7 +311,7 @@ fn mesh_triangles(mesh: &ba_blend::mesh::Mesh, name: &str) -> Result<Vec<[u32; 3
                 .copied()
                 .unwrap_or([f32::NAN; 3])
         };
-        ba_blend::triangulate::triangles(corners.len(), point, &mut local)
+        ba_data_abi::blend::triangulate::triangles(corners.len(), point, &mut local)
             .map_err(|error| malformed(&format!("cannot triangulate mesh: {error}")))?;
         for triangle in &local {
             let [a, b, c] = triangle.map(|corner| u32::try_from(corners[corner]));
@@ -968,7 +968,7 @@ mod tests {
     #[test]
     fn concave_faces_are_cut_into_triangles_that_cover_them() {
         // An L-shaped hexagon whose first corner is the inner one: a fan from it would fold.
-        let mesh = ba_blend::mesh::Mesh {
+        let mesh = ba_data_abi::blend::mesh::Mesh {
             positions: vec![
                 [1., 1., 0.],
                 [1., 2., 0.],
@@ -991,7 +991,7 @@ mod tests {
             area += 0.5 * normal.z;
         }
         assert!((area - 3.0).abs() < 1e-6, "{area}");
-        let empty = ba_blend::mesh::Mesh::default();
+        let empty = ba_data_abi::blend::mesh::Mesh::default();
         assert_eq!(
             mesh_triangles(&empty, "Empty").unwrap_err().code,
             ErrorCode::InvalidState
@@ -1121,7 +1121,7 @@ mod tests {
             .unwrap()
             .follow("action")
             .unwrap();
-        let decoded = ba_blend::rig::action(action).unwrap();
+        let decoded = ba_data_abi::blend::rig::action(action).unwrap();
         let axis: Vec<_> = decoded
             .all_fcurves()
             .filter(|c| c.path() == "rotation_axis_angle")

@@ -25,7 +25,7 @@ pub(super) fn run<T>(
                         cancel();
                         return Err(super::cancelled_render());
                     }
-                    ba_frames::compress_staged(
+                    ba_data_abi::frames::compress_staged(
                         &frame_png_path(stage, frame),
                         size,
                         ba_core::engine_abi::platform::replace_file,

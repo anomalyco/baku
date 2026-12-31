@@ -68,7 +68,7 @@ pub(super) fn receipt(
     Ok(
         json!({"dataWindow":bounds(data),"displayWindow":bounds(display),
         "canvas":canvas,"border":border.unwrap_or([0.,0.,1.,1.]),"render_window":rect,
-        "sha256":ba_frames::file_hash(path)?}),
+        "sha256":ba_data_abi::frames::file_hash(path)?}),
     )
 }
 

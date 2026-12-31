@@ -1,0 +1,28 @@
+Package {
+    name: "ba_data"
+    version: "0.7.5"
+    caps: [.Fs, .Env, .Clock, .Random, .Stdio]
+    test_caps: [.Fs, .Env, .Clock, .Random, .Stdio, .Process]
+    deps: [
+        Dep { name: "ba_blend", caps: [.Fs, .Env] }
+        Dep { name: "ba_scene_graph", allow_ffi: true, caps: [.Fs, .Env] }
+        Dep { name: "ba_frames", allow_ffi: true, caps: [.Fs, .Env, .Clock, .Random] }
+        Dep { name: "ba_ext", allow_ffi: true, caps: [.Fs, .Env] }
+    ]
+    ffi: Ffi {
+        symbols: ["ba_data_*", "ba_dos_*", "ba_bsg_*", "ba_frm_*", "ba_exos_*", "@indirect"]
+        common: Link {
+            c_sources: ["data_os.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+        }
+        linux: Link {
+            c_flags: ["-fPIC"]
+        }
+        macos: Link {
+            c_flags: ["-fPIC"]
+        }
+        windows: Link {
+            libs: ["kernel32", "bcrypt"]
+        }
+    }
+}

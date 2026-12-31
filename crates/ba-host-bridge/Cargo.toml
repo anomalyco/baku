@@ -18,12 +18,11 @@ test-hooks = []
 
 [dependencies]
 ba-anim = { path = "../ba-anim" }
-ba-blend = { path = "../ba-blend" }
+ba-data-abi = { path = "../ba-data-abi", features = ["frames"] }
 ba-cloth-gpu = { path = "../ba-cloth-gpu" }
 ba-commands = { path = "../ba-commands" }
 ba-core = { path = "../ba-core", default-features = false }
 ba-edit = { path = "../ba-edit" }
-ba-ext = { path = "../ba-ext" }
 ba-ffi = { path = "../ba-ffi" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 ba-imaging = { path = "../ba-imaging" }

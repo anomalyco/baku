@@ -241,7 +241,7 @@ fn approx_rgba(actual: [f32; 4], expected: [f32; 3]) {
     }
 }
 
-fn snapshot_string(snapshot: &ba_scene_graph::Snapshot, hash: ba_scene_graph::H) -> Option<String> {
+fn snapshot_string(snapshot: &ba_data_abi::scene_graph::Snapshot, hash: ba_data_abi::scene_graph::H) -> Option<String> {
     let bytes = snapshot.bytes(hash)?;
     if bytes.len() < 8 {
         return None;
@@ -1139,7 +1139,7 @@ fn self_link_cycles_missing_master_and_missing_names_fail_cleanly() {
         .unwrap();
     b_engine.save(&b_path).unwrap();
     let b_bytes = std::fs::read(&b_path).unwrap();
-    let b_doc = ba_blend::Blend::parse(&b_bytes).unwrap();
+    let b_doc = ba_data_abi::blend::Blend::parse(&b_bytes).unwrap();
     assert_eq!(b_doc.libraries().count(), 1);
 
     // 2. A links B's BObj with an override, closing the A -> B -> A cycle on disk.
@@ -1156,7 +1156,7 @@ fn self_link_cycles_missing_master_and_missing_names_fail_cleanly() {
     assert!(report["loaded_count"].as_u64().unwrap() >= 1);
     a_engine.save(&a_path).unwrap();
     let a_bytes = std::fs::read(&a_path).unwrap();
-    let a_doc = ba_blend::Blend::parse(&a_bytes).unwrap();
+    let a_doc = ba_data_abi::blend::Blend::parse(&a_bytes).unwrap();
     assert!(
         a_doc.libraries().count() >= 1,
         "A now links B (and transitive A)"

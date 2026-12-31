@@ -8,7 +8,7 @@ mod stats;
 pub use material::{MaterialNote, MaterialNotes, SamplerNote, TextureNote, TextureTransform};
 
 use anyhow::{Context, Result, ensure};
-use ba_scene_graph::{Entity, Id, Mesh, NULL, Scene};
+use ba_data_abi::scene_graph::{Entity, Id, Mesh, NULL, Scene};
 use glam::{DMat3, DVec3, Vec3};
 use serde_json::{Value, json};
 use std::{
@@ -94,12 +94,12 @@ struct Document {
     materials: Vec<Value>,
     bindings: BTreeMap<(Id, bool), usize>,
     images: Vec<Value>,
-    image_ids: BTreeMap<ba_scene_graph::H, usize>,
+    image_ids: BTreeMap<ba_data_abi::scene_graph::H, usize>,
     textures: Vec<Value>,
     texture_ids: BTreeMap<(usize, Option<usize>), usize>,
     samplers: Vec<Value>,
     sampler_ids: BTreeMap<SamplerNote, usize>,
-    assets: Option<BTreeMap<ba_scene_graph::H, Id>>,
+    assets: Option<BTreeMap<ba_data_abi::scene_graph::H, Id>>,
     notes: MaterialNotes,
     entities: EntityNotes,
     options: ExportOptions,
@@ -840,7 +840,7 @@ fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_scene_graph::{
+    use ba_data_abi::scene_graph::{
         MaterialGraph,
         shader::{Link, Node, Value as Param},
     };
@@ -963,7 +963,7 @@ mod tests {
         let mut data = std::io::Cursor::new(Vec::new());
         image::RgbaImage::new(1, 1).write_to(&mut data, image::ImageFormat::Png)?;
         let png = data.into_inner();
-        let hash = ba_scene_graph::wire::slab_hash(13, 1, 1, png.len() as u64, &png);
+        let hash = ba_data_abi::scene_graph::wire::slab_hash(13, 1, 1, png.len() as u64, &png);
         scene.assets.0.insert([73; 16], png.clone());
         let mut mat = MaterialGraph::principled([0.5; 3]);
         mat.nodes.insert(

@@ -439,7 +439,7 @@ mod tests {
     use super::super::{registry, testing};
     use super::sim::check;
     use super::*;
-    use ba_blend::mesh::cache::parse_bphys;
+    use ba_data_abi::blend::mesh::cache::parse_bphys;
 
     const SHEET: &str = "Sheet";
 
@@ -602,7 +602,7 @@ mod tests {
         assert_eq!(written.len(), 30);
         for (name, bytes) in &written {
             assert_eq!(bytes.len(), 20 + 121 * 36, "{name}");
-            assert!(parse_bphys(bytes, ba_blend::mesh::cache::PointCacheKind::Cloth).is_some());
+            assert!(parse_bphys(bytes, ba_data_abi::blend::mesh::cache::PointCacheKind::Cloth).is_some());
         }
 
         // The engine plays the cache back, also past its end and after a save and reopen.

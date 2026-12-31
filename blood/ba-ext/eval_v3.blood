@@ -1,0 +1,1624 @@
+namespace ba_ext
+
+// BEV2 version 3 evaluator output, BCI1 evaluator inputs and the BLB1 / BLA1
+// library payloads, in the packed little-endian formats of the v2 extension ABI.
+// Pure Blood port of crates/ba-ext/src/eval_v3.rs.
+
+/// BCI1 flags: 12 little-endian f32 follow the resident hashes (object to world, row-major 3x4).
+pub const BA_INPUTS_PLACED: u32 = 1u32
+/// LNK1 joint kind (B4): cone/twist limit joint.
+pub const JOINT_CONE: u32 = 3u32
+
+pub const MAGIC_INPUTS_V1: u32 = 0x31494342u32
+pub const MAGIC_LIBRARY_V1: u32 = 0x31424c42u32
+pub const MAGIC_APPLY_V1: u32 = 0x31414c42u32
+
+priv const EV3_EXTRA_SIM: u32 = 0x314d4953u32
+priv const EV3_EXTRA_LNK: u32 = 0x314b4e4cu32
+priv const EV3_EXTRA_BND: u32 = 0x31444e42u32
+priv const EV3_EXTRA_COL: u32 = 0x314c4f43u32
+priv const EV3_EXTRA_SLD: u32 = 0x31444c53u32
+
+priv const EV3_MESH_TOPOLOGY: u32 = 1u32
+priv const EV3_MESH_QUADS: u32 = 2u32
+priv const EV3_MESH_POINT_NORMALS: u32 = 4u32
+priv const EV3_MESH_CORNER_NORMALS: u32 = 8u32
+priv const EV3_MESH_FACE_MASK: u32 = 16u32
+priv const EV3_MESH_FLAT: u32 = 32u32
+priv const EV3_MESH_HIDDEN: u32 = 64u32
+priv const EV3_MESH_COLLIDER: u32 = 128u32
+
+priv const EV3_CURVES_TOPOLOGY: u32 = 1u32
+priv const EV3_CURVES_RADIUS: u32 = 2u32
+priv const EV3_CURVES_SURFACE_UV: u32 = 4u32
+priv const EV3_CURVES_HIDDEN: u32 = 8u32
+
+@derive(Copy, std.Eq)
+pub enum EvalDomain {
+    Point
+    Corner
+    Face
+    Strand
+}
+
+pub struct EvalAttribute {
+    pub name: str
+    pub domain: EvalDomain
+    pub components: u8
+    pub values: Vec<f32>
+}
+
+/// Everything about a mesh that keeps its value while the surface moves.
+/// Dropped faces are already removed.
+pub struct EvalMeshTopology {
+    pub face_sizes: Vec<u8>
+    pub corner_verts: Vec<u32>
+    pub face_slots: Vec<u32>
+    pub uv_layers: Vec<(str, Vec<[f32; 2]>)>
+    /// Corner and face indices kept by the mask, when it dropped any.
+    pub kept: Option<(Vec<u32>, Vec<u32>)>
+}
+
+pub enum EvalNormals {
+    Point(Vec<[f32; 3]>)
+    Corner(Vec<[f32; 3]>)
+}
+
+@derive(Copy, std.Eq)
+pub enum SimKind {
+    Cloth
+    Strands
+}
+
+pub struct EvalSim {
+    pub kind: SimKind
+    pub self_collide: bool
+    pub substeps: u32
+    pub stiffness: f32
+    pub damping: f32
+    pub gravity: f32
+    pub thickness: f32
+    pub friction: f32
+    pub mass: f32
+    pub pins: str
+    /// Strands to simulate; 0 leaves it to the host.
+    pub guides: u32
+}
+
+pub struct EvalLinkJoint {
+    pub kind: u32
+    pub a_kind: u32
+    pub a_index: u32
+    pub b_kind: u32
+    pub b_index: u32
+    pub a_at: [f32; 3]
+    pub b_at: [f32; 3]
+    pub a_axis: [f32; 3]
+    pub b_axis: [f32; 3]
+    pub limit: [f32; 2]
+    pub compliance: f32
+    pub damping: f32
+    pub a_part: str
+    pub b_part: str
+}
+
+pub enum EvalLinkKind {
+    Rod {
+        closed: bool
+        collide: u32
+        radius: f32
+        half_width: f32
+        bridge: f32
+        kg_m: f32
+        stretch_n: f32
+        bend: f32
+        bend_flat: f32
+        twist: f32
+        friction: [f32; 2]
+        damping: f32
+        layer: i32
+    }
+    Body {
+        mass: f32
+        com: [f32; 3]
+        inertia: [f32; 6]
+        collide: u32
+        layer: i32
+        friction: [f32; 2]
+        damping: [f32; 2]
+        radius: f32
+        kinematic: bool
+    }
+}
+
+pub struct EvalLink {
+    pub substeps: u32
+    pub kind: EvalLinkKind
+    pub joints: Vec<EvalLinkJoint>
+}
+
+pub struct EvalBind {
+    pub strand: u32
+    pub target: str
+    pub attr: str
+}
+
+pub struct EvalCollider {
+    pub group: u32
+    pub layer: i32
+    pub friction: f32
+    pub thickness: f32
+    pub depth: f32
+    pub face_groups: Vec<u32>
+}
+
+pub struct EvalSolid {
+    pub resolution: u32
+    pub substeps: u32
+    pub young: f32
+    pub poisson: f32
+    pub density: f32
+    pub damping: f32
+    pub friction: f32
+    pub gravity: f32
+    pub core_depth: f32
+    pub pins: str
+}
+
+priv struct Ev3Extras {
+    pub sim: Option<EvalSim>
+    pub link: Option<EvalLink>
+    pub bind: Option<EvalBind>
+    pub collider_info: Option<EvalCollider>
+    pub solid: Option<EvalSolid>
+}
+
+pub struct EvalMesh {
+    pub name: str
+    pub topology_hash: u64
+    pub flat: bool
+    pub hidden: bool
+    pub collider: bool
+    pub color_rgba: [u8; 4]
+    pub roughness: f32
+    pub metallic: f32
+    pub subdiv_viewport: u32
+    pub subdiv_render: u32
+    pub materials: Vec<str>
+    pub positions: Vec<[f32; 3]>
+    pub normals: Option<EvalNormals>
+    pub topology: Option<EvalMeshTopology>
+    pub attributes: Vec<EvalAttribute>
+    pub sim: Option<EvalSim>
+    pub link: Option<EvalLink>
+    pub bind: Option<EvalBind>
+    pub collider_info: Option<EvalCollider>
+    pub solid: Option<EvalSolid>
+}
+
+pub struct EvalCurvesTopology {
+    pub offsets: Vec<u32>
+    pub surface_uv: Option<Vec<[f32; 2]>>
+}
+
+pub struct EvalCurves {
+    pub name: str
+    pub topology_hash: u64
+    pub hidden: bool
+    pub color_rgba: [u8; 4]
+    pub roughness: f32
+    pub material: str
+    pub positions: Vec<[f32; 3]>
+    pub radii: Option<Vec<f32>>
+    pub topology: Option<EvalCurvesTopology>
+    pub attributes: Vec<EvalAttribute>
+    pub sim: Option<EvalSim>
+    pub link: Option<EvalLink>
+}
+
+pub struct EvalOutput {
+    pub flags: u16
+    pub eval_ns: u64
+    pub meshes: Vec<EvalMesh>
+    pub curves: Vec<EvalCurves>
+    pub bones: Vec<EvalBoneV2>
+    pub metrics: Vec<(str, f32)>
+    pub export_blob: Vec<u8>
+}
+
+// =============================================================================
+// Bounds-checked little-endian reader matching eval_v3::Reader
+// =============================================================================
+
+priv struct Ev3Reader {
+    pub buf: Vec<u8>
+    pub pos: u64
+    pub format: str
+}
+
+priv fn ev3_err(r: Ev3Reader, detail: str) -> NativeExtError {
+    NativeExtError.InvalidBinary { format: r.format.clone(), detail: detail.clone() }
+}
+
+priv fn Ev3Reader.new(data: [u8], format: str) -> Ev3Reader {
+    Ev3Reader { buf: data.to_vec(), pos: 0u64, format: format.clone() }
+}
+
+priv fn Ev3Reader.err(r: Ev3Reader, detail: str) -> NativeExtError {
+    ev3_err(r, detail)
+}
+
+priv fn Ev3Reader.done(r: Ev3Reader) -> bool {
+    r.pos == r.buf.len()
+}
+
+priv fn Ev3Reader.remaining(r: Ev3Reader) -> u64 {
+    if r.pos >= r.buf.len() { 0u64 } else { r.buf.len() - r.pos }
+}
+
+priv fn ev3_cap(count: u64, rem: u64, min_wire: u64) -> u64 {
+    if min_wire == 0u64 { return count }
+    std.num.min(count, rem / min_wire)
+}
+
+priv fn Ev3Reader.finish(r: Ev3Reader) -> Result<(), NativeExtError> {
+    if r.pos == r.buf.len() {
+        return .Ok(())
+    }
+    let trailing = r.buf.len() - r.pos
+    .Err(ev3_err(r, "trailing $trailing bytes"))
+}
+
+priv fn Ev3Reader.skip(mut r: Ev3Reader, n: u64) -> Result<u64, NativeExtError> {
+    let remain = if r.pos > r.buf.len() { 0u64 } else { r.buf.len() - r.pos }
+    if n > std.u64.MAX - r.pos {
+        return .Err(ev3_err(r, "unexpected end at offset ${r.pos} (needed $n bytes, $remain remain)"))
+    }
+    let end = r.pos + n
+    if end > r.buf.len() {
+        return .Err(ev3_err(r, "unexpected end at offset ${r.pos} (needed $n bytes, $remain remain)"))
+    }
+    let start = r.pos
+    r.pos = end
+    .Ok(start)
+}
+
+priv fn Ev3Reader.raw_vec(mut r: Ev3Reader, n: u64) -> Result<Vec<u8>, NativeExtError> {
+    let start = r.skip(n)?
+    let out: Vec<u8> = r.buf[start..start + n].to_vec()
+    .Ok(out)
+}
+
+priv fn Ev3Reader.u16(mut r: Ev3Reader) -> Result<u16, NativeExtError> {
+    let start = r.skip(2u64)?
+    .Ok(std.bytes.load_u16_le(r.buf, start))
+}
+
+priv fn Ev3Reader.u32(mut r: Ev3Reader) -> Result<u32, NativeExtError> {
+    let start = r.skip(4u64)?
+    .Ok(std.bytes.load_u32_le(r.buf, start))
+}
+
+priv fn Ev3Reader.u64(mut r: Ev3Reader) -> Result<u64, NativeExtError> {
+    let start = r.skip(8u64)?
+    .Ok(std.bytes.load_u64_le(r.buf, start))
+}
+
+priv fn Ev3Reader.count(mut r: Ev3Reader) -> Result<u64, NativeExtError> {
+    let n = r.u32()?
+    .Ok(n.to_u64())
+}
+
+priv fn Ev3Reader.f32(mut r: Ev3Reader) -> Result<f32, NativeExtError> {
+    let start = r.skip(4u64)?
+    let v = std.f32.from_bits(std.bytes.load_u32_le(r.buf, start))
+    if !std.f32.is_finite(v) {
+        return .Err(ev3_err(r, "non-finite float"))
+    }
+    .Ok(v)
+}
+
+priv fn Ev3Reader.align(mut r: Ev3Reader) -> Result<(), NativeExtError> {
+    let pad = (4u64 - (r.pos % 4u64)) % 4u64
+    r.skip(pad)?
+    .Ok(())
+}
+
+priv fn Ev3Reader.take(mut r: Ev3Reader, n: u64) -> Result<Vec<u8>, NativeExtError> {
+    let start = r.skip(n)?
+    let out: Vec<u8> = r.buf[start..start + n].to_vec()
+    .Ok(out)
+}
+
+priv fn ev3_utf8_error_len(bytes: [u8], at: u64) -> Option<u64> {
+    if at >= bytes.len() {
+        return .None
+    }
+    let b0 = bytes[at]
+    let rem = bytes.len() - at
+    if b0 < 0xc2u8 {
+        return .Some(1u64)
+    }
+    if b0 <= 0xdfu8 {
+        if rem < 2u64 {
+            return .None
+        }
+        return .Some(1u64)
+    }
+    if b0 <= 0xefu8 {
+        if rem < 2u64 {
+            return .None
+        }
+        let b1 = bytes[at + 1u64]
+        let ok1: bool = false
+        if b0 == 0xe0u8 {
+            ok1 = b1 >= 0xa0u8 && b1 <= 0xbfu8
+        } else if b0 == 0xedu8 {
+            ok1 = b1 >= 0x80u8 && b1 <= 0x9fu8
+        } else {
+            ok1 = b1 >= 0x80u8 && b1 <= 0xbfu8
+        }
+        if !ok1 {
+            return .Some(1u64)
+        }
+        if rem < 3u64 {
+            return .None
+        }
+        return .Some(2u64)
+    }
+    if b0 <= 0xf4u8 {
+        if rem < 2u64 {
+            return .None
+        }
+        let b1 = bytes[at + 1u64]
+        let ok1: bool = false
+        if b0 == 0xf0u8 {
+            ok1 = b1 >= 0x90u8 && b1 <= 0xbfu8
+        } else if b0 == 0xf4u8 {
+            ok1 = b1 >= 0x80u8 && b1 <= 0x8fu8
+        } else {
+            ok1 = b1 >= 0x80u8 && b1 <= 0xbfu8
+        }
+        if !ok1 {
+            return .Some(1u64)
+        }
+        if rem < 3u64 {
+            return .None
+        }
+        let b2 = bytes[at + 2u64]
+        if b2 < 0x80u8 || b2 > 0xbfu8 {
+            return .Some(2u64)
+        }
+        if rem < 4u64 {
+            return .None
+        }
+        return .Some(3u64)
+    }
+    .Some(1u64)
+}
+
+priv fn Ev3Reader.str(mut r: Ev3Reader) -> Result<str, NativeExtError> {
+    let n = r.count()?
+    let start = r.skip(n)?
+    let raw = r.buf[start..start + n]
+    let parsed = try { std.text.from_utf8_slice(raw)? } catch {
+        std.Malformed { at } => {
+            let abs_at = start + at
+            let elen = ev3_utf8_error_len(r.buf.view_of(), abs_at)
+            if elen is .Some(k) {
+                return .Err(ev3_err(r, "invalid UTF-8: invalid utf-8 sequence of $k bytes from index $abs_at"))
+            }
+            return .Err(ev3_err(r, "invalid UTF-8: incomplete utf-8 byte sequence from index $abs_at"))
+        }
+    }
+    r.align()?
+    .Ok(parsed)
+}
+
+priv fn ev3_array(mut r: Ev3Reader, count: u64, stride: u64) -> Result<u64, NativeExtError> {
+    if count > std.u64.MAX / stride {
+        return .Err(ev3_err(r, "array length overflow"))
+    }
+    r.skip(count * stride)
+}
+
+priv fn Ev3Reader.u32s(mut r: Ev3Reader, count: u64) -> Result<Vec<u32>, NativeExtError> {
+    let rem = r.remaining()
+    let start = ev3_array(mut r, count, 4u64)?
+    let out: Vec<u32> = Vec.with_capacity<u32>(ev3_cap(count, rem, 4u64))
+    let i: u64 = 0u64
+    while i < count {
+        out.push(std.bytes.load_u32_le(r.buf, start + i * 4u64))
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn Ev3Reader.float_array(mut r: Ev3Reader, count: u64, width: u64) -> Result<Vec<f32>, NativeExtError> {
+    let stride = width * 4u64
+    let rem = r.remaining()
+    let start = ev3_array(mut r, count, stride)?
+    let total = count * width
+    let out: Vec<f32> = Vec.with_capacity<f32>(ev3_cap(total, rem, 4u64))
+    let finite = true
+    let i: u64 = 0u64
+    while i < total {
+        let v = std.f32.from_bits(std.bytes.load_u32_le(r.buf, start + i * 4u64))
+        if !std.f32.is_finite(v) {
+            finite = false
+        }
+        out.push(v)
+        i = i + 1u64
+    }
+    if !finite {
+        return .Err(ev3_err(r, "non-finite float"))
+    }
+    .Ok(out)
+}
+
+/// The body of one length-prefixed record; self.pos moves past all of it.
+priv fn Ev3Reader.record(mut r: Ev3Reader) -> Result<Ev3Reader, NativeExtError> {
+    let start = r.pos
+    let size = r.count()?
+    let bad = false
+    if size < 4u64 {
+        bad = true
+    }
+    if size > std.u64.MAX - start {
+        bad = true
+    }
+    let end = start + size
+    if end > r.buf.len() {
+        bad = true
+    }
+    if bad {
+        return .Err(ev3_err(r, "invalid record size $size at offset $start"))
+    }
+    let prefix: Vec<u8> = r.buf[0u64..end].to_vec()
+    let body = Ev3Reader { buf: prefix, pos: r.pos, format: r.format.clone() }
+    r.pos = end
+    .Ok(body)
+}
+
+// =============================================================================
+// Helpers: arrays, selection and domain names
+// =============================================================================
+
+priv fn ev3_chunk2(flat: [f32]) -> Vec<[f32; 2]> {
+    let n = flat.len() / 2u64
+    let out: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = i * 2u64
+        out.push([flat[b], flat[b + 1u64]])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn ev3_chunk3(flat: [f32]) -> Vec<[f32; 3]> {
+    let n = flat.len() / 3u64
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = i * 3u64
+        out.push([flat[b], flat[b + 1u64], flat[b + 2u64]])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn ev3_domain_index(d: EvalDomain) -> u64 {
+    match d {
+        .Point => 0u64
+        .Corner => 1u64
+        .Face => 2u64
+        .Strand => 3u64
+    }
+}
+
+priv fn ev3_domain_name(d: EvalDomain) -> str {
+    match d {
+        .Point => "Point".clone()
+        .Corner => "Corner".clone()
+        .Face => "Face".clone()
+        .Strand => "Strand".clone()
+    }
+}
+
+priv fn ev3_hex8(v: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let shift: u64 = 28u64
+    while true {
+        let nib = ((v >> shift.to_u32()) & 0xfu32).to_u64()
+        out.push(digits[nib..nib + 1u64])
+        if shift == 0u64 {
+            break
+        }
+        shift = shift - 4u64
+    }
+    out
+}
+
+priv fn ev3_select_u8(values: [u8], kept: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(kept.len())
+    let i: u64 = 0u64
+    while i < kept.len() {
+        out.push(values[kept[i].to_u64()])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn ev3_select_u32(values: [u32], kept: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(kept.len())
+    let i: u64 = 0u64
+    while i < kept.len() {
+        out.push(values[kept[i].to_u64()])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn ev3_select_3(values: [[f32; 3]], kept: [u32]) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(kept.len())
+    let i: u64 = 0u64
+    while i < kept.len() {
+        let v = values[kept[i].to_u64()]
+        out.push([v[0], v[1], v[2]])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn ev3_select_uv(values: [[f32; 2]], kept: [u32]) -> Vec<[f32; 2]> {
+    let out: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(kept.len())
+    let i: u64 = 0u64
+    while i < kept.len() {
+        let v = values[kept[i].to_u64()]
+        out.push([v[0], v[1]])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn ev3_select_f32_width(values: [f32], kept: [u32], width: u64) -> Vec<f32> {
+    let total = if width == 0u64 || kept.len() > std.u64.MAX / width { 0u64 } else { kept.len() * width }
+    let out: Vec<f32> = Vec.with_capacity<f32>(total)
+    let i: u64 = 0u64
+    while i < kept.len() {
+        if width != 0u64 && kept[i].to_u64() > std.u64.MAX / width {
+            return Vec.new<f32>()
+        }
+        let base = kept[i].to_u64() * width
+        let j: u64 = 0u64
+        while j < width {
+            out.push(values[base + j])
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+// =============================================================================
+// Attributes and extras
+// =============================================================================
+
+priv fn ev3_read_attributes(mut r: Ev3Reader, count: u64, dims: [u64; 4], valid: [bool; 4]) -> Result<Vec<EvalAttribute>, NativeExtError> {
+    let out: Vec<EvalAttribute> = Vec.with_capacity<EvalAttribute>(ev3_cap(count, r.remaining(), 8u64))
+    let i: u64 = 0u64
+    while i < count {
+        let name = r.str()?
+        let head = r.take(4u64)?
+        let dcode = head[0]
+        let domain: EvalDomain = .Point
+        if dcode == 0u8 {
+            domain = .Point
+        } else if dcode == 1u8 {
+            domain = .Corner
+        } else if dcode == 2u8 {
+            domain = .Face
+        } else if dcode == 3u8 {
+            domain = .Strand
+        } else {
+            return .Err(ev3_err(r, "attribute '$name' has unknown domain $dcode"))
+        }
+        let components = head[1]
+        let didx = ev3_domain_index(domain)
+        let can = valid[didx] && components >= 1u8 && components <= 4u8
+        if !can {
+            return .Err(ev3_err(r, "attribute '$name' cannot have $components components on ${ev3_domain_name(domain)}"))
+        }
+        if name.is_empty() {
+            return .Err(ev3_err(r, "attribute without a name"))
+        }
+        let base = dims[didx]
+        let comp_u64 = components.to_u64()
+        if base > std.u64.MAX / comp_u64 {
+            return .Err(ev3_err(r, "attribute length overflow"))
+        }
+        let n = base * comp_u64
+        let values = r.float_array(n, 1u64)?
+        out.push(EvalAttribute {
+            name: name,
+            domain: domain,
+            components: components,
+            values: values,
+        })
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn ev3_read_extras(mut r: Ev3Reader) -> Result<Ev3Extras, NativeExtError> {
+    let out = Ev3Extras { sim: .None, link: .None, bind: .None, collider_info: .None, solid: .None }
+    while !r.done() {
+        let tag = r.u32()?
+        let size = r.count()?
+        let payload = r.take(size)?
+        r.align()?
+        let s = Ev3Reader { buf: payload, pos: 0u64, format: "BEV2".clone() }
+        if tag == EV3_EXTRA_SIM {
+            let kind_code = s.u32()?
+            let kind: SimKind = if kind_code == 1u32 {
+                .Cloth
+            } else if kind_code == 2u32 {
+                .Strands
+            } else {
+                return .Err(ev3_err(r, "unknown simulation kind $kind_code"))
+            }
+            let eflags = s.u32()?
+            let substeps = s.u32()?
+            let f = s.float_array(1u64, 6u64)?
+            let pins = s.str()?
+            let guides: u32 = if s.done() { 0u32 } else { s.u32()? }
+            out.sim = .Some(EvalSim {
+                kind: kind,
+                self_collide: (eflags & 1u32) != 0u32,
+                substeps: substeps,
+                stiffness: f[0],
+                damping: f[1],
+                gravity: f[2],
+                thickness: f[3],
+                friction: f[4],
+                mass: f[5],
+                pins: pins,
+                guides: guides,
+            })
+        } else if tag == EV3_EXTRA_LNK {
+            let kind_code = s.u32()?
+            let substeps = s.u32()?
+            let link_kind: EvalLinkKind = if kind_code == 1u32 {
+                let closed = s.u32()? != 0u32
+                let collide = s.u32()?
+                let f = s.float_array(1u64, 11u64)?
+                let layer = s.u32()?.to_i32()
+                EvalLinkKind.Rod {
+                    closed: closed,
+                    collide: collide,
+                    radius: f[0],
+                    half_width: f[1],
+                    bridge: f[2],
+                    kg_m: f[3],
+                    stretch_n: f[4],
+                    bend: f[5],
+                    bend_flat: f[6],
+                    twist: f[7],
+                    friction: [f[8], f[9]],
+                    damping: f[10],
+                    layer: layer,
+                }
+            } else if kind_code == 2u32 {
+                let mass = s.f32()?
+                let com_f = s.float_array(1u64, 3u64)?
+                let inertia_f = s.float_array(1u64, 6u64)?
+                let collide = s.u32()?
+                let layer = s.u32()?.to_i32()
+                let f = s.float_array(1u64, 5u64)?
+                let kinematic = s.u32()? != 0u32
+                EvalLinkKind.Body {
+                    mass: mass,
+                    com: [com_f[0], com_f[1], com_f[2]],
+                    inertia: [inertia_f[0], inertia_f[1], inertia_f[2], inertia_f[3], inertia_f[4], inertia_f[5]],
+                    collide: collide,
+                    layer: layer,
+                    friction: [f[0], f[1]],
+                    damping: [f[2], f[3]],
+                    radius: f[4],
+                    kinematic: kinematic,
+                }
+            } else {
+                return .Err(ev3_err(r, "unknown LNK1 kind $kind_code"))
+            }
+            let j_count = s.count()?
+            let joints: Vec<EvalLinkJoint> = Vec.with_capacity<EvalLinkJoint>(ev3_cap(j_count, s.remaining(), 92u64))
+            let ji: u64 = 0u64
+            while ji < j_count {
+                let jkind = s.u32()?
+                if jkind > JOINT_CONE {
+                    return .Err(ev3_err(s, "unknown LNK1 joint kind $jkind"))
+                }
+                let a_kind = s.u32()?
+                let a_index = s.u32()?
+                let b_kind = s.u32()?
+                let b_index = s.u32()?
+                let a_at_f = s.float_array(1u64, 3u64)?
+                let b_at_f = s.float_array(1u64, 3u64)?
+                let a_axis_f = s.float_array(1u64, 3u64)?
+                let b_axis_f = s.float_array(1u64, 3u64)?
+                let f = s.float_array(1u64, 4u64)?
+                let a_part = s.str()?
+                let b_part = s.str()?
+                joints.push(EvalLinkJoint {
+                    kind: jkind,
+                    a_kind: a_kind,
+                    a_index: a_index,
+                    b_kind: b_kind,
+                    b_index: b_index,
+                    a_at: [a_at_f[0], a_at_f[1], a_at_f[2]],
+                    b_at: [b_at_f[0], b_at_f[1], b_at_f[2]],
+                    a_axis: [a_axis_f[0], a_axis_f[1], a_axis_f[2]],
+                    b_axis: [b_axis_f[0], b_axis_f[1], b_axis_f[2]],
+                    limit: [f[0], f[1]],
+                    compliance: f[2],
+                    damping: f[3],
+                    a_part: a_part,
+                    b_part: b_part,
+                })
+                ji = ji + 1u64
+            }
+            out.link = .Some(EvalLink { substeps: substeps, kind: link_kind, joints: joints })
+        } else if tag == EV3_EXTRA_BND {
+            let strand = s.u32()?
+            let target = s.str()?
+            if target.is_empty() {
+                return .Err(ev3_err(r, "BND1 record has an empty target name"))
+            }
+            let attr_raw: str = if s.done() { "".clone() } else { s.str()? }
+            let attr_name: str = if attr_raw.is_empty() { "link_s".clone() } else { attr_raw }
+            out.bind = .Some(EvalBind { strand: strand, target: target, attr: attr_name })
+        } else if tag == EV3_EXTRA_COL {
+            let group = s.u32()?
+            let layer = s.u32()?.to_i32()
+            let f = s.float_array(1u64, 3u64)?
+            let fg_count: u64 = if s.done() { 0u64 } else { s.count()? }
+            let face_groups: Vec<u32> = if fg_count > 0u64 { s.u32s(fg_count)? } else { Vec.new<u32>() }
+            out.collider_info = .Some(EvalCollider {
+                group: group,
+                layer: layer,
+                friction: f[0],
+                thickness: f[1],
+                depth: f[2],
+                face_groups: face_groups,
+            })
+        } else if tag == EV3_EXTRA_SLD {
+            let resolution = s.u32()?
+            let substeps = s.u32()?
+            let f = s.float_array(1u64, 7u64)?
+            let pins: str = if s.done() { "".clone() } else { s.str()? }
+            out.solid = .Some(EvalSolid {
+                resolution: resolution,
+                substeps: substeps,
+                young: f[0],
+                poisson: f[1],
+                density: f[2],
+                damping: f[3],
+                friction: f[4],
+                gravity: f[5],
+                core_depth: f[6],
+                pins: pins,
+            })
+        }
+    }
+    .Ok(out)
+}
+
+// =============================================================================
+// Mesh / curves readers and masking
+// =============================================================================
+
+priv fn ev3_apply_mask(mut mesh: EvalMesh) {
+    let topo_opt = mesh.topology.clone()
+    let has_kept = false
+    let kept_corners: Vec<u32> = Vec.new<u32>()
+    let kept_faces: Vec<u32> = Vec.new<u32>()
+    if topo_opt is .Some(t) {
+        if t.kept is .Some(kp) {
+            has_kept = true
+            let i: u64 = 0u64
+            while i < kp.0.len() {
+                kept_corners.push(kp.0[i])
+                i = i + 1u64
+            }
+            let j: u64 = 0u64
+            while j < kp.1.len() {
+                kept_faces.push(kp.1[j])
+                j = j + 1u64
+            }
+        }
+    }
+    if has_kept {
+        let normals_clone = mesh.normals.clone()
+        if normals_clone is .Some(n) {
+            match n {
+                .Corner(ns) => {
+                    let sel = ev3_select_3(ns.view_of(), kept_corners.view_of())
+                    mesh.normals = .Some(EvalNormals.Corner(sel))
+                }
+                .Point(_) => {}
+            }
+        }
+        let new_attrs: Vec<EvalAttribute> = Vec.with_capacity<EvalAttribute>(mesh.attributes.len())
+        let ai: u64 = 0u64
+        while ai < mesh.attributes.len() {
+            let a = mesh.attributes[ai].clone()
+            let new_vals: Vec<f32> = Vec.new<f32>()
+            match a.domain {
+                .Corner => {
+                    new_vals = ev3_select_f32_width(a.values.view_of(), kept_corners.view_of(), a.components.to_u64())
+                }
+                .Face => {
+                    new_vals = ev3_select_f32_width(a.values.view_of(), kept_faces.view_of(), a.components.to_u64())
+                }
+                .Point => {
+                    new_vals = a.values.clone()
+                }
+                .Strand => {
+                    new_vals = a.values.clone()
+                }
+            }
+            new_attrs.push(EvalAttribute {
+                name: a.name.clone(),
+                domain: a.domain,
+                components: a.components,
+                values: new_vals,
+            })
+            ai = ai + 1u64
+        }
+        mesh.attributes = new_attrs
+        let col_clone = mesh.collider_info.clone()
+        if col_clone is .Some(col) {
+            if col.face_groups.len() > 0u64 {
+                let sel = ev3_select_u32(col.face_groups.view_of(), kept_faces.view_of())
+                mesh.collider_info = .Some(EvalCollider {
+                    group: col.group,
+                    layer: col.layer,
+                    friction: col.friction,
+                    thickness: col.thickness,
+                    depth: col.depth,
+                    face_groups: sel,
+                })
+            }
+        }
+    }
+}
+
+priv fn ev3_read_mesh(mut r: Ev3Reader) -> Result<EvalMesh, NativeExtError> {
+    let flags = r.u32()?
+    let topology_hash = r.u64()?
+    let vertices = r.count()?
+    let faces = r.count()?
+    let corners = r.count()?
+    let uv_count = r.count()?
+    let attribute_count = r.count()?
+    let slot_count = r.count()?
+    let subdiv_viewport = r.u32()?
+    let subdiv_render = r.u32()?
+    let cb = r.take(4u64)?
+    let color_rgba = [cb[0], cb[1], cb[2], cb[3]]
+    let roughness = r.f32()?
+    let metallic = r.f32()?
+    let name = r.str()?
+    if name.is_empty() {
+        return .Err(ev3_err(r, "mesh without a name"))
+    }
+    let materials: Vec<str> = Vec.with_capacity<str>(ev3_cap(slot_count, r.remaining(), 4u64))
+    let mi: u64 = 0u64
+    while mi < slot_count {
+        materials.push(r.str()?)
+        mi = mi + 1u64
+    }
+    let pflat = r.float_array(vertices, 3u64)?
+    let positions = ev3_chunk3(pflat.view_of())
+    let normals_opt: Option<EvalNormals> = .None
+    let nsel = flags & (EV3_MESH_POINT_NORMALS | EV3_MESH_CORNER_NORMALS)
+    if nsel == 0u32 {
+        normals_opt = .None
+    } else if nsel == EV3_MESH_POINT_NORMALS {
+        let nflat = r.float_array(vertices, 3u64)?
+        normals_opt = .Some(EvalNormals.Point(ev3_chunk3(nflat.view_of())))
+    } else if nsel == EV3_MESH_CORNER_NORMALS {
+        let nflat = r.float_array(corners, 3u64)?
+        normals_opt = .Some(EvalNormals.Corner(ev3_chunk3(nflat.view_of())))
+    } else {
+        return .Err(ev3_err(r, "mesh '$name' has two normal domains"))
+    }
+    let topology_opt: Option<EvalMeshTopology> = .None
+    if (flags & EV3_MESH_TOPOLOGY) != 0u32 {
+        let width: u64 = if (flags & EV3_MESH_QUADS) != 0u32 { 4u64 } else { 3u64 }
+        if faces > std.u64.MAX / width {
+            return .Err(ev3_err(r, "face count overflow"))
+        }
+        let rem_topo = r.remaining()
+        let raw = r.u32s(faces * width)?
+        let face_sizes: Vec<u8> = Vec.with_capacity<u8>(ev3_cap(faces, rem_topo, width * 4u64))
+        let corner_verts: Vec<u32> = Vec.with_capacity<u32>(ev3_cap(corners, rem_topo, 4u64))
+        let fi: u64 = 0u64
+        while fi < faces {
+            let base = fi * width
+            let size: u64 = if width == 4u64 && raw[base + 3u64] == std.u32.MAX { 3u64 } else { width }
+            let a: u64 = 0u64
+            while a < size {
+                if raw[base + a].to_u64() >= vertices {
+                    return .Err(ev3_err(r, "mesh '$name' has a vertex index out of range"))
+                }
+                a = a + 1u64
+            }
+            let a2: u64 = 0u64
+            while a2 < size {
+                let b: u64 = a2 + 1u64
+                while b < size {
+                    if raw[base + b] == raw[base + a2] {
+                        return .Err(ev3_err(r, "mesh '$name' repeats a vertex in one face"))
+                    }
+                    b = b + 1u64
+                }
+                a2 = a2 + 1u64
+            }
+            face_sizes.push(size.to_u8())
+            let c: u64 = 0u64
+            while c < size {
+                corner_verts.push(raw[base + c])
+                c = c + 1u64
+            }
+            fi = fi + 1u64
+        }
+        if corner_verts.len() != corners {
+            return .Err(ev3_err(r, "mesh '$name' declares $corners corners but its faces have ${corner_verts.len()}"))
+        }
+        let face_slots: Vec<u32> = if slot_count > 1u64 {
+            r.u32s(faces)?
+        } else {
+            Vec.filled<u32>(faces, 0u32)
+        }
+        let slot_limit: u64 = if slot_count == 0u64 { 1u64 } else { slot_count }
+        let si: u64 = 0u64
+        while si < face_slots.len() {
+            if face_slots[si].to_u64() >= slot_limit {
+                return .Err(ev3_err(r, "mesh '$name' has a material slot out of range"))
+            }
+            si = si + 1u64
+        }
+        let mask_opt: Option<Vec<u8>> = .None
+        if (flags & EV3_MESH_FACE_MASK) != 0u32 {
+            let bit_count = (faces + 7u64) / 8u64
+            let bits = r.take(bit_count)?
+            r.align()?
+            mask_opt = .Some(bits)
+        }
+        let uv_layers: Vec<(str, Vec<[f32; 2]>)> = Vec.with_capacity<(str, Vec<[f32; 2]>)>(ev3_cap(uv_count, r.remaining(), 4u64))
+        let ui: u64 = 0u64
+        while ui < uv_count {
+            let layer = r.str()?
+            if layer.is_empty() {
+                return .Err(ev3_err(r, "mesh '$name' has an unnamed UV layer"))
+            }
+            let uvf = r.float_array(corners, 2u64)?
+            uv_layers.push((layer, ev3_chunk2(uvf.view_of())))
+            ui = ui + 1u64
+        }
+        let kept_opt: Option<(Vec<u32>, Vec<u32>)> = .None
+        if mask_opt is .Some(bits) {
+            let any_dropped = false
+            let f: u64 = 0u64
+            while f < faces {
+                let shift = (f % 8u64).to_u8()
+                if ((bits[f / 8u64] >> shift) & 1u8) != 0u8 {
+                    any_dropped = true
+                }
+                f = f + 1u64
+            }
+            if any_dropped {
+                let kept_corners: Vec<u32> = Vec.new<u32>()
+                let kept_faces: Vec<u32> = Vec.new<u32>()
+                let at: u32 = 0u32
+                let fi2: u64 = 0u64
+                while fi2 < faces {
+                    let sz = face_sizes[fi2]
+                    let end = at + sz.to_u32()
+                    let shift = (fi2 % 8u64).to_u8()
+                    let dropped = ((bits[fi2 / 8u64] >> shift) & 1u8) != 0u8
+                    if !dropped {
+                        kept_faces.push(fi2.to_u32())
+                        let cc: u32 = at
+                        while cc < end {
+                            kept_corners.push(cc)
+                            cc = cc + 1u32
+                        }
+                    }
+                    at = end
+                    fi2 = fi2 + 1u64
+                }
+                kept_opt = .Some((kept_corners, kept_faces))
+            }
+        }
+        let kept_copy: Option<(Vec<u32>, Vec<u32>)> = kept_opt.clone()
+        if kept_copy is .Some(kp) {
+            face_sizes = ev3_select_u8(face_sizes.view_of(), kp.1.view_of())
+            face_slots = ev3_select_u32(face_slots.view_of(), kp.1.view_of())
+            corner_verts = ev3_select_u32(corner_verts.view_of(), kp.0.view_of())
+            let new_uvs: Vec<(str, Vec<[f32; 2]>)> = Vec.with_capacity<(str, Vec<[f32; 2]>)>(uv_layers.len())
+            let ui2: u64 = 0u64
+            while ui2 < uv_layers.len() {
+                let lname = uv_layers[ui2].0.clone()
+                let lsel = ev3_select_uv(uv_layers[ui2].1.view_of(), kp.0.view_of())
+                new_uvs.push((lname, lsel))
+                ui2 = ui2 + 1u64
+            }
+            uv_layers = new_uvs
+        }
+        topology_opt = .Some(EvalMeshTopology {
+            face_sizes: face_sizes,
+            corner_verts: corner_verts,
+            face_slots: face_slots,
+            uv_layers: uv_layers,
+            kept: kept_opt,
+        })
+    } else {
+        if uv_count != 0u64 {
+            return .Err(ev3_err(r, "mesh '$name' sends UVs without its topology"))
+        }
+        topology_opt = .None
+    }
+    let dims = [vertices, corners, faces, 0u64]
+    let valid = [true, true, true, false]
+    let attributes = ev3_read_attributes(mut r, attribute_count, dims, valid)?
+    let extras = ev3_read_extras(mut r)?
+    let extra_col = extras.collider_info.clone()
+    if extra_col is .Some(col) {
+        if col.face_groups.len() > 0u64 && col.face_groups.len() != faces {
+            return .Err(ev3_err(r, "mesh '$name' COL1 face_groups has ${col.face_groups.len()} entries, expected $faces"))
+        }
+    }
+    let mesh = EvalMesh {
+        name: name,
+        topology_hash: topology_hash,
+        flat: (flags & EV3_MESH_FLAT) != 0u32,
+        hidden: (flags & EV3_MESH_HIDDEN) != 0u32,
+        collider: (flags & EV3_MESH_COLLIDER) != 0u32,
+        color_rgba: color_rgba,
+        roughness: roughness,
+        metallic: metallic,
+        subdiv_viewport: subdiv_viewport,
+        subdiv_render: subdiv_render,
+        materials: materials,
+        positions: positions,
+        normals: normals_opt,
+        topology: topology_opt,
+        attributes: attributes,
+        sim: extras.sim,
+        link: extras.link,
+        bind: extras.bind,
+        collider_info: extras.collider_info,
+        solid: extras.solid,
+    }
+    ev3_apply_mask(mut mesh)
+    .Ok(mesh)
+}
+
+priv fn ev3_read_curves(mut r: Ev3Reader) -> Result<EvalCurves, NativeExtError> {
+    let flags = r.u32()?
+    let topology_hash = r.u64()?
+    let points = r.count()?
+    let strands = r.count()?
+    let attribute_count = r.count()?
+    let cb = r.take(4u64)?
+    let color_rgba = [cb[0], cb[1], cb[2], cb[3]]
+    let roughness = r.f32()?
+    let name = r.str()?
+    if name.is_empty() {
+        return .Err(ev3_err(r, "curves without a name"))
+    }
+    let material = r.str()?
+    let pflat = r.float_array(points, 3u64)?
+    let positions = ev3_chunk3(pflat.view_of())
+    let radii_opt: Option<Vec<f32>> = .None
+    if (flags & (EV3_CURVES_TOPOLOGY | EV3_CURVES_RADIUS)) != 0u32 {
+        let radii = r.float_array(points, 1u64)?
+        let neg = false
+        let ri: u64 = 0u64
+        while ri < radii.len() {
+            if radii[ri] < 0.0f32 {
+                neg = true
+            }
+            ri = ri + 1u64
+        }
+        if neg {
+            return .Err(ev3_err(r, "curves '$name' have a negative radius"))
+        }
+        radii_opt = .Some(radii)
+    }
+    let topo_opt: Option<EvalCurvesTopology> = .None
+    if (flags & EV3_CURVES_TOPOLOGY) != 0u32 {
+        if strands >= std.u64.MAX {
+            return .Err(ev3_err(r, "strand count overflow"))
+        }
+        let offsets = r.u32s(strands + 1u64)?
+        let bad = offsets[0u64] != 0u32 || offsets[strands].to_u64() != points
+        if !bad {
+            let oi: u64 = 1u64
+            while oi <= strands {
+                let prev = offsets[oi - 1u64]
+                let cur = offsets[oi]
+                if cur < prev {
+                    bad = true
+                } else if cur - prev < 2u32 {
+                    bad = true
+                }
+                oi = oi + 1u64
+            }
+        }
+        if bad {
+            return .Err(ev3_err(r, "curves '$name' have invalid strand offsets"))
+        }
+        let surface_uv: Option<Vec<[f32; 2]>> = .None
+        if (flags & EV3_CURVES_SURFACE_UV) != 0u32 {
+            let uvf = r.float_array(strands, 2u64)?
+            surface_uv = .Some(ev3_chunk2(uvf.view_of()))
+        }
+        topo_opt = .Some(EvalCurvesTopology { offsets: offsets, surface_uv: surface_uv })
+    }
+    let dims = [points, 0u64, 0u64, strands]
+    let valid = [true, false, false, true]
+    let attributes = ev3_read_attributes(mut r, attribute_count, dims, valid)?
+    let extras = ev3_read_extras(mut r)?
+    .Ok(EvalCurves {
+        name: name,
+        topology_hash: topology_hash,
+        hidden: (flags & EV3_CURVES_HIDDEN) != 0u32,
+        color_rgba: color_rgba,
+        roughness: roughness,
+        material: material,
+        positions: positions,
+        radii: radii_opt,
+        topology: topo_opt,
+        attributes: attributes,
+        sim: extras.sim,
+        link: extras.link,
+    })
+}
+
+// =============================================================================
+// Version 2 upgrade and BEV2 v2/v3 decode
+// =============================================================================
+
+priv fn ev3_upgrade(mesh: EvalMeshV2) -> EvalMesh {
+    let faces = mesh.triangles.len()
+    let uv_layers: Vec<(str, Vec<[f32; 2]>)> = Vec.with_capacity<(str, Vec<[f32; 2]>)>(if mesh.uvs is .Some(_) { 1u64 } else { 0u64 })
+    if mesh.uvs is .Some(uvs) {
+        let corner_cap = if faces > std.u64.MAX / 3u64 { 0u64 } else { faces * 3u64 }
+        let corners: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(corner_cap)
+        let ti: u64 = 0u64
+        while ti < faces {
+            let tri = mesh.triangles[ti]
+            let t0 = tri[0].to_u64()
+            let t1 = tri[1].to_u64()
+            let t2 = tri[2].to_u64()
+            let v0 = uvs[t0]
+            let v1 = uvs[t1]
+            let v2 = uvs[t2]
+            corners.push([v0[0], v0[1]])
+            corners.push([v1[0], v1[1]])
+            corners.push([v2[0], v2[1]])
+            ti = ti + 1u64
+        }
+        uv_layers.push(("UVMap".clone(), corners))
+    }
+    let face_sizes: Vec<u8> = Vec.filled<u8>(faces, 3u8)
+    let corner_verts: Vec<u32> = Vec.with_capacity<u32>(if faces > std.u64.MAX / 3u64 { 0u64 } else { faces * 3u64 })
+    let ti2: u64 = 0u64
+    while ti2 < faces {
+        let tri = mesh.triangles[ti2]
+        corner_verts.push(tri[0])
+        corner_verts.push(tri[1])
+        corner_verts.push(tri[2])
+        ti2 = ti2 + 1u64
+    }
+    let face_slots: Vec<u32> = Vec.filled<u32>(faces, 0u32)
+    let normals_opt: Option<EvalNormals> = .None
+    if mesh.normals is .Some(ns) {
+        let ncopy: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(ns.len())
+        let ni: u64 = 0u64
+        while ni < ns.len() {
+            let v = ns[ni]
+            ncopy.push([v[0], v[1], v[2]])
+            ni = ni + 1u64
+        }
+        normals_opt = .Some(EvalNormals.Point(ncopy))
+    }
+    let pos: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(mesh.positions.len())
+    let pi: u64 = 0u64
+    while pi < mesh.positions.len() {
+        let v = mesh.positions[pi]
+        pos.push([v[0], v[1], v[2]])
+        pi = pi + 1u64
+    }
+    EvalMesh {
+        name: mesh.name.clone(),
+        topology_hash: 0u64,
+        flat: false,
+        hidden: false,
+        collider: false,
+        color_rgba: [mesh.color_rgba[0], mesh.color_rgba[1], mesh.color_rgba[2], mesh.color_rgba[3]],
+        roughness: mesh.roughness,
+        metallic: mesh.metallic,
+        subdiv_viewport: 0u32,
+        subdiv_render: 0u32,
+        materials: Vec.new<str>(),
+        positions: pos,
+        normals: normals_opt,
+        topology: .Some(EvalMeshTopology {
+            face_sizes: face_sizes,
+            corner_verts: corner_verts,
+            face_slots: face_slots,
+            uv_layers: uv_layers,
+            kept: .None,
+        }),
+        attributes: Vec.new<EvalAttribute>(),
+        sim: .None,
+        link: .None,
+        bind: .None,
+        collider_info: .None,
+        solid: .None,
+    }
+}
+
+/// Decode evaluator output of either supported version into the version 3 shape.
+pub fn decode_eval(bytes: [u8]) -> Result<EvalOutput, NativeExtError> {
+    let r = Ev3Reader.new(bytes, "BEV2".clone())
+    let magic = r.u32()?
+    if magic != MAGIC_EVAL_V2 {
+        return .Err(ev3_err(r, "bad magic 0x${ev3_hex8(magic)}"))
+    }
+    let version = r.u16()?
+    if version == 2u16 {
+        let old = decode_eval_v2(bytes)?
+        let meshes: Vec<EvalMesh> = Vec.with_capacity<EvalMesh>(old.meshes.len())
+        let mi: u64 = 0u64
+        while mi < old.meshes.len() {
+            meshes.push(ev3_upgrade(old.meshes[mi].clone()))
+            mi = mi + 1u64
+        }
+        return .Ok(EvalOutput {
+            flags: old.flags,
+            eval_ns: old.eval_ns,
+            meshes: meshes,
+            curves: Vec.new<EvalCurves>(),
+            bones: old.bones.clone(),
+            metrics: Vec.new<(str, f32)>(),
+            export_blob: old.export_blob.clone(),
+        })
+    }
+    if version != 3u16 {
+        return .Err(ev3_err(r, "unsupported version $version"))
+    }
+    let flags = r.u16()?
+    let eval_ns = r.u64()?
+    let c0 = r.count()?
+    let c1 = r.count()?
+    let c2 = r.count()?
+    let c3 = r.count()?
+    let export_bytes = r.count()?
+    r.u32()?
+    let out_meshes: Vec<EvalMesh> = Vec.with_capacity<EvalMesh>(ev3_cap(c0, r.remaining(), 4u64))
+    let m_i: u64 = 0u64
+    while m_i < c0 {
+        let rec = r.record()?
+        out_meshes.push(ev3_read_mesh(mut rec)?)
+        m_i = m_i + 1u64
+    }
+    let out_curves: Vec<EvalCurves> = Vec.with_capacity<EvalCurves>(ev3_cap(c1, r.remaining(), 4u64))
+    let c_i: u64 = 0u64
+    while c_i < c1 {
+        let rec = r.record()?
+        out_curves.push(ev3_read_curves(mut rec)?)
+        c_i = c_i + 1u64
+    }
+    let bones: Vec<EvalBoneV2> = Vec.with_capacity<EvalBoneV2>(ev3_cap(c2, r.remaining(), 4u64))
+    let index: u64 = 0u64
+    while index < c2 {
+        let b = r.record()?
+        let bname = b.str()?
+        let parent_raw = b.u32()?
+        let parent_idx = parent_raw.to_i32()
+        let bad_parent = parent_idx < -1i32
+            || (parent_idx >= 0i32 && (parent_raw.to_u64() >= c2 || parent_raw.to_u64() == index))
+        if bad_parent {
+            return .Err(ev3_err(b, "bone '$bname' has an invalid parent"))
+        }
+        let hf = b.float_array(1u64, 3u64)?
+        let tf = b.float_array(1u64, 3u64)?
+        let wm = b.float_array(1u64, 12u64)?
+        bones.push(EvalBoneV2 {
+            name: bname,
+            parent_idx: parent_idx,
+            head: [hf[0], hf[1], hf[2]],
+            tail: [tf[0], tf[1], tf[2]],
+            world_mat3x4: [wm[0], wm[1], wm[2], wm[3], wm[4], wm[5], wm[6], wm[7], wm[8], wm[9], wm[10], wm[11]],
+        })
+        index = index + 1u64
+    }
+    let metrics: Vec<(str, f32)> = Vec.with_capacity<(str, f32)>(ev3_cap(c3, r.remaining(), 4u64))
+    let mt_i: u64 = 0u64
+    while mt_i < c3 {
+        let m = r.record()?
+        let mkey = m.str()?
+        let mval = m.f32()?
+        metrics.push((mkey, mval))
+        mt_i = mt_i + 1u64
+    }
+    let export_blob = r.take(export_bytes)?
+    r.finish()?
+    let names = Map.new<str, u64>()
+    let n_i: u64 = 0u64
+    while n_i < out_meshes.len() {
+        let pname = out_meshes[n_i].name.clone()
+        if names.contains(pname.clone()) {
+            return .Err(ev3_err(r, "two parts are named '$pname'"))
+        }
+        names.insert(pname, 1u64)
+        n_i = n_i + 1u64
+    }
+    let n_j: u64 = 0u64
+    while n_j < out_curves.len() {
+        let pname = out_curves[n_j].name.clone()
+        if names.contains(pname.clone()) {
+            return .Err(ev3_err(r, "two parts are named '$pname'"))
+        }
+        names.insert(pname, 1u64)
+        n_j = n_j + 1u64
+    }
+    .Ok(EvalOutput {
+        flags: flags,
+        eval_ns: eval_ns,
+        meshes: out_meshes,
+        curves: out_curves,
+        bones: bones,
+        metrics: metrics,
+        export_blob: export_blob,
+    })
+}
+
+// =============================================================================
+// Channel values, BCI1 inputs and FNV-1a channel hash
+// =============================================================================
+
+pub struct ChannelValue {
+    pub name_hash: u64
+    pub kind: ChannelKind
+    pub v: [f32; 4]
+    pub id: u32
+    pub previous_id: u32
+}
+
+/// FNV-1a 64, the channel name key in BCI1.
+pub fn channel_hash(name: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b = name.byte(i).to_u64()
+        h = std.u64.wrapping_mul(h ^ b, 0x00000100000001b3u64)
+        i = i + 1u64
+    }
+    h
+}
+
+pub fn encode_inputs(frame: f32, fps: f32, channels: [ChannelValue], resident: [u64]) -> Vec<u8> {
+    encode_inputs_ex(frame, fps, channels, resident, .None)
+}
+
+/// Encode BCI1 inputs; when world is given the object-to-world row-major 3x4
+/// follows the resident hashes and BA_INPUTS_PLACED is set in the flags.
+pub fn encode_inputs_ex(frame: f32, fps: f32, channels: [ChannelValue], resident: [u64], world: Option<[f32; 12]>) -> Vec<u8> {
+    let placed = false
+    if world is .Some(_) {
+        placed = true
+    }
+    let extra: u64 = if placed { 48u64 } else { 0u64 }
+    let cap = 24u64 + channels.len() * 40u64 + resident.len() * 8u64 + extra
+    let out: Vec<u8> = Vec.with_capacity<u8>(cap)
+    out.push_u32_le(MAGIC_INPUTS_V1)
+    out.push_u16_le(1u16)
+    let flags: u16 = if placed { BA_INPUTS_PLACED.to_u16() } else { 0u16 }
+    out.push_u16_le(flags)
+    out.push_u32_le(std.f32.to_bits(frame))
+    out.push_u32_le(std.f32.to_bits(fps))
+    out.push_u32_le(channels.len().to_u32())
+    out.push_u32_le(resident.len().to_u32())
+    let ci: u64 = 0u64
+    while ci < channels.len() {
+        let c = channels[ci]
+        out.push_u64_le(c.name_hash)
+        out.push_u32_le(ChannelKind.code(c.kind))
+        out.push_u32_le(0u32)
+        let vi: u64 = 0u64
+        while vi < 4u64 {
+            out.push_u32_le(std.f32.to_bits(c.v[vi]))
+            vi = vi + 1u64
+        }
+        out.push_u32_le(c.id)
+        out.push_u32_le(c.previous_id)
+        ci = ci + 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < resident.len() {
+        out.push_u64_le(resident[ri])
+        ri = ri + 1u64
+    }
+    if world is .Some(w) {
+        let wi: u64 = 0u64
+        while wi < 12u64 {
+            out.push_u32_le(std.f32.to_bits(w[wi]))
+            wi = wi + 1u64
+        }
+    }
+    out
+}
+
+// =============================================================================
+// BLB1 library payload
+// =============================================================================
+
+pub struct LibraryItem {
+    pub id: str
+    pub label: str
+    pub category: str
+    pub tags: Vec<str>
+    /// 0 none, 1 PNG, 2 RGBA8.
+    pub thumb_format: u32
+    pub thumb_size: [u32; 2]
+    pub thumb: Vec<u8>
+}
+
+priv fn ev3_thumb_valid(thumb: [u8], thumb_format: u32, thumb_size: [u32; 2]) -> bool {
+    if thumb_format == 0u32 {
+        return thumb.is_empty()
+    }
+    if thumb_format == 1u32 {
+        if thumb.len() < 8u64 {
+            return false
+        }
+        let sig: [u8; 8] = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+        let ok = true
+        let i: u64 = 0u64
+        while i < 8u64 {
+            if thumb[i] != sig[i] {
+                ok = false
+            }
+            i = i + 1u64
+        }
+        return ok
+    }
+    if thumb_format == 2u32 {
+        let pixels = thumb_size[0].to_u64() * thumb_size[1].to_u64()
+        if pixels > std.u64.MAX / 4u64 {
+            return false
+        }
+        return pixels * 4u64 == thumb.len()
+    }
+    false
+}
+
+pub fn decode_library(bytes: [u8]) -> Result<Vec<LibraryItem>, NativeExtError> {
+    let r = Ev3Reader.new(bytes, "BLB1".clone())
+    let magic = r.u32()?
+    let version = r.u16()?
+    r.u16()?
+    if magic != MAGIC_LIBRARY_V1 || version != 1u16 {
+        return .Err(ev3_err(r, "bad magic 0x${ev3_hex8(magic)} or version $version"))
+    }
+    let count = r.count()?
+    let items: Vec<LibraryItem> = Vec.with_capacity<LibraryItem>(ev3_cap(count, r.remaining(), 4u64))
+    let ids = Map.new<str, u64>()
+    let ii: u64 = 0u64
+    while ii < count {
+        let i = r.record()?
+        let id = i.str()?
+        let bad_id = id.is_empty() || ids.contains(id.clone())
+        if bad_id {
+            return .Err(ev3_err(i, "missing or repeated item id '$id'"))
+        }
+        ids.insert(id.clone(), 1u64)
+        let label = i.str()?
+        let category = i.str()?
+        let tag_count = i.count()?
+        let tags: Vec<str> = Vec.with_capacity<str>(ev3_cap(tag_count, i.remaining(), 4u64))
+        let ti: u64 = 0u64
+        while ti < tag_count {
+            tags.push(i.str()?)
+            ti = ti + 1u64
+        }
+        let thumb_format = i.u32()?
+        let tw = i.u32()?
+        let th = i.u32()?
+        let thumb_size = [tw, th]
+        let size = i.count()?
+        let thumb = i.take(size)?
+        let valid = ev3_thumb_valid(thumb.view_of(), thumb_format, thumb_size)
+        if !valid {
+            return .Err(ev3_err(i, "item '$id' has an invalid thumbnail"))
+        }
+        items.push(LibraryItem {
+            id: id,
+            label: label,
+            category: category,
+            tags: tags,
+            thumb_format: thumb_format,
+            thumb_size: thumb_size,
+            thumb: thumb,
+        })
+        ii = ii + 1u64
+    }
+    r.finish()?
+    .Ok(items)
+}
+
+// =============================================================================
+// BLA1 apply result
+// =============================================================================
+
+pub struct ApplyChannel {
+    pub name: str
+    pub kind: ChannelKind
+    pub v: [f32; 4]
+    pub id: u32
+}
+
+pub struct ApplyResult {
+    pub state: Option<Vec<u8>>
+    pub channels: Vec<ApplyChannel>
+}
+
+pub fn decode_apply(bytes: [u8]) -> Result<ApplyResult, NativeExtError> {
+    let r = Ev3Reader.new(bytes, "BLA1".clone())
+    let magic = r.u32()?
+    let version = r.u16()?
+    let flags = r.u16()?
+    if magic != MAGIC_APPLY_V1 || version != 1u16 {
+        return .Err(ev3_err(r, "bad magic 0x${ev3_hex8(magic)} or version $version"))
+    }
+    let state_bytes = r.count()?
+    let channel_count = r.count()?
+    let state = r.take(state_bytes)?
+    r.align()?
+    let channels: Vec<ApplyChannel> = Vec.with_capacity<ApplyChannel>(ev3_cap(channel_count, r.remaining(), 4u64))
+    let ci: u64 = 0u64
+    while ci < channel_count {
+        let c = r.record()?
+        let name = c.str()?
+        let code = c.u32()?
+        let kind_opt = ChannelKind.from_code(code)
+        let bad = name.is_empty() || kind_opt is .None
+        if bad {
+            return .Err(ev3_err(c, "channel '$name' has unknown kind $code"))
+        }
+        let kind: ChannelKind = match kind_opt {
+            .Some(k) => k
+            .None => return .Err(ev3_err(c, "channel '$name' has unknown kind $code"))
+        }
+        let vf = c.float_array(1u64, 4u64)?
+        let id = c.u32()?
+        channels.push(ApplyChannel {
+            name: name,
+            kind: kind,
+            v: [vf[0], vf[1], vf[2], vf[3]],
+            id: id,
+        })
+        ci = ci + 1u64
+    }
+    r.finish()?
+    let state_opt: Option<Vec<u8>> = if (flags & 1u16) != 0u16 { .Some(state) } else { .None }
+    .Ok(ApplyResult { state: state_opt, channels: channels })
+}

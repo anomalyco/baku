@@ -2,7 +2,7 @@
 //! crease has a single profile shared by both strips, not a pair of caps.
 //! Build that profile from the incident edges (never by spatial welding).
 use super::selective_bevel::bevel_geometry::{BevelGeometryOptions, BevelProfile};
-use ba_blend::mesh::{Mesh, MeshDomain};
+use ba_data_abi::blend::mesh::{Mesh, MeshDomain};
 use glam::{DVec3, Vec2, Vec3};
 use std::collections::HashMap;
 
@@ -1101,8 +1101,8 @@ pub(super) fn apply_with_options(
                     .or_insert(n)
             })
             .collect();
-        out.custom_normals = Some(ba_blend::mesh::CustomNormals::Float(
-            ba_blend::mesh::MeshDomain::Face,
+        out.custom_normals = Some(ba_data_abi::blend::mesh::CustomNormals::Float(
+            ba_data_abi::blend::mesh::MeshDomain::Face,
             normals,
         ));
     }

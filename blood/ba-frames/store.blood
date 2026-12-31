@@ -1,0 +1,872 @@
+namespace ba_frames
+
+// Frame store resolution, pinned-reel verification, delivery sidecars and
+// uncached rendering for ba-frames.
+
+@derive(Show)
+pub struct Store {
+    pub root: str
+}
+
+pub enum FrameEvent {
+    Hit { frame: i32 }
+    Pending { frames: Vec<i32> }
+    Rendered
+    Verified { frame: i32 }
+}
+
+pub fn Store.new(root: str) -> Store {
+    Store { root: root.clone() }
+}
+
+pub fn Store.from_env() -> Option<Store> needs { std.sys.Env } {
+    match std.sys.Env.var("BAKU_FRAME_STORE") {
+        .Some(p) => {
+            if p.len() > 0u64 {
+                .Some(Store { root: p.clone() })
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+pub fn Store.sweep(s: Store) needs { FramesOs, std.sys.Fs } {
+    sweep(s.root.clone())
+}
+
+pub fn Store.blob(s: Store, receipt: Receipt) -> Result<str, str> {
+    let b = receipt.blob.clone()
+    if b.len() != 64u64 {
+        return .Err("invalid blob ID")
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let c = b.byte(i)
+        let digit = c >= 48u8 && c <= 57u8
+        let lower = c >= 97u8 && c <= 102u8
+        let upper = c >= 65u8 && c <= 70u8
+        if !(digit || lower || upper) {
+            return .Err("invalid blob ID")
+        }
+        i = i + 1u64
+    }
+    let ext = FrameFormat.extension(receipt.format)
+    let flavor = std.path.host_flavor()
+    let blobs = std.path.join_in(flavor, s.root.clone(), "blobs")
+    .Ok(std.path.join_in(flavor, blobs, "${b}.${ext}"))
+}
+
+priv fn fst_receipt_path(root: str, proof: Frozen, key: str) -> str {
+    let ext: str = if Frozen.is_legacy_png(proof) { "json" } else { RECEIPT_EXT }
+    let flavor = std.path.host_flavor()
+    let frames = std.path.join_in(flavor, root, "frames")
+    std.path.join_in(flavor, frames, "${key}.${ext}")
+}
+
+priv fn fst_jstr(s: str) -> str {
+    std.json.encode(std.json.Value.Str { value: s.clone() })
+}
+
+priv fn fst_receipt_compact(r: Receipt) -> str {
+    let out = std.text.with_capacity(512u64)
+    out.push("{\"frame\":")
+    out.push("${r.frame}")
+    out.push(",\"key\":")
+    out.push(fst_jstr(r.key.clone()))
+    out.push(",\"blob\":")
+    out.push(fst_jstr(r.blob.clone()))
+    out.push(",\"pixels\":")
+    out.push(fst_jstr(r.pixels.clone()))
+    out.push(",\"bytes\":${r.bytes}")
+    out.push(",\"depth\":${r.depth.to_u64()}")
+    out.push(",\"alpha\":")
+    if r.alpha { out.push("true") } else { out.push("false") }
+    if r.format != .Png {
+        out.push(",\"format\":")
+        out.push(fst_jstr(FrameFormat.as_str(r.format)))
+    }
+    out.push(",\"stats\":{\"width\":${r.stats.width.to_u64()}")
+    out.push(",\"height\":${r.stats.height.to_u64()}")
+    out.push(",\"mean_luma\":")
+    out.push(std.json.encode(r.stats.mean_luma))
+    out.push(",\"min_luma\":")
+    out.push(std.json.encode(r.stats.min_luma))
+    out.push(",\"max_luma\":")
+    out.push(std.json.encode(r.stats.max_luma))
+    out.push(",\"std_luma\":")
+    out.push(std.json.encode(r.stats.std_luma))
+    out.push(",\"clipped_pct\":")
+    out.push(std.json.encode(r.stats.clipped_pct))
+    out.push(",\"is_blank\":")
+    if r.stats.is_blank { out.push("true") } else { out.push("false") }
+    out.push("}}")
+    out
+}
+
+pub fn fst_read_receipt_file(path: str) -> Result<Receipt, str> needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    let flavor = std.path.host_flavor()
+    let ext = match std.path.extension_view_in(flavor, path.clone()) {
+        .Some(v) => v.to_owned()
+        .None => ""
+    }
+    if ext == RECEIPT_EXT {
+        return bin_decode_receipt(raw.view_of())
+    }
+    frm_receipt_from_json(raw.view_of())
+}
+
+pub fn fst_encode_receipt_for(proof: Frozen, r: Receipt) -> Result<Vec<u8>, str> {
+    frm_encode_receipt_for(proof, r)
+}
+
+pub fn fst_receipt_eq(a: Receipt, b: Receipt) -> bool {
+    a.frame == b.frame &&
+        a.key == b.key &&
+        a.blob == b.blob &&
+        a.pixels == b.pixels &&
+        a.bytes == b.bytes &&
+        a.depth == b.depth &&
+        a.alpha == b.alpha &&
+        a.format == b.format &&
+        ImageStats.eq(a.stats, b.stats)
+}
+
+priv fn fst_receipt_clone(r: Receipt) -> Receipt {
+    Receipt {
+        frame: r.frame
+        key: r.key.clone()
+        blob: r.blob.clone()
+        pixels: r.pixels.clone()
+        bytes: r.bytes
+        depth: r.depth
+        alpha: r.alpha
+        format: r.format
+        stats: r.stats
+    }
+}
+
+priv fn fst_frozen_clone(f: Frozen) -> Frozen {
+    let passes = Vec.with_capacity<str>(f.passes.len())
+    let i: u64 = 0u64
+    while i < f.passes.len() {
+        passes.push(f.passes[i].clone())
+        i = i + 1u64
+    }
+    let mapped = Map.new<i32, str>()
+    let keys = Vec.new<i32>()
+    for k in f.mapped.keys_view() {
+        keys.push(k)
+    }
+    keys.sort()
+    let j: u64 = 0u64
+    while j < keys.len() {
+        let frame: i32 = keys[j]
+        let hash = f.mapped.lookup(frame) ?? ""
+        mapped.insert(frame, hash)
+        j = j + 1u64
+    }
+    let camera: Option<str> = match f.camera.clone() {
+        .Some(c) => .Some(c)
+        .None => .None
+    }
+    Frozen {
+        scene: f.scene.clone()
+        renderer: f.renderer.clone()
+        size: f.size
+        file_format: f.file_format
+        camera: camera
+        passes: passes
+        mapped: mapped
+    }
+}
+
+priv fn fst_read_frame(path: str, format: FrameFormat) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let meta = try {
+        std.sys.Fs.stat(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    if !(meta.kind is .File) || meta.len < 1u64 {
+        if format.is_png() {
+            return .Err("empty PNG")
+        }
+        return .Err("empty or invalid EXR")
+    }
+    let bytes = try {
+        std.sys.Fs.read(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    if bytes.len() < 1u64 {
+        if format.is_png() {
+            return .Err("empty PNG")
+        }
+        return .Err("empty or invalid EXR")
+    }
+    .Ok(bytes)
+}
+
+priv fn fst_hit(s: Store, proof: Frozen, f: i32, path: str) -> Result<(Receipt, Vec<u8>), str> needs { FramesOs, std.sys.Fs } {
+    let receipt = fst_read_receipt_file(path.clone())?
+    let blob = s.blob(receipt)?
+    let bytes = fst_read_frame(blob, proof.file_format)?
+    let expected = verify_frame(proof, f, bytes.view_of())?
+    if !fst_receipt_eq(receipt, expected) {
+        return .Err("stale receipt at frame ${f}")
+    }
+    .Ok((receipt, bytes))
+}
+
+priv fn fst_replace(path: str, bytes: [u8]) -> Result<(), str> needs { FramesOs, std.sys.Fs } {
+    let parent = match std.path.parent_view_in(std.path.host_flavor(), path.clone()) {
+        .Some(p) => p.to_owned()
+        .None => { return .Err("missing store directory") }
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    let tmp = fos_write_temp_in(parent, bytes)?
+    let renamed = try {
+        std.sys.Fs.rename(tmp.clone(), path.clone())?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = try { std.sys.Fs.remove(tmp.clone())?; true } catch { _ => false }
+            return .Err(std.sys.IoKind.message(kind))
+        }
+    }
+    .Ok(())
+}
+
+priv fn fst_blob_ok(blob_path: str, format: FrameFormat, r: Receipt) -> Result<(), str> needs { FramesOs, std.sys.Fs } {
+    let bytes = fst_read_frame(blob_path, format)?
+    if bytes.len() != r.bytes {
+        return .Err("changed frame blob")
+    }
+    if frm_sha256_hex(bytes.view_of()) != r.blob {
+        return .Err("changed frame blob")
+    }
+    .Ok(())
+}
+
+priv fn fst_check_receipt(mut versions: Versions, path: str, expected: str, r: Receipt) -> Result<(), str> needs { FramesOs, std.sys.Fs } {
+    versions.verify(path.clone(), expected, { =>
+        match fst_read_receipt_file(path.clone()) {
+            .Ok(found) => {
+                if fst_receipt_eq(found, r) {
+                    .Ok(())
+                } else {
+                    .Err("different receipt")
+                }
+            }
+            .Err(e) => .Err(e)
+        }
+    })
+}
+
+priv fn fst_check_blob(mut versions: Versions, blob_path: str, expected: str, r: Receipt, format: FrameFormat) -> Result<(), str> needs { FramesOs, std.sys.Fs } {
+    versions.verify(blob_path.clone(), expected, { =>
+        fst_blob_ok(blob_path.clone(), format, r)
+    })
+}
+
+priv fn fst_sealed_pin(r: Receipt) -> str needs { FramesOs } {
+    let compact = fst_receipt_compact(r)
+    let json_bytes = std.bytes.of_str(compact)
+    frm_key_raw("sealed-receipt:v1", json_bytes)
+}
+
+priv fn fst_receipt_pin(proof: Frozen, r: Receipt) -> Result<str, str> needs { FramesOs } {
+    if Frozen.is_legacy_png(proof) {
+        return .Ok(fst_sealed_pin(r))
+    }
+    let enc = bin_encode_receipt(r)?
+    .Ok(frm_sha256_hex(enc.view_of()))
+}
+
+priv fn fst_pinned_locked(s: Store, proof: Frozen, frames: [i32], pinned: i32 -> Result<Receipt, str>, restore: i32 -> Result<Vec<u8>, str>, mut versions: Versions) -> Result<(Manifest, Report), str> needs { FramesOs, std.sys.Fs } {
+    let report = Report {
+        requested: frames.len()
+        hit_verified: 0u64
+        rematerialized: 0u64
+        rendered: 0u64
+        rejected: 0u64
+        runs: Vec.new<[i32; 3]>()
+    }
+    let restored = Vec.new<i32>()
+    let receipts = Vec.with_capacity<Receipt>(frames.len())
+    for f in frames {
+        let r = pinned(f)?
+        let expected_key = Frozen.frame_key(proof, f)?
+        if r.frame != f || r.key != expected_key {
+            return .Err("wrong pinned frame ${f}")
+        }
+        let path = fst_receipt_path(s.root.clone(), proof, r.key.clone())
+        let blob = s.blob(r)?
+        let pin = fst_receipt_pin(proof, r)?
+        let rec_ok = fst_check_receipt(mut versions, path.clone(), pin.clone(), r).is_ok()
+        if rec_ok {
+            if fst_check_blob(mut versions, blob.clone(), r.blob.clone(), r, proof.file_format).is_ok() {
+                receipts.push(fst_receipt_clone(r))
+                report.hit_verified = report.hit_verified + 1u64
+                continue
+            }
+        } else {
+            match fst_hit(s, proof, f, path.clone()) {
+                .Ok(pair) => {
+                    let other = pair.0
+                    if other.pixels != r.pixels {
+                        return .Err("pixel drift at frame ${f}")
+                    }
+                    receipts.push(other)
+                    report.hit_verified = report.hit_verified + 1u64
+                    continue
+                }
+                .Err(_) => {}
+            }
+        }
+        let rejected = try {
+            std.sys.Fs.exists(path.clone())?
+        } catch {
+            _ => false
+        }
+        let bytes = restore(f)?
+        let verified = verify_frame(proof, f, bytes.view_of())?
+        if !fst_receipt_eq(verified, r) {
+            return .Err("changed pinned frame ${f}")
+        }
+        if fst_check_blob(mut versions, blob.clone(), r.blob.clone(), r, proof.file_format).is_err() {
+            fst_replace(blob.clone(), bytes.view_of())?
+            let _ = fst_check_blob(mut versions, blob.clone(), r.blob.clone(), r, proof.file_format)?
+        }
+        let enc = fst_encode_receipt_for(proof, r)?
+        fst_replace(path.clone(), enc.view_of())?
+        let _ = fst_check_receipt(mut versions, path.clone(), pin.clone(), r)?
+        receipts.push(fst_receipt_clone(r))
+        restored.push(f)
+        if rejected {
+            report.rejected = report.rejected + 1u64
+        } else {
+            report.hit_verified = report.hit_verified + 1u64
+        }
+    }
+    report.rendered = restored.len()
+    let run_parts = frm_frame_runs(restored.view_of(), 1i32, 48u64)
+    for run in run_parts {
+        let first = run[0]
+        let last = run[run.len() - 1u64]
+        report.runs.push([first, last, 1i32])
+    }
+    let manifest = Manifest { frozen: fst_frozen_clone(proof), frames: receipts }
+    .Ok((manifest, report))
+}
+
+pub fn Store.resolve_pinned(s: Store, proof: Frozen, frames: [i32], pinned: i32 -> Receipt, restore: i32 -> Result<Vec<u8>, str>) -> Result<(Manifest, Report), str> needs { FramesOs, std.sys.Fs } {
+    let versions = Versions.new()
+    s.resolve_pinned_with(proof, frames, { f => .Ok(pinned(f)) }, restore, mut versions)
+}
+
+pub fn Store.resolve_pinned_with(s: Store, proof: Frozen, frames: [i32], pinned: i32 -> Result<Receipt, str>, restore: i32 -> Result<Vec<u8>, str>, mut versions: Versions) -> Result<(Manifest, Report), str> needs { FramesOs, std.sys.Fs } {
+    if frames.len() == 0u64 {
+        return .Err("expected ordered unique frames")
+    }
+    let i: u64 = 1u64
+    while i < frames.len() {
+        if !(frames[i - 1u64] < frames[i]) {
+            return .Err("expected ordered unique frames")
+        }
+        i = i + 1u64
+    }
+    let id = Frozen.take_id(proof)?
+    let pin_handle = s.pin()?
+    defer Store.unpin(pin_handle)
+    let flavor = std.path.host_flavor()
+    let leases_dir = std.path.join_in(flavor, s.root.clone(), "leases")
+    let lease_path = std.path.join_in(flavor, leases_dir, id.clone())
+    let lease_handle = fos_lock_open(lease_path, FOS_LOCK_EXCL)?
+    defer fos_lock_close(lease_handle)
+    fst_pinned_locked(s, proof, frames, pinned, restore, mut versions)
+}
+
+priv fn fst_materialize(dir: str, r: Receipt, bytes: [u8]) -> Result<bool, str> needs { FramesOs, std.sys.Fs } {
+    let dst = frm_frame_path_for(dir, r.frame, r.format)
+    let same = match frm_file_hash(dst.clone()) {
+        .Ok(h) => h == r.blob
+        .Err(_) => false
+    }
+    if same {
+        return .Ok(false)
+    }
+    frm_atomic_write(dst, bytes)?
+    .Ok(true)
+}
+
+priv fn fst_frame_error(out: Option<str>, f: i32, format: FrameFormat) -> str {
+    match out {
+        .Some(dir) => "invalid rendered frame ${f}: ${frm_frame_path_for(dir, f, format)}"
+        .None => "invalid rendered frame ${f}"
+    }
+}
+
+pub fn Store.resolve_with_provenance(s: Store, proof: Frozen, frames: [i32], step: i32, chunk: u64, out: Option<str>, render: ([i32], str) -> Result<Provenance, str>, notify: FrameEvent -> Result<(), str>) -> Result<(Manifest, Report), str> needs { FramesOs, std.sys.Fs } {
+    if frames.len() == 0u64 || step <= 0i32 || chunk == 0u64 {
+        return .Err("expected ordered unique frames, positive step and chunk size")
+    }
+    let oi: u64 = 1u64
+    while oi < frames.len() {
+        if !(frames[oi - 1u64] < frames[oi]) {
+            return .Err("expected ordered unique frames, positive step and chunk size")
+        }
+        oi = oi + 1u64
+    }
+    let id = Frozen.take_id(proof)?
+    let pin_handle = s.pin()?
+    defer Store.unpin(pin_handle)
+    let flavor = std.path.host_flavor()
+    let leases_dir = std.path.join_in(flavor, s.root.clone(), "leases")
+    let lease_path = std.path.join_in(flavor, leases_dir, id.clone())
+    let lease_handle = fos_lock_open(lease_path, FOS_LOCK_EXCL)?
+    defer fos_lock_close(lease_handle)
+    sweep(s.root.clone())
+    let report = Report {
+        requested: frames.len()
+        hit_verified: 0u64
+        rematerialized: 0u64
+        rendered: 0u64
+        rejected: 0u64
+        runs: Vec.new<[i32; 3]>()
+    }
+    let exact_take = true
+    let verified = Vec.new<Receipt>()
+    let missing = Vec.new<i32>()
+    for f in frames {
+        let key = Frozen.frame_key(proof, f)?
+        let path = fst_receipt_path(s.root.clone(), proof, key)
+        let existed = try {
+            std.sys.Fs.exists(path.clone())?
+        } catch {
+            _ => false
+        }
+        match fst_hit(s, proof, f, path.clone()) {
+            .Ok(pair) => {
+                let r = pair.0
+                let bytes = pair.1
+                let copied = match out.clone() {
+                    .Some(dir) => fst_materialize(dir, r, bytes.view_of())?
+                    .None => false
+                }
+                if copied {
+                    report.rematerialized = report.rematerialized + 1u64
+                }
+                verified.push(fst_receipt_clone(r))
+                report.hit_verified = report.hit_verified + 1u64
+                notify(FrameEvent.Hit { frame: f })?
+            }
+            .Err(_) => {
+                if existed {
+                    report.rejected = report.rejected + 1u64
+                }
+                missing.push(f)
+            }
+        }
+    }
+    let attempt: u64 = 0u64
+    let current = Vec.new<i32>()
+    for m in missing {
+        current.push(m)
+    }
+    while attempt < 2u64 {
+        let retry = Vec.new<i32>()
+        notify(FrameEvent.Pending { frames: current.clone() })?
+        let run_list = frm_frame_runs(current.view_of(), step, chunk)
+        for run in run_list {
+            let stage = Stage.new(s.root.clone())?
+            defer { let _ = Stage.close(move stage) }
+            let stage_frames = stage.frames.clone()
+            let first = run[0]
+            let last = run[run.len() - 1u64]
+            report.runs.push([first, last, step])
+            let prov = render(run.clone(), stage_frames.clone())?
+            let exact = if prov is .Exact { true } else { false }
+            if !exact {
+                exact_take = false
+            }
+            if current.len() > 0u64 && last == current[current.len() - 1u64] {
+                notify(FrameEvent.Rendered)?
+            }
+            report.rendered = report.rendered + run.len()
+            for f in run {
+                let frame_path = frm_frame_path_for(stage_frames.clone(), f, proof.file_format)
+                let valid = match fst_read_frame(frame_path, proof.file_format) {
+                    .Ok(bytes) => {
+                        match verify_frame(proof, f, bytes.view_of()) {
+                            .Ok(r) => {
+                                if exact {
+                                    let blob = s.blob(r)?
+                                    let unchanged = match frm_file_hash(blob.clone()) {
+                                        .Ok(h) => h == r.blob
+                                        .Err(_) => false
+                                    }
+                                    if !unchanged {
+                                        frm_atomic_write(blob.clone(), bytes.view_of())?
+                                    }
+                                    let receipt_path = fst_receipt_path(s.root.clone(), proof, r.key.clone())
+                                    let enc = fst_encode_receipt_for(proof, r)?
+                                    frm_atomic_write(receipt_path, enc.view_of())?
+                                }
+                                match out.clone() {
+                                    .Some(dir) => { let _ = fst_materialize(dir, r, bytes.view_of())? }
+                                    .None => {}
+                                }
+                                verified.push(fst_receipt_clone(r))
+                                notify(FrameEvent.Verified { frame: f })?
+                                true
+                            }
+                            .Err(_) => false
+                        }
+                    }
+                    .Err(_) => false
+                }
+                if !valid {
+                    if attempt == 0u64 {
+                        retry.push(f)
+                        report.rejected = report.rejected + 1u64
+                    } else {
+                        let msg = "${fst_frame_error(out.clone(), f, proof.file_format)} after retry"
+                        return .Err(msg)
+                    }
+                }
+            }
+        }
+        if retry.len() == 0u64 {
+            break
+        }
+        current.clear()
+        for r in retry {
+            current.push(r)
+        }
+        attempt = attempt + 1u64
+    }
+    verified.sort_by { a, b => {
+        if a.frame < b.frame { std.Ordering.Less }
+        else if a.frame > b.frame { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    } }
+    let manifest = Manifest { frozen: fst_frozen_clone(proof), frames: verified }
+    match out.clone() {
+        .Some(dir) => {
+            if exact_take {
+                if Frozen.is_legacy_png(proof) {
+                    let report_text = frm_report_to_json(report)
+                    let report_bytes = std.bytes.of_str(report_text)
+                    let report_path = std.path.join_in(std.path.host_flavor(), dir.clone(), "frame-report.json")
+                    frm_atomic_write(report_path, report_bytes.view_of())?
+                    let manifest_text = frm_manifest_to_json(manifest)
+                    let manifest_bytes = std.bytes.of_str(manifest_text)
+                    let manifest_path = std.path.join_in(std.path.host_flavor(), dir.clone(), "frames.json")
+                    frm_atomic_write(manifest_path, manifest_bytes.view_of())?
+                } else {
+                    let report_bytes = bin_encode_report(report)?
+                    let report_path = std.path.join_in(std.path.host_flavor(), dir.clone(), REPORT_FILE)
+                    frm_atomic_write(report_path, report_bytes.view_of())?
+                    let manifest_bytes = bin_encode_manifest(manifest)?
+                    let manifest_path = std.path.join_in(std.path.host_flavor(), dir.clone(), MANIFEST_FILE)
+                    frm_atomic_write(manifest_path, manifest_bytes.view_of())?
+                }
+            }
+        }
+        .None => {}
+    }
+    .Ok((manifest, report))
+}
+
+pub fn Store.resolve(s: Store, proof: Frozen, frames: [i32], step: i32, chunk: u64, out: Option<str>, render: ([i32], str) -> Result<(), str>) -> Result<(Manifest, Report), str> needs { FramesOs, std.sys.Fs } {
+    s.resolve_with_progress(proof, frames, step, chunk, out, render, { _ev => .Ok(()) })
+}
+
+pub fn Store.resolve_with_progress(s: Store, proof: Frozen, frames: [i32], step: i32, chunk: u64, out: Option<str>, render: ([i32], str) -> Result<(), str>, notify: FrameEvent -> Result<(), str>) -> Result<(Manifest, Report), str> needs { FramesOs, std.sys.Fs } {
+    s.resolve_with_provenance(proof, frames, step, chunk, out, { run, stage => {
+        render(run, stage)?
+        .Ok(.Exact)
+    } }, notify)
+}
+
+// Retire only our own delivery sidecars. A cold job may target a directory
+// containing unrelated, user-authored files of the same name.
+pub fn delivery_sidecars(dir: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let files = Vec.new<str>()
+    let manifest = std.path.join_in(flavor, dir.clone(), "frames.json")
+    let report = std.path.join_in(flavor, dir.clone(), "frame-report.json")
+    let bin_manifest = std.path.join_in(flavor, dir.clone(), MANIFEST_FILE)
+    let bin_report = std.path.join_in(flavor, dir.clone(), REPORT_FILE)
+    if fst_recognized_json(manifest.clone(), 0u8)? {
+        files.push(manifest)
+    }
+    if fst_recognized_json(report.clone(), 1u8)? {
+        files.push(report)
+    }
+    if fst_recognized_bin(bin_manifest.clone(), 0u8)? {
+        files.push(bin_manifest)
+    }
+    if fst_recognized_bin(bin_report.clone(), 1u8)? {
+        files.push(bin_report)
+    }
+    .Ok(files)
+}
+
+priv fn fst_meta_missing_ok(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let meta = try {
+        std.sys.Fs.lstat(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return .Ok(false)
+            }
+            return .Err(std.sys.IoKind.message(kind))
+        }
+    }
+    if meta.kind is .File {
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+
+priv fn fst_recognized_json(path: str, kind: u8) -> Result<bool, str> needs { std.sys.Fs } {
+    if !(fst_meta_missing_ok(path.clone())?) {
+        return .Ok(false)
+    }
+    let raw = try {
+        std.sys.Fs.read(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    if kind == 0u8 {
+        return match frm_manifest_from_json(raw.view_of()) {
+            .Ok(_) => .Ok(true)
+            .Err(_) => .Ok(false)
+        }
+    }
+    match frm_report_from_json(raw.view_of()) {
+        .Ok(_) => .Ok(true)
+        .Err(_) => .Ok(false)
+    }
+}
+
+priv fn fst_recognized_bin(path: str, kind: u8) -> Result<bool, str> needs { std.sys.Fs } {
+    if !(fst_meta_missing_ok(path.clone())?) {
+        return .Ok(false)
+    }
+    let raw = try {
+        std.sys.Fs.read(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    if kind == 0u8 {
+        return match bin_decode_manifest(raw.view_of()) {
+            .Ok(_) => .Ok(true)
+            .Err(_) => .Ok(false)
+        }
+    }
+    match bin_decode_report(raw.view_of()) {
+        .Ok(_) => .Ok(true)
+        .Err(_) => .Ok(false)
+    }
+}
+
+// Retire a previous cached delivery when an uncached take replaces it.
+pub fn retire_delivery(dir: str) -> Result<(), str> needs { FramesOs, std.sys.Fs } {
+    let files = delivery_sidecars(dir.clone())?
+    for path in files {
+        try {
+            std.sys.Fs.remove(path.clone())?
+        } catch {
+            std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+        }
+        frm_sync_dir(dir.clone())?
+    }
+    .Ok(())
+}
+
+pub fn render_once(out: str, size: Option<[u32; 2]>, frames: [i32], step: i32, chunk: u64, render: ([i32], str) -> Result<(), str>) -> Result<Vec<ImageStats>, str> needs { FramesOs, std.sys.Fs } {
+    render_once_with_progress(out, size, frames, step, chunk, render, { _ev => .Ok(()) })
+}
+
+pub fn render_once_with_progress(out: str, size: Option<[u32; 2]>, frames: [i32], step: i32, chunk: u64, render: ([i32], str) -> Result<(), str>, notify: FrameEvent -> Result<(), str>) -> Result<Vec<ImageStats>, str> needs { FramesOs, std.sys.Fs } {
+    render_once_with_format(out, size, .Png, frames, step, chunk, render, notify)
+}
+
+pub fn render_once_with_format(out: str, size: Option<[u32; 2]>, format: FrameFormat, frames: [i32], step: i32, chunk: u64, render: ([i32], str) -> Result<(), str>, notify: FrameEvent -> Result<(), str>) -> Result<Vec<ImageStats>, str> needs { FramesOs, std.sys.Fs } {
+    if frames.len() == 0u64 || step <= 0i32 || chunk == 0u64 {
+        return .Err("expected ordered unique frames, positive step and chunk size")
+    }
+    let oi: u64 = 1u64
+    while oi < frames.len() {
+        if !(frames[oi - 1u64] < frames[oi]) {
+            return .Err("expected ordered unique frames, positive step and chunk size")
+        }
+        oi = oi + 1u64
+    }
+    sweep(out.clone())
+    let stage = Stage.new(out.clone())?
+    defer { let _ = Stage.close(move stage) }
+    let stage_frames = stage.frames.clone()
+    let run_list = frm_frame_runs(frames, step, chunk)
+    for run in run_list {
+        render(run, stage_frames.clone())?
+    }
+    notify(FrameEvent.Rendered)?
+    let result = Vec.with_capacity<ImageStats>(frames.len())
+    for f in frames {
+        let stats = fst_inspect_frame(out.clone(), stage_frames.clone(), size, format, f)?
+        notify(FrameEvent.Verified { frame: f })?
+        if result.len() == 0u64 {
+            retire_delivery(out.clone())?
+        }
+        let public = frm_frame_path_for(out.clone(), f, format)
+        let src = frm_frame_path_for(stage_frames.clone(), f, format)
+        try {
+            std.sys.Fs.rename(src.clone(), public.clone())?
+        } catch {
+            std.sys.IoError { .. } => { return .Err("publish ${public}") }
+        }
+        result.push(stats)
+    }
+    .Ok(result)
+}
+
+priv fn fst_inspect_frame(out: str, stage_frames: str, size: Option<[u32; 2]>, format: FrameFormat, f: i32) -> Result<ImageStats, str> needs { FramesOs, std.sys.Fs } {
+    let pub_path = frm_frame_path_for(out.clone(), f, format)
+    let ctx = "invalid rendered frame ${f}: ${pub_path}"
+    let src = frm_frame_path_for(stage_frames, f, format)
+    let bytes = match fst_read_frame(src, format) {
+        .Ok(b) => b
+        .Err(_) => { return .Err(ctx) }
+    }
+    if format.is_exr() {
+        let info = match fos_call_exr(bytes.view_of(), size) {
+            .Ok(v) => v
+            .Err(e) => { return .Err("${ctx}: ${e}") }
+        }
+        if format == .OpenExrMultilayer && !info.has_named_layers {
+            return .Err("${ctx}: expected multilayer EXR with named layers")
+        }
+        return .Ok(info.stats)
+    }
+    let expected: [u32; 2] = match size {
+        .Some(s) => s
+        .None => {
+            if bytes.len() < 24u64 {
+                return .Err(ctx)
+            }
+            let w = std.bytes.load_u32_be(bytes, 16u64)
+            let h = std.bytes.load_u32_be(bytes, 20u64)
+            [w, h]
+        }
+    }
+    let color = Vec.new<u8>()
+    let fast = match png_check_png(bytes.view_of(), expected, true, mut color) {
+        .Ok(v) => v
+        .Err(e) => { return .Err("${ctx}: ${e}") }
+    }
+    let dec = match fast {
+        .Some(img) => img
+        .None => match png_decode_image(bytes.view_of(), expected) {
+            .Ok(img) => img
+            .Err(e) => { return .Err("${ctx}: ${e}") }
+        }
+    }
+    .Ok(fst_png_image_stats(dec))
+}
+
+priv fn fst_u16_to_u8(v: u16) -> u8 {
+    (((v.to_u32() + 128u32) / 257u32) & 255u32).to_u8()
+}
+
+priv fn fst_read_u16_le(data: [u8], off: u64) -> u16 {
+    data[off].to_u16() | (data[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn fst_png_image_stats(img: PngImage) -> ImageStats {
+    let w = img.width
+    let h = img.height
+    let pixel_count = w.to_u64() * h.to_u64()
+    let ch = img.channels.to_u64()
+    let bps: u64 = if img.bits == 16u8 { 2u64 } else { 1u64 }
+    let in_pixel = ch * bps
+    if !img.alpha {
+        let rgb = Vec.with_capacity<u8>(pixel_count * 3u64)
+        let i: u64 = 0u64
+        while i < pixel_count {
+            let base = i * in_pixel
+            if img.bits == 8u8 {
+                if ch == 1u64 {
+                    let l = img.pixels[base]
+                    rgb.push_byte(l)
+                    rgb.push_byte(l)
+                    rgb.push_byte(l)
+                } else {
+                    rgb.push_byte(img.pixels[base])
+                    rgb.push_byte(img.pixels[base + 1u64])
+                    rgb.push_byte(img.pixels[base + 2u64])
+                }
+            } else {
+                if ch == 1u64 {
+                    let l = fst_u16_to_u8(fst_read_u16_le(img.pixels, base))
+                    rgb.push_byte(l)
+                    rgb.push_byte(l)
+                    rgb.push_byte(l)
+                } else {
+                    rgb.push_byte(fst_u16_to_u8(fst_read_u16_le(img.pixels, base)))
+                    rgb.push_byte(fst_u16_to_u8(fst_read_u16_le(img.pixels, base + 2u64)))
+                    rgb.push_byte(fst_u16_to_u8(fst_read_u16_le(img.pixels, base + 4u64)))
+                }
+            }
+            i = i + 1u64
+        }
+        return compute_stats_rgb8(w, h, rgb.view_of())
+    }
+    let rgba = Vec.with_capacity<u8>(pixel_count * 4u64)
+    let i: u64 = 0u64
+    while i < pixel_count {
+        let base = i * in_pixel
+        if img.bits == 8u8 {
+            if ch == 2u64 {
+                let l = img.pixels[base]
+                rgba.push_byte(l)
+                rgba.push_byte(l)
+                rgba.push_byte(l)
+                rgba.push_byte(img.pixels[base + 1u64])
+            } else {
+                rgba.push_byte(img.pixels[base])
+                rgba.push_byte(img.pixels[base + 1u64])
+                rgba.push_byte(img.pixels[base + 2u64])
+                rgba.push_byte(img.pixels[base + 3u64])
+            }
+        } else {
+            if ch == 2u64 {
+                let l = fst_u16_to_u8(fst_read_u16_le(img.pixels, base))
+                rgba.push_byte(l)
+                rgba.push_byte(l)
+                rgba.push_byte(l)
+                rgba.push_byte(fst_u16_to_u8(fst_read_u16_le(img.pixels, base + 2u64)))
+            } else {
+                rgba.push_byte(fst_u16_to_u8(fst_read_u16_le(img.pixels, base)))
+                rgba.push_byte(fst_u16_to_u8(fst_read_u16_le(img.pixels, base + 2u64)))
+                rgba.push_byte(fst_u16_to_u8(fst_read_u16_le(img.pixels, base + 4u64)))
+                rgba.push_byte(fst_u16_to_u8(fst_read_u16_le(img.pixels, base + 6u64)))
+            }
+        }
+        i = i + 1u64
+    }
+    compute_stats_rgba8(w, h, rgba.view_of())
+}

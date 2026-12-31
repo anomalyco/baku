@@ -1,6 +1,6 @@
 //! Geometry-node and animation evaluation for the scene writer.
 //!
-//! These helpers let the C ABI mutate a [`ba_blend::writer::Scene`] using the
+//! These helpers let the C ABI mutate a [`ba_data_abi::blend::writer::Scene`] using the
 //! native GPU/CPU implementations: [`geonodes`] runs a real two-node
 //! `TransformGeometry` -> `SubdivideMesh` graph, and [`animate`] samples a
 //! native armature rig from .blend bytes. Both functions validate all inputs
@@ -34,7 +34,7 @@
 use std::collections::HashSet;
 
 use anyhow::{Context, Result, bail, ensure};
-use ba_blend::writer::{Geometry, Scene};
+use ba_data_abi::blend::writer::{Geometry, Scene};
 use ba_geonodes_gpu::{
     AnimatedRig, Engine, Mat4, Mesh, Node, NodeGraph, SocketValue, Topology, Vec2, Vec3,
 };
@@ -432,7 +432,7 @@ pub fn geonodes(scene: &mut Scene, index: usize, transform: [f32; 16], levels: u
 /// target vertex counts before any scene mesh is modified.
 pub fn animate(scene: &mut Scene, source: &[u8], armature: &str, frame: f32) -> Result<()> {
     ensure!(frame.is_finite(), "non-finite frame");
-    let file = ba_blend::Blend::parse(source).context("parse animation source")?;
+    let file = ba_data_abi::blend::Blend::parse(source).context("parse animation source")?;
     let armature_object = file
         .objects()
         .find(|object| object.name == armature)
@@ -540,8 +540,8 @@ pub fn animate(scene: &mut Scene, source: &[u8], armature: &str, frame: f32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_blend::Compression;
-    use ba_blend::writer::{MeshObject, Shader};
+    use ba_data_abi::blend::Compression;
+    use ba_data_abi::blend::writer::{MeshObject, Shader};
 
     fn shader(name: &str) -> Shader {
         Shader {

@@ -2,7 +2,7 @@
 //! Store input keys in frame-major order and resolve RNA once at binding.
 //! Every other action (including NLA and modifiers) uses the general evaluator.
 use crate::{armature::Transform, pose::PosePlan};
-use ba_blend::rig::{Action, AnimData};
+use ba_data_abi::blend::rig::{Action, AnimData};
 
 enum Channel {
     Location(usize),

@@ -1,0 +1,2055 @@
+namespace ba_data
+
+// Mesh, cache, Alembic, USD, shape-key, multires, metaball, curve, font,
+// strand, particle-hair, curve-deform and noise operations
+// (opcode range 0x0180..=0x01FF).
+
+priv const BM_OP_MESH_LIST: u32 = 0x0180u32
+priv const BM_OP_MESH_GET: u32 = 0x0181u32
+priv const BM_OP_MESH_GENERIC_ATTRS: u32 = 0x0182u32
+priv const BM_OP_MESH_BEVEL_WEIGHTS: u32 = 0x0183u32
+priv const BM_OP_MESH_SELECTED_FACES: u32 = 0x0184u32
+priv const BM_OP_MESH_SET_POSITIONS_PLAN: u32 = 0x0185u32
+
+priv const BM_OP_CACHE_READ_FILE: u32 = 0x0190u32
+priv const BM_OP_CACHE_MESH_CACHE_TYPE: u32 = 0x0191u32
+priv const BM_OP_CACHE_MDD: u32 = 0x0192u32
+priv const BM_OP_CACHE_PC2: u32 = 0x0193u32
+priv const BM_OP_CACHE_PARSE_BPHYS: u32 = 0x0194u32
+priv const BM_OP_CACHE_PARSE_BPHYS_PARTICLES: u32 = 0x0195u32
+priv const BM_OP_CACHE_SHARPNESS: u32 = 0x0196u32
+priv const BM_OP_CACHE_AXIS: u32 = 0x0197u32
+priv const BM_OP_ABC_PARSE: u32 = 0x0198u32
+priv const BM_OP_ABC_MESH_PATHS: u32 = 0x0199u32
+priv const BM_OP_ABC_FIXED_INFO: u32 = 0x019Au32
+priv const BM_OP_ABC_POSITIONS_AT: u32 = 0x019Bu32
+priv const BM_OP_ABC_READ_MESH: u32 = 0x019Cu32
+priv const BM_OP_ABC_READ_ALEMBIC_MESH: u32 = 0x019Du32
+priv const BM_OP_ABC_ALEMBIC_POSITIONS: u32 = 0x019Eu32
+priv const BM_OP_ABC_RELEASE: u32 = 0x019Fu32
+
+priv const BM_OP_USD_PARSE: u32 = 0x01A0u32
+priv const BM_OP_USD_READ_MESH: u32 = 0x01A1u32
+priv const BM_OP_USD_POSITIONS_AT: u32 = 0x01A2u32
+priv const BM_OP_USD_READ_USD_MESH: u32 = 0x01A3u32
+priv const BM_OP_USD_RELEASE: u32 = 0x01A4u32
+
+priv const BM_OP_SHAPE_KEYS: u32 = 0x01A8u32
+
+priv const BM_OP_MR_SETTINGS_READ: u32 = 0x01B0u32
+priv const BM_OP_MR_DISPLACEMENTS: u32 = 0x01B1u32
+priv const BM_OP_METABALLS_TESSELLATE: u32 = 0x01B2u32
+priv const BM_OP_CURVES_TESSELLATE: u32 = 0x01B3u32
+priv const BM_OP_CURVES_DEFORM_READ: u32 = 0x01B4u32
+priv const BM_OP_CURVES_DEFORM_LENGTH: u32 = 0x01B5u32
+priv const BM_OP_CURVES_DEFORM_SAMPLE: u32 = 0x01B6u32
+priv const BM_OP_CURVES_DEFORM_RELEASE: u32 = 0x01B7u32
+priv const BM_OP_FONT_TESSELLATE: u32 = 0x01B8u32
+
+priv const BM_OP_STRANDS_POINTCLOUD: u32 = 0x01C0u32
+priv const BM_OP_STRANDS_TRY_RENDER_PROXY: u32 = 0x01C1u32
+priv const BM_OP_STRANDS_TRY_ATTRIBUTES: u32 = 0x01C2u32
+priv const BM_OP_STRANDS_TESSELLATE: u32 = 0x01C3u32
+priv const BM_OP_STRANDS_TESSELLATE_LIMIT: u32 = 0x01C4u32
+priv const BM_OP_STRANDS_PARTICLE_PATHS: u32 = 0x01C5u32
+
+priv const BM_OP_HAIR_STRANDS_WITH_OPTIONS: u32 = 0x01D0u32
+priv const BM_OP_HAIR_INIT_MV_JIT: u32 = 0x01D1u32
+priv const BM_OP_HAIR_INFO: u32 = 0x01D2u32
+priv const BM_OP_HAIR_SAMPLE_PARENT_PATH: u32 = 0x01D3u32
+priv const BM_OP_HAIR_SHAPE_RADIUS: u32 = 0x01D4u32
+priv const BM_OP_HAIR_PLACE_CHILD: u32 = 0x01D5u32
+priv const BM_OP_HAIR_MEAN_VALUE_WEIGHTS: u32 = 0x01D6u32
+priv const BM_OP_HAIR_BLI_TURBULENCE: u32 = 0x01D7u32
+
+// ---------------------------------------------------------------------------
+// Generic wire helpers
+// ---------------------------------------------------------------------------
+
+priv fn bm_fail_str(wfp: u64, wctx: u64, msg: str) -> i32 needs { DataOs } {
+    DataOs.write_out(wfp, wctx, std.bytes.of_str(msg))
+    return 1i32
+}
+
+priv fn bm_w_blend_err(mut w: W, e: ba_blend.BlendError) {
+    match e {
+        .Invalid { msg } => {
+            w.u8(0u8)
+            w.str(msg)
+        }
+        .Io { msg } => {
+            w.u8(1u8)
+            w.str(msg)
+        }
+    }
+}
+
+priv fn bm_r_count(mut r: R, min_elem: u64) -> Result<u64, str> {
+    let n = r.u64()?
+    if min_elem > 0u64 && n > r.rem() / min_elem {
+        return .Err("truncated ba_data list")
+    }
+    return .Ok(n)
+}
+
+priv fn bm_w_opt_u32s(mut w: W, v: Option<Vec<u32>>) {
+    if v is .Some(xs) {
+        w.bool(true)
+        w.u32s(xs)
+    } else {
+        w.bool(false)
+    }
+}
+
+priv fn bm_w_opt_f32s(mut w: W, v: Option<Vec<f32>>) {
+    if v is .Some(xs) {
+        w.bool(true)
+        w.f32s(xs)
+    } else {
+        w.bool(false)
+    }
+}
+
+priv fn bm_w_opt_f32_3s(mut w: W, v: Option<Vec<[f32; 3]>>) {
+    if v is .Some(xs) {
+        w.bool(true)
+        w.f32_3s(xs)
+    } else {
+        w.bool(false)
+    }
+}
+
+priv fn bm_w_opt_f32_4s(mut w: W, v: Option<Vec<[f32; 4]>>) {
+    if v is .Some(xs) {
+        w.bool(true)
+        w.f32_4s(xs)
+    } else {
+        w.bool(false)
+    }
+}
+
+priv fn bm_r_opt_mat4(mut r: R) -> Result<Option<[[f32; 4]; 4]>, str> {
+    if r.bool()? {
+        return .Ok(.Some(r.mat4()?))
+    }
+    return .Ok(.None)
+}
+
+// ---------------------------------------------------------------------------
+// Mesh-domain wire codec
+// ---------------------------------------------------------------------------
+
+priv fn bm_w_domain(mut w: W, d: ba_blend.MeshDomain) {
+    let tag: u8 = match d {
+        .Point => 0u8
+        .Edge => 1u8
+        .Face => 2u8
+        .Corner => 3u8
+        .Other => 4u8
+    }
+    w.u8(tag)
+}
+
+priv fn bm_r_domain(mut r: R) -> Result<ba_blend.MeshDomain, str> {
+    let tag = r.u8()?
+    match tag {
+        0u8 => return .Ok(.Point)
+        1u8 => return .Ok(.Edge)
+        2u8 => return .Ok(.Face)
+        3u8 => return .Ok(.Corner)
+        4u8 => return .Ok(.Other)
+        _ => return .Err("invalid mesh domain")
+    }
+}
+
+priv fn bm_w_attr_values(mut w: W, v: ba_blend.AttributeValues) {
+    match v {
+        .Bool { values } => {
+            w.u8(0u8)
+            w.bools(values)
+        }
+        .Int { values } => {
+            w.u8(1u8)
+            w.i32s(values)
+        }
+        .Float { values } => {
+            w.u8(2u8)
+            w.f32s(values)
+        }
+        .Vector { values } => {
+            w.u8(3u8)
+            w.f32_3s(values)
+        }
+    }
+}
+
+priv fn bm_w_generic_attr(mut w: W, a: ba_blend.GenericAttribute) {
+    w.str(a.name)
+    bm_w_domain(mut w, a.domain)
+    bm_w_attr_values(mut w, a.values)
+    w.bool(a.single)
+}
+
+priv fn bm_w_generic_attrs(mut w: W, xs: [ba_blend.GenericAttribute]) {
+    w.u64(xs.len())
+    let i = 0u64
+    while i < xs.len() {
+        bm_w_generic_attr(mut w, xs[i])
+        i += 1u64
+    }
+}
+
+priv fn bm_w_float2_attr(mut w: W, a: ba_blend.Float2Attribute) {
+    w.str(a.name)
+    bm_w_domain(mut w, a.domain)
+    w.f32_2s(a.values)
+}
+
+priv fn bm_r_float2_attr(mut r: R) -> Result<ba_blend.Float2Attribute, str> {
+    let name = r.str()?
+    let domain = bm_r_domain(mut r)?
+    let values = r.f32_2s()?
+    return .Ok(ba_blend.Float2Attribute {
+        name: name,
+        domain: domain,
+        values: values,
+    })
+}
+
+priv fn bm_w_float2_attrs(mut w: W, xs: [ba_blend.Float2Attribute]) {
+    w.u64(xs.len())
+    let i = 0u64
+    while i < xs.len() {
+        bm_w_float2_attr(mut w, xs[i])
+        i += 1u64
+    }
+}
+
+priv fn bm_r_float2_attrs(mut r: R) -> Result<Vec<ba_blend.Float2Attribute>, str> {
+    let n = bm_r_count(mut r, 1u64)?
+    let out = Vec.with_capacity<ba_blend.Float2Attribute>(n)
+    let i = 0u64
+    while i < n {
+        out.push(bm_r_float2_attr(mut r)?)
+        i += 1u64
+    }
+    return .Ok(out)
+}
+
+priv fn bm_w_color_attr(mut w: W, a: ba_blend.ColorAttribute) {
+    w.str(a.name)
+    bm_w_domain(mut w, a.domain)
+    w.f32_4s(a.values)
+}
+
+priv fn bm_w_color_attrs(mut w: W, xs: [ba_blend.ColorAttribute]) {
+    w.u64(xs.len())
+    let i = 0u64
+    while i < xs.len() {
+        bm_w_color_attr(mut w, xs[i])
+        i += 1u64
+    }
+}
+
+priv fn bm_w_opt_custom_normals(mut w: W, c: Option<ba_blend.CustomNormals>) {
+    match c {
+        .None => {
+            w.u8(0u8)
+        }
+        .Some(cn) => {
+            match cn {
+                .Float { domain, values } => {
+                    w.u8(1u8)
+                    bm_w_domain(mut w, domain)
+                    w.f32_3s(values)
+                }
+                .Encoded { domain, values } => {
+                    w.u8(2u8)
+                    bm_w_domain(mut w, domain)
+                    w.u64(values.len())
+                    let i = 0u64
+                    while i < values.len() {
+                        let p = values[i]
+                        w.i16(p[0])
+                        w.i16(p[1])
+                        i += 1u64
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn bm_r_opt_custom_normals(mut r: R) -> Result<Option<ba_blend.CustomNormals>, str> {
+    let tag = r.u8()?
+    if tag == 0u8 {
+        return .Ok(.None)
+    }
+    if tag == 1u8 {
+        let domain = bm_r_domain(mut r)?
+        let values = r.f32_3s()?
+        return .Ok(.Some(.Float { domain: domain, values: values }))
+    }
+    if tag == 2u8 {
+        let domain = bm_r_domain(mut r)?
+        let n = bm_r_count(mut r, 4u64)?
+        let values = Vec.with_capacity<[i16; 2]>(n)
+        let i = 0u64
+        while i < n {
+            let a = r.i16()?
+            let b = r.i16()?
+            values.push([a, b])
+            i += 1u64
+        }
+        return .Ok(.Some(.Encoded { domain: domain, values: values }))
+    }
+    return .Err("invalid custom normals tag")
+}
+
+priv fn bm_r_edges(mut r: R) -> Result<Vec<[i32; 2]>, str> {
+    let n = bm_r_count(mut r, 8u64)?
+    let out = Vec.with_capacity<[i32; 2]>(n)
+    let i = 0u64
+    while i < n {
+        let a = r.i32()?
+        let b = r.i32()?
+        out.push([a, b])
+        i += 1u64
+    }
+    return .Ok(out)
+}
+
+priv fn bm_r_weights(mut r: R) -> Result<Vec<Vec<(u32, f32)>>, str> {
+    let n = bm_r_count(mut r, 8u64)?
+    let out = Vec.with_capacity<Vec<(u32, f32)>>(n)
+    let gi = 0u64
+    while gi < n {
+        let m = bm_r_count(mut r, 8u64)?
+        let grp = Vec.with_capacity<(u32, f32)>(m)
+        let pi = 0u64
+        while pi < m {
+            let g = r.u32()?
+            let wt = r.f32()?
+            grp.push((g, wt))
+            pi += 1u64
+        }
+        out.push(grp)
+        gi += 1u64
+    }
+    return .Ok(out)
+}
+
+priv fn bm_w_mesh(mut w: W, m: ba_blend.Mesh) {
+    w.u64(m.old)
+    w.str(m.name)
+    w.f32_3s(m.positions)
+    w.u64(m.edges.len())
+    let ei = 0u64
+    while ei < m.edges.len() {
+        let e = m.edges[ei]
+        w.i32(e[0])
+        w.i32(e[1])
+        ei += 1u64
+    }
+    w.i32s(m.corner_verts)
+    w.i32s(m.corner_edges)
+    w.i32s(m.face_offsets)
+    w.f32_2s(m.uvs)
+    bm_w_float2_attrs(mut w, m.uv_maps)
+    bm_w_float2_attrs(mut w, m.float2_attributes)
+    w.i32s(m.material_indices)
+    w.bools(m.sharp_face)
+    w.bools(m.sharp_edge)
+    w.strs(m.vertex_groups)
+    w.u64(m.weights.len())
+    let gi = 0u64
+    while gi < m.weights.len() {
+        let grp = m.weights[gi]
+        w.u64(grp.len())
+        let pi = 0u64
+        while pi < grp.len() {
+            let pair = grp[pi]
+            w.u32(pair.0)
+            w.f32(pair.1)
+            pi += 1u64
+        }
+        gi += 1u64
+    }
+    bm_w_opt_custom_normals(mut w, m.custom_normals)
+    w.f32_3s(m.normals)
+    bm_w_color_attrs(mut w, m.colors)
+}
+
+priv fn bm_r_mesh(mut r: R) -> Result<ba_blend.Mesh, str> {
+    let out = ba_blend.Mesh.empty()
+    out.old = r.u64()?
+    out.name = r.str()?
+    out.positions = r.f32_3s()?
+    out.edges = bm_r_edges(mut r)?
+    out.corner_verts = r.i32s()?
+    out.corner_edges = r.i32s()?
+    out.face_offsets = r.i32s()?
+    out.uvs = r.f32_2s()?
+    out.uv_maps = bm_r_float2_attrs(mut r)?
+    out.float2_attributes = bm_r_float2_attrs(mut r)?
+    out.material_indices = r.i32s()?
+    out.sharp_face = r.bools()?
+    out.sharp_edge = r.bools()?
+    out.vertex_groups = r.strs()?
+    out.weights = bm_r_weights(mut r)?
+    out.custom_normals = bm_r_opt_custom_normals(mut r)?
+    out.normals = r.f32_3s()?
+    let cn = bm_r_count(mut r, 1u64)?
+    let colors = Vec.with_capacity<ba_blend.ColorAttribute>(cn)
+    let ci = 0u64
+    while ci < cn {
+        let name = r.str()?
+        let domain = bm_r_domain(mut r)?
+        let values = r.f32_4s()?
+        colors.push(ba_blend.ColorAttribute { name: name, domain: domain, values: values })
+        ci += 1u64
+    }
+    out.colors = colors
+    return .Ok(out)
+}
+
+priv fn bm_w_opt_mesh(mut w: W, m: Option<ba_blend.Mesh>) {
+    if m is .Some(x) {
+        w.bool(true)
+        bm_w_mesh(mut w, x)
+    } else {
+        w.bool(false)
+    }
+}
+
+priv fn bm_w_seq_opts(mut w: W, o: ba_blend.MeshSeqReadOptions) {
+    w.bool(o.read_vert)
+    w.bool(o.read_poly)
+    w.bool(o.read_uv)
+    w.bool(o.read_color)
+    w.bool(o.read_attributes)
+    w.bool(o.interpolate)
+    w.f32(o.scale)
+    w.str(o.velocity_name)
+    w.f32(o.velocity_factor)
+    w.strs(o.material_names)
+}
+
+priv fn bm_r_seq_opts(mut r: R) -> Result<ba_blend.MeshSeqReadOptions, str> {
+    let read_vert = r.bool()?
+    let read_poly = r.bool()?
+    let read_uv = r.bool()?
+    let read_color = r.bool()?
+    let read_attributes = r.bool()?
+    let interpolate = r.bool()?
+    let scale = r.f32()?
+    let velocity_name = r.str()?
+    let velocity_factor = r.f32()?
+    let material_names = r.strs()?
+    return .Ok(ba_blend.MeshSeqReadOptions {
+        read_vert: read_vert,
+        read_poly: read_poly,
+        read_uv: read_uv,
+        read_color: read_color,
+        read_attributes: read_attributes,
+        interpolate: interpolate,
+        scale: scale,
+        velocity_name: velocity_name,
+        velocity_factor: velocity_factor,
+        material_names: material_names,
+    })
+}
+
+priv fn bm_w_bphys(mut w: W, f: ba_blend.BphysParticleFrame) {
+    w.u64(f.totpoint)
+    bm_w_opt_u32s(mut w, f.indices)
+    bm_w_opt_f32_3s(mut w, f.locations)
+    bm_w_opt_f32_3s(mut w, f.velocities)
+    bm_w_opt_f32_4s(mut w, f.rotations)
+    bm_w_opt_f32_3s(mut w, f.avelocities)
+    bm_w_opt_f32s(mut w, f.sizes)
+    bm_w_opt_f32_3s(mut w, f.times)
+}
+
+
+priv fn bm_w_frame(
+    mut w: W,
+    mesh: ba_blend.Mesh,
+    generic_attributes: [ba_blend.GenericAttribute],
+    velocities: Option<Vec<[f32; 3]>>,
+    topology_varying: bool,
+) {
+    bm_w_mesh(mut w, mesh)
+    bm_w_generic_attrs(mut w, generic_attributes)
+    bm_w_opt_f32_3s(mut w, velocities)
+    w.bool(topology_varying)
+}
+
+priv fn bm_w_key_block(mut w: W, b: ba_blend.KeyBlock) {
+    w.str(b.name)
+    w.f32_3s(b.positions)
+    w.u64(b.relative)
+    w.f32(b.value)
+    w.f32(b.slider_min)
+    w.f32(b.slider_max)
+    w.f32(b.position)
+    w.i32(b.interpolation)
+    w.bool(b.muted)
+    w.str(b.vertex_group)
+}
+
+priv fn bm_w_shape_keys(mut w: W, k: ba_blend.ShapeKeys) {
+    w.u64(k.old)
+    w.str(k.name)
+    w.bool(k.relative)
+    w.f32(k.time)
+    w.u64(k.basis)
+    w.u64(k.blocks.len())
+    let i = 0u64
+    while i < k.blocks.len() {
+        bm_w_key_block(mut w, k.blocks[i])
+        i += 1u64
+    }
+}
+
+priv fn bm_w_multires_settings(mut w: W, s: ba_blend.MultiresSettings) {
+    w.u32(s.level)
+    w.u32(s.sculpt_level)
+    w.u32(s.render_level)
+    w.u32(s.total_level)
+    w.u32(s.quality)
+    w.u32(s.flags)
+    w.i32(s.boundary_smooth)
+    w.i32(s.uv_smooth)
+    w.bool(s.simple)
+}
+
+priv fn bm_w_displacements(mut w: W, g: ba_blend.DisplacementGrids) {
+    w.u64(g.grid_size)
+    w.u64(g.grids.len())
+    let i = 0u64
+    while i < g.grids.len() {
+        match g.grids[i] {
+            .None => {
+                w.u8(0u8)
+            }
+            .Some(grid) => {
+                w.u8(1u8)
+                w.f32_3s(grid)
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn bm_w_point_attr_values(mut w: W, v: ba_blend.PointAttrValues) {
+    match v {
+        .Float(xs) => {
+            w.u8(0u8)
+            w.f32s(xs)
+        }
+        .Float3(xs) => {
+            w.u8(1u8)
+            w.f32_3s(xs)
+        }
+        .Float4(xs) => {
+            w.u8(2u8)
+            w.f32_4s(xs)
+        }
+        .Int(xs) => {
+            w.u8(3u8)
+            w.i32s(xs)
+        }
+    }
+}
+
+priv fn bm_w_pointcloud(mut w: W, d: ba_blend.PointCloudData) {
+    w.u64(d.count)
+    w.f32_3s(d.positions)
+    w.f32s(d.radii)
+    w.u64(d.attrs.len())
+    let i = 0u64
+    while i < d.attrs.len() {
+        let pair = d.attrs[i]
+        w.str(pair.0)
+        bm_w_point_attr_values(mut w, pair.1)
+        i += 1u64
+    }
+}
+
+priv fn bm_w_strand_attr(mut w: W, a: ba_blend.StrandAttribute) {
+    w.str(a.name)
+    w.bool(a.per_strand)
+    w.u8(a.width)
+    w.f32s(a.values)
+}
+
+priv fn bm_w_strand_attrs(mut w: W, xs: [ba_blend.StrandAttribute]) {
+    w.u64(xs.len())
+    let i = 0u64
+    while i < xs.len() {
+        bm_w_strand_attr(mut w, xs[i])
+        i += 1u64
+    }
+}
+
+priv fn bm_w_dupli_strand(mut w: W, d: ba_blend.DupliStrand) {
+    w.u64(d.particle_index)
+    w.u64(d.parent_index)
+    w.u64(d.parent_face)
+    w.f32_4(d.parent_fuv)
+    w.f32(d.size)
+}
+
+priv fn bm_w_strand_set(mut w: W, s: ba_blend.StrandSet) {
+    w.f32_3s(s.positions)
+    w.f32s(s.radii)
+    w.u32s(s.offsets)
+    w.u64(s.material_slot)
+    w.u64(s.emission.len())
+    let ei = 0u64
+    while ei < s.emission.len() {
+        let e = s.emission[ei]
+        w.u64(e.0)
+        w.f32_4(e.1)
+        ei += 1u64
+    }
+    w.u64(s.emission_corners.len())
+    let ci = 0u64
+    while ci < s.emission_corners.len() {
+        let c = s.emission_corners[ci]
+        w.u32(c[0])
+        w.u32(c[1])
+        w.u32(c[2])
+        w.u32(c[3])
+        ci += 1u64
+    }
+    w.u64(s.dupli.len())
+    let di = 0u64
+    while di < s.dupli.len() {
+        bm_w_dupli_strand(mut w, s.dupli[di])
+        di += 1u64
+    }
+}
+
+priv fn bm_r_hair_opts(mut r: R) -> Result<ba_blend.HairEvalOptions, str> {
+    let simplify_child = r.f32()?
+    let use_simplify = r.bool()?
+    let use_render_params = r.bool()?
+    let obmat_rot = r.mat3()?
+    let obmat_inv = bm_r_opt_mat4(mut r)?
+    let frame = r.opt_f32()?
+    let for_dupli = r.bool()?
+    return .Ok(ba_blend.HairEvalOptions {
+        simplify_child: simplify_child,
+        use_simplify: use_simplify,
+        use_render_params: use_render_params,
+        obmat_rot: obmat_rot,
+        obmat_inv: obmat_inv,
+        frame: frame,
+        for_dupli: for_dupli,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Shared singleton tables (DeformPath, AlembicArchive, UsdStage, noise)
+// ---------------------------------------------------------------------------
+
+priv fn bm_def_put(move p: ba_blend.DeformPath) -> u64 needs { DataOs } {
+    let root = st_root<ba_blend.DeformPath>(SLOT_BLEND_DEFORM)
+    let sh = std.sync.Shared.new<ba_blend.DeformPath>(move p)
+    let id = std.sync.Shared.with_mutex(root, { mut tbl => st_insert(mut tbl, move sh) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => st_drop(move tbl) })
+    return id
+}
+
+priv fn bm_def_get(id: u64) -> Option<std.sync.Shared<ba_blend.DeformPath>> needs { DataOs } {
+    let root = st_root<ba_blend.DeformPath>(SLOT_BLEND_DEFORM)
+    let got = std.sync.Shared.with_mutex(root, { mut tbl => st_get(tbl, id) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => st_drop(move tbl) })
+    return got
+}
+
+priv fn bm_def_remove(id: u64) needs { DataOs } {
+    let root = st_root<ba_blend.DeformPath>(SLOT_BLEND_DEFORM)
+    let _ = std.sync.Shared.with_mutex(root, { mut tbl => st_remove(mut tbl, id) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => st_drop(move tbl) })
+}
+
+priv fn bm_abc_put(move a: ba_blend.AlembicArchive) -> u64 needs { DataOs } {
+    let root = st_root<ba_blend.AlembicArchive>(SLOT_BLEND_ABC)
+    let sh = std.sync.Shared.new<ba_blend.AlembicArchive>(move a)
+    let id = std.sync.Shared.with_mutex(root, { mut tbl => st_insert(mut tbl, move sh) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => st_drop(move tbl) })
+    return id
+}
+
+priv fn bm_abc_get(id: u64) -> Option<std.sync.Shared<ba_blend.AlembicArchive>> needs { DataOs } {
+    let root = st_root<ba_blend.AlembicArchive>(SLOT_BLEND_ABC)
+    let got = std.sync.Shared.with_mutex(root, { mut tbl => st_get(tbl, id) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => st_drop(move tbl) })
+    return got
+}
+
+priv fn bm_abc_remove(id: u64) needs { DataOs } {
+    let root = st_root<ba_blend.AlembicArchive>(SLOT_BLEND_ABC)
+    let _ = std.sync.Shared.with_mutex(root, { mut tbl => st_remove(mut tbl, id) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => st_drop(move tbl) })
+}
+
+priv fn bm_usd_put(move s: ba_blend.UsdStage) -> u64 needs { DataOs } {
+    let root = st_root<ba_blend.UsdStage>(SLOT_BLEND_USD)
+    let sh = std.sync.Shared.new<ba_blend.UsdStage>(move s)
+    let id = std.sync.Shared.with_mutex(root, { mut tbl => st_insert(mut tbl, move sh) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => st_drop(move tbl) })
+    return id
+}
+
+priv fn bm_usd_get(id: u64) -> Option<std.sync.Shared<ba_blend.UsdStage>> needs { DataOs } {
+    let root = st_root<ba_blend.UsdStage>(SLOT_BLEND_USD)
+    let got = std.sync.Shared.with_mutex(root, { mut tbl => st_get(tbl, id) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => st_drop(move tbl) })
+    return got
+}
+
+priv fn bm_usd_remove(id: u64) needs { DataOs } {
+    let root = st_root<ba_blend.UsdStage>(SLOT_BLEND_USD)
+    let _ = std.sync.Shared.with_mutex(root, { mut tbl => st_remove(mut tbl, id) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => st_drop(move tbl) })
+}
+
+priv fn bm_w_fixed_info(mut w: W, i: ba_blend.AlembicFixedTopoInfo) {
+    w.u64(i.face_count)
+    w.u64(i.corner_count)
+    w.bool(i.has_extra_layers)
+    w.bool(i.has_varying_extra_layers)
+    w.bool(i.has_velocities)
+}
+
+priv fn bm_w_opt_bools(mut w: W, v: Option<Vec<bool>>) {
+    if v is .Some(xs) {
+        w.bool(true)
+        w.bools(xs)
+    } else {
+        w.bool(false)
+    }
+}
+
+priv fn bm_shape_mesh(
+    old: u64,
+    n_pos: u64,
+    n_edges: u64,
+    n_cverts: u64,
+    n_cedges: u64,
+    n_faces: u64,
+) -> ba_blend.Mesh {
+    let m = ba_blend.Mesh.empty()
+    m.old = old
+    m.positions = Vec.filled<[f32; 3]>(n_pos, [0.0f32, 0.0f32, 0.0f32])
+    m.edges = Vec.filled<[i32; 2]>(n_edges, [0i32, 0i32])
+    m.corner_verts = Vec.filled<i32>(n_cverts, 0i32)
+    m.corner_edges = Vec.filled<i32>(n_cedges, 0i32)
+    m.face_offsets = Vec.filled<i32>(n_faces, 0i32)
+    return m
+}
+
+priv fn bm_optional_count(mesh: ba_blend.Value, new_name: str, old_name: str) -> Result<Option<u64>, ba_blend.BlendError> {
+    let f_opt = mesh.field(new_name)
+    if f_opt is .None {
+        f_opt = mesh.field(old_name)
+    }
+    if f_opt is .None {
+        return .Ok(.None)
+    }
+    let .Some(field) = f_opt else {
+        return .Ok(.None)
+    }
+    let count = field.int("")
+    if count < 0i64 {
+        return .Err(ba_blend.err_invalid("negative mesh count"))
+    }
+    return .Ok(.Some(count.to_u64()))
+}
+
+priv fn bm_pos_attr(
+    f: ba_blend.Blend,
+    mesh: ba_blend.Value,
+) -> Result<Option<(u64, bool, u64)>, ba_blend.BlendError> {
+    let storage_opt = mesh.field("attribute_storage")
+    if storage_opt is .None {
+        return .Ok(.None)
+    }
+    let .Some(storage) = storage_opt else {
+        return .Ok(.None)
+    }
+    let count_i = storage.int("dna_attributes_num")
+    if count_i <= 0i64 {
+        return .Ok(.None)
+    }
+    let count = count_i.to_u64()
+    let ptr = storage.ptr("dna_attributes")
+    if ptr == 0u64 {
+        return .Err(ba_blend.err_invalid("missing mesh attributes"))
+    }
+    let array = storage.array("dna_attributes")
+    let n = if array.len() < count { array.len() } else { count }
+    let ai = 0u64
+    while ai < n {
+        let attr = array[ai]
+        let data_type = attr.int("data_type")
+        let domain = attr.int("domain")
+        let storage_type = attr.int("storage_type")
+        let nm = attr.string("name")
+        let data_ptr = attr.ptr("data")
+        ai += 1u64
+        if nm != "position" || domain != 0i64 || data_type != 7i64 {
+            continue
+        }
+        if data_ptr == 0u64 {
+            continue
+        }
+        let vals_ptr: u64 = 0u64
+        let size_i: i64 = 0i64
+        let single_raw: bool = false
+        if storage_type == 0i64 {
+            let array_opt = attr.get(data_ptr)
+            if array_opt is .Some(ar) {
+                vals_ptr = ar.ptr("data")
+                size_i = ar.int("size")
+                single_raw = ar.int("is_single") != 0i64
+            } else {
+                let blk_opt = f.local_data_raw(attr.start, data_ptr)
+                if blk_opt is .None {
+                    return .Err(ba_blend.err_invalid("missing attribute array"))
+                }
+                let .Some(blk) = blk_opt else {
+                    return .Err(ba_blend.err_invalid("missing attribute array"))
+                }
+                let bytes = f.payload_raw(blk)
+                if bytes.len() < 24u64 {
+                    return .Err(ba_blend.err_invalid("truncated mesh data"))
+                }
+                vals_ptr = std.bytes.load_u64_le(bytes, 0u64)
+                size_i = std.bytes.load_i64_le(bytes, 16u64)
+                single_raw = bytes.len() > 24u64 && bytes[24u64] != 0u8
+            }
+        } else if storage_type == 1i64 {
+            single_raw = true
+            size_i = 1i64
+            let single_opt = attr.get(data_ptr)
+            if single_opt is .Some(sv) {
+                vals_ptr = sv.ptr("data")
+            } else {
+                let blk_opt = f.local_data_raw(attr.start, data_ptr)
+                if blk_opt is .None {
+                    return .Err(ba_blend.err_invalid("missing attribute single"))
+                }
+                let .Some(blk) = blk_opt else {
+                    return .Err(ba_blend.err_invalid("missing attribute single"))
+                }
+                let bytes = f.payload_raw(blk)
+                if bytes.len() < 8u64 {
+                    return .Err(ba_blend.err_invalid("truncated mesh data"))
+                }
+                vals_ptr = std.bytes.load_u64_le(bytes, 0u64)
+            }
+        } else {
+            continue
+        }
+        if size_i < 0i64 {
+            return .Err(ba_blend.err_invalid("negative attribute size"))
+        }
+        let size = size_i.to_u64()
+        let is_single = single_raw && size > 0u64
+        let stored = if is_single { 1u64 } else { size }
+        return .Ok(.Some((vals_ptr, is_single, stored)))
+    }
+    return .Ok(.None)
+}
+
+priv fn bm_plan_positions(
+    f: ba_blend.Blend,
+    old: u64,
+    positions: [[f32; 3]],
+) -> Result<Option<(u64, u64, Vec<u8>)>, ba_blend.BlendError> {
+    let count = positions.len()
+    let i = 0u64
+    while i < count {
+        let p = positions[i]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return .Err(ba_blend.err_invalid("non-finite vertex position"))
+        }
+        i += 1u64
+    }
+    let mesh_opt = f.get(old)
+    if mesh_opt is .None {
+        return .Err(ba_blend.err_invalid("missing mesh block"))
+    }
+    let .Some(mesh) = mesh_opt else {
+        return .Err(ba_blend.err_invalid("missing mesh block"))
+    }
+    if mesh.ty != "Mesh" {
+        return .Err(ba_blend.err_invalid("not a mesh"))
+    }
+    let verts_opt = bm_optional_count(mesh, "verts_num", "totvert")?
+    if verts_opt is .Some(vc) {
+        if vc != count {
+            return .Err(ba_blend.err_invalid("position count mismatch"))
+        }
+        if vc == 0u64 {
+            return .Ok(.None)
+        }
+    }
+    let target = ba_blend.mesh_set_positions_target(f, old, count)?
+    let owner = target.0
+    let data_old = target.1
+    let info_opt = bm_pos_attr(f, mesh)?
+    if info_opt is .None {
+        return .Err(ba_blend.err_invalid("mesh has no editable positions"))
+    }
+    let .Some(info) = info_opt else {
+        return .Err(ba_blend.err_invalid("mesh has no editable positions"))
+    }
+    let single = info.1
+    let total12_opt = ba_blend.bl_checked_mul(count, 12u64)
+    let needed: u64 = 12u64
+    if single {
+        let first = positions[0]
+        let k = 1u64
+        while k < count {
+            let p = positions[k]
+            if p[0] != first[0] || p[1] != first[1] || p[2] != first[2] {
+                return .Err(ba_blend.err_invalid("single-value position storage"))
+            }
+            k += 1u64
+        }
+        needed = 12u64
+    } else {
+        let .Some(n) = total12_opt else {
+            return .Err(ba_blend.err_invalid("mesh too large"))
+        }
+        needed = n
+    }
+    let payload_opt = f.local_payload(owner, data_old)
+    if payload_opt is .None {
+        return .Err(ba_blend.err_invalid("missing block"))
+    }
+    let .Some(payload) = payload_opt else {
+        return .Err(ba_blend.err_invalid("missing block"))
+    }
+    let payload_len = payload.len()
+    if payload_len < needed {
+        return .Err(ba_blend.err_invalid("truncated position data"))
+    }
+    let copies: u64 = 1u64
+    let data_len: u64 = needed
+    if single {
+        data_len = 12u64
+        if total12_opt is .Some(total) {
+            if payload_len >= total {
+                copies = count
+                data_len = total
+            }
+        }
+    } else {
+        copies = count
+    }
+    let buf = Vec.with_capacity<u8>(data_len)
+    let n = 0u64
+    while n < copies {
+        let idx = if single { 0u64 } else { n }
+        let p = positions[idx]
+        buf.push_u32_le(std.f32.to_bits(p[0]))
+        buf.push_u32_le(std.f32.to_bits(p[1]))
+        buf.push_u32_le(std.f32.to_bits(p[2]))
+        n += 1u64
+    }
+    return .Ok(.Some((owner, data_old, buf)))
+}
+
+// ---------------------------------------------------------------------------
+// Mesh ops
+// ---------------------------------------------------------------------------
+
+priv fn bm_op_mesh_list(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let h = r0.u64()?
+    return .Ok(bd_with_view(h, aux, wfp, wctx, { f =>
+        let res = ba_blend.Blend.meshes(f)
+        let out = W.new()
+        out.u64(res.len())
+        let i = 0u64
+        while i < res.len() {
+            match res[i] {
+                .Ok(m) => {
+                    out.u8(1u8)
+                    bm_w_mesh(mut out, m)
+                }
+                .Err(e) => {
+                    out.u8(0u8)
+                    bm_w_blend_err(mut out, e)
+                }
+            }
+            i += 1u64
+        }
+        return dos_ok(wfp, wctx, W.into_vec(move out))
+    }))
+}
+
+priv fn bm_op_mesh_get(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let h = r0.u64()?
+    let old = r0.u64()?
+    return .Ok(bd_with_view(h, aux, wfp, wctx, { f =>
+        let res = ba_blend.Blend.mesh(f, old)
+        match res {
+            .Ok(m) => {
+                let out = W.new()
+                bm_w_mesh(mut out, m)
+                return dos_ok(wfp, wctx, W.into_vec(move out))
+            }
+            .Err(e) => return bd_err(wfp, wctx, e),
+        }
+    }))
+}
+
+priv fn bm_op_mesh_generic_attrs(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let h = r0.u64()?
+    let old = r0.u64()?
+    let n_pos = r0.u64()?
+    let n_edges = r0.u64()?
+    let n_cverts = r0.u64()?
+    let n_cedges = r0.u64()?
+    let n_faces = r0.u64()?
+    return .Ok(bd_with_view(h, aux, wfp, wctx, { f =>
+        let mesh = bm_shape_mesh(old, n_pos, n_edges, n_cverts, n_cedges, n_faces)
+        let res = ba_blend.Blend.generic_attributes(f, mesh)
+        match res {
+            .Ok(pair) => {
+                let out = W.new()
+                out.bool(pair.1)
+                bm_w_generic_attrs(mut out, pair.0)
+                return dos_ok(wfp, wctx, W.into_vec(move out))
+            }
+            .Err(e) => return bd_err(wfp, wctx, e),
+        }
+    }))
+}
+
+priv fn bm_op_mesh_bevel_weights(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let h = r0.u64()?
+    let old = r0.u64()?
+    let n_pos = r0.u64()?
+    let n_edges = r0.u64()?
+    let n_cverts = r0.u64()?
+    let n_cedges = r0.u64()?
+    let n_faces = r0.u64()?
+    let name = r0.str()?
+    return .Ok(bd_with_view(h, aux, wfp, wctx, { f =>
+        let mesh = bm_shape_mesh(old, n_pos, n_edges, n_cverts, n_cedges, n_faces)
+        let res = ba_blend.Blend.bevel_weights(f, mesh, name)
+        match res {
+            .Ok(opt) => {
+                let out = W.new()
+                bm_w_opt_f32s(mut out, opt)
+                return dos_ok(wfp, wctx, W.into_vec(move out))
+            }
+            .Err(e) => return bd_err(wfp, wctx, e),
+        }
+    }))
+}
+
+priv fn bm_op_mesh_selected_faces(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let h = r0.u64()?
+    let old = r0.u64()?
+    let n_pos = r0.u64()?
+    let n_edges = r0.u64()?
+    let n_cverts = r0.u64()?
+    let n_cedges = r0.u64()?
+    let n_faces = r0.u64()?
+    return .Ok(bd_with_view(h, aux, wfp, wctx, { f =>
+        let mesh = bm_shape_mesh(old, n_pos, n_edges, n_cverts, n_cedges, n_faces)
+        let res = ba_blend.Blend.selected_faces(f, mesh)
+        match res {
+            .Ok(opt) => {
+                let out = W.new()
+                bm_w_opt_bools(mut out, opt)
+                return dos_ok(wfp, wctx, W.into_vec(move out))
+            }
+            .Err(e) => return bd_err(wfp, wctx, e),
+        }
+    }))
+}
+
+priv fn bm_op_mesh_set_positions_plan(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let h = r0.u64()?
+    let old = r0.u64()?
+    let positions = r0.f32_3s()?
+    return .Ok(bd_with_view(h, aux, wfp, wctx, { f =>
+        let res = bm_plan_positions(f, old, positions)
+        match res {
+            .Ok(opt) => {
+                let out = W.new()
+                if opt is .Some(plan) {
+                    out.u8(1u8)
+                    out.u64(plan.0)
+                    out.u64(plan.1)
+                    out.bytes(plan.2)
+                } else {
+                    out.u8(0u8)
+                }
+                return dos_ok(wfp, wctx, W.into_vec(move out))
+            }
+            .Err(e) => return bd_err(wfp, wctx, e),
+        }
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Cache ops
+// ---------------------------------------------------------------------------
+
+priv fn bm_op_cache_read_file(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let _ = aux
+    let r0 = R.new(input)
+    let path = r0.str()?
+    let res = ba_blend.read_file_bounded(path)
+    let out = W.new()
+    if res is .Some(bs) {
+        out.bool(true)
+        out.bytes(bs)
+    } else {
+        out.bool(false)
+    }
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+priv fn bm_op_cache_mesh_cache_type(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let ftag = r0.u8()?
+    let format = if ftag == 0u8 { ba_blend.MeshCacheFormat.Mdd } else if ftag == 1u8 { ba_blend.MeshCacheFormat.Pc2 } else { return .Err("invalid mesh cache format") }
+    let verts = r0.u64()?
+    let interp = r0.i32()?
+    let time = r0.f32()?
+    let fps = r0.f32()?
+    let time_mode = r0.i32()?
+    let res = ba_blend.mesh_cache_type_positions(aux, format, verts, interp, time, fps, time_mode)
+    let out = W.new()
+    bm_w_opt_f32_3s(mut out, res)
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+priv fn bm_op_cache_mdd(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let verts = r0.u64()?
+    let interp = r0.i32()?
+    let time = r0.f32()?
+    let time_mode = r0.i32()?
+    let res = ba_blend.mdd_positions(aux, verts, interp, time, time_mode)
+    let out = W.new()
+    bm_w_opt_f32_3s(mut out, res)
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+priv fn bm_op_cache_pc2(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let verts = r0.u64()?
+    let interp = r0.i32()?
+    let time = r0.f32()?
+    let fps = r0.f32()?
+    let time_mode = r0.i32()?
+    let res = ba_blend.pc2_positions(aux, verts, interp, time, fps, time_mode)
+    let out = W.new()
+    bm_w_opt_f32_3s(mut out, res)
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+priv fn bm_op_cache_parse_bphys(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let ktag = r0.u8()?
+    let kind = if ktag == 0u8 { ba_blend.PointCacheKind.SoftBody } else if ktag == 1u8 { ba_blend.PointCacheKind.Particles } else if ktag == 2u8 { ba_blend.PointCacheKind.Cloth } else { return .Err("invalid point cache kind") }
+    let res = ba_blend.parse_bphys(aux, kind)
+    let out = W.new()
+    bm_w_opt_f32_3s(mut out, res)
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+priv fn bm_op_cache_parse_bphys_particles(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let _ = input
+    let res = ba_blend.parse_bphys_particles(aux)
+    let out = W.new()
+    if res is .Some(fr) {
+        out.bool(true)
+        bm_w_bphys(mut out, fr)
+    } else {
+        out.bool(false)
+    }
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+priv fn bm_op_cache_sharpness(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let _ = aux
+    let r0 = R.new(input)
+    let sharpness = r0.f32()?
+    let out = W.new()
+    out.f32(ba_blend.sharpness_to_crease(sharpness))
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+priv fn bm_op_cache_axis(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let _ = aux
+    let r0 = R.new(input)
+    let forward = r0.i64()?
+    let up = r0.i64()?
+    let res = ba_blend.axis_conversion(forward, up)
+    let out = W.new()
+    if res is .Some(m) {
+        out.bool(true)
+        out.mat3(m)
+    } else {
+        out.bool(false)
+    }
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+// ---------------------------------------------------------------------------
+// Alembic archive ops
+// ---------------------------------------------------------------------------
+
+priv fn bm_op_abc_parse(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let _ = input
+    let res = ba_blend.AlembicArchive.parse(aux)
+    match res {
+        .Ok(a) => {
+            let id = bm_abc_put(move a)
+            let out = W.new()
+            out.u64(id)
+            return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+        }
+        .Err(msg) => return .Ok(bm_fail_str(wfp, wctx, msg)),
+    }
+}
+
+priv fn bm_op_abc_mesh_paths(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let id = r0.u64()?
+    let got = bm_abc_get(id)
+    let paths = match move got {
+        .Some(sh) => {
+            let r = std.sync.Shared.with(sh, { a => ba_blend.AlembicArchive.mesh_paths(a, aux) })
+            std.sync.Shared.release<ba_blend.AlembicArchive>(move sh)
+            r
+        }
+        .None => {
+            return .Ok(dos_proto_err(wfp, wctx, "unknown alembic archive handle"))
+        }
+    }
+    let out = W.new()
+    out.strs(paths)
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+priv fn bm_op_abc_fixed_info(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let id = r0.u64()?
+    let path = r0.str()?
+    let got = bm_abc_get(id)
+    let res = match move got {
+        .Some(sh) => {
+            let r = std.sync.Shared.with(sh, { a => ba_blend.AlembicArchive.fixed_topology_info(a, aux, path) })
+            std.sync.Shared.release<ba_blend.AlembicArchive>(move sh)
+            r
+        }
+        .None => {
+            return .Ok(dos_proto_err(wfp, wctx, "unknown alembic archive handle"))
+        }
+    }
+    let out = W.new()
+    if res is .Some(info) {
+        out.bool(true)
+        bm_w_fixed_info(mut out, info)
+    } else {
+        out.bool(false)
+    }
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+priv fn bm_op_abc_positions_at(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let id = r0.u64()?
+    let path = r0.str()?
+    let time = r0.f64()?
+    let interpolate = r0.bool()?
+    let got = bm_abc_get(id)
+    let res = match move got {
+        .Some(sh) => {
+            let r = std.sync.Shared.with(sh, { a => ba_blend.AlembicArchive.positions_at(a, aux, path, time, interpolate) })
+            std.sync.Shared.release<ba_blend.AlembicArchive>(move sh)
+            r
+        }
+        .None => {
+            return .Ok(dos_proto_err(wfp, wctx, "unknown alembic archive handle"))
+        }
+    }
+    let out = W.new()
+    bm_w_opt_f32_3s(mut out, res)
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+priv fn bm_op_abc_read_mesh(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let id = r0.u64()?
+    let path = r0.str()?
+    let time = r0.f64()?
+    let opts = bm_r_seq_opts(mut r0)?
+    let got = bm_abc_get(id)
+    let res = match move got {
+        .Some(sh) => {
+            let r = std.sync.Shared.with(sh, { a => ba_blend.AlembicArchive.read_mesh(a, aux, path, time, opts) })
+            std.sync.Shared.release<ba_blend.AlembicArchive>(move sh)
+            r
+        }
+        .None => {
+            return .Ok(dos_proto_err(wfp, wctx, "unknown alembic archive handle"))
+        }
+    }
+    match res {
+        .Ok(fr) => {
+            let out = W.new()
+            bm_w_frame(mut out, fr.mesh, fr.generic_attributes, fr.velocities, fr.topology_varying)
+            return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+        }
+        .Err(msg) => return .Ok(bm_fail_str(wfp, wctx, msg)),
+    }
+}
+
+priv fn bm_op_abc_read_alembic_mesh(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let path = r0.str()?
+    let time = r0.f64()?
+    let opts = bm_r_seq_opts(mut r0)?
+    let res = ba_blend.read_alembic_mesh(aux, path, time, opts)
+    match res {
+        .Ok(fr) => {
+            let out = W.new()
+            bm_w_frame(mut out, fr.mesh, fr.generic_attributes, fr.velocities, fr.topology_varying)
+            return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+        }
+        .Err(msg) => return .Ok(bm_fail_str(wfp, wctx, msg)),
+    }
+}
+
+priv fn bm_op_abc_alembic_positions(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let path = r0.str()?
+    let time = r0.f64()?
+    let interpolate = r0.bool()?
+    let res = ba_blend.alembic_positions(aux, path, time, interpolate)
+    let out = W.new()
+    bm_w_opt_f32_3s(mut out, res)
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+priv fn bm_op_abc_release(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let _ = aux
+    let _ = wfp
+    let _ = wctx
+    let r0 = R.new(input)
+    let id = r0.u64()?
+    bm_abc_remove(id)
+    return .Ok(0i32)
+}
+
+// ---------------------------------------------------------------------------
+// USD stage ops
+// ---------------------------------------------------------------------------
+
+priv fn bm_op_usd_parse(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let _ = input
+    let res = ba_blend.parse_usd_stage(aux)
+    match res {
+        .Ok(stage) => {
+            let id = bm_usd_put(move stage)
+            let out = W.new()
+            out.u64(id)
+            return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+        }
+        .Err(msg) => return .Ok(bm_fail_str(wfp, wctx, msg)),
+    }
+}
+
+priv fn bm_usd_read_impl(id: u64, path: str, time: f64, opts: ba_blend.MeshSeqReadOptions) -> Result<ba_blend.UsdMeshFrame, str> needs { DataOs } {
+    if id == 0u64 {
+        let stage = ba_blend.UsdStage.empty()
+        return ba_blend.UsdStage.read_mesh(stage, path, time, opts)
+    }
+    let got = bm_usd_get(id)
+    match move got {
+        .Some(sh) => {
+            let r = std.sync.Shared.with(sh, { st => ba_blend.UsdStage.read_mesh(st, path, time, opts) })
+            std.sync.Shared.release<ba_blend.UsdStage>(move sh)
+            return r
+        }
+        .None => {
+            return .Err("unknown usd stage handle")
+        }
+    }
+}
+
+priv fn bm_usd_positions_impl(id: u64, path: str, time: f64, interpolate: bool, scale: f32) -> Option<Vec<[f32; 3]>> needs { DataOs } {
+    if id == 0u64 {
+        let stage = ba_blend.UsdStage.empty()
+        return ba_blend.UsdStage.positions_at(stage, path, time, interpolate, scale)
+    }
+    let got = bm_usd_get(id)
+    match move got {
+        .Some(sh) => {
+            let r = std.sync.Shared.with(sh, { st => ba_blend.UsdStage.positions_at(st, path, time, interpolate, scale) })
+            std.sync.Shared.release<ba_blend.UsdStage>(move sh)
+            return r
+        }
+        .None => {
+            return .None
+        }
+    }
+}
+
+priv fn bm_op_usd_read_mesh(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let _ = aux
+    let r0 = R.new(input)
+    let id = r0.u64()?
+    let path = r0.str()?
+    let time = r0.f64()?
+    let opts = bm_r_seq_opts(mut r0)?
+    let res = bm_usd_read_impl(id, path, time, opts)
+    match res {
+        .Ok(fr) => {
+            let out = W.new()
+            bm_w_frame(mut out, fr.mesh, fr.generic_attributes, fr.velocities, fr.topology_varying)
+            return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+        }
+        .Err(msg) => return .Ok(bm_fail_str(wfp, wctx, msg)),
+    }
+}
+
+priv fn bm_op_usd_positions_at(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let _ = aux
+    let r0 = R.new(input)
+    let id = r0.u64()?
+    let path = r0.str()?
+    let time = r0.f64()?
+    let interpolate = r0.bool()?
+    let scale = r0.f32()?
+    let res = bm_usd_positions_impl(id, path, time, interpolate, scale)
+    let out = W.new()
+    bm_w_opt_f32_3s(mut out, res)
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+priv fn bm_op_usd_read_usd_mesh(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let path = r0.str()?
+    let time = r0.f64()?
+    let interpolate = r0.bool()?
+    let scale = r0.f32()?
+    let res = ba_blend.read_usd_mesh(aux, path, time, interpolate, scale)
+    match res {
+        .Ok(fr) => {
+            let out = W.new()
+            bm_w_frame(mut out, fr.mesh, fr.generic_attributes, fr.velocities, fr.topology_varying)
+            return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+        }
+        .Err(msg) => return .Ok(bm_fail_str(wfp, wctx, msg)),
+    }
+}
+
+priv fn bm_op_usd_release(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let _ = aux
+    let _ = wfp
+    let _ = wctx
+    let r0 = R.new(input)
+    let id = r0.u64()?
+    bm_usd_remove(id)
+    return .Ok(0i32)
+}
+
+// ---------------------------------------------------------------------------
+// Shape keys, multires, native tessellation, deform paths
+// ---------------------------------------------------------------------------
+
+priv fn bm_op_shape_keys(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let h = r0.u64()?
+    return .Ok(bd_with_view(h, aux, wfp, wctx, { f =>
+        let rr = R.new(input)
+        let _hh = match rr.u64() {
+            .Ok(v) => v
+            .Err(e) => return dos_proto_err(wfp, wctx, e)
+        }
+        let vres = bd_read_value_ref(f, mut rr)
+        let v = match vres {
+            .Ok(x) => x
+            .Err(m) => return dos_proto_err(wfp, wctx, m)
+        }
+        let res = ba_blend.shape_keys_read(v)
+        match res {
+            .Ok(opt) => {
+                let out = W.new()
+                if opt is .Some(sk) {
+                    out.bool(true)
+                    bm_w_shape_keys(mut out, sk)
+                } else {
+                    out.bool(false)
+                }
+                return dos_ok(wfp, wctx, W.into_vec(move out))
+            }
+            .Err(e) => return bd_err(wfp, wctx, e),
+        }
+    }))
+}
+
+priv fn bm_op_mr_settings_read(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let h = r0.u64()?
+    return .Ok(bd_with_view(h, aux, wfp, wctx, { f =>
+        let rr = R.new(input)
+        let _hh = match rr.u64() {
+            .Ok(v) => v
+            .Err(e) => return dos_proto_err(wfp, wctx, e)
+        }
+        let vres = bd_read_value_ref(f, mut rr)
+        let v = match vres {
+            .Ok(x) => x
+            .Err(m) => return dos_proto_err(wfp, wctx, m)
+        }
+        let res = ba_blend.MultiresSettings.read(v)
+        let out = W.new()
+        if res is .Some(ms) {
+            out.bool(true)
+            bm_w_multires_settings(mut out, ms)
+        } else {
+            out.bool(false)
+        }
+        return dos_ok(wfp, wctx, W.into_vec(move out))
+    }))
+}
+
+priv fn bm_op_mr_displacements(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let h = r0.u64()?
+    let old = r0.u64()?
+    let n_pos = r0.u64()?
+    let n_edges = r0.u64()?
+    let n_cverts = r0.u64()?
+    let n_cedges = r0.u64()?
+    let n_faces = r0.u64()?
+    return .Ok(bd_with_view(h, aux, wfp, wctx, { f =>
+        let mesh = bm_shape_mesh(old, n_pos, n_edges, n_cverts, n_cedges, n_faces)
+        let res = ba_blend.Blend.multires_displacements(f, mesh)
+        match res {
+            .Ok(opt) => {
+                let out = W.new()
+                if opt is .Some(g) {
+                    out.bool(true)
+                    bm_w_displacements(mut out, g)
+                } else {
+                    out.bool(false)
+                }
+                return dos_ok(wfp, wctx, W.into_vec(move out))
+            }
+            .Err(e) => return bd_err(wfp, wctx, e),
+        }
+    }))
+}
+
+priv fn bm_op_tessellate_option(input: [u8], aux: [u8], wfp: u64, wctx: u64, kind: u32) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let h = r0.u64()?
+    let old = r0.u64()?
+    return .Ok(bd_with_view(h, aux, wfp, wctx, { f =>
+        let res = if kind == 0u32 {
+            ba_blend.metaballs_tessellate(f, old)
+        } else if kind == 1u32 {
+            ba_blend.curves_tessellate(f, old)
+        } else {
+            ba_blend.font_tessellate(f, old)
+        }
+        let out = W.new()
+        bm_w_opt_mesh(mut out, res)
+        return dos_ok(wfp, wctx, W.into_vec(move out))
+    }))
+}
+
+priv fn bm_op_curves_deform_read(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let h = r0.u64()?
+    let object = r0.u64()?
+    return .Ok(bd_with_view(h, aux, wfp, wctx, { f =>
+        let res = ba_blend.DeformPath.read(f, object)
+        let out = W.new()
+        if res is .Some(path) {
+            let stretch = path.stretch
+            let bounds_off = path.bounds_off
+            let id = bm_def_put(move path)
+            out.bool(true)
+            out.u64(id)
+            out.bool(stretch)
+            out.bool(bounds_off)
+        } else {
+            out.bool(false)
+        }
+        return dos_ok(wfp, wctx, W.into_vec(move out))
+    }))
+}
+
+priv fn bm_op_curves_deform_length(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let _ = aux
+    let r0 = R.new(input)
+    let id = r0.u64()?
+    let len: f32 = 0.0f32
+    let got = bm_def_get(id)
+    match move got {
+        .Some(sh) => {
+            len = std.sync.Shared.with(sh, { p => ba_blend.DeformPath.length(p) })
+            std.sync.Shared.release<ba_blend.DeformPath>(move sh)
+        }
+        .None => {}
+    }
+    let out = W.new()
+    out.f32(len)
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+priv fn bm_op_curves_deform_sample(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let _ = aux
+    let r0 = R.new(input)
+    let id = r0.u64()?
+    let t = r0.f32()?
+    let out = W.new()
+    let got = bm_def_get(id)
+    match move got {
+        .Some(sh) => {
+            let res = std.sync.Shared.with(sh, { p => ba_blend.DeformPath.sample(p, t) })
+            std.sync.Shared.release<ba_blend.DeformPath>(move sh)
+            if res is .Some(triple) {
+                out.bool(true)
+                out.f32_3(triple.0)
+                out.f32_4(triple.1)
+                out.f32(triple.2)
+            } else {
+                out.bool(false)
+            }
+        }
+        .None => {
+            out.bool(false)
+        }
+    }
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+priv fn bm_op_curves_deform_release(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let _ = aux
+    let _ = wfp
+    let _ = wctx
+    let r0 = R.new(input)
+    let id = r0.u64()?
+    bm_def_remove(id)
+    return .Ok(0i32)
+}
+
+// ---------------------------------------------------------------------------
+// Strands ops
+// ---------------------------------------------------------------------------
+
+priv fn bm_op_strands_pointcloud(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let h = r0.u64()?
+    let old = r0.u64()?
+    return .Ok(bd_with_view(h, aux, wfp, wctx, { f =>
+        let res = ba_blend.read_pointcloud_data(f, old)
+        let out = W.new()
+        if res is .Some(d) {
+            out.bool(true)
+            bm_w_pointcloud(mut out, d)
+        } else {
+            out.bool(false)
+        }
+        return dos_ok(wfp, wctx, W.into_vec(move out))
+    }))
+}
+
+priv fn bm_op_strands_try_render_proxy(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let h = r0.u64()?
+    let old = r0.u64()?
+    return .Ok(bd_with_view(h, aux, wfp, wctx, { f =>
+        let res = ba_blend.strands_try_render_proxy(f, old)
+        match res {
+            .Ok(opt) => {
+                let out = W.new()
+                bm_w_opt_mesh(mut out, opt)
+                return dos_ok(wfp, wctx, W.into_vec(move out))
+            }
+            .Err(e) => return bd_err(wfp, wctx, e),
+        }
+    }))
+}
+
+priv fn bm_op_strands_try_attributes(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let h = r0.u64()?
+    return .Ok(bd_with_view(h, aux, wfp, wctx, { f =>
+        let rr = R.new(input)
+        let _hh = match rr.u64() {
+            .Ok(v) => v
+            .Err(e) => return dos_proto_err(wfp, wctx, e)
+        }
+        let vres = bd_read_value_ref(f, mut rr)
+        let v = match vres {
+            .Ok(x) => x
+            .Err(m) => return dos_proto_err(wfp, wctx, m)
+        }
+        let res = ba_blend.strands_try_attributes(v)
+        match res {
+            .Ok(opt) => {
+                let out = W.new()
+                if opt is .Some(triple) {
+                    out.bool(true)
+                    out.u64(triple.0)
+                    out.u64(triple.1)
+                    bm_w_strand_attrs(mut out, triple.2)
+                } else {
+                    out.bool(false)
+                }
+                return dos_ok(wfp, wctx, W.into_vec(move out))
+            }
+            .Err(e) => return bd_err(wfp, wctx, e),
+        }
+    }))
+}
+
+priv fn bm_op_strands_tessellate(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let h = r0.u64()?
+    let old = r0.u64()?
+    return .Ok(bd_with_view(h, aux, wfp, wctx, { f =>
+        let res = ba_blend.strands_tessellate(f, old)
+        let out = W.new()
+        bm_w_opt_mesh(mut out, res)
+        return dos_ok(wfp, wctx, W.into_vec(move out))
+    }))
+}
+
+priv fn bm_op_strands_tessellate_limit(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let h = r0.u64()?
+    let old = r0.u64()?
+    let max_work = r0.u64()?
+    return .Ok(bd_with_view(h, aux, wfp, wctx, { f =>
+        let res = ba_blend.strands_tessellate_with_limit(f, old, max_work)
+        let out = W.new()
+        bm_w_opt_mesh(mut out, res)
+        return dos_ok(wfp, wctx, W.into_vec(move out))
+    }))
+}
+
+priv fn bm_op_strands_particle_paths(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let h = r0.u64()?
+    return .Ok(bd_with_view(h, aux, wfp, wctx, { f =>
+        let rr = R.new(input)
+        let _hh = match rr.u64() {
+            .Ok(v) => v
+            .Err(e) => return dos_proto_err(wfp, wctx, e)
+        }
+        let vres = bd_read_value_ref(f, mut rr)
+        let v = match vres {
+            .Ok(x) => x
+            .Err(m) => return dos_proto_err(wfp, wctx, m)
+        }
+        let mesh = match bm_r_mesh(mut rr) {
+            .Ok(m) => m
+            .Err(e) => return dos_proto_err(wfp, wctx, e)
+        }
+        let budget = match rr.u64() {
+            .Ok(b) => b
+            .Err(e) => return dos_proto_err(wfp, wctx, e)
+        }
+        let res = ba_blend.particle_paths(v, mesh, mut budget)
+        let out = W.new()
+        out.u64(budget)
+        if res is .Some(m) {
+            out.bool(true)
+            bm_w_mesh(mut out, m)
+        } else {
+            out.bool(false)
+        }
+        return dos_ok(wfp, wctx, W.into_vec(move out))
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Hair ops
+// ---------------------------------------------------------------------------
+
+priv fn bm_op_hair_strands_with_options(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r0 = R.new(input)
+    let h = r0.u64()?
+    return .Ok(bd_with_view(h, aux, wfp, wctx, { f =>
+        let rr = R.new(input)
+        let _hh = match rr.u64() {
+            .Ok(v) => v
+            .Err(e) => return dos_proto_err(wfp, wctx, e)
+        }
+        let vres = bd_read_value_ref(f, mut rr)
+        let v = match vres {
+            .Ok(x) => x
+            .Err(m) => return dos_proto_err(wfp, wctx, m)
+        }
+        let mesh = match bm_r_mesh(mut rr) {
+            .Ok(m) => m
+            .Err(e) => return dos_proto_err(wfp, wctx, e)
+        }
+        let rest_mesh = match bm_r_mesh(mut rr) {
+            .Ok(m) => m
+            .Err(e) => return dos_proto_err(wfp, wctx, e)
+        }
+        let deformed_only = match rr.bool() {
+            .Ok(x) => x
+            .Err(e) => return dos_proto_err(wfp, wctx, e)
+        }
+        let opts = match bm_r_hair_opts(mut rr) {
+            .Ok(o) => o
+            .Err(e) => return dos_proto_err(wfp, wctx, e)
+        }
+        let has_sampler = match rr.bool() {
+            .Ok(x) => x
+            .Err(e) => return dos_proto_err(wfp, wctx, e)
+        }
+        let fp = match rr.u64() {
+            .Ok(x) => x
+            .Err(e) => return dos_proto_err(wfp, wctx, e)
+        }
+        let ctx = match rr.u64() {
+            .Ok(x) => x
+            .Err(e) => return dos_proto_err(wfp, wctx, e)
+        }
+        let res = ba_blend.particle_strands_with_options(v, mesh, rest_mesh, deformed_only, opts, has_sampler, { face, fuv => {
+            let packed = DataOs.call_hair_sampler(fp, ctx, face, fuv[0], fuv[1], fuv[2], fuv[3])
+            let exist = std.f32.from_bits((packed & 0xffffffffu64).to_u32())
+            let length = std.f32.from_bits((packed >> 32u64).to_u32())
+            (exist, length)
+        } })
+        let out = W.new()
+        if res is .Some(s) {
+            out.bool(true)
+            bm_w_strand_set(mut out, s)
+        } else {
+            out.bool(false)
+        }
+        return dos_ok(wfp, wctx, W.into_vec(move out))
+    }))
+}
+
+priv fn bm_op_hair_init_mv_jit(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let _ = aux
+    let r0 = R.new(input)
+    let num = r0.u64()?
+    let seed2 = r0.u32()?
+    let amount = r0.f32()?
+    let vals = ba_blend.init_mv_jit(num, seed2, amount)
+    let out = W.new()
+    out.f32_2s(vals)
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+priv fn bm_op_hair_info(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let _ = aux
+    let r0 = R.new(input)
+    let positions = r0.f32_3s()?
+    let offsets = r0.u32s()?
+    let pair = ba_blend.hair_info(positions, offsets)
+    let out = W.new()
+    out.f32s(pair.0)
+    out.f32s(pair.1)
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+priv fn bm_op_hair_sample_parent_path(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let _ = aux
+    let r0 = R.new(input)
+    let n = bm_r_count(mut r0, 16u64)?
+    let keys = Vec.with_capacity<([f32; 3], f32)>(n)
+    let i = 0u64
+    while i < n {
+        let p = r0.f32_3()?
+        let t = r0.f32()?
+        keys.push((p, t))
+        i += 1u64
+    }
+    let axes = r0.mat3()?
+    let origin = r0.f32_3()?
+    let bspline = r0.bool()?
+    let segments = r0.u64()?
+    let res = ba_blend.sample_parent_path(keys, axes, origin, bspline, segments)
+    let out = W.new()
+    bm_w_opt_f32_3s(mut out, res)
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+priv fn bm_op_hair_shape_radius(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let _ = aux
+    let r0 = R.new(input)
+    let shape = r0.f32()?
+    let root = r0.f32()?
+    let tip = r0.f32()?
+    let time = r0.f32()?
+    let out = W.new()
+    out.f32(ba_blend.shape_radius(shape, root, tip, time))
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+priv fn bm_op_hair_place_child(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let _ = aux
+    let r0 = R.new(input)
+    let fuv = r0.f32_4()?
+    let parent = r0.f32_3()?
+    let rotation = r0.f32_4()?
+    let flat = r0.f32()?
+    let radius = r0.f32()?
+    let p = ba_blend.place_child(fuv, parent, rotation, flat, radius)
+    let out = W.new()
+    out.f32_3(p)
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+priv fn bm_op_hair_mean_value_weights(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let _ = aux
+    let r0 = R.new(input)
+    let u = r0.f32()?
+    let v = r0.f32()?
+    let quad = r0.bool()?
+    let w4 = ba_blend.mean_value_weights(u, v, quad)
+    let out = W.new()
+    out.f32_4(w4)
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+priv fn bm_bli_calc(t: ba_blend.NoiseTables, size: f32, x: f32, y: f32, z: f32, oct: i32) -> f32 {
+    let inv = if size != 0.0f32 { 1.0f32 / size } else { 1.0f32 }
+    let p: [f32; 3] = [x * inv, y * inv, z * inv]
+    return ba_blend.noise_turbulence(t, p, oct, false, ba_blend.NoiseBasis.Improved)
+}
+
+priv fn bm_op_hair_bli_turbulence(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let _ = aux
+    let r0 = R.new(input)
+    let size = r0.f32()?
+    let x = r0.f32()?
+    let y = r0.f32()?
+    let z = r0.f32()?
+    let oct = r0.i32()?
+    let root = st_root<ba_blend.NoiseTables>(SLOT_BLEND_NOISE)
+    let val = std.sync.Shared.with_mutex(root, { mut tbl =>
+        let got = st_get(tbl, 1u64)
+        let result = match move got {
+            .Some(sh) => {
+                let v = std.sync.Shared.with(sh, { t => bm_bli_calc(t, size, x, y, z, oct) })
+                std.sync.Shared.release<ba_blend.NoiseTables>(move sh)
+                v
+            }
+            .None => {
+                let nt = ba_blend.noise_tables()
+                let sh = std.sync.Shared.new<ba_blend.NoiseTables>(move nt)
+                let v = std.sync.Shared.with(sh, { t => bm_bli_calc(t, size, x, y, z, oct) })
+                let _id = st_insert(mut tbl, move sh)
+                v
+            }
+        }
+        result
+    })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => st_drop(move tbl) })
+    let out = W.new()
+    out.f32(val)
+    return .Ok(dos_ok(wfp, wctx, W.into_vec(move out)))
+}
+
+// ---------------------------------------------------------------------------
+// Routing
+// ---------------------------------------------------------------------------
+
+priv fn bm_route(op: u32, input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    if op == BM_OP_MESH_LIST { return bm_op_mesh_list(input, aux, wfp, wctx) }
+    if op == BM_OP_MESH_GET { return bm_op_mesh_get(input, aux, wfp, wctx) }
+    if op == BM_OP_MESH_GENERIC_ATTRS { return bm_op_mesh_generic_attrs(input, aux, wfp, wctx) }
+    if op == BM_OP_MESH_BEVEL_WEIGHTS { return bm_op_mesh_bevel_weights(input, aux, wfp, wctx) }
+    if op == BM_OP_MESH_SELECTED_FACES { return bm_op_mesh_selected_faces(input, aux, wfp, wctx) }
+    if op == BM_OP_MESH_SET_POSITIONS_PLAN { return bm_op_mesh_set_positions_plan(input, aux, wfp, wctx) }
+    if op == BM_OP_CACHE_READ_FILE { return bm_op_cache_read_file(input, aux, wfp, wctx) }
+    if op == BM_OP_CACHE_MESH_CACHE_TYPE { return bm_op_cache_mesh_cache_type(input, aux, wfp, wctx) }
+    if op == BM_OP_CACHE_MDD { return bm_op_cache_mdd(input, aux, wfp, wctx) }
+    if op == BM_OP_CACHE_PC2 { return bm_op_cache_pc2(input, aux, wfp, wctx) }
+    if op == BM_OP_CACHE_PARSE_BPHYS { return bm_op_cache_parse_bphys(input, aux, wfp, wctx) }
+    if op == BM_OP_CACHE_PARSE_BPHYS_PARTICLES { return bm_op_cache_parse_bphys_particles(input, aux, wfp, wctx) }
+    if op == BM_OP_CACHE_SHARPNESS { return bm_op_cache_sharpness(input, aux, wfp, wctx) }
+    if op == BM_OP_CACHE_AXIS { return bm_op_cache_axis(input, aux, wfp, wctx) }
+    if op == BM_OP_ABC_PARSE { return bm_op_abc_parse(input, aux, wfp, wctx) }
+    if op == BM_OP_ABC_MESH_PATHS { return bm_op_abc_mesh_paths(input, aux, wfp, wctx) }
+    if op == BM_OP_ABC_FIXED_INFO { return bm_op_abc_fixed_info(input, aux, wfp, wctx) }
+    if op == BM_OP_ABC_POSITIONS_AT { return bm_op_abc_positions_at(input, aux, wfp, wctx) }
+    if op == BM_OP_ABC_READ_MESH { return bm_op_abc_read_mesh(input, aux, wfp, wctx) }
+    if op == BM_OP_ABC_READ_ALEMBIC_MESH { return bm_op_abc_read_alembic_mesh(input, aux, wfp, wctx) }
+    if op == BM_OP_ABC_ALEMBIC_POSITIONS { return bm_op_abc_alembic_positions(input, aux, wfp, wctx) }
+    if op == BM_OP_ABC_RELEASE { return bm_op_abc_release(input, aux, wfp, wctx) }
+    if op == BM_OP_USD_PARSE { return bm_op_usd_parse(input, aux, wfp, wctx) }
+    if op == BM_OP_USD_READ_MESH { return bm_op_usd_read_mesh(input, aux, wfp, wctx) }
+    if op == BM_OP_USD_POSITIONS_AT { return bm_op_usd_positions_at(input, aux, wfp, wctx) }
+    if op == BM_OP_USD_READ_USD_MESH { return bm_op_usd_read_usd_mesh(input, aux, wfp, wctx) }
+    if op == BM_OP_USD_RELEASE { return bm_op_usd_release(input, aux, wfp, wctx) }
+    if op == BM_OP_SHAPE_KEYS { return bm_op_shape_keys(input, aux, wfp, wctx) }
+    if op == BM_OP_MR_SETTINGS_READ { return bm_op_mr_settings_read(input, aux, wfp, wctx) }
+    if op == BM_OP_MR_DISPLACEMENTS { return bm_op_mr_displacements(input, aux, wfp, wctx) }
+    if op == BM_OP_METABALLS_TESSELLATE { return bm_op_tessellate_option(input, aux, wfp, wctx, 0u32) }
+    if op == BM_OP_CURVES_TESSELLATE { return bm_op_tessellate_option(input, aux, wfp, wctx, 1u32) }
+    if op == BM_OP_FONT_TESSELLATE { return bm_op_tessellate_option(input, aux, wfp, wctx, 2u32) }
+    if op == BM_OP_CURVES_DEFORM_READ { return bm_op_curves_deform_read(input, aux, wfp, wctx) }
+    if op == BM_OP_CURVES_DEFORM_LENGTH { return bm_op_curves_deform_length(input, aux, wfp, wctx) }
+    if op == BM_OP_CURVES_DEFORM_SAMPLE { return bm_op_curves_deform_sample(input, aux, wfp, wctx) }
+    if op == BM_OP_CURVES_DEFORM_RELEASE { return bm_op_curves_deform_release(input, aux, wfp, wctx) }
+    if op == BM_OP_STRANDS_POINTCLOUD { return bm_op_strands_pointcloud(input, aux, wfp, wctx) }
+    if op == BM_OP_STRANDS_TRY_RENDER_PROXY { return bm_op_strands_try_render_proxy(input, aux, wfp, wctx) }
+    if op == BM_OP_STRANDS_TRY_ATTRIBUTES { return bm_op_strands_try_attributes(input, aux, wfp, wctx) }
+    if op == BM_OP_STRANDS_TESSELLATE { return bm_op_strands_tessellate(input, aux, wfp, wctx) }
+    if op == BM_OP_STRANDS_TESSELLATE_LIMIT { return bm_op_strands_tessellate_limit(input, aux, wfp, wctx) }
+    if op == BM_OP_STRANDS_PARTICLE_PATHS { return bm_op_strands_particle_paths(input, aux, wfp, wctx) }
+    if op == BM_OP_HAIR_STRANDS_WITH_OPTIONS { return bm_op_hair_strands_with_options(input, aux, wfp, wctx) }
+    if op == BM_OP_HAIR_INIT_MV_JIT { return bm_op_hair_init_mv_jit(input, aux, wfp, wctx) }
+    if op == BM_OP_HAIR_INFO { return bm_op_hair_info(input, aux, wfp, wctx) }
+    if op == BM_OP_HAIR_SAMPLE_PARENT_PATH { return bm_op_hair_sample_parent_path(input, aux, wfp, wctx) }
+    if op == BM_OP_HAIR_SHAPE_RADIUS { return bm_op_hair_shape_radius(input, aux, wfp, wctx) }
+    if op == BM_OP_HAIR_PLACE_CHILD { return bm_op_hair_place_child(input, aux, wfp, wctx) }
+    if op == BM_OP_HAIR_MEAN_VALUE_WEIGHTS { return bm_op_hair_mean_value_weights(input, aux, wfp, wctx) }
+    if op == BM_OP_HAIR_BLI_TURBULENCE { return bm_op_hair_bli_turbulence(input, aux, wfp, wctx) }
+    return .Ok(dos_proto_err(wfp, wctx, "unknown blend mesh opcode"))
+}
+
+pub fn dispatch_blend_mesh(
+    op: u32,
+    input: [u8],
+    aux1: [u8],
+    aux2: [u8],
+    wfp: u64,
+    wctx: u64,
+) -> i32 needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let _ = aux2
+    match bm_route(op, input, aux1, wfp, wctx) {
+        .Ok(rc) => return rc
+        .Err(msg) => return dos_proto_err(wfp, wctx, msg)
+    }
+}
+
+

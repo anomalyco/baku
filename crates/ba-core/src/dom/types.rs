@@ -1,5 +1,5 @@
 use super::{Key, NativeEngine, Result, ShimError};
-use ba_blend::Blend;
+use ba_data_abi::blend::Blend;
 use std::collections::HashMap;
 
 /// An ID or one of its owned records. A serialized address by itself is not

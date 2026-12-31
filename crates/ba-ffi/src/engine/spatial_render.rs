@@ -7,7 +7,7 @@ use crate::{BaStatus, Failure, Result, invalid};
 use ba_core::dom::eval::{EvaluatedMesh, evaluated_mesh, evaluated_meshes};
 use ba_core::dom::geom::solid::{self, Solid, Welder};
 use ba_core::dom::{Handle, Kind, NativeEngine};
-use ba_scene_graph::{Id, Snapshot};
+use ba_data_abi::scene_graph::{Id, Snapshot};
 use glam::{DVec3, EulerRot, Mat4, Quat, Vec2, Vec3};
 use image::{Rgb, RgbImage};
 use serde_json::json;
@@ -1491,7 +1491,7 @@ fn store_imported_asset_meta(
 /// Appends the visible meshes of a `.blend` as they are, with their parents and armatures.
 fn append_blend_objects(ctx: &mut EngineCtx<'_>, path: &Path) -> Result<crate::HostImport> {
     let bytes = std::fs::read(path).map_err(crate::io_at(path))?;
-    let source = ba_blend::Blend::parse(&bytes).map_err(engine_err)?;
+    let source = ba_data_abi::blend::Blend::parse(&bytes).map_err(engine_err)?;
     let objects: Vec<_> = source.objects().collect();
     let find = |old: u64| objects.iter().find(|object| object.old == old);
     let mut names = Vec::new();
@@ -1515,7 +1515,7 @@ fn append_blend_objects(ctx: &mut EngineCtx<'_>, path: &Path) -> Result<crate::H
     if names.is_empty() {
         return Err(invalid("no visible mesh"));
     }
-    let mode = ba_blend::linker::Mode::Append;
+    let mode = ba_data_abi::blend::linker::Mode::Append;
     let path_str = path.to_string_lossy();
     let mut handles = dom(ctx
         .engine
@@ -1903,8 +1903,8 @@ pub(crate) fn link_asset(
     make_override: bool,
 ) -> Result<Vec<u32>> {
     let bytes = std::fs::read(blend_path).map_err(crate::io_at(blend_path))?;
-    let source = ba_blend::Blend::parse(&bytes).map_err(engine_err)?;
-    let entries = ba_blend::linker::inspect(&source, false);
+    let source = ba_data_abi::blend::Blend::parse(&bytes).map_err(engine_err)?;
+    let entries = ba_data_abi::blend::linker::inspect(&source, false);
     let mut local_objects = Vec::new();
     let mut linked_objects = Vec::new();
     let mut local_collections = Vec::new();
@@ -2086,9 +2086,9 @@ pub(crate) fn link_asset(
         }
     }
     let mode = if make_override {
-        ba_blend::linker::Mode::Override
+        ba_data_abi::blend::linker::Mode::Override
     } else {
-        ba_blend::linker::Mode::Link
+        ba_data_abi::blend::linker::Mode::Link
     };
     let stored_path = if blend_path.starts_with("//") || std::path::Path::new(blend_path).is_absolute()
     {
@@ -2209,7 +2209,7 @@ pub(crate) fn ext_state_set(
     }
     match crate::ext::native_ext_registry().validate_state(slot_id, bytes) {
         Ok(()) => {}
-        Err(ba_ext::native_v2::NativeExtError::NotFound { .. }) => {}
+        Err(ba_data_abi::ext::native_v2::NativeExtError::NotFound { .. }) => {}
         Err(err) => return Err(engine_err(err)),
     }
     let scene = dom(ctx.engine.active_scene())?;

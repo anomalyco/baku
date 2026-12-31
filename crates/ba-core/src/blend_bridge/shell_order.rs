@@ -1,7 +1,7 @@
 //! Reconstruct the edge domain between Solidify and Subsurf. The topology
 //! planner only carries polygon loops; OpenSubdiv numbers its limit samples
 //! by coarse edge ID and uses the first corner as the face grid origin.
-use ba_blend::mesh::Mesh;
+use ba_data_abi::blend::mesh::Mesh;
 use std::collections::HashMap;
 
 fn key(a: i32, b: i32) -> [i32; 2] {
@@ -102,7 +102,7 @@ pub(super) fn restore(source: &Mesh, shell: &mut Mesh) -> Option<()> {
     shell.corner_verts = verts;
     shell.uvs = uvs.into();
     for (idx, layer) in shell.uv_maps.iter_mut().enumerate() {
-        if layer.domain == ba_blend::mesh::MeshDomain::Corner && layer.values.len() == corners_len {
+        if layer.domain == ba_data_abi::blend::mesh::MeshDomain::Corner && layer.values.len() == corners_len {
             if Some(idx) == active_idx {
                 layer.values = shell.uvs.clone();
             } else {
@@ -111,7 +111,7 @@ pub(super) fn restore(source: &Mesh, shell: &mut Mesh) -> Option<()> {
         }
     }
     for attr in &mut shell.float2_attributes {
-        if attr.domain == ba_blend::mesh::MeshDomain::Corner && attr.values.len() == corners_len {
+        if attr.domain == ba_data_abi::blend::mesh::MeshDomain::Corner && attr.values.len() == corners_len {
             if let Some(m) = shell.uv_maps.iter().find(|l| l.name == attr.name) {
                 attr.values = m.values.clone();
             } else {
@@ -120,7 +120,7 @@ pub(super) fn restore(source: &Mesh, shell: &mut Mesh) -> Option<()> {
         }
     }
     for color in &mut shell.colors {
-        if color.domain == ba_blend::mesh::MeshDomain::Corner && color.values.len() == corners_len {
+        if color.domain == ba_data_abi::blend::mesh::MeshDomain::Corner && color.values.len() == corners_len {
             color.values = order.iter().map(|&c| color.values[c]).collect();
         }
     }

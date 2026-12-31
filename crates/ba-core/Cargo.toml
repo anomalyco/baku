@@ -10,10 +10,9 @@ anyhow.workspace = true
 exr.workspace = true
 image = { workspace = true, features = ["exr", "pnm", "tiff", "hdr", "bmp", "tga"] }
 ba-anim = { path = "../ba-anim" }
-ba-blend = { path = "../ba-blend" }
+ba-data-abi = { path = "../ba-data-abi" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 ba-geonodes-gpu = { path = "../ba-geonodes-gpu" }
-ba-scene-graph = { path = "../ba-scene-graph" }
 blake3.workspace = true
 bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
 getrandom.workspace = true

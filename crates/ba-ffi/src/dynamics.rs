@@ -69,7 +69,7 @@ fn evaluated_geometry_at(
 fn mesh_or_raw(
     ctx: &engine::EngineCtx<'_>,
     mesh_h: Handle,
-    evaluated: std::result::Result<Option<ba_blend::mesh::Mesh>, ba_core::dom::ShimError>,
+    evaluated: std::result::Result<Option<ba_data_abi::blend::mesh::Mesh>, ba_core::dom::ShimError>,
 ) -> Result<ba_core::dom::mesh::MeshGeometry> {
     match evaluated {
         Ok(Some(mesh)) => Ok(ba_core::dom::mesh::MeshGeometry {
@@ -144,7 +144,7 @@ pub(super) fn ensure_overlay_material(
         let doc = ctx.overlay.ensure_doc();
         let idx = u32::try_from(doc.scene.materials.len())
             .map_err(|_| invalid("too many overlay materials"))?;
-        doc.scene.materials.push(ba_blend::writer::Shader {
+        doc.scene.materials.push(ba_data_abi::blend::writer::Shader {
             name: mat_name.clone(),
             ..Default::default()
         });
@@ -599,7 +599,7 @@ fn cloth_in_engine(
 fn solve_cloth(
     c: &BaCloth,
     fields: &[BaForceField],
-    geometry: &ba_blend::writer::Geometry,
+    geometry: &ba_data_abi::blend::writer::Geometry,
     pins: &[f32],
     solid: Option<BaSoftBody>,
     mut at: impl FnMut(u32) -> Result<ClothFrame>,
@@ -2010,7 +2010,7 @@ fn rigid_from_mat4(m: glam::Mat4) -> Result<hair::RigidFrame> {
 
 fn sample_engine_mesh(
     ctx: &engine::EngineCtx<'_>,
-    snapshot: &ba_scene_graph::Snapshot,
+    snapshot: &ba_data_abi::scene_graph::Snapshot,
     name: &str,
 ) -> Result<TriMesh> {
     let (mesh, m, pts) = garment::evaluated(ctx.engine, snapshot, name)?
@@ -2025,7 +2025,7 @@ fn sample_engine_mesh(
 
 fn sample_engine_colliders(
     ctx: &engine::EngineCtx<'_>,
-    snapshot: &ba_scene_graph::Snapshot,
+    snapshot: &ba_data_abi::scene_graph::Snapshot,
     names: &[String],
 ) -> Result<TriMesh> {
     let mut verts = Vec::new();

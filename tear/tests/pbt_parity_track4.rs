@@ -27,7 +27,7 @@ mod track4 {
     use ba_core::{
         SceneStore, blend_bridge::BlendSidecar, blend_bridge::load_blend_to_store, scene,
     };
-    use ba_scene_graph::{Id, MaterialGraph, Mesh, Scene, shader::Value};
+    use ba_data_abi::scene_graph::{Id, MaterialGraph, Mesh, Scene, shader::Value};
     use std::fs;
 
     const CASES: usize = 1024;
@@ -45,7 +45,7 @@ mod track4 {
         }
     }
 
-    fn import_bytes(bytes: &[u8]) -> Result<(Scene, BlendSidecar, ba_scene_graph::H)> {
+    fn import_bytes(bytes: &[u8]) -> Result<(Scene, BlendSidecar, ba_data_abi::scene_graph::H)> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("case.blend");
         fs::write(&path, bytes)?;
@@ -68,7 +68,7 @@ mod track4 {
     /// exact, deterministic and rejects cycles/non-finite input.
     #[test]
     fn shader_lighting_world() -> Result<()> {
-        use ba_blend::{Compression, writer};
+        use ba_data_abi::blend::{Compression, writer};
         let mut rng = Rng(0x13_5a_7e_31);
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("lighting.blend");
@@ -178,7 +178,7 @@ mod track4 {
                 .unwrap()
                 .params
                 .remove("normal");
-            cyclic.links.push(ba_scene_graph::shader::Link {
+            cyclic.links.push(ba_data_abi::scene_graph::shader::Link {
                 src: bump_id,
                 out: "normal",
                 dst: bump_id,
@@ -438,7 +438,7 @@ mod track4 {
                 let eid = id(0x900 + trial as u32 * 2 + j as u32);
                 let (affine, _) =
                     make_affine(negative, rng.unit() * std::f32::consts::TAU, &mut rng);
-                let mut entity = ba_scene_graph::Entity::new(eid);
+                let mut entity = ba_data_abi::scene_graph::Entity::new(eid);
                 entity.geometry = mesh_id;
                 entity.transform = affine;
                 let name = format!("obj{trial}_{j}");
@@ -659,7 +659,7 @@ mod track4 {
     const TRACK: &[u8] = include_bytes!("../../crates/ba-core/tests/fixtures/eval/track4.blend");
     const LIBRARY: &[u8] = include_bytes!("../../crates/ba-core/tests/fixtures/eval/eval.blend");
 
-    fn patch(file: &mut ba_blend::Blend<'_>, old: u64, key: &str, bytes: &[u8]) -> Result<()> {
+    fn patch(file: &mut ba_data_abi::blend::Blend<'_>, old: u64, key: &str, bytes: &[u8]) -> Result<()> {
         let field = file
             .get(old)
             .context("block")?
@@ -696,7 +696,7 @@ mod track4 {
     /// remove just one cavity, so signed volume distinguishes the stacks.
     #[test]
     fn modifier_stack_selective_boolean() -> Result<()> {
-        let mut b = ba_blend::Blend::parse(TRACK)?;
+        let mut b = ba_data_abi::blend::Blend::parse(TRACK)?;
         let array = b.objects().find(|o| o.name == "Hollow").unwrap().modifiers[1].old;
         let bevel = b.objects().find(|o| o.name == "Rim").unwrap().modifiers[0].old;
         for i in 0..CASES {
@@ -733,8 +733,8 @@ mod track4 {
     /// shape and the saved subframe independently across the clamp.
     #[test]
     fn saved_rig_shape_constraint_linked() -> Result<()> {
-        let mut b = ba_blend::Blend::parse(TRACK)?;
-        let mut lib = ba_blend::Blend::parse(LIBRARY)?;
+        let mut b = ba_data_abi::blend::Blend::parse(TRACK)?;
+        let mut lib = ba_data_abi::blend::Blend::parse(LIBRARY)?;
         let key = lib
             .ids("KE")
             .find_map(|k| k.list("block").find(|v| v.string("name") == "Lift"))

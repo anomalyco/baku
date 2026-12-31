@@ -1,5 +1,5 @@
 //! Armature bones at rest and in the pose the document stores.
-use ba_blend::{Blend, Value, rig::Bone as Record};
+use ba_data_abi::blend::{Blend, Value, rig::Bone as Record};
 use glam::{DMat4, DQuat, DVec3, DVec4};
 use std::collections::HashMap;
 
@@ -264,10 +264,10 @@ pub(super) fn driven(object: Value<'_>) -> Option<Driven> {
     let animated = object.follow("adt").is_some_and(|data| {
         data.list("nla_tracks").next().is_some()
             || data.list("drivers").any(|curve| {
-                ba_blend::rig::driver_curve(curve).is_none_or(|curve| poses(curve.path()))
+                ba_data_abi::blend::rig::driver_curve(curve).is_none_or(|curve| poses(curve.path()))
             })
             || data.follow("action").is_some_and(|action| {
-                ba_blend::rig::action(action)
+                ba_data_abi::blend::rig::action(action)
                     .is_none_or(|action| action.all_fcurves().any(|curve| poses(curve.path())))
             })
     });

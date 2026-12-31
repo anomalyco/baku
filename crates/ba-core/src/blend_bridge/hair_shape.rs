@@ -1,8 +1,8 @@
 //! Cycles chooses the intersection basis per Curves data-block. As in
 //! BlenderSync::sync_hair the first curve determines the poly override.
 use super::light_settings::{number, properties};
-use ba_blend::{Blend, Value};
-use ba_scene_graph::{Scene, wire};
+use ba_data_abi::blend::{Blend, Value};
+use ba_data_abi::scene_graph::{Scene, wire};
 use std::collections::BTreeMap;
 
 fn poly(cv: Value<'_>) -> bool {

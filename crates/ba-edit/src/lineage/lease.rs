@@ -173,7 +173,7 @@ impl Scene {
         #[cfg(unix)]
         close_in_forked_children(std::os::fd::AsRawFd::as_raw_fd(&file));
         let lease = Arc::new(EditLease { file, receipt });
-        ba_frames::json(
+        ba_data_abi::frames::json(
             &lease.receipt,
             &json!({
                 "session_id":session, "session_name":session, "pid":std::process::id(),

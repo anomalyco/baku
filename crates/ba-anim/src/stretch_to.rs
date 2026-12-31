@@ -1,13 +1,13 @@
 //! Decoding and evaluation for Blender's Stretch To pose constraint (kind 15).
 //!
-//! `ba_blend::pose::Constraint` carries only the common fields for Stretch To,
+//! `ba_data_abi::blend::pose::Constraint` carries only the common fields for Stretch To,
 //! so the binder reads `bStretchToConstraint` from the raw constraint block.
 //! The solver mirrors `stretchto_evaluate` in Blender's constraint.cc.
 
 use super::{damptrack_do_transform, orthogonalize_m4_stable};
 use anyhow::{Context, Result, ensure};
-use ba_blend::Value;
-use ba_blend::pose::{Constraint, Pose};
+use ba_data_abi::blend::Value;
+use ba_data_abi::blend::pose::{Constraint, Pose};
 use glam::{Mat4, Vec3};
 
 /// Blender constraint type code for Stretch To.

@@ -3,7 +3,7 @@
 #[path = "layer_geometry.rs"]
 mod layer_geometry;
 use ba_anim::{action, armature::Transform, binding, fmodifier};
-use ba_blend::{Blend, Value, scene::Object};
+use ba_data_abi::blend::{Blend, Value, scene::Object};
 use glam::{Mat4, Quat, Vec3};
 use std::collections::HashMap;
 
@@ -196,7 +196,7 @@ pub(super) fn eval_owner_channels_with_actions(
     file: &Blend<'_>,
     owner: Value<'_>,
     frame: f32,
-    cached_actions: Option<(&[ba_blend::rig::Action], &fmodifier::Stacks)>,
+    cached_actions: Option<(&[ba_data_abi::blend::rig::Action], &fmodifier::Stacks)>,
 ) -> Option<(action::Values, action::Values)> {
     let adt = owner.follow("adt")?;
     let mut action_vals = action::Values::new();
@@ -238,7 +238,7 @@ pub(super) fn sample_node_tree(
     file: &Blend<'_>,
     tree_val: Value<'_>,
     frame: f32,
-    tree: &mut ba_blend::material::NodeTree,
+    tree: &mut ba_data_abi::blend::material::NodeTree,
 ) {
     sample_node_tree_with_actions(file, tree_val, frame, tree, None);
 }
@@ -247,8 +247,8 @@ pub(super) fn sample_node_tree_with_actions(
     file: &Blend<'_>,
     tree_val: Value<'_>,
     frame: f32,
-    tree: &mut ba_blend::material::NodeTree,
-    cached_actions: Option<(&[ba_blend::rig::Action], &fmodifier::Stacks)>,
+    tree: &mut ba_data_abi::blend::material::NodeTree,
+    cached_actions: Option<(&[ba_data_abi::blend::rig::Action], &fmodifier::Stacks)>,
 ) {
     if let Some((action_vals, driver_vals)) =
         eval_owner_channels_with_actions(file, tree_val, frame, cached_actions)
@@ -265,7 +265,7 @@ pub(super) fn sample_material(
     file: &Blend<'_>,
     mat_val: Value<'_>,
     frame: f32,
-    mat: &mut ba_blend::material::Material,
+    mat: &mut ba_data_abi::blend::material::Material,
 ) {
     sample_material_with_actions(file, mat_val, frame, mat, None);
 }
@@ -274,8 +274,8 @@ pub(super) fn sample_material_with_actions(
     file: &Blend<'_>,
     mat_val: Value<'_>,
     frame: f32,
-    mat: &mut ba_blend::material::Material,
-    cached_actions: Option<(&[ba_blend::rig::Action], &fmodifier::Stacks)>,
+    mat: &mut ba_data_abi::blend::material::Material,
+    cached_actions: Option<(&[ba_data_abi::blend::rig::Action], &fmodifier::Stacks)>,
 ) {
     if let Some((action_vals, driver_vals)) =
         eval_owner_channels_with_actions(file, mat_val, frame, cached_actions)
@@ -301,10 +301,10 @@ pub(super) fn sample_with_actions(
     file: &Blend<'_>,
     objects: &mut [Object],
     frame: f32,
-    cached_actions: Option<(&[ba_blend::rig::Action], &fmodifier::Stacks)>,
+    cached_actions: Option<(&[ba_data_abi::blend::rig::Action], &fmodifier::Stacks)>,
 ) -> Influences {
     let influences = sample_actions(file, objects, frame, cached_actions);
-    if file.evaluation() == ba_blend::scene::InstanceMode::Viewport {
+    if file.evaluation() == ba_data_abi::blend::scene::InstanceMode::Viewport {
         for object in objects.iter_mut() {
             viewport_stack(object);
         }
@@ -336,7 +336,7 @@ pub(super) fn sample_actions(
     file: &Blend<'_>,
     objects: &mut [Object],
     frame: f32,
-    cached_actions: Option<(&[ba_blend::rig::Action], &fmodifier::Stacks)>,
+    cached_actions: Option<(&[ba_data_abi::blend::rig::Action], &fmodifier::Stacks)>,
 ) -> Influences {
     let mut influences = Influences::new();
     let mut owned_actions = None;
@@ -355,7 +355,7 @@ pub(super) fn sample_actions(
         }
         let mut values = action::Values::new();
         if has_action && let Some(data) = &data {
-            let (actions, stacks): (&[ba_blend::rig::Action], &fmodifier::Stacks) =
+            let (actions, stacks): (&[ba_data_abi::blend::rig::Action], &fmodifier::Stacks) =
                 if let Some(pair) = cached_actions {
                     pair
                 } else {

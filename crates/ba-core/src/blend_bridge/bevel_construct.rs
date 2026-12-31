@@ -175,7 +175,7 @@ fn create_profile_samples(
 }
 
 fn sample_curve_profile(
-    cp: ba_blend::Value<'_>,
+    cp: ba_data_abi::blend::Value<'_>,
     n_segments: usize,
 ) -> Option<(Vec<f64>, Vec<f64>)> {
     let path_len = usize::try_from(cp.int("path_len")).ok()?;
@@ -274,7 +274,7 @@ fn sample_curve_profile(
 impl Params {
     /// The saved BevelModifierData settings this port covers.
     pub(in crate::blend_bridge::eval) fn decode_with_extra(
-        raw: ba_blend::Value<'_>,
+        raw: ba_data_abi::blend::Value<'_>,
         material_slots: usize,
     ) -> Option<(Self, ExtraParams)> {
         let flags = raw.int("flags") as u16;
@@ -1333,7 +1333,7 @@ pub(in crate::blend_bridge::eval) fn apply_with_extra_and_strength(
     *remaining = bevel.remaining;
     done.ok()?;
     let had_custom_normals = mesh.custom_normals.as_ref().is_some_and(|c| {
-        !matches!(c, ba_blend::mesh::CustomNormals::Encoded(_, v) if v.iter().all(|p| *p == [0, 0]))
+        !matches!(c, ba_data_abi::blend::mesh::CustomNormals::Encoded(_, v) if v.iter().all(|p| *p == [0, 0]))
     });
     bevel.harden_normals(had_custom_normals);
     let face_str_mode = bevel.extra.face_str_mode;
@@ -1383,8 +1383,8 @@ pub(in crate::blend_bridge::eval) fn apply_with_extra_and_strength(
         if let Ok(resolved) =
             super::super::super::geometry::roundtrip_fan_normals(&out, &custom)
         {
-            out.custom_normals = Some(ba_blend::mesh::CustomNormals::Float(
-                ba_blend::mesh::MeshDomain::Corner,
+            out.custom_normals = Some(ba_data_abi::blend::mesh::CustomNormals::Float(
+                ba_data_abi::blend::mesh::MeshDomain::Corner,
                 resolved,
             ));
         }

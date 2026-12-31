@@ -4,7 +4,7 @@
 use super::gn_volume::FloatGrid;
 use super::mesh_nodes::Geo;
 use super::nodes_mesh::Scalar;
-use ba_blend::Blend;
+use ba_data_abi::blend::Blend;
 use glam::{Mat4, Quat};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;

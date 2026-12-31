@@ -2,7 +2,7 @@
 //! LayerCollection tree. Excluded layer collections and collection render
 //! restrictions hide objects only for rendering; authored flags and the
 //! stored SDNA stay untouched.
-use ba_blend::{Blend, Value};
+use ba_data_abi::blend::{Blend, Value};
 use std::collections::{HashMap, HashSet};
 
 const COLLECTION_HIDE_VIEWPORT: i64 = 1;
@@ -49,10 +49,10 @@ impl Membership {
             }
             let mut flags = inherited | layer.int("flag");
             let restricted = match layer.file().evaluation() {
-                ba_blend::scene::InstanceMode::Render => {
+                ba_data_abi::blend::scene::InstanceMode::Render => {
                     collection.int("flag") & COLLECTION_HIDE_RENDER != 0
                 }
-                ba_blend::scene::InstanceMode::Viewport => {
+                ba_data_abi::blend::scene::InstanceMode::Viewport => {
                     collection.int("flag") & COLLECTION_HIDE_VIEWPORT != 0
                         || flags & LAYER_COLLECTION_HIDE != 0
                 }
@@ -84,7 +84,7 @@ impl Membership {
     }
 }
 
-pub(super) fn apply(file: &Blend<'_>, objects: &mut [ba_blend::scene::Object]) {
+pub(super) fn apply(file: &Blend<'_>, objects: &mut [ba_data_abi::blend::scene::Object]) {
     let glob = file.ids("GLOB").next();
     let Some(scene) = glob
         .and_then(|g| g.follow("curscene"))
@@ -118,7 +118,7 @@ pub(super) fn apply(file: &Blend<'_>, objects: &mut [ba_blend::scene::Object]) {
         // Layer exclusion never disables the original prototype.
         let id = object.old;
         let excluded = members.hidden.contains(&id) && !members.visible.contains(&id);
-        if file.evaluation() == ba_blend::scene::InstanceMode::Viewport {
+        if file.evaluation() == ba_data_abi::blend::scene::InstanceMode::Viewport {
             object.visibility.hide_render = excluded || object.hide_viewport;
             object.visible = !object.visibility.hide_render;
             continue;
@@ -140,7 +140,7 @@ pub(super) fn apply(file: &Blend<'_>, objects: &mut [ba_blend::scene::Object]) {
 /// `Base` and a render-layer bitmask. `do_version_layers_to_collections`
 /// creates one collection per used layer (hidden when the scene layer mask
 /// clears it), then marks render layers excluded, holdout or indirect-only.
-fn legacy_layers(file: &Blend<'_>, scene: &Value<'_>, objects: &mut [ba_blend::scene::Object]) {
+fn legacy_layers(file: &Blend<'_>, scene: &Value<'_>, objects: &mut [ba_data_abi::blend::scene::Object]) {
     if scene.field("base").is_none() || scene.field("lay").is_none() {
         return;
     }
@@ -179,7 +179,7 @@ fn legacy_layers(file: &Blend<'_>, scene: &Value<'_>, objects: &mut [ba_blend::s
             }
         }
         let excluded = !visible;
-        if file.evaluation() == ba_blend::scene::InstanceMode::Viewport {
+        if file.evaluation() == ba_data_abi::blend::scene::InstanceMode::Viewport {
             object.visibility.hide_render = excluded || object.hide_viewport;
             object.visible = !object.visibility.hide_render;
             continue;
@@ -198,7 +198,7 @@ fn legacy_layers(file: &Blend<'_>, scene: &Value<'_>, objects: &mut [ba_blend::s
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_blend::{
+    use ba_data_abi::blend::{
         Block, Compression, Dna, Header,
         scene::Object,
         writer::{MeshObject, Scene as WriterScene},

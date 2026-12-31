@@ -4,7 +4,7 @@ use super::edit::{Edit, Key};
 use super::frame_data;
 use super::{Handle, NativeEngine, Result, ShimError};
 use ba_anim::rig::Rig;
-use ba_blend::Blend;
+use ba_data_abi::blend::Blend;
 use glam::Mat4;
 
 const ARM_RESTPOS: i64 = 1;

@@ -10,9 +10,9 @@ use crate::dom::geom::math::{
     M4, V3, add, box_corners, column, cross, distance, dot, from_affine, identity, length,
     normalize, scale, sub, transform_point, translation, v3, with_translation,
 };
-use ba_blend::{Blend, Value as BlendValue};
+use ba_data_abi::blend::{Blend, Value as BlendValue};
 use crate::engine_abi::{CommandError, ErrorCode};
-use ba_scene_graph::{Affine, Entity, Id, NULL, Snapshot};
+use ba_data_abi::scene_graph::{Affine, Entity, Id, NULL, Snapshot};
 use image::{ImageReader, Rgba, RgbaImage};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -1453,7 +1453,7 @@ fn snapshot_entity_name<'a>(snapshot: &'a Snapshot, entity: &Entity) -> Option<&
         .flatten()
 }
 
-fn mat4_of_blend(m: &ba_blend::scene::Mat4) -> M4 {
+fn mat4_of_blend(m: &ba_data_abi::blend::scene::Mat4) -> M4 {
     let mut out = identity();
     for (r, row) in out.iter_mut().enumerate() {
         for (c, cell) in row.iter_mut().enumerate() {
@@ -1599,7 +1599,7 @@ pub fn surfaces_from_engine_culled(
     let members = scene_members(active_sc);
     let render_enabled = render_enabled_objects(engine);
 
-    let mut best_obj: HashMap<String, ((bool, bool), ba_blend::scene::Object)> = HashMap::new();
+    let mut best_obj: HashMap<String, ((bool, bool), ba_data_abi::blend::scene::Object)> = HashMap::new();
     for ob in file.objects() {
         let rank = (
             members.as_ref().is_some_and(|m| !m.contains(&ob.old)),

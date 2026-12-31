@@ -18,7 +18,7 @@
 //! and true angle-weighted vertex normals, matching Blender.
 
 use anyhow::ensure;
-use ba_blend::{Blend, scene::ModifierSummary};
+use ba_data_abi::blend::{Blend, scene::ModifierSummary};
 use ba_geonodes_gpu::{Engine, Mesh, Vec4};
 
 const TEX_CLOUDS: i64 = 1;

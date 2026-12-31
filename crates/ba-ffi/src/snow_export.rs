@@ -495,7 +495,7 @@ fn materialize_document(
         None => {
             let graph = snow::snow_material_graph(doc)?;
             let index = doc.scene.materials.len();
-            doc.scene.materials.push(ba_blend::writer::Shader {
+            doc.scene.materials.push(ba_data_abi::blend::writer::Shader {
                 name: SNOW_MATERIAL_NAME.to_owned(),
                 ..Default::default()
             });
@@ -520,7 +520,7 @@ fn materialize_document(
             .ok_or_else(|| invalid("snow mesh corner count exceeds document limits"))?;
         face_offsets.push(offset);
     }
-    let geometry = ba_blend::writer::Geometry {
+    let geometry = ba_data_abi::blend::writer::Geometry {
         positions: mesh.positions.clone(),
         corner_verts,
         face_offsets,
@@ -529,7 +529,7 @@ fn materialize_document(
     };
     let mesh_id = u32::try_from(doc.scene.meshes.len())
         .map_err(|_| invalid("mesh count exceeds document limits"))?;
-    doc.scene.meshes.push(ba_blend::writer::MeshObject {
+    doc.scene.meshes.push(ba_data_abi::blend::writer::MeshObject {
         name: name.to_owned(),
         transform: Default::default(),
         geometry,
@@ -731,7 +731,7 @@ fn extract_engine_target(
                 )
             }
         })?;
-        if layer.domain != ba_blend::mesh::MeshDomain::Corner {
+        if layer.domain != ba_data_abi::blend::mesh::MeshDomain::Corner {
             return Err(anyhow::anyhow!(
                 "target mesh '{target}' UV layer '{name}' is not a corner-domain UV map"
             ));

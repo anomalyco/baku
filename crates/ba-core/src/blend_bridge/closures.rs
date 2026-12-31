@@ -1,8 +1,8 @@
 //! Cycles closure nodes: BSDFs, emission, background and shader mixing.
 
 use super::surface::Definition;
-use ba_blend::{Blend, material::Node};
-use ba_scene_graph::shader::Value;
+use ba_data_abi::blend::{Blend, material::Node};
+use ba_data_abi::scene_graph::shader::Value;
 
 // Blender 5.3 DNA_node_types.h enum values.
 const GLOSSY_BECKMANN: i16 = 0;

@@ -7,7 +7,7 @@
 //! allocates, rewrites and frees the corresponding blocks through Edit.
 
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
-use ba_blend::{Dna, Endian, Value as BlendValue};
+use ba_data_abi::blend::{Dna, Endian, Value as BlendValue};
 use serde_json::{Map, Number, Value as JsonValue};
 use std::collections::HashSet;
 
@@ -158,7 +158,7 @@ fn depth_error() -> ShimError {
     ShimError::invalid("ID property nesting is too deep")
 }
 
-fn read_ptr_at(bytes: &[u8], offset: usize, header: ba_blend::Header) -> Result<u64> {
+fn read_ptr_at(bytes: &[u8], offset: usize, header: ba_data_abi::blend::Header) -> Result<u64> {
     let width = header.pointer_size;
     let end = offset
         .checked_add(width)
@@ -246,7 +246,7 @@ fn zero_at(e: &mut Edit<'_>, key: Key, offset: usize, len: usize) -> Result<()> 
 fn read_meta_at(
     bytes: &[u8],
     layout: &Layout,
-    header: ba_blend::Header,
+    header: ba_data_abi::blend::Header,
     offset: usize,
 ) -> Result<Meta> {
     let end = offset
@@ -275,7 +275,7 @@ fn read_meta_at(
     })
 }
 
-fn read_meta(e: &Edit<'_>, layout: &Layout, header: ba_blend::Header, key: Key) -> Result<Meta> {
+fn read_meta(e: &Edit<'_>, layout: &Layout, header: ba_data_abi::blend::Header, key: Key) -> Result<Meta> {
     let bytes = e.bytes(key)?;
     read_meta_at(bytes, layout, header, 0)
 }
@@ -296,7 +296,7 @@ fn read_name(e: &Edit<'_>, layout: &Layout, key: Key) -> Result<String> {
 fn list_children(
     e: &Edit<'_>,
     layout: &Layout,
-    header: ba_blend::Header,
+    header: ba_data_abi::blend::Header,
     owner: u64,
     first: u64,
 ) -> Result<Vec<Key>> {
@@ -318,7 +318,7 @@ fn list_children(
 fn find_child_edit(
     e: &Edit<'_>,
     layout: &Layout,
-    header: ba_blend::Header,
+    header: ba_data_abi::blend::Header,
     owner: u64,
     group: Key,
     name: &str,
@@ -341,7 +341,7 @@ fn delete_block_if_present(e: &mut Edit<'_>, key: Key) {
     }
 }
 
-fn read_block_ptr(e: &Edit<'_>, key: Key, ty: &str, path: &str, header: ba_blend::Header) -> u64 {
+fn read_block_ptr(e: &Edit<'_>, key: Key, ty: &str, path: &str, header: ba_data_abi::blend::Header) -> u64 {
     let Ok((off, _)) = field_span(e.file.dna(), ty, path) else {
         return 0;
     };
@@ -351,7 +351,7 @@ fn read_block_ptr(e: &Edit<'_>, key: Key, ty: &str, path: &str, header: ba_blend
     read_ptr_at(bytes, off, header).unwrap_or(0)
 }
 
-fn read_block_i32(e: &Edit<'_>, key: Key, ty: &str, path: &str, header: ba_blend::Header) -> i32 {
+fn read_block_i32(e: &Edit<'_>, key: Key, ty: &str, path: &str, header: ba_data_abi::blend::Header) -> i32 {
     let Ok((off, _)) = field_span(e.file.dna(), ty, path) else {
         return 0;
     };
@@ -361,7 +361,7 @@ fn read_block_i32(e: &Edit<'_>, key: Key, ty: &str, path: &str, header: ba_blend
     read_i32_at(bytes, off, header.endian).unwrap_or(0)
 }
 
-fn free_ui_data(e: &mut Edit<'_>, header: ba_blend::Header, owner: u64, ui_old: u64) -> Result<()> {
+fn free_ui_data(e: &mut Edit<'_>, header: ba_data_abi::blend::Header, owner: u64, ui_old: u64) -> Result<()> {
     if ui_old == 0 {
         return Ok(());
     }
@@ -450,7 +450,7 @@ fn free_ui_data(e: &mut Edit<'_>, header: ba_blend::Header, owner: u64, ui_old: 
 fn free_meta(
     e: &mut Edit<'_>,
     layout: &Layout,
-    header: ba_blend::Header,
+    header: ba_data_abi::blend::Header,
     owner: u64,
     element: &[u8],
     meta: &Meta,
@@ -504,7 +504,7 @@ fn free_meta(
 fn free_property(
     e: &mut Edit<'_>,
     layout: &Layout,
-    header: ba_blend::Header,
+    header: ba_data_abi::blend::Header,
     owner: u64,
     key: Key,
     free_ui: bool,
@@ -517,7 +517,7 @@ fn free_property(
 fn clear_property(
     e: &mut Edit<'_>,
     layout: &Layout,
-    header: ba_blend::Header,
+    header: ba_data_abi::blend::Header,
     owner: u64,
     key: Key,
 ) -> Result<()> {
@@ -537,7 +537,7 @@ fn clear_property(
 fn clear_property_payload(
     e: &mut Edit<'_>,
     layout: &Layout,
-    header: ba_blend::Header,
+    header: ba_data_abi::blend::Header,
     owner: u64,
     key: Key,
 ) -> Result<()> {
@@ -553,7 +553,7 @@ fn clear_property_payload(
 fn delete_property(
     e: &mut Edit<'_>,
     layout: &Layout,
-    header: ba_blend::Header,
+    header: ba_data_abi::blend::Header,
     owner: u64,
     key: Key,
 ) -> Result<()> {
@@ -678,7 +678,7 @@ fn update_compatible(old_ty: u8, old_subtype: u8, value: &JsonValue) -> Result<b
 fn write_array_property(
     e: &mut Edit<'_>,
 
-    header: ba_blend::Header,
+    header: ba_data_abi::blend::Header,
     owner: u64,
     key: Key,
     values: &[JsonValue],
@@ -806,7 +806,7 @@ fn write_array_property(
 fn populate_property(
     e: &mut Edit<'_>,
     layout: &Layout,
-    header: ba_blend::Header,
+    header: ba_data_abi::blend::Header,
     owner: u64,
     key: Key,
     name: &str,

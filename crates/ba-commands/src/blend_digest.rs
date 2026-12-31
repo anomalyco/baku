@@ -252,7 +252,7 @@ impl Sdna {
 fn parse_blocks<'a>(bytes: &'a ExactSave<'_>) -> Result<Vec<Block<'a>>, String> {
     if let Some(blend) = bytes.as_blend() {
         let header = blend.header();
-        if header.pointer_size != 8 || header.endian != ba_blend::Endian::Little {
+        if header.pointer_size != 8 || header.endian != ba_data_abi::blend::Endian::Little {
             return Err("unsupported .blend header (needs 64-bit little endian)".into());
         }
         let raw_blocks = blend.blocks();
@@ -1310,7 +1310,7 @@ pub fn digest_blend(bytes: &[u8], cameras: &[String]) -> Result<SceneDigest, Str
 
 /// Digest a parsed `Blend` without materializing its copy-on-write overlay.
 pub fn digest_blend_doc(
-    blend: &ba_blend::Blend<'_>,
+    blend: &ba_data_abi::blend::Blend<'_>,
     cameras: &[String],
 ) -> Result<SceneDigest, String> {
     digest_exact(&ExactSave::from_blend(blend), cameras, false)
@@ -1324,7 +1324,7 @@ pub(crate) fn producer_digest(bytes: &[u8]) -> Result<u64, String> {
 
 /// Compute [`producer_digest`] directly from a parsed `Blend` without
 /// populating `materialized_bytes`.
-pub(crate) fn producer_digest_doc(blend: &ba_blend::Blend<'_>) -> Result<u64, String> {
+pub(crate) fn producer_digest_doc(blend: &ba_data_abi::blend::Blend<'_>) -> Result<u64, String> {
     producer_digest_exact(&ExactSave::from_blend(blend))
 }
 
@@ -1675,7 +1675,7 @@ pub fn sequence_camera_digests(bytes: &[u8]) -> Result<SequenceCameraDigests, St
 /// Compute [`sequence_camera_digests`] directly from a parsed `Blend` without
 /// populating `materialized_bytes`.
 pub fn sequence_camera_digests_doc(
-    blend: &ba_blend::Blend<'_>,
+    blend: &ba_data_abi::blend::Blend<'_>,
 ) -> Result<SequenceCameraDigests, String> {
     sequence_camera_digests_exact(&ExactSave::from_blend(blend))
 }
@@ -1758,7 +1758,7 @@ pub(crate) fn sequence_digest(bytes: &[u8]) -> Result<[u8; 32], String> {
 
 /// Compute [`sequence_digest`] directly from a parsed `Blend` without
 /// populating `materialized_bytes`.
-pub(crate) fn sequence_digest_doc(blend: &ba_blend::Blend<'_>) -> Result<[u8; 32], String> {
+pub(crate) fn sequence_digest_doc(blend: &ba_data_abi::blend::Blend<'_>) -> Result<[u8; 32], String> {
     sequence_digest_exact(&ExactSave::from_blend(blend))
 }
 
@@ -1906,7 +1906,7 @@ pub fn digest_blend_ids(bytes: &[u8]) -> Result<IdDigest, String> {
 
 /// Compute [`digest_blend_ids`] directly from a parsed `Blend` without
 /// populating `materialized_bytes`.
-pub fn digest_blend_ids_doc(blend: &ba_blend::Blend<'_>) -> Result<IdDigest, String> {
+pub fn digest_blend_ids_doc(blend: &ba_data_abi::blend::Blend<'_>) -> Result<IdDigest, String> {
     let save = ExactSave::from_blend(blend);
     Ok(id_digests(&parse_scene(&save)?, &[]))
 }

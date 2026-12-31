@@ -9,7 +9,7 @@
 #![cfg(feature = "farm")]
 
 use crate::render_inputs::{library_chain, record_path};
-use ba_blend::{Blend, Value as Record};
+use ba_data_abi::blend::{Blend, Value as Record};
 use ba_core::dom::drivers::driver_expression_is_simple;
 use ba_core::dom::{Kind, NativeEngine};
 use std::collections::{BTreeSet, HashSet};
@@ -101,7 +101,7 @@ const OB_EMPTY_IMAGE: i64 = 8;
 const R_DOCOMP: i64 = 1 << 6;
 const NTREE_COMPOSIT: i64 = 1;
 
-// Exact Blender 5.3 ModifierType values (matching ba_blend::scene).
+// Exact Blender 5.3 ModifierType values (matching ba_data_abi::blend::scene).
 const MOD_SOFT_BODY: i64 = 10;
 const MOD_PARTICLE_SYSTEM: i64 = 19;
 const MOD_PARTICLE_INSTANCE: i64 = 20;
@@ -1399,7 +1399,7 @@ fn fingerprint(engine: &NativeEngine) -> Result<Fingerprint, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_blend::Block;
+    use ba_data_abi::blend::Block;
     use ba_core::dom::ResetSpec;
 
     fn cycles_engine() -> NativeEngine {
@@ -1422,7 +1422,7 @@ mod tests {
         dst[..n].copy_from_slice(&bytes[..n]);
     }
 
-    fn insert_block(raw: &mut Vec<u8>, code: [u8; 4], ty: &str, fill: impl FnOnce(&ba_blend::Dna, usize, &mut [u8])) -> u64 {
+    fn insert_block(raw: &mut Vec<u8>, code: [u8; 4], ty: &str, fill: impl FnOnce(&ba_data_abi::blend::Dna, usize, &mut [u8])) -> u64 {
         let base = Blend::parse(raw).unwrap();
         let (dna, header) = (base.dna(), base.header());
         let sdna = dna.find(ty).unwrap_or_else(|| panic!("no struct {ty}"));
@@ -1447,13 +1447,13 @@ mod tests {
         old
     }
 
-    fn set_id_name(dna: &ba_blend::Dna, payload: &mut [u8], name: &str) {
+    fn set_id_name(dna: &ba_data_abi::blend::Dna, payload: &mut [u8], name: &str) {
         let id = dna.find("ID").unwrap();
         let f = dna.field(id, "name").unwrap();
         write_cstr(&mut payload[f.offset..f.offset + f.size], name);
     }
 
-    fn set_id_path(dna: &ba_blend::Dna, sdna: usize, payload: &mut [u8], path: &str) {
+    fn set_id_path(dna: &ba_data_abi::blend::Dna, sdna: usize, payload: &mut [u8], path: &str) {
         let f = dna
             .field(sdna, "filepath")
             .or_else(|| dna.field(sdna, "name"))
@@ -1827,7 +1827,7 @@ mod tests {
     fn compress_blend_zstd_writes_seekable_frames_and_roundtrips_blend() {
         use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
-        // 1. Real saved .blend round-trips cleanly through ba_blend::Blend::parse.
+        // 1. Real saved .blend round-trips cleanly through ba_data_abi::blend::Blend::parse.
         let eng = cycles_engine();
         let raw_blend = eng.document().as_bytes().to_vec();
         let mut f = tempfile::tempfile_in(dir.path()).unwrap();

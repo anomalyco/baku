@@ -1,7 +1,7 @@
 //! Strict native-Rust hard oracles for `ba-bench eval`.
 //!
 //! Zero external JSON crate, zero Python, zero JS, zero `ffmpeg`/`ffprobe`. Uses
-//! `image`, `exr`, `ba_commands::NativeEngine`, `ba_ext::native_v2`, the
+//! `image`, `exr`, `ba_commands::NativeEngine`, `ba_data_abi::ext::native_v2`, the
 //! in-memory `opencode::parse_json` (strictly for external glTF 2.0 JSON chunks
 //! and `ba` CLI stdout envelopes), and direct binary container parsing.
 
@@ -1057,7 +1057,7 @@ pub fn check_wav_pcm(name: &str, path: &Path, expected_sr: u32, min_dur: f64) ->
     }
 }
 
-/// Validate a `ba-ext` v2 `extension.toml` manifest via `ba_ext::native_v2`
+/// Validate a `ba-ext` v2 `extension.toml` manifest via `ba_data_abi::ext::native_v2`
 /// parsing and directory discovery (zero JSON).
 pub fn check_ext_manifest_v2(
     name: &str,
@@ -1066,7 +1066,7 @@ pub fn check_ext_manifest_v2(
     expected_id: &str,
     required_slot: &str,
 ) -> OracleCheck {
-    let m = match ba_ext::native_v2::parse_manifest_toml(manifest_path) {
+    let m = match ba_data_abi::ext::native_v2::parse_manifest_toml(manifest_path) {
         Ok(m) => m,
         Err(e) => return OracleCheck::fail(name, format!("parse_manifest_toml: {e}")),
     };
@@ -1076,7 +1076,7 @@ pub fn check_ext_manifest_v2(
             format!("extension.id = {:?}, expected {expected_id:?}", m.id),
         );
     }
-    if m.abi_version != ba_ext::native_v2::BA_EXT_BLOOD_ABI_VERSION {
+    if m.abi_version != ba_data_abi::ext::native_v2::BA_EXT_BLOOD_ABI_VERSION {
         return OracleCheck::fail(
             name,
             format!("abi_version = {}, expected 3", m.abi_version),
@@ -1091,7 +1091,7 @@ pub fn check_ext_manifest_v2(
             ),
         );
     }
-    let (found, errs) = ba_ext::native_v2::discover_manifests(&[ext_root.to_path_buf()], None);
+    let (found, errs) = ba_data_abi::ext::native_v2::discover_manifests(&[ext_root.to_path_buf()], None);
     let local_errs: Vec<String> = errs
         .into_iter()
         .filter(|e| e.to_string().contains(&*ext_root.to_string_lossy()))
@@ -1731,7 +1731,7 @@ pub fn inspect_blend_snow_wading(
     work_dir: &Path,
 ) -> Result<SnowWadingBlendStats, String> {
     let bytes = fs::read(blend_path).map_err(|e| format!("read {}: {e}", blend_path.display()))?;
-    let blend = ba_blend::Blend::parse(&bytes)
+    let blend = ba_data_abi::blend::Blend::parse(&bytes)
         .map_err(|e| format!("parse {}: {e}", blend_path.display()))?;
     let mut eng = NativeEngine::new().map_err(|e| format!("NativeEngine::new failed: {e}"))?;
     eng.file_open(blend_path)
@@ -1828,10 +1828,10 @@ pub fn inspect_blend_snow_wading(
             continue;
         };
         for attr in attrs {
-            if attr.name != "snow_pack" || attr.domain != ba_blend::mesh::MeshDomain::Point {
+            if attr.name != "snow_pack" || attr.domain != ba_data_abi::blend::mesh::MeshDomain::Point {
                 continue;
             }
-            if let ba_blend::mesh::AttributeValues::Float(vals) = attr.values {
+            if let ba_data_abi::blend::mesh::AttributeValues::Float(vals) = attr.values {
                 for v in vals {
                     if !v.is_finite() {
                         continue;
@@ -2097,7 +2097,7 @@ pub fn cleanup_runtime_daemons_with_tmp(
     let _ = tmp_dir;
 }
 
-/// Parse `master_path` and `shot_path` with `ba_blend::Blend::parse` and prove
+/// Parse `master_path` and `shot_path` with `ba_data_abi::blend::Blend::parse` and prove
 /// `root_name` (with at least one parented descendant child in `master_path`) is
 /// linked into `shot_path` via a real `Library` (`LI`) datablock and local
 /// `IDOverrideLibrary` overrides — never copied or appended.
@@ -2117,11 +2117,11 @@ pub fn check_linked_master_override(
         Ok(b) => b,
         Err(e) => return OracleCheck::fail(name, format!("read {}: {e}", shot_path.display())),
     };
-    let master = match ba_blend::Blend::parse(&master_bytes) {
+    let master = match ba_data_abi::blend::Blend::parse(&master_bytes) {
         Ok(b) => b,
         Err(e) => return OracleCheck::fail(name, format!("parse {}: {e}", master_path.display())),
     };
-    let shot = match ba_blend::Blend::parse(&shot_bytes) {
+    let shot = match ba_data_abi::blend::Blend::parse(&shot_bytes) {
         Ok(b) => b,
         Err(e) => return OracleCheck::fail(name, format!("parse {}: {e}", shot_path.display())),
     };
@@ -2190,7 +2190,7 @@ pub fn check_linked_master_override(
     let shot_str = shot_path.to_str();
     let libs: Vec<_> = shot.libraries().collect();
     let Some(lib) = libs.iter().find(|lib| {
-        let resolved = ba_blend::linked::resolve_library_path(shot_str, &lib.path);
+        let resolved = ba_data_abi::blend::linked::resolve_library_path(shot_str, &lib.path);
         fs::canonicalize(&resolved).is_ok_and(|c| c == master_canon)
     }) else {
         let found: Vec<&str> = libs.iter().map(|l| l.path.as_str()).collect();
@@ -2738,7 +2738,7 @@ pub struct PointCloudBlendStats {
 }
 
 /// Read an `IDP_STRING` ID property directly from a `ba-blend` SDNA datablock.
-fn read_blend_idprop_str(id: ba_blend::Value<'_>, key: &str) -> Option<String> {
+fn read_blend_idprop_str(id: ba_data_abi::blend::Value<'_>, key: &str) -> Option<String> {
     let root = ["id.properties", "id_properties", "properties", "prop"]
         .into_iter()
         .find_map(|path| id.follow(path))?;
@@ -2771,13 +2771,13 @@ fn read_blend_idprop_str(id: ba_blend::Value<'_>, key: &str) -> Option<String> {
 /// Inspect a `.blend` file's `OB_POINTCLOUD` / `PT` datablocks and mesh vertex
 /// totals using `ba-blend` directly.
 pub fn inspect_blend_pointclouds(path: &Path) -> Result<PointCloudBlendStats, String> {
-    use ba_blend::scene::ObjectType;
-    use ba_blend::strands::{PointAttrValues, read_pointcloud_data};
+    use ba_data_abi::blend::scene::ObjectType;
+    use ba_data_abi::blend::strands::{PointAttrValues, read_pointcloud_data};
     use std::collections::HashSet;
 
     let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let file_bytes = bytes.len() as u64;
-    let blend = ba_blend::Blend::parse(&bytes)
+    let blend = ba_data_abi::blend::Blend::parse(&bytes)
         .map_err(|e| format!("parse {}: {e}", path.display()))?;
 
     let mut obj_names = HashSet::new();
@@ -2877,13 +2877,13 @@ pub fn check_blend_lookdev_scene(
     min_lights: usize,
     min_materials: usize,
 ) -> OracleCheck {
-    use ba_blend::scene::ObjectType;
+    use ba_data_abi::blend::scene::ObjectType;
 
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) => return OracleCheck::fail(name, format!("read {}: {e}", path.display())),
     };
-    let blend = match ba_blend::Blend::parse(&bytes) {
+    let blend = match ba_data_abi::blend::Blend::parse(&bytes) {
         Ok(b) => b,
         Err(e) => return OracleCheck::fail(name, format!("parse {}: {e}", path.display())),
     };

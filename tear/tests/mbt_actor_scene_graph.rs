@@ -4,7 +4,7 @@
 //! against an engine-backed scene and real native eval-v3 extension output.
 
 use ba_core::dom::{Kind, NativeEngine};
-use ba_ext::native_v2::{host_target_triple, target_lib_filenames};
+use ba_data_abi::ext::native_v2::{host_target_triple, target_lib_filenames};
 use ba_ffi::*;
 use std::ffi::{CString, c_char};
 use std::path::{Path, PathBuf};

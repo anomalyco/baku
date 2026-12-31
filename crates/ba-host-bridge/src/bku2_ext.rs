@@ -5,7 +5,7 @@
 //! 100% zero JSON on the wire or hot path. 100% domain-agnostic.
 
 use crate::wire_min::bku2::{self, ExtStateSyncEntry};
-use ba_ext::native_v2::{NativeExtError, encode_ext_list_v2};
+use ba_data_abi::ext::native_v2::{NativeExtError, encode_ext_list_v2};
 use ba_ffi::ext::native_ext_registry;
 
 #[derive(Debug)]

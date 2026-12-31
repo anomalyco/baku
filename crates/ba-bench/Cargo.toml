@@ -5,10 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ba-blend = { path = "../ba-blend" }
+ba-data-abi = { path = "../ba-data-abi" }
 ba-commands = { path = "../ba-commands" }
 ba-core = { path = "../ba-core", default-features = false }
-ba-ext = { path = "../ba-ext" }
 ba-imaging = { path = "../ba-imaging" }
 exr = { workspace = true }
 image = { workspace = true }

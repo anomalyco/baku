@@ -30,7 +30,7 @@ fn object_is_hidden(ctx: &EngineCtx<'_>, object: Handle) -> Result<bool> {
     Ok(flags & (1 | 4) != 0)
 }
 
-fn mesh_sdna_count(value: &ba_blend::Value<'_>, primary: &str, fallback: &str) -> Result<u64> {
+fn mesh_sdna_count(value: &ba_data_abi::blend::Value<'_>, primary: &str, fallback: &str) -> Result<u64> {
     let count = value.int(primary).max(value.int(fallback));
     u64::try_from(count).map_err(|_| invalid("negative mesh geometry count"))
 }
@@ -390,8 +390,8 @@ pub(crate) fn export_bsg1(
     let base = ctx.snapshot_for_render(None)?;
     let render = base.render_settings();
     let snapshot = base
-        .patch_incremental(ba_scene_graph::SnapshotPatch {
-            render: Some(ba_scene_graph::RenderSettings {
+        .patch_incremental(ba_data_abi::scene_graph::SnapshotPatch {
+            render: Some(ba_data_abi::scene_graph::RenderSettings {
                 width,
                 height,
                 samples,

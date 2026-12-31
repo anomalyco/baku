@@ -6,7 +6,7 @@
 //! shutter. The binding travels with the document, so a saved file, a render
 //! replica and an undo step all resolve to the same data.
 use super::{NativeEngine, Result, ShimError};
-use ba_blend::{Blend, Value};
+use ba_data_abi::blend::{Blend, Value};
 pub use super::nested::BoneSpec;
 use glam::Mat4;
 use std::{

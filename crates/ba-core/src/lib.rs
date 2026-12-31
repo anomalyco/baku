@@ -23,6 +23,6 @@ pub mod studio;
 mod triangulate;
 pub mod viewport;
 
-pub use ba_scene_graph::ActorRole;
+pub use ba_data_abi::scene_graph::ActorRole;
 pub use session::{AgentBatch, CommitRequest, ConflictError, Edit, ExternalEdit, Session};
 pub use store::{SceneStore, Subscription};

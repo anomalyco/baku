@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend, Value,
     mesh::{ColorAttribute, CustomNormals, Float2Attribute, Mesh, MeshDomain},
 };

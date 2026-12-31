@@ -9,7 +9,7 @@
 use crate::cycles_live::{LiveRenderer, StagedInput};
 use crate::scene;
 use anyhow::{Context, Result, bail};
-use ba_scene_graph::{
+use ba_data_abi::scene_graph::{
     Camera, Entity, H, Id, MaterialGraph, Mesh, NULL, Resources, Scene, Snapshot,
     shader::{LinkKind, Value},
 };
@@ -143,7 +143,7 @@ impl Shader {
 /// The nodes that reach the output, each with how many copies of it Cycles keeps: bump evaluates
 /// its height three times, and displacement also drives a three-tap bump.
 fn reachable(graph: &MaterialGraph) -> BTreeMap<u32, u64> {
-    let mut incoming: HashMap<u32, Vec<&ba_scene_graph::shader::Link>> = HashMap::new();
+    let mut incoming: HashMap<u32, Vec<&ba_data_abi::scene_graph::shader::Link>> = HashMap::new();
     for link in &graph.links {
         incoming.entry(link.dst).or_default().push(link);
     }
@@ -221,7 +221,7 @@ fn closure_weight(
     s: &Snapshot,
     graph: &MaterialGraph,
     id: u32,
-    node: &ba_scene_graph::shader::Node,
+    node: &ba_data_abi::scene_graph::shader::Node,
 ) -> (u32, bool) {
     match node.ty {
         "mix_closure" | "add_closure" => (0, false),
@@ -713,7 +713,7 @@ fn compile(worker: &Path, snapshot: &Snapshot, shaders: &[&Shader]) -> Result<No
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_scene_graph::shader::Node;
+    use ba_data_abi::scene_graph::shader::Node;
 
     #[test]
     fn reads_the_lines_cycles_logs() {

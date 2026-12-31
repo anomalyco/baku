@@ -5,7 +5,7 @@
 use super::super::NativeCommandContext;
 use super::super::support::{invalid_state, validation};
 use crate::state::{LoadedSource, SceneAccess};
-use ba_blend::{Blend, Value as Record};
+use ba_data_abi::blend::{Blend, Value as Record};
 use ba_core::dom::{Handle, Kind, NativeEngine};
 use ba_edit::lineage::{CheckedOut, Fluid, Inputs, Save, Scene};
 use ba_core::engine_abi::CommandError;

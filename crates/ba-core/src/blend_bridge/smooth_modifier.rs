@@ -1,6 +1,6 @@
 //! MOD_smooth.cc: repeated edge-midpoint averaging with optional vertex mask.
 use super::{Blend, Mesh, Object, stack_geometry};
-use ba_blend::Value;
+use ba_data_abi::blend::Value;
 
 const INVERT: i64 = 1 << 0;
 const X: i64 = 1 << 1;

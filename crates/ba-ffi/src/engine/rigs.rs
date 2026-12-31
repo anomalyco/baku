@@ -216,7 +216,7 @@ pub(super) fn animates(engine: &NativeEngine, object: Handle, path: &dyn Fn(&str
     let Some((action, slot)) = dom(engine.bound_action(object))? else {
         return Ok(false);
     };
-    let action = ba_blend::rig::action(dom(engine.value(action))?)
+    let action = ba_data_abi::blend::rig::action(dom(engine.value(action))?)
         .ok_or_else(|| invalid("invalid action data"))?;
     let found = action.slot_fcurves(slot).any(|curve| path(&curve.rna_path));
     Ok(found)

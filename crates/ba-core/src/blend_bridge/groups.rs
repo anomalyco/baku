@@ -1,7 +1,7 @@
 //! Inline group *instances*, not datablocks. Socket addresses are local to
 //! their owning node, so only node IDs need remapping. Keep original BHead
 //! addresses for reading node-specific SDNA storage after inlining.
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     material::{Link, NodeTree, Socket, SocketValue},
 };

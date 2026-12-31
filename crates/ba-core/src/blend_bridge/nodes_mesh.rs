@@ -10,7 +10,7 @@ use super::charge;
 use super::mesh_nodes::{self, Data, Domain, Geo, Kind, Storage, SurfaceTree};
 use super::mesh_subdiv;
 use anyhow::{Context, Result, bail, ensure};
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     material::{Link, Node, NodeTree, Socket, SocketValue},
     mesh::{AttributeValues, Mesh as BlendMesh},
@@ -2877,7 +2877,7 @@ pub(crate) struct NodesContext<'a> {
     pub base_dir: Option<&'a std::path::Path>,
     pub active: RefCell<Vec<u64>>,
     pub(super) target_cache: std::cell::RefCell<
-        std::collections::HashMap<u64, Option<std::sync::Arc<ba_blend::mesh::Mesh>>>,
+        std::collections::HashMap<u64, Option<std::sync::Arc<ba_data_abi::blend::mesh::Mesh>>>,
     >,
     pub(super) sim_cache: RefCell<SimulationCache>,
     pub(super) timing_override: RefCell<Option<SceneTiming>>,
@@ -8340,11 +8340,11 @@ pub(super) fn lower(
     let missing_other = source
         .float2_attributes
         .iter()
-        .any(|a| a.domain == ba_blend::mesh::MeshDomain::Other)
+        .any(|a| a.domain == ba_data_abi::blend::mesh::MeshDomain::Other)
         || source
             .colors
             .iter()
-            .any(|c| c.domain == ba_blend::mesh::MeshDomain::Other);
+            .any(|c| c.domain == ba_data_abi::blend::mesh::MeshDomain::Other);
     if missing_other {
         ensure!(
             geo.source

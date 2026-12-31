@@ -6,7 +6,7 @@
 //! are superseded through the worker's single replaceable pending request.
 use crate::{SceneStore, Subscription, shader_limits, viewport::Viewport};
 use anyhow::{Context, Result, anyhow, bail};
-use ba_scene_graph::Snapshot;
+use ba_data_abi::scene_graph::Snapshot;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -1030,7 +1030,7 @@ impl WorkerProc {
 
 // Rebalance a miniature static mesh's local units by a power of
 // two in the private view. Translation, world positions and winding persist.
-fn unit_scale(m: &ba_scene_graph::Affine) -> f32 {
+fn unit_scale(m: &ba_data_abi::scene_graph::Affine) -> f32 {
     let det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8])
         + m[2] * (m[4] * m[9] - m[5] * m[8]);
     let mut d = det.abs();
@@ -1042,7 +1042,7 @@ fn unit_scale(m: &ba_scene_graph::Affine) -> f32 {
     scale
 }
 
-fn canonical_light_id(name: ba_scene_graph::H, ordinal: usize) -> ba_scene_graph::Id {
+fn canonical_light_id(name: ba_data_abi::scene_graph::H, ordinal: usize) -> ba_data_abi::scene_graph::Id {
     let mut h = blake3::Hasher::new();
     h.update(b"ba-cycles-live/light/v1\0");
     h.update(&name);
@@ -1062,7 +1062,7 @@ fn canonical_light_id(name: ba_scene_graph::H, ordinal: usize) -> ba_scene_graph
 /// sorted scenes preserves warm/cold parity.
 fn lights_are_canonical(snapshot: &Snapshot) -> bool {
     let root = snapshot.root_record();
-    let mut previous: Option<(ba_scene_graph::H, [u32; 12])> = None;
+    let mut previous: Option<(ba_data_abi::scene_graph::H, [u32; 12])> = None;
     for id in crate::scene::ids(snapshot, root.lights) {
         let Some(light) = snapshot.light(id) else {
             return false;
@@ -1085,7 +1085,7 @@ fn lights_are_canonical(snapshot: &Snapshot) -> bool {
 /// are render-hidden and are omitted from the private render view.
 pub(crate) fn render_view_actors(
     snapshot: &Snapshot,
-) -> std::collections::HashSet<ba_scene_graph::Id> {
+) -> std::collections::HashSet<ba_data_abi::scene_graph::Id> {
     use crate::scene::ids;
     let root = snapshot.root_record();
     let camera = snapshot.render_settings().camera;
@@ -1108,13 +1108,13 @@ pub(crate) fn render_view_actors(
         if ((data.starts_with(b"BAPCLD01") || data.starts_with(b"BAPCLD02")) && data.len() >= 24)
             || (data.starts_with(b"BAINST01") && data.len() >= 40)
         {
-            let entity: ba_scene_graph::Id = data[8..24].try_into().unwrap();
+            let entity: ba_data_abi::scene_graph::Id = data[8..24].try_into().unwrap();
             actors.insert(entity);
         } else if data.starts_with(b"BAPHAR01") && data.len() >= 24 {
             // Hair assets carry their own visibility override; keep the emitter
             // pose only when its mesh is renderable (zero-triangle proxies would
             // otherwise be rejected as unbound geometry after removal).
-            let entity: ba_scene_graph::Id = data[8..24].try_into().unwrap();
+            let entity: ba_data_abi::scene_graph::Id = data[8..24].try_into().unwrap();
             if snapshot.entity(entity).is_some_and(|e| {
                 e.geometry != [0; 16]
                     && snapshot
@@ -1146,7 +1146,7 @@ fn render_view_with(
 fn render_view_with_cache<'a>(
     snapshot: &'a Snapshot,
     strip_profile_v2: bool,
-    mut finite_uv_cache: Option<&mut std::collections::HashSet<ba_scene_graph::H>>,
+    mut finite_uv_cache: Option<&mut std::collections::HashSet<ba_data_abi::scene_graph::H>>,
 ) -> Result<std::borrow::Cow<'a, Snapshot>> {
     use crate::scene::{entities, ids, rebuild};
     use std::collections::{HashMap, HashSet};
@@ -1166,7 +1166,7 @@ fn render_view_with_cache<'a>(
             continue;
         };
         if data.starts_with(b"BAINST01") && data.len() >= 40 {
-            let geometry: ba_scene_graph::Id = data[24..40].try_into().unwrap();
+            let geometry: ba_data_abi::scene_graph::Id = data[24..40].try_into().unwrap();
             if snapshot
                 .mesh(geometry)
                 .is_some_and(|mesh| mesh.triangles != 0)
@@ -1202,7 +1202,7 @@ fn render_view_with_cache<'a>(
             project = true;
             clear_parent_entities.push(entity.clone());
         }
-        if entity.override_slots != ba_scene_graph::NULL {
+        if entity.override_slots != ba_data_abi::scene_graph::NULL {
             project = true;
             needs_mesh_rewrite = true;
         }
@@ -1223,7 +1223,7 @@ fn render_view_with_cache<'a>(
             used.entry(entity.geometry)
                 .and_modify(|v| *v = 1.)
                 .or_insert_with(|| {
-                    if !needs_mesh_rewrite && mesh.uv != ba_scene_graph::NULL {
+                    if !needs_mesh_rewrite && mesh.uv != ba_data_abi::scene_graph::NULL {
                         let already_ok = finite_uv_cache
                             .as_deref()
                             .is_some_and(|cache| cache.contains(&mesh.uv));
@@ -1262,7 +1262,7 @@ fn render_view_with_cache<'a>(
     // override_slots, no miniature unit_scale, no non-finite UVs), patch only
     // lights/cameras/entities/assets without decoding or rehashing all meshes!
     if !needs_mesh_rewrite {
-        let mut patch = ba_scene_graph::SnapshotPatch::default();
+        let mut patch = ba_data_abi::scene_graph::SnapshotPatch::default();
         let remove_set: HashSet<_> = remove_entities.iter().copied().collect();
         patch.entities_remove = remove_entities;
         for mut e in clear_parent_entities {
@@ -1314,23 +1314,23 @@ fn render_view_with_cache<'a>(
         actors.contains(id) || (e.visibility != 0 && used.contains_key(&e.geometry))
     });
     {
-        let ba_scene_graph::Scene {
+        let ba_data_abi::scene_graph::Scene {
             entities: scene_entities,
             meshes,
             resources,
             ..
         } = &mut scene;
         let mut override_meshes: HashMap<
-            (ba_scene_graph::Id, ba_scene_graph::H),
-            ba_scene_graph::Id,
+            (ba_data_abi::scene_graph::Id, ba_data_abi::scene_graph::H),
+            ba_data_abi::scene_graph::Id,
         > = HashMap::new();
         for entity in scene_entities.values_mut() {
-            if entity.override_slots == ba_scene_graph::NULL {
+            if entity.override_slots == ba_data_abi::scene_graph::NULL {
                 continue;
             }
             let base_id = entity.geometry;
             let slots_hash = entity.override_slots;
-            entity.override_slots = ba_scene_graph::NULL;
+            entity.override_slots = ba_data_abi::scene_graph::NULL;
             if base_id == [0; 16] {
                 continue;
             }
@@ -1343,7 +1343,7 @@ fn render_view_with_cache<'a>(
                 let Some(bytes) = resources.bytes(slots_hash) else {
                     continue;
                 };
-                let slots: Vec<ba_scene_graph::Id> = bytes.as_chunks::<16>().0.to_vec();
+                let slots: Vec<ba_data_abi::scene_graph::Id> = bytes.as_chunks::<16>().0.to_vec();
                 let mut hasher = blake3::Hasher::new();
                 hasher.update(b"ba-cycles-live/override-mesh/v1\0");
                 hasher.update(&base_id);
@@ -1391,7 +1391,7 @@ fn render_view_with_cache<'a>(
     }
     // BAHAIR01 binds to a curve proxy by its exact position slab hash; never
     // rescale a proxy mesh in place or the worker will drop its strand keys.
-    let hair_proxy_positions: HashSet<ba_scene_graph::H> = scene
+    let hair_proxy_positions: HashSet<ba_data_abi::scene_graph::H> = scene
         .assets
         .0
         .values()
@@ -1405,7 +1405,7 @@ fn render_view_with_cache<'a>(
         let Some(&scale) = used.get(&e.geometry) else {
             continue;
         };
-        if scale == 1. || e.motion != ba_scene_graph::NULL {
+        if scale == 1. || e.motion != ba_data_abi::scene_graph::NULL {
             continue;
         }
         if !hair_proxy_positions.is_empty()
@@ -1416,7 +1416,7 @@ fn render_view_with_cache<'a>(
             continue;
         }
         let mesh = scene.meshes.get_mut(&e.geometry).unwrap();
-        if mesh.deform != ba_scene_graph::NULL
+        if mesh.deform != ba_data_abi::scene_graph::NULL
             || mesh.slots.iter().any(|id| {
                 scene.materials[id]
                     .nodes
@@ -1471,9 +1471,9 @@ pub(crate) struct StagedInput {
     pub(crate) bsg: PathBuf,
     pub(crate) arena: PathBuf,
     pub(crate) delta_arena: bool,
-    delta_base: Option<Arc<std::collections::HashSet<ba_scene_graph::H>>>,
+    delta_base: Option<Arc<std::collections::HashSet<ba_data_abi::scene_graph::H>>>,
     arena_empty: bool,
-    pub(crate) slab_hashes: Arc<std::collections::HashSet<ba_scene_graph::H>>,
+    pub(crate) slab_hashes: Arc<std::collections::HashSet<ba_data_abi::scene_graph::H>>,
 }
 
 impl StagedInput {
@@ -1496,7 +1496,7 @@ impl StagedInput {
         &self,
         supports_delta: bool,
         worker_idle: bool,
-        current_resident: Option<&Arc<std::collections::HashSet<ba_scene_graph::H>>>,
+        current_resident: Option<&Arc<std::collections::HashSet<ba_data_abi::scene_graph::H>>>,
     ) -> bool {
         let Some(base) = &self.delta_base else {
             return true;
@@ -1515,12 +1515,12 @@ impl StagedInput {
     fn create_with_resident(
         snapshot: &Snapshot,
         strip_profile_v2: bool,
-        resident: Option<&Arc<std::collections::HashSet<ba_scene_graph::H>>>,
-        finite_uv_cache: Option<&mut std::collections::HashSet<ba_scene_graph::H>>,
+        resident: Option<&Arc<std::collections::HashSet<ba_data_abi::scene_graph::H>>>,
+        finite_uv_cache: Option<&mut std::collections::HashSet<ba_data_abi::scene_graph::H>>,
     ) -> Result<Self> {
         let snapshot = render_view_with_cache(snapshot, strip_profile_v2, finite_uv_cache)?;
         let descriptor = snapshot.descriptor();
-        if descriptor.len() < ba_scene_graph::wire::HEADER {
+        if descriptor.len() < ba_data_abi::scene_graph::wire::HEADER {
             bail!(
                 "snapshot descriptor length {} out of range",
                 descriptor.len()
@@ -1914,8 +1914,8 @@ struct Supervisor {
     staged: BTreeMap<u64, Arc<StagedInput>>,
     inflight: BTreeMap<u64, InFlight>,
     last_staged: Option<([u8; 32], u64, bool, Arc<StagedInput>)>,
-    worker_resident: Option<Arc<std::collections::HashSet<ba_scene_graph::H>>>,
-    finite_uv_cache: std::collections::HashSet<ba_scene_graph::H>,
+    worker_resident: Option<Arc<std::collections::HashSet<ba_data_abi::scene_graph::H>>>,
+    finite_uv_cache: std::collections::HashSet<ba_data_abi::scene_graph::H>,
     last_explicit: Option<PendingRender>,
     pending_explicit: VecDeque<PendingRender>,
     pending_subscription: Option<(u64, u64)>,
@@ -2966,7 +2966,7 @@ impl Drop for LiveRenderer {
     }
 }
 
-fn blend_has_animation(blend: &ba_blend::Blend<'_>) -> bool {
+fn blend_has_animation(blend: &ba_data_abi::blend::Blend<'_>) -> bool {
     if blend.ids("AC").next().is_some() {
         return true;
     }
@@ -2995,7 +2995,7 @@ pub struct StudioRenderer {
     current: Option<(SceneStore, LiveRenderer)>,
     animated: Option<(crate::dom::NativeEngine, LiveConfig)>,
     warnings: Vec<String>,
-    material_names: HashMap<ba_scene_graph::Id, String>,
+    material_names: HashMap<ba_data_abi::scene_graph::Id, String>,
     shader_limits: shader_limits::Ledger,
     shader_warnings: Vec<String>,
 }
@@ -3024,7 +3024,7 @@ impl StudioRenderer {
         {
             self.current = None;
         }
-        let parsed = ba_blend::Blend::from_reader(std::fs::File::open(blend)?, usize::MAX)?;
+        let parsed = ba_data_abi::blend::Blend::from_reader(std::fs::File::open(blend)?, usize::MAX)?;
         let saved_frame = parsed
             .ids("GLOB")
             .next()
@@ -3047,7 +3047,7 @@ impl StudioRenderer {
             }
             if self.current.is_none() {
                 let fresh = (*engine.snapshot()).clone();
-                let store = SceneStore::new(ba_scene_graph::Scene::default().build()?);
+                let store = SceneStore::new(ba_data_abi::scene_graph::Scene::default().build()?);
                 store.publish(0, "blend.load", fresh)?;
                 let renderer = LiveRenderer::start(&store, config.clone())?;
                 self.current = Some((store, renderer));
@@ -3064,7 +3064,7 @@ impl StudioRenderer {
             // zero: returning to a prior edit must not reuse tombstoned IDs.
             crate::blend_bridge::load_blend_to_store(blend, store)?
         } else {
-            let mut store = SceneStore::new(ba_scene_graph::Scene::default().build()?);
+            let mut store = SceneStore::new(ba_data_abi::scene_graph::Scene::default().build()?);
             let loaded = crate::blend_bridge::load_blend_to_store(blend, &mut store)?;
             let renderer = LiveRenderer::start(&store, config)?;
             self.current = Some((store, renderer));
@@ -3094,7 +3094,7 @@ impl StudioRenderer {
                 };
                 if rotate {
                     let fresh = (*engine.snapshot()).clone();
-                    let store = SceneStore::new(ba_scene_graph::Scene::default().build()?);
+                    let store = SceneStore::new(ba_data_abi::scene_graph::Scene::default().build()?);
                     store.publish(0, "render.sequence", fresh)?;
                     let renderer = LiveRenderer::start(&store, config.clone())?;
                     self.current = Some((store, renderer));
@@ -3136,7 +3136,7 @@ impl StudioRenderer {
         Ok(output)
     }
 
-    pub fn snapshot(&self) -> Option<std::sync::Arc<ba_scene_graph::Snapshot>> {
+    pub fn snapshot(&self) -> Option<std::sync::Arc<ba_data_abi::scene_graph::Snapshot>> {
         self.current.as_ref().map(|(store, _)| store.head())
     }
 }
@@ -3145,7 +3145,7 @@ impl StudioRenderer {
 mod tests {
     use super::*;
     use anyhow::bail;
-    use ba_scene_graph::{CommitRequest, Scene};
+    use ba_data_abi::scene_graph::{CommitRequest, Scene};
     use std::os::unix::fs::PermissionsExt;
 
     fn store() -> SceneStore {
@@ -3868,7 +3868,7 @@ mod discovery_tests {
 #[cfg(test)]
 mod projection_tests {
     use super::*;
-    use ba_scene_graph::{Entity, MaterialGraph, Mesh, Scene};
+    use ba_data_abi::scene_graph::{Entity, MaterialGraph, Mesh, Scene};
 
     #[test]
     fn miniature_instances_preserve_world_space_on_a_private_pin() -> Result<()> {
@@ -3992,7 +3992,7 @@ mod projection_tests {
 #[cfg(test)]
 mod delta_arena_tests {
     use super::*;
-    use ba_scene_graph::{H, Scene};
+    use ba_data_abi::scene_graph::{H, Scene};
     use std::collections::HashSet;
 
     fn snapshot_with_seed(seed: u32) -> Snapshot {

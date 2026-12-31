@@ -2777,6 +2777,7 @@ const EXPECTED_BRIDGE_EXPORTS: &[&str] = &[
     "ba_eng_checkpoint",
     "ba_eng_install_hooks",
     "ba_eng_install_cp_hook",
+    "ba_eng_install_data_hook",
     "ba_eng_cancel_render",
     "ba_eng_runtime",
     "ba_eng_render_worker",

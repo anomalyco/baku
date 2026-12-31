@@ -16,12 +16,12 @@ use super::{
     tri_to_quat, visibility, world_transform,
 };
 use anyhow::{Context, Result};
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend, Value,
     mesh::{Mesh as BlendMesh, MeshDomain},
     scene::{Object, ObjectType},
 };
-use ba_scene_graph::{
+use ba_data_abi::scene_graph::{
     self as graph, Entity, H, Id, MaterialGraph, MeshDeformPatch, Scene, Snapshot, SnapshotPatch,
     wire,
 };
@@ -122,7 +122,7 @@ pub(super) struct DependencyPlan {
     /// or an embedded nodetree with `adt != 0`, used to accelerate `compute_channel_patches`.
     pub adt_owners: Vec<([u8; 2], u64)>,
     /// Pre-decoded actions and F-modifier stacks shared across frames of this `plan_rev`.
-    pub cached_actions: Arc<Vec<ba_blend::rig::Action>>,
+    pub cached_actions: Arc<Vec<ba_data_abi::blend::rig::Action>>,
     pub cached_stacks: Arc<ba_anim::fmodifier::Stacks>,
     /// Cached base meshes, prepared shape keys, and CSR normal/triangulation caches for dynamic meshes.
     pub dyn_mesh_cache: HashMap<u64, CachedDynMesh>,
@@ -177,7 +177,7 @@ fn referenced_node_groups(blend: &Blend<'_>, tree: Value<'_>, out: &mut HashSet<
 /// an unresolved name reference exists, which we treat conservatively as dynamic).
 fn tree_tex_coord_targets(
     blend: &Blend<'_>,
-    tree: &ba_blend::material::NodeTree,
+    tree: &ba_data_abi::blend::material::NodeTree,
     out_obs: &mut Vec<u64>,
 ) -> bool {
     let mut unknown = false;
@@ -200,7 +200,7 @@ fn tree_tex_coord_targets(
         if group.id != 0
             && let Some(val) = blend.get(group.id).filter(|v| v.ty() == "bNodeTree")
         {
-            let sub = ba_blend::material::NodeTree::from_value(val);
+            let sub = ba_data_abi::blend::material::NodeTree::from_value(val);
             unknown |= tree_tex_coord_targets(blend, &sub, out_obs);
         }
     }
@@ -322,7 +322,7 @@ impl DependencyPlan {
         let world_old = source.map_or(0, |s| s.ptr("world"));
 
         // Pre-decode and sort actions ONCE per authored revision (O(log N) lookup!).
-        let mut cached_actions_vec: Vec<ba_blend::rig::Action> = blend.actions().collect();
+        let mut cached_actions_vec: Vec<ba_data_abi::blend::rig::Action> = blend.actions().collect();
         cached_actions_vec.sort_unstable_by_key(|a| a.old);
         let cached_stacks = Arc::new(ba_anim::fmodifier::stacks(blend, &cached_actions_vec));
         let cached_actions = Arc::new(cached_actions_vec);
@@ -605,7 +605,7 @@ impl DependencyPlan {
                     world_dynamic = true;
                 }
                 if !world_dynamic {
-                    let parsed = ba_blend::material::NodeTree::from_value(tree_val);
+                    let parsed = ba_data_abi::blend::material::NodeTree::from_value(tree_val);
                     tex_coord_obs.clear();
                     let unknown = tree_tex_coord_targets(blend, &parsed, &mut tex_coord_obs);
                     if unknown || tex_coord_obs.iter().any(|t| dyn_xform_obs.contains(t)) {
@@ -709,7 +709,7 @@ impl DependencyPlan {
             // Also detect if any ShaderNodeUVMap on this dynamic material was promoted
             // to active UV (no longer carries `.cycles.uv.<name>` in the base scene).
             if let Some(raw_ma) = blend.get(ma_old) {
-                let authored_ma = ba_blend::material::Material::from_value(raw_ma);
+                let authored_ma = ba_data_abi::blend::material::Material::from_value(raw_ma);
                 if let Some(tree) = authored_ma.node_tree() {
                     let mut uv_labels = BTreeSet::new();
                     for node in tree.nodes_of("ShaderNodeUVMap") {
@@ -743,7 +743,7 @@ impl DependencyPlan {
         let mut dyn_mesh_cache: HashMap<u64, CachedDynMesh> = HashMap::new();
         let mut dyn_staged_attrs: Vec<DynStagedAttrEntry> = Vec::new();
         let mut dyn_entity_ids_with_baattr: HashSet<Id> = HashSet::new();
-        let mut generic_attrs_by_mesh: HashMap<u64, Vec<ba_blend::mesh::GenericAttribute>> =
+        let mut generic_attrs_by_mesh: HashMap<u64, Vec<ba_data_abi::blend::mesh::GenericAttribute>> =
             HashMap::new();
 
         for &ob_old in &dyn_geom_obs {
@@ -1158,7 +1158,7 @@ fn material_frame_digest(
     tc_targets: &[u64],
     static_worlds: &HashMap<u64, Mat4>,
     dyn_worlds: Option<&HashMap<u64, Mat4>>,
-    actions_pair: (&[ba_blend::rig::Action], &ba_anim::fmodifier::Stacks),
+    actions_pair: (&[ba_data_abi::blend::rig::Action], &ba_anim::fmodifier::Stacks),
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     if let Some((av, dv)) =
@@ -1655,7 +1655,7 @@ pub(super) fn lower_frame_incremental(
                 updated_mat_digests.push((ma_old, cur_digest));
             }
             let before_assets: HashSet<Id> = temp_scene.assets.0.keys().copied().collect();
-            let mut m = ba_blend::material::Material::from_value(raw);
+            let mut m = ba_data_abi::blend::material::Material::from_value(raw);
             animation::sample_material_with_actions(blend, raw, frame, &mut m, Some(actions_pair));
             let worlds_ref = merged_worlds.get_or_insert_with(build_merged_worlds);
             let mut graph = super::surface::material_with_context(
@@ -1953,7 +1953,7 @@ pub(super) fn lower_frame_incremental(
                                 eval_cages.insert(owner_object.old, cage.positions.clone());
                             }
                             if result.indices.is_empty()
-                                && blend.evaluation() == ba_blend::scene::InstanceMode::Render
+                                && blend.evaluation() == ba_data_abi::blend::scene::InstanceMode::Render
                             {
                                 // Empty evaluated mesh toggles geometry removal; fall back cleanly.
                                 return Ok(None);

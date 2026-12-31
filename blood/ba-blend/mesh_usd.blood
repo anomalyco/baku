@@ -1,0 +1,1391 @@
+namespace ba_blend
+
+// Pure-Blood OpenUSD (usda ASCII and usdc Crate) mesh cache reader.
+// Decodes static and time-sampled UsdGeomMesh primitives for the
+// MESH_SEQUENCE_CACHE modifier: topology-changing frames, normals,
+// indexed/non-indexed UVs and custom primvars:* attributes.
+
+@derive(Copy, Eq, Show)
+pub enum UsdInterpolation {
+    Constant,
+    Uniform,
+    Varying,
+    Vertex,
+    FaceVarying,
+}
+
+pub fn UsdInterpolation.from_str(s: str) -> UsdInterpolation {
+    match s {
+        "constant" => .Constant
+        "uniform" => .Uniform
+        "varying" => .Varying
+        "faceVarying" => .FaceVarying
+        _ => .Vertex
+    }
+}
+
+pub fn UsdInterpolation.from_name(s: str) -> UsdInterpolation {
+    return UsdInterpolation.from_str(s)
+}
+
+pub fn UsdInterpolation.to_domain(interp: UsdInterpolation) -> MeshDomain {
+    match interp {
+        .Uniform => MeshDomain.Face
+        .FaceVarying => MeshDomain.Corner
+        .Vertex => MeshDomain.Point
+        .Varying => MeshDomain.Point
+        .Constant => MeshDomain.Point
+    }
+}
+
+pub enum UsdValue {
+    Bool(Vec<bool>),
+    Int(Vec<i32>),
+    Float(Vec<f32>),
+    Vec2(Vec<[f32; 2]>),
+    Vec3(Vec<[f32; 3]>),
+    Vec4(Vec<[f32; 4]>),
+    Color3(Vec<[f32; 3]>),
+    Color4(Vec<[f32; 4]>),
+    TexCoord2(Vec<[f32; 2]>),
+}
+
+pub fn UsdValue.len(v: UsdValue) -> u64 {
+    match v {
+        .Bool(xs) => xs.len()
+        .Int(xs) => xs.len()
+        .Float(xs) => xs.len()
+        .Vec2(xs) => xs.len()
+        .Vec3(xs) => xs.len()
+        .Vec4(xs) => xs.len()
+        .Color3(xs) => xs.len()
+        .Color4(xs) => xs.len()
+        .TexCoord2(xs) => xs.len()
+    }
+}
+
+priv fn usd_lerp_f32(a: [f32], b: [f32], inv: f32, t: f32) -> Vec<f32> {
+    let n = a.len()
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        out.push(a[i] * inv + b[i] * t)
+    }
+    out
+}
+
+priv fn usd_lerp_v2(a: [[f32; 2]], b: [[f32; 2]], inv: f32, t: f32) -> Vec<[f32; 2]> {
+    let n = a.len()
+    let out: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(n)
+    for i in 0u64..n {
+        let x = a[i]
+        let y = b[i]
+        out.push([x[0] * inv + y[0] * t, x[1] * inv + y[1] * t])
+    }
+    out
+}
+
+priv fn usd_lerp_v3(a: [[f32; 3]], b: [[f32; 3]], inv: f32, t: f32) -> Vec<[f32; 3]> {
+    let n = a.len()
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+    for i in 0u64..n {
+        let x = a[i]
+        let y = b[i]
+        out.push([
+            x[0] * inv + y[0] * t,
+            x[1] * inv + y[1] * t,
+            x[2] * inv + y[2] * t,
+        ])
+    }
+    out
+}
+
+priv fn usd_lerp_v4(a: [[f32; 4]], b: [[f32; 4]], inv: f32, t: f32) -> Vec<[f32; 4]> {
+    let n = a.len()
+    let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(n)
+    for i in 0u64..n {
+        let x = a[i]
+        let y = b[i]
+        out.push([
+            x[0] * inv + y[0] * t,
+            x[1] * inv + y[1] * t,
+            x[2] * inv + y[2] * t,
+            x[3] * inv + y[3] * t,
+        ])
+    }
+    out
+}
+
+pub fn UsdValue.lerp(v: UsdValue, other: UsdValue, t: f32) -> Option<UsdValue> {
+    if v.len() != other.len() {
+        return .None
+    }
+    let inv = 1.0f32 - t
+    match (v, other) {
+        (.Float(a), .Float(b)) => .Some(UsdValue.Float(usd_lerp_f32(a, b, inv, t)))
+        (.Vec2(a), .Vec2(b)) => .Some(UsdValue.Vec2(usd_lerp_v2(a, b, inv, t)))
+        (.TexCoord2(a), .TexCoord2(b)) => .Some(UsdValue.TexCoord2(usd_lerp_v2(a, b, inv, t)))
+        (.Vec3(a), .Vec3(b)) => .Some(UsdValue.Vec3(usd_lerp_v3(a, b, inv, t)))
+        (.Color3(a), .Color3(b)) => .Some(UsdValue.Color3(usd_lerp_v3(a, b, inv, t)))
+        (.Vec4(a), .Vec4(b)) => .Some(UsdValue.Vec4(usd_lerp_v4(a, b, inv, t)))
+        (.Color4(a), .Color4(b)) => .Some(UsdValue.Color4(usd_lerp_v4(a, b, inv, t)))
+        _ => .None
+    }
+}
+
+priv fn usd_index_ok(i: i32, len: u64) -> Option<u64> {
+    if i < 0i32 {
+        return .None
+    }
+    let u = i.to_u64()
+    if u >= len {
+        return .None
+    }
+    .Some(u)
+}
+
+pub fn UsdValue.index_expand(v: UsdValue, indices: [i32]) -> Option<UsdValue> {
+    let len = v.len()
+    if len == 0u64 {
+        return .None
+    }
+    match v {
+        .Bool(vals) => {
+            let out: Vec<bool> = Vec.with_capacity<bool>(indices.len())
+            for i in 0u64..indices.len() {
+                let .Some(u) = usd_index_ok(indices[i], len) else {
+                    return .None
+                }
+                out.push(vals[u])
+            }
+            .Some(UsdValue.Bool(out))
+        }
+        .Int(vals) => {
+            let out: Vec<i32> = Vec.with_capacity<i32>(indices.len())
+            for i in 0u64..indices.len() {
+                let .Some(u) = usd_index_ok(indices[i], len) else {
+                    return .None
+                }
+                out.push(vals[u])
+            }
+            .Some(UsdValue.Int(out))
+        }
+        .Float(vals) => {
+            let out: Vec<f32> = Vec.with_capacity<f32>(indices.len())
+            for i in 0u64..indices.len() {
+                let .Some(u) = usd_index_ok(indices[i], len) else {
+                    return .None
+                }
+                out.push(vals[u])
+            }
+            .Some(UsdValue.Float(out))
+        }
+        .Vec2(vals) => {
+            let out: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(indices.len())
+            for i in 0u64..indices.len() {
+                let .Some(u) = usd_index_ok(indices[i], len) else {
+                    return .None
+                }
+                out.push(vals[u])
+            }
+            .Some(UsdValue.Vec2(out))
+        }
+        .TexCoord2(vals) => {
+            let out: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(indices.len())
+            for i in 0u64..indices.len() {
+                let .Some(u) = usd_index_ok(indices[i], len) else {
+                    return .None
+                }
+                out.push(vals[u])
+            }
+            .Some(UsdValue.TexCoord2(out))
+        }
+        .Vec3(vals) => {
+            let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(indices.len())
+            for i in 0u64..indices.len() {
+                let .Some(u) = usd_index_ok(indices[i], len) else {
+                    return .None
+                }
+                out.push(vals[u])
+            }
+            .Some(UsdValue.Vec3(out))
+        }
+        .Color3(vals) => {
+            let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(indices.len())
+            for i in 0u64..indices.len() {
+                let .Some(u) = usd_index_ok(indices[i], len) else {
+                    return .None
+                }
+                out.push(vals[u])
+            }
+            .Some(UsdValue.Color3(out))
+        }
+        .Vec4(vals) => {
+            let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(indices.len())
+            for i in 0u64..indices.len() {
+                let .Some(u) = usd_index_ok(indices[i], len) else {
+                    return .None
+                }
+                out.push(vals[u])
+            }
+            .Some(UsdValue.Vec4(out))
+        }
+        .Color4(vals) => {
+            let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(indices.len())
+            for i in 0u64..indices.len() {
+                let .Some(u) = usd_index_ok(indices[i], len) else {
+                    return .None
+                }
+                out.push(vals[u])
+            }
+            .Some(UsdValue.Color4(out))
+        }
+    }
+}
+
+pub fn UsdValue.broadcast(v: UsdValue, count: u64) -> UsdValue {
+    match v {
+        .Bool(vals) => {
+            let first = if vals.len() > 0u64 { vals[0] } else { false }
+            let out: Vec<bool> = Vec.with_capacity<bool>(count)
+            for _ in 0u64..count {
+                out.push(first)
+            }
+            UsdValue.Bool(out)
+        }
+        .Int(vals) => {
+            let first = if vals.len() > 0u64 { vals[0] } else { 0i32 }
+            let out: Vec<i32> = Vec.with_capacity<i32>(count)
+            for _ in 0u64..count {
+                out.push(first)
+            }
+            UsdValue.Int(out)
+        }
+        .Float(vals) => {
+            let first = if vals.len() > 0u64 { vals[0] } else { 0.0f32 }
+            let out: Vec<f32> = Vec.with_capacity<f32>(count)
+            for _ in 0u64..count {
+                out.push(first)
+            }
+            UsdValue.Float(out)
+        }
+        .Vec2(vals) => {
+            let first = if vals.len() > 0u64 { vals[0] } else { [0.0f32, 0.0f32] }
+            let out: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(count)
+            for _ in 0u64..count {
+                out.push(first)
+            }
+            UsdValue.Vec2(out)
+        }
+        .TexCoord2(vals) => {
+            let first = if vals.len() > 0u64 { vals[0] } else { [0.0f32, 0.0f32] }
+            let out: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(count)
+            for _ in 0u64..count {
+                out.push(first)
+            }
+            UsdValue.TexCoord2(out)
+        }
+        .Vec3(vals) => {
+            let first = if vals.len() > 0u64 { vals[0] } else { [0.0f32, 0.0f32, 0.0f32] }
+            let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(count)
+            for _ in 0u64..count {
+                out.push(first)
+            }
+            UsdValue.Vec3(out)
+        }
+        .Color3(vals) => {
+            let first = if vals.len() > 0u64 { vals[0] } else { [0.0f32, 0.0f32, 0.0f32] }
+            let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(count)
+            for _ in 0u64..count {
+                out.push(first)
+            }
+            UsdValue.Color3(out)
+        }
+        .Vec4(vals) => {
+            let first = if vals.len() > 0u64 { vals[0] } else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+            let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(count)
+            for _ in 0u64..count {
+                out.push(first)
+            }
+            UsdValue.Vec4(out)
+        }
+        .Color4(vals) => {
+            let first = if vals.len() > 0u64 { vals[0] } else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+            let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(count)
+            for _ in 0u64..count {
+                out.push(first)
+            }
+            UsdValue.Color4(out)
+        }
+    }
+}
+
+pub struct UsdAttr {
+    pub default: Option<UsdValue> = .None,
+    pub time_samples: Vec<(f64, UsdValue)> = [],
+    pub interpolation: Option<UsdInterpolation> = .None,
+}
+
+pub fn UsdAttr.empty() -> UsdAttr {
+    UsdAttr {}
+}
+
+pub fn UsdAttr.sample(attr: UsdAttr, time: f64, interpolate: bool) -> Option<UsdValue> {
+    if attr.time_samples.is_empty() {
+        return attr.default.clone()
+    }
+    let count = attr.time_samples.len()
+    if count == 1u64 || time <= attr.time_samples[0u64].0 + 1e-5 {
+        return .Some(attr.time_samples[0u64].1.clone())
+    }
+    let last = count - 1u64
+    if time >= attr.time_samples[last].0 - 1e-5 {
+        return .Some(attr.time_samples[last].1.clone())
+    }
+    let search = time + 1e-5
+    let pos: u64 = 0u64
+    while pos < count && attr.time_samples[pos].0 <= search {
+        pos = pos + 1u64
+    }
+    let i0 = if pos > 0u64 { pos - 1u64 } else { 0u64 }
+    let t0 = attr.time_samples[i0].0
+    if std.f64.abs(time - t0) <= 1e-5 || !interpolate || i0 + 1u64 >= count {
+        return .Some(attr.time_samples[i0].1.clone())
+    }
+    let t1 = attr.time_samples[i0 + 1u64].0
+    let span = t1 - t0
+    if span <= 1e-7 {
+        return .Some(attr.time_samples[i0].1.clone())
+    }
+    let frac = std.f64.clamp((time - t0) / span, 0.0f64, 1.0f64).to_f32()
+    let v0 = attr.time_samples[i0].1.clone()
+    let v1 = attr.time_samples[i0 + 1u64].1.clone()
+    let lerped = v0.lerp(v1, frac)
+    if lerped is .Some(x) {
+        return .Some(x)
+    }
+    return .Some(v0)
+}
+
+pub struct UsdGeomSubset {
+    pub name: str = "",
+    pub element_type: Option<str> = .None,
+    pub family_name: Option<str> = .None,
+    pub material_name: Option<str> = .None,
+    pub indices: UsdAttr = UsdAttr {},
+}
+
+pub fn UsdGeomSubset.empty() -> UsdGeomSubset {
+    UsdGeomSubset {}
+}
+
+pub struct UsdMeshPrim {
+    pub path: str = "",
+    pub orientation: Option<str> = .None,
+    pub attrs: Map<str, UsdAttr> = Map.new<str, UsdAttr>(),
+    pub subsets: Vec<UsdGeomSubset> = [],
+}
+
+pub fn UsdMeshPrim.empty() -> UsdMeshPrim {
+    UsdMeshPrim {}
+}
+
+pub struct UsdStage {
+    pub up_axis: Option<str> = .None,
+    pub meshes: Vec<UsdMeshPrim> = [],
+}
+
+pub fn UsdStage.empty() -> UsdStage {
+    UsdStage {}
+}
+
+pub struct UsdMeshFrame {
+    pub mesh: Mesh,
+    pub generic_attributes: Vec<GenericAttribute>,
+    pub velocities: Option<Vec<[f32; 3]>>,
+    pub topology_varying: bool,
+}
+
+priv fn usd_cmp_str(a: str, b: str) -> Ordering {
+    if a < b {
+        return .Less
+    }
+    if a > b {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn usd_is_ascii_whitespace(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+priv fn usd_starts_with_ascii(data: [u8], prefix: str) -> bool {
+    let n = prefix.len()
+    if data.len() < n {
+        return false
+    }
+    for i in 0u64..n {
+        if data[i] != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_usd_stage(data: [u8]) -> Result<UsdStage, str> {
+    if usd_starts_with_ascii(data, "PXR-USDC") {
+        return usdc_parse(data)
+    }
+    let is_ascii = usd_starts_with_ascii(data, "#usda")
+    if !is_ascii {
+        let i: u64 = 0u64
+        while i < data.len() {
+            let b = data[i]
+            if !usd_is_ascii_whitespace(b) {
+                if usd_starts_with_ascii(data[i..data.len()], "#usda") {
+                    is_ascii = true
+                }
+                break
+            }
+            i = i + 1u64
+        }
+    }
+    if is_ascii {
+        return usda_parse(data)
+    }
+    return .Err("unrecognized USD file header (expected #usda or PXR-USDC)")
+}
+
+priv fn usd_strip_prefix(s: str, prefix: str) -> Option<str> {
+    let n = prefix.len()
+    if s.len() < n {
+        return .None
+    }
+    for i in 0u64..n {
+        if s.byte(i) != prefix.byte(i) {
+            return .None
+        }
+    }
+    return .Some(s[n..s.len()].clone())
+}
+
+priv fn usd_path_leaf(path: str) -> str {
+    let n = path.len()
+    let slash: i64 = -1i64
+    for i in 0u64..n {
+        if path.byte(i) == 47u8 {
+            slash = i.to_i64()
+        }
+    }
+    if slash >= 0i64 {
+        let start = slash.to_u64() + 1u64
+        if start <= n {
+            return path[start..n].clone()
+        }
+        return ""
+    }
+    return path.clone()
+}
+
+priv fn usd_normalize_path(path: str) -> str {
+    let t = path.trim()
+    let end = t.len()
+    while end > 0u64 && t.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    let trimmed = t[0u64..end].clone()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if trimmed.byte(0u64) == 47u8 {
+        return trimmed
+    }
+    return "/${trimmed}"
+}
+
+priv fn usd_select_prim(meshes: [UsdMeshPrim], object_path: str) -> Option<u64> {
+    let wanted = usd_normalize_path(object_path)
+    if wanted.is_empty() {
+        if meshes.len() == 1u64 {
+            return .Some(0u64)
+        }
+        return .None
+    }
+    for i in 0u64..meshes.len() {
+        if meshes[i].path == wanted {
+            return .Some(i)
+        }
+    }
+    for i in 0u64..meshes.len() {
+        if meshes[i].path.ends_with(wanted) {
+            return .Some(i)
+        }
+    }
+    let prefix = "${wanted}/"
+    let child_count: u64 = 0u64
+    let child_idx: u64 = 0u64
+    for i in 0u64..meshes.len() {
+        let p = meshes[i].path
+        if p.starts_with(prefix) || p.contains(prefix) {
+            if child_count == 0u64 {
+                child_idx = i
+            }
+            child_count = child_count + 1u64
+        }
+    }
+    if child_count == 1u64 {
+        return .Some(child_idx)
+    }
+    let leaf = usd_path_leaf(wanted)
+    if !leaf.is_empty() {
+        let leaf_count: u64 = 0u64
+        let leaf_idx: u64 = 0u64
+        for i in 0u64..meshes.len() {
+            if usd_path_leaf(meshes[i].path) == leaf {
+                if leaf_count == 0u64 {
+                    leaf_idx = i
+                }
+                leaf_count = leaf_count + 1u64
+            }
+        }
+        if leaf_count == 1u64 {
+            return .Some(leaf_idx)
+        }
+    }
+    return .None
+}
+
+priv fn usd_opt_eq_ignore(o: Option<str>, target: str) -> bool {
+    if o is .Some(s) {
+        return std.text.eq_ignore_ascii_case(s, target)
+    }
+    return false
+}
+
+pub fn usd_is_relevant_mesh_attr(attr_name: str) -> bool {
+    if attr_name == "points"
+        || attr_name == "faceVertexCounts"
+        || attr_name == "faceVertexIndices"
+        || attr_name == "normals"
+        || attr_name == "velocities"
+        || attr_name == "creaseIndices"
+        || attr_name == "creaseLengths"
+        || attr_name == "creaseSharpnesses"
+        || attr_name == "cornerIndices"
+        || attr_name == "cornerSharpnesses"
+    {
+        return true
+    }
+    return attr_name.starts_with("primvars:")
+}
+
+priv fn usd_attr_sample(
+    attrs: Map<str, UsdAttr>,
+    key: str,
+    time: f64,
+    interpolate: bool,
+) -> Option<UsdValue> {
+    let .Some(a) = attrs.get_view(key) else {
+        return .None
+    }
+    return a.sample(time, interpolate)
+}
+
+priv fn usd_attr_int_sample(
+    attrs: Map<str, UsdAttr>,
+    key: str,
+    time: f64,
+    interpolate: bool,
+) -> Option<Vec<i32>> {
+    let .Some(v) = usd_attr_sample(attrs, key, time, interpolate) else {
+        return .None
+    }
+    match v {
+        .Int(xs) => .Some(xs)
+        _ => .None
+    }
+}
+
+priv fn usd_attr_float_sample(
+    attrs: Map<str, UsdAttr>,
+    key: str,
+    time: f64,
+    interpolate: bool,
+) -> Option<Vec<f32>> {
+    let .Some(v) = usd_attr_sample(attrs, key, time, interpolate) else {
+        return .None
+    }
+    match v {
+        .Float(xs) => .Some(xs)
+        _ => .None
+    }
+}
+
+priv fn usd_topology_key_varying(attrs: Map<str, UsdAttr>, key: str) -> bool {
+    let .Some(attr) = attrs.get_view(key) else {
+        return false
+    }
+    if attr.time_samples.len() <= 1u64 {
+        return false
+    }
+    let .Some(first_slot) = attr.time_samples.get_view(0u64) else {
+        return false
+    }
+    let j: u64 = 1u64
+    while j < attr.time_samples.len() {
+        let .Some(other_slot) = attr.time_samples.get_view(j) else {
+            break
+        }
+        match first_slot.1 {
+            .Int(a) => {
+                match other_slot.1 {
+                    .Int(b) => {
+                        if a.len() != b.len() {
+                            return true
+                        }
+                        for k in 0u64..a.len() {
+                            if a[k] != b[k] {
+                                return true
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        j = j + 1u64
+    }
+    return false
+}
+
+priv fn usd_topology_key_static(attrs: Map<str, UsdAttr>, key: str, time: f64) -> bool {
+    let .Some(attr) = attrs.get_view(key) else {
+        return true
+    }
+    let count = attr.time_samples.len()
+    if count <= 1u64 {
+        return true
+    }
+    let search = time + 1e-5
+    let pos: u64 = 0u64
+    while pos < count && attr.time_samples[pos].0 <= search {
+        pos = pos + 1u64
+    }
+    let i0 = if pos > 0u64 { pos - 1u64 } else { 0u64 }
+    if i0 + 1u64 < count {
+        let .Some(a_slot) = attr.time_samples.get_view(i0) else {
+            return true
+        }
+        let .Some(b_slot) = attr.time_samples.get_view(i0 + 1u64) else {
+            return true
+        }
+        match a_slot.1 {
+            .Int(a) => {
+                match b_slot.1 {
+                    .Int(b) => {
+                        if a.len() != b.len() {
+                            return false
+                        }
+                        for k in 0u64..a.len() {
+                            if a[k] != b[k] {
+                                return false
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    return true
+}
+
+pub fn topology_static_at(prim: UsdMeshPrim, time: f64) -> bool {
+    if !usd_topology_key_static(prim.attrs, "faceVertexCounts", time) {
+        return false
+    }
+    return usd_topology_key_static(prim.attrs, "faceVertexIndices", time)
+}
+
+priv fn usd_prim_topology_varying(prim: UsdMeshPrim) -> bool {
+    if usd_topology_key_varying(prim.attrs, "faceVertexCounts") {
+        return true
+    }
+    return usd_topology_key_varying(prim.attrs, "faceVertexIndices")
+}
+
+pub fn UsdStage.read_mesh(
+    stage: UsdStage,
+    object_path: str,
+    time: f64,
+    opts: MeshSeqReadOptions,
+) -> Result<UsdMeshFrame, str> {
+    if stage.meshes.is_empty() {
+        return .Err("USD archive contains no Mesh primitives")
+    }
+    let sel = usd_select_prim(stage.meshes, object_path)
+    if sel is .None {
+        let available: Vec<str> = Vec.with_capacity<str>(stage.meshes.len())
+        for i in 0u64..stage.meshes.len() {
+            available.push(stage.meshes[i].path.clone())
+        }
+        let joined = std.text.join(available, ", ")
+        return .Err("object_path '${object_path}' not found in USD archive (available meshes: ${joined})")
+    }
+    let .Some(idx) = sel else {
+        return .Err("object_path '${object_path}' not found in USD archive (available meshes: )")
+    }
+    return build_mesh(stage.meshes[idx], stage.up_axis, time, opts)
+}
+
+pub fn UsdStage.positions_at(
+    stage: UsdStage,
+    object_path: str,
+    time: f64,
+    interpolate: bool,
+    scale: f32,
+) -> Option<Vec<[f32; 3]>> {
+    let .Some(idx) = usd_select_prim(stage.meshes, object_path) else {
+        return .None
+    }
+    let prim = stage.meshes[idx]
+    let allow_interp = interpolate && topology_static_at(prim, time)
+    let .Some(sample_val) = usd_attr_sample(prim.attrs, "points", time, allow_interp) else {
+        return .None
+    }
+    let .Vec3(positions) = sample_val else {
+        return .None
+    }
+    let y_up = usd_opt_eq_ignore(stage.up_axis, "Y")
+    let s = if std.f32.is_finite(scale) && scale > 0.0f32 { scale } else { 1.0f32 }
+    for i in 0u64..positions.len() {
+        let p = positions[i]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return .None
+        }
+        if y_up {
+            positions[i] = [p[0] * s, -p[2] * s, p[1] * s]
+        } else if std.f32.abs(s - 1.0f32) > 1e-7f32 {
+            positions[i] = [p[0] * s, p[1] * s, p[2] * s]
+        }
+    }
+    return .Some(positions)
+}
+
+pub fn read_usd_mesh(
+    data: [u8],
+    object_path: str,
+    time: f64,
+    interpolate: bool,
+    scale: f32,
+) -> Result<UsdMeshFrame, str> {
+    let stage = parse_usd_stage(data)?
+    let opts = MeshSeqReadOptions {
+        read_vert: true,
+        read_poly: true,
+        read_uv: true,
+        read_color: true,
+        read_attributes: true,
+        interpolate: interpolate,
+        scale: scale,
+        velocity_name: "",
+        velocity_factor: 1.0f32,
+        material_names: [],
+    }
+    return stage.read_mesh(object_path, time, opts)
+}
+
+priv fn usd_sample_velocity(
+    attrs: Map<str, UsdAttr>,
+    velocity_name: str,
+    time: f64,
+    interpolate: bool,
+) -> Option<UsdValue> {
+    let key_opt: Option<str> = .None
+    if velocity_name.is_empty() || velocity_name == ".velocities" || velocity_name == "velocities" {
+        if attrs.contains("velocities") {
+            key_opt = .Some("velocities")
+        } else if attrs.contains("primvars:v") {
+            key_opt = .Some("primvars:v")
+        } else if attrs.contains("primvars:velocity") {
+            key_opt = .Some("primvars:velocity")
+        }
+    } else if attrs.contains(velocity_name.clone()) {
+        key_opt = .Some(velocity_name.clone())
+    } else {
+        let key = "primvars:${velocity_name}"
+        if attrs.contains(key.clone()) {
+            key_opt = .Some(key)
+        }
+    }
+    let .Some(key) = key_opt else {
+        return .None
+    }
+    return usd_attr_sample(attrs, key, time, interpolate)
+}
+
+priv fn usd_opt_i32_slice(o: Option<Vec<i32>>) -> Option<[i32]> from { o } {
+    if o is .Some(v) {
+        return .Some(v.view_of())
+    }
+    return .None
+}
+
+priv fn usd_opt_f32_slice(o: Option<Vec<f32>>) -> Option<[f32]> from { o } {
+    if o is .Some(v) {
+        return .Some(v.view_of())
+    }
+    return .None
+}
+
+pub fn build_mesh(
+    prim: UsdMeshPrim,
+    up_axis: Option<str>,
+    time: f64,
+    opts: MeshSeqReadOptions,
+) -> Result<UsdMeshFrame, str> {
+    let mesh_path = prim.path.clone()
+
+    let .Some(counts_val) = usd_attr_sample(prim.attrs, "faceVertexCounts", time, false) else {
+        return .Err("USD Mesh '${mesh_path}' missing faceVertexCounts")
+    }
+    let counts: Vec<i32> = match counts_val {
+        .Int(v) => v
+        _ => return .Err("USD Mesh '${mesh_path}' missing faceVertexCounts")
+    }
+    let .Some(indices_val) = usd_attr_sample(prim.attrs, "faceVertexIndices", time, false) else {
+        return .Err("USD Mesh '${mesh_path}' missing faceVertexIndices")
+    }
+    let indices: Vec<i32> = match indices_val {
+        .Int(v) => v
+        _ => return .Err("USD Mesh '${mesh_path}' missing faceVertexIndices")
+    }
+
+    let allow_interp = opts.interpolate && topology_static_at(prim, time)
+    let .Some(points_val) = usd_attr_sample(prim.attrs, "points", time, allow_interp) else {
+        return .Err("USD Mesh '${mesh_path}' missing points")
+    }
+    let positions: Vec<[f32; 3]> = match points_val {
+        .Vec3(v) => v
+        _ => return .Err("USD Mesh '${mesh_path}' missing points")
+    }
+
+    if positions.is_empty() && (!counts.is_empty() || !indices.is_empty()) {
+        return .Err("USD Mesh '${mesh_path}' has empty points")
+    }
+
+    let y_up = usd_opt_eq_ignore(up_axis, "Y")
+    let left_handed = usd_opt_eq_ignore(prim.orientation, "leftHanded")
+    let s = if std.f32.is_finite(opts.scale) && opts.scale > 0.0f32 { opts.scale } else { 1.0f32 }
+    for i in 0u64..positions.len() {
+        let p = positions[i]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return .Err("USD Mesh '${mesh_path}' has non-finite point")
+        }
+        if y_up {
+            positions[i] = [p[0] * s, -p[2] * s, p[1] * s]
+        } else if std.f32.abs(s - 1.0f32) > 1e-7f32 {
+            positions[i] = [p[0] * s, p[1] * s, p[2] * s]
+        }
+    }
+
+    let nverts = positions.len()
+    let face_offsets: Vec<i32> = Vec.with_capacity<i32>(counts.len() + 1u64)
+    face_offsets.push(0i32)
+    let running: i32 = 0i32
+    for i in 0u64..counts.len() {
+        let c = counts[i]
+        if c < 3i32 {
+            return .Err("USD Mesh '${mesh_path}' has face with fewer than 3 vertices (${c})")
+        }
+        let sum64 = running.to_i64() + c.to_i64()
+        if sum64 > 2147483647i64 {
+            return .Err("USD Mesh face corner count overflow")
+        }
+        running = sum64.to_i32()
+        face_offsets.push(running)
+    }
+    if running.to_u64() != indices.len() {
+        return .Err("USD Mesh '${mesh_path}' faceVertexCounts sum (${running}) != faceVertexIndices length (${indices.len()})")
+    }
+    for i in 0u64..indices.len() {
+        let vi = indices[i]
+        if vi < 0i32 || vi.to_u64() >= nverts {
+            return .Err("USD Mesh '${mesh_path}' vertex index ${vi} out of range (verts=${nverts})")
+        }
+    }
+
+    if left_handed {
+        mcc_reverse_per_face(mut indices, face_offsets)
+    }
+
+    let (edges, corner_edges, edge_map) = mcc_build_edges_from_faces(face_offsets, indices)
+
+    let face_count = counts.len()
+    let corner_count = indices.len()
+
+    let material_indices: Vec<i32> = Vec.with_capacity<i32>(face_count)
+    for _ in 0u64..face_count {
+        material_indices.push(0i32)
+    }
+    let subset_slot_order: u64 = 0u64
+    for si in 0u64..prim.subsets.len() {
+        let subset = prim.subsets[si]
+        let bad_element = if subset.element_type is .Some(t) { t != "face" } else { false }
+        if bad_element {
+            continue
+        }
+        let bad_family = if subset.family_name is .Some(f) { !f.is_empty() && f != "materialBind" } else { false }
+        if bad_family {
+            continue
+        }
+        let fallback = subset_slot_order
+        subset_slot_order = subset_slot_order + 1u64
+        let slot_opt = mcc_resolve_material_slot(
+            subset.name,
+            subset.material_name,
+            fallback,
+            opts.material_names
+        )
+        if slot_opt is .Some(slot) {
+            if subset.indices.sample(time, false) is .Some(iv) {
+                match iv {
+                    .Int(faces) => {
+                        for fi in 0u64..faces.len() {
+                            let f = faces[fi]
+                            if f >= 0i32 {
+                                let u = f.to_u64()
+                                if u < face_count {
+                                    material_indices[u] = slot
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let sharp_face: Vec<bool> = []
+    let custom_normals: Option<CustomNormals> = .None
+    let norm_key = ""
+    if prim.attrs.contains("primvars:normals") {
+        norm_key = "primvars:normals"
+    } else if prim.attrs.contains("normals") {
+        norm_key = "normals"
+    }
+    if !norm_key.is_empty() {
+        let .Some(norm_attr) = prim.attrs.get_view(norm_key) else {
+            return .Err("USD Mesh '${mesh_path}' missing normals")
+        }
+        if norm_attr.sample(time, allow_interp) is .Some(val) {
+            let nval = val
+            if norm_key == "primvars:normals" {
+                if usd_attr_int_sample(prim.attrs, "primvars:normals:indices", time, false) is .Some(ni) {
+                    if nval.index_expand(ni.view_of()) is .Some(exp) {
+                        nval = exp
+                    }
+                }
+            }
+            match move nval {
+                .Vec3(vals) => {
+                    if vals.len() > 0u64 {
+                        let finite_ok = true
+                        for k in 0u64..vals.len() {
+                            let p = vals[k]
+                            if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+                                finite_ok = false
+                                break
+                            }
+                        }
+                        if finite_ok {
+                            let interp = if norm_attr.interpolation is .Some(i) { i } else { UsdInterpolation.Vertex }
+                            let n = vals.len()
+                            let domain_opt: Option<MeshDomain> =
+                                if interp == UsdInterpolation.FaceVarying && n == corner_count {
+                                    .Some(MeshDomain.Corner)
+                                } else if (interp == UsdInterpolation.Vertex || interp == UsdInterpolation.Varying) && n == nverts {
+                                    .Some(MeshDomain.Point)
+                                } else if interp == UsdInterpolation.Uniform && n == face_count {
+                                    .Some(MeshDomain.Face)
+                                } else if n == corner_count {
+                                    .Some(MeshDomain.Corner)
+                                } else if n == nverts {
+                                    .Some(MeshDomain.Point)
+                                } else if n == face_count {
+                                    .Some(MeshDomain.Face)
+                                } else {
+                                    .None
+                                }
+                            if domain_opt is .Some(domain) {
+                                if y_up {
+                                    for k in 0u64..vals.len() {
+                                        let q = vals[k]
+                                        vals[k] = [q[0], -q[2], q[1]]
+                                    }
+                                }
+                                if left_handed && domain == MeshDomain.Corner {
+                                    mcc_reverse_per_face(mut vals, face_offsets)
+                                }
+                                if domain == MeshDomain.Face {
+                                    sharp_face = Vec.with_capacity<bool>(face_count)
+                                    for _ in 0u64..face_count {
+                                        sharp_face.push(true)
+                                    }
+                                }
+                                custom_normals = .Some(CustomNormals.Float { domain: domain, values: vals })
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let uv_maps: Vec<Float2Attribute> = Vec.new<Float2Attribute>()
+    let float2_attributes: Vec<Float2Attribute> = Vec.new<Float2Attribute>()
+    let colors: Vec<ColorAttribute> = Vec.new<ColorAttribute>()
+    let generic_attributes: Vec<GenericAttribute> = Vec.new<GenericAttribute>()
+
+    let primvar_names: Vec<str> = Vec.new<str>()
+    for key in prim.attrs.keys_view() {
+        if usd_strip_prefix(key, "primvars:") is .Some(raw) {
+            if !raw.ends_with(":indices") && !raw.is_empty() && raw != "normals" {
+                primvar_names.push(raw)
+            }
+        }
+    }
+    primvar_names.sort_by { a, b => usd_cmp_str(a, b) }
+
+    for ni in 0u64..primvar_names.len() {
+        let raw_name = primvar_names[ni].clone()
+        let attr_key = "primvars:${raw_name}"
+        let .Some(attr) = prim.attrs.get_view(attr_key.clone()) else {
+            continue
+        }
+        let .Some(sampled) = attr.sample(time, allow_interp) else {
+            continue
+        }
+        let val = sampled
+        let interp = if attr.interpolation is .Some(i) { i } else { UsdInterpolation.Vertex }
+        let idx_key = "primvars:${raw_name}:indices"
+        if usd_attr_int_sample(prim.attrs, idx_key, time, false) is .Some(pv_indices) {
+            if val.index_expand(pv_indices.view_of()) is .Some(expanded) {
+                val = expanded
+            } else {
+                continue
+            }
+        }
+        let domain = interp.to_domain()
+        let expected_len = match domain {
+            MeshDomain.Point => nverts
+            MeshDomain.Face => face_count
+            MeshDomain.Corner => corner_count
+            _ => continue
+        }
+        if interp == UsdInterpolation.Constant && val.len() == 1u64 {
+            val = val.broadcast(expected_len)
+        }
+        if attr.interpolation.is_none() && val.len() != expected_len {
+            if val.len() == corner_count {
+                domain = MeshDomain.Corner
+                expected_len = corner_count
+            } else if val.len() == face_count {
+                domain = MeshDomain.Face
+                expected_len = face_count
+            } else if val.len() == nverts {
+                domain = MeshDomain.Point
+                expected_len = nverts
+            }
+        }
+        if val.len() != expected_len {
+            continue
+        }
+
+        match move val {
+            .TexCoord2(v) => {
+                if !opts.read_uv && !opts.read_attributes {
+                    continue
+                }
+                if left_handed && domain == MeshDomain.Corner {
+                    mcc_reverse_per_face(mut v, face_offsets)
+                }
+                if opts.read_uv {
+                    if domain == MeshDomain.Corner {
+                        let layer = Float2Attribute {
+                            name: raw_name.clone(),
+                            domain: domain,
+                            values: v.clone(),
+                        }
+                        uv_maps.push(layer.clone())
+                        float2_attributes.push(layer)
+                        continue
+                    } else if domain == MeshDomain.Point {
+                        let expanded: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(indices.len())
+                        for ci in 0u64..indices.len() {
+                            expanded.push(v[indices[ci].to_u64()])
+                        }
+                        uv_maps.push(Float2Attribute {
+                            name: raw_name.clone(),
+                            domain: MeshDomain.Corner,
+                            values: expanded,
+                        })
+                    }
+                }
+                float2_attributes.push(Float2Attribute {
+                    name: raw_name.clone(),
+                    domain: domain,
+                    values: v,
+                })
+            }
+            .Vec2(v) => {
+                if !opts.read_uv && !opts.read_attributes {
+                    continue
+                }
+                if left_handed && domain == MeshDomain.Corner {
+                    mcc_reverse_per_face(mut v, face_offsets)
+                }
+                let layer = Float2Attribute {
+                    name: raw_name.clone(),
+                    domain: domain,
+                    values: v,
+                }
+                if domain == MeshDomain.Corner && opts.read_uv {
+                    uv_maps.push(layer.clone())
+                }
+                float2_attributes.push(layer)
+            }
+            .Color3(v) => {
+                if !opts.read_color {
+                    continue
+                }
+                if left_handed && domain == MeshDomain.Corner {
+                    mcc_reverse_per_face(mut v, face_offsets)
+                }
+                let rgba: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(v.len())
+                for ci in 0u64..v.len() {
+                    let c = v[ci]
+                    rgba.push([c[0], c[1], c[2], 1.0f32])
+                }
+                colors.push(ColorAttribute {
+                    name: raw_name.clone(),
+                    domain: domain,
+                    values: rgba,
+                })
+            }
+            .Color4(v) => {
+                if !opts.read_color {
+                    continue
+                }
+                if left_handed && domain == MeshDomain.Corner {
+                    mcc_reverse_per_face(mut v, face_offsets)
+                }
+                colors.push(ColorAttribute {
+                    name: raw_name.clone(),
+                    domain: domain,
+                    values: v,
+                })
+            }
+            .Vec4(v) => {
+                if !opts.read_color {
+                    continue
+                }
+                if left_handed && domain == MeshDomain.Corner {
+                    mcc_reverse_per_face(mut v, face_offsets)
+                }
+                colors.push(ColorAttribute {
+                    name: raw_name.clone(),
+                    domain: domain,
+                    values: v,
+                })
+            }
+            .Float(v) => {
+                if !opts.read_attributes {
+                    continue
+                }
+                if left_handed && domain == MeshDomain.Corner {
+                    mcc_reverse_per_face(mut v, face_offsets)
+                }
+                generic_attributes.push(GenericAttribute {
+                    name: raw_name.clone(),
+                    domain: domain,
+                    values: AttributeValues.Float { values: v },
+                    single: false,
+                })
+            }
+            .Int(v) => {
+                if !opts.read_attributes {
+                    continue
+                }
+                if left_handed && domain == MeshDomain.Corner {
+                    mcc_reverse_per_face(mut v, face_offsets)
+                }
+                generic_attributes.push(GenericAttribute {
+                    name: raw_name.clone(),
+                    domain: domain,
+                    values: AttributeValues.Int { values: v },
+                    single: false,
+                })
+            }
+            .Bool(v) => {
+                if !opts.read_attributes {
+                    continue
+                }
+                if left_handed && domain == MeshDomain.Corner {
+                    mcc_reverse_per_face(mut v, face_offsets)
+                }
+                generic_attributes.push(GenericAttribute {
+                    name: raw_name.clone(),
+                    domain: domain,
+                    values: AttributeValues.Bool { values: v },
+                    single: false,
+                })
+            }
+            .Vec3(v) => {
+                if left_handed && domain == MeshDomain.Corner {
+                    mcc_reverse_per_face(mut v, face_offsets)
+                }
+                if opts.read_color && (raw_name == "Cd" || raw_name == "displayColor") {
+                    let rgba: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(v.len())
+                    for ci in 0u64..v.len() {
+                        let c = v[ci]
+                        rgba.push([c[0], c[1], c[2], 1.0f32])
+                    }
+                    colors.push(ColorAttribute {
+                        name: raw_name.clone(),
+                        domain: domain,
+                        values: rgba,
+                    })
+                }
+                if opts.read_attributes {
+                    generic_attributes.push(GenericAttribute {
+                        name: raw_name.clone(),
+                        domain: domain,
+                        values: AttributeValues.Vector { values: v },
+                        single: false,
+                    })
+                }
+            }
+        }
+    }
+
+    let ci = usd_attr_int_sample(prim.attrs, "creaseIndices", time, false)
+    let cl = usd_attr_int_sample(prim.attrs, "creaseLengths", time, false)
+    let cs = usd_attr_float_sample(prim.attrs, "creaseSharpnesses", time, false)
+    let cni = usd_attr_int_sample(prim.attrs, "cornerIndices", time, false)
+    let cns = usd_attr_float_sample(prim.attrs, "cornerSharpnesses", time, false)
+    mcc_append_crease_attributes(
+        edges.len(),
+        nverts,
+        edge_map,
+        usd_opt_i32_slice(ci),
+        usd_opt_i32_slice(cl),
+        usd_opt_f32_slice(cs),
+        usd_opt_i32_slice(cni),
+        usd_opt_f32_slice(cns),
+        mut generic_attributes
+    )
+
+    let velocities: Option<Vec<[f32; 3]>> = .None
+    if std.f32.is_finite(opts.velocity_factor) {
+        if usd_sample_velocity(prim.attrs, opts.velocity_name, time, allow_interp) is .Some(vv) {
+            match vv {
+                .Vec3(vels) => {
+                    if vels.len() == nverts {
+                        let vok = true
+                        for k in 0u64..vels.len() {
+                            let p = vels[k]
+                            if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+                                vok = false
+                                break
+                            }
+                        }
+                        if vok {
+                            let vf = opts.velocity_factor * s
+                            for k in 0u64..vels.len() {
+                                let v = vels[k]
+                                if y_up {
+                                    vels[k] = [v[0] * vf, -v[2] * vf, v[1] * vf]
+                                } else {
+                                    vels[k] = [v[0] * vf, v[1] * vf, v[2] * vf]
+                                }
+                            }
+                            vok = true
+                            for k in 0u64..vels.len() {
+                                let p = vels[k]
+                                if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+                                    vok = false
+                                    break
+                                }
+                            }
+                            if vok {
+                                let kept: Vec<GenericAttribute> = Vec.with_capacity<GenericAttribute>(generic_attributes.len() + 1u64)
+                                for gi in 0u64..generic_attributes.len() {
+                                    if generic_attributes[gi].name != "velocity" {
+                                        kept.push(generic_attributes[gi].clone())
+                                    }
+                                }
+                                kept.push(GenericAttribute {
+                                    name: "velocity",
+                                    domain: MeshDomain.Point,
+                                    values: AttributeValues.Vector { values: vels.clone() },
+                                    single: false,
+                                })
+                                generic_attributes = kept
+                                velocities = .Some(vels)
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let uvs: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+    let uv_found = false
+    for ui in 0u64..uv_maps.len() {
+        let n = uv_maps[ui].name.clone()
+        if n == "st" || n == "UVMap" || n == "uv" {
+            uvs = uv_maps[ui].values.clone()
+            uv_found = true
+            break
+        }
+    }
+    if !uv_found && uv_maps.len() > 0u64 {
+        uvs = uv_maps[0u64].values.clone()
+    }
+
+    let name = usd_path_leaf(mesh_path)
+    let mesh = Mesh {
+        old: 0u64,
+        name: name,
+        positions: positions,
+        edges: edges,
+        corner_verts: indices,
+        corner_edges: corner_edges,
+        face_offsets: face_offsets,
+        uvs: uvs,
+        uv_maps: uv_maps,
+        float2_attributes: float2_attributes,
+        material_indices: material_indices,
+        sharp_face: sharp_face,
+        sharp_edge: [],
+        normals: [],
+        custom_normals: custom_normals,
+        colors: colors,
+        vertex_groups: [],
+        weights: [],
+        ..Mesh.empty()
+    }
+    return .Ok(UsdMeshFrame {
+        mesh: mesh,
+        generic_attributes: generic_attributes,
+        velocities: velocities,
+        topology_varying: usd_prim_topology_varying(prim),
+    })
+}

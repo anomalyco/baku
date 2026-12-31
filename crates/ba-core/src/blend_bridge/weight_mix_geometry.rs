@@ -1,5 +1,5 @@
 //! Blender 5.3 `MOD_weightvgmix.cc` evaluator (`WeightVGMixModifierData`).
-use ba_blend::{Blend, mesh::Mesh};
+use ba_data_abi::blend::{Blend, mesh::Mesh};
 
 const INVERT_MASK: i64 = 1 << 0;
 const NORMALIZE: i64 = 1 << 1;

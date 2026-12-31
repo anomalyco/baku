@@ -2,7 +2,7 @@
 //! 120-frame playback with a final GPU fence. See examples/rig_oracle/.
 use anyhow::{Context, Result, ensure};
 use ba_anim::rig::Rig;
-use ba_blend::Blend;
+use ba_data_abi::blend::Blend;
 use ba_geonodes_gpu::{AnimatedRig, Engine, Vec3};
 use serde::Deserialize;
 use std::{collections::HashMap, env, fs, time::Instant};

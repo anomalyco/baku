@@ -10,7 +10,7 @@ use super::bake_cache::{self, CachedPart, Layout, PartKind, StrandMap, Writer, c
 use super::*;
 use ba_cloth_gpu::softbody::{Cage, Material as SoftMaterial, SoftSolver};
 use ba_cloth_gpu::{Fabric, Settings, Solver, Topology};
-use ba_ext::eval_v3::{
+use ba_data_abi::ext::eval_v3::{
     EvalAttribute, EvalCurves, EvalDomain, EvalLinkJoint, EvalLinkKind, EvalMesh, EvalSim,
     EvalSolid, SimKind,
 };

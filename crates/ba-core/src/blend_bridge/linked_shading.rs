@@ -4,8 +4,8 @@
 //! local attachments, and compute normals on the defining polygon mesh.
 use super::{light_settings, motion_samples};
 use crate::blend_bridge::{animation, constraints, geometry, matrix, rigs, world_transform};
-use ba_blend::{Blend, scene::ObjectType};
-use ba_scene_graph::{Entity, Id, Scene, wire};
+use ba_data_abi::blend::{Blend, scene::ObjectType};
+use ba_data_abi::scene_graph::{Entity, Id, Scene, wire};
 use std::{collections::HashSet, path::Path};
 
 fn id(old: u64) -> Id {

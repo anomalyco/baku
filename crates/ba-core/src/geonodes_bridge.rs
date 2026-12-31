@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use ba_geonodes_gpu::{
     Engine, Mat4, Mesh as GeoMesh, Modifier, NodeGraph, SocketValue, Topology, Vec2, Vec3, Vec4,
 };
-use ba_scene_graph::{Affine, Entity, Id, MaterialGraph, Mesh as BsgMesh, NULL, Scene, Snapshot};
+use ba_data_abi::scene_graph::{Affine, Entity, Id, MaterialGraph, Mesh as BsgMesh, NULL, Scene, Snapshot};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -563,7 +563,7 @@ fn attribute_stride(format: u16) -> Result<usize> {
     let index = usize::from(format)
         .checked_sub(1)
         .ok_or_else(|| anyhow!("invalid attribute format {format}"))?;
-    ba_scene_graph::wire::RAW_STRIDES
+    ba_data_abi::scene_graph::wire::RAW_STRIDES
         .get(index)
         .map(|&stride| stride as usize)
         .ok_or_else(|| anyhow!("invalid attribute format {format}"))
@@ -787,7 +787,7 @@ fn evaluate_with(
     entity: Id,
     engine: &Engine,
     evaluate: impl FnOnce(GeoMesh, &Source<'_>) -> Result<Outcome>,
-) -> Result<ba_scene_graph::CommitReceipt> {
+) -> Result<ba_data_abi::scene_graph::CommitReceipt> {
     let snapshot = store
         .pin(base)
         .ok_or_else(|| anyhow!("base revision {base} is not pinned"))?;
@@ -860,7 +860,7 @@ fn evaluate_with(
             // with its point emitter. Retain the input for authoring only.
             let emitter = scene.entities.get_mut(&entity).unwrap();
             emitter.visibility = 0;
-            emitter.flags &= !ba_scene_graph::Entity::AUTHORED_HIDDEN;
+            emitter.flags &= !ba_data_abi::scene_graph::Entity::AUTHORED_HIDDEN;
             if transforms.is_empty() {
                 return store.publish(base, "geonodes", scene.build()?);
             }
@@ -966,7 +966,7 @@ pub fn evaluate_stack(
     entity: Id,
     engine: &Engine,
     stack: &[Modifier],
-) -> Result<ba_scene_graph::CommitReceipt> {
+) -> Result<ba_data_abi::scene_graph::CommitReceipt> {
     evaluate_with(store, base, entity, engine, |mesh, source| {
         // UV or normal seams introduce additional resident vertices. Skin
         // weights supplied by callers are indexed by the pinned BSG1 vertices.
@@ -995,7 +995,7 @@ pub fn evaluate_graph(
     entity: Id,
     engine: &Engine,
     build: impl FnOnce(GeoMesh) -> NodeGraph,
-) -> Result<ba_scene_graph::CommitReceipt> {
+) -> Result<ba_data_abi::scene_graph::CommitReceipt> {
     try_evaluate_graph(store, base, entity, engine, |mesh| Ok(build(mesh)))
 }
 
@@ -1007,7 +1007,7 @@ pub fn try_evaluate_graph(
     entity: Id,
     engine: &Engine,
     build: impl FnOnce(GeoMesh) -> Result<NodeGraph>,
-) -> Result<ba_scene_graph::CommitReceipt> {
+) -> Result<ba_data_abi::scene_graph::CommitReceipt> {
     use ba_geonodes_gpu::Node;
     evaluate_with(store, base, entity, engine, |mesh, source| {
         let mut graph = build(mesh.resident(engine)?)?;
@@ -1044,7 +1044,7 @@ mod tests {
     use super::*;
     use crate::SceneStore;
     use ba_geonodes_gpu::{Direction, Displace, DistributePoints, MeshPrimitive, Node, Texture};
-    use ba_scene_graph::{Attribute, Entity, Scene};
+    use ba_data_abi::scene_graph::{Attribute, Entity, Scene};
 
     fn id(n: u32) -> Id {
         let mut id = [0; 16];
@@ -1432,7 +1432,7 @@ mod extra_tests {
     use super::*;
     use crate::SceneStore;
     use ba_geonodes_gpu::{Armature, Direction, Displace, Modifier, Texture};
-    use ba_scene_graph::{Attribute, Entity, Scene};
+    use ba_data_abi::scene_graph::{Attribute, Entity, Scene};
 
     fn id(n: u32) -> Id {
         let mut id = [0; 16];

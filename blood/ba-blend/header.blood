@@ -1,0 +1,211 @@
+namespace ba_blend
+
+// Blend-file header encoding and decoding for Blender 5.0+ (`BLENDER17-01v05xx`).
+
+/// User-facing error returned for pre-Blender 5.0 `.blend` files.
+pub const LEGACY_BLEND_UNSUPPORTED: str = "Blender < 5.0 .blend files are unsupported; please re-save in Blender 5.0+"
+
+priv const hdr_CLASSIC_HEADER_LEN: u64 = 12u64
+priv const hdr_MODERN_HEADER_LEN: u64 = 17u64
+priv const hdr_LARGE_BHEAD8_SIZE: u64 = 32u64
+priv const hdr_MIN_BLENDER_VERSION: u16 = 500u16
+
+/// Byte order of multi-byte values in a blend file.
+@derive(Copy, Eq, Hash, Show)
+pub enum Endian {
+    /// Little-endian (`v` in the file header).
+    Little,
+    /// Big-endian (retained only for downstream enum exhaustiveness; rejected on parse).
+    Big,
+}
+
+/// Decode a 16-bit unsigned integer.
+pub fn Endian.u16(e: Endian, b: [u8; 2]) -> u16 {
+    match e {
+        .Little => b[0].to_u16() | (b[1].to_u16() << 8u16),
+        .Big => (b[0].to_u16() << 8u16) | b[1].to_u16(),
+    }
+}
+
+/// Decode a 32-bit unsigned integer.
+pub fn Endian.u32(e: Endian, b: [u8; 4]) -> u32 {
+    match e {
+        .Little => b[0].to_u32()
+            | (b[1].to_u32() << 8u32)
+            | (b[2].to_u32() << 16u32)
+            | (b[3].to_u32() << 24u32),
+        .Big => (b[0].to_u32() << 24u32)
+            | (b[1].to_u32() << 16u32)
+            | (b[2].to_u32() << 8u32)
+            | b[3].to_u32(),
+    }
+}
+
+/// Decode a 64-bit unsigned integer.
+pub fn Endian.u64(e: Endian, b: [u8; 8]) -> u64 {
+    match e {
+        .Little => b[0].to_u64()
+            | (b[1].to_u64() << 8u64)
+            | (b[2].to_u64() << 16u64)
+            | (b[3].to_u64() << 24u64)
+            | (b[4].to_u64() << 32u64)
+            | (b[5].to_u64() << 40u64)
+            | (b[6].to_u64() << 48u64)
+            | (b[7].to_u64() << 56u64),
+        .Big => (b[0].to_u64() << 56u64)
+            | (b[1].to_u64() << 48u64)
+            | (b[2].to_u64() << 40u64)
+            | (b[3].to_u64() << 32u64)
+            | (b[4].to_u64() << 24u64)
+            | (b[5].to_u64() << 16u64)
+            | (b[6].to_u64() << 8u64)
+            | b[7].to_u64(),
+    }
+}
+
+/// Decode a 32-bit IEEE-754 float.
+pub fn Endian.f32(e: Endian, b: [u8; 4]) -> f32 {
+    std.f32.from_bits(Endian.u32(e, b))
+}
+
+/// Parsed Blender 5.0+ `.blend` file header (`BLENDER17-01v####`, 64-bit little-endian).
+@derive(Copy, Eq, Hash, Show)
+pub struct Header {
+    /// Byte order of all block headers and field data in the file (always `Endian::Little`).
+    pub endian: Endian,
+    /// Pointer width in bytes (always `8`).
+    pub pointer_size: u64,
+    /// Blender version number, e.g. `503` for 5.3 (`>= 500`).
+    pub version: u16,
+    /// `true` for the 17-byte v1 header and `LargeBHead8` block headers.
+    pub large: bool,
+}
+
+priv fn hdr_parse_digits(bs: [u8]) -> Result<u16, BlendError> {
+    let value: u16 = 0u16
+    for i in 0u64..bs.len() {
+        let byte = bs[i]
+        if byte < 48u8 || byte > 57u8 {
+            return .Err(err_invalid("non-numeric blend version"))
+        }
+        let digit = (byte - 48u8).to_u16()
+        let mul = match bl_checked_mul(value.to_u64(), 10u64) {
+            .Some(v) => v,
+            .None => return .Err(err_invalid("blend version overflow")),
+        }
+        let add = match bl_checked_add(mul, digit.to_u64()) {
+            .Some(v) => v,
+            .None => return .Err(err_invalid("blend version overflow")),
+        }
+        if add > 65535u64 {
+            return .Err(err_invalid("blend version overflow"))
+        }
+        value = add.to_u16()
+    }
+    .Ok(value)
+}
+
+priv fn hdr_push_decimal_4(mut out: Vec<u8>, value: u16) {
+    out.push(((value / 1000u16) % 10u16).to_u8() + 48u8)
+    out.push(((value / 100u16) % 10u16).to_u8() + 48u8)
+    out.push(((value / 10u16) % 10u16).to_u8() + 48u8)
+    out.push((value % 10u16).to_u8() + 48u8)
+}
+
+/// Parse the Blender 5.0+ v1 header at the start of `bytes`.
+pub fn Header.parse(bytes: [u8]) -> Result<Header, BlendError> {
+    if bytes.len() < 7u64 {
+        return .Err(err_invalid("truncated blend header"))
+    }
+    if bytes[0] != 66u8 || bytes[1] != 76u8 || bytes[2] != 69u8 || bytes[3] != 78u8 || bytes[4] != 68u8 || bytes[5] != 69u8 || bytes[6] != 82u8 {
+        return .Err(err_invalid("invalid blend header magic"))
+    }
+    if bytes.len() < 8u64 {
+        return .Err(err_invalid("truncated blend header"))
+    }
+    let style = bytes[7]
+    if style == 95u8 || style == 45u8 {
+        if bytes.len() < hdr_CLASSIC_HEADER_LEN {
+            return .Err(err_invalid("truncated blend header"))
+        }
+        if bytes[8] != 118u8 && bytes[8] != 86u8 {
+            return .Err(err_invalid("invalid blend header endianness"))
+        }
+        match hdr_parse_digits(bytes[9u64..12u64]) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+        return .Err(err_invalid(LEGACY_BLEND_UNSUPPORTED))
+    }
+    if style != 49u8 {
+        return .Err(err_invalid("unsupported blend header"))
+    }
+    if bytes.len() < hdr_MODERN_HEADER_LEN {
+        return .Err(err_invalid("truncated blend header"))
+    }
+    if bytes[7] != 49u8 || bytes[8] != 55u8 {
+        return .Err(err_invalid("unsupported blend header size"))
+    }
+    if bytes[9] != 45u8 {
+        return .Err(err_invalid("malformed blend header"))
+    }
+    if bytes[10] != 48u8 || bytes[11] != 49u8 {
+        return .Err(err_invalid("unsupported blend format version"))
+    }
+    if bytes[12] != 118u8 {
+        return .Err(err_invalid("unsupported blend header endianness"))
+    }
+    let version = match hdr_parse_digits(bytes[13u64..17u64]) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if version < hdr_MIN_BLENDER_VERSION {
+        return .Err(err_invalid(LEGACY_BLEND_UNSUPPORTED))
+    }
+    .Ok(Header {
+        endian: Endian.Little,
+        pointer_size: 8u64,
+        version: version,
+        large: true,
+    })
+}
+
+/// Validate that this header is a canonical Blender 5.0+ v1 header.
+pub fn Header.validate(h: Header) -> Result<(), BlendError> {
+    if h.pointer_size != 8u64 {
+        return .Err(err_invalid("v1 blend header requires 64-bit pointers"))
+    }
+    match h.endian {
+        .Little => {},
+        .Big => return .Err(err_invalid("v1 blend header requires little-endian")),
+    }
+    if !h.large || h.version < hdr_MIN_BLENDER_VERSION {
+        return .Err(err_invalid(LEGACY_BLEND_UNSUPPORTED))
+    }
+    .Ok(())
+}
+
+/// Encode this header in canonical 17-byte v1 form (`BLENDER17-01v####`).
+pub fn Header.encode(h: Header) -> Result<Vec<u8>, BlendError> {
+    match Header.validate(h) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    if h.version > 9999u16 {
+        return .Err(err_invalid("blend version does not fit header"))
+    }
+    let out = Vec.with_capacity<u8>(hdr_MODERN_HEADER_LEN)
+    out.push_str("BLENDER17-01v")
+    hdr_push_decimal_4(mut out, h.version)
+    .Ok(out)
+}
+
+/// Length of this encoded file header in bytes (always 17 for v1).
+pub fn Header.len_bytes(h: Header) -> u64 {
+    hdr_MODERN_HEADER_LEN
+}
+
+/// Size in bytes of one `LargeBHead8` following this header (always 32).
+pub fn Header.block_size(h: Header) -> u64 {
+    hdr_LARGE_BHEAD8_SIZE
+}

@@ -647,7 +647,7 @@ fn blend_external_refs(path: &Path) -> Result<Vec<String>, CommandError> {
             format!("Could not read .blend asset {}: {e}", path.display()),
         )
     })?;
-    let blend = ba_blend::Blend::parse(&bytes).map_err(|e| {
+    let blend = ba_data_abi::blend::Blend::parse(&bytes).map_err(|e| {
         CommandError::new(
             ErrorCode::InvalidState,
             format!("Could not inspect .blend asset {}: {e}", path.display()),
@@ -1094,10 +1094,10 @@ pub fn pack_input_bundle(input: PackInput<'_>) -> Result<PackedInputSummary, Com
     for text in &source_texts {
         collect_use_packages(text, &mut use_packages);
     }
-    let mut manifests_by_id: BTreeMap<String, ba_ext::native_v2::NativeExtManifest> =
+    let mut manifests_by_id: BTreeMap<String, ba_data_abi::ext::native_v2::NativeExtManifest> =
         BTreeMap::new();
     for project in [Some(work_cwd.as_path()), Some(root.as_path())] {
-        let (manifests, _) = ba_ext::native_v2::discover_manifests(&[], project);
+        let (manifests, _) = ba_data_abi::ext::native_v2::discover_manifests(&[], project);
         for manifest in manifests {
             manifests_by_id.entry(manifest.id.clone()).or_insert(manifest);
         }

@@ -26,7 +26,7 @@ use crate::native_core_ops::support::{
     bool_param, i64_param, not_found, round, shim, str_list, str_param, validation,
 };
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
-use ba_blend::Value as Record;
+use ba_data_abi::blend::Value as Record;
 use ba_core::dom::{Kind, NativeEngine, ShimError};
 use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Map, Value, json};
@@ -523,7 +523,7 @@ pub fn register(reg: &mut NativeRegistry) {
 mod tests {
     use super::*;
     use crate::native_core_ops::testkit::Harness;
-    use ba_blend::Blend;
+    use ba_data_abi::blend::Blend;
     use ba_core::dom::Handle;
 
     /// A unit square in the XY plane, as an object's mesh.
@@ -1511,7 +1511,7 @@ mod tests {
             .expect("key");
         fn key_frame<'a>(file: &'a Blend<'static>) -> &'a [u8] {
             let action = file.ids("AC").next().expect("action");
-            let curve = ba_blend::rig::action(action)
+            let curve = ba_data_abi::blend::rig::action(action)
                 .and_then(|action| action.all_fcurves().next().map(|curve| curve.old))
                 .and_then(|old| action.get(old))
                 .expect("curve");

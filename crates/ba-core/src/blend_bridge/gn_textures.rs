@@ -5,7 +5,7 @@ use super::node_noise::{
     fractal_distorted, hash1, hash2, hash3, hash4, uint_to_float_01,
 };
 use anyhow::{Context, Result};
-use ba_blend::Blend;
+use ba_data_abi::blend::Blend;
 use std::f32::consts::PI;
 
 #[inline]

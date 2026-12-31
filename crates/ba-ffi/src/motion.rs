@@ -1,7 +1,7 @@
 //! Frame-relative shutter, sampled from absolute timeline poses. The BSG1
 //! time stream is in seconds; Cycles expects the exposure itself in frames.
 use super::*;
-use ba_scene_graph::{H, Motion, Resources};
+use ba_data_abi::scene_graph::{H, Motion, Resources};
 use glam::Vec3;
 use std::borrow::Cow;
 
@@ -145,7 +145,7 @@ impl Exposure {
     }
     pub fn export(
         &self,
-        g: &mut ba_scene_graph::Scene,
+        g: &mut ba_data_abi::scene_graph::Scene,
         sample: &film::Sample<'_>,
     ) -> anyhow::Result<()> {
         let [open, _, close] = self.frames;
@@ -269,7 +269,7 @@ impl Exposure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_scene_graph::{NULL, Validated};
+    use ba_data_abi::scene_graph::{NULL, Validated};
     #[test]
     fn worker_snapshot_contains_camera_pose_and_deformation_samples() {
         let mut s = 0;

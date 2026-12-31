@@ -134,7 +134,7 @@ fn pinned_sources_and_media_print_identical_fx_across_blocks() -> Result<()> {
     assert_eq!(index.duration_samples, Some(28800));
     assert!(!index.peak_levels.is_empty());
     let t = project.snapshot()?;
-    assert_eq!(t.stems[0].sha256, ba_frames::sha256(TONES[0].2));
+    assert_eq!(t.stems[0].sha256, ba_data_abi::frames::sha256(TONES[0].2));
     assert_eq!(t.stems[0].sha256, t.stems[1].sha256);
     assert_eq!(t.stems[0].samples, 28800);
     let out = root.join("out");

@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, ensure};
 use ba_anim::{action, binding, shape};
-use ba_blend::{Blend, mesh::Mesh};
+use ba_data_abi::blend::{Blend, mesh::Mesh};
 
 /// Cached shape-key metadata and precomputed delta streams for one mesh
 /// across an authored revision, avoiding per-frame `.blend` key-block decoding
@@ -11,7 +11,7 @@ pub(super) struct PreparedShapes {
     #[allow(dead_code)]
     pub mesh_old: u64,
     pub key_old: u64,
-    pub keys: ba_blend::shape::ShapeKeys,
+    pub keys: ba_data_abi::blend::shape::ShapeKeys,
     pub shapes: shape::Shapes,
     pub vertex_count: usize,
 }
@@ -43,7 +43,7 @@ impl PreparedShapes {
         &self,
         blend: &Blend<'_>,
         frame: f32,
-        cached_actions: Option<(&[ba_blend::rig::Action], &ba_anim::fmodifier::Stacks)>,
+        cached_actions: Option<(&[ba_data_abi::blend::rig::Action], &ba_anim::fmodifier::Stacks)>,
     ) -> Result<Vec<[f32; 3]>> {
         ensure!(frame.is_finite(), "invalid shape key animation frame");
         let key = blend

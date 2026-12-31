@@ -4,7 +4,7 @@
 //! bytes reuses one entry while an ID or a revision is never trusted.
 use crate::{codec, color, evidence, ingest, mp4, project, time::Rate};
 use anyhow::{Result, ensure};
-use ba_frames::json;
+use ba_data_abi::frames::json;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,

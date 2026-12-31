@@ -7,7 +7,7 @@
 
 use super::{eval::lattice_geometry, geometry, image, key, matrix, ramp, rigs};
 use anyhow::Result;
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     grease_pencil::{
         CURVE_TYPE_BEZIER, CURVE_TYPE_CATMULL_ROM, GpBlendMode, GpCapType, GpColorMode, GpDrawing,
@@ -18,7 +18,7 @@ use ba_blend::{
     material::{ColorRamp, RampStop},
     scene::{InstanceMode, Object, ObjectType},
 };
-use ba_scene_graph::{
+use ba_data_abi::scene_graph::{
     Attribute, Id, MaterialGraph, Mesh as SceneMesh, NULL, Scene,
     shader::{Link, Node, Value},
 };
@@ -2769,7 +2769,7 @@ fn emit_fill(
     let (tri_verts, tris) = if rings.len() == 1 {
         let ring = &rings[0];
         let mut local_tris = Vec::new();
-        if ba_blend::triangulate::triangles(
+        if ba_data_abi::blend::triangulate::triangles(
             ring.len(),
             |i| world_pts[ring[i]].to_array(),
             &mut local_tris,

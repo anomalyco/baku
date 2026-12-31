@@ -584,18 +584,18 @@ fn snow_feather_paging_matches_resident_and_releases_scratch() {
 }
 
 struct LoweredSnow {
-    graph: ba_scene_graph::MaterialGraph,
-    scene: ba_scene_graph::Scene,
+    graph: ba_data_abi::scene_graph::MaterialGraph,
+    scene: ba_data_abi::scene_graph::Scene,
 }
 
 fn lower_snow_material(path: &std::path::Path, name: &str) -> LoweredSnow {
     let bytes = std::fs::read(path).expect("read saved blend");
-    let blend = ba_blend::Blend::parse(&bytes).expect("parse saved blend");
+    let blend = ba_data_abi::blend::Blend::parse(&bytes).expect("parse saved blend");
     let material = blend
         .materials()
         .find(|m| m.name == name)
         .unwrap_or_else(|| panic!("material {name} missing from saved blend"));
-    let mut scene = ba_scene_graph::Scene::default();
+    let mut scene = ba_data_abi::scene_graph::Scene::default();
     let graph = ba_core::blend_bridge::material_graph(
         &blend,
         &material,
@@ -656,8 +656,8 @@ struct Shaded {
 
 impl LoweredSnow {
     fn shade(&self, at: SnowState) -> Shaded {
-        use ba_scene_graph::shader::probe::Ray;
-        let seen = ba_scene_graph::shader::probe::Probe {
+        use ba_data_abi::scene_graph::shader::probe::Ray;
+        let seen = ba_data_abi::scene_graph::shader::probe::Probe {
             graph: &self.graph,
             attribute: &|name| match name {
                 "snow_state" => Some(at.state),
@@ -672,7 +672,7 @@ impl LoweredSnow {
             view_distance: at.distance,
             ray: Ray::Camera,
         };
-        let probe = |ray| ba_scene_graph::shader::probe::Probe { ray, ..seen };
+        let probe = |ray| ba_data_abi::scene_graph::shader::probe::Probe { ray, ..seen };
         let only = |ty: &str| {
             let mut ids = self.graph.nodes.iter().filter(|(_, n)| n.ty == ty);
             let (&id, _) = ids.next().unwrap_or_else(|| panic!("no {ty}"));

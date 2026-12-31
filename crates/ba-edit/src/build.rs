@@ -9,7 +9,7 @@ use crate::{
     sound, *,
 };
 use anyhow::{Context, Result, bail, ensure};
-use ba_frames::{Report, Versions, file_hash, json, key};
+use ba_data_abi::frames::{Report, Versions, file_hash, json, key};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -225,7 +225,7 @@ impl Project {
     pub fn build_with(
         &self,
         expected_revision: Option<u64>,
-        render: impl FnMut(&ba_frames::Frozen, &[i32], &Path) -> Result<()>,
+        render: impl FnMut(&ba_data_abi::frames::Frozen, &[i32], &Path) -> Result<()>,
     ) -> Result<Build> {
         self.build_inner(expected_revision, render, |_| Ok(()))
     }
@@ -233,7 +233,7 @@ impl Project {
     fn build_inner(
         &self,
         expected_revision: Option<u64>,
-        mut render: impl FnMut(&ba_frames::Frozen, &[i32], &Path) -> Result<()>,
+        mut render: impl FnMut(&ba_data_abi::frames::Frozen, &[i32], &Path) -> Result<()>,
         mut progress: impl FnMut(u32) -> Result<()>,
     ) -> Result<Build> {
         let head = self.summary()?;
@@ -309,7 +309,7 @@ impl Project {
         self.promote(&t, || {
             progress(990)?;
             fs::rename(stage.path(), masters.join(&generation))?;
-            ba_frames::sync_dir(&masters)?;
+            ba_data_abi::frames::sync_dir(&masters)?;
             json(&masters.join("current.json"), &current)
         })?;
         Ok(build)
@@ -432,7 +432,7 @@ impl Project {
         } else {
             fs::read(path)?
         };
-        ensure!(ba_frames::sha256(&proof) == current.proof, "damaged proof");
+        ensure!(ba_data_abi::frames::sha256(&proof) == current.proof, "damaged proof");
         let b: Build = serde_json::from_slice(&proof)?;
         ensure!(
             b.revision == t.revision

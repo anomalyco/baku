@@ -27,13 +27,13 @@ mod cases {
     use super::super::*;
     use crate::blend_bridge::animation;
     use ba_anim::{action, rig::Rig};
-    use ba_blend::Block;
+    use ba_data_abi::blend::Block;
     use ba_geonodes_gpu::{Array, Subsurf};
     use glam::Mat4;
 
     const SCENE: &[u8] = include_bytes!("../../crates/ba-core/tests/fixtures/eval/eval.blend");
-    const HAIR: &[u8] = include_bytes!("../../crates/ba-blend/tests/surfaces.blend");
-    const INSTANCES: &[u8] = include_bytes!("../../crates/ba-blend/tests/instances.blend");
+    const HAIR: &[u8] = include_bytes!("../../blood/ba-blend/testdata/surfaces.blend");
+    const INSTANCES: &[u8] = include_bytes!("../../blood/ba-blend/testdata/instances.blend");
     const CASES: usize = 1024;
 
     // Exercise the graph boundary with a real render-only mirror and
@@ -159,9 +159,9 @@ mod cases {
             "master.blend".to_owned(),
             master.as_bytes().to_vec(),
         )]);
-        let graph = ba_blend::linked::LinkedGraph::resolve(
+        let graph = ba_data_abi::blend::linked::LinkedGraph::resolve(
             &root,
-            ba_blend::linked::ResolveOptions::with_root("scene.blend"),
+            ba_data_abi::blend::linked::ResolveOptions::with_root("scene.blend"),
             &mut provider,
         )?;
         assert_eq!(graph.files.len(), 2, "{:?}", graph.root().libraries);
@@ -175,9 +175,9 @@ mod cases {
         let actions: Vec<_> = master.actions().collect();
         let mut nla =
             action::anim_data(master.ids("OB").find(|v| v.id_name() == "Rig").unwrap()).unwrap();
-        nla.tracks = vec![ba_blend::rig::NlaTrack {
+        nla.tracks = vec![ba_data_abi::blend::rig::NlaTrack {
             flags: 0,
-            strips: vec![ba_blend::rig::NlaStrip {
+            strips: vec![ba_data_abi::blend::rig::NlaStrip {
                 action: nla.action,
                 slot_handle: nla.slot_handle,
                 start: 5.,
@@ -312,7 +312,7 @@ mod cases {
         let radius = curve.get(tube).unwrap().field("ext2").unwrap().offset();
         let tube_object = curve.objects().find(|o| o.name == "Tube").unwrap().old;
         let path =
-            ba_blend::curves::DeformPath::read(&curve, tube_object).context("deformation path")?;
+            ba_data_abi::blend::curves::DeformPath::read(&curve, tube_object).context("deformation path")?;
         assert!((path.length() - 2.).abs() < 1e-5);
         for i in 0..CASES {
             let t = i as f32 / 768. - 0.125;
@@ -321,8 +321,8 @@ mod cases {
             let r = 0.02 + i as f32 / 4096.;
             file.patch_f32(text, at, &[r])?;
             curve.patch_f32(tube, radius, &[r])?;
-            let glyph = ba_blend::font::tessellate(&file, text).context("glyph")?;
-            let path = ba_blend::curves::tessellate(&curve, tube).context("curve")?;
+            let glyph = ba_data_abi::blend::font::tessellate(&file, text).context("glyph")?;
+            let path = ba_data_abi::blend::curves::tessellate(&curve, tube).context("curve")?;
             for (source, axis, span) in [(glyph, 2, 2. * r), (path, 0, 2. * r)] {
                 let output = geometry::lower_owned(source, vec![[1; 16]])?;
                 let (lo, hi) = output

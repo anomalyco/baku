@@ -6,11 +6,11 @@
 //! expands corner normals only when flat or custom shading needs them.
 
 use anyhow::{Result, anyhow, bail, ensure};
-use ba_blend::{
+use ba_data_abi::blend::{
     mesh::{CustomNormals, Mesh as BlendMesh, MeshDomain},
     writer::Geometry,
 };
-use ba_scene_graph::{Id, Mesh as SceneMesh, MeshView};
+use ba_data_abi::scene_graph::{Id, Mesh as SceneMesh, MeshView};
 use std::collections::{HashMap, hash_map::Entry};
 
 #[path = "corner_tris.rs"]
@@ -500,7 +500,7 @@ fn fan_normals_inner(
 }
 
 /// Split triangle fans only at boundaries, non-manifold edges and creases.
-pub fn smooth_by_angle(mesh: &mut ba_scene_graph::Mesh, degrees: f32) -> Result<()> {
+pub fn smooth_by_angle(mesh: &mut ba_data_abi::scene_graph::Mesh, degrees: f32) -> Result<()> {
     ensure!(
         mesh.indices.len() <= i32::MAX as usize / 3
             && mesh
@@ -1075,8 +1075,8 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
         tri_flags,
         attrs: Vec::new(),
         slots,
-        author_topology: ba_scene_graph::NULL,
-        deform: ba_scene_graph::NULL,
+        author_topology: ba_data_abi::scene_graph::NULL,
+        deform: ba_data_abi::scene_graph::NULL,
     })
 }
 
@@ -1088,7 +1088,7 @@ pub(super) fn color_bytes(v: f32) -> [u8; 4] {
 fn encode_color_stream(
     mesh: &BlendMesh,
     lowered: &SceneMesh,
-    color: &ba_blend::mesh::ColorAttribute,
+    color: &ba_data_abi::blend::mesh::ColorAttribute,
     loops: &mut Option<Vec<usize>>,
 ) -> Result<Option<(u16, Vec<u8>)>> {
     if color.values.is_empty() || !color.values.iter().flatten().all(|v| v.is_finite()) {
@@ -1164,12 +1164,12 @@ fn encode_color_stream(
 
 fn push_color_attribute(
     lowered: &mut SceneMesh,
-    resources: &mut ba_scene_graph::Resources,
+    resources: &mut ba_data_abi::scene_graph::Resources,
     name: &str,
     domain: u16,
     bytes: Vec<u8>,
 ) -> Result<()> {
-    use ba_scene_graph::Attribute;
+    use ba_data_abi::scene_graph::Attribute;
     lowered.attrs.push(Attribute {
         name: resources.string(name)?,
         domain,
@@ -1192,7 +1192,7 @@ fn push_color_attribute(
 pub(super) fn colors(
     mesh: &BlendMesh,
     lowered: &mut SceneMesh,
-    scene: &mut ba_scene_graph::Scene,
+    scene: &mut ba_data_abi::scene_graph::Scene,
 ) -> Result<()> {
     colors_with_default(mesh, None, lowered, &scene.materials, &mut scene.resources)
 }
@@ -1201,10 +1201,10 @@ pub(super) fn colors_with_default(
     mesh: &BlendMesh,
     preferred_default: Option<&str>,
     lowered: &mut SceneMesh,
-    materials: &std::collections::BTreeMap<Id, ba_scene_graph::MaterialGraph>,
-    resources: &mut ba_scene_graph::Resources,
+    materials: &std::collections::BTreeMap<Id, ba_data_abi::scene_graph::MaterialGraph>,
+    resources: &mut ba_data_abi::scene_graph::Resources,
 ) -> Result<()> {
-    use ba_scene_graph::shader::Value;
+    use ba_data_abi::scene_graph::shader::Value;
     let mut requested = std::collections::HashSet::new();
     for id in &lowered.slots {
         let material = materials.get(id).ok_or_else(|| anyhow!("missing material"))?;
@@ -1376,7 +1376,7 @@ pub(super) fn fresh(m: &MeshView<'_>, slot_map: &[i32]) -> Result<Geometry> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_scene_graph::{MeshRecord, NULL};
+    use ba_data_abi::scene_graph::{MeshRecord, NULL};
 
     fn id(value: u8) -> Id {
         [value; 16]

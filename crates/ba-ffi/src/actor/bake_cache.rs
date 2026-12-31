@@ -17,7 +17,7 @@
 //!     4 Bound:   floats = 0; payload = u32 rod_part, u32 strand, f32 link_s[points]
 
 use super::{DomResult, fail};
-use ba_ext::eval_v3::EvalOutput;
+use ba_data_abi::ext::eval_v3::EvalOutput;
 use glam::{Mat3, Quat, Vec3};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};

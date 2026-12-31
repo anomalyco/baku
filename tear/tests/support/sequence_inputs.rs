@@ -126,15 +126,15 @@ impl<'a> Probe<'a> {
         (1..=3)
             .step_by(step as usize)
             .map(|frame| {
-                let pixels = image::open(ba_frames::path(&out, frame))
+                let pixels = image::open(ba_data_abi::frames::path(&out, frame))
                     .unwrap()
                     .into_rgba8();
-                ba_frames::sha256(pixels.as_raw())
+                ba_data_abi::frames::sha256(pixels.as_raw())
             })
             .collect()
     }
 
-    fn delivery(&self) -> (ba_frames::Manifest, ba_frames::Report) {
+    fn delivery(&self) -> (ba_data_abi::frames::Manifest, ba_data_abi::frames::Report) {
         let read = |name| fs::read(self.root.path().join("plates").join(name)).unwrap();
         (
             serde_json::from_slice(&read("frames.json")).unwrap(),
@@ -153,7 +153,7 @@ impl<'a> Probe<'a> {
         let before = self.render(1);
         let (initial, report) = self.delivery();
         assert_eq!(report.rendered, 3);
-        let blob = ba_frames::Store::new(&self.store)
+        let blob = ba_data_abi::frames::Store::new(&self.store)
             .blob(&initial.frames[0])
             .unwrap();
         fs::remove_file(blob).unwrap();

@@ -93,16 +93,16 @@ fn scene_fps(engine: &NativeEngine) -> f32 {
 }
 
 fn action_for_actor<'a>(
-    doc: &'a ba_blend::Blend<'_>,
+    doc: &'a ba_data_abi::blend::Blend<'_>,
     actor: &str,
-) -> Option<(ba_blend::Value<'a>, ba_blend::rig::Action)> {
+) -> Option<(ba_data_abi::blend::Value<'a>, ba_data_abi::blend::rig::Action)> {
     let ob = doc.ids("OB").find(|o| o.id_name() == actor)?;
-    let anim = ba_blend::rig::anim_data(ob)?;
+    let anim = ba_data_abi::blend::rig::anim_data(ob)?;
     if anim.action == 0 {
         return None;
     }
     let raw = doc.get(anim.action)?;
-    let action = ba_blend::rig::action(raw)?;
+    let action = ba_data_abi::blend::rig::action(raw)?;
     Some((raw, action))
 }
 
@@ -111,7 +111,7 @@ fn actor_samples(engine: &NativeEngine, actor: &str, length: i32) -> Vec<(i32, V
     let Some((_raw, action)) = action_for_actor(doc, actor) else {
         return Vec::new();
     };
-    let curves: Vec<&ba_blend::rig::FCurve> = action
+    let curves: Vec<&ba_data_abi::blend::rig::FCurve> = action
         .fcurves
         .iter()
         .chain(action.channelbags().flat_map(|bag| bag.fcurves.iter()))
@@ -138,7 +138,7 @@ fn enrich_tracks(engine: &NativeEngine) -> Vec<TrackClipMeta> {
     let doc = engine.document();
     for ob in doc.ids("OB") {
         let actor = ob.id_name().to_string();
-        let Some(anim) = ba_blend::rig::anim_data(ob) else {
+        let Some(anim) = ba_data_abi::blend::rig::anim_data(ob) else {
             continue;
         };
         if anim.action == 0 {
@@ -147,7 +147,7 @@ fn enrich_tracks(engine: &NativeEngine) -> Vec<TrackClipMeta> {
         let Some(raw) = doc.get(anim.action) else {
             continue;
         };
-        let Some(action) = ba_blend::rig::action(raw) else {
+        let Some(action) = ba_data_abi::blend::rig::action(raw) else {
             continue;
         };
         let mut frames = std::collections::BTreeSet::new();
@@ -497,7 +497,7 @@ fn transform_pos(m: &[[f32; 4]; 4], p: [f32; 3]) -> [f32; 3] {
 }
 
 fn triangulate_blend_mesh(
-    mesh: &ba_blend::mesh::Mesh,
+    mesh: &ba_data_abi::blend::mesh::Mesh,
     world_mat: &[[f32; 4]; 4],
 ) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
     let positions: Vec<[f32; 3]> = mesh

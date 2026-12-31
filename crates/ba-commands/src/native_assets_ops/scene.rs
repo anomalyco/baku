@@ -33,7 +33,7 @@ pub(super) fn resource_name(bytes: Option<&[u8]>) -> Option<String> {
 pub(super) fn object_names(engine: &NativeEngine) -> Vec<String> {
     let snapshot = engine.snapshot();
     ba_core::scene::entities(&snapshot)
-        .filter(|entity| entity.name != ba_scene_graph::NULL)
+        .filter(|entity| entity.name != ba_data_abi::scene_graph::NULL)
         .filter_map(|entity| resource_name(snapshot.bytes(entity.name)))
         .collect()
 }

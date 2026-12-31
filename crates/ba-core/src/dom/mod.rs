@@ -52,8 +52,8 @@ mod types;
 mod users;
 
 use crate::{SceneStore, cycles_live::LiveRenderer};
-use ba_blend::{Blend, Compression, Value};
-use ba_scene_graph::{H, Snapshot};
+use ba_data_abi::blend::{Blend, Compression, Value};
+use ba_data_abi::scene_graph::{H, Snapshot};
 use edit::{Edit, Key};
 pub use error::*;
 pub use reset::ResetSpec;
@@ -78,7 +78,7 @@ fn empty_snapshot() -> Arc<Snapshot> {
     static EMPTY: OnceLock<Arc<Snapshot>> = OnceLock::new();
     Arc::clone(EMPTY.get_or_init(|| {
         Arc::new(
-            ba_scene_graph::Scene::default()
+            ba_data_abi::scene_graph::Scene::default()
                 .build()
                 .expect("empty BSG1 snapshot"),
         )
@@ -453,7 +453,7 @@ struct Document {
     generation: u64,
     doc_generation: u64,
     lifetimes: Arc<HashMap<Key, u64>>,
-    object_ids: Arc<std::sync::OnceLock<HashMap<String, ba_scene_graph::Id>>>,
+    object_ids: Arc<std::sync::OnceLock<HashMap<String, ba_data_abi::scene_graph::Id>>>,
     users_cache: Arc<std::sync::OnceLock<HashMap<u64, i64>>>,
     dirty_images: Arc<HashSet<u64>>,
     ephemeral_packed: Arc<HashSet<u64>>,
@@ -546,8 +546,8 @@ impl Document {
         path: PathBuf,
         previous: Option<&Self>,
         on_disk: bool,
-        namespace: Option<ba_scene_graph::Id>,
-        document_id: Option<ba_scene_graph::Id>,
+        namespace: Option<ba_data_abi::scene_graph::Id>,
+        document_id: Option<ba_data_abi::scene_graph::Id>,
     ) -> Result<Self> {
         Self::parse_with_identity_and_cache(
             bytes,
@@ -564,8 +564,8 @@ impl Document {
         path: PathBuf,
         previous: Option<&Self>,
         _on_disk: bool,
-        namespace: Option<ba_scene_graph::Id>,
-        document_id: Option<ba_scene_graph::Id>,
+        namespace: Option<ba_data_abi::scene_graph::Id>,
+        document_id: Option<ba_data_abi::scene_graph::Id>,
         reuse_cache: Option<Arc<crate::blend_bridge::EvalCache>>,
     ) -> Result<Self> {
         let authored_rev = next_authored_rev();
@@ -677,8 +677,8 @@ impl Document {
         authored: Blend<'static>,
         path: &Path,
         dir: &Path,
-        namespace: Option<ba_scene_graph::Id>,
-        document_id: Option<ba_scene_graph::Id>,
+        namespace: Option<ba_data_abi::scene_graph::Id>,
+        document_id: Option<ba_data_abi::scene_graph::Id>,
         eval_cache: &Arc<crate::blend_bridge::EvalCache>,
         authored_rev: u64,
         decouple_for_cache: bool,
@@ -735,8 +735,8 @@ impl Document {
         original: Option<Arc<[u8]>>,
         path: PathBuf,
         previous: Option<&Self>,
-        namespace: Option<ba_scene_graph::Id>,
-        document_id: Option<ba_scene_graph::Id>,
+        namespace: Option<ba_data_abi::scene_graph::Id>,
+        document_id: Option<ba_data_abi::scene_graph::Id>,
         reuse_cache: Option<Arc<crate::blend_bridge::EvalCache>>,
     ) -> Result<Self> {
         let authored_rev = next_authored_rev();
@@ -762,8 +762,8 @@ impl Document {
         original: Option<Arc<[u8]>>,
         path: PathBuf,
         previous: Option<&Self>,
-        namespace: Option<ba_scene_graph::Id>,
-        document_id: Option<ba_scene_graph::Id>,
+        namespace: Option<ba_data_abi::scene_graph::Id>,
+        document_id: Option<ba_data_abi::scene_graph::Id>,
         eval_cache: Arc<crate::blend_bridge::EvalCache>,
         authored_rev: u64,
         plan_rev: u64,
@@ -876,7 +876,7 @@ impl Document {
         }
         scene(self.blend()).map_or(1, |v| v.int("r.cfra") as i32)
     }
-    pub(super) fn object_entity_id(&self, name: &str) -> Option<ba_scene_graph::Id> {
+    pub(super) fn object_entity_id(&self, name: &str) -> Option<ba_data_abi::scene_graph::Id> {
         let map = self.object_ids.get_or_init(|| {
             let sidecar = self.evaluated();
             let blend = sidecar.blend();
@@ -1646,7 +1646,7 @@ impl NativeEngine {
     }
     /// The evaluated BSG1 entity id of the authored scene object named `name`,
     /// distinct from any synthetic instance copies sharing that name.
-    pub fn object_entity_id(&self, name: &str) -> Option<ba_scene_graph::Id> {
+    pub fn object_entity_id(&self, name: &str) -> Option<ba_data_abi::scene_graph::Id> {
         if self.doc.dirty
             && let Ok(doc) = self.doc.flush_document()
         {
@@ -2386,7 +2386,7 @@ fn reload_linked_libraries(
     doc_path: &Path,
 ) -> Result<(Blend<'static>, Option<Arc<[u8]>>)> {
     if authored.libraries().next().is_some()
-        && let Some(reloaded) = ba_blend::linker::reload_libraries(&authored, doc_path)?
+        && let Some(reloaded) = ba_data_abi::blend::linker::reload_libraries(&authored, doc_path)?
     {
         return Ok((Blend::from_owned_bytes(reloaded, usize::MAX)?, None));
     }

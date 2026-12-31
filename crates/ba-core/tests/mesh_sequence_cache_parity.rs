@@ -8,11 +8,11 @@ use serde_json::json;
 use std::path::Path;
 
 const ABC_FRAC: &[u8] =
-    include_bytes!("../../ba-blend/tests/fixtures/mesh_cache/varying_frac.abc");
+    include_bytes!("../../../blood/ba-blend/testdata/mesh_cache/varying_frac.abc");
 const USDA_FRAC: &[u8] =
-    include_bytes!("../../ba-blend/tests/fixtures/mesh_cache/varying_frac.usda");
+    include_bytes!("../../../blood/ba-blend/testdata/mesh_cache/varying_frac.usda");
 const USDC_FRAC: &[u8] =
-    include_bytes!("../../ba-blend/tests/fixtures/mesh_cache/varying_frac.usdc");
+    include_bytes!("../../../blood/ba-blend/testdata/mesh_cache/varying_frac.usdc");
 
 fn setup_cached_scene(
     dir: &Path,

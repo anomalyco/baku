@@ -268,7 +268,7 @@ pub enum Source {
     },
     /// Proven scene time supplied by a host renderer, or already in the shared store.
     Scene {
-        frozen: ba_frames::Frozen,
+        frozen: ba_data_abi::frames::Frozen,
     },
     Solid {
         rgb: [u8; 3],

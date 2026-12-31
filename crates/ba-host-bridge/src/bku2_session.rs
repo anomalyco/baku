@@ -23,7 +23,7 @@ use ba_anim::fullbody_ik::{
     solve_fullbody_ik,
 };
 use ba_anim::key_author::KeyAuthor;
-use ba_blend::scene::ObjectType;
+use ba_data_abi::blend::scene::ObjectType;
 use ba_commands::handlers;
 use ba_commands::spec_abi::SpecRegistry;
 use ba_commands::{CommandContext, HandlerRegistry, NativeEngine, SessionState};
@@ -787,7 +787,7 @@ fn collect_real_rig_actions(engine: &NativeEngine, scene_efra: i32) -> Vec<RealR
         let Ok(val) = engine.value(act_h) else {
             continue;
         };
-        let Some(act) = ba_blend::rig::action(val) else {
+        let Some(act) = ba_data_abi::blend::rig::action(val) else {
             continue;
         };
         if act.name.is_empty() {
@@ -1946,7 +1946,7 @@ impl ActorBku2Cache {
                 let slot_h = engine
                     .value(act_h)
                     .ok()
-                    .and_then(ba_blend::rig::action)
+                    .and_then(ba_data_abi::blend::rig::action)
                     .map_or(0, |act| {
                         let ob_slot = format!("OB{rig_name}");
                         act.slots
@@ -2011,7 +2011,7 @@ impl ActorBku2Cache {
                 let (len, fps) = engine
                     .value(action_handle)
                     .ok()
-                    .and_then(ba_blend::rig::action)
+                    .and_then(ba_data_abi::blend::rig::action)
                     .map(|act| {
                         let mut hi = act.frame_end;
                         for c in act.all_fcurves() {

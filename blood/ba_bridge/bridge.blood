@@ -33,6 +33,7 @@ pub shareable extern service Bridge {
     // 15..19: Thread-safe engine/runtime helpers
     fn eng_install_hooks(job_cb: u64, render_cb: u64, ctx: u64) = "ba_eng_install_hooks";
     fn eng_install_cp_hook(cp_cb: u64, ctx: u64) = "ba_eng_install_cp_hook";
+    fn eng_install_data_hook(data_cb: u64, ctx: u64) = "ba_eng_install_data_hook";
     fn eng_cancel_render(stop_all: u32) = "ba_eng_cancel_render";
     fn eng_runtime(op: u32, payload: [u8]) -> i32 = "ba_eng_runtime";
     fn eng_render_worker() -> i32 = "ba_eng_render_worker";

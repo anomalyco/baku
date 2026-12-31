@@ -4,12 +4,12 @@
 //! render-view projection keeps it without adding synthetic BSG entities. The
 //! worker parses it after shader creation and owns the Cycles volume actors.
 
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend, Value,
     material::Material,
     scene::{Object, ObjectType},
 };
-use ba_scene_graph::{H, Scene};
+use ba_data_abi::scene_graph::{H, Scene};
 use std::{
     collections::HashSet,
     io::Read,
@@ -324,7 +324,7 @@ pub(super) fn generated(bytes: Vec<u8>, name: &str, key: H) -> anyhow::Result<Ve
         velocity_unit: 0,
         velocity_grid: "velocity".into(),
     };
-    encode(&grid, name, ba_scene_graph::IDENTITY, 63, key)
+    encode(&grid, name, ba_data_abi::scene_graph::IDENTITY, 63, key)
         .ok_or_else(|| anyhow::anyhow!("invalid volume grid"))
 }
 
@@ -389,7 +389,7 @@ mod tests {
         assert_ne!(key, binding(&scene, 24));
         scene
             .materials
-            .insert([1; 16], ba_scene_graph::MaterialGraph::principled([0.1; 3]));
+            .insert([1; 16], ba_data_abi::scene_graph::MaterialGraph::principled([0.1; 3]));
         assert_eq!(key, binding(&scene, 23));
     }
 

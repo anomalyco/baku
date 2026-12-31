@@ -736,7 +736,7 @@ fn bafr_exr(w: u32, h: u32, seed: f32) -> Vec<u8> {
 
 #[test]
 fn binary_lineage_receipts_reject_every_tamper_and_swap() {
-    use ba_frames::{FrameFormat, Frozen, KeyHasher, Store, binary, path_for, verify};
+    use ba_data_abi::frames::{FrameFormat, Frozen, KeyHasher, Store, binary, path_for, verify};
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("store");
     let store = Store::new(&root);

@@ -1,7 +1,7 @@
 //! Conversion between Blender bytes, the typed writer scene and BSG1.
 //!
 //! Imports read a Blender file through `ba-blend` and lower it to
-//! [`ba_blend::writer::Scene`]. Exports lower that same writer scene to a
+//! [`ba_data_abi::blend::writer::Scene`]. Exports lower that same writer scene to a
 //! validated BSG1 descriptor and its 64-byte-aligned slab arena for workers.
 //!
 //! # Limitations
@@ -26,14 +26,14 @@
 //! default Principled material so every triangle has a valid slot.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     material::Material,
     mesh::Mesh as BlendMesh,
     scene::{Camera as BlendCamera, Light as BlendLight, LightType, Object, ObjectType},
     writer::{Geometry, MeshObject, Scene, Shader, Transform},
 };
-use ba_scene_graph::{
+use ba_data_abi::scene_graph::{
     Camera, ColorConfig, Entity, IDENTITY, Light, MaterialGraph, Mesh, NULL, RenderSettings,
     Snapshot, Validated, World,
     shader::{Link as GraphLink, Node as GraphNode, Value},
@@ -51,11 +51,11 @@ pub(crate) struct Textures {
     pub images: Vec<super::texture::Image>,
     pub attributes: HashMap<usize, Vec<Vec<u8>>>,
     pub curves: HashMap<(usize, u32), Vec<u8>>,
-    pub arrays: HashMap<ba_scene_graph::H, Vec<u8>>,
+    pub arrays: HashMap<ba_data_abi::scene_graph::H, Vec<u8>>,
     pub graphs: HashMap<usize, MaterialGraph>,
     pub optics_meta: HashMap<usize, crate::optics::OpticsMatMeta>,
     pub scale: HashMap<usize, [f32; 2]>,
-    pub assets: ba_scene_graph::AssetIndex,
+    pub assets: ba_data_abi::scene_graph::AssetIndex,
     links: Vec<TextureLink>,
     uv_nodes: Vec<UvNode>,
 }
@@ -85,7 +85,7 @@ impl Textures {
 pub(crate) struct TextureLink {
     pub(crate) material: usize,
     pub(crate) inlet: &'static str,
-    pub(crate) hash: ba_scene_graph::H,
+    pub(crate) hash: ba_data_abi::scene_graph::H,
     pub(crate) space: &'static str,
     pub(crate) uv: Option<usize>,
 }
@@ -150,7 +150,7 @@ pub fn import_with_textures(
     let meshes: HashMap<u64, BlendMesh> = blend
         .meshes()
         .map(|mesh| mesh.map(|mesh| (mesh.old, mesh)))
-        .collect::<ba_blend::Result<_>>()
+        .collect::<ba_data_abi::blend::Result<_>>()
         .context("reading meshes")?;
     let cameras: HashMap<u64, BlendCamera> =
         blend.cameras().map(|camera| (camera.old, camera)).collect();
@@ -300,12 +300,12 @@ pub fn import_with_textures(
 
 // For node worlds, the viewport swatch is not the rendered background.
 // The writer has a constant unit-strength background: fold strength into RGB.
-pub(super) fn world_radiance(blend: &Blend<'_>, world: &ba_blend::scene::World) -> Result<[f32; 3]> {
+pub(super) fn world_radiance(blend: &Blend<'_>, world: &ba_data_abi::blend::scene::World) -> Result<[f32; 3]> {
     let Some(tree) = blend.get(world.old).and_then(|w| w.follow("nodetree")) else {
         return Ok(world.color);
     };
     ensure!(tree.ty() == "bNodeTree", "invalid World node tree");
-    let tree = ba_blend::material::NodeTree::from_value(tree);
+    let tree = ba_data_abi::blend::material::NodeTree::from_value(tree);
     let output = tree
         .nodes_of("ShaderNodeOutputWorld")
         .max_by_key(|n| n.flag & 0x40)
@@ -547,7 +547,7 @@ fn stage_uv_attributes(
         .copied()
         .flat_map(u32::to_le_bytes)
         .collect();
-    let position_hash = ba_scene_graph::wire::slab_hash(
+    let position_hash = ba_data_abi::scene_graph::wire::slab_hash(
         13,
         7,
         12,
@@ -555,7 +555,7 @@ fn stage_uv_attributes(
         &positions,
     );
     let index_hash =
-        ba_scene_graph::wire::slab_hash(13, 9, 12, indices.len() as u64, &tri_bytes);
+        ba_data_abi::scene_graph::wire::slab_hash(13, 9, 12, indices.len() as u64, &tri_bytes);
     let assets = &mut textures.assets;
     for label_name in labels {
         let Some(map) = mesh.uv_map(&label_name) else {
@@ -590,7 +590,7 @@ fn stage_uv_attributes(
         data.extend(label.as_bytes());
         data.push(1);
         data.extend(values);
-        let hash = ba_scene_graph::wire::slab_hash(13, 1, 1, data.len() as u64, &data);
+        let hash = ba_data_abi::scene_graph::wire::slab_hash(13, 1, 1, data.len() as u64, &data);
         let id = <[u8; 16]>::try_from(&hash[..16]).unwrap();
         assets.0.entry(id).or_insert(data);
     }
@@ -648,7 +648,7 @@ fn positions_hash(positions: &[[f32; 3]]) -> [u8; 32] {
     #[cfg(target_endian = "little")]
     {
         if !has_negative_zero(bytemuck::cast_slice::<[f32; 3], f32>(positions)) {
-            return ba_scene_graph::wire::slab_hash(
+            return ba_data_abi::scene_graph::wire::slab_hash(
                 13,
                 7,
                 12,
@@ -659,14 +659,14 @@ fn positions_hash(positions: &[[f32; 3]]) -> [u8; 32] {
     }
     let mut bytes = Vec::with_capacity(positions.len() * 12);
     append_f32_array_bytes(&mut bytes, positions);
-    ba_scene_graph::wire::slab_hash(13, 7, 12, positions.len() as u64, &bytes)
+    ba_data_abi::scene_graph::wire::slab_hash(13, 7, 12, positions.len() as u64, &bytes)
 }
 
-pub(super) type MeshHashes = BTreeMap<ba_scene_graph::Id, ([u8; 32], [u8; 32])>;
+pub(super) type MeshHashes = BTreeMap<ba_data_abi::scene_graph::Id, ([u8; 32], [u8; 32])>;
 
 /// Bind a stored attribute to the current evaluated positions and entity ID.
 pub(super) fn mesh_attribute_hashed(
-    assets: &mut ba_scene_graph::AssetIndex,
+    assets: &mut ba_data_abi::scene_graph::AssetIndex,
     mesh: &Mesh,
     index: usize,
     hashes: Option<&([u8; 32], [u8; 32])>,
@@ -677,9 +677,9 @@ pub(super) fn mesh_attribute_hashed(
 }
 
 pub(super) fn mesh_attribute_for_entity(
-    assets: &mut ba_scene_graph::AssetIndex,
+    assets: &mut ba_data_abi::scene_graph::AssetIndex,
     mesh: &Mesh,
-    entity_id: ba_scene_graph::Id,
+    entity_id: ba_data_abi::scene_graph::Id,
     hashes: Option<&([u8; 32], [u8; 32])>,
     extra: usize,
     write: impl FnOnce(&mut Vec<u8>),
@@ -697,8 +697,8 @@ pub(super) fn mesh_attribute_for_entity(
 
 /// Remove stored `labels` of one entity before writing fresh values for them.
 pub(super) fn drop_entity_attributes(
-    assets: &mut ba_scene_graph::AssetIndex,
-    entity_id: ba_scene_graph::Id,
+    assets: &mut ba_data_abi::scene_graph::AssetIndex,
+    entity_id: ba_data_abi::scene_graph::Id,
     labels: &[&str],
 ) {
     const ENTITY: usize = 8 + 32 + 32;
@@ -719,7 +719,7 @@ pub(super) fn drop_entity_attributes(
 pub(super) fn compute_mesh_hashes(mesh: &Mesh) -> ([u8; 32], [u8; 32]) {
     let positions = positions_hash(&mesh.positions);
     #[cfg(target_endian = "little")]
-    let indices = ba_scene_graph::wire::slab_hash(
+    let indices = ba_data_abi::scene_graph::wire::slab_hash(
         13,
         9,
         12,
@@ -734,7 +734,7 @@ pub(super) fn compute_mesh_hashes(mesh: &Mesh) -> ([u8; 32], [u8; 32]) {
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
         }
-        ba_scene_graph::wire::slab_hash(13, 9, 12, mesh.indices.len() as u64, &bytes)
+        ba_data_abi::scene_graph::wire::slab_hash(13, 9, 12, mesh.indices.len() as u64, &bytes)
     };
     (positions, indices)
 }
@@ -1529,7 +1529,7 @@ pub(super) fn material_graph(shader: &Shader) -> Result<MaterialGraph> {
     Ok(graph)
 }
 
-pub(crate) fn atmosphere(graph: &mut ba_scene_graph::Scene, params: [f32; 4]) -> Result<()> {
+pub(crate) fn atmosphere(graph: &mut ba_data_abi::scene_graph::Scene, params: [f32; 4]) -> Result<()> {
     let [elevation, rotation, aerosol, strength] = params;
     let mut sky = background_graph([1.; 3]);
     let background = &mut sky.nodes.get_mut(&1).unwrap().params;
@@ -1606,7 +1606,7 @@ pub(crate) fn affine_from_transform(transform: &Transform, what: &str) -> Result
     ])
 }
 
-fn string_hash(scene: &mut ba_scene_graph::Scene, text: &str, what: &str) -> Result<[u8; 32]> {
+fn string_hash(scene: &mut ba_data_abi::scene_graph::Scene, text: &str, what: &str) -> Result<[u8; 32]> {
     ensure!(!text.is_empty(), "{what} is empty");
     ensure!(!text.contains('\0'), "{what} contains NUL");
     ensure!(text.len() <= 1024, "{what} exceeds 1024 bytes");
@@ -1628,7 +1628,7 @@ pub(crate) fn export_frame(
     width: u32,
     height: u32,
     samples: u32,
-    configure: impl FnOnce(&mut ba_scene_graph::Scene) -> Result<()>,
+    configure: impl FnOnce(&mut ba_data_abi::scene_graph::Scene) -> Result<()>,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let snapshot = export_snapshot(scene, textures, width, height, samples, configure)?;
     encode_snapshot(&snapshot)
@@ -1641,7 +1641,7 @@ pub(crate) fn export_snapshot(
     width: u32,
     height: u32,
     samples: u32,
-    configure: impl FnOnce(&mut ba_scene_graph::Scene) -> Result<()>,
+    configure: impl FnOnce(&mut ba_data_abi::scene_graph::Scene) -> Result<()>,
 ) -> Result<Snapshot> {
     export_snapshot_prepared(scene, textures, width, height, samples, |graph, _| {
         configure(graph)
@@ -1654,7 +1654,7 @@ pub(crate) fn export_snapshot_prepared(
     width: u32,
     height: u32,
     samples: u32,
-    configure: impl FnOnce(&mut ba_scene_graph::Scene, &MeshHashes) -> Result<()>,
+    configure: impl FnOnce(&mut ba_data_abi::scene_graph::Scene, &MeshHashes) -> Result<()>,
 ) -> Result<Snapshot> {
     let mut graph = build_graph(scene, width, height, samples)?;
     let mesh_hashes: MeshHashes = graph
@@ -1826,7 +1826,7 @@ fn build_graph(
     width: u32,
     height: u32,
     samples: u32,
-) -> Result<ba_scene_graph::Scene> {
+) -> Result<ba_data_abi::scene_graph::Scene> {
     ensure!(
         width > 0 && height > 0,
         "render dimensions must be positive"
@@ -1853,7 +1853,7 @@ fn build_graph(
     ensure_finite3(scene.light_color, "light color")?;
     ensure_finite3(scene.world_color, "world color")?;
 
-    let mut graph = ba_scene_graph::Scene {
+    let mut graph = ba_data_abi::scene_graph::Scene {
         provenance: "ba-ffi writer scene".into(),
         ..Default::default()
     };
@@ -2119,7 +2119,7 @@ pub(super) fn arena_payloads<'a>(descriptor: &[u8], arena: &'a [u8]) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_blend::Compression;
+    use ba_data_abi::blend::Compression;
 
     /// Write the same geometry for the independent CLI oracle and the
     /// standalone renderer. Emission is a BSG1 graph parameter; the oracle
@@ -2827,7 +2827,7 @@ mod tests {
 
         let mut addition = Vec::new();
         let mut push_block = |code: [u8; 4], sdna: usize, old: u64, count: usize, payload: &[u8]| -> Result<()> {
-            let block = ba_blend::Block {
+            let block = ba_data_abi::blend::Block {
                 code,
                 old,
                 sdna,
@@ -3139,8 +3139,8 @@ mod tests {
         let data = blend.data_mut(camera_old).expect("camera bytes");
         let value: i16 = 1;
         let bytes_value = match endian {
-            ba_blend::Endian::Little => value.to_le_bytes(),
-            ba_blend::Endian::Big => value.to_be_bytes(),
+            ba_data_abi::blend::Endian::Little => value.to_le_bytes(),
+            ba_data_abi::blend::Endian::Big => value.to_be_bytes(),
         };
         data[offset..offset + 2].copy_from_slice(&bytes_value);
         assert!(import(blend.as_bytes()).is_err());
@@ -3201,7 +3201,7 @@ mod tests {
                 index_bytes.extend_from_slice(&value.to_le_bytes());
             }
         }
-        let scalar_positions: [u8; 32] = ba_scene_graph::wire::slab_hasher(
+        let scalar_positions: [u8; 32] = ba_data_abi::scene_graph::wire::slab_hasher(
             13,
             7,
             12,
@@ -3211,7 +3211,7 @@ mod tests {
         .update(&position_bytes)
         .finalize()
         .into();
-        let scalar_indices: [u8; 32] = ba_scene_graph::wire::slab_hasher(
+        let scalar_indices: [u8; 32] = ba_data_abi::scene_graph::wire::slab_hasher(
             13,
             9,
             12,
@@ -3224,7 +3224,7 @@ mod tests {
         let hashes = compute_mesh_hashes(&mesh);
         assert_eq!(hashes, (scalar_positions, scalar_indices));
 
-        let mut graph = ba_scene_graph::Scene::default();
+        let mut graph = ba_data_abi::scene_graph::Scene::default();
         let mesh_id = id(4, 0);
         let entity_id = id(3, 0);
         let mut entity = Entity::new(entity_id);
@@ -3233,7 +3233,7 @@ mod tests {
         graph.meshes.insert(mesh_id, mesh.clone());
         graph.materials.insert(
             material_ids[0],
-            ba_scene_graph::MaterialGraph::principled([0.5, 0.5, 0.5]),
+            ba_data_abi::scene_graph::MaterialGraph::principled([0.5, 0.5, 0.5]),
         );
         let values: Vec<[f32; 4]> = mesh
             .positions

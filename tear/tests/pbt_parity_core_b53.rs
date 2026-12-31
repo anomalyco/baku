@@ -376,7 +376,7 @@ fn p_core_4_slotted_actions_and_keyframe_interpolation_roundtrip() {
             let (act, slot) = engine.bound_action(owner).unwrap().expect("bound action");
             prop_assert_ne!(slot, 0, "Blender 5.3 action must bind a non-zero slot handle");
             let av = engine.value(act).unwrap();
-            let parsed = ba_blend::rig::action(av).unwrap();
+            let parsed = ba_data_abi::blend::rig::action(av).unwrap();
             let mut edits = engine.field_edits();
             for c in parsed.slot_fcurves(slot) {
                 let cv = av.get(c.old).unwrap();

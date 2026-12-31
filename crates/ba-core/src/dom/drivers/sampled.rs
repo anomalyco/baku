@@ -54,7 +54,7 @@ impl NativeEngine {
             let actions: Vec<_> = file
                 .ids("AC")
                 .filter(|action| wanted(action.old()))
-                .filter_map(ba_blend::rig::action)
+                .filter_map(ba_data_abi::blend::rig::action)
                 .collect();
             let stacks = ba_anim::fmodifier::stacks(file, &actions);
             if let Ok(sampled) =

@@ -46,7 +46,7 @@ fn lossless_staged_rgb_and_rgba() {
             let d = tempfile::tempdir().unwrap();
             let path = d.path().join("frame.png");
             std::fs::write(&path, &png).unwrap();
-            ba_frames::compress_staged(&path, [w, h], ba_core::engine_abi::platform::replace_file).unwrap();
+            ba_data_abi::frames::compress_staged(&path, [w, h], ba_core::engine_abi::platform::replace_file).unwrap();
             let got = image::open(path).unwrap().into_rgba8();
             for (a, b) in got.as_raw().chunks_exact(4).zip(bytes.chunks_exact(4)) {
                 assert_eq!(&a[..3], &b[..3]);
@@ -71,13 +71,13 @@ fn cancelled_run_cannot_publish_or_reorder() {
             let frames: Vec<_> = (1..=count).collect();
             let render = |run: &[i32], stage: &std::path::Path| -> anyhow::Result<()> {
                 for &f in run {
-                    let path = ba_frames::path(stage, f);
+                    let path = ba_data_abi::frames::path(stage, f);
                     let rgba = [f as u8, 100, 42, 255].repeat(16 * 8);
                     std::fs::write(
                         &path,
                         encode_png_rgba8(16, 8, &rgba, PngChannels::Rgba).unwrap(),
                     )?;
-                    ba_frames::compress_staged(
+                    ba_data_abi::frames::compress_staged(
                         &path,
                         [16, 8],
                         ba_core::engine_abi::platform::replace_file,
@@ -85,10 +85,10 @@ fn cancelled_run_cannot_publish_or_reorder() {
                 }
                 Ok(())
             };
-            let original = ba_frames::path(d.path(), 1);
+            let original = ba_data_abi::frames::path(d.path(), 1);
             std::fs::write(&original, b"previous").unwrap();
             let mut seen = 0;
-            let result = ba_frames::render_once_with_progress(
+            let result = ba_data_abi::frames::render_once_with_progress(
                 d.path(),
                 Some([16, 8]),
                 &frames,
@@ -105,10 +105,10 @@ fn cancelled_run_cannot_publish_or_reorder() {
             assert!(result.is_err());
             assert_eq!(std::fs::read(original).unwrap(), b"previous");
             for &f in &frames[1..] {
-                assert!(!ba_frames::path(d.path(), f).exists());
+                assert!(!ba_data_abi::frames::path(d.path(), f).exists());
             }
             for size in [chunk, 1] {
-                ba_frames::render_once_with_progress(
+                ba_data_abi::frames::render_once_with_progress(
                     d.path(),
                     Some([16, 8]),
                     &frames,
@@ -119,7 +119,7 @@ fn cancelled_run_cannot_publish_or_reorder() {
                 )
                 .unwrap();
                 for &f in &frames {
-                    let img = image::open(ba_frames::path(d.path(), f))
+                    let img = image::open(ba_data_abi::frames::path(d.path(), f))
                         .unwrap()
                         .into_rgba8();
                     assert!(img.pixels().all(|p| p[0] == f as u8));

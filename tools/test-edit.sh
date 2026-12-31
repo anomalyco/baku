@@ -8,7 +8,7 @@ if [ -z "${BAKU_EDIT_LIB_DIR:-}" ]; then
   export BAKU_EDIT_LIB_DIR="$target/edit-codecs"
   tools/build-edit-codecs.sh "$BAKU_EDIT_LIB_DIR"
 fi
-cargo test --locked -p ba-frames -p ba-edit
+cargo test --locked -p ba-edit
 cargo test --locked --release -p ba-edit --test codec --test masters -- --ignored
 cargo build --locked --release -p ba-edit-fast
 "$target/release/ba-edit-fast"

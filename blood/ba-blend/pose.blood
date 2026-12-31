@@ -1,0 +1,617 @@
+namespace ba_blend
+
+// Typed pose channel and constraint snapshots from an Object's pose.
+//
+// The reader returns owned, validated snapshots from Blender 5.3 DNA. Every
+// pointer and linked list is walked with cycle, type, bounds and list-tail
+// checks; strings must be NUL-terminated UTF-8 and floats must be finite.
+//
+// Supported constraint data layouts: Copy Location, Copy Rotation, Copy
+// Scale, Copy Transforms, Damped Track, Track To, Limit Location, Limit
+// Rotation, Limit Scale, Child Of and IK. Other constraint kinds retain their
+// common bConstraint fields (name, kind, flags, influence, spaces and
+// head/tail) with type-specific fields left at their neutral defaults.
+
+/// Blender constraint type code for Child Of.
+pub const CHILD_OF: i32 = 1i32
+/// Blender constraint type code for Track To.
+pub const TRACK_TO: i32 = 2i32
+/// Blender constraint type code for IK.
+pub const IK: i32 = 3i32
+/// Blender constraint type code for Limit Rotation.
+pub const LIMIT_ROTATION: i32 = 5i32
+/// Blender constraint type code for Limit Location.
+pub const LIMIT_LOCATION: i32 = 6i32
+/// Blender constraint type code for Limit Scale.
+pub const LIMIT_SCALE: i32 = 7i32
+/// Blender constraint type code for Copy Rotation.
+pub const COPY_ROTATION: i32 = 8i32
+/// Blender constraint type code for Copy Location.
+pub const COPY_LOCATION: i32 = 9i32
+/// Blender constraint type code for Copy Scale.
+pub const COPY_SCALE: i32 = 10i32
+/// Blender constraint type code for Damped Track.
+pub const DAMPED_TRACK: i32 = 21i32
+/// Blender constraint type code for Copy Transforms.
+pub const COPY_TRANSFORMS: i32 = 23i32
+
+/// One armature object pose: its channels in bPose.chanbase order.
+pub struct Pose {
+    pub channels: Vec<PoseChannel> = Vec.new<PoseChannel>()
+}
+
+/// One pose channel (bPoseChannel) with its local transform and constraints.
+pub struct PoseChannel {
+    pub name: str = ""
+    /// Local bone location (bPoseChannel.loc).
+    pub location: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    /// Local XYZ Euler angles (bPoseChannel.eul), radians.
+    pub rotation_euler: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    /// Local rotation quaternion (bPoseChannel.quat) in (w, x, y, z) order.
+    pub rotation_quaternion: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    /// Axis-angle rotation axis (bPoseChannel.rotAxis).
+    pub axis: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    /// Axis-angle rotation angle (bPoseChannel.rotAngle), radians.
+    pub angle: f32 = 0.0f32
+    /// Raw eRotationModes value (-1 is axis-angle, 0 quaternion, 1..=6 Euler).
+    pub rotation_mode: i32 = 0i32
+    /// Local scale (bPoseChannel.size in the 5.3 SDNA, renamed from scale).
+    pub scale: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    /// Constraints in bPoseChannel.constraints list order.
+    pub constraints: Vec<Constraint> = Vec.new<Constraint>()
+}
+
+/// One constraint (bConstraint) with the fields of its supported data block.
+pub struct Constraint {
+    pub name: str = ""
+    /// Raw eBConstraint_Types value (see the module's constraint constants).
+    pub kind: i32 = 0i32
+    /// Raw bConstraint.flag bits.
+    pub flags: i32 = 0i32
+    /// Constraint influence (bConstraint.enforce), in 0.0..=1.0.
+    pub influence: f32 = 1.0f32
+    /// Raw bConstraint.ownspace (eBConstraint_SpaceTypes).
+    pub owner_space: i32 = 0i32
+    /// Raw bConstraint.tarspace (eBConstraint_SpaceTypes).
+    pub target_space: i32 = 0i32
+    /// Serialized target Object address (data->tar), or 0.
+    pub target: u64 = 0u64
+    /// Target bone or vertex-group name (data->subtarget), or empty.
+    pub subtarget: str = ""
+    /// Position along the target bone (bConstraint.headtail).
+    pub head_tail: f32 = 0.0f32
+    /// Raw flags from the type-specific data block.
+    pub data_flags: i32 = 0i32
+    /// Child Of inverse matrix (bChildOfConstraint.invmat), in Blender
+    /// column-major DNA layout: inverse[col][row]. Identity when unused.
+    pub inverse: [[f32; 4]; 4] = [[1.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]]
+    /// Limit minimum values [xmin, ymin, zmin] for limit constraints.
+    pub min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    /// Limit maximum values [xmax, ymax, zmax] for limit constraints.
+    pub max: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    /// Tracking axis (eTrackToAxis_Modes) for Track To and Damped Track.
+    pub track_axis: i32 = 0i32
+    /// Up axis (eUpAxis_Modes) for Track To.
+    pub up_axis: i32 = 0i32
+    /// Serialized pole target Object address (bKinematicConstraint.poletar).
+    pub pole_target: u64 = 0u64
+    /// IK pole bone name (bKinematicConstraint.polesubtarget).
+    pub pole_subtarget: str = ""
+    /// IK pole rotation offset (bKinematicConstraint.poleangle), radians.
+    pub pole_angle: f32 = 0.0f32
+    /// IK chain length (bKinematicConstraint.rootbone; 0 means whole chain).
+    pub chain_length: u64 = 0u64
+    /// IK solver iteration limit (bKinematicConstraint.iterations).
+    pub iterations: u64 = 0u64
+    /// Copy Rotation / Copy Transforms mix mode (data->mix_mode).
+    pub mix_mode: i32 = 0i32
+    /// Copy Rotation / Limit Rotation Euler override (data->euler_order).
+    pub euler_order: i32 = 0i32
+    /// Exponent applied before Copy Scale offset mixing.
+    pub power: f32 = 1.0f32
+}
+
+/// Find a pose channel by bone name.
+pub fn Pose.channel(p: Pose, name: str) -> Option<view PoseChannel> from { p } {
+    let i = 0u64
+    while i < p.channels.len() {
+        if p.channels.get_view(i) is .Some(ch) {
+            if ch.name == name {
+                return .Some(ch)
+            }
+        }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// Read an Object's pose. Returns None when the object has no pose
+/// (Object.pose == nullptr). A non-Object value or malformed pose is an error.
+pub fn pose_read(object: Value) -> Result<Option<Pose>, BlendError> {
+    if object.ty != "Object" {
+        return .Err(err_invalid("not an object"))
+    }
+    let pose_old = pos_ptr_field(object, "pose", "missing object pose field")?
+    if pose_old == 0u64 {
+        let none: Option<Pose> = .None
+        return .Ok(none)
+    }
+    let pose_opt = object.get(pose_old)
+    if pose_opt is .None {
+        return .Err(err_invalid("missing pose block"))
+    }
+    let .Some(value) = pose_opt else {
+        return .Err(err_invalid("missing pose block"))
+    }
+    if value.ty != "bPose" {
+        return .Err(err_invalid("not a pose block"))
+    }
+    let items = pos_list_items(value, "chanbase", "bPoseChannel", "missing pose channel list")?
+    let channels: Vec<PoseChannel> = Vec.with_capacity<PoseChannel>(items.len())
+    let names: Set<str> = Set.new<str>()
+    for item in items {
+        channels.push(pos_parse_channel(item, mut names)?)
+    }
+    let out = Pose {}
+    out.channels = channels
+    return .Ok(.Some(out))
+}
+
+/// Read constraints from an Object or pose channel (constraints ListBase).
+///
+/// Supported constraint kinds decode their type-specific data. Unsupported
+/// kinds are returned with only their common bConstraint fields populated.
+pub fn pose_constraints(owner: Value) -> Result<Vec<Constraint>, BlendError> {
+    if owner.ty == "Object" || owner.ty == "bPoseChannel" {
+        return pos_parse_constraints(owner)
+    }
+    return .Err(err_invalid("not a constraint owner"))
+}
+
+priv fn pos_parse_channel(value: Value, mut names: Set<str>) -> Result<PoseChannel, BlendError> {
+    if value.ty != "bPoseChannel" {
+        return .Err(err_invalid("not a pose channel"))
+    }
+    let name = pos_string_field(value, "name", "", "missing pose channel name")?
+    if name.is_empty() {
+        return .Err(err_invalid("empty pose channel name"))
+    }
+    if !names.insert(name.clone()) {
+        return .Err(err_invalid("duplicate pose channel name"))
+    }
+    let location = pos_float3(value, "loc", "", "missing pose location")?
+    let rotation_euler = pos_float3(value, "eul", "", "missing pose euler rotation")?
+    let rotation_quaternion = pos_float4(value, "quat", "", "missing pose quaternion rotation")?
+    let axis = pos_float3(value, "rotAxis", "", "missing pose rotation axis")?
+    let angle = pos_float1(value, "rotAngle", "", "missing pose rotation angle")?
+    let rotation_mode = pos_i32_field(value, "rotmode", "", "missing pose rotation mode")?
+    if rotation_mode < -1i32 || rotation_mode > 6i32 {
+        return .Err(err_invalid("invalid pose rotation mode"))
+    }
+    let scale = pos_float3(value, "scale", "size", "missing pose scale")?
+    let constraints = pos_parse_constraints(value)?
+    let out = PoseChannel {}
+    out.name = name
+    out.location = location
+    out.rotation_euler = rotation_euler
+    out.rotation_quaternion = rotation_quaternion
+    out.axis = axis
+    out.angle = angle
+    out.rotation_mode = rotation_mode
+    out.scale = scale
+    out.constraints = constraints
+    return .Ok(out)
+}
+
+priv fn pos_parse_constraints(owner: Value) -> Result<Vec<Constraint>, BlendError> {
+    let items = pos_list_items(owner, "constraints", "bConstraint", "missing constraints list")?
+    let out: Vec<Constraint> = Vec.with_capacity<Constraint>(items.len())
+    for item in items {
+        out.push(pos_parse_constraint(item)?)
+    }
+    return .Ok(out)
+}
+
+priv fn pos_parse_constraint(value: Value) -> Result<Constraint, BlendError> {
+    if value.ty != "bConstraint" {
+        return .Err(err_invalid("not a constraint"))
+    }
+    let name = pos_string_field(value, "name", "", "missing constraint name")?
+    let kind = pos_i32_field(value, "type", "", "missing constraint type")?
+    let flags = pos_i32_field(value, "flag", "", "missing constraint flags")?
+    let owner_space = pos_i32_field(value, "ownspace", "", "missing constraint owner space")?
+    let target_space = pos_i32_field(value, "tarspace", "", "missing constraint target space")?
+    pos_validate_space(owner_space)?
+    pos_validate_space(target_space)?
+    let influence = pos_float1(value, "enforce", "", "missing constraint influence")?
+    if influence < 0.0f32 || influence > 1.0f32 {
+        return .Err(err_invalid("invalid constraint influence"))
+    }
+    let head_tail = pos_float1(value, "headtail", "", "missing constraint head_tail")?
+    let data_old = pos_ptr_field(value, "data", "missing constraint data pointer")?
+    let out = Constraint {}
+    out.name = name
+    out.kind = kind
+    out.flags = flags
+    out.influence = influence
+    out.owner_space = owner_space
+    out.target_space = target_space
+    out.head_tail = head_tail
+
+    let expected = pos_data_type(kind)
+    if expected is .Some(expected_ty) {
+        if data_old == 0u64 {
+            return .Err(err_invalid("missing constraint data"))
+        }
+        let data_opt = value.get(data_old)
+        if data_opt is .None {
+            return .Err(err_invalid("missing constraint data"))
+        }
+        let .Some(data) = data_opt else {
+            return .Err(err_invalid("missing constraint data"))
+        }
+        if data.ty != expected_ty {
+            return .Err(err_invalid("wrong constraint data type"))
+        }
+        if !(kind == LIMIT_ROTATION || kind == LIMIT_LOCATION || kind == LIMIT_SCALE) {
+            out.target = pos_ptr_field(data, "tar", "missing constraint target")?
+            out.subtarget = pos_string_field(data, "subtarget", "", "missing constraint subtarget")?
+        }
+        if kind == COPY_LOCATION {
+            out.data_flags = pos_i32_field(data, "flag", "", "missing copy location flags")?
+        } else if kind == COPY_ROTATION {
+            out.data_flags = pos_i32_field(data, "flag", "", "missing copy rotation flags")?
+            out.mix_mode = pos_i32_field(data, "mix_mode", "", "missing copy rotation mix mode")?
+            if out.mix_mode < 0i32 || out.mix_mode > 4i32 {
+                return .Err(err_invalid("invalid copy rotation mix mode"))
+            }
+            out.euler_order = pos_i32_field(data, "euler_order", "", "missing copy rotation euler order")?
+            pos_validate_euler_order(out.euler_order)?
+        } else if kind == COPY_SCALE {
+            out.data_flags = pos_i32_field(data, "flag", "", "missing copy scale flags")?
+            if data.field("power").is_some() {
+                out.power = pos_float1(data, "power", "", "invalid copy scale power")?
+            }
+        } else if kind == COPY_TRANSFORMS {
+            out.data_flags = pos_i32_field(data, "flag", "", "missing copy transforms flags")?
+            out.mix_mode = pos_i32_field(data, "mix_mode", "", "missing copy transforms mix mode")?
+            if out.mix_mode < 0i32 || out.mix_mode > 6i32 {
+                return .Err(err_invalid("invalid copy transforms mix mode"))
+            }
+        } else if kind == DAMPED_TRACK {
+            out.data_flags = 0i32
+            out.track_axis = pos_i32_field(data, "trackflag", "reserved1", "missing damped track axis")?
+            pos_validate_track_axis(out.track_axis)?
+        } else if kind == TRACK_TO {
+            out.data_flags = pos_i32_field(data, "flags", "flag", "missing track to flags")?
+            out.track_axis = pos_i32_field(data, "reserved1", "trackflag", "missing track to tracking axis")?
+            out.up_axis = pos_i32_field(data, "reserved2", "upflag", "missing track to up axis")?
+            pos_validate_track_axis(out.track_axis)?
+            if out.up_axis < 0i32 || out.up_axis > 2i32 {
+                return .Err(err_invalid("invalid track to up axis"))
+            }
+        } else if kind == LIMIT_LOCATION || kind == LIMIT_ROTATION || kind == LIMIT_SCALE {
+            out.data_flags = pos_i32_field(data, "flag", "", "missing limit flags")?
+            let xmin = pos_float1(data, "xmin", "", "missing limit xmin")?
+            let ymin = pos_float1(data, "ymin", "", "missing limit ymin")?
+            let zmin = pos_float1(data, "zmin", "", "missing limit zmin")?
+            out.min = [xmin, ymin, zmin]
+            let xmax = pos_float1(data, "xmax", "", "missing limit xmax")?
+            let ymax = pos_float1(data, "ymax", "", "missing limit ymax")?
+            let zmax = pos_float1(data, "zmax", "", "missing limit zmax")?
+            out.max = [xmax, ymax, zmax]
+            if kind == LIMIT_ROTATION {
+                out.euler_order = pos_i32_field(data, "euler_order", "", "missing limit rotation euler order")?
+                pos_validate_euler_order(out.euler_order)?
+            }
+        } else if kind == CHILD_OF {
+            out.data_flags = pos_i32_field(data, "flag", "", "missing child of flags")?
+            let flat = pos_float16(data, "invmat", "", "missing child of inverse")?
+            out.inverse = pos_matrix4_from_flat(flat)
+        } else if kind == IK {
+            out.data_flags = pos_i32_field(data, "flag", "", "missing ik flags")?
+            out.pole_target = pos_ptr_field(data, "poletar", "missing ik pole target")?
+            out.pole_subtarget = pos_string_field(data, "polesubtarget", "", "missing ik pole subtarget")?
+            out.pole_angle = pos_float1(data, "poleangle", "", "missing ik pole angle")?
+            out.chain_length = pos_usize_field(data, "rootbone", "", "invalid ik chain length")?
+            out.iterations = pos_usize_field(data, "iterations", "", "invalid ik iterations")?
+        } else {
+            return .Err(err_invalid("unexpected constraint kind"))
+        }
+        return .Ok(out)
+    }
+    if data_old != 0u64 && value.get(data_old) is .None {
+        return .Err(err_invalid("missing constraint data"))
+    }
+    return .Ok(out)
+}
+
+priv fn pos_data_type(kind: i32) -> Option<str> {
+    if kind == CHILD_OF {
+        return .Some("bChildOfConstraint")
+    }
+    if kind == TRACK_TO {
+        return .Some("bTrackToConstraint")
+    }
+    if kind == IK {
+        return .Some("bKinematicConstraint")
+    }
+    if kind == LIMIT_ROTATION {
+        return .Some("bRotLimitConstraint")
+    }
+    if kind == LIMIT_LOCATION {
+        return .Some("bLocLimitConstraint")
+    }
+    if kind == LIMIT_SCALE {
+        return .Some("bSizeLimitConstraint")
+    }
+    if kind == COPY_ROTATION {
+        return .Some("bRotateLikeConstraint")
+    }
+    if kind == COPY_LOCATION {
+        return .Some("bLocateLikeConstraint")
+    }
+    if kind == COPY_SCALE {
+        return .Some("bSizeLikeConstraint")
+    }
+    if kind == DAMPED_TRACK {
+        return .Some("bDampTrackConstraint")
+    }
+    if kind == COPY_TRANSFORMS {
+        return .Some("bTransLikeConstraint")
+    }
+    return .None
+}
+
+priv fn pos_validate_space(space: i32) -> Result<(), BlendError> {
+    if space == 0i32 || space == 1i32 || space == 2i32 || space == 3i32 || space == 5i32 || space == 6i32 {
+        return .Ok(())
+    }
+    return .Err(err_invalid("invalid constraint space"))
+}
+
+priv fn pos_validate_euler_order(order: i32) -> Result<(), BlendError> {
+    if order >= 0i32 && order <= 6i32 {
+        return .Ok(())
+    }
+    return .Err(err_invalid("invalid constraint euler order"))
+}
+
+priv fn pos_validate_track_axis(axis: i32) -> Result<(), BlendError> {
+    if axis >= 0i32 && axis <= 5i32 {
+        return .Ok(())
+    }
+    return .Err(err_invalid("invalid tracking axis"))
+}
+
+priv fn pos_matrix4_from_flat(flat: [f32; 16]) -> [[f32; 4]; 4] {
+    let out: [[f32; 4]; 4] = [
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    ]
+    let col = 0u64
+    while col < 4u64 {
+        let row = 0u64
+        while row < 4u64 {
+            out[col][row] = flat[col * 4u64 + row]
+            row = row + 1u64
+        }
+        col = col + 1u64
+    }
+    return out
+}
+
+priv fn pos_find_field2(value: Value, n0: str, n1: str, error: str) -> Result<Value, BlendError> from { value } {
+    let first = value.field(n0)
+    if first is .Some(field) {
+        return .Ok(field)
+    }
+    if !n1.is_empty() {
+        let second = value.field(n1)
+        if second is .Some(alt) {
+            return .Ok(alt)
+        }
+    }
+    return .Err(err_invalid(error))
+}
+
+priv fn pos_is_int_field(field: Value) -> bool {
+    let ty = field.ty
+    if ty == "char" || ty == "uchar" || ty == "short" || ty == "ushort" || ty == "int" || ty == "uint" || ty == "long" || ty == "ulong" || ty == "bool" || ty == "int8_t" || ty == "uint8_t" || ty == "int16_t" || ty == "uint16_t" || ty == "int32_t" || ty == "uint32_t" || ty == "int64_t" || ty == "uint64_t" || ty == "size_t" || ty == "ssize_t" {
+        return true
+    }
+    return false
+}
+
+priv fn pos_int_field(value: Value, n0: str, n1: str, error: str) -> Result<i64, BlendError> {
+    let field = pos_find_field2(value, n0, n1, error)?
+    if !pos_is_int_field(field) {
+        return .Err(err_invalid(error))
+    }
+    let n = field.data.len()
+    if !(n == 1u64 || n == 2u64 || n == 4u64 || n == 8u64) {
+        return .Err(err_invalid(error))
+    }
+    return .Ok(field.int(""))
+}
+
+priv fn pos_i32_field(value: Value, n0: str, n1: str, error: str) -> Result<i32, BlendError> {
+    let v = pos_int_field(value, n0, n1, error)?
+    if v < -2147483648i64 || v > 2147483647i64 {
+        return .Err(err_invalid(error))
+    }
+    return .Ok(v.to_i32())
+}
+
+priv fn pos_usize_field(value: Value, n0: str, n1: str, error: str) -> Result<u64, BlendError> {
+    let v = pos_int_field(value, n0, n1, error)?
+    if v < 0i64 {
+        return .Err(err_invalid(error))
+    }
+    return .Ok(v.to_u64())
+}
+
+priv fn pos_validate_float(field: Value, count: u64, error: str) -> Result<(), BlendError> {
+    if field.ty != "float" || field.data.len() != count * 4u64 {
+        return .Err(err_invalid(error))
+    }
+    let i = 0u64
+    while i < count {
+        let v = bl_load_f32_le(field.data, i * 4u64)
+        if !std.f32.is_finite(v) {
+            return .Err(err_invalid("non-finite pose float"))
+        }
+        i = i + 1u64
+    }
+    return .Ok(())
+}
+
+priv fn pos_float1(value: Value, n0: str, n1: str, error: str) -> Result<f32, BlendError> {
+    let field = pos_find_field2(value, n0, n1, error)?
+    pos_validate_float(field, 1u64, error)?
+    return .Ok(bl_load_f32_le(field.data, 0u64))
+}
+
+priv fn pos_float3(value: Value, n0: str, n1: str, error: str) -> Result<[f32; 3], BlendError> {
+    let field = pos_find_field2(value, n0, n1, error)?
+    pos_validate_float(field, 3u64, error)?
+    let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let i = 0u64
+    while i < 3u64 {
+        out[i] = bl_load_f32_le(field.data, i * 4u64)
+        i = i + 1u64
+    }
+    return .Ok(out)
+}
+
+priv fn pos_float4(value: Value, n0: str, n1: str, error: str) -> Result<[f32; 4], BlendError> {
+    let field = pos_find_field2(value, n0, n1, error)?
+    pos_validate_float(field, 4u64, error)?
+    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let i = 0u64
+    while i < 4u64 {
+        out[i] = bl_load_f32_le(field.data, i * 4u64)
+        i = i + 1u64
+    }
+    return .Ok(out)
+}
+
+priv fn pos_float16(value: Value, n0: str, n1: str, error: str) -> Result<[f32; 16], BlendError> {
+    let field = pos_find_field2(value, n0, n1, error)?
+    pos_validate_float(field, 16u64, error)?
+    let out: [f32; 16] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32
+    ]
+    let i = 0u64
+    while i < 16u64 {
+        out[i] = bl_load_f32_le(field.data, i * 4u64)
+        i = i + 1u64
+    }
+    return .Ok(out)
+}
+
+priv fn pos_string_field(value: Value, n0: str, n1: str, error: str) -> Result<str, BlendError> {
+    let field = pos_find_field2(value, n0, n1, error)?
+    if field.ty != "char" {
+        return .Err(err_invalid(error))
+    }
+    let bytes = field.data
+    if bytes.len() == 0u64 {
+        return .Err(err_invalid(error))
+    }
+    let end = bytes.len()
+    let found = false
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 0u8 {
+            end = i
+            found = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !found {
+        return .Err(err_invalid("unterminated pose string"))
+    }
+    let parsed = try {
+        std.text.from_utf8_slice(bytes[0u64..end])?
+    } catch {
+        std.Malformed { .. } => {
+            return .Err(err_invalid("invalid pose string"))
+        }
+    }
+    return .Ok(parsed)
+}
+
+priv fn pos_ptr_field(value: Value, name: str, error: str) -> Result<u64, BlendError> {
+    let field_opt = value.field(name)
+    if field_opt is .None {
+        return .Err(err_invalid(error))
+    }
+    let .Some(field) = field_opt else {
+        return .Err(err_invalid(error))
+    }
+    if field.ty == "float" || field.ty == "double" || pos_is_int_field(field) {
+        return .Err(err_invalid(error))
+    }
+    if field.data.len() != value.file.header.pointer_size {
+        return .Err(err_invalid(error))
+    }
+    return .Ok(field.ptr(""))
+}
+
+priv fn pos_list_items(owner: Value, list_name: str, item_type: str, error: str) -> Result<Vec<Value>, BlendError> from { owner } {
+    let list_opt = owner.field(list_name)
+    if list_opt is .None {
+        return .Err(err_invalid(error))
+    }
+    let .Some(list) = list_opt else {
+        return .Err(err_invalid(error))
+    }
+    if list.ty != "ListBase" {
+        return .Err(err_invalid(error))
+    }
+    let first = pos_ptr_field(list, "first", error)?
+    let last = pos_ptr_field(list, "last", error)?
+    if first == 0u64 {
+        if last != 0u64 {
+            return .Err(err_invalid("invalid pose list tail"))
+        }
+        let empty: Vec<Value> = Vec.new<Value>()
+        return .Ok(empty)
+    }
+    if last == 0u64 {
+        return .Err(err_invalid("invalid pose list tail"))
+    }
+    let seen: Set<u64> = Set.new<u64>()
+    let current = first
+    let items: Vec<Value> = Vec.new<Value>()
+    let tail = 0u64
+    while current != 0u64 {
+        if !seen.insert(current) {
+            return .Err(err_invalid("cyclic pose list"))
+        }
+        let item_opt = owner.get(current)
+        if item_opt is .None {
+            return .Err(err_invalid("missing pose list item"))
+        }
+        let .Some(item) = item_opt else {
+            return .Err(err_invalid("missing pose list item"))
+        }
+        if item.ty != item_type {
+            return .Err(err_invalid("wrong pose list item type"))
+        }
+        tail = current
+        items.push(item)
+        current = pos_ptr_field(item, "next", "missing pose list link")?
+    }
+    if tail != last {
+        return .Err(err_invalid("invalid pose list tail"))
+    }
+    return .Ok(items)
+}

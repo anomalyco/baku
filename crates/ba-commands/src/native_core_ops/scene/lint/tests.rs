@@ -1068,7 +1068,7 @@ fn patched(
     value: &[u8],
 ) -> ba_core::dom::NativeEngine {
     let mut raw = engine.document().as_bytes().to_vec();
-    let base = ba_blend::Blend::parse(&raw).unwrap();
+    let base = ba_data_abi::blend::Blend::parse(&raw).unwrap();
     let (offset, size) = field(base.dna(), ty, path);
     let start = base.block(old).unwrap().start + offset;
     raw[start..start + size].fill(0);
@@ -1231,7 +1231,7 @@ fn a_bone_that_takes_scale_its_own_way_is_posed_by_the_scene() {
     assert_eq!(bones_of(&result, "rig_twist"), ["Child"], "{result:#}");
 }
 /// Where field `path` of struct `ty` lies in a record, and how wide it is.
-fn field(dna: &ba_blend::Dna, ty: &str, path: &str) -> (usize, usize) {
+fn field(dna: &ba_data_abi::blend::Dna, ty: &str, path: &str) -> (usize, usize) {
     let mut index = dna.find(ty).unwrap();
     let (mut offset, mut size) = (0, 0);
     for part in path.split('.') {
@@ -1279,7 +1279,7 @@ fn with_pose(
     channels: &[Stored<'_>],
 ) -> ba_core::dom::NativeEngine {
     let mut raw = engine.document().as_bytes().to_vec();
-    let base = ba_blend::Blend::parse(&raw).unwrap();
+    let base = ba_data_abi::blend::Blend::parse(&raw).unwrap();
     let (dna, header) = (base.dna(), base.header());
     let pointer = header.pointer_size;
     let object = base.objects().find(|o| o.name == rig).unwrap();
@@ -1302,7 +1302,7 @@ fn with_pose(
             let n = value.len().min(width);
             payload[at..at + n].copy_from_slice(&value[..n]);
         });
-        let block = ba_blend::Block {
+        let block = ba_data_abi::blend::Block {
             code: *b"DATA",
             old,
             sdna,

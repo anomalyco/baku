@@ -190,7 +190,7 @@ pub fn session_info_binary(
             CommandError::new(ErrorCode::NotFound, format!("Camera '{cam}' not found"))
         })?;
         let val = engine.value(handle).map_err(shim)?;
-        let kind = ba_blend::scene::ObjectType::from_raw(val.int("type") as i16).as_str();
+        let kind = ba_data_abi::blend::scene::ObjectType::from_raw(val.int("type") as i16).as_str();
         if kind != "CAMERA" {
             return Err(validation(format!(
                 "Object '{cam}' is a {kind}, not a camera"

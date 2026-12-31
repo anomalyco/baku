@@ -21,7 +21,7 @@
 //! reported as errors by [`apply`].
 
 use anyhow::{Context, bail, ensure};
-use ba_blend::pose::{Constraint, Pose};
+use ba_data_abi::blend::pose::{Constraint, Pose};
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
 #[path = "rig_constraints.rs"]
@@ -137,13 +137,13 @@ const EULER_ORDER_ZXY: i32 = 5;
 const EULER_ORDER_ZYX: i32 = 6;
 
 /// Read an owner's constraint stack (a pose channel or an object).
-pub fn constraints(owner: ba_blend::Value<'_>) -> anyhow::Result<Vec<Constraint>> {
-    ba_blend::pose::constraints(owner).map_err(Into::into)
+pub fn constraints(owner: ba_data_abi::blend::Value<'_>) -> anyhow::Result<Vec<Constraint>> {
+    ba_data_abi::blend::pose::constraints(owner).map_err(Into::into)
 }
 
 /// Read an object's pose channels and constraints, if it has a pose block.
-pub fn pose(object: ba_blend::Value<'_>) -> anyhow::Result<Option<Pose>> {
-    ba_blend::pose::pose(object).map_err(Into::into)
+pub fn pose(object: ba_data_abi::blend::Value<'_>) -> anyhow::Result<Option<Pose>> {
+    ba_data_abi::blend::pose::pose(object).map_err(Into::into)
 }
 
 /// Evaluate a single constraint.

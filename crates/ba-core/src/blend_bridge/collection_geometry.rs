@@ -6,13 +6,13 @@ use crate::blend_bridge::{
     animation, eval, geometry, key, matrix, shapes, surface, visibility, world_transform,
 };
 use anyhow::Result;
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend, Value,
     material::{Material, NodeTree},
     mesh::Mesh,
     scene::{Instance, InstanceLimits, InstanceMode, LinkedFiles, MaterialSlot, Object},
 };
-use ba_scene_graph::{Attribute, Entity, Id, MaterialGraph, Scene, shader};
+use ba_data_abi::scene_graph::{Attribute, Entity, Id, MaterialGraph, Scene, shader};
 use glam::Mat4;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -136,7 +136,7 @@ pub(super) fn bind(file: &Blend<'_>, objects: &mut [Object]) {
         if o.is_collection_instance()
             && let Some(slots) = groups.get(&o.instance_collection)
         {
-            o.ty = ba_blend::scene::ObjectType::Mesh;
+            o.ty = ba_data_abi::blend::scene::ObjectType::Mesh;
             o.data = o.instance_collection;
             o.material_slots = slots.clone();
         }
@@ -727,7 +727,7 @@ pub(in crate::blend_bridge) fn render_instances_ordered(
             continue;
         }
         let mut geometry = [0u8; 16];
-        let mut override_slots: ba_scene_graph::H = ba_scene_graph::NULL;
+        let mut override_slots: ba_data_abi::scene_graph::H = ba_data_abi::scene_graph::NULL;
         let mut light_data = None;
         if member.object_type == 10 {
             let Some(raw) = member_doc.get(member.old) else {
@@ -774,7 +774,7 @@ pub(in crate::blend_bridge) fn render_instances_ordered(
             }
         }
         let name = if member.name.is_empty() {
-            ba_scene_graph::NULL
+            ba_data_abi::scene_graph::NULL
         } else {
             scene.resources.string(&member.name)?
         };

@@ -4,7 +4,7 @@
 use crate::dom::frame_data::{self, BoneMatrices, BoneSampleMap};
 use anyhow::{Context, Result, ensure};
 use ba_anim::rig::Rig;
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     library::resolve_file_libraries,
     mesh::Mesh,
@@ -436,7 +436,7 @@ pub(super) fn generated_skin_cost(file: &Blend<'_>, object: &Object) -> Result<u
 pub(super) fn skin_generated(
     file: &Blend<'_>,
     object: &Object,
-    modifier: &ba_blend::scene::ModifierSummary,
+    modifier: &ba_data_abi::blend::scene::ModifierSummary,
     mesh: &Mesh,
     prev_positions: Option<&[[f32; 3]]>,
     nodes: &super::eval::nodes_mesh::NodesContext,

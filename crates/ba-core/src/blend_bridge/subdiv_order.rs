@@ -2,7 +2,7 @@
 //! (`subdiv_foreach.cc`) for all-quad cages. The limit positions already
 //! arrive in Blender's vertex order: coarse vertices, each coarse edge's
 //! interior from its first vertex, then each face's inner grid.
-use ba_blend::mesh::Mesh;
+use ba_data_abi::blend::mesh::Mesh;
 use std::collections::HashMap;
 
 struct Layout {
@@ -165,17 +165,17 @@ pub(super) fn restore(coarse: &Mesh, levels: u32, mesh: &mut Mesh) -> Option<()>
         || mesh.face_count() != faces
         || mesh.face_offsets.windows(2).any(|w| w[1] - w[0] != 4)
         || mesh.uv_maps.iter().any(|l| {
-            l.domain != ba_blend::mesh::MeshDomain::Corner
+            l.domain != ba_data_abi::blend::mesh::MeshDomain::Corner
                 || l.values.len() != mesh.corner_verts.len()
         })
         || mesh.float2_attributes.iter().any(|l| match l.domain {
-            ba_blend::mesh::MeshDomain::Corner => l.values.len() != mesh.corner_verts.len(),
-            ba_blend::mesh::MeshDomain::Point => l.values.len() != mesh.positions.len(),
+            ba_data_abi::blend::mesh::MeshDomain::Corner => l.values.len() != mesh.corner_verts.len(),
+            ba_data_abi::blend::mesh::MeshDomain::Point => l.values.len() != mesh.positions.len(),
             _ => true,
         })
         || mesh.colors.iter().any(|c| match c.domain {
-            ba_blend::mesh::MeshDomain::Corner => c.values.len() != mesh.corner_verts.len(),
-            ba_blend::mesh::MeshDomain::Point => c.values.len() != mesh.positions.len(),
+            ba_data_abi::blend::mesh::MeshDomain::Corner => c.values.len() != mesh.corner_verts.len(),
+            ba_data_abi::blend::mesh::MeshDomain::Point => c.values.len() != mesh.positions.len(),
             _ => true,
         })
         || !(mesh.uvs.is_empty() || mesh.uvs.len() == mesh.corner_verts.len())
@@ -245,7 +245,7 @@ pub(super) fn restore(coarse: &Mesh, levels: u32, mesh: &mut Mesh) -> Option<()>
         }
     }
     for attr in &mut mesh.float2_attributes {
-        if attr.domain == ba_blend::mesh::MeshDomain::Corner {
+        if attr.domain == ba_data_abi::blend::mesh::MeshDomain::Corner {
             if let Some(m) = mesh.uv_maps.iter().find(|l| l.name == attr.name) {
                 attr.values = m.values.clone();
             } else {
@@ -254,7 +254,7 @@ pub(super) fn restore(coarse: &Mesh, levels: u32, mesh: &mut Mesh) -> Option<()>
         }
     }
     for color in &mut mesh.colors {
-        if color.domain == ba_blend::mesh::MeshDomain::Corner {
+        if color.domain == ba_data_abi::blend::mesh::MeshDomain::Corner {
             color.values = order.iter().map(|&c| color.values[c]).collect();
         }
     }

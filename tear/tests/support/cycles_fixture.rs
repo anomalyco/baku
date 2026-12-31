@@ -88,7 +88,7 @@ struct Store {
 
 impl Store {
     fn new() -> Self {
-        // Current ba_scene_graph::wire::SCHEMA. Keep Tear independent
+        // Current ba_data_abi::scene_graph::wire::SCHEMA. Keep Tear independent
         // of a workspace dependency on the native graph crate.
         let schema = blake3::Hash::from_hex(
             "6e9887d3e7bf01514940c55d1ed7b753f9bb5712c0ae7d9b94b9d3810f93141d",

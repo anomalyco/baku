@@ -8,7 +8,7 @@ use crate::{
     BaStatus, Document, Failure, Result, SCENES, boundary, film, invalid, io, path_text, pointer,
     slice, text, with,
 };
-use ba_blend::mesh::{Mesh as BlendMesh, MeshDomain};
+use ba_data_abi::blend::mesh::{Mesh as BlendMesh, MeshDomain};
 use ba_core::dom::mesh::MeshGeometry;
 use ba_core::dom::{
     Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, NativeEngine,
@@ -782,7 +782,7 @@ fn mirror_document_color_attribute(
     Ok(())
 }
 
-fn document_mesh(doc: &Document, id: u32) -> Result<&ba_blend::writer::MeshObject> {
+fn document_mesh(doc: &Document, id: u32) -> Result<&ba_data_abi::blend::writer::MeshObject> {
     doc.scene
         .meshes
         .get(id as usize)
@@ -1970,9 +1970,9 @@ fn save_document_blend(doc: &mut Document, path: &str, compress: bool) -> Result
         ));
     }
     let compression = if compress {
-        ba_blend::Compression::Zstd
+        ba_data_abi::blend::Compression::Zstd
     } else {
-        ba_blend::Compression::Raw
+        ba_data_abi::blend::Compression::Raw
     };
     let mut bytes = snapshot.encode(compression).map_err(engine_err)?;
     if doc
@@ -2261,7 +2261,7 @@ fn scene_resource_name(bytes: Option<&[u8]>) -> Option<String> {
 
 fn authored_corner_map(
     authored: &BlendMesh,
-    mesh: &ba_scene_graph::Mesh,
+    mesh: &ba_data_abi::scene_graph::Mesh,
 ) -> Option<Vec<(usize, usize, usize)>> {
     let offsets = &authored.face_offsets;
     if offsets.len() < 2 {
@@ -2301,7 +2301,7 @@ fn authored_corner_map(
 
 fn nearest_corner_map(
     authored: &BlendMesh,
-    mesh: &ba_scene_graph::Mesh,
+    mesh: &ba_data_abi::scene_graph::Mesh,
 ) -> Option<Vec<(usize, usize, usize)>> {
     if authored.positions.is_empty() || authored.face_offsets.len() < 2 || mesh.indices.is_empty() {
         return None;
@@ -2380,8 +2380,8 @@ fn expand_pairs<T: Copy + Default>(
 
 fn bsg_from_authored(
     authored: &BlendMesh,
-    existing_slots: &[ba_scene_graph::Id],
-) -> Result<ba_scene_graph::Mesh> {
+    existing_slots: &[ba_data_abi::scene_graph::Id],
+) -> Result<ba_data_abi::scene_graph::Mesh> {
     let positions: Vec<[f32; 3]> = authored.positions.clone();
     let mut indices = Vec::new();
     let mut tri_material = Vec::new();
@@ -2436,7 +2436,7 @@ fn bsg_from_authored(
         }
     }
     let tri_flags = vec![0u8; indices.len()];
-    Ok(ba_scene_graph::Mesh {
+    Ok(ba_data_abi::scene_graph::Mesh {
         positions,
         indices,
         normals,
@@ -2446,16 +2446,16 @@ fn bsg_from_authored(
         tri_flags,
         attrs: Vec::new(),
         slots: existing_slots.to_vec(),
-        author_topology: ba_scene_graph::NULL,
-        deform: ba_scene_graph::NULL,
+        author_topology: ba_data_abi::scene_graph::NULL,
+        deform: ba_data_abi::scene_graph::NULL,
     })
 }
 
 fn replace_with_authored_meshes(
     engine: &NativeEngine,
-    scene: &mut ba_scene_graph::Scene,
+    scene: &mut ba_data_abi::scene_graph::Scene,
 ) -> Result<()> {
-    let mut entities: Vec<(ba_scene_graph::Id, String, ba_scene_graph::Id)> = Vec::new();
+    let mut entities: Vec<(ba_data_abi::scene_graph::Id, String, ba_data_abi::scene_graph::Id)> = Vec::new();
     for (id, entity) in &scene.entities {
         if entity.geometry == [0; 16] {
             continue;
@@ -2487,7 +2487,7 @@ fn replace_with_authored_meshes(
 
 fn build_mesh_notes(
     engine: &NativeEngine,
-    scene: &ba_scene_graph::Scene,
+    scene: &ba_data_abi::scene_graph::Scene,
     options: &ExportOptionsSpec,
 ) -> Result<EntityNotes> {
     let mut notes = EntityNotes::new();
@@ -2898,7 +2898,7 @@ pub unsafe extern "C" fn ba_object_poly_count(
     })
 }
 
-fn count_geometry(geometry: &ba_blend::writer::Geometry) -> Result<(u64, u64, u64)> {
+fn count_geometry(geometry: &ba_data_abi::blend::writer::Geometry) -> Result<(u64, u64, u64)> {
     let verts =
         u64::try_from(geometry.positions.len()).map_err(|_| invalid("vertex count exceeds u64"))?;
     let faces = u64::try_from(geometry.face_offsets.len().saturating_sub(1))

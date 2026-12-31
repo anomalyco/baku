@@ -5,8 +5,8 @@ mod pbt_no_arbitrary_caps;
 #[path = "texture_exr.rs"]
 mod texture_exr;
 use anyhow::{Context, Result, ensure};
-use ba_blend::Blend;
-use ba_scene_graph::{AssetIndex, H};
+use ba_data_abi::blend::Blend;
+use ba_data_abi::scene_graph::{AssetIndex, H};
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use std::{
     borrow::Cow,
@@ -301,7 +301,7 @@ fn generated_color_grid(width: usize, height: usize) -> Vec<u8> {
     pixels
 }
 
-fn generated(blend: &Blend<'_>, image: &ba_blend::library::Image) -> Result<Vec<u8>> {
+fn generated(blend: &Blend<'_>, image: &ba_data_abi::blend::library::Image) -> Result<Vec<u8>> {
     let raw = blend.get(image.old).context("missing generated image")?;
     let width = raw.field("gen_x").map_or(0, |v| v.int(""));
     let height = raw.field("gen_y").map_or(0, |v| v.int(""));
@@ -346,7 +346,7 @@ pub fn missing(assets: &mut AssetIndex) -> Result<H> {
 fn tiled<'a>(
     blend: &'a Blend<'_>,
     base: &Path,
-    image: &ba_blend::library::Image,
+    image: &ba_data_abi::blend::library::Image,
 ) -> Result<Vec<Cow<'a, [u8]>>> {
     let raw = blend.get(image.old).context("missing tiled image")?;
     let tiles: Vec<_> = raw.list("tiles").map(|v| v.int("tile_number")).collect();

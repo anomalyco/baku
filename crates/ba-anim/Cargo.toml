@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
-ba-blend = { path = "../ba-blend" }
+ba-data-abi = { path = "../ba-data-abi" }
 blake3.workspace = true
 flate2.workspace = true
 glam = "0.30"

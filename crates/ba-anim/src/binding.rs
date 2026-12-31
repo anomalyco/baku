@@ -8,9 +8,9 @@
 use crate::action::Values;
 use crate::armature::Transform;
 use anyhow::{Result, bail, ensure};
-use ba_blend::material::{Material, NodeTree, Socket, SocketValue};
-use ba_blend::scene::{Camera, Light};
-use ba_blend::shape::ShapeKeys;
+use ba_data_abi::blend::material::{Material, NodeTree, Socket, SocketValue};
+use ba_data_abi::blend::scene::{Camera, Light};
+use ba_data_abi::blend::shape::ShapeKeys;
 use glam::{Quat, Vec3};
 use std::collections::HashMap;
 
@@ -803,7 +803,7 @@ fn set_socket_value(socket: &mut Socket, index: i32, value: f32) -> Result<bool>
     }
 }
 
-fn sync_typed_node(node: &mut ba_blend::material::Node, socket_index: usize) {
+fn sync_typed_node(node: &mut ba_data_abi::blend::material::Node, socket_index: usize) {
     let Some(updated) = node.inputs.get(socket_index).cloned() else {
         return;
     };
@@ -998,8 +998,8 @@ pub fn material_values<T: MaterialTarget + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_blend::material::Node;
-    use ba_blend::shape::KeyBlock;
+    use ba_data_abi::blend::material::Node;
+    use ba_data_abi::blend::shape::KeyBlock;
     use std::collections::BTreeMap;
 
     fn values(entries: &[(&str, i32, f32)]) -> Values {

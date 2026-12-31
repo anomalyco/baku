@@ -6,7 +6,7 @@
 //! applying a partial or different deformation.
 
 use super::super::rigs::Pose;
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend, Value,
     mesh::Mesh,
     scene::{ModifierSummary, Object},
@@ -1076,7 +1076,7 @@ fn curve_position_weights(t: f32, ty: i64) -> Option<[f32; 4]> {
     })
 }
 
-fn affine_matrix(matrix: &ba_blend::scene::Mat4) -> Option<Mat4> {
+fn affine_matrix(matrix: &ba_data_abi::blend::scene::Mat4) -> Option<Mat4> {
     let matrix = Mat4::from_cols_array_2d(matrix);
     if !matrix.is_finite() || !matrix.row(3).abs_diff_eq(Vec4::W, 1e-4) {
         return None;

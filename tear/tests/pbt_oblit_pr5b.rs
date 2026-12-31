@@ -669,7 +669,7 @@ mod native {
                 (again["created"].clone(), again["catalogs"].clone()),
                 (json!([]), made["catalogs"].clone())
             );
-            let catalog = ba_blend::linker::catalogs(&library).unwrap().pop().unwrap();
+            let catalog = ba_data_abi::blend::linker::catalogs(&library).unwrap().pop().unwrap();
             assert_eq!(
                 (catalog.id.as_str(), catalog.path.as_str()),
                 (id.as_str(), path.as_str())
@@ -693,8 +693,8 @@ mod native {
             let mut d = NativeEngine::new().unwrap();
             let only = json!({"path": text(&library), "datablocks": {"objects": [root]}, "assets_only": true});
             run(&mut d, "asset.load", only);
-            let document = ba_blend::Blend::parse(d.exact_save()).unwrap();
-            let kept = ba_blend::linker::inspect(&document, true);
+            let document = ba_data_abi::blend::Blend::parse(d.exact_save()).unwrap();
+            let kept = ba_data_abi::blend::linker::inspect(&document, true);
             assert_eq!(kept.len(), 1);
             assert_eq!(
                 (kept[0].name.as_str(), kept[0].catalog_id.as_str()),

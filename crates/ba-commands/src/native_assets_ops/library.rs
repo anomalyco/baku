@@ -1,6 +1,6 @@
 //! "asset.library", "asset.load" and "asset.catalog".
 //!
-//! Listing and loading run on the document's Rust linker (`ba_blend::linker`
+//! Listing and loading run on the document's Rust linker (`ba_data_abi::blend::linker`
 //! through `NativeEngine::library_json`): the library's index is read without
 //! opening it, and a load copies or links the named data-blocks with their
 //! dependency closure. Catalogs live in blender_assets.cats.txt beside the
@@ -10,7 +10,7 @@ use super::{
     files::{FileHost, Output},
     flag, import, invalid, names,
 };
-use ba_blend::{Blend, Block, Endian, linker};
+use ba_data_abi::blend::{Blend, Block, Endian, linker};
 use ba_core::dom::NativeEngine;
 use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Map, Value, json};
@@ -75,7 +75,7 @@ pub fn linked_libraries(engine: &NativeEngine) -> Vec<String> {
         .document()
         .libraries()
         .map(|library| {
-            let resolved = ba_blend::linked::resolve_library_path(Some(&document), &library.path);
+            let resolved = ba_data_abi::blend::linked::resolve_library_path(Some(&document), &library.path);
             match std::path::absolute(&resolved) {
                 Ok(path) if !resolved.is_empty() => path.to_string_lossy().into_owned(),
                 _ => resolved,
@@ -202,7 +202,7 @@ fn authorize(
         .libraries()
         .filter(|library| used.contains(&library.old))
     {
-        let linked = ba_blend::linked::resolve_library_path(Some(path), &library.path);
+        let linked = ba_data_abi::blend::linked::resolve_library_path(Some(path), &library.path);
         if linked.is_empty() {
             continue;
         }

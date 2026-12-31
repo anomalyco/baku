@@ -1,7 +1,7 @@
 //! Scope render visibility to the local render using an owned `NativeEngine`
 //! checkpoint so callers restore exact visibility on exit (including errors).
 use super::{invalid, wildcard_match};
-use ba_blend::scene::ObjectType;
+use ba_data_abi::blend::scene::ObjectType;
 use ba_core::dom::{Checkpoint, Kind, NativeEngine};
 use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::Value;

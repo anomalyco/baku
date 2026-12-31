@@ -8,7 +8,7 @@ use super::edit::{Edit, Key};
 use super::eval::lower;
 use super::{Handle, NativeEngine, Result, ShimError};
 use crate::blend_bridge::BlendSidecar;
-use ba_scene_graph::{Id, Snapshot};
+use ba_data_abi::scene_graph::{Id, Snapshot};
 
 /// `ModifierData.mode`: shown in renders, which is the stack the evaluator runs.
 const MODE_RENDER: i64 = 2;

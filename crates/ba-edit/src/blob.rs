@@ -116,7 +116,7 @@ impl Project {
             }
             return Err(err.error.into());
         }
-        ba_frames::sync_dir(&store)?;
+        ba_data_abi::frames::sync_dir(&store)?;
         Ok(blob)
     }
 

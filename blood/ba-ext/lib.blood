@@ -1,0 +1,502 @@
+namespace ba_ext
+
+// Shared constants, error model, metadata records, and packed little-endian
+// reader/writer helpers for the pure-Blood native extension host (ABI v3).
+// Mirrors crates/ba-ext/src/native_v2.rs and eval_v3.rs.
+
+/// Pure-Blood shared-library entry point ABI (ba_ext_init_blood), the only supported ABI.
+pub const BA_EXT_BLOOD_ABI_VERSION: u32 = 3u32
+
+pub const MAGIC_PANEL_V2: u32 = 0x324e5042u32
+pub const MAGIC_OVERLAY_V1: u32 = 0x31564f42u32
+pub const MAGIC_EVAL_V2: u32 = 0x32564542u32
+pub const MAGIC_OVERLAY_EVT_V1: u32 = 0x31455642u32
+pub const MAGIC_EXT_LIST_V2: u32 = 0x32564c42u32
+
+pub const BLOOD_REG_MAGIC: u32 = 0x424c4f44u32
+
+pub const BA_EXT_OK: i32 = 0i32
+pub const BA_EXT_ERR_INVALID_ARG: i32 = 1i32
+pub const BA_EXT_ERR_INVALID_HANDLE: i32 = 2i32
+pub const BA_EXT_ERR_BUFFER_TOO_SMALL: i32 = 3i32
+pub const BA_EXT_ERR_IO: i32 = 4i32
+pub const BA_EXT_ERR_ENGINE: i32 = 5i32
+pub const BA_EXT_ERR_PANIC: i32 = 6i32
+pub const BA_EXT_ERR_VALIDATION: i32 = 7i32
+pub const BA_EXT_ERR_NOT_FOUND: i32 = 8i32
+
+pub const BA_EXT_OP_MUTATES_SCENE: u32 = 1u32 << 0u32
+pub const BA_EXT_OP_DETERMINISTIC: u32 = 1u32 << 1u32
+pub const BA_EXT_OP_UNDOABLE: u32 = 1u32 << 2u32
+
+pub const BA_EXT_EVAL_OUTPUTS_MESH: u32 = 1u32 << 0u32
+pub const BA_EXT_EVAL_OUTPUTS_BONES: u32 = 1u32 << 1u32
+pub const BA_EXT_EVAL_OUTPUTS_EXPORT: u32 = 1u32 << 2u32
+
+/// Run an actor's setup callback again whenever its state changes.
+pub const BA_EXT_ACTOR_SETUP_ON_STATE: u32 = 1u32 << 0u32
+/// Actor transform is authored relative to its placed world position.
+pub const BA_EXT_ACTOR_PLACED: u32 = 1u32 << 1u32
+/// Actor carries skeletal rig bindings.
+pub const BA_EXT_ACTOR_RIG: u32 = 1u32 << 2u32
+/// Actor perceives hidden scene entities.
+pub const BA_EXT_ACTOR_HEARS_HIDDEN: u32 = 1u32 << 3u32
+
+pub const ENV_BA_EXTENSIONS_DIR: str = "BA_EXTENSIONS_DIR"
+
+/// Error model for extension loading, manifests, registration and binary codecs.
+/// Variants and Display strings mirror the Rust NativeExtError exactly.
+pub enum NativeExtError {
+    Io { path: str, message: str }
+    ManifestParse { path: str, message: str }
+    InvalidManifest { path: str, message: str }
+    PathConfinement { detail: str }
+    LoadLibrary { path: str, message: str }
+    MissingSymbol { path: str, symbol: str }
+    AbiMismatch { path: str, expected: u32, actual: u32 }
+    StructSizeTooSmall { path: str, min: u64, actual: u32 }
+    InvalidDescriptor { ext_id: str, detail: str }
+    Duplicate { kind: str, name: str }
+    NotFound { kind: str, name: str }
+    CallFailed { target: str, status: i32, detail: str }
+    Trapped { target: str, code: i32, detail: str }
+    Panicked { target: str }
+    InvalidBinary { format: str, detail: str }
+}
+
+/// Exact thiserror Display rendering for every NativeExtError variant.
+pub fn NativeExtError.format(e: NativeExtError) -> str {
+    match e {
+        .Io { path, message } => "I/O error at $path: $message"
+        .ManifestParse { path, message } => "TOML manifest parse error in $path: $message"
+        .InvalidManifest { path, message } => "invalid manifest $path: $message"
+        .PathConfinement { detail } => "path confinement violation: $detail"
+        .LoadLibrary { path, message } => "failed to load shared library $path: $message"
+        .MissingSymbol { path, symbol } => "missing required symbol '$symbol' in $path"
+        .AbiMismatch { path, expected, actual } => "ABI mismatch in $path: expected abi_version=$expected, got $actual"
+        .StructSizeTooSmall { path, min, actual } => "descriptor struct_size too small in $path: minimum $min, got $actual"
+        .InvalidDescriptor { ext_id, detail } => "extension '$ext_id' returned null descriptor or invalid UTF-8 metadata: $detail"
+        .Duplicate { kind, name } => "duplicate registration for $kind '$name'"
+        .NotFound { kind, name } => "$kind '$name' not found"
+        .CallFailed { target, status, detail } => "extension call '$target' failed with status $status: $detail"
+        .Trapped { target, code, detail } => "extension call '$target' trapped (code $code): $detail"
+        .Panicked { target } => "extension call '$target' panicked across FFI boundary"
+        .InvalidBinary { format, detail } => "invalid binary payload ($format): $detail"
+    }
+}
+
+/// Stable discriminant tag for the error variant (0..=14 in declaration order).
+pub fn NativeExtError.tag(e: NativeExtError) -> u8 {
+    match e {
+        .Io { .. } => 0u8
+        .ManifestParse { .. } => 1u8
+        .InvalidManifest { .. } => 2u8
+        .PathConfinement { .. } => 3u8
+        .LoadLibrary { .. } => 4u8
+        .MissingSymbol { .. } => 5u8
+        .AbiMismatch { .. } => 6u8
+        .StructSizeTooSmall { .. } => 7u8
+        .InvalidDescriptor { .. } => 8u8
+        .Duplicate { .. } => 9u8
+        .NotFound { .. } => 10u8
+        .CallFailed { .. } => 11u8
+        .Trapped { .. } => 12u8
+        .Panicked { .. } => 13u8
+        .InvalidBinary { .. } => 14u8
+    }
+}
+
+pub fn exl_invalid_binary(format: str, detail: str) -> NativeExtError {
+    NativeExtError.InvalidBinary { format: format.clone(), detail: detail.clone() }
+}
+
+@derive(Copy, std.Eq)
+pub enum ChannelKind {
+    Float
+    Vec3
+    Quat
+    Int
+    Clip
+}
+
+pub fn ChannelKind.from_code(code: u32) -> Option<ChannelKind> {
+    if code == 0u32 {
+        return .Some(.Float)
+    }
+    if code == 1u32 {
+        return .Some(.Vec3)
+    }
+    if code == 2u32 {
+        return .Some(.Quat)
+    }
+    if code == 3u32 {
+        return .Some(.Int)
+    }
+    if code == 4u32 {
+        return .Some(.Clip)
+    }
+    .None
+}
+
+pub fn ChannelKind.code(k: ChannelKind) -> u32 {
+    match k {
+        .Float => 0u32
+        .Vec3 => 1u32
+        .Quat => 2u32
+        .Int => 3u32
+        .Clip => 4u32
+    }
+}
+
+pub fn ChannelKind.to_code(k: ChannelKind) -> u32 {
+    ChannelKind.code(k)
+}
+
+pub struct BloodPackageSpec {
+    pub package_name: str
+    pub package_dir: str
+}
+
+pub struct ExtCapabilities {
+    pub ops: Vec<str>
+    pub state_slots: Vec<str>
+    pub evaluators: Vec<str>
+    pub panels: Vec<str>
+    pub overlays: Vec<str>
+}
+
+pub fn ExtCapabilities.empty() -> ExtCapabilities {
+    ExtCapabilities {
+        ops: Vec.new<str>(),
+        state_slots: Vec.new<str>(),
+        evaluators: Vec.new<str>(),
+        panels: Vec.new<str>(),
+        overlays: Vec.new<str>(),
+    }
+}
+
+pub fn ExtCapabilities.new() -> ExtCapabilities {
+    ExtCapabilities.empty()
+}
+
+pub struct NativeExtManifest {
+    pub id: str
+    pub version: str
+    pub name: str
+    pub summary: str
+    pub abi_version: u32
+    pub library_name: str
+    pub entry: Option<str>
+    pub repository: Option<str>
+    pub homepage: Option<str>
+    pub source: Option<str>
+    pub commit: Option<str>
+    pub releases: Map<str, str>
+    pub manifest_path: str
+    pub root_dir: str
+    pub library_path: Option<str>
+    pub blood_package: Option<BloodPackageSpec>
+    pub capabilities: ExtCapabilities
+}
+
+pub struct ExtensionSubGuide {
+    pub topic: str
+    pub path: str
+}
+
+pub struct ExtensionGuide {
+    pub id: str
+    pub dir_name: str
+    pub summary: str
+    pub root_dir: str
+    pub path: str
+    pub subguides: Vec<ExtensionSubGuide>
+}
+
+pub struct NativeOpInfo {
+    pub name: str
+    pub doc: str
+    pub req_schema_tag: u32
+    pub resp_schema_tag: u32
+    pub flags: u32
+}
+
+pub struct NativeSlotInfo {
+    pub slot_id: str
+    pub magic: u32
+    pub version: u32
+    pub byte_size: u32
+    pub blendable: bool
+}
+
+pub struct NativeEvaluatorInfo {
+    pub eval_id: str
+    pub slot_id: str
+    pub flags: u32
+}
+
+pub struct NativePanelInfo {
+    pub panel_id: str
+    pub title: str
+    pub slot_id: str
+    pub flags: u32
+}
+
+pub struct NativeOverlayInfo {
+    pub overlay_id: str
+    pub slot_id: str
+    pub flags: u32
+}
+
+pub struct NativeChannelInfo {
+    pub name: str
+    pub kind: ChannelKind
+    pub flags: u32
+    pub value: [f32; 4]
+    pub range: [f32; 2]
+}
+
+pub struct NativeActorInfo {
+    pub eval_id: str
+    pub flags: u32
+    pub channels: Vec<NativeChannelInfo>
+}
+
+pub struct NativeLibraryInfo {
+    pub library_id: str
+    pub title: str
+    pub slot_id: str
+    pub flags: u32
+}
+
+pub struct NativeExtInfo {
+    pub ext_id: str
+    pub version: str
+    pub name: str
+    pub summary: str
+    pub library_path: str
+    pub ops: Vec<NativeOpInfo>
+    pub state_slots: Vec<NativeSlotInfo>
+    pub evaluators: Vec<NativeEvaluatorInfo>
+    pub panels: Vec<NativePanelInfo>
+    pub overlays: Vec<NativeOverlayInfo>
+    pub root_dir: str
+    pub assets_dir: str
+    pub actors: Vec<NativeActorInfo>
+    pub libraries: Vec<NativeLibraryInfo>
+}
+
+pub struct EvalBoneV2 {
+    pub name: str
+    pub parent_idx: i32
+    pub head: [f32; 3]
+    pub tail: [f32; 3]
+    pub world_mat3x4: [f32; 12]
+}
+
+// =============================================================================
+// Packed little-endian binary writer/reader (mirrors BinWriter / BinReader)
+// =============================================================================
+
+pub struct ExtWriter {
+    pub buf: std.bytes.Bytes
+}
+
+pub fn ExtWriter.new() -> ExtWriter {
+    ExtWriter { buf: std.bytes.Bytes.new() }
+}
+
+pub fn ExtWriter.with_capacity(n: u64) -> ExtWriter {
+    ExtWriter { buf: std.bytes.Bytes.with_capacity(n) }
+}
+
+pub fn ExtWriter.u8(mut w: ExtWriter, v: u8) {
+    w.buf.push_byte(v)
+}
+
+pub fn ExtWriter.u16(mut w: ExtWriter, v: u16) {
+    w.buf.push_u16_le(v)
+}
+
+pub fn ExtWriter.u32(mut w: ExtWriter, v: u32) {
+    w.buf.push_u32_le(v)
+}
+
+pub fn ExtWriter.i32(mut w: ExtWriter, v: i32) {
+    w.buf.push_u32_le(v.to_u32())
+}
+
+pub fn ExtWriter.u64(mut w: ExtWriter, v: u64) {
+    w.buf.push_u64_le(v)
+}
+
+pub fn ExtWriter.f32(mut w: ExtWriter, v: f32) {
+    w.buf.push_u32_le(std.f32.to_bits(v))
+}
+
+pub fn ExtWriter.str(mut w: ExtWriter, s: str) {
+    let n = if s.len() > 0xffffffffu64 { 0xffffffffu32 } else { s.len().to_u32() }
+    w.buf.push_u32_le(n)
+    w.buf.push_str(s)
+}
+
+pub fn ExtWriter.bytes(mut w: ExtWriter, b: [u8]) {
+    let n = if b.len() > 0xffffffffu64 { 0xffffffffu32 } else { b.len().to_u32() }
+    w.buf.push_u32_le(n)
+    w.buf.push_bytes(b)
+}
+
+pub fn ExtWriter.raw_byte(mut w: ExtWriter, v: u8) {
+    w.buf.push_byte(v)
+}
+
+pub fn ExtWriter.raw_bytes(mut w: ExtWriter, b: [u8]) {
+    w.buf.push_bytes(b)
+}
+
+pub fn ExtWriter.len(w: ExtWriter) -> u64 {
+    w.buf.len()
+}
+
+pub fn ExtWriter.is_empty(w: ExtWriter) -> bool {
+    w.buf.is_empty()
+}
+
+pub fn ExtWriter.into_vec(move w: ExtWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn ExtWriter.view_of(w: ExtWriter) -> [u8] from { w } {
+    w.buf.view_of()
+}
+
+// BinReader equivalent. Every failure is NativeExtError.InvalidBinary carrying
+// the format label and the exact Rust detail text.
+pub struct ExtReader {
+    pub data: [u8]
+    pub pos: u64
+    pub format: str
+}
+
+pub fn ExtReader.new(data: [u8], format: str) -> ExtReader from { data } {
+    ExtReader { data: data, pos: 0u64, format: format.clone() }
+}
+
+pub fn ExtReader.err(r: ExtReader, detail: str) -> NativeExtError {
+    NativeExtError.InvalidBinary { format: r.format.clone(), detail: detail.clone() }
+}
+
+pub fn ExtReader.remaining(r: ExtReader) -> u64 {
+    if r.pos >= r.data.len() { 0u64 } else { r.data.len() - r.pos }
+}
+
+pub fn ExtReader.take(mut r: ExtReader, n: u64) -> Result<[u8], NativeExtError> from { r } {
+    if n > std.u64.MAX - r.pos {
+        return .Err(ExtReader.err(r, "length overflow"))
+    }
+    let end = r.pos + n
+    if end > r.data.len() {
+        let remain = if r.pos >= r.data.len() { 0u64 } else { r.data.len() - r.pos }
+        return .Err(ExtReader.err(r, "unexpected EOF at offset undefined (needed $n bytes, $remain remain)"))
+    }
+    let start = r.pos
+    r.pos = end
+    .Ok(r.data[start..end])
+}
+
+pub fn ExtReader.take_at(r: ExtReader, start: u64, n: u64) -> [u8] from { r } {
+    r.data[start..start + n]
+}
+
+pub fn ExtReader.u8(mut r: ExtReader) -> Result<u8, NativeExtError> {
+    if r.pos >= r.data.len() {
+        if r.pos > std.u64.MAX - 1u64 {
+            return .Err(ExtReader.err(r, "length overflow"))
+        }
+        let remain = if r.pos >= r.data.len() { 0u64 } else { r.data.len() - r.pos }
+        return .Err(ExtReader.err(r, "unexpected EOF at offset undefined (needed 1 bytes, $remain remain)"))
+    }
+    let v = r.data[r.pos]
+    r.pos = r.pos + 1u64
+    .Ok(v)
+}
+
+pub fn ExtReader.u16(mut r: ExtReader) -> Result<u16, NativeExtError> {
+    let bs = r.take(2u64)?
+    .Ok(std.bytes.load_u16_le(bs, 0u64))
+}
+
+pub fn ExtReader.u32(mut r: ExtReader) -> Result<u32, NativeExtError> {
+    let bs = r.take(4u64)?
+    .Ok(std.bytes.load_u32_le(bs, 0u64))
+}
+
+pub fn ExtReader.i32(mut r: ExtReader) -> Result<i32, NativeExtError> {
+    let bs = r.take(4u64)?
+    .Ok(std.bytes.load_i32_le(bs, 0u64))
+}
+
+pub fn ExtReader.u64(mut r: ExtReader) -> Result<u64, NativeExtError> {
+    let bs = r.take(8u64)?
+    .Ok(std.bytes.load_u64_le(bs, 0u64))
+}
+
+pub fn ExtReader.f32(mut r: ExtReader) -> Result<f32, NativeExtError> {
+    let bs = r.take(4u64)?
+    let bits = std.bytes.load_u32_le(bs, 0u64)
+    let v = std.f32.from_bits(bits)
+    if !std.f32.is_finite(v) {
+        return .Err(ExtReader.err(r, "non-finite float"))
+    }
+    .Ok(v)
+}
+
+pub fn ExtReader.str(mut r: ExtReader) -> Result<str, NativeExtError> {
+    let n = r.u32()?.to_u64()
+    let bs = r.take(n)?
+    let parsed = try { std.text.from_utf8_slice(bs)? } catch {
+        std.Malformed { at } => {
+            return .Err(ExtReader.err(r, "invalid UTF-8: invalid utf-8 sequence at index $at"))
+        }
+    }
+    .Ok(parsed)
+}
+
+pub fn ExtReader.bytes(mut r: ExtReader) -> Result<Vec<u8>, NativeExtError> {
+    let n = r.u32()?.to_u64()
+    let bs = r.take(n)?
+    .Ok(bs.to_vec())
+}
+
+pub fn ExtReader.finish(r: ExtReader) -> Result<(), NativeExtError> {
+    if r.pos != r.data.len() {
+        let trailing = r.data.len() - r.pos
+        return .Err(ExtReader.err(r, "trailing $trailing bytes after payload"))
+    }
+    .Ok(())
+}
+
+/// Shared "bad magic 0x{magic:08x}" error for the packed codecs.
+pub fn exl_bad_magic(format: str, magic: u32) -> NativeExtError {
+    exl_invalid_binary(format, "bad magic 0x${exl_hex8(magic)}")
+}
+
+/// Shared "unsupported version {version}" error for the packed codecs.
+pub fn exl_unsupported_version(format: str, version: u16) -> NativeExtError {
+    exl_invalid_binary(format, "unsupported version $version")
+}
+
+priv fn exl_hex8(v: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let shift: u64 = 28u64
+    while true {
+        let nib = ((v >> shift.to_u32()) & 0xfu32).to_u64()
+        out.push(digits[nib..nib + 1u64])
+        if shift == 0u64 {
+            break
+        }
+        shift = shift - 4u64
+    }
+    out
+}

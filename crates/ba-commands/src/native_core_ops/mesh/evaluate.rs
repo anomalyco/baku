@@ -16,7 +16,7 @@ use crate::native_core_ops::support::{
     bool_param, invalid_state, not_found, shim, str_list, str_param, validation,
 };
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
-use ba_blend::mesh::CustomNormals;
+use ba_data_abi::blend::mesh::CustomNormals;
 use ba_core::dom::{Handle, Kind, NativeEngine, ShimError, StackDecline};
 use ba_eval_gpu::{DEFAULT_BUDGET, Mesh, Modifier, Output};
 use ba_core::engine_abi::{CommandError, ErrorCode};
@@ -197,7 +197,7 @@ pub(super) fn scene_meshes(
 /// The layers of a mesh in the per-domain sets of an older file format, with the index of
 /// their domain (vertices, edges, faces, corners). The sets go by two namings, and each
 /// counts its layers: the block that holds them may be longer.
-pub(super) fn layers(mesh: ba_blend::Value<'_>) -> Vec<(usize, ba_blend::Value<'_>)> {
+pub(super) fn layers(mesh: ba_data_abi::blend::Value<'_>) -> Vec<(usize, ba_data_abi::blend::Value<'_>)> {
     let mut out = Vec::new();
     for (domain, sets) in [
         ["vert_data", "vdata"],
@@ -218,7 +218,7 @@ pub(super) fn layers(mesh: ba_blend::Value<'_>) -> Vec<(usize, ba_blend::Value<'
 
 /// Whether a mesh of an older file format has creases, which its vertices and edges keep in
 /// a crease layer, in a layer of the crease attributes' names, or in the edge records.
-fn layered_creases(mesh: ba_blend::Value<'_>) -> bool {
+fn layered_creases(mesh: ba_data_abi::blend::Value<'_>) -> bool {
     let in_layers = layers(mesh).into_iter().any(|(domain, layer)| {
         domain <= 1
             && (layer.int("type") == LAYER_CREASE
@@ -296,7 +296,7 @@ fn vertex_normals(positions: &[[f32; 3]], faces: &[Vec<u32>]) -> Vec<[f32; 3]> {
 }
 
 /// The authored faces as vertex index lists.
-fn polygons(base: &ba_blend::mesh::Mesh) -> Vec<Vec<u32>> {
+fn polygons(base: &ba_data_abi::blend::mesh::Mesh) -> Vec<Vec<u32>> {
     (0..base.face_count())
         .filter_map(|face| base.face_verts(face))
         .map(|face| face.iter().map(|&v| v.max(0) as u32).collect())
@@ -369,7 +369,7 @@ fn viewport_level_cap(engine: &NativeEngine) -> Option<i64> {
 /// is.
 fn subdivision_levels(
     kind: &str,
-    modifier: ba_blend::Value<'_>,
+    modifier: ba_data_abi::blend::Value<'_>,
     cap: Option<i64>,
 ) -> Option<(i64, i64)> {
     let cap = cap.unwrap_or(i64::MAX);
@@ -410,7 +410,7 @@ struct Stack {
 fn viewport_stack(
     engine: &NativeEngine,
     object: Handle,
-    base: Option<&ba_blend::mesh::Mesh>,
+    base: Option<&ba_data_abi::blend::mesh::Mesh>,
 ) -> Result<Stack, CommandError> {
     let authored = base.and_then(|base| base.custom_normals.as_ref());
     let mut stack = Stack {
@@ -541,7 +541,7 @@ fn reference(engine: &NativeEngine, name: &str) -> Result<Row, CommandError> {
 fn shrinkwrap(
     engine: &NativeEngine,
     name: &str,
-    modifier: ba_blend::Value<'_>,
+    modifier: ba_data_abi::blend::Value<'_>,
 ) -> Result<Option<Modifier>, String> {
     let Some(target) = modifier.follow("target") else {
         return Ok(None);
@@ -1106,7 +1106,7 @@ pub(super) fn sweep(
 /// that object's own stack. An object a modifier takes only a transform or a pose from
 /// (a mirror object, a rig, a projector) is not read that way, and a boolean reads its
 /// object or its collection, as its operand setting says; the other pointer is a leftover.
-fn geometry_pointers(kind: &str, modifier: ba_blend::Value<'_>) -> &'static [&'static str] {
+fn geometry_pointers(kind: &str, modifier: ba_data_abi::blend::Value<'_>) -> &'static [&'static str] {
     match kind {
         "BOOLEAN" => {
             let flag = modifier.int("flag");
@@ -1131,7 +1131,7 @@ fn geometry_pointers(kind: &str, modifier: ba_blend::Value<'_>) -> &'static [&'s
 /// The addresses of the objects whose evaluated geometry a modifier reads: the objects its
 /// [`geometry_pointers`] name and the members of the collections they name. Objects named
 /// only in a node group's inputs are not found.
-fn stack_addresses(kind: &str, modifier: ba_blend::Value<'_>) -> Vec<u64> {
+fn stack_addresses(kind: &str, modifier: ba_data_abi::blend::Value<'_>) -> Vec<u64> {
     let mut out = Vec::new();
     for pointer in geometry_pointers(kind, modifier) {
         let address = modifier.ptr(pointer);
@@ -1827,7 +1827,7 @@ mod tests {
         let created_obj = author::object_handle(&h.engine, created).unwrap();
         let created_mesh = h.engine.mesh_read(created_obj).unwrap();
         match created_mesh.custom_normals {
-            Some(CustomNormals::Float(ba_blend::mesh::MeshDomain::Corner, ref cn)) => {
+            Some(CustomNormals::Float(ba_data_abi::blend::mesh::MeshDomain::Corner, ref cn)) => {
                 assert!(close(cn, &split, 1e-5), "split corner normals not preserved");
             }
             other => panic!("expected Corner float custom normals, got {other:?}"),
@@ -2512,7 +2512,7 @@ mod tests {
 
     #[test]
     fn creases_of_an_older_file_are_found_where_it_keeps_them() {
-        fn first_layer<'a>(mesh: ba_blend::Value<'a>, set: &str) -> ba_blend::Value<'a> {
+        fn first_layer<'a>(mesh: ba_data_abi::blend::Value<'a>, set: &str) -> ba_data_abi::blend::Value<'a> {
             mesh.field(set).unwrap().array("layers").next().unwrap()
         }
         let path = concat!(
@@ -2520,8 +2520,8 @@ mod tests {
             "/../ba-blend/tests/cube293.blend"
         );
         let read = std::fs::read(path).unwrap();
-        let bytes = ba_blend::Blend::parse(&read).unwrap().as_bytes().to_vec();
-        let file = ba_blend::Blend::parse(&bytes).unwrap();
+        let bytes = ba_data_abi::blend::Blend::parse(&read).unwrap().as_bytes().to_vec();
+        let file = ba_data_abi::blend::Blend::parse(&bytes).unwrap();
         let mesh = file.ids("ME").next().unwrap();
         let at = |field: &[u8]| field.as_ptr() as usize - file.as_bytes().as_ptr() as usize;
         let creased = |edits: &[(usize, &[u8])]| {
@@ -2529,7 +2529,7 @@ mod tests {
             for &(at, value) in edits {
                 edited[at..at + value.len()].copy_from_slice(value);
             }
-            let file = ba_blend::Blend::parse(&edited).unwrap();
+            let file = ba_data_abi::blend::Blend::parse(&edited).unwrap();
             layered_creases(file.ids("ME").next().unwrap())
         };
         // As saved, the cube has none.

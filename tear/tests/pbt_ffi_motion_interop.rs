@@ -24,7 +24,7 @@ fn standalone_motion_interop() {
 mod standalone {
     use ba_core::dom::{Kind, NativeEngine};
     use ba_ffi::*;
-    use ba_scene_graph::{H, Id, NULL, Snapshot, Validated, shader::Value};
+    use ba_data_abi::scene_graph::{H, Id, NULL, Snapshot, Validated, shader::Value};
     use sha2::{Digest, Sha256};
     use std::{
         collections::BTreeMap,
@@ -276,7 +276,7 @@ mod standalone {
             .map(str::to_owned)
     }
 
-    fn entity_named(snapshot: &Snapshot, name: &str) -> Option<ba_scene_graph::Entity> {
+    fn entity_named(snapshot: &Snapshot, name: &str) -> Option<ba_data_abi::scene_graph::Entity> {
         ba_core::scene::entities(snapshot)
             .find(|entity| snapshot_string(snapshot, entity.name).as_deref() == Some(name))
     }
@@ -1360,7 +1360,7 @@ mod standalone {
             assert_eq!(scene.bytes(h).unwrap(), bytes);
             let file = root.join("test.blend");
             let data = fs::read(&file).unwrap();
-            let mut blend = ba_blend::Blend::parse(&data).unwrap();
+            let mut blend = ba_data_abi::blend::Blend::parse(&data).unwrap();
             let n = blend
                 .materials()
                 .next()

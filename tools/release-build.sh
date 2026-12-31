@@ -94,7 +94,7 @@ check_required_lib() {
   label="${rel}.${ext_}"
   path="${root}/${label}"
   case "${rel}" in
-    libba_ffi)        req='^ba_last_error$ ^ba_scene_new$ ^ba_eng_new$ ^ba_eng_install_cp_hook$' ;;
+    libba_ffi)        req='^ba_last_error$ ^ba_scene_new$ ^ba_eng_new$ ^ba_eng_install_cp_hook$ ^ba_eng_install_data_hook$' ;;
     edit/libba_media) req='^avcodec_version$ ^avformat_version$ ^avutil_version$' ;;
     *)                req='' ;;
   esac
@@ -532,6 +532,9 @@ ufbx_license="$root/crates/ufbx-write/vendor/LICENSE"
 [ -f "$ufbx_license" ] || die "vendored ufbx license missing: crates/ufbx-write/vendor/LICENSE"
 mkdir -p "$pkg/lib/license"
 cp "$ufbx_license" "$pkg/lib/license/ufbx-write-LICENSE.txt"
+dejavu_license="$root/blood/ba-blend/LICENSE-DejaVu.txt"
+[ -f "$dejavu_license" ] || die "vendored DejaVu license missing: blood/ba-blend/LICENSE-DejaVu.txt"
+cp "$dejavu_license" "$pkg/lib/license/DejaVu-LICENSE.txt"
 # The Blood SDK agent skill (~/.local/share/baku/skills/baku) and bundled Blood SDK files.
 mkdir -p "$pkg/skills/baku" "$pkg/bindings/blood"
 cp "$root/bindings/blood/SKILL.md" "$pkg/skills/baku/SKILL.md"

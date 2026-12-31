@@ -3,7 +3,7 @@
 //! both older filepath fields and the 5.3 name fields work.
 
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
-use ba_blend::{Blend, Value};
+use ba_data_abi::blend::{Blend, Value};
 use std::{
     collections::BTreeSet,
     io::Cursor,

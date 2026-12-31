@@ -1,0 +1,2789 @@
+namespace ba_blend
+
+// Native tessellation of legacy Curve data-blocks (Poly, Bezier and NURBS splines).
+// Geometry follows Blender's legacy curve evaluator: splines are sampled at
+// their U resolution, non-beveled curves become loose polylines, and beveled or
+// extruded curves sweep the round bevel profile along the sampled path.
+
+priv const crv_CU_3D: i64 = 1i64
+priv const crv_CU_FRONT: i64 = 2i64
+priv const crv_CU_BACK: i64 = 4i64
+priv const crv_CU_PATH_RADIUS: i64 = 4096i64
+priv const crv_CU_FILL_CAPS: i64 = 16384i64
+
+priv const crv_CU_NURB_CYCLIC: i64 = 1i64
+priv const crv_CU_NURB_ENDPOINT: i64 = 2i64
+priv const crv_CU_NURB_BEZIER: i64 = 4i64
+
+priv const crv_CU_SMOOTH: i64 = 1i64
+
+priv const crv_CU_TWIST_MINIMUM: i64 = 3i64
+priv const crv_CU_TWIST_TANGENT: i64 = 4i64
+
+priv const crv_CU_BEV_MODE_ROUND: i64 = 0i64
+priv const crv_CU_BEVFAC_MAP_RESOLU: i64 = 0i64
+priv const crv_CU_BEVFAC_MAP_SEGMENT: i64 = 1i64
+priv const crv_CU_BEVFAC_MAP_SPLINE: i64 = 2i64
+priv const crv_CU_POLY: i64 = 0i64
+priv const crv_CU_BEZIER: i64 = 1i64
+priv const crv_CU_NURBS: i64 = 4i64
+priv const crv_HD_VECT: i64 = 2i64
+
+priv const crv_DL_FRONT_CURVE: u32 = 1u32
+priv const crv_DL_BACK_CURVE: u32 = 2u32
+priv const crv_DL_CYCL_U: u32 = 4u32
+priv const crv_DL_CYCL_V: u32 = 8u32
+priv const crv_DL_REVERSED: u32 = 16u32
+
+@derive(Copy, Eq, Show)
+priv enum crv_FillType {
+    Back,
+    Front,
+    Half,
+    Full,
+}
+
+@derive(Copy, Eq, Show)
+priv enum crv_Kind {
+    Segm,
+    Poly,
+    Surf,
+    Index3,
+}
+
+@derive(Copy, Eq, Show, Hash)
+priv struct crv_EdgeKey {
+    a: i32,
+    b: i32,
+}
+
+@derive(Copy)
+priv struct crv_BPointData {
+    vec: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+    tilt: f32 = 0.0f32,
+    radius: f32 = 0.0f32,
+}
+
+@derive(Copy)
+priv struct crv_BezData {
+    vec: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]],
+    tilt: f32 = 0.0f32,
+    radius: f32 = 0.0f32,
+    h1: i64 = 0i64,
+    h2: i64 = 0i64,
+}
+
+@derive(Copy, Eq, Show)
+priv enum crv_NurbTag {
+    Poly,
+    Bezier,
+    Nurbs,
+}
+
+priv struct crv_NurbSpec {
+    tag: crv_NurbTag,
+    bpoints: Vec<crv_BPointData>,
+    bezpts: Vec<crv_BezData>,
+    order: i32,
+    knots: Vec<f32>,
+    pntsu: u64,
+    resolution: i32,
+    mat_nr: i32,
+    flag: i64,
+    cyclic: bool,
+    tilt_interp: i64,
+    radius_interp: i64,
+    charidx: i32,
+}
+
+priv struct crv_BevelShape {
+    pts: Vec<[f32; 3]>,
+    poly: bool,
+    flags: u32,
+}
+
+@derive(Copy)
+priv struct crv_BevPoint {
+    vec: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    tilt: f32 = 0.0f32,
+    radius: f32 = 0.0f32,
+    sina: f32 = 0.0f32,
+    cosa: f32 = 0.0f32,
+    dir: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    tan: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    quat: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+    dupe: bool = false,
+}
+
+priv struct crv_DispList {
+    kind: crv_Kind,
+    verts: Vec<[f32; 3]>,
+    parts: u64,
+    nr: u64,
+    flags: u32,
+    col: i32,
+    rt: i64,
+    tris: Vec<[i32; 3]>,
+}
+
+@derive(Copy)
+priv struct crv_PolyInfo {
+    min: f32,
+    li: u64,
+    dir: i32,
+    charidx: i32,
+    hole: bool,
+}
+
+/// Tessellate the legacy Curve data-block `old` into an owned polygon mesh.
+/// Returns None when `old` is not a Curve or the result would exceed safety bounds.
+pub fn curves_tessellate(file: Blend, old: u64) -> Option<Mesh> {
+    let .Some(cu) = file.get(old) else {
+        return .None
+    }
+    if !cu.ty_eq("Curve") {
+        return .None
+    }
+    let cu_flag = crv_int_field(cu, ["flag"], 0i64)
+    let cu_3d = cu_flag & crv_CU_3D != 0i64
+    let extrude = crv_float_field(cu, ["extrude", "ext1"], 0.0f32)
+    let bevel = crv_float_field(cu, ["bevel_radius", "bevel_depth", "ext2"], 0.0f32)
+    let offset = crv_float_field(cu, ["offset", "width"], 1.0f32)
+    let bevel_mode = crv_int_field(cu, ["bevel_mode"], crv_CU_BEV_MODE_ROUND)
+    let bevresol_raw = crv_int_field(cu, ["bevresol"], 4i64)
+    let bevresol_nonneg = if bevresol_raw < 0i64 { 0i64 } else { bevresol_raw }
+    if bevresol_nonneg > 2147483647i64 {
+        return .None
+    }
+    let bevresol = bevresol_nonneg.to_i32()
+    let resolu_ren = crv_int_field(cu, ["resolu_ren"], 0i64)
+    let twist_mode = crv_int_field(cu, ["twist_mode"], crv_CU_TWIST_MINIMUM)
+    let twist_smooth = crv_float_field(cu, ["twist_smooth"], 0.0f32)
+    let do_radius = cu_flag & (crv_CU_PATH_RADIUS | crv_CU_3D) != 0i64 || extrude != 0.0f32 || bevel != 0.0f32
+    let bevfac1 = 0.0f32
+    let bevfac2 = 1.0f32
+    if cu.field("bevfac2") is .Some(_) {
+        bevfac1 = std.f32.clamp(crv_float_field(cu, ["bevfac1"], 0.0f32), 0.0f32, 1.0f32)
+        bevfac2 = std.f32.clamp(crv_float_field(cu, ["bevfac2"], 1.0f32), 0.0f32, 1.0f32)
+    }
+    let bevfac1_mapping = crv_int_field(cu, ["bevfac1_mapping"], crv_CU_BEVFAC_MAP_RESOLU)
+    let bevfac2_mapping = crv_int_field(cu, ["bevfac2_mapping"], crv_CU_BEVFAC_MAP_RESOLU)
+
+    let bevel_shapes: Vec<crv_BevelShape> = if bevel_mode == crv_CU_BEV_MODE_ROUND {
+        crv_make_bevel_shapes(extrude, bevel, bevresol, cu_flag)
+    } else {
+        Vec.new<crv_BevelShape>()
+    }
+
+    let nurbs: Vec<crv_NurbSpec> = Vec.new<crv_NurbSpec>()
+    let nurb_list = cu.list("nurb")
+    for i in 0u64..nurb_list.len() {
+        if crv_read_nurb(nurb_list[i], resolu_ren) is .Some(spec) {
+            nurbs.push(spec)
+        }
+    }
+    if nurbs.is_empty() {
+        return .Some(Mesh.empty())
+    }
+
+    let disp: Vec<crv_DispList> = Vec.new<crv_DispList>()
+    let is_filled_2d = !cu_3d && (cu_flag & (crv_CU_FRONT | crv_CU_BACK)) != 0i64
+
+    if bevel_shapes.is_empty() && offset == 1.0f32 {
+        for i in 0u64..nurbs.len() {
+            let .Some(dl_opt) = crv_wire_displist(nurbs[i]) else {
+                return .None
+            }
+            if dl_opt is .Some(dl) {
+                disp.push(dl)
+            }
+        }
+    } else if bevel_shapes.is_empty() {
+        // Width correction only: offset the sampled path along its 2D cosine.
+        for i in 0u64..nurbs.len() {
+            let .Some(inner_opt) = crv_make_bev_list(nurbs[i], cu_3d, do_radius, twist_mode, twist_smooth) else {
+                continue
+            }
+            let .Some(pair) = inner_opt else {
+                continue
+            }
+            let (bl, cyclic) = pair
+            if bl.is_empty() {
+                continue
+            }
+            crv_orient_2d_or_3d(mut bl, cyclic, cu_3d, twist_mode, twist_smooth, nurbs[i].resolution)
+            let widfac = offset - 1.0f32
+            let verts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(bl.len())
+            for j in 0u64..bl.len() {
+                let p = bl[j]
+                verts.push([p.vec[0] + widfac * p.sina, p.vec[1] + widfac * p.cosa, p.vec[2]])
+            }
+            let kind = if cyclic { crv_Kind.Poly } else { crv_Kind.Segm }
+            let flags = if cyclic { 0u32 } else { crv_DL_FRONT_CURVE | crv_DL_BACK_CURVE }
+            disp.push(crv_DispList {
+                kind: kind,
+                verts: verts,
+                parts: 1u64,
+                nr: bl.len(),
+                flags: flags,
+                col: nurbs[i].mat_nr,
+                rt: nurbs[i].flag,
+                tris: Vec.new<[i32; 3]>(),
+            })
+        }
+    } else {
+        let bevel_lists: Vec<(u64, Vec<crv_BevPoint>, bool)> = Vec.new<(u64, Vec<crv_BevPoint>, bool)>()
+        for idx in 0u64..nurbs.len() {
+            let .Some(inner_opt) = crv_make_bev_list(nurbs[idx], cu_3d, do_radius, twist_mode, twist_smooth) else {
+                continue
+            }
+            let .Some(pair) = inner_opt else {
+                continue
+            }
+            let (bl, cyclic) = pair
+            if !bl.is_empty() {
+                bevel_lists.push((idx, bl, cyclic))
+            }
+        }
+        let reversed_flags: Vec<bool> = if cu_3d {
+            Vec.filled<bool>(bevel_lists.len(), false)
+        } else {
+            crv_apply_2d_winding(mut bevel_lists, nurbs)
+        }
+        for list_idx in 0u64..bevel_lists.len() {
+            let nurb_idx = bevel_lists[list_idx].0
+            let bl = bevel_lists[list_idx].1.clone()
+            let cyclic = bevel_lists[list_idx].2
+            let reversed = if list_idx < reversed_flags.len() { reversed_flags[list_idx] } else { false }
+            crv_orient_2d_or_3d(mut bl, cyclic, cu_3d, twist_mode, twist_smooth, nurbs[nurb_idx].resolution)
+            let widfac = offset - 1.0f32
+            let start = 0u64
+            let first_blend = 1.0f32
+            let steps = bl.len()
+            let last_blend = 1.0f32
+            if !cyclic {
+                if std.f32.abs(bevfac2 - bevfac1) < std.f32.EPSILON {
+                    continue
+                }
+                let (s0, fb0, st0, lb0) = crv_calc_bevfac_mapping(bl, nurbs[nurb_idx], bevfac1, bevfac2, bevfac1_mapping, bevfac2_mapping)
+                start = s0
+                first_blend = fb0
+                steps = st0
+                last_blend = lb0
+            }
+            let nr = bl.len()
+            for si in 0u64..bevel_shapes.len() {
+                let prof_n = bevel_shapes[si].pts.len()
+                if prof_n == 0u64 || steps == 0u64 {
+                    continue
+                }
+                let .Some(total) = bl_checked_mul(steps, prof_n) else {
+                    return .None
+                }
+                if total > 2147483647u64 {
+                    return .None
+                }
+                let verts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(total)
+                for a in 0u64..steps {
+                    let i = start + a
+                    let p = bl[i]
+                    let radius_factor = p.radius
+                    let nbevp: Option<crv_BevPoint> = .None
+                    let bev_blend = 0.0f32
+                    if a == 0u64 && i + 1u64 < nr {
+                        nbevp = .Some(bl[i + 1u64])
+                        bev_blend = 1.0f32 - first_blend
+                    } else if a + 1u64 == steps && i > 0u64 {
+                        nbevp = .Some(bl[i - 1u64])
+                        bev_blend = 1.0f32 - last_blend
+                    }
+                    let base_vec = if nbevp is .Some(nb) {
+                        [
+                            p.vec[0] + (nb.vec[0] - p.vec[0]) * bev_blend,
+                            p.vec[1] + (nb.vec[1] - p.vec[1]) * bev_blend,
+                            p.vec[2] + (nb.vec[2] - p.vec[2]) * bev_blend,
+                        ]
+                    } else {
+                        p.vec
+                    }
+                    if cu_3d {
+                        let q = if nbevp is .Some(nb) {
+                            crv_qt_slerp(p.quat, nb.quat, bev_blend)
+                        } else {
+                            p.quat
+                        }
+                        for fi in 0u64..bevel_shapes[si].pts.len() {
+                            let fp = bevel_shapes[si].pts[fi]
+                            let vv = crv_qt_mul_vec(q, [fp[1] + widfac, fp[2], 0.0f32])
+                            verts.push([
+                                base_vec[0] + radius_factor * vv[0],
+                                base_vec[1] + radius_factor * vv[1],
+                                base_vec[2] + radius_factor * vv[2],
+                            ])
+                        }
+                    } else {
+                        let sina = if nbevp is .Some(nb) {
+                            nb.sina * bev_blend + p.sina * (1.0f32 - bev_blend)
+                        } else {
+                            p.sina
+                        }
+                        let cosa = if nbevp is .Some(nb) {
+                            nb.cosa * bev_blend + p.cosa * (1.0f32 - bev_blend)
+                        } else {
+                            p.cosa
+                        }
+                        for fi in 0u64..bevel_shapes[si].pts.len() {
+                            let fp = bevel_shapes[si].pts[fi]
+                            let r = radius_factor * (widfac + fp[1])
+                            verts.push([
+                                base_vec[0] + r * sina,
+                                base_vec[1] + r * cosa,
+                                base_vec[2] + radius_factor * fp[2],
+                            ])
+                        }
+                    }
+                }
+                let flags0 = bevel_shapes[si].flags & (crv_DL_FRONT_CURVE | crv_DL_BACK_CURVE)
+                let flags1 = if bevel_shapes[si].poly { flags0 | crv_DL_CYCL_U } else { flags0 }
+                let flags2 = if cyclic && steps > 2u64 { flags1 | crv_DL_CYCL_V } else { flags1 }
+                let flags = if reversed { flags2 | crv_DL_REVERSED } else { flags2 }
+                let tris: Vec<[i32; 3]> = Vec.new<[i32; 3]>()
+                // A round profile is convex. Share the end rings with the
+                // caps rather than duplicating their vertices in a second
+                // display list. Opposite end rings have opposite winding.
+                if cu_flag & crv_CU_FILL_CAPS != 0i64 && bevel_shapes[si].poly && !cyclic && steps >= 2u64 {
+                    let top = ((steps - 1u64) * prof_n).to_i32()
+                    if prof_n >= 3u64 {
+                        let ti = 1u64
+                        while ti + 1u64 < prof_n {
+                            tris.push([0i32, (ti + 1u64).to_i32(), ti.to_i32()])
+                            tris.push([top, top + ti.to_i32(), top + (ti + 1u64).to_i32()])
+                            ti += 1u64
+                        }
+                    }
+                }
+                disp.push(crv_DispList {
+                    kind: crv_Kind.Surf,
+                    verts: verts,
+                    parts: steps,
+                    nr: prof_n,
+                    flags: flags,
+                    col: nurbs[nurb_idx].mat_nr,
+                    rt: nurbs[nurb_idx].flag,
+                    tris: tris,
+                })
+            }
+        }
+    }
+
+    if is_filled_2d {
+        if !crv_fill_2d_disp(mut disp, cu_flag) {
+            return .None
+        }
+    }
+
+    let .Some(mesh) = crv_disp_to_mesh(disp) else {
+        return .None
+    }
+    if cu.field("totcol") is .Some(_) {
+        let tot = cu.int("totcol")
+        let sub = if tot > 0i64 { tot - 1i64 } else { 0i64 }
+        let clamped = if sub < 0i64 { 0i64 } else if sub > 2147483647i64 { 2147483647i64 } else { sub }
+        let last = clamped.to_i32()
+        for index in 0u64..mesh.material_indices.len() {
+            let v = mesh.material_indices[index]
+            let nv = if v < 0i32 { 0i32 } else if v > last { last } else { v }
+            mesh.material_indices[index] = nv
+        }
+    }
+    mesh.old = old
+    return .Some(mesh)
+}
+
+// ---------------------------------------------------------------------------
+// Data parsing
+// ---------------------------------------------------------------------------
+
+priv fn crv_int_field(v: Value, names: [str], default: i64) -> i64 {
+    for i in 0u64..names.len() {
+        let name = names[i]
+        if v.field(name) is .Some(_) {
+            return v.int(name)
+        }
+    }
+    return default
+}
+
+priv fn crv_float_field(v: Value, names: [str], default: f32) -> f32 {
+    for i in 0u64..names.len() {
+        let name = names[i]
+        if v.field(name) is .Some(_) {
+            return v.float(name)
+        }
+    }
+    return default
+}
+
+priv fn crv_read_f32(bytes: [u8], index: u64) -> Option<f32> {
+    let .Some(start) = bl_checked_mul(index, 4u64) else {
+        return .None
+    }
+    if start > bytes.len() || bytes.len() - start < 4u64 {
+        return .None
+    }
+    return .Some(std.f32.from_bits(std.bytes.load_u32_le(bytes, start)))
+}
+
+priv fn crv_vec4_finite(v: [f32; 4]) -> bool {
+    return std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2]) && std.f32.is_finite(v[3])
+}
+
+priv fn crv_vec9_finite(v: [f32; 9]) -> bool {
+    for i in 0u64..9u64 {
+        if !std.f32.is_finite(v[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+priv fn crv_read_nurb(n: Value, resolu_ren: i64) -> Option<crv_NurbSpec> {
+    let ty = crv_int_field(n, ["type"], -1i64)
+    let pntsu_i = crv_int_field(n, ["pntsu"], 0i64)
+    let pntsv = crv_int_field(n, ["pntsv"], 1i64)
+    if pntsu_i < 2i64 || (pntsv > 1i64 && ty == crv_CU_NURBS) {
+        return .None
+    }
+    let pntsu = pntsu_i.to_u64()
+    let flagu = crv_int_field(n, ["flagu"], 0i64)
+    let cyclic = flagu & crv_CU_NURB_CYCLIC != 0i64
+    let mat_raw = crv_int_field(n, ["mat_nr"], 0i64)
+    let mat_c = if mat_raw < -32768i64 { -32768i64 } else if mat_raw > 32767i64 { 32767i64 } else { mat_raw }
+    let mat_nr = (if mat_c < 0i64 { 0i64 } else { mat_c }).to_i32()
+    let flag = crv_int_field(n, ["flag"], 0i64)
+    let tilt_interp = crv_int_field(n, ["tilt_interp"], 0i64)
+    let radius_interp = crv_int_field(n, ["radius_interp"], 0i64)
+    let char_raw = crv_int_field(n, ["charidx"], 0i64)
+    let char_c = if char_raw < -2147483648i64 { -2147483648i64 } else if char_raw > 2147483647i64 { 2147483647i64 } else { char_raw }
+    let charidx = char_c.to_i32()
+    let resolu = crv_int_field(n, ["resolu"], 12i64)
+    if resolu_ren != 0i64 {
+        resolu = resolu_ren
+    }
+    if resolu <= 0i64 || resolu > 2147483647i64 {
+        return .None
+    }
+    let resolution = resolu.to_i32()
+    let orderu = crv_int_field(n, ["orderu"], 0i64)
+
+    let tag = crv_NurbTag.Poly
+    let bpoints: Vec<crv_BPointData> = Vec.new<crv_BPointData>()
+    let bezpts: Vec<crv_BezData> = Vec.new<crv_BezData>()
+    let order_i = 0i32
+    let knots: Vec<f32> = Vec.new<f32>()
+
+    if ty == crv_CU_POLY {
+        tag = crv_NurbTag.Poly
+        let arr = n.array("bp")
+        let limit = if arr.len() < pntsu { arr.len() } else { pntsu }
+        for i in 0u64..limit {
+            let v = arr[i]
+            let vec = v.floats4("vec")
+            if !crv_vec4_finite(vec) {
+                return .None
+            }
+            let tilt = crv_float_field(v, ["tilt", "alfa"], 0.0f32)
+            let radius = v.float("radius")
+            bpoints.push(crv_BPointData { vec: vec, tilt: tilt, radius: radius })
+        }
+        if bpoints.len() != pntsu {
+            return .None
+        }
+    } else if ty == crv_CU_BEZIER {
+        tag = crv_NurbTag.Bezier
+        let arr = n.array("bezt")
+        let limit = if arr.len() < pntsu { arr.len() } else { pntsu }
+        for i in 0u64..limit {
+            let v = arr[i]
+            let raw = v.floats9("vec")
+            if !crv_vec9_finite(raw) {
+                return .None
+            }
+            let tilt = crv_float_field(v, ["tilt", "alfa"], 0.0f32)
+            let radius = v.float("radius")
+            let h1 = v.int("h1")
+            let h2 = v.int("h2")
+            bezpts.push(crv_BezData {
+                vec: [
+                    [raw[0], raw[1], raw[2]],
+                    [raw[3], raw[4], raw[5]],
+                    [raw[6], raw[7], raw[8]],
+                ],
+                tilt: tilt,
+                radius: radius,
+                h1: h1,
+                h2: h2,
+            })
+        }
+        if bezpts.len() != pntsu {
+            return .None
+        }
+    } else if ty == crv_CU_NURBS {
+        tag = crv_NurbTag.Nurbs
+        let order = orderu
+        if order < 2i64 || order > 64i64 || pntsu < order.to_u64() {
+            return .None
+        }
+        order_i = order.to_i32()
+        if flagu & crv_CU_NURB_BEZIER != 0i64 {
+            if cyclic {
+                let rem = pntsu % (order_i - 1i32).to_u64()
+                if rem != 0u64 {
+                    return .None
+                }
+            } else if flagu & crv_CU_NURB_ENDPOINT == 0i64 && pntsu <= order_i.to_u64() {
+                return .None
+            }
+        }
+        let arr = n.array("bp")
+        let limit = if arr.len() < pntsu { arr.len() } else { pntsu }
+        for i in 0u64..limit {
+            let v = arr[i]
+            let vec = v.floats4("vec")
+            if !crv_vec4_finite(vec) {
+                return .None
+            }
+            let tilt = crv_float_field(v, ["tilt", "alfa"], 0.0f32)
+            let radius = v.float("radius")
+            bpoints.push(crv_BPointData { vec: vec, tilt: tilt, radius: radius })
+        }
+        if bpoints.len() != pntsu {
+            return .None
+        }
+        let .Some(kc1) = bl_checked_add(pntsu, order_i.to_u64()) else {
+            return .None
+        }
+        let extra = if cyclic { order_i.to_u64() - 1u64 } else { 0u64 }
+        let .Some(knot_count) = bl_checked_add(kc1, extra) else {
+            return .None
+        }
+        let .Some(knots_len) = bl_checked_add(knot_count, 1u64) else {
+            return .None
+        }
+        knots = Vec.filled<f32>(knots_len, 0.0f32)
+        let loaded = false
+        let data_opt = n.data_bytes("knotsu")
+        if data_opt is .Some(data) {
+            let .Some(need) = bl_checked_mul(knot_count, 4u64) else {
+                return .None
+            }
+            if data.len() >= need {
+                loaded = true
+                for i in 0u64..knot_count {
+                    let .Some(val) = crv_read_f32(data, i) else {
+                        return .None
+                    }
+                    knots[i] = val
+                }
+            }
+        }
+        if !loaded {
+            crv_calc_knots(mut knots, pntsu, order_i, flagu)
+        }
+    } else {
+        return .None
+    }
+    return .Some(crv_NurbSpec {
+        tag: tag,
+        bpoints: bpoints,
+        bezpts: bezpts,
+        order: order_i,
+        knots: knots,
+        pntsu: pntsu,
+        resolution: resolution,
+        mat_nr: mat_nr,
+        flag: flag,
+        cyclic: cyclic,
+        tilt_interp: tilt_interp,
+        radius_interp: radius_interp,
+        charidx: charidx,
+    })
+}
+
+priv fn crv_sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn crv_calc_knots(mut knots: Vec<f32>, pnts: u64, order: i32, flag: i64) {
+    let cyclic = flag & crv_CU_NURB_CYCLIC != 0i64
+    let bezier = flag & crv_CU_NURB_BEZIER != 0i64
+    let endpoint = flag & crv_CU_NURB_ENDPOINT != 0i64
+    let order_i = order
+    let repeat_inner = if bezier { order_i - 1i32 } else { 1i32 }
+    let head = if endpoint {
+        order_i - if cyclic { 1i32 } else { 0i32 }
+    } else if bezier {
+        if 2i32 < repeat_inner { 2i32 } else { repeat_inner }
+    } else {
+        1i32
+    }
+    let tail = if cyclic {
+        2i32 * order_i - 1i32
+    } else if endpoint {
+        order_i
+    } else {
+        0i32
+    }
+    let knot_count = pnts + order_i.to_u64() + if cyclic { order_i.to_u64() - 1u64 } else { 0u64 }
+    if knots.len() <= knot_count {
+        return
+    }
+    let r = head
+    let current = 0.0f32
+    let offset = if endpoint && cyclic { 1i32 } else { 0i32 }
+    if offset != 0i32 {
+        knots[0] = current
+        current += 1.0f32
+    }
+    let start = offset.to_u64()
+    let sub = tail.to_u64() + offset.to_u64()
+    let count = crv_sat_sub_u64(knot_count, sub)
+    for idx in start..(start + count) {
+        knots[idx] = current
+        r -= 1i32
+        if r == 0i32 {
+            current += 1.0f32
+            r = repeat_inner
+        }
+    }
+    let tail_index = crv_sat_sub_u64(knot_count, tail.to_u64())
+    for i in 0u64..tail.to_u64() {
+        if tail_index + i < knot_count && i < knots.len() {
+            knots[tail_index + i] = current + (knots[i] - knots[0])
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sampling
+// ---------------------------------------------------------------------------
+
+priv fn crv_our_forward_diff(q0: f32, q1: f32, q2: f32, q3: f32, it: u64) -> Vec<f32> {
+    let f = it.to_f32()
+    let rt0 = q0
+    let rt1 = 3.0f32 * (q1 - q0) / f
+    let f2 = f * f
+    let rt2 = 3.0f32 * (q0 - 2.0f32 * q1 + q2) / f2
+    let f3 = f2 * f
+    let rt3 = (q3 - q0 + 3.0f32 * (q1 - q2)) / f3
+    let c0 = rt0
+    let c1 = rt1 + rt2 + rt3
+    let c2 = 2.0f32 * rt2 + 6.0f32 * rt3
+    let c3 = 6.0f32 * rt3
+    let out: Vec<f32> = Vec.with_capacity<f32>(it + 1u64)
+    for _ in 0u64..=it {
+        out.push(c0)
+        c0 += c1
+        c1 += c2
+        c2 += c3
+    }
+    return out
+}
+
+priv fn crv_forward_diff_vec(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3], it: u64) -> Vec<[f32; 3]> {
+    let xs = crv_our_forward_diff(a[0], b[0], c[0], d[0], it)
+    let ys = crv_our_forward_diff(a[1], b[1], c[1], d[1], it)
+    let zs = crv_our_forward_diff(a[2], b[2], c[2], d[2], it)
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(xs.len())
+    for i in 0u64..xs.len() {
+        out.push([xs[i], ys[i], zs[i]])
+    }
+    return out
+}
+
+priv fn crv_key_weights(t: f32, ty: i64) -> [f32; 4] {
+    if ty == 1i64 {
+        let t2 = t * t
+        let t3 = t2 * t
+        let fc = 0.71f32
+        return [
+            -fc * t3 + 2.0f32 * fc * t2 - fc * t,
+            (2.0f32 - fc) * t3 + (fc - 3.0f32) * t2 + 1.0f32,
+            (fc - 2.0f32) * t3 + (3.0f32 - 2.0f32 * fc) * t2 + fc * t,
+            fc * t3 - fc * t2,
+        ]
+    }
+    if ty == 2i64 {
+        let t2 = t * t
+        let t3 = t2 * t
+        return [
+            -0.16666666f32 * t3 + 0.5f32 * t2 - 0.5f32 * t + 0.16666666f32,
+            0.5f32 * t3 - t2 + 0.6666667f32,
+            -0.5f32 * t3 + 0.5f32 * t2 + 0.5f32 * t + 0.16666666f32,
+            0.16666666f32 * t3,
+        ]
+    }
+    return [0.0f32, -t + 1.0f32, t, 0.0f32]
+}
+
+priv fn crv_bez_tilt_radius(pts: [crv_BezData], prev: u64, curr: u64, cyclic: bool, tilt_interp: i64, radius_interp: i64, resolu: u64, do_tilt: bool, do_radius: bool) -> Vec<(f32, f32)> {
+    let last = pts.len() - 1u64
+    let pprev = if prev == 0u64 {
+        if cyclic { last } else { prev }
+    } else {
+        prev - 1u64
+    }
+    let next = if curr == last {
+        if cyclic { 0u64 } else { curr }
+    } else {
+        curr + 1u64
+    }
+    let p0 = pts[pprev]
+    let p1 = pts[prev]
+    let p2 = pts[curr]
+    let p3 = pts[next]
+    let out: Vec<(f32, f32)> = Vec.with_capacity<(f32, f32)>(resolu)
+    let dfac = 1.0f32 / resolu.to_f32()
+    let fac = 0.0f32
+    for _ in 0u64..resolu {
+        let tilt = if do_tilt {
+            let val = if tilt_interp == 3i64 {
+                p1.tilt + (p2.tilt - p1.tilt) * (3.0f32 * fac * fac - 2.0f32 * fac * fac * fac)
+            } else {
+                let w = crv_key_weights(fac, tilt_interp)
+                w[0] * p0.tilt + w[1] * p1.tilt + w[2] * p2.tilt + w[3] * p3.tilt
+            }
+            if std.f32.is_finite(val) { val } else { p1.tilt }
+        } else {
+            0.0f32
+        }
+        let radius = if do_radius {
+            let val = if radius_interp == 3i64 {
+                p1.radius + (p2.radius - p1.radius) * (3.0f32 * fac * fac - 2.0f32 * fac * fac * fac)
+            } else {
+                let w = crv_key_weights(fac, radius_interp)
+                w[0] * p0.radius + w[1] * p1.radius + w[2] * p2.radius + w[3] * p3.radius
+            }
+            if std.f32.is_finite(val) { val } else { p1.radius }
+        } else {
+            0.0f32
+        }
+        out.push((tilt, radius))
+        fac += dfac
+    }
+    return out
+}
+
+priv fn crv_basis_nurb(t_in: f32, order: u64, pnts: u64, knots: [f32], mut basis: Vec<f32>) -> (u64, u64) {
+    let orderpluspnts = order + pnts
+    let opp2 = orderpluspnts - 1u64
+    let t = t_in
+    if t < knots[0] {
+        t = knots[0]
+    } else if t > knots[opp2] {
+        t = knots[opp2]
+    }
+    let o2 = order + 1u64
+    let i1 = 0u64
+    let i2 = 0u64
+    for j in 0u64..opp2 {
+        basis[j] = 0.0f32
+    }
+    let i = 0u64
+    while i < opp2 {
+        if knots[i] != knots[i + 1u64] && t >= knots[i] && t <= knots[i + 1u64] {
+            basis[i] = 1.0f32
+            i1 = crv_sat_sub_u64(i, o2)
+            i2 = i
+            i += 1u64
+            while i < opp2 {
+                basis[i] = 0.0f32
+                i += 1u64
+            }
+            break
+        }
+        basis[i] = 0.0f32
+        i += 1u64
+    }
+    if i < basis.len() {
+        basis[i] = 0.0f32
+    }
+    for j in 2u64..=order {
+        if i2 + j >= orderpluspnts {
+            i2 = opp2 - j
+        }
+        if i1 > i2 {
+            continue
+        }
+        for k in i1..=i2 {
+            let bk = basis[k]
+            let d = if bk != 0.0f32 && k + j - 1u64 < knots.len() && knots[k + j - 1u64] != knots[k] {
+                ((t - knots[k]) * bk) / (knots[k + j - 1u64] - knots[k])
+            } else {
+                0.0f32
+            }
+            let bk1 = if k + 1u64 < basis.len() { basis[k + 1u64] } else { 0.0f32 }
+            let e = if bk1 != 0.0f32 && k + j < knots.len() && knots[k + j] != knots[k + 1u64] {
+                ((knots[k + j] - t) * bk1) / (knots[k + j] - knots[k + 1u64])
+            } else {
+                0.0f32
+            }
+            basis[k] = d + e
+        }
+    }
+    let start = std.u64.MAX
+    let end = 0u64
+    if i1 <= i2 {
+        for k in i1..=i2 {
+            if k < basis.len() {
+                let value = basis[k]
+                if value > 0.0f32 {
+                    end = k
+                    if start == std.u64.MAX {
+                        start = k
+                    }
+                }
+            }
+        }
+    }
+    return (start, end)
+}
+
+priv fn crv_nurb_make_curve_impl(points: [crv_BPointData], order: i32, knots: [f32], cyclic: bool, resolu: u64) -> Option<Vec<crv_BevPoint>> {
+    let pntsu = points.len()
+    let order_u = order.to_u64()
+    if order_u < 2u64 || order_u > pntsu || knots.len() < pntsu + order_u {
+        return .None
+    }
+    let segcount = if cyclic { pntsu } else { pntsu - 1u64 }
+    let .Some(total) = bl_checked_mul(resolu, segcount) else {
+        return .None
+    }
+    if total == 0u64 || total > 2147483647u64 {
+        return .None
+    }
+    let ustart = knots[order_u - 1u64]
+    let .Some(po) = bl_checked_add(pntsu, order_u) else {
+        return .None
+    }
+    let uend_idx = if cyclic { po - 1u64 } else { pntsu }
+    if uend_idx >= knots.len() {
+        return .None
+    }
+    let uend = knots[uend_idx]
+    let denom = total.to_f32() - if cyclic { 0.0f32 } else { 1.0f32 }
+    if denom == 0.0f32 {
+        return .None
+    }
+    let ustep = (uend - ustart) / denom
+    let cycl = if cyclic { order_u - 1u64 } else { 0u64 }
+    let pnts_param = pntsu + cycl
+    let basis_len = knots.len() + 1u64
+    let basis = Vec.filled<f32>(basis_len, 0.0f32)
+    let out: Vec<crv_BevPoint> = Vec.with_capacity<crv_BevPoint>(total)
+    let u = ustart
+    for _ in 0u64..total {
+        let (istart, iend) = crv_basis_nurb(u, order_u, pnts_param, knots, mut basis)
+        let weights: Vec<(u64, f32)> = Vec.new<(u64, f32)>()
+        let sumdiv = 0.0f32
+        if iend >= istart {
+            for idx in istart..=iend {
+                let bp_idx = idx % pntsu
+                let bp = points[bp_idx]
+                let value = if idx < basis.len() { basis[idx] } else { 0.0f32 }
+                let w = value * bp.vec[3]
+                weights.push((idx, w))
+                sumdiv += w
+            }
+        }
+        if sumdiv != 0.0f32 && std.f32.abs(sumdiv - 1.0f32) > 1e-6f32 {
+            let nweights: Vec<(u64, f32)> = Vec.with_capacity<(u64, f32)>(weights.len())
+            for wi in 0u64..weights.len() {
+                nweights.push((weights[wi].0, weights[wi].1 / sumdiv))
+            }
+            weights = nweights
+        }
+        let coord: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let tilt = 0.0f32
+        let radius = 0.0f32
+        for wi in 0u64..weights.len() {
+            let idx = weights[wi].0
+            let w = weights[wi].1
+            if w == 0.0f32 {
+                continue
+            }
+            let bp_idx = idx % pntsu
+            let bp = points[bp_idx]
+            coord[0] += w * bp.vec[0]
+            coord[1] += w * bp.vec[1]
+            coord[2] += w * bp.vec[2]
+            tilt += w * bp.tilt
+            radius += w * bp.radius
+        }
+        if !std.f32.is_finite(coord[0]) || !std.f32.is_finite(coord[1]) || !std.f32.is_finite(coord[2]) {
+            return .None
+        }
+        out.push(crv_BevPoint { vec: coord, tilt: tilt, radius: radius })
+        u += ustep
+    }
+    return .Some(out)
+}
+
+priv fn crv_nurb_make_curve(spec: crv_NurbSpec, resolu: u64) -> Option<Vec<crv_BevPoint>> {
+    if spec.tag != crv_NurbTag.Nurbs {
+        return .None
+    }
+    return crv_nurb_make_curve_impl(spec.bpoints, spec.order, spec.knots, spec.cyclic, resolu)
+}
+
+
+priv fn crv_bezier_bev_list_impl(pts: [crv_BezData], cyclic: bool, tilt_interp: i64, radius_interp: i64, resolu: u64, do_tilt: bool, do_radius: bool) -> Option<Vec<crv_BevPoint>> {
+    let n = pts.len()
+    let segcount = if cyclic { n } else { n - 1u64 }
+    let .Some(cap) = bl_checked_mul(segcount, resolu) else {
+        return .None
+    }
+    let out: Vec<crv_BevPoint> = Vec.with_capacity<crv_BevPoint>(cap)
+    let prev0 = if cyclic { n - 1u64 } else { 0u64 }
+    let initial_dir = crv_v_norm(crv_v_sub(pts[prev0].vec[2], pts[prev0].vec[1]))
+    let prev = prev0
+    let curr = if cyclic { 0u64 } else { 1u64 }
+    for _ in 0u64..segcount {
+        let a = pts[prev]
+        let b = pts[curr]
+        if a.h2 == crv_HD_VECT && b.h1 == crv_HD_VECT {
+            out.push(crv_BevPoint {
+                vec: a.vec[1],
+                tilt: if do_tilt { a.tilt } else { 0.0f32 },
+                radius: if do_radius { a.radius } else { 0.0f32 },
+            })
+        } else {
+            let sampled = crv_forward_diff_vec(a.vec[1], a.vec[2], b.vec[0], b.vec[1], resolu)
+            let tr = crv_bez_tilt_radius(pts, prev, curr, cyclic, tilt_interp, radius_interp, resolu, do_tilt, do_radius)
+            for i in 0u64..resolu {
+                out.push(crv_BevPoint {
+                    vec: sampled[i],
+                    tilt: tr[i].0,
+                    radius: tr[i].1,
+                })
+            }
+        }
+        prev = curr
+        curr += 1u64
+        if curr >= n {
+            curr = 0u64
+        }
+    }
+    if !cyclic {
+        let last = pts[n - 1u64]
+        out.push(crv_BevPoint {
+            vec: last.vec[1],
+            tilt: if do_tilt { last.tilt } else { 0.0f32 },
+            radius: if do_radius { last.radius } else { 0.0f32 },
+        })
+        if !out.is_empty() {
+            out[0].dir = initial_dir
+            out[out.len() - 1u64].dir = crv_v_norm(crv_v_sub(last.vec[1], last.vec[0]))
+        }
+    }
+    return .Some(out)
+}
+
+priv fn crv_bezier_bev_list(spec: crv_NurbSpec, resolu: u64, do_tilt: bool, do_radius: bool) -> Option<Vec<crv_BevPoint>> {
+    if spec.tag != crv_NurbTag.Bezier {
+        return .None
+    }
+    return crv_bezier_bev_list_impl(spec.bezpts, spec.cyclic, spec.tilt_interp, spec.radius_interp, resolu, do_tilt, do_radius)
+}
+
+priv fn crv_make_bev_list(spec: crv_NurbSpec, cu_3d: bool, do_radius: bool, twist_mode: i64, _twist_smooth: f32) -> Option<Option<(Vec<crv_BevPoint>, bool)>> {
+    let resolu = spec.resolution.to_u64()
+    let cyclic = spec.cyclic
+    let points: Vec<crv_BevPoint> = if spec.tag == crv_NurbTag.Poly {
+        let v: Vec<crv_BevPoint> = Vec.with_capacity<crv_BevPoint>(spec.bpoints.len())
+        for i in 0u64..spec.bpoints.len() {
+            let bp = spec.bpoints[i]
+            v.push(crv_BevPoint {
+                vec: [bp.vec[0], bp.vec[1], bp.vec[2]],
+                tilt: bp.tilt,
+                radius: if do_radius { bp.radius } else { 0.0f32 },
+            })
+        }
+        if !cyclic && v.len() >= 2u64 {
+            v[0].dir = crv_v_norm(crv_v_sub(v[1].vec, v[0].vec))
+            let n = v.len()
+            v[n - 1u64].dir = crv_v_norm(crv_v_sub(v[n - 1u64].vec, v[n - 2u64].vec))
+        }
+        v
+    } else if spec.tag == crv_NurbTag.Bezier {
+        let .Some(v) = crv_bezier_bev_list(spec, resolu, cu_3d, do_radius) else {
+            return .None
+        }
+        v
+    } else {
+        let .Some(v) = crv_nurb_make_curve(spec, resolu) else {
+            return .None
+        }
+        if !cyclic && v.len() >= 2u64 {
+            let c: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+            if spec.tag == crv_NurbTag.Nurbs {
+                for i in 0u64..spec.bpoints.len() {
+                    let p = spec.bpoints[i]
+                    c.push([p.vec[0], p.vec[1], p.vec[2]])
+                }
+            }
+            if c.len() >= 2u64 {
+                v[0].dir = crv_v_norm(crv_v_sub(c[1], c[0]))
+                let n = c.len()
+                v[v.len() - 1u64].dir = crv_v_norm(crv_v_sub(c[n - 1u64], c[n - 2u64]))
+            }
+        }
+        v
+    }
+
+    if spec.tag == crv_NurbTag.Bezier {
+        if !cyclic && !points.is_empty() {
+            points[0].dir = crv_v_norm(crv_v_sub(spec.bezpts[0].vec[2], spec.bezpts[0].vec[1]))
+        }
+        if twist_mode == crv_CU_TWIST_TANGENT {
+            let n = spec.bezpts.len()
+            let prev = if cyclic { n - 1u64 } else { 0u64 }
+            let curr = if cyclic { 0u64 } else { 1u64 }
+            let segcount = if cyclic { n } else { n - 1u64 }
+            let cursor = 0u64
+            for _ in 0u64..segcount {
+                let a = spec.bezpts[prev]
+                let b = spec.bezpts[curr]
+                if a.h2 == crv_HD_VECT && b.h1 == crv_HD_VECT {
+                    cursor += 1u64
+                } else {
+                    for aidx in 0u64..resolu {
+                        let t = aidx.to_f32() / resolu.to_f32()
+                        if cursor < points.len() {
+                            let d0 = (-6.0f32 * t + 6.0f32) * a.vec[1][0]
+                                + (18.0f32 * t - 12.0f32) * a.vec[2][0]
+                                + (-18.0f32 * t + 6.0f32) * b.vec[0][0]
+                                + (6.0f32 * t) * b.vec[1][0]
+                            let d1 = (-6.0f32 * t + 6.0f32) * a.vec[1][1]
+                                + (18.0f32 * t - 12.0f32) * a.vec[2][1]
+                                + (-18.0f32 * t + 6.0f32) * b.vec[0][1]
+                                + (6.0f32 * t) * b.vec[1][1]
+                            let d2 = (-6.0f32 * t + 6.0f32) * a.vec[1][2]
+                                + (18.0f32 * t - 12.0f32) * a.vec[2][2]
+                                + (-18.0f32 * t + 6.0f32) * b.vec[0][2]
+                                + (6.0f32 * t) * b.vec[1][2]
+                            points[cursor].tan = crv_v_norm([d0, d1, d2])
+                        }
+                        cursor += 1u64
+                    }
+                }
+                prev = curr
+                curr += 1u64
+                if curr >= n {
+                    curr = 0u64
+                }
+            }
+        }
+    }
+
+    if points.is_empty() {
+        return .Some(.None)
+    }
+    let threshold = 1e-5f32 / resolu.to_f32()
+    let n = points.len()
+    if cyclic {
+        let p0 = n - 1u64
+        for p1 in 0u64..n {
+            if std.f32.abs(points[p0].vec[0] - points[p1].vec[0]) <= threshold
+                && std.f32.abs(points[p0].vec[1] - points[p1].vec[1]) <= threshold
+                && std.f32.abs(points[p0].vec[2] - points[p1].vec[2]) <= threshold {
+                points[p0].dupe = true
+            }
+            p0 = p1
+        }
+    } else {
+        for i in 0u64..n.saturating_sub(1u64) {
+            if std.f32.abs(points[i].vec[0] - points[i + 1u64].vec[0]) <= threshold
+                && std.f32.abs(points[i].vec[1] - points[i + 1u64].vec[1]) <= threshold
+                && std.f32.abs(points[i].vec[2] - points[i + 1u64].vec[2]) <= threshold {
+                points[i].dupe = true
+            }
+        }
+    }
+    let kept: Vec<crv_BevPoint> = Vec.with_capacity<crv_BevPoint>(points.len())
+    for i in 0u64..points.len() {
+        if !points[i].dupe {
+            kept.push(points[i])
+        }
+    }
+    let points2 = kept
+    if points2.is_empty() {
+        return .Some(.None)
+    }
+    return .Some(.Some((points2, cyclic)))
+}
+
+priv fn crv_wire_displist(spec: crv_NurbSpec) -> Option<Option<crv_DispList>> {
+    let resolu = spec.resolution.to_u64()
+    let cyclic = spec.cyclic
+    if spec.tag == crv_NurbTag.Poly {
+        let verts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(spec.bpoints.len())
+        for i in 0u64..spec.bpoints.len() {
+            let p = spec.bpoints[i]
+            verts.push([p.vec[0], p.vec[1], p.vec[2]])
+        }
+        let kind = if cyclic && spec.bpoints.len() != 2u64 { crv_Kind.Poly } else { crv_Kind.Segm }
+        return .Some(.Some(crv_DispList {
+            kind: kind,
+            verts: verts,
+            parts: 1u64,
+            nr: spec.bpoints.len(),
+            flags: 0u32,
+            col: spec.mat_nr,
+            rt: 0i64,
+            tris: Vec.new<[i32; 3]>(),
+        }))
+    }
+    if spec.tag == crv_NurbTag.Bezier {
+        let pts = spec.bezpts
+        let n = pts.len()
+        let samples_len = 0u64
+        for i in 1u64..n {
+            let prev = pts[i - 1u64]
+            let cur = pts[i]
+            if prev.h2 == crv_HD_VECT && cur.h1 == crv_HD_VECT {
+                let .Some(nx) = bl_checked_add(samples_len, 1u64) else { return .None }
+                samples_len = nx
+            } else {
+                let .Some(nx) = bl_checked_add(samples_len, resolu) else { return .None }
+                samples_len = nx
+            }
+        }
+        if cyclic {
+            if pts[0].h1 == crv_HD_VECT && pts[n - 1u64].h2 == crv_HD_VECT {
+                let .Some(nx) = bl_checked_add(samples_len, 1u64) else { return .None }
+                samples_len = nx
+            } else {
+                let .Some(nx) = bl_checked_add(samples_len, resolu) else { return .None }
+                samples_len = nx
+            }
+        } else {
+            let .Some(nx) = bl_checked_add(samples_len, 1u64) else { return .None }
+            samples_len = nx
+        }
+        let use_cyclic_sample = cyclic && samples_len != 2u64
+        let verts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(samples_len)
+        for i in 1u64..n {
+            let prev = pts[i - 1u64]
+            let cur = pts[i]
+            if prev.h2 == crv_HD_VECT && cur.h1 == crv_HD_VECT {
+                verts.push(prev.vec[1])
+            } else {
+                let s = crv_forward_diff_vec(prev.vec[1], prev.vec[2], cur.vec[0], cur.vec[1], resolu)
+                for k in 0u64..resolu {
+                    verts.push(s[k])
+                }
+            }
+        }
+        if cyclic {
+            if pts[0].h1 == crv_HD_VECT && pts[n - 1u64].h2 == crv_HD_VECT {
+                verts.push(pts[n - 1u64].vec[1])
+            } else {
+                let s = crv_forward_diff_vec(pts[n - 1u64].vec[1], pts[n - 1u64].vec[2], pts[0].vec[0], pts[0].vec[1], resolu)
+                for k in 0u64..resolu {
+                    verts.push(s[k])
+                }
+            }
+        } else {
+            verts.push(pts[n - 1u64].vec[1])
+        }
+        let nr = verts.len()
+        let kind = if use_cyclic_sample { crv_Kind.Poly } else { crv_Kind.Segm }
+        return .Some(.Some(crv_DispList {
+            kind: kind,
+            verts: verts,
+            parts: 1u64,
+            nr: nr,
+            flags: 0u32,
+            col: spec.mat_nr,
+            rt: 0i64,
+            tris: Vec.new<[i32; 3]>(),
+        }))
+    }
+    let segcount = if cyclic { spec.pntsu } else { spec.pntsu - 1u64 }
+    let .Some(len) = bl_checked_mul(resolu, segcount) else {
+        return .None
+    }
+    if len == 0u64 || len > 2147483647u64 {
+        return .None
+    }
+    let .Some(curve) = crv_nurb_make_curve(spec, resolu) else {
+        return .None
+    }
+    let verts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(curve.len())
+    for i in 0u64..curve.len() {
+        verts.push(curve[i].vec)
+    }
+    let nr = verts.len()
+    let kind = if cyclic { crv_Kind.Poly } else { crv_Kind.Segm }
+    return .Some(.Some(crv_DispList {
+        kind: kind,
+        verts: verts,
+        parts: 1u64,
+        nr: nr,
+        flags: 0u32,
+        col: spec.mat_nr,
+        rt: 0i64,
+        tris: Vec.new<[i32; 3]>(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Bevel profile and orientation
+// ---------------------------------------------------------------------------
+
+priv fn crv_make_bevel_shapes(extrude: f32, bevel: f32, bevresol: i32, cu_flag: i64) -> Vec<crv_BevelShape> {
+    let out: Vec<crv_BevelShape> = Vec.new<crv_BevelShape>()
+    let use_extrude = extrude != 0.0f32
+    let use_bevel = bevel != 0.0f32
+    let fill: crv_FillType = if cu_flag & (crv_CU_FRONT | crv_CU_BACK) == 0i64 {
+        crv_FillType.Full
+    } else if cu_flag & crv_CU_FRONT != 0i64 && cu_flag & crv_CU_BACK != 0i64 {
+        crv_FillType.Half
+    } else if cu_flag & crv_CU_FRONT != 0i64 {
+        crv_FillType.Front
+    } else {
+        crv_FillType.Back
+    }
+    if use_extrude && !use_bevel {
+        let pts: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+        pts.push([0.0f32, 0.0f32, -extrude])
+        pts.push([0.0f32, 0.0f32, extrude])
+        out.push(crv_BevelShape { pts: pts, poly: false, flags: crv_DL_FRONT_CURVE | crv_DL_BACK_CURVE })
+        return out
+    }
+    if !use_extrude && !use_bevel {
+        return out
+    }
+    let bevresol_u = bevresol.to_u64()
+    if !use_extrude && fill is crv_FillType.Full {
+        let nr = 4u64 + 2u64 * bevresol_u
+        let dangle = 2.0f32 * std.f32.PI / nr.to_f32()
+        let angle = -(nr.to_f32() - 1.0f32) * dangle
+        let pts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(nr)
+        for _ in 0u64..nr {
+            pts.push([0.0f32, std.f32.cos(angle) * bevel, std.f32.sin(angle) * bevel])
+            angle += dangle
+        }
+        out.push(crv_BevelShape { pts: pts, poly: true, flags: crv_DL_BACK_CURVE })
+        return out
+    }
+    let qn = bevresol_u + 1u64
+    let dangle = std.f32.HALF_PI / qn.to_f32()
+    let qx: Vec<f32> = Vec.with_capacity<f32>(qn)
+    let qy: Vec<f32> = Vec.with_capacity<f32>(qn)
+    let angle = 0.0f32
+    for _ in 0u64..qn {
+        qx.push(std.f32.cos(angle) * bevel)
+        qy.push(std.f32.sin(angle) * bevel)
+        angle += dangle
+    }
+    let pts: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    if fill is crv_FillType.Back || fill is crv_FillType.Half || fill is crv_FillType.Full {
+        pts.push([0.0f32, 0.0f32, -extrude - bevel])
+        let k = qn
+        while k > 0u64 {
+            k -= 1u64
+            pts.push([0.0f32, qx[k], -qy[k] - extrude])
+        }
+    }
+    if use_extrude && (fill is crv_FillType.Front || fill is crv_FillType.Back) {
+        let z = if fill is crv_FillType.Front { -extrude } else { extrude }
+        pts.push([0.0f32, bevel, z])
+    }
+    if fill is crv_FillType.Front || fill is crv_FillType.Half || fill is crv_FillType.Full {
+        let start = if !use_extrude && (fill is crv_FillType.Half || fill is crv_FillType.Full) { 1u64 } else { 0u64 }
+        for i in start..qn {
+            pts.push([0.0f32, qx[i], qy[i] + extrude])
+        }
+        pts.push([0.0f32, 0.0f32, extrude + bevel])
+    }
+    if fill is crv_FillType.Full {
+        let k = qn
+        while k > 1u64 {
+            k -= 1u64
+            pts.push([0.0f32, -qx[k], qy[k] + extrude])
+        }
+        if use_extrude {
+            pts.push([0.0f32, -bevel, extrude])
+        }
+        for i in 0u64..qn {
+            pts.push([0.0f32, -qx[i], -qy[i] - extrude])
+        }
+    }
+    let flags = if fill is crv_FillType.Full || fill is crv_FillType.Half {
+        crv_DL_FRONT_CURVE | crv_DL_BACK_CURVE
+    } else if fill is crv_FillType.Front {
+        crv_DL_FRONT_CURVE
+    } else {
+        crv_DL_BACK_CURVE
+    }
+    let poly = fill is crv_FillType.Full
+    out.push(crv_BevelShape { pts: pts, poly: poly, flags: flags })
+    return out
+}
+
+priv fn crv_v_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn crv_v_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn crv_v_mul(a: [f32; 3], s: f32) -> [f32; 3] {
+    return [a[0] * s, a[1] * s, a[2] * s]
+}
+
+priv fn crv_v_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn crv_v_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    return [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn crv_v_len(a: [f32; 3]) -> f32 {
+    return std.f32.sqrt(crv_v_dot(a, a))
+}
+
+priv fn crv_v_norm(a: [f32; 3]) -> [f32; 3] {
+    let l = crv_v_len(a)
+    if l > 0.0f32 {
+        return crv_v_mul(a, 1.0f32 / l)
+    }
+    return [0.0f32, 0.0f32, 0.0f32]
+}
+
+priv fn crv_v_is_zero(a: [f32; 3]) -> bool {
+    return a[0] == 0.0f32 && a[1] == 0.0f32 && a[2] == 0.0f32
+}
+
+priv fn crv_v_angle(a: [f32; 3], b: [f32; 3]) -> f32 {
+    if crv_v_is_zero(a) || crv_v_is_zero(b) {
+        return 0.0f32
+    }
+    return std.f32.acos(std.f32.clamp(crv_v_dot(a, b), -1.0f32, 1.0f32))
+}
+
+priv fn crv_bisect(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    let d1 = crv_v_norm(crv_v_sub(b, a))
+    let d2 = crv_v_norm(crv_v_sub(c, b))
+    return crv_v_norm(crv_v_add(d1, d2))
+}
+
+priv fn crv_qt_unit() -> [f32; 4] {
+    return [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+priv fn crv_qt_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    return [
+        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+        a[0] * b[2] + a[2] * b[0] + a[3] * b[1] - a[1] * b[3],
+        a[0] * b[3] + a[3] * b[0] + a[1] * b[2] - a[2] * b[1],
+    ]
+}
+
+priv fn crv_qt_mul_vec(q: [f32; 4], r: [f32; 3]) -> [f32; 3] {
+    let t0 = -q[1] * r[0] - q[2] * r[1] - q[3] * r[2]
+    let t1 = q[0] * r[0] + q[2] * r[2] - q[3] * r[1]
+    let t2 = q[0] * r[1] + q[3] * r[0] - q[1] * r[2]
+    let r2 = q[0] * r[2] + q[1] * r[1] - q[2] * r[0]
+    let o1 = t0 * -q[1] + t1 * q[0] - t2 * q[3] + r2 * q[2]
+    let o2 = t0 * -q[2] + t2 * q[0] - r2 * q[1] + t1 * q[3]
+    let o3 = t0 * -q[3] + r2 * q[0] - t1 * q[2] + t2 * q[1]
+    return [o1, o2, o3]
+}
+
+priv fn crv_qt_normalize(q: [f32; 4]) -> [f32; 4] {
+    let l = std.f32.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if l > 0.0f32 {
+        return [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
+    }
+    return crv_qt_unit()
+}
+
+priv fn crv_qt_slerp(q1: [f32; 4], q2_in: [f32; 4], t: f32) -> [f32; 4] {
+    if t <= 0.0f32 {
+        return q1
+    }
+    if t >= 1.0f32 {
+        return q2_in
+    }
+    let q2 = q2_in
+    let dot = q1[0] * q2[0] + q1[1] * q2[1] + q1[2] * q2[2] + q1[3] * q2[3]
+    if dot < 0.0f32 {
+        dot = -dot
+        q2 = [-q2[0], -q2[1], -q2[2], -q2[3]]
+    }
+    if dot < 0.9995f32 {
+        let angle = std.f32.acos(std.f32.clamp(dot, -1.0f32, 1.0f32))
+        let sin_a = std.f32.sin(angle)
+        if sin_a > 1e-7f32 {
+            let w1 = std.f32.sin((1.0f32 - t) * angle) / sin_a
+            let w2 = std.f32.sin(t * angle) / sin_a
+            return [
+                w1 * q1[0] + w2 * q2[0],
+                w1 * q1[1] + w2 * q2[1],
+                w1 * q1[2] + w2 * q2[2],
+                w1 * q1[3] + w2 * q2[3],
+            ]
+        }
+    }
+    return crv_qt_normalize([
+        q1[0] + t * (q2[0] - q1[0]),
+        q1[1] + t * (q2[1] - q1[1]),
+        q1[2] + t * (q2[2] - q1[2]),
+        q1[3] + t * (q2[3] - q1[3]),
+    ])
+}
+
+priv fn crv_qt_axis_angle(axis: [f32; 3], angle: f32) -> [f32; 4] {
+    let l = crv_v_len(axis)
+    if l == 0.0f32 {
+        return crv_qt_unit()
+    }
+    let n = crv_v_mul(axis, 1.0f32 / l)
+    let phi = 0.5f32 * angle
+    let s = std.f32.sin(phi)
+    return [std.f32.cos(phi), n[0] * s, n[1] * s, n[2] * s]
+}
+
+priv fn crv_qt_to_mat3(q: [f32; 4]) -> [[f32; 3]; 3] {
+    let sqrt2 = 1.4142135623730951f32
+    let q0 = sqrt2 * q[0]
+    let q1 = sqrt2 * q[1]
+    let q2 = sqrt2 * q[2]
+    let q3 = sqrt2 * q[3]
+    let qda = q0 * q1
+    let qdb = q0 * q2
+    let qdc = q0 * q3
+    let qaa = q1 * q1
+    let qab = q1 * q2
+    let qac = q1 * q3
+    let qbb = q2 * q2
+    let qbc = q2 * q3
+    let qcc = q3 * q3
+    return [
+        [1.0f32 - qbb - qcc, qdc + qab, -qdb + qac],
+        [-qdc + qab, 1.0f32 - qaa - qcc, qda + qbc],
+        [qdb + qac, -qda + qbc, 1.0f32 - qaa - qbb],
+    ]
+}
+
+priv fn crv_qt_interp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let cosom = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+    let quat = a
+    if cosom < 0.0f32 {
+        cosom = -cosom
+        quat = [-a[0], -a[1], -a[2], -a[3]]
+    }
+    let w0 = 1.0f32 - t
+    let w1 = t
+    if std.f32.abs(cosom) < 1.0f32 - 1e-4f32 {
+        let omega = std.f32.acos(std.f32.clamp(cosom, -1.0f32, 1.0f32))
+        let sinom = std.f32.sin(omega)
+        w0 = std.f32.sin((1.0f32 - t) * omega) / sinom
+        w1 = std.f32.sin(t * omega) / sinom
+    }
+    return [
+        w0 * quat[0] + w1 * b[0],
+        w0 * quat[1] + w1 * b[1],
+        w0 * quat[2] + w1 * b[2],
+        w0 * quat[3] + w1 * b[3],
+    ]
+}
+
+priv fn crv_qt_vec_to_quat_zup(vec: [f32; 3]) -> [f32; 4] {
+    let eps = 1e-4f32
+    let len = crv_v_len(vec)
+    if len == 0.0f32 {
+        return crv_qt_unit()
+    }
+    let tvec = vec
+    let nor = [-tvec[1], tvec[0], 0.0f32]
+    if std.f32.abs(tvec[0]) + std.f32.abs(tvec[1]) < eps {
+        nor = [1.0f32, 0.0f32, 0.0f32]
+    }
+    let co = std.f32.clamp(tvec[2] / len, -1.0f32, 1.0f32)
+    let nor2 = crv_v_norm(nor)
+    let phi = 0.5f32 * std.f32.acos(co)
+    let q = [std.f32.cos(phi), nor2[0] * std.f32.sin(phi), nor2[1] * std.f32.sin(phi), nor2[2] * std.f32.sin(phi)]
+    let m = crv_qt_to_mat3(q)
+    let angle = -0.5f32 * std.f32.atan2(-m[2][0], -m[2][1])
+    let c = std.f32.cos(angle)
+    let s = std.f32.sin(angle) / len
+    let q2 = [c, tvec[0] * s, tvec[1] * s, tvec[2] * s]
+    return crv_qt_normalize(crv_qt_mul(q2, q))
+}
+
+
+priv fn crv_calc_bevfac_spline_mapping(bl: [crv_BevPoint], bevfac: f32, spline_length: f32) -> (u64, f32) {
+    let nr = bl.len()
+    if nr <= 1u64 || spline_length <= 0.0f32 {
+        return (0u64, 0.0f32)
+    }
+    let len_target = bevfac * spline_length
+    let len = 0.0f32
+    let i = 0u64
+    while i + 1u64 < nr {
+        let off = crv_v_len(crv_v_sub(bl[i + 1u64].vec, bl[i].vec))
+        let len_next = len + off
+        if len_next > len_target {
+            let blend = if off > 0.0f32 { (len_target - len) / off } else { 0.0f32 }
+            return (i, blend)
+        }
+        len = len_next
+        i += 1u64
+    }
+    return (nr - 1u64, 0.0f32)
+}
+
+priv fn crv_calc_bevfac_segment_mapping(bl: [crv_BevPoint], seglen: [f32], segbevcount: [u64], bevfac: f32, spline_length: f32) -> (u64, f32) {
+    let nr = bl.len()
+    if nr <= 1u64 || spline_length <= 0.0f32 {
+        return (0u64, 0.0f32)
+    }
+    let normsum = 0.0f32
+    let bevcount = 0u64
+    let bev_fl = bevfac * (nr - 1u64).to_f32()
+    let r_bev = if bev_fl.to_u64() < nr - 1u64 { bev_fl.to_u64() } else { nr - 1u64 }
+    let r_blend = std.f32.clamp(bev_fl - r_bev.to_f32(), 0.0f32, 1.0f32)
+    let zlen = if seglen.len() < segbevcount.len() { seglen.len() } else { segbevcount.len() }
+    for j in 0u64..zlen {
+        if bevcount >= nr - 1u64 {
+            break
+        }
+        let sl = seglen[j]
+        let sc = segbevcount[j]
+        let normlen = sl / spline_length
+        if normsum + normlen > bevfac && normlen > 0.0f32 {
+            let fl = bevcount.to_f32() + (bevfac - normsum) / normlen * sc.to_f32()
+            let rb = if fl.to_u64() < nr - 1u64 { fl.to_u64() } else { nr - 1u64 }
+            r_bev = rb
+            r_blend = std.f32.clamp(fl - rb.to_f32(), 0.0f32, 1.0f32)
+            break
+        }
+        normsum += normlen
+        bevcount += sc
+    }
+    return (r_bev, r_blend)
+}
+
+priv fn crv_calc_bevfac_mapping(bl: [crv_BevPoint], spec: crv_NurbSpec, bevfac1: f32, bevfac2: f32, map1: i64, map2: i64) -> (u64, f32, u64, f32) {
+    let nr = bl.len()
+    let minf = std.f32.min(bevfac1, bevfac2)
+    let maxf = std.f32.max(bevfac1, bevfac2)
+    if nr <= 1u64 || (minf == 0.0f32 && maxf == 1.0f32) {
+        return (0u64, 1.0f32, nr, 1.0f32)
+    }
+    let need_len = map1 == crv_CU_BEVFAC_MAP_SEGMENT || map1 == crv_CU_BEVFAC_MAP_SPLINE
+        || map2 == crv_CU_BEVFAC_MAP_SEGMENT || map2 == crv_CU_BEVFAC_MAP_SPLINE
+    let segbevcount: Vec<u64> = Vec.new<u64>()
+    let seglen: Vec<f32> = Vec.new<f32>()
+    let total_length = 0.0f32
+    if need_len {
+        let segs0 = spec.pntsu.saturating_sub(1u64)
+        let segs = if segs0 < 1u64 { 1u64 } else { segs0 }
+        let resolu0 = if spec.resolution > 0i32 { spec.resolution.to_u64() } else { 1u64 }
+        let resolu = if resolu0 < 1u64 { 1u64 } else { resolu0 }
+        let steps_total = nr - 1u64
+        if spec.tag == crv_NurbTag.Poly {
+            for _ in 0u64..steps_total {
+                segbevcount.push(1u64)
+            }
+        } else if spec.tag == crv_NurbTag.Bezier {
+            let pts = spec.bezpts
+            let rem = steps_total
+            for s in 0u64..pts.len().saturating_sub(1u64) {
+                let want = if pts[s].h2 == crv_HD_VECT && pts[s + 1u64].h1 == crv_HD_VECT { 1u64 } else { resolu }
+                let c = if want < rem { want } else { rem }
+                segbevcount.push(c)
+                rem = crv_sat_sub_u64(rem, c)
+            }
+            if rem > 0u64 && !segbevcount.is_empty() {
+                let li = segbevcount.len() - 1u64
+                segbevcount[li] += rem
+            }
+        } else {
+            let rem = steps_total
+            for sidx in 0u64..segs {
+                let c = if sidx + 1u64 == segs { rem } else if resolu < rem { resolu } else { rem }
+                segbevcount.push(c)
+                rem = crv_sat_sub_u64(rem, c)
+            }
+        }
+        let cursor = 0u64
+        for j in 0u64..segbevcount.len() {
+            let sc = segbevcount[j]
+            let sl = 0.0f32
+            for k in 0u64..sc {
+                if cursor + k + 1u64 < nr {
+                    sl += crv_v_len(crv_v_sub(bl[cursor + k + 1u64].vec, bl[cursor + k].vec))
+                }
+            }
+            cursor += sc
+            seglen.push(sl)
+            total_length += sl
+        }
+    }
+
+    let start = 0u64
+    let first_blend = 1.0f32
+    let end = 0u64
+    let last_blend = 1.0f32
+    if map1 == crv_CU_BEVFAC_MAP_SEGMENT {
+        let (s, b) = crv_calc_bevfac_segment_mapping(bl, seglen, segbevcount, bevfac1, total_length)
+        start = s
+        first_blend = 1.0f32 - b
+    } else if map1 == crv_CU_BEVFAC_MAP_SPLINE {
+        let (s, b) = crv_calc_bevfac_spline_mapping(bl, bevfac1, total_length)
+        start = s
+        first_blend = 1.0f32 - b
+    } else {
+        let start_fl = bevfac1 * (nr - 1u64).to_f32()
+        let s = if start_fl.to_u64() < nr - 1u64 { start_fl.to_u64() } else { nr - 1u64 }
+        start = s
+        first_blend = 1.0f32 - (start_fl - s.to_f32())
+    }
+    if map2 == crv_CU_BEVFAC_MAP_SEGMENT {
+        let (e, b) = crv_calc_bevfac_segment_mapping(bl, seglen, segbevcount, bevfac2, total_length)
+        end = e
+        last_blend = b
+    } else if map2 == crv_CU_BEVFAC_MAP_SPLINE {
+        let (e, b) = crv_calc_bevfac_spline_mapping(bl, bevfac2, total_length)
+        end = e
+        last_blend = b
+    } else {
+        let end_fl = bevfac2 * (nr - 1u64).to_f32()
+        let e = if end_fl.to_u64() < nr - 1u64 { end_fl.to_u64() } else { nr - 1u64 }
+        end = e
+        last_blend = end_fl - e.to_f32()
+    }
+    if end < start || (end == start && last_blend < 1.0f32 - first_blend) {
+        let tmps = start
+        start = end
+        end = tmps
+        let tmpf = last_blend
+        last_blend = 1.0f32 - first_blend
+        first_blend = 1.0f32 - tmpf
+    }
+    let steps = end + 2u64 - start
+    if start + steps > nr {
+        steps = nr - start
+        last_blend = 1.0f32
+    }
+    return (start, first_blend, steps, last_blend)
+}
+
+priv fn crv_calc_bevel_sin_cos(x1_in: f32, y1_in: f32, x2_in: f32, y2_in: f32) -> (f32, f32) {
+    let t01 = std.f32.sqrt(x1_in * x1_in + y1_in * y1_in)
+    let t02 = std.f32.sqrt(x2_in * x2_in + y2_in * y2_in)
+    let t01n = if t01 == 0.0f32 { 1.0f32 } else { t01 }
+    let t02n = if t02 == 0.0f32 { 1.0f32 } else { t02 }
+    let x1 = x1_in / t01n
+    let y1 = y1_in / t01n
+    let x2 = x2_in / t02n
+    let y2 = y2_in / t02n
+    let dot = x1 * x2 + y1 * y2
+    let half0 = if std.f32.abs(dot) >= 1.0f32 {
+        std.f32.HALF_PI
+    } else {
+        std.f32.acos(std.f32.clamp(dot, -1.0f32, 1.0f32)) / 2.0f32
+    }
+    let half1 = std.f32.sin(half0)
+    let half = if half1 == 0.0f32 { 1.0f32 } else { half1 }
+    let x3 = x1 - x2
+    let y3 = y1 - y2
+    let x3n = 0.0f32
+    let y3n = 0.0f32
+    if x3 == 0.0f32 && y3 == 0.0f32 {
+        x3n = y1
+        y3n = -x1
+    } else {
+        let l = std.f32.sqrt(x3 * x3 + y3 * y3)
+        x3n = x3 / l
+        y3n = y3 / l
+    }
+    return (-y3n / half, x3n / half)
+}
+
+priv fn crv_orient_2d_or_3d(mut bl: Vec<crv_BevPoint>, cyclic: bool, cu_3d: bool, twist_mode: i64, twist_smooth: f32, resolu: i32) {
+    let n = bl.len()
+    if n == 0u64 {
+        return
+    }
+    if cu_3d {
+        if n < 2u64 {
+            bl[0].quat = crv_qt_unit()
+        } else if n == 2u64 {
+            crv_make_bevel_list_segment_3d(mut bl)
+        } else {
+            let smooth_i = std.f32.trunc(resolu.to_f32() * twist_smooth).to_i64()
+            let smooth_iter = if smooth_i > 0i64 { smooth_i.to_u64() } else { 0u64 }
+            crv_make_bevel_list_3d(mut bl, cyclic, smooth_iter, twist_mode)
+        }
+    } else if n < 2u64 {
+        bl[0].quat = crv_qt_unit()
+    } else if n == 2u64 {
+        crv_make_bevel_list_segment_2d(mut bl)
+    } else {
+        crv_make_bevel_list_2d(mut bl, cyclic)
+    }
+}
+
+priv fn crv_make_bevel_list_segment_3d(mut bl: Vec<crv_BevPoint>) {
+    let dir = crv_v_norm(crv_v_sub(bl[1].vec, bl[0].vec))
+    bl[1].dir = dir
+    bl[1].quat = crv_qt_normalize(crv_qt_mul(crv_qt_axis_angle(dir, bl[1].tilt), crv_qt_vec_to_quat_zup(dir)))
+    bl[0].dir = dir
+    bl[0].quat = crv_qt_normalize(crv_qt_mul(crv_qt_axis_angle(dir, bl[0].tilt), crv_qt_vec_to_quat_zup(dir)))
+}
+
+priv fn crv_make_bevel_list_segment_2d(mut bl: Vec<crv_BevPoint>) {
+    let x1 = bl[1].vec[0] - bl[0].vec[0]
+    let y1 = bl[1].vec[1] - bl[0].vec[1]
+    let (sina, cosa) = crv_calc_bevel_sin_cos(x1, y1, -x1, -y1)
+    bl[1].sina = sina
+    bl[1].cosa = cosa
+    bl[0].sina = sina
+    bl[0].cosa = cosa
+    crv_make_bevel_list_segment_3d(mut bl)
+}
+
+priv fn crv_make_bevel_list_2d(mut bl: Vec<crv_BevPoint>, cyclic: bool) {
+    let n = bl.len()
+    if cyclic {
+        let i0 = n - 1u64
+        let i1 = 0u64
+        let i2 = 1u64
+        for _ in 0u64..n {
+            let x1 = bl[i1].vec[0] - bl[i0].vec[0]
+            let x2 = bl[i1].vec[0] - bl[i2].vec[0]
+            let y1 = bl[i1].vec[1] - bl[i0].vec[1]
+            let y2 = bl[i1].vec[1] - bl[i2].vec[1]
+            let (s, c) = crv_calc_bevel_sin_cos(x1, y1, x2, y2)
+            bl[i1].sina = s
+            bl[i1].cosa = c
+            let d = crv_bisect(bl[i0].vec, bl[i1].vec, bl[i2].vec)
+            bl[i1].dir = d
+            bl[i1].quat = crv_qt_vec_to_quat_zup(d)
+            i0 = i1
+            i1 = i2
+            i2 = (i2 + 1u64) % n
+        }
+    } else {
+        for i in 1u64..(n - 1u64) {
+            let x1 = bl[i].vec[0] - bl[i - 1u64].vec[0]
+            let x2 = bl[i].vec[0] - bl[i + 1u64].vec[0]
+            let y1 = bl[i].vec[1] - bl[i - 1u64].vec[1]
+            let y2 = bl[i].vec[1] - bl[i + 1u64].vec[1]
+            let (s, c) = crv_calc_bevel_sin_cos(x1, y1, x2, y2)
+            bl[i].sina = s
+            bl[i].cosa = c
+            let d = crv_bisect(bl[i - 1u64].vec, bl[i].vec, bl[i + 1u64].vec)
+            bl[i].dir = d
+            bl[i].quat = crv_qt_vec_to_quat_zup(d)
+        }
+        for k in 0u64..2u64 {
+            let idx = if k == 0u64 { 0u64 } else { n - 1u64 }
+            let angle = std.f32.atan2(bl[idx].dir[0], bl[idx].dir[1]) - std.f32.HALF_PI
+            bl[idx].sina = std.f32.sin(angle)
+            bl[idx].cosa = std.f32.cos(angle)
+            bl[idx].quat = crv_qt_vec_to_quat_zup(bl[idx].dir)
+        }
+    }
+}
+
+priv fn crv_bevel_list_calc_bisect(mut bl: Vec<crv_BevPoint>, cyclic: bool) {
+    let n = bl.len()
+    if n < 2u64 {
+        return
+    }
+    if cyclic {
+        let i2 = 0u64
+        let i1 = n - 1u64
+        let i0 = i1 - 1u64
+        for _ in 0u64..n {
+            let d = crv_bisect(bl[i0].vec, bl[i1].vec, bl[i2].vec)
+            bl[i1].dir = d
+            i0 = i1
+            i1 = i2
+            i2 = (i2 + 1u64) % n
+        }
+    } else {
+        for i in 1u64..(n - 1u64) {
+            let d = crv_bisect(bl[i - 1u64].vec, bl[i].vec, bl[i + 1u64].vec)
+            bl[i].dir = d
+        }
+        if crv_v_is_zero(bl[0].dir) {
+            let d = crv_v_norm(crv_v_sub(bl[1].vec, bl[0].vec))
+            let nd = if crv_v_len(d) == 0.0f32 { bl[1].dir } else { d }
+            bl[0].dir = nd
+        }
+        if crv_v_is_zero(bl[n - 1u64].dir) {
+            let d = crv_v_norm(crv_v_sub(bl[n - 1u64].vec, bl[n - 2u64].vec))
+            let nd = if crv_v_len(d) == 0.0f32 { bl[n - 2u64].dir } else { d }
+            bl[n - 1u64].dir = nd
+        }
+    }
+}
+
+priv fn crv_minimum_twist_quat(curr_dir: [f32; 3], prev_dir: [f32; 3], prev_quat: [f32; 4]) -> [f32; 4] {
+    let angle = crv_v_angle(prev_dir, curr_dir)
+    if angle > 0.0f32 {
+        let cross = crv_v_cross(prev_dir, curr_dir)
+        let q = crv_qt_axis_angle(cross, angle)
+        return crv_qt_mul(q, prev_quat)
+    }
+    return prev_quat
+}
+
+priv fn crv_make_bevel_list_3d_zup(mut bl: Vec<crv_BevPoint>, cyclic: bool) {
+    crv_bevel_list_calc_bisect(mut bl, cyclic)
+    for i in 0u64..bl.len() {
+        bl[i].quat = crv_qt_vec_to_quat_zup(bl[i].dir)
+    }
+}
+
+priv fn crv_make_bevel_list_3d_minimum_twist(mut bl: Vec<crv_BevPoint>, cyclic: bool) {
+    let n = bl.len()
+    if n == 0u64 {
+        return
+    }
+    crv_bevel_list_calc_bisect(mut bl, cyclic)
+    let nr_init = n.to_i64() - if cyclic { 1i64 } else { 2i64 }
+    let i2 = 0u64
+    let i1 = n - 1u64
+    let i0 = if n >= 2u64 { i1 - 1u64 } else { 0u64 }
+    let rem = n.to_i64()
+    while rem > 0i64 {
+        rem -= 1i64
+        if rem >= nr_init {
+            bl[i1].quat = crv_qt_vec_to_quat_zup(bl[i1].dir)
+        } else {
+            let prev = bl[i0]
+            bl[i1].quat = crv_minimum_twist_quat(bl[i1].dir, prev.dir, prev.quat)
+        }
+        i0 = i1
+        i1 = i2
+        i2 = (i2 + 1u64) % n
+    }
+    if cyclic {
+        let first = n - 1u64
+        let last = first - 1u64
+        let vec_1 = crv_qt_mul_vec(bl[first].quat, [0.0f32, 1.0f32, 0.0f32])
+        let vec_2 = crv_qt_mul_vec(bl[last].quat, [0.0f32, 1.0f32, 0.0f32])
+        let nvec_1 = crv_v_norm(vec_1)
+        let nvec_2a = crv_v_norm(vec_2)
+        let cross_tmp = crv_v_cross(bl[last].dir, bl[first].dir)
+        let angle0 = crv_v_angle(bl[first].dir, bl[last].dir)
+        let q = crv_qt_axis_angle(cross_tmp, angle0)
+        let nvec_2 = crv_qt_mul_vec(q, nvec_2a)
+        let ang2 = crv_v_angle(nvec_1, nvec_2)
+        let cross2 = crv_v_norm(crv_v_cross(nvec_1, nvec_2))
+        let angle = if crv_v_angle(bl[first].dir, cross2) < std.f32.HALF_PI { -ang2 } else { ang2 }
+        let j2 = 0u64
+        let j1 = n - 1u64
+        let rem2 = n.to_i64()
+        while rem2 > 0i64 {
+            rem2 -= 1i64
+            let ang_fac = angle * (1.0f32 - (rem2.to_f32() / n.to_f32()))
+            let qq = crv_qt_axis_angle(bl[j1].dir, ang_fac)
+            bl[j1].quat = crv_qt_mul(qq, bl[j1].quat)
+            j1 = j2
+            j2 = (j2 + 1u64) % n
+        }
+    } else if n >= 2u64 {
+        let second = bl[1]
+        bl[0].quat = crv_minimum_twist_quat(bl[0].dir, second.dir, second.quat)
+        let last = n - 1u64
+        let prev = bl[last - 1u64]
+        bl[last].quat = crv_minimum_twist_quat(bl[last].dir, prev.dir, prev.quat)
+    }
+}
+
+priv fn crv_normal_tri_v3(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    return crv_v_norm(crv_v_cross(crv_v_sub(b, a), crv_v_sub(c, a)))
+}
+
+priv fn crv_tri_to_quat(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 4] {
+    let vec = crv_normal_tri_v3(a, b, c)
+    let n0 = [vec[1], -vec[0], 0.0f32]
+    let l = crv_v_len(n0)
+    let n1 = if l > 0.0f32 { crv_v_mul(n0, 1.0f32 / l) } else { n0 }
+    let n2 = if n1[0] == 0.0f32 && n1[1] == 0.0f32 { [1.0f32, n1[1], n1[2]] } else { n1 }
+    let angle = -0.5f32 * std.f32.acos(std.f32.clamp(vec[2], -1.0f32, 1.0f32))
+    let co = std.f32.cos(angle)
+    let si = std.f32.sin(angle)
+    let q1 = [co, n2[0] * si, n2[1] * si, 0.0f32]
+    let mat = crv_qt_to_mat3(q1)
+    let v = crv_v_sub(b, a)
+    let tv0 = mat[0][0] * v[0] + mat[1][0] * v[1] + mat[2][0] * v[2]
+    let tv1 = mat[0][1] * v[0] + mat[1][1] * v[1] + mat[2][1] * v[2]
+    let tvn = crv_v_norm([tv0, tv1, 0.0f32])
+    let angle2 = 0.5f32 * std.f32.atan2(tvn[1], tvn[0])
+    let q2 = [std.f32.cos(angle2), 0.0f32, 0.0f32, std.f32.sin(angle2)]
+    return crv_qt_mul(q1, q2)
+}
+
+priv fn crv_make_bevel_list_3d_tangent(mut bl: Vec<crv_BevPoint>, cyclic: bool) {
+    let n = bl.len()
+    if n == 0u64 {
+        return
+    }
+    crv_bevel_list_calc_bisect(mut bl, cyclic)
+    let i2 = 0u64
+    let i1 = n - 1u64
+    let i0 = if n >= 2u64 { i1 - 1u64 } else { 0u64 }
+    for _ in 0u64..n {
+        if crv_v_angle(bl[i0].tan, bl[i1].tan) > std.f32.HALF_PI {
+            bl[i1].tan = crv_v_mul(bl[i1].tan, -1.0f32)
+        }
+        i0 = i1
+        i1 = i2
+        i2 = (i2 + 1u64) % n
+    }
+    for i in 0u64..n {
+        let cross = crv_v_cross(bl[i].tan, bl[i].dir)
+        bl[i].tan = crv_v_norm(crv_v_cross(cross, bl[i].dir))
+    }
+    let zero = [0.0f32, 0.0f32, 0.0f32]
+    for i in 0u64..n {
+        let cross_tmp = crv_v_norm(crv_v_cross(bl[i].tan, bl[i].dir))
+        bl[i].quat = crv_tri_to_quat(zero, cross_tmp, bl[i].tan)
+    }
+}
+
+priv fn crv_bevel_list_smooth(mut bl: Vec<crv_BevPoint>, cyclic: bool, smooth_iter: u64) {
+    let n = bl.len()
+    if n < 3u64 || smooth_iter == 0u64 {
+        return
+    }
+    let zaxis = [0.0f32, 0.0f32, 1.0f32]
+    for _ in 0u64..smooth_iter {
+        if cyclic {
+            let i0 = n - 2u64
+            let i1 = n - 1u64
+            let i2 = 0u64
+            let left = bl[i0].quat
+            for _ in 0u64..n {
+                let q0 = crv_qt_normalize(crv_qt_interp(left, bl[i2].quat, 0.5f32))
+                let axis = crv_qt_mul_vec(q0, zaxis)
+                let cross = crv_v_cross(axis, bl[i1].dir)
+                let q2 = crv_qt_normalize(crv_qt_axis_angle(cross, crv_v_angle(axis, bl[i1].dir)))
+                let old = bl[i1].quat
+                left = old
+                let q1 = crv_qt_mul(q2, q0)
+                bl[i1].quat = crv_qt_normalize(crv_qt_interp(old, q1, 0.5f32))
+                i1 = i2
+                i2 = (i2 + 1u64) % n
+            }
+        } else {
+            let left = bl[0].quat
+            for i in 1u64..(n - 1u64) {
+                let q0 = crv_qt_normalize(crv_qt_interp(left, bl[i + 1u64].quat, 0.5f32))
+                let axis = crv_qt_mul_vec(q0, zaxis)
+                let cross = crv_v_cross(axis, bl[i].dir)
+                let q2 = crv_qt_normalize(crv_qt_axis_angle(cross, crv_v_angle(axis, bl[i].dir)))
+                let old = bl[i].quat
+                left = old
+                let q1 = crv_qt_mul(q2, q0)
+                bl[i].quat = crv_qt_normalize(crv_qt_interp(old, q1, 0.5f32))
+            }
+        }
+    }
+}
+
+priv fn crv_bevel_list_apply_tilt(mut bl: Vec<crv_BevPoint>) {
+    for i in 0u64..bl.len() {
+        let q = crv_qt_axis_angle(bl[i].dir, bl[i].tilt)
+        bl[i].quat = crv_qt_normalize(crv_qt_mul(q, bl[i].quat))
+    }
+}
+
+priv fn crv_make_bevel_list_3d(mut bl: Vec<crv_BevPoint>, cyclic: bool, smooth_iter: u64, twist_mode: i64) {
+    if twist_mode == crv_CU_TWIST_TANGENT {
+        crv_make_bevel_list_3d_tangent(mut bl, cyclic)
+    } else if twist_mode == crv_CU_TWIST_MINIMUM {
+        crv_make_bevel_list_3d_minimum_twist(mut bl, cyclic)
+    } else {
+        crv_make_bevel_list_3d_zup(mut bl, cyclic)
+    }
+    if smooth_iter != 0u64 {
+        crv_bevel_list_smooth(mut bl, cyclic, smooth_iter)
+    }
+    crv_bevel_list_apply_tilt(mut bl)
+}
+
+// ---------------------------------------------------------------------------
+// Cyclic 2D winding reversal and hole detection
+// ---------------------------------------------------------------------------
+
+priv fn crv_leftmost_info(points: [crv_BevPoint]) -> (f32, i32) {
+    let n = points.len()
+    if n < 2u64 {
+        return (0.0f32, 0i32)
+    }
+    let min = points[0].vec[0]
+    let idx = 0u64
+    for i in 0u64..n {
+        if min > points[i].vec[0] {
+            min = points[i].vec[0]
+            idx = i
+        }
+    }
+    let p1 = points[idx].vec
+    let p0 = points[if idx == 0u64 { n - 1u64 } else { idx - 1u64 }].vec
+    let p2 = points[if idx == n - 1u64 { 0u64 } else { idx + 1u64 }].vec
+    let inp = (p1[0] - p0[0]) * (p0[1] - p2[1]) + (p0[1] - p1[1]) * (p0[0] - p2[0])
+    return (min, if inp > 0.0f32 { 1i32 } else { 0i32 })
+}
+
+// Half-open ray crossing: count each vertex only once, even when the
+// probe lies on the same horizontal line. No arbitrary ray length.
+priv fn crv_bevel_inside(outer: [crv_BevPoint], hole: [crv_BevPoint]) -> bool {
+    if hole.is_empty() {
+        return false
+    }
+    let p = hole[0]
+    let x = p.vec[0]
+    let y = p.vec[1]
+    let inside = false
+    let on = outer.len()
+    if on > 0u64 {
+        for i in 0u64..on {
+            let a = outer[i]
+            let b = outer[(i + 1u64) % on]
+            let x0 = a.vec[0]
+            let y0 = a.vec[1]
+            let x1 = b.vec[0]
+            let y1 = b.vec[1]
+            if (y0 > y) != (y1 > y) && x < x0 + (y - y0) * (x1 - x0) / (y1 - y0) {
+                inside = !inside
+            }
+        }
+    }
+    return inside
+}
+
+priv fn crv_apply_2d_winding(mut lists: Vec<(u64, Vec<crv_BevPoint>, bool)>, nurbs: [crv_NurbSpec]) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled<bool>(lists.len(), false)
+    let poly_idx: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..lists.len() {
+        if lists[i].2 && !lists[i].1.is_empty() {
+            poly_idx.push(i)
+        }
+    }
+    if poly_idx.is_empty() {
+        return out
+    }
+    let info: Vec<crv_PolyInfo> = Vec.with_capacity<crv_PolyInfo>(poly_idx.len())
+    for j in 0u64..poly_idx.len() {
+        let li = poly_idx[j]
+        let (min, dir) = crv_leftmost_info(lists[li].1)
+        let charidx = nurbs[lists[li].0].charidx
+        info.push(crv_PolyInfo { min: min, li: li, dir: dir, charidx: charidx, hole: false })
+    }
+    info.sort_by { a, b => if a.min < b.min { std.Ordering.Less } else if a.min > b.min { std.Ordering.Greater } else { std.Ordering.Equal } }
+    for a in 1u64..info.len() {
+        let b = a
+        while b > 0u64 {
+            b -= 1u64
+            if info[b].charidx == info[a].charidx {
+                if crv_bevel_inside(lists[info[b].li].1, lists[info[a].li].1) {
+                    info[a].hole = !info[b].hole
+                    break
+                }
+            }
+        }
+    }
+    for j in 0u64..info.len() {
+        let li = info[j].li
+        let dir = info[j].dir
+        let hole = info[j].hole
+        if hole == (dir != 0i32) {
+            out[li] = true
+            let n = lists[li].1.len()
+            for i in 0u64..(n / 2u64) {
+                let tmp = lists[li].1[i]
+                lists[li].1[i] = lists[li].1[n - 1u64 - i]
+                lists[li].1[n - 1u64 - i] = tmp
+            }
+        }
+    }
+    return out
+}
+
+
+// ---------------------------------------------------------------------------
+// Displist conversion and fill
+// ---------------------------------------------------------------------------
+
+priv fn crv_proj2(p: [f32; 3], axis: i32) -> [f32; 2] {
+    if axis == 0i32 {
+        return [p[1], p[2]]
+    }
+    if axis == 1i32 {
+        return [p[2], p[0]]
+    }
+    return [p[0], p[1]]
+}
+
+priv fn crv_to_i32_opt(v: u64) -> Option<i32> {
+    if v > 2147483647u64 {
+        return .None
+    }
+    return .Some(v.to_i32())
+}
+
+priv fn crv_ear_clip(verts: [[f32; 3]]) -> Option<Vec<[i32; 3]>> {
+    let n = verts.len()
+    if n < 3u64 {
+        return .Some(Vec.new<[i32; 3]>())
+    }
+    if n > 2147483647u64 {
+        return .None
+    }
+    let normal: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    for i in 0u64..n {
+        let a = verts[i]
+        let b = verts[(i + 1u64) % n]
+        normal[0] += (a[1] - b[1]) * (a[2] + b[2])
+        normal[1] += (a[2] - b[2]) * (a[0] + b[0])
+        normal[2] += (a[0] - b[0]) * (a[1] + b[1])
+    }
+    let axis = if std.f32.abs(normal[0]) >= std.f32.abs(normal[1]) && std.f32.abs(normal[0]) >= std.f32.abs(normal[2]) {
+        0i32
+    } else if std.f32.abs(normal[1]) >= std.f32.abs(normal[2]) {
+        1i32
+    } else {
+        2i32
+    }
+    let pts: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(n)
+    for i in 0u64..n {
+        pts.push(crv_proj2(verts[i], axis))
+    }
+    let area = 0.0f32
+    for i in 0u64..n {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        area += a[0] * b[1] - b[0] * a[1]
+    }
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        order.push(i)
+    }
+    if area < 0.0f32 {
+        for i in 0u64..(n / 2u64) {
+            let tmp = order[i]
+            order[i] = order[n - 1u64 - i]
+            order[n - 1u64 - i] = tmp
+        }
+    }
+    let tris: Vec<[i32; 3]> = Vec.with_capacity<[i32; 3]>(n.saturating_sub(2u64))
+    while order.len() > 3u64 {
+        let m = order.len()
+        let found = false
+        for i in 0u64..m {
+            let ia = order[(i + m - 1u64) % m]
+            let ib = order[i]
+            let ic = order[(i + 1u64) % m]
+            let a = pts[ia]
+            let b = pts[ib]
+            let c = pts[ic]
+            let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            if cross <= 0.0f32 {
+                continue
+            }
+            let inside = false
+            for j in 0u64..order.len() {
+                let ip = order[j]
+                if ip == ia || ip == ib || ip == ic {
+                    continue
+                }
+                let p = pts[ip]
+                let d1 = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+                let d2 = (c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0])
+                let d3 = (a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0])
+                if d1 >= 0.0f32 && d2 >= 0.0f32 && d3 >= 0.0f32 {
+                    inside = true
+                    break
+                }
+            }
+            if !inside {
+                tris.push([ia.to_i32(), ib.to_i32(), ic.to_i32()])
+                let next: Vec<u64> = Vec.with_capacity<u64>(m - 1u64)
+                for k in 0u64..m {
+                    if k != i {
+                        next.push(order[k])
+                    }
+                }
+                order = next
+                found = true
+                break
+            }
+        }
+        if !found {
+            for i in 1u64..order.len().saturating_sub(1u64) {
+                tris.push([order[0].to_i32(), order[i].to_i32(), order[i + 1u64].to_i32()])
+            }
+            order.clear()
+            break
+        }
+    }
+    if order.len() == 3u64 {
+        tris.push([order[0].to_i32(), order[1].to_i32(), order[2].to_i32()])
+    }
+    return .Some(tris)
+}
+
+priv fn crv_triangulate_disp_raw(move verts: Vec<[f32; 3]>, col: i32, rt: i64, flip: bool) -> Option<crv_DispList> {
+    let .Some(tris) = crv_ear_clip(verts) else {
+        return .None
+    }
+    if flip {
+        for i in 0u64..tris.len() {
+            let t = tris[i]
+            tris[i] = [t[0], t[2], t[1]]
+        }
+    }
+    let parts = tris.len()
+    let nr = verts.len()
+    return .Some(crv_DispList {
+        kind: crv_Kind.Index3,
+        verts: verts,
+        parts: parts,
+        nr: nr,
+        flags: 0u32,
+        col: col,
+        rt: rt,
+        tris: tris,
+    })
+}
+
+priv fn crv_fill_2d_disp(mut disp: Vec<crv_DispList>, cu_flag: i64) -> bool {
+    let front_caps: Vec<crv_DispList> = Vec.new<crv_DispList>()
+    let back_caps: Vec<crv_DispList> = Vec.new<crv_DispList>()
+    if disp.len() > 0u64 && disp[0].kind is crv_Kind.Surf {
+        for di in 0u64..disp.len() {
+            let dkind = disp[di].kind
+            let dflags = disp[di].flags
+            if !(dkind is crv_Kind.Surf) || dflags & crv_DL_CYCL_V == 0u32 || dflags & crv_DL_CYCL_U != 0u32 {
+                continue
+            }
+            let parts = disp[di].parts
+            let nr = disp[di].nr
+            let col = disp[di].col
+            let rt = disp[di].rt
+            if cu_flag & crv_CU_BACK != 0i64 && dflags & crv_DL_BACK_CURVE != 0u32 {
+                let verts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(parts)
+                for a in 0u64..parts {
+                    let idx = a * nr
+                    if idx < disp[di].verts.len() {
+                        verts.push(disp[di].verts[idx])
+                    }
+                }
+                let .Some(t) = crv_triangulate_disp_raw(move verts, col, rt, true) else {
+                    return false
+                }
+                back_caps.push(t)
+            }
+            if cu_flag & crv_CU_FRONT != 0i64 && dflags & crv_DL_FRONT_CURVE != 0u32 {
+                let verts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(parts)
+                for a in 0u64..parts {
+                    let lastoff = if nr > 0u64 { nr - 1u64 } else { 0u64 }
+                    let idx = a * nr + lastoff
+                    if idx < disp[di].verts.len() {
+                        verts.push(disp[di].verts[idx])
+                    }
+                }
+                let .Some(t) = crv_triangulate_disp_raw(move verts, col, rt, false) else {
+                    return false
+                }
+                front_caps.push(t)
+            }
+        }
+    }
+    let filled: Vec<crv_DispList> = Vec.new<crv_DispList>()
+    for di in 0u64..disp.len() {
+        if disp[di].kind is crv_Kind.Poly && disp[di].nr >= 3u64 {
+            let verts = disp[di].verts.clone()
+            let .Some(t) = crv_triangulate_disp_raw(move verts, disp[di].col, disp[di].rt, false) else {
+                return false
+            }
+            filled.push(t)
+        }
+    }
+    let kept: Vec<crv_DispList> = Vec.new<crv_DispList>()
+    for di in 0u64..disp.len() {
+        if !(disp[di].kind is crv_Kind.Poly) || disp[di].nr < 3u64 {
+            kept.push(disp[di].clone())
+        }
+    }
+    disp.clear()
+    for i in 0u64..front_caps.len() {
+        disp.push(front_caps[i].clone())
+    }
+    for i in 0u64..back_caps.len() {
+        disp.push(back_caps[i].clone())
+    }
+    for i in 0u64..filled.len() {
+        disp.push(filled[i].clone())
+    }
+    for i in 0u64..kept.len() {
+        disp.push(kept[i].clone())
+    }
+    return true
+}
+
+priv fn crv_disp_to_mesh(disp: [crv_DispList]) -> Option<Mesh> {
+    let positions: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let face_offsets: Vec<i32> = Vec.new<i32>()
+    face_offsets.push(0i32)
+    let corner_verts: Vec<i32> = Vec.new<i32>()
+    let material_indices: Vec<i32> = Vec.new<i32>()
+    let sharp_face: Vec<bool> = Vec.new<bool>()
+    let uvs: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+    let raw_edges: Vec<[i32; 2]> = Vec.new<[i32; 2]>()
+
+    for di in 0u64..disp.len() {
+        let dl_kind = disp[di].kind
+        let verts_len = disp[di].verts.len()
+        let parts = disp[di].parts
+        let nr = disp[di].nr
+        let col = disp[di].col
+        let rt = disp[di].rt
+        let flags = disp[di].flags
+        let tris_len = disp[di].tris.len()
+        let .Some(total_pos) = bl_checked_add(positions.len(), verts_len) else {
+            return .None
+        }
+        if total_pos > 2147483647u64 {
+            return .None
+        }
+        let is_smooth = rt & crv_CU_SMOOTH != 0i64
+        if dl_kind is crv_Kind.Segm {
+            let start = positions.len()
+            for k in 0u64..verts_len {
+                positions.push(disp[di].verts[k])
+            }
+            for a in 0u64..parts {
+                let ofs = a * nr
+                for b in 1u64..nr {
+                    let .Some(v0) = crv_to_i32_opt(start + ofs + b - 1u64) else { return .None }
+                    let .Some(v1) = crv_to_i32_opt(start + ofs + b) else { return .None }
+                    raw_edges.push([v0, v1])
+                }
+            }
+        } else if dl_kind is crv_Kind.Poly {
+            let start = positions.len()
+            for k in 0u64..verts_len {
+                positions.push(disp[di].verts[k])
+            }
+            for a in 0u64..parts {
+                let ofs = a * nr
+                for b in 0u64..nr {
+                    let v1 = start + ofs + b
+                    let v2 = if b == nr - 1u64 { start + ofs } else { start + ofs + b + 1u64 }
+                    let .Some(iv1) = crv_to_i32_opt(v1) else { return .None }
+                    let .Some(iv2) = crv_to_i32_opt(v2) else { return .None }
+                    raw_edges.push([iv1, iv2])
+                }
+            }
+        } else if dl_kind is crv_Kind.Index3 {
+            let start = positions.len()
+            for k in 0u64..verts_len {
+                positions.push(disp[di].verts[k])
+            }
+            for ti in 0u64..tris_len {
+                let tri = disp[di].tris[ti]
+                if tri[0] < 0i32 || tri[1] < 0i32 || tri[2] < 0i32 {
+                    return .None
+                }
+                let a = start + tri[0].to_u64()
+                let b = start + tri[1].to_u64()
+                let c = start + tri[2].to_u64()
+                let .Some(ia) = crv_to_i32_opt(a) else { return .None }
+                let .Some(ib) = crv_to_i32_opt(b) else { return .None }
+                let .Some(ic) = crv_to_i32_opt(c) else { return .None }
+                corner_verts.push(ia)
+                corner_verts.push(ib)
+                corner_verts.push(ic)
+                let .Some(fo) = crv_to_i32_opt(corner_verts.len()) else { return .None }
+                face_offsets.push(fo)
+                material_indices.push(col)
+                sharp_face.push(!is_smooth)
+                let denom = (if nr > 1u64 { nr - 1u64 } else { 1u64 }).to_f32()
+                let vals = [a, b, c]
+                for vi in 0u64..3u64 {
+                    let v = vals[vi]
+                    let local = (v - start).to_f32()
+                    uvs.push([local / denom, 0.0f32])
+                }
+            }
+        } else {
+            if parts == 0u64 || nr == 0u64 {
+                continue
+            }
+            let start = positions.len()
+            for k in 0u64..verts_len {
+                positions.push(disp[di].verts[k])
+            }
+            for ti in 0u64..tris_len {
+                let tri = disp[di].tris[ti]
+                if tri[0] < 0i32 || tri[1] < 0i32 || tri[2] < 0i32 {
+                    return .None
+                }
+                let idxs = [tri[0], tri[1], tri[2]]
+                for ci in 0u64..3u64 {
+                    let index = idxs[ci]
+                    let .Some(cv) = crv_to_i32_opt(start + index.to_u64()) else { return .None }
+                    corner_verts.push(cv)
+                    let coordinate = (index.to_u64() % nr).to_f32() / nr.to_f32()
+                    let second = if index.to_u64() >= nr { 1.0f32 } else { 0.0f32 }
+                    uvs.push([coordinate, second])
+                }
+                let .Some(fo) = crv_to_i32_opt(corner_verts.len()) else { return .None }
+                face_offsets.push(fo)
+                material_indices.push(col)
+                sharp_face.push(true)
+            }
+            let cyc_u = flags & crv_DL_CYCL_U != 0u32
+            let cyc_v = flags & crv_DL_CYCL_V != 0u32
+            for a in 0u64..parts {
+                if !cyc_v && a == parts - 1u64 {
+                    break
+                }
+                let p1 = if cyc_u { start + nr * a } else { start + nr * a + 1u64 }
+                let p2 = if cyc_u { p1 + nr - 1u64 } else { p1 - 1u64 }
+                let p3 = p1 + nr
+                let p4 = p2 + nr
+                if cyc_v && a == parts - 1u64 {
+                    p3 -= parts * nr
+                    p4 -= parts * nr
+                }
+                let b0 = if cyc_u { 0u64 } else { 1u64 }
+                let b = b0
+                while b < nr {
+                    let corners = [p1, p3, p4, p2]
+                    let end_v = start + verts_len
+                    for ci in 0u64..4u64 {
+                        if corners[ci] < start || corners[ci] >= end_v {
+                            return .None
+                        }
+                    }
+                    for ci in 0u64..4u64 {
+                        let .Some(cv) = crv_to_i32_opt(corners[ci]) else { return .None }
+                        corner_verts.push(cv)
+                    }
+                    let .Some(fo) = crv_to_i32_opt(corner_verts.len()) else { return .None }
+                    face_offsets.push(fo)
+                    material_indices.push(col)
+                    sharp_face.push(!is_smooth)
+                    let orco_u0 = nr.saturating_sub(1u64)
+                    let orco_v0 = parts.saturating_sub(1u64)
+                    let orco_u = if cyc_u {
+                        let u1 = orco_u0 + 1u64
+                        u1
+                    } else {
+                        orco_u0
+                    }
+                    let orco_v = if cyc_v { orco_v0 + 1u64 } else { orco_v0 }
+                    let denom_u = (if orco_u < 1u64 { 1u64 } else { orco_u }).to_f32()
+                    let denom_v = (if orco_v < 1u64 { 1u64 } else { orco_v }).to_f32()
+                    for ci in 0u64..4u64 {
+                        let v = corners[ci] - start
+                        let u0 = (v / nr).to_f32() / denom_v
+                        let vv0 = (v % nr).to_f32() / denom_u
+                        let u = if (ci == 1u64 || ci == 2u64) && u0 == 0.0f32 { 1.0f32 } else { u0 }
+                        let vv = if (ci == 0u64 || ci == 1u64) && vv0 == 0.0f32 { 1.0f32 } else { vv0 }
+                        uvs.push([u, vv])
+                    }
+                    p4 = p3
+                    p3 += 1u64
+                    p2 = p1
+                    p1 += 1u64
+                    b += 1u64
+                }
+            }
+        }
+    }
+
+    for i in 0u64..positions.len() {
+        let p = positions[i]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return .None
+        }
+    }
+    for i in 0u64..uvs.len() {
+        let p = uvs[i]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) {
+            return .None
+        }
+    }
+    if positions.len() > 2147483647u64 {
+        return .None
+    }
+
+    let edges: Vec<[i32; 2]> = Vec.new<[i32; 2]>()
+    let edge_map: Map<crv_EdgeKey, i32> = Map.new<crv_EdgeKey, i32>()
+    let corner_edges: Vec<i32> = Vec.filled<i32>(corner_verts.len(), 0i32)
+    let face_count = if face_offsets.len() > 0u64 { face_offsets.len() - 1u64 } else { 0u64 }
+    if face_count > 0u64 {
+        for f in 0u64..face_count {
+            let s = face_offsets[f].to_u64()
+            let e = face_offsets[f + 1u64].to_u64()
+            for c in s..e {
+                let a = corner_verts[c]
+                let b = corner_verts[if c + 1u64 == e { s } else { c + 1u64 }]
+                let key = if a < b { crv_EdgeKey { a: a, b: b } } else { crv_EdgeKey { a: b, b: a } }
+                let idx = 0i32
+                let existing = edge_map.lookup(key)
+                if existing is .Some(previdx) {
+                    idx = previdx
+                } else {
+                    let .Some(newidx) = crv_to_i32_opt(edges.len()) else { return .None }
+                    idx = newidx
+                    edges.push([key.a, key.b])
+                    edge_map.insert(key, idx)
+                }
+                corner_edges[c] = idx
+            }
+        }
+    }
+    for i in 0u64..raw_edges.len() {
+        let e = raw_edges[i]
+        let key = if e[0] < e[1] { crv_EdgeKey { a: e[0], b: e[1] } } else { crv_EdgeKey { a: e[1], b: e[0] } }
+        let existing = edge_map.lookup(key)
+        if existing is .None {
+            let .Some(newidx) = crv_to_i32_opt(edges.len()) else { return .None }
+            edges.push([key.a, key.b])
+            edge_map.insert(key, newidx)
+        }
+    }
+
+    let normals = crv_compute_normals(positions, corner_verts, face_offsets)
+    let mesh = Mesh.empty()
+    mesh.positions = positions
+    mesh.edges = edges
+    mesh.corner_verts = corner_verts
+    mesh.corner_edges = corner_edges
+    mesh.face_offsets = face_offsets
+    mesh.material_indices = material_indices
+    mesh.sharp_face = sharp_face
+    mesh.normals = normals
+    mesh.uvs = uvs.clone()
+    if face_count > 0u64 {
+        mesh.uv_maps.push(Float2Attribute { name: "UVMap", domain: MeshDomain.Corner, values: uvs.clone() })
+        mesh.float2_attributes.push(Float2Attribute { name: "UVMap", domain: MeshDomain.Corner, values: uvs })
+    }
+    return .Some(mesh)
+}
+
+priv fn crv_corner_slot(v: i32, n: u64) -> Option<u64> {
+    let u = v.to_u64()
+    if u < n {
+        return .Some(u)
+    }
+    return .None
+}
+
+priv fn crv_compute_normals(positions: [[f32; 3]], corners: [i32], offsets: [i32]) -> Vec<[f32; 3]> {
+    let sums: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(positions.len(), [0.0f32, 0.0f32, 0.0f32])
+    let used: Vec<bool> = Vec.filled<bool>(positions.len(), false)
+    if offsets.len() >= 2u64 {
+        for oi in 0u64..(offsets.len() - 1u64) {
+            let start = offsets[oi].to_u64()
+            let end = offsets[oi + 1u64].to_u64()
+            if start > end || end > corners.len() {
+                continue
+            }
+            let count = end - start
+            if count < 3u64 {
+                continue
+            }
+            let n: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            let .Some(ai) = crv_corner_slot(corners[end - 1u64], positions.len()) else {
+                continue
+            }
+            let a = positions[ai]
+            for j in 0u64..count {
+                let vi = corners[start + j]
+                let .Some(bi) = crv_corner_slot(vi, positions.len()) else {
+                    continue
+                }
+                let b = positions[bi]
+                n[0] += (a[1] - b[1]) * (a[2] + b[2])
+                n[1] += (a[2] - b[2]) * (a[0] + b[0])
+                n[2] += (a[0] - b[0]) * (a[1] + b[1])
+                a = b
+            }
+            let d = crv_v_dot(n, n)
+            let normal = if d > 1e-35f32 {
+                crv_v_mul(n, 1.0f32 / std.f32.sqrt(d))
+            } else {
+                [0.0f32, 0.0f32, 1.0f32]
+            }
+            for i in 0u64..count {
+                let vi = corners[start + i]
+                let .Some(idx) = crv_corner_slot(vi, positions.len()) else {
+                    continue
+                }
+                let p = positions[idx]
+                let prev_vi = corners[start + ((i + count - 1u64) % count)]
+                let next_vi = corners[start + ((i + 1u64) % count)]
+                let .Some(prev_i) = crv_corner_slot(prev_vi, positions.len()) else {
+                    continue
+                }
+                let .Some(next_i) = crv_corner_slot(next_vi, positions.len()) else {
+                    continue
+                }
+                let aa = crv_v_norm(crv_v_sub(positions[prev_i], p))
+                let bb = crv_v_norm(crv_v_sub(positions[next_i], p))
+                let angle = std.f32.acos(std.f32.clamp(crv_v_dot(aa, bb), -1.0f32, 1.0f32))
+                used[idx] = true
+                sums[idx][0] += normal[0] * angle
+                sums[idx][1] += normal[1] * angle
+                sums[idx][2] += normal[2] * angle
+            }
+        }
+    }
+    for i in 0u64..positions.len() {
+        sums[i] = crv_v_norm(if used[i] { sums[i] } else { positions[i] })
+    }
+    return sums
+}
+
+/// Arc-length table for Array fit and Curve deformation. Blender's path
+/// cache uses the first spline; the render and viewport resolutions can
+/// differ. Rotation samples use Blender's WXYZ convention.
+pub struct DeformPath {
+    points: Vec<crv_BevPoint>,
+    ends: Vec<f32>,
+    cyclic: bool,
+    pub stretch: bool,
+    pub bounds_off: bool,
+    radius: bool,
+}
+
+pub fn DeformPath.read(file: Blend, object: u64) -> Option<DeformPath> {
+    let .Some(ob) = file.get(object) else {
+        return .None
+    }
+    let .Some(cu) = ob.follow("data") else {
+        return .None
+    }
+    if !ob.ty_eq("Object") || ob.int("type") != 2i64 || !cu.ty_eq("Curve") || cu.ptr("key") != 0u64 || cu.ptr("adt") != 0u64 || !ob.list("modifiers").is_empty() {
+        return .None
+    }
+    let flags = cu.int("flag")
+    let render_resolution = if file.evaluation is InstanceMode.Render {
+        cu.int("resolu_ren")
+    } else {
+        0i64
+    }
+    let nurb_list = cu.list("nurb")
+    if nurb_list.is_empty() {
+        return .None
+    }
+    let .Some(spec) = crv_read_nurb(nurb_list[0], render_resolution) else {
+        return .None
+    }
+    let smooth = cu.float("twist_smooth")
+    if !std.f32.is_finite(smooth) {
+        return .None
+    }
+    let twist = crv_int_field(cu, ["twist_mode"], crv_CU_TWIST_MINIMUM)
+    let three = flags & crv_CU_3D != 0i64
+    let .Some(bev_opt) = crv_make_bev_list(spec, three, true, twist, smooth) else {
+        return .None
+    }
+    let .Some(pair) = bev_opt else {
+        return .None
+    }
+    let (points, cyclic) = pair
+    if points.len() < 2u64 {
+        return .None
+    }
+    crv_orient_2d_or_3d(mut points, cyclic, three, twist, smooth, spec.resolution)
+    let segments = points.len() - if cyclic { 0u64 } else { 1u64 }
+    let ends: Vec<f32> = Vec.with_capacity<f32>(segments)
+    let length = 0.0f32
+    for i in 0u64..segments {
+        let d = crv_v_len(crv_v_sub(points[(i + 1u64) % points.len()].vec, points[i].vec))
+        let next = length + d
+        if !std.f32.is_finite(next) || next <= length {
+            return .None
+        }
+        ends.push(next)
+        length = next
+    }
+    return .Some(DeformPath {
+        points: points,
+        ends: ends,
+        cyclic: cyclic,
+        stretch: flags & 128i64 != 0i64,
+        bounds_off: flags & 64i64 != 0i64,
+        radius: flags & crv_CU_PATH_RADIUS != 0i64,
+    })
+}
+
+pub fn DeformPath.length(path: DeformPath) -> f32 {
+    let n = path.ends.len()
+    if n == 0u64 {
+        return 0.0f32
+    }
+    return path.ends[n - 1u64]
+}
+
+pub fn DeformPath.sample(path: DeformPath, t_in: f32) -> Option<([f32; 3], [f32; 4], f32)> {
+    if !std.f32.is_finite(t_in) {
+        return .None
+    }
+    let t = if path.cyclic { t_in - std.f32.floor(t_in) } else { t_in }
+    if path.ends.is_empty() || path.points.is_empty() {
+        return .None
+    }
+    let distance = t * DeformPath.length(path)
+    let lo = 0u64
+    let hi = path.ends.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if path.ends[mid] < distance {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let last = path.ends.len() - 1u64
+    let i = if lo < last { lo } else { last }
+    let prev = if i == 0u64 { 0.0f32 } else { path.ends[i - 1u64] }
+    let u = (distance - prev) / (path.ends[i] - prev)
+    let a = path.points[i]
+    let b = path.points[(i + 1u64) % path.points.len()]
+    let point = crv_v_add(crv_v_mul(a.vec, 1.0f32 - u), crv_v_mul(b.vec, u))
+    let clamped = std.f32.clamp(u, 0.0f32, 1.0f32)
+    let radius = if path.radius {
+        a.radius * (1.0f32 - clamped) + b.radius * clamped
+    } else {
+        1.0f32
+    }
+    let quat = crv_qt_normalize(crv_qt_interp(a.quat, b.quat, clamped))
+    return .Some((point, quat, radius))
+}

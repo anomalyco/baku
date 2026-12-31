@@ -9,8 +9,8 @@
 use super::subdivision::{self, LimitTangents};
 use super::{Step, evaluate};
 use anyhow::Context;
-use ba_blend::multires::{DisplacementGrids, MultiresSettings};
-use ba_blend::{Blend, Value, mesh::Mesh, scene::ModifierSummary};
+use ba_data_abi::blend::multires::{DisplacementGrids, MultiresSettings};
+use ba_data_abi::blend::{Blend, Value, mesh::Mesh, scene::ModifierSummary};
 use ba_geonodes_gpu::{Modifier, Subsurf};
 use glam::Vec3;
 use std::collections::HashMap;
@@ -48,7 +48,7 @@ impl Multires {
             flags & (1 << 3) == 0,
             "unsupported multires custom normal flag"
         );
-        let render = file.evaluation() == ba_blend::scene::InstanceMode::Render;
+        let render = file.evaluation() == ba_data_abi::blend::scene::InstanceMode::Render;
         let grids = if settings.active_level(render) == 0 {
             None
         } else {

@@ -3,7 +3,7 @@ use crate::native_core_ops::geom::capture::{self, CameraView, ObjectInfo};
 use crate::native_core_ops::geom::select::GEOMETRY_TYPES;
 use crate::native_core_ops::support::not_found;
 use crate::shots::{Marker, Shot, resolve_shots};
-use ba_blend::Value as Record;
+use ba_data_abi::blend::Value as Record;
 use ba_core::dom::NativeEngine;
 use ba_core::engine_abi::CommandError;
 use serde_json::{Value, json};

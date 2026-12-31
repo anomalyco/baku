@@ -8,7 +8,7 @@
 //! \`set_json\`.
 
 use super::{Handle, Key, Kind, NativeEngine, Result, ShimError};
-use ba_blend::{Blend, Value};
+use ba_data_abi::blend::{Blend, Value};
 use serde_json::{Value as Json, json};
 use std::collections::HashSet;
 
@@ -2590,8 +2590,8 @@ mod tests {
     }
 
     use crate::dom::{ResetSpec, RnaRef, RnaValue};
-    use ba_blend::Compression;
-    use ba_blend::writer;
+    use ba_data_abi::blend::Compression;
+    use ba_data_abi::blend::writer;
 
     #[test]
     fn set_ptr_rejects_null_object_data_on_non_empty_objects() -> Result<()> {
@@ -2796,8 +2796,8 @@ mod tests {
         let off = block.start - header.block_size() + 8;
         let width = header.pointer_size;
         let encoded = match header.endian {
-            ba_blend::Endian::Little => first_master.to_le_bytes(),
-            ba_blend::Endian::Big => first_master.to_be_bytes(),
+            ba_data_abi::blend::Endian::Little => first_master.to_le_bytes(),
+            ba_data_abi::blend::Endian::Big => first_master.to_be_bytes(),
         };
         bytes[off..off + width].copy_from_slice(&encoded[..width]);
         let engine = NativeEngine::from_bytes(&bytes)?;

@@ -260,7 +260,7 @@ fn math_aliases_swizzles_random_and_python_fallback() {
 #[test]
 fn blend_file_drivers_match_blender_5_3() {
     let bytes = include_bytes!("driver_parity.blend");
-    let file = ba_blend::Blend::parse(bytes).expect("open driver_parity.blend");
+    let file = ba_data_abi::blend::Blend::parse(bytes).expect("open driver_parity.blend");
 
     // 1. All 71 expression drivers stored in Probe
     let probe = file

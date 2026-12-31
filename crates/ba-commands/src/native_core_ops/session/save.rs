@@ -4,7 +4,7 @@
 use super::super::NativeCommandContext;
 use super::super::support::{bool_param, shim, str_param};
 use super::{source, unused};
-use ba_blend::{Blend, Compression};
+use ba_data_abi::blend::{Blend, Compression};
 use ba_core::dom::{NativeEngine, ShimError};
 use ba_core::engine_abi::CommandError;
 use serde_json::{Value, json};

@@ -11,7 +11,7 @@ use crate::{
     shape,
 };
 use anyhow::{Context, Result, ensure};
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend, Value,
     mesh::Mesh,
     rig::{Action, AnimData, anim_data},
@@ -62,7 +62,7 @@ impl Scope {
             )?;
             *pointer = self.id(source);
             if self.actions.iter().all(|a| a.old != *pointer) {
-                let mut action = ba_blend::rig::action(source).context("expected linked action")?;
+                let mut action = ba_data_abi::blend::rig::action(source).context("expected linked action")?;
                 action.old = *pointer;
                 // F-Curve addresses key the stacks and are only unique in
                 // one file. Linked actions must not share one.
@@ -429,7 +429,7 @@ impl Rig {
     /// indexed by the graph's `FileId`s. A local override owns the pose and
     /// animation; its linked armature can live in a different library.
     pub fn read_linked(
-        graph: &ba_blend::linked::LinkedGraph,
+        graph: &ba_data_abi::blend::linked::LinkedGraph,
         files: &[Blend<'_>],
         name: &str,
         meshes: &[&str],
@@ -539,7 +539,7 @@ impl Rig {
             .armatures()
             .find(|a| a.old == data.old())
             .context("missing armature data")?;
-        let source = ba_blend::pose::pose(owner)?.context("missing pose")?;
+        let source = ba_data_abi::blend::pose::pose(owner)?.context("missing pose")?;
         let saved = crate::pose_order::Saved::read(owner, &source, |old| {
             owner
                 .file()

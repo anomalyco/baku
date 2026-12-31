@@ -105,7 +105,7 @@ impl Recipe {
             let target = checked(project, &recipe.name())?;
             file.as_file().sync_all()?;
             match file.persist_noclobber(target) {
-                Ok(_) => ba_frames::sync_dir(&project.state)?,
+                Ok(_) => ba_data_abi::frames::sync_dir(&project.state)?,
                 Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
                     ensure!(
                         digest(project, &recipe.name())? == recipe.blake3,
@@ -336,12 +336,12 @@ fn read(project: &Project) -> Result<Index> {
 fn write(project: &Project, index: &Index) -> Result<()> {
     project.verify_root()?;
     let data = serde_json::to_vec(index)?;
-    ba_frames::atomic(&checked(project, INDEX)?, &data)
+    ba_data_abi::frames::atomic(&checked(project, INDEX)?, &data)
 }
 
 fn lock(project: &Project) -> Result<File> {
     project.verify_root()?;
-    ba_frames::lock(&checked(project, ".baku-edit/lineage.lock")?)
+    ba_data_abi::frames::lock(&checked(project, ".baku-edit/lineage.lock")?)
 }
 
 // Project-relative portable names only. Blender libraries may be stored as
@@ -1004,7 +1004,7 @@ impl Scene {
             return Ok(None);
         }
         let key = blake3::hash(dir.to_lowercase().as_bytes());
-        let lease = ba_frames::lock(&checked(
+        let lease = ba_data_abi::frames::lock(&checked(
             &self.project,
             &format!(".baku-edit/fluid-{key}.lock"),
         )?)?;

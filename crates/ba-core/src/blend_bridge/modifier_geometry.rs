@@ -1,7 +1,7 @@
 //! Coordinate transforms and fit-length planning for saved modifier stacks.
 //! These helpers stay pure so modifier decoding can reject singular or
 //! non-finite reference transforms before any geometry work is allocated.
-use ba_blend::mesh::Mesh as BlendMesh;
+use ba_data_abi::blend::mesh::Mesh as BlendMesh;
 use glam::{Mat4, Vec3, Vec4};
 
 const FIT_LENGTH_EPSILON: f32 = 1e-6;

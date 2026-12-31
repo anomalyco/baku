@@ -87,7 +87,7 @@ pub use texture::*;
 pub use vision::*;
 pub use workbench::*;
 
-use ba_blend::writer::{Geometry, MeshObject, Scene, Transform};
+use ba_data_abi::blend::writer::{Geometry, MeshObject, Scene, Transform};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -266,7 +266,7 @@ pub(crate) fn preview_settings(
 }
 
 pub(crate) fn render_preview_snapshot(
-    snapshot: &ba_scene_graph::Snapshot,
+    snapshot: &ba_data_abi::scene_graph::Snapshot,
     preset: ba_core::preview_raster::Preset,
     width: u32,
     height: u32,
@@ -693,9 +693,9 @@ pub unsafe extern "C" fn ba_scene_open_blend(path: *const c_char, out: *mut u64)
         let out = pointer(out)?;
         let path = unsafe { path_text(path) }?;
         let raw = fs::read(&path).map_err(io)?;
-        let bytes = match ba_blend::Blend::parse(&raw) {
+        let bytes = match ba_data_abi::blend::Blend::parse(&raw) {
             Ok(parsed) if parsed.libraries().next().is_some() => {
-                ba_blend::linker::reload_libraries(&parsed, std::path::Path::new(&path))
+                ba_data_abi::blend::linker::reload_libraries(&parsed, std::path::Path::new(&path))
                     .map_err(|err| engine(err.to_string()))?
                     .unwrap_or(raw)
             }
@@ -761,7 +761,7 @@ pub unsafe extern "C" fn ba_scene_save_blend(scene: u64, path: *const c_char) ->
                 ));
             }
             let mut bytes = snapshot
-                .encode(ba_blend::Compression::Raw)
+                .encode(ba_data_abi::blend::Compression::Raw)
                 .map_err(engine)?;
             if doc
                 .film

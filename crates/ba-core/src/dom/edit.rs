@@ -1,7 +1,7 @@
 //! A scoped SDNA edit. Only changed payloads are materialized while staging.
 //! DATA blocks must follow their ID, and their addresses are only unique within it.
 use super::{Kind, Result, ShimError};
-use ba_blend::{AddedBlockSpec, Blend, BlockDelta, BlockMeta, Endian, Value};
+use ba_data_abi::blend::{AddedBlockSpec, Blend, BlockDelta, BlockMeta, Endian, Value};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,

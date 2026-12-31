@@ -2,12 +2,12 @@
 //!
 //! Zero domain hardcoding: every extension capability (ops, binary state slots, realtime
 //! evaluators, `baku.panel/2`, `baku.overlay/1`) dispatches generically through
-//! `ba_ext::native_v2::NativeExtRegistry`. Works identically for standalone compiled Blood
+//! `ba_data_abi::ext::native_v2::NativeExtRegistry`. Works identically for standalone compiled Blood
 //! films linking `libba_ffi`, warm-session `ba run *.blood` (`BaHostApi`), `ba-daemon`,
 //! and `ext.v2.*` RPC.
 
 use super::*;
-use ba_ext::native_v2::NativeExtRegistry;
+use ba_data_abi::ext::native_v2::NativeExtRegistry;
 use glam::{Quat, Vec3};
 use std::ffi::c_char;
 use std::path::PathBuf;
@@ -20,7 +20,7 @@ static NATIVE_EXT_REGISTRY: OnceLock<NativeExtRegistry> = OnceLock::new();
 pub fn native_ext_registry() -> &'static NativeExtRegistry {
     NATIVE_EXT_REGISTRY.get_or_init(|| {
         actor::install_actors();
-        ba_ext::native_v2::set_default_host_lookup(host::ba_host_lookup);
+        ba_data_abi::ext::native_v2::set_default_host_lookup(host::ba_host_lookup);
         NativeExtRegistry::with_host_lookup(host::ba_host_lookup)
     })
 }
@@ -287,7 +287,7 @@ pub unsafe extern "C" fn ba_ext_state_set(
         let reg = native_ext_registry();
         match reg.validate_state(&slot, data) {
             Ok(()) => {}
-            Err(ba_ext::native_v2::NativeExtError::NotFound { .. }) => {}
+            Err(ba_data_abi::ext::native_v2::NativeExtError::NotFound { .. }) => {}
             Err(err) => return Err(engine(err)),
         }
         if engine::is_engine_scene(scene) {

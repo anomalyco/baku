@@ -1,6 +1,6 @@
 //! Topology-bound edits, projected labels and Cycles object settings.
 use super::*;
-use ba_scene_graph::{Attribute, MaterialGraph, shader::Value};
+use ba_data_abi::scene_graph::{Attribute, MaterialGraph, shader::Value};
 use glam::{Vec2, Vec3};
 use std::collections::BTreeMap;
 
@@ -107,8 +107,8 @@ impl Objects {
 
     pub fn export(
         &self,
-        g: &mut ba_scene_graph::Scene,
-        light_spreads: &[(ba_scene_graph::Id, f32)],
+        g: &mut ba_data_abi::scene_graph::Scene,
+        light_spreads: &[(ba_data_abi::scene_graph::Id, f32)],
     ) -> anyhow::Result<()> {
         for ((id, name), (corner, values)) in &self.attrs {
             let Some(m) = g.meshes.get_mut(&scene::id(4, *id as usize)) else {
@@ -1344,12 +1344,12 @@ pub unsafe extern "C" fn ba_scene_decal(
         geo.material_indices = vec![mat as i32; geo.face_offsets.len() - 1];
         let id = film::insert_mesh(d, name.clone(), geo, false)?;
         if d.scene.materials.is_empty() {
-            d.scene.materials.push(ba_blend::writer::Shader {
+            d.scene.materials.push(ba_data_abi::blend::writer::Shader {
                 bump_strength: 0.,
                 ..Default::default()
             });
         }
-        d.scene.materials.push(ba_blend::writer::Shader {
+        d.scene.materials.push(ba_data_abi::blend::writer::Shader {
             name,
             ..Default::default()
         });

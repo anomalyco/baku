@@ -1,0 +1,493 @@
+namespace ba_blend
+
+// Checked, borrowed SDNA field views for Blender 5.0+ files (little-endian).
+// Dotted paths descend through inline structs only. Use follow to cross a pointer.
+
+@derive(Copy)
+pub struct Value {
+    pub file: Blend,
+    pub old: u64,
+    pub start: u64,
+    pub offset: u64,
+    pub data: [u8],
+    pub ty: view str,
+    pub count: u64,
+    pub pointer: bool,
+}
+
+/// Construct a view from an internal block whose start is already a raw token.
+pub fn Value.from_raw(file: Blend, b: Block, i: u64) -> Option<Value> from { file } {
+    if b.sdna == 0u64 {
+        return .None
+    }
+    let .Some(st) = file.dna.structure(b.sdna) else {
+        return .None
+    }
+    let .Some(offset) = bl_checked_mul(i, st.size) else {
+        return .None
+    }
+    let payload = file.payload_by_raw_start(b.start, b.len)
+    if offset > payload.len() {
+        return .None
+    }
+    let rest = payload[offset..payload.len()]
+    if rest.len() < st.size {
+        return .None
+    }
+    let data = rest[0u64..st.size]
+    return .Some(Value {
+        file: file,
+        old: b.old,
+        start: b.start,
+        offset: offset,
+        data: data,
+        ty: st.name,
+        count: 1u64,
+        pointer: false,
+    })
+}
+
+/// Serialized start offset of this value's owning block.
+pub fn Value.block_start(v: Value) -> u64 {
+    return v.file.real_start(v.start)
+}
+
+/// Dotted field lookup descending inline structs. Empty name returns self.
+pub fn Value.field(v: Value, name: str) -> Option<Value> from { v } {
+    if name.is_empty() {
+        return .Some(v)
+    }
+    let cur = v
+    for segment in name.split(".") {
+        if cur.pointer {
+            return .None
+        }
+        let .Some(sdna) = cur.file.dna.find(cur.ty) else {
+            return .None
+        }
+        let .Some(f) = cur.file.dna.field(sdna, segment) else {
+            return .None
+        }
+        if f.offset > cur.data.len() {
+            return .None
+        }
+        let rest = cur.data[f.offset..cur.data.len()]
+        if f.size > rest.len() {
+            return .None
+        }
+        let new_data = rest[0u64..f.size]
+        let .Some(new_offset) = bl_checked_add(cur.offset, f.offset) else {
+            return .None
+        }
+        cur = Value {
+            file: cur.file,
+            old: cur.old,
+            start: cur.start,
+            offset: new_offset,
+            data: new_data,
+            ty: cur.file.dna.type_name(f.ty),
+            count: f.count,
+            pointer: f.pointer,
+        }
+    }
+    return .Some(cur)
+}
+
+/// Array element view; index must be within count.
+pub fn Value.at(v: Value, index: u64) -> Option<Value> from { v } {
+    if v.count == 0u64 || index >= v.count {
+        return .None
+    }
+    let size = v.data.len() / v.count
+    let .Some(start) = bl_checked_mul(size, index) else {
+        return .None
+    }
+    let .Some(offset) = bl_checked_add(v.offset, start) else {
+        return .None
+    }
+    let .Some(end) = bl_checked_add(start, size) else {
+        return .None
+    }
+    if end > v.data.len() {
+        return .None
+    }
+    let data = v.data[start..end]
+    return .Some(Value {
+        file: v.file,
+        old: v.old,
+        start: v.start,
+        offset: offset,
+        data: data,
+        ty: v.ty,
+        count: 1u64,
+        pointer: v.pointer,
+    })
+}
+
+/// Pointer field address, or zero for a non-pointer or absent field.
+pub fn Value.ptr(v: Value, name: str) -> u64 {
+    let .Some(f) = v.field(name) else {
+        return 0u64
+    }
+    if !f.pointer {
+        return 0u64
+    }
+    if f.data.len() < 8u64 {
+        return 0u64
+    }
+    return std.bytes.load_u64_le(f.data, 0u64)
+}
+
+/// Scalar accessor; defaults to zero for fields absent in this file version.
+pub fn Value.int(v: Value, name: str) -> i64 {
+    let .Some(f) = v.field(name) else {
+        return 0i64
+    }
+    if f.pointer {
+        return 0i64
+    }
+    let .Some(x) = f.at(0u64) else {
+        return 0i64
+    }
+    let unsigned = x.ty.starts_with("u") || x.ty == "bool" || x.ty == "char"
+    let n = x.data.len()
+    if n == 1u64 {
+        if unsigned {
+            return x.data[0u64].to_i64()
+        }
+        return x.data[0u64].to_i8().to_i64()
+    }
+    if n == 2u64 {
+        let raw = std.bytes.load_u16_le(x.data, 0u64)
+        if unsigned {
+            return raw.to_i64()
+        }
+        return raw.to_i16().to_i64()
+    }
+    if n == 4u64 {
+        let raw = std.bytes.load_u32_le(x.data, 0u64)
+        if unsigned {
+            return raw.to_i64()
+        }
+        return raw.to_i32().to_i64()
+    }
+    if n == 8u64 {
+        return std.bytes.load_u64_le(x.data, 0u64).to_i64()
+    }
+    return 0i64
+}
+
+pub fn Value.float(v: Value, name: str) -> f32 {
+    let .Some(f) = v.field(name) else {
+        return 0.0f32
+    }
+    if f.pointer {
+        return 0.0f32
+    }
+    if f.data.len() < 4u64 {
+        return 0.0f32
+    }
+    return bl_load_f32_le(f.data, 0u64)
+}
+
+/// Read up to n little-endian f32 values, zero-padding absent or short data.
+pub fn Value.floats_vec(v: Value, name: str, n: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    let f_opt = v.field(name)
+    if f_opt is .None {
+        for _ in 0u64..n {
+            out.push(0.0f32)
+        }
+        return out
+    }
+    let .Some(f) = f_opt else {
+        return out
+    }
+    if f.pointer {
+        for _ in 0u64..n {
+            out.push(0.0f32)
+        }
+        return out
+    }
+    let avail = f.data.len() / 4u64
+    let count = if avail < n { avail } else { n }
+    for i in 0u64..count {
+        out.push(bl_load_f32_le(f.data, i * 4u64))
+    }
+    for _ in count..n {
+        out.push(0.0f32)
+    }
+    return out
+}
+
+pub fn Value.floats2(v: Value, name: str) -> [f32; 2] {
+    let out: [f32; 2] = [0.0f32, 0.0f32]
+    let fs = v.floats_vec(name, 2u64)
+    for i in 0u64..2u64 {
+        out[i] = fs[i]
+    }
+    return out
+}
+
+pub fn Value.floats3(v: Value, name: str) -> [f32; 3] {
+    let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let fs = v.floats_vec(name, 3u64)
+    for i in 0u64..3u64 {
+        out[i] = fs[i]
+    }
+    return out
+}
+
+pub fn Value.floats4(v: Value, name: str) -> [f32; 4] {
+    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let fs = v.floats_vec(name, 4u64)
+    for i in 0u64..4u64 {
+        out[i] = fs[i]
+    }
+    return out
+}
+
+pub fn Value.floats9(v: Value, name: str) -> [f32; 9] {
+    let out: [f32; 9] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let fs = v.floats_vec(name, 9u64)
+    for i in 0u64..9u64 {
+        out[i] = fs[i]
+    }
+    return out
+}
+
+pub fn Value.floats16(v: Value, name: str) -> [f32; 16] {
+    let out: [f32; 16] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32
+    ]
+    let fs = v.floats_vec(name, 16u64)
+    for i in 0u64..16u64 {
+        out[i] = fs[i]
+    }
+    return out
+}
+
+/// Column-major 4x4 matrix from 16 floats (out[col][row]).
+pub fn Value.mat4(v: Value, name: str) -> [[f32; 4]; 4] {
+    let fs = v.floats_vec(name, 16u64)
+    let out: [[f32; 4]; 4] = [
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    ]
+    for col in 0u64..4u64 {
+        for row in 0u64..4u64 {
+            out[col][row] = fs[col * 4u64 + row]
+        }
+    }
+    return out
+}
+
+/// Read a C string within its owning field or pointed-to block.
+pub fn Value.string(v: Value, name: str) -> str {
+    let .Some(f) = v.field(name) else {
+        return ""
+    }
+    let data = if f.pointer {
+        let .Some(d) = f.data_bytes("") else {
+            return ""
+        }
+        d
+    } else {
+        f.data
+    }
+    let n = data.len()
+    let str_end = n
+    let i = 0u64
+    while i < n {
+        if data[i] == 0u8 {
+            str_end = i
+            break
+        }
+        i = i + 1u64
+    }
+    let parsed = try {
+        std.text.from_utf8_slice(data[0u64..str_end])?
+    } catch {
+        std.Malformed { .. } => {
+            return ""
+        }
+    }
+    return parsed
+}
+
+/// ID display name with Blender's 2-byte code prefix removed on a text boundary.
+pub fn Value.id_name(v: Value) -> str {
+    let raw = if v.ty == "ID" {
+        v.string("name")
+    } else {
+        v.string("id.name")
+    }
+    if raw.len() <= 2u64 {
+        return ""
+    }
+    let b = raw.byte(2u64)
+    if (b & 0xc0u8) == 0x80u8 {
+        return ""
+    }
+    let sub: view str = raw[2u64..raw.len()]
+    return sub.to_owned()
+}
+
+/// Owning stream. Serialized addresses are meaningful only in this file.
+pub fn Value.local_block_meta(v: Value, old: u64) -> Option<BlockMeta> {
+    let .Some(b) = v.file.local_data_raw(v.start, old) else {
+        return .None
+    }
+    return .Some(BlockMeta.from_block(b))
+}
+
+pub fn Value.has_local_block(v: Value, old: u64) -> bool {
+    let b_opt = v.file.local_data_raw(v.start, old)
+    if b_opt is .Some(_) {
+        return true
+    }
+    return false
+}
+
+/// Resolve a typed DATA value strictly inside this ID's DATA namespace.
+pub fn Value.local_get(v: Value, old: u64) -> Option<Value> from { v } {
+    let .Some(b) = v.file.local_data_raw(v.start, old) else {
+        return .None
+    }
+    return Value.from_raw(v.file, b, 0u64)
+}
+
+pub fn Value.get(v: Value, old: u64) -> Option<Value> from { v } {
+    let .Some(b) = v.file.resolve_raw(v.start, old) else {
+        return .None
+    }
+    return Value.from_raw(v.file, b, 0u64)
+}
+
+priv fn val_get_from(file: Blend, from_raw: u64, old: u64) -> Option<Value> from { file } {
+    let .Some(b) = file.resolve_raw(from_raw, old) else {
+        return .None
+    }
+    return Value.from_raw(file, b, 0u64)
+}
+
+priv fn val_follow_from(file: Blend, v: Value, name: str) -> Option<Value> from { file } {
+    let .Some(field) = v.field(name) else {
+        return .None
+    }
+    let old = field.ptr("")
+    let gb = file.global_raw(old)
+    if gb is .Some(b) {
+        let target = Value.from_raw(file, b, 0u64)
+        if target is .Some(t) {
+            if t.ty == field.ty || field.ty == "ID" || t.ty == "ID" {
+                return .Some(t)
+            }
+        }
+    }
+    return val_get_from(file, v.start, old)
+}
+
+/// Follow a pointer field, matching a global block of compatible type first.
+pub fn Value.follow(v: Value, name: str) -> Option<Value> from { v } {
+    let .Some(field) = v.field(name) else {
+        return .None
+    }
+    let old = field.ptr("")
+    let gb = v.file.global_raw(old)
+    if gb is .Some(b) {
+        let target = Value.from_raw(v.file, b, 0u64)
+        if target is .Some(t) {
+            if t.ty == field.ty || field.ty == "ID" || t.ty == "ID" {
+                return .Some(t)
+            }
+        }
+    }
+    return v.get(old)
+}
+
+/// Raw payload of the DATA block addressed by pointer field name.
+pub fn Value.data_bytes(v: Value, name: str) -> Option<[u8]> from { v } {
+    let old = v.ptr(name)
+    let .Some(b) = v.file.local_data_raw(v.start, old) else {
+        return .None
+    }
+    return .Some(v.file.payload_raw(b))
+}
+
+/// Iterate array elements from the DATA block addressed by pointer field name.
+pub fn Value.array(v: Value, name: str) -> Vec<Value> from { v } {
+    let out = Vec.new<Value>()
+    let old = v.ptr(name)
+    let .Some(b) = v.file.local_data_raw(v.start, old) else {
+        return out
+    }
+    if b.sdna == 0u64 {
+        return out
+    }
+    let i = 0u64
+    while i < b.count {
+        let item = Value.from_raw(v.file, b, i)
+        if item is .Some(val) {
+            out.push(val)
+        }
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Addresses stored in the DATA block addressed by pointer field name.
+pub fn Value.pointers(v: Value, name: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let .Some(data) = v.data_bytes(name) else {
+        return out
+    }
+    let chunks = data.len() / 8u64
+    let i = 0u64
+    while i < chunks {
+        out.push(std.bytes.load_u64_le(data, i * 8u64))
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Walk a linked list from pointer field name, guarding cycles on item.old.
+pub fn Value.list(v: Value, name: str) -> Vec<Value> from { v } {
+    let out = Vec.new<Value>()
+    let seen = Set.new<u64>()
+    let .Some(f) = v.field(name) else {
+        return out
+    }
+    let .Some(first) = val_follow_from(v.file, f, "first") else {
+        return out
+    }
+    let next = first
+    while true {
+        if !seen.insert(next.old) {
+            break
+        }
+        out.push(next)
+        if next.data.len() < 8u64 {
+            break
+        }
+        let next_old = std.bytes.load_u64_le(next.data, 0u64)
+        let .Some(link) = val_get_from(v.file, next.start, next_old) else {
+            break
+        }
+        next = link
+    }
+    return out
+}
+
+pub fn Value.ty_str(v: Value) -> str {
+    return v.ty.to_owned()
+}
+
+pub fn Value.ty_eq(v: Value, s: str) -> bool {
+    return v.ty == s
+}

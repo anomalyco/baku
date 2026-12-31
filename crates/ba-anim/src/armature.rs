@@ -11,9 +11,9 @@
 
 use crate::rig::matrix::mul_m4_m4m4;
 use anyhow::{Result, anyhow, bail, ensure};
-use ba_blend::Value;
-use ba_blend::pose::{Constraint, Pose, PoseChannel};
-use ba_blend::rig::{Armature, Bone};
+use ba_data_abi::blend::Value;
+use ba_data_abi::blend::pose::{Constraint, Pose, PoseChannel};
+use ba_data_abi::blend::rig::{Armature, Bone};
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
 /// `ArmatureModifierData.deformflag` bits used by native skinning.
@@ -45,7 +45,7 @@ impl ArmatureMask {
 /// returns -1) and yield `Ok(None)`. Non-finite weights are rejected instead
 /// of silently falling back to unmasked deformation.
 pub fn modifier_mask(
-    mesh: &ba_blend::mesh::Mesh,
+    mesh: &ba_data_abi::blend::mesh::Mesh,
     defgrp_name: &str,
     invert: bool,
 ) -> Result<Option<ArmatureMask>> {
@@ -77,15 +77,15 @@ pub fn modifier_mask(
     Ok(Some(ArmatureMask { weights, invert }))
 }
 
-/// Read an Object's pose snapshot; delegates to `ba_blend::pose::pose`.
+/// Read an Object's pose snapshot; delegates to `ba_data_abi::blend::pose::pose`.
 pub fn pose(object: Value<'_>) -> Result<Option<Pose>> {
-    ba_blend::pose::pose(object).map_err(anyhow::Error::from)
+    ba_data_abi::blend::pose::pose(object).map_err(anyhow::Error::from)
 }
 
 /// Read constraints from an Object or pose channel; delegates to
-/// `ba_blend::pose::constraints`.
+/// `ba_data_abi::blend::pose::constraints`.
 pub fn constraints(owner: Value<'_>) -> Result<Vec<Constraint>> {
-    ba_blend::pose::constraints(owner).map_err(anyhow::Error::from)
+    ba_data_abi::blend::pose::constraints(owner).map_err(anyhow::Error::from)
 }
 
 /// `BONE_CONNECTED`: head is locked to the parent's tail.
@@ -1243,7 +1243,7 @@ mod tests {
     #[test]
     fn pose_child_of_returns_world_only_once() {
         use crate::pose::{ObjectSpace, PosePlan};
-        use ba_blend::pose::{CHILD_OF, Constraint, Pose};
+        use ba_data_abi::blend::pose::{CHILD_OF, Constraint, Pose};
         let world = Mat4::from_translation(Vec3::X * 10.);
         let targets = std::collections::HashMap::from([(
             2,
@@ -1283,7 +1283,7 @@ mod tests {
     #[test]
     fn limit_location_uses_parent_scale_even_without_rotation_scale_inheritance() {
         use crate::pose::PosePlan;
-        use ba_blend::pose::{Constraint, LIMIT_LOCATION, Pose};
+        use ba_data_abi::blend::pose::{Constraint, LIMIT_LOCATION, Pose};
         let mut arm = chain();
         arm.bones[1].flag = 0;
         arm.bones[1].inherit_scale_mode = INHERIT_NONE;
@@ -1326,7 +1326,7 @@ mod tests {
     #[test]
     fn partial_ik_keeps_joints_connected_and_accepts_pre_ik_targets() {
         use crate::pose::{ObjectSpace, PosePlan};
-        use ba_blend::pose::{COPY_ROTATION, Constraint, IK, Pose};
+        use ba_data_abi::blend::pose::{COPY_ROTATION, Constraint, IK, Pose};
         let channel = PoseChannel {
             name: "child".into(),
             constraints: vec![
@@ -1398,7 +1398,7 @@ mod tests {
     #[test]
     fn pole_reference_survives_disconnected_offsets() {
         use crate::pose::{ObjectSpace, PosePlan};
-        use ba_blend::pose::{Constraint, IK, Pose};
+        use ba_data_abi::blend::pose::{Constraint, IK, Pose};
         for (offset, pole) in [
             (Vec3::new(0.5, 1., 0.5), Vec3::X * 2.),
             (Vec3::new(2., -1.5, 0.), Vec3::Y * 2.),

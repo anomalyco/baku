@@ -10,7 +10,7 @@ use ba_edit::{
     mix::{self, Doppler, Duck, MixState, Role, Stem},
     time::Rate,
 };
-use ba_frames::{Frozen, Store, verify};
+use ba_data_abi::frames::{Frozen, Store, verify};
 use std::{collections::BTreeMap, fs, sync::Barrier};
 use tear_pbt::prelude::*;
 
@@ -62,7 +62,7 @@ fn p_edit_1_portable_commits() {
         let mut frozen = Frozen::new([1920, 1080], &frame, &"cpu").unwrap();
         frozen
             .mapped
-            .insert(frame, ba_frames::sha256(&frame.to_le_bytes()));
+            .insert(frame, ba_data_abi::frames::sha256(&frame.to_le_bytes()));
         let media = take(Source::Scene { frozen });
         let source = format!("sources/ref {frame} α.bin");
         fs::create_dir(root.join("sources")).unwrap();
@@ -310,7 +310,7 @@ fn p_edit_4_frame_closure() {
                 .resolve(&proof, &times, step, 4, None, |run, dir| {
                     for &f in run {
                         let idx = ((f - first) / step) as usize;
-                        edit::bars(expected[idx]).save(ba_frames::path(dir, f))?;
+                        edit::bars(expected[idx]).save(ba_data_abi::frames::path(dir, f))?;
                     }
                     Ok(())
                 })
@@ -1027,9 +1027,9 @@ fn p_edit_ingest() {
             assert_eq!(first["source_sample_rate"], rate);
             assert_eq!(first["samples"], expected);
             assert_eq!(first["meter"]["frames"], expected);
-            let hash = ba_frames::file_hash(&path).unwrap();
+            let hash = ba_data_abi::frames::file_hash(&path).unwrap();
             let objects = root.join(".baku-edit/objects");
-            let cached = objects.join(ba_frames::key("audio:stereo48:v1", &hash).unwrap());
+            let cached = objects.join(ba_data_abi::frames::key("audio:stereo48:v1", &hash).unwrap());
             let renamed = root.join("renamed");
             fs::rename(&path, &renamed).unwrap();
             if rate == 48000 {

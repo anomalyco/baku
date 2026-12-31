@@ -2,7 +2,7 @@
 //! encountering a reflex corner it steps past it and reverses the sweep.
 //! Preserve the polygon's normal and face attributes through this final
 //! triangulation. No modifier may see the artificial diagonals.
-use ba_blend::mesh::{CustomNormals, Mesh, MeshDomain};
+use ba_data_abi::blend::mesh::{CustomNormals, Mesh, MeshDomain};
 use glam::DVec3;
 use std::collections::HashMap;
 

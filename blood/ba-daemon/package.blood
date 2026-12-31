@@ -8,13 +8,14 @@ Package {
         Dep { name: "ba_spec" }
         Dep { name: "ba_ui_rpc" }
         Dep { name: "ba_supervisor", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random] }
+        Dep { name: "ba_data", allow_ffi: true, caps: [.Fs, .Env, .Clock, .Random, .Stdio] }
         Dep { name: "baku_client", allow_ffi: true, caps: [.Net, .Fs, .Clock, .Env] }
         Dep { name: "ba_farm", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["ba_eng_*", "baku_poll_fds", "baku_scm_*", "ba_fos_*", "ba_sos_*", "ba_sup_*", "ba_os_*", "ba_daemon_*"]
+        symbols: ["ba_eng_*", "baku_poll_fds", "baku_scm_*", "ba_fos_*", "ba_sos_*", "ba_sup_*", "ba_data_*", "ba_dos_*", "ba_bsg_*", "ba_frm_*", "ba_exos_*", "ba_os_*", "ba_daemon_*"]
         common: Link {
             c_sources: ["os_rt.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror", "-Wpedantic"]

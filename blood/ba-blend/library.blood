@@ -1,0 +1,836 @@
+namespace ba_blend
+
+// Typed Library, Image, VFont and Sound views, packed-file slices and
+// external/linked-ID discovery.
+//
+// Blender stores an ID's external path in its `filepath` DNA field. Some SDNA
+// builds name that field `name`; the parser accepts either spelling. Packed
+// data is never copied while iterating: PackedFile records the payload pointer
+// and length, and PackedFile.bytes lazily slices the blend buffer.
+
+priv fn lib_as_i16(v: Value, name: str) -> i16 {
+    let x = v.int(name)
+    if x < -32768i64 || x > 32767i64 {
+        return 0i16
+    }
+    return x.to_i16()
+}
+
+priv fn lib_as_i32(v: Value, name: str) -> i32 {
+    let x = v.int(name)
+    if x < -2147483648i64 || x > 2147483647i64 {
+        return 0i32
+    }
+    return x.to_i32()
+}
+
+priv fn lib_as_u16(v: Value, name: str) -> u16 {
+    let x = v.int(name)
+    if x < 0i64 || x > 65535i64 {
+        return 0u16
+    }
+    return x.to_u16()
+}
+
+priv fn lib_path_of(v: Value) -> str {
+    if v.field("filepath") is .Some(_) {
+        return v.string("filepath")
+    }
+    return v.string("name")
+}
+
+/// A PackedFile header. The payload is referenced by address and read on
+/// demand with PackedFile.bytes.
+@derive(Copy, Eq, Show)
+pub struct PackedFile {
+    /// Raw start offset of the block that owns this PackedFile pointer.
+    pub owner_start: u64,
+    /// Address of the PackedFile struct block.
+    pub old: u64,
+    /// Declared payload size in bytes.
+    pub size: u64,
+    /// Persisted read cursor (normally zero).
+    pub seek: i32,
+    /// Address of the raw payload block pointed to by PackedFile.data.
+    pub data: u64,
+}
+
+/// Borrow the packed payload bytes without copying. Returns None when the
+/// payload block is missing or shorter than the declared size.
+pub fn PackedFile.bytes(p: PackedFile, blend: Blend) -> Option<[u8]> from { blend } {
+    if p.size == 0u64 {
+        return .Some(blend.payload_by_raw_start(0u64, 0u64))
+    }
+    let .Some(b) = blend.local_data_raw(p.owner_start, p.data) else {
+        return .None
+    }
+    let payload = blend.payload_raw(b)
+    if payload.len() < p.size {
+        return .None
+    }
+    return .Some(payload[0u64..p.size])
+}
+
+/// Whether the packed payload has zero declared length.
+pub fn PackedFile.is_empty(p: PackedFile) -> bool {
+    return p.size == 0u64
+}
+
+priv fn lib_packed_at(owner: Value, old: u64) -> Option<PackedFile> {
+    if old == 0u64 {
+        return .None
+    }
+    let .Some(v) = owner.get(old) else {
+        return .None
+    }
+    if v.ty != "PackedFile" {
+        return .None
+    }
+    let size_i = v.int("size")
+    if size_i < 0i64 {
+        return .None
+    }
+    return .Some(PackedFile {
+        owner_start: owner.start,
+        old: v.old,
+        size: size_i.to_u64(),
+        seek: lib_as_i32(v, "seek"),
+        data: v.ptr("data"),
+    })
+}
+
+/// One entry in an image's packed-file list (UDIM tiles or multiview views).
+pub struct ImagePackedFile {
+    /// Address of the ImagePackedFile block.
+    pub old: u64,
+    /// Original filepath stored alongside this packed payload.
+    pub path: str,
+    /// Multiview index.
+    pub r#view: i32,
+    /// UDIM tile number (1001 for a non-UDIM image).
+    pub tile_number: i32,
+    /// The packed payload header, if present.
+    pub packed: Option<PackedFile>,
+}
+
+/// Alias for path matching Blender's field name.
+pub fn ImagePackedFile.filepath(p: ImagePackedFile) -> str {
+    return p.path.clone()
+}
+
+/// Borrow this packed file's bytes.
+pub fn ImagePackedFile.bytes(p: ImagePackedFile, blend: Blend) -> Option<[u8]> from { blend } {
+    if p.packed is .Some(pf) {
+        return PackedFile.bytes(pf, blend)
+    }
+    return .None
+}
+
+/// Typed view of an Image (IM) datablock.
+pub struct Image {
+    /// Address of the Image block.
+    pub old: u64,
+    /// ID name with the IM prefix removed.
+    pub name: str,
+    /// External filepath (empty for generated/viewer/render-result images).
+    pub path: str,
+    /// Raw Blender eImageSource value.
+    pub source: i16,
+    /// eImageType value (0 = image, 1 = multilayer, ...).
+    pub image_type: i16,
+    /// Raw eImage_Flag bitfield.
+    pub flag: i32,
+    /// Convenience single packed payload: the legacy pointer, or the first
+    /// entry of packed_files.
+    pub packed: Option<PackedFile>,
+    /// New-style packed-file list.
+    pub packed_files: Vec<ImagePackedFile>,
+}
+
+/// Alias for path matching Blender's field name.
+pub fn Image.filepath(img: Image) -> str {
+    return img.path.clone()
+}
+
+/// Borrow the convenience packed payload's bytes.
+pub fn Image.packed_bytes(img: Image, blend: Blend) -> Option<[u8]> from { blend } {
+    if img.packed is .Some(pf) {
+        return PackedFile.bytes(pf, blend)
+    }
+    return .None
+}
+
+/// Typed view of a VFont (VF) datablock.
+pub struct VFont {
+    /// Address of the VFont block.
+    pub old: u64,
+    /// ID name with the VF prefix removed.
+    pub name: str,
+    /// Font filepath (for the built-in font this is <builtin>).
+    pub path: str,
+    /// Packed font payload, if the font is packed.
+    pub packed: Option<PackedFile>,
+}
+
+/// Alias for path matching Blender's field name.
+pub fn VFont.filepath(font: VFont) -> str {
+    return font.path.clone()
+}
+
+/// Borrow the packed font bytes.
+pub fn VFont.packed_bytes(font: VFont, blend: Blend) -> Option<[u8]> from { blend } {
+    if font.packed is .Some(pf) {
+        return PackedFile.bytes(pf, blend)
+    }
+    return .None
+}
+
+/// Typed view of a bSound (SO) datablock.
+pub struct Sound {
+    /// Address of the bSound block.
+    pub old: u64,
+    /// ID name with the SO prefix removed.
+    pub name: str,
+    /// Sound filepath.
+    pub path: str,
+    /// Packed sound payload (legacy packedfile or newpackedfile).
+    pub packed: Option<PackedFile>,
+    /// Playback volume.
+    pub volume: f32,
+    /// Playback pitch.
+    pub pitch: f32,
+    /// Spatial attenuation.
+    pub attenuation: f32,
+    /// Minimum gain.
+    pub min_gain: f32,
+    /// Maximum gain.
+    pub max_gain: f32,
+    /// Spatial distance.
+    pub distance: f32,
+    /// Sample rate in Hz.
+    pub samplerate: i32,
+    /// Channel count.
+    pub channels: i32,
+    /// Raw eSound_Flag value.
+    pub flags: u16,
+    /// Stream index for multi-stream audio.
+    pub stream_index: i16,
+}
+
+/// Alias for path matching Blender's field name.
+pub fn Sound.filepath(snd: Sound) -> str {
+    return snd.path.clone()
+}
+
+/// Borrow the packed sound bytes.
+pub fn Sound.packed_bytes(snd: Sound, blend: Blend) -> Option<[u8]> from { blend } {
+    if snd.packed is .Some(pf) {
+        return PackedFile.bytes(pf, blend)
+    }
+    return .None
+}
+
+/// Typed view of a Library (LI) datablock.
+pub struct Library {
+    /// Address of the Library block.
+    pub old: u64,
+    /// ID name with the LI prefix removed.
+    pub name: str,
+    /// Path of the linked blend file (may be relative or edited).
+    pub path: str,
+    /// Raw LibraryFlag bitfield.
+    pub flag: u16,
+    /// Address of the parent library for archive libraries, or zero.
+    pub archive_parent: u64,
+    /// Packed blend-file payload, or None if not packed.
+    pub packed: Option<PackedFile>,
+}
+
+/// Alias for path matching Blender's field name.
+pub fn Library.filepath(lib: Library) -> str {
+    return lib.path.clone()
+}
+
+/// Borrow the packed library blend bytes.
+pub fn Library.packed_bytes(lib: Library, blend: Blend) -> Option<[u8]> from { blend } {
+    if lib.packed is .Some(pf) {
+        return PackedFile.bytes(pf, blend)
+    }
+    return .None
+}
+
+/// IDs whose id.lib pointer refers to this library.
+pub fn Library.linked_ids(lib: Library, blend: Blend) -> Vec<LinkedId> {
+    return Blend.linked_ids_from(blend, lib.old)
+}
+
+/// Kind of an external file reference.
+@derive(Copy, Eq, Hash, Show)
+pub enum ExternalKind {
+    /// LI library blend file.
+    Library,
+    /// IM image file.
+    Image,
+    /// VF font file.
+    VFont,
+    /// SO sound file.
+    Sound,
+}
+
+/// Two-letter Blender ID code for this reference kind.
+pub fn ExternalKind.code(k: ExternalKind) -> str {
+    match k {
+        .Library => "LI",
+        .Image => "IM",
+        .VFont => "VF",
+        .Sound => "SO",
+    }
+}
+
+/// A path-bearing datablock, for resolving external files in a blend.
+pub struct ExternalFile {
+    /// Address of the owning ID block.
+    pub old: u64,
+    /// ID name with its two-letter prefix removed.
+    pub name: str,
+    /// Which kind of datablock owns the path.
+    pub kind: ExternalKind,
+    /// The external filepath.
+    pub path: str,
+    /// Packed payload for this file, if any.
+    pub packed: Option<PackedFile>,
+}
+
+/// Two-letter ID code of the owning datablock.
+pub fn ExternalFile.code(e: ExternalFile) -> str {
+    return e.kind.code()
+}
+
+/// Alias for path matching Blender's field name.
+pub fn ExternalFile.filepath(e: ExternalFile) -> str {
+    return e.path.clone()
+}
+
+/// Borrow the packed payload bytes, if this external file is packed.
+pub fn ExternalFile.packed_bytes(e: ExternalFile, blend: Blend) -> Option<[u8]> from { blend } {
+    if e.packed is .Some(pf) {
+        return PackedFile.bytes(pf, blend)
+    }
+    return .None
+}
+
+/// Whether this reference carries packed data.
+pub fn ExternalFile.is_packed(e: ExternalFile) -> bool {
+    return e.packed.is_some()
+}
+
+/// An ID datablock linked from a Library.
+pub struct LinkedId {
+    /// Address of the linked ID block.
+    pub old: u64,
+    /// ID name with its two-letter prefix removed.
+    pub name: str,
+    /// Two-letter ID code (OB, ME, IM, ...).
+    pub code: str,
+    /// Address of the owning Library block (id.lib).
+    pub library: u64,
+}
+
+/// Resolve the owning library datablock.
+pub fn LinkedId.resolve_library(l: LinkedId, blend: Blend) -> Option<Library> {
+    let .Some(v) = Blend.get(blend, l.library) else {
+        return .None
+    }
+    return lib_library_from_value(v)
+}
+
+priv fn lib_library_from_value(v: Value) -> Option<Library> {
+    if v.ty != "Library" {
+        return .None
+    }
+    return .Some(Library {
+        old: v.old,
+        name: v.id_name(),
+        path: lib_path_of(v),
+        flag: lib_as_u16(v, "flag"),
+        archive_parent: v.ptr("archive_parent_library"),
+        packed: lib_packed_at(v, v.ptr("packedfile")),
+    })
+}
+
+priv fn lib_image_from_value(v: Value) -> Option<Image> {
+    if v.ty != "Image" {
+        return .None
+    }
+    let packed_files: Vec<ImagePackedFile> = []
+    let items = v.list("packedfiles")
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item = items[i]
+        if item.ty == "ImagePackedFile" {
+            packed_files.push(ImagePackedFile {
+                old: item.old,
+                path: lib_path_of(item),
+                r#view: lib_as_i32(item, "view"),
+                tile_number: lib_as_i32(item, "tile_number"),
+                packed: lib_packed_at(item, item.ptr("packedfile")),
+            })
+        }
+        i += 1u64
+    }
+    let direct = lib_packed_at(v, v.ptr("packedfile"))
+    let packed: Option<PackedFile> = match direct {
+        .Some(pf) => .Some(pf),
+        .None => {
+            let found: Option<PackedFile> = .None
+            let j: u64 = 0u64
+            while j < packed_files.len() {
+                if packed_files[j].packed is .Some(pf) {
+                    found = .Some(pf)
+                    break
+                }
+                j += 1u64
+            }
+            found
+        }
+    }
+    return .Some(Image {
+        old: v.old,
+        name: v.id_name(),
+        path: lib_path_of(v),
+        source: lib_as_i16(v, "source"),
+        image_type: lib_as_i16(v, "type"),
+        flag: lib_as_i32(v, "flag"),
+        packed: packed,
+        packed_files: packed_files,
+    })
+}
+
+priv fn lib_vfont_from_value(v: Value) -> Option<VFont> {
+    if v.ty != "VFont" {
+        return .None
+    }
+    return .Some(VFont {
+        old: v.old,
+        name: v.id_name(),
+        path: lib_path_of(v),
+        packed: lib_packed_at(v, v.ptr("packedfile")),
+    })
+}
+
+priv fn lib_sound_from_value(v: Value) -> Option<Sound> {
+    if v.ty != "bSound" {
+        return .None
+    }
+    let packed: Option<PackedFile> = .None
+    let legacy = lib_packed_at(v, v.ptr("packedfile"))
+    if legacy is .Some(pf) {
+        packed = .Some(pf)
+    } else {
+        let fresh = lib_packed_at(v, v.ptr("newpackedfile"))
+        if fresh is .Some(pf2) {
+            packed = .Some(pf2)
+        }
+    }
+    return .Some(Sound {
+        old: v.old,
+        name: v.id_name(),
+        path: lib_path_of(v),
+        packed: packed,
+        volume: v.float("volume"),
+        pitch: v.float("pitch"),
+        attenuation: v.float("attenuation"),
+        min_gain: v.float("min_gain"),
+        max_gain: v.float("max_gain"),
+        distance: v.float("distance"),
+        samplerate: lib_as_i32(v, "samplerate"),
+        channels: lib_as_i32(v, "audio_channels"),
+        flags: lib_as_u16(v, "flags"),
+        stream_index: lib_as_i16(v, "stream_index"),
+    })
+}
+
+/// Iterate Library (LI) datablocks.
+pub fn Blend.libraries(f: Blend) -> Vec<Library> {
+    let out: Vec<Library> = []
+    let ids = Blend.ids(f, "LI")
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if lib_library_from_value(ids[i]) is .Some(lib) {
+            out.push(lib)
+        }
+        i += 1u64
+    }
+    return out
+}
+
+/// Iterate Image (IM) datablocks.
+pub fn Blend.images(f: Blend) -> Vec<Image> {
+    let out: Vec<Image> = []
+    let ids = Blend.ids(f, "IM")
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if lib_image_from_value(ids[i]) is .Some(img) {
+            out.push(img)
+        }
+        i += 1u64
+    }
+    return out
+}
+
+/// Iterate VFont (VF) datablocks.
+pub fn Blend.vfonts(f: Blend) -> Vec<VFont> {
+    let out: Vec<VFont> = []
+    let ids = Blend.ids(f, "VF")
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if lib_vfont_from_value(ids[i]) is .Some(font) {
+            out.push(font)
+        }
+        i += 1u64
+    }
+    return out
+}
+
+/// Alias for Blend.vfonts.
+pub fn Blend.fonts(f: Blend) -> Vec<VFont> {
+    return Blend.vfonts(f)
+}
+
+/// Iterate bSound (SO) datablocks.
+pub fn Blend.sounds(f: Blend) -> Vec<Sound> {
+    let out: Vec<Sound> = []
+    let ids = Blend.ids(f, "SO")
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if lib_sound_from_value(ids[i]) is .Some(snd) {
+            out.push(snd)
+        }
+        i += 1u64
+    }
+    return out
+}
+
+/// Lazily borrow a packed file's payload bytes.
+pub fn Blend.packed_bytes(f: Blend, packed: PackedFile) -> Option<[u8]> from { f } {
+    return PackedFile.bytes(packed, f)
+}
+
+/// Iterate every ID that carries a non-zero id.lib linked-library pointer, in
+/// block order.
+pub fn Blend.linked_ids(f: Blend) -> Vec<LinkedId> {
+    let out: Vec<LinkedId> = []
+    // LI is followed by ID placeholders, not full Object / Collection
+    // structs. Their actual kind is in the first two bytes of ID.name.
+    let blocks = Blend.blocks_vec(f)
+    let bi: u64 = 0u64
+    while bi < blocks.len() {
+        let b = blocks[bi]
+        if !bl_code_eq(b.code, 'D', 'A', 'T', 'A') {
+            if Value.from_raw(f, b, 0u64) is .Some(v) {
+                let id_opt: Option<Value> = .None
+                if v.ty == "ID" {
+                    id_opt = .Some(v)
+                } else if v.field("id") is .Some(idv) {
+                    id_opt = .Some(idv)
+                }
+                if id_opt is .Some(id) {
+                    let library = id.ptr("lib")
+                    if library != 0u64 {
+                        let raw_name = id.string("name")
+                        let ok_name = raw_name.len() >= 2u64 && (raw_name.len() == 2u64 || (raw_name.byte(2u64) & 0xc0u8) != 0x80u8)
+                        if ok_name {
+                            out.push(LinkedId {
+                                old: b.old,
+                                name: id.id_name(),
+                                code: raw_name[0u64..2u64].clone(),
+                                library: library,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        bi += 1u64
+    }
+    return out
+}
+
+/// Iterate linked IDs belonging to one Library block address.
+pub fn Blend.linked_ids_from(f: Blend, library: u64) -> Vec<LinkedId> {
+    let out: Vec<LinkedId> = []
+    let ids = Blend.linked_ids(f)
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if ids[i].library == library {
+            out.push(LinkedId {
+                old: ids[i].old,
+                name: ids[i].name.clone(),
+                code: ids[i].code.clone(),
+                library: ids[i].library,
+            })
+        }
+        i += 1u64
+    }
+    return out
+}
+
+/// Iterate external path references from Library, Image, VFont and Sound
+/// datablocks. References with an empty path are skipped; packed data is
+/// exposed lazily through ExternalFile.packed_bytes.
+pub fn Blend.external_files(f: Blend) -> Vec<ExternalFile> {
+    let out: Vec<ExternalFile> = []
+    let libraries = Blend.libraries(f)
+    let li: u64 = 0u64
+    while li < libraries.len() {
+        let item = libraries[li]
+        if !item.path.is_empty() {
+            out.push(ExternalFile {
+                old: item.old,
+                name: item.name.clone(),
+                kind: ExternalKind.Library,
+                path: item.path.clone(),
+                packed: item.packed,
+            })
+        }
+        li += 1u64
+    }
+    let images = Blend.images(f)
+    let ii: u64 = 0u64
+    while ii < images.len() {
+        let item = images[ii]
+        if !item.path.is_empty() {
+            out.push(ExternalFile {
+                old: item.old,
+                name: item.name.clone(),
+                kind: ExternalKind.Image,
+                path: item.path.clone(),
+                packed: item.packed,
+            })
+        }
+        ii += 1u64
+    }
+    let fonts = Blend.vfonts(f)
+    let fi: u64 = 0u64
+    while fi < fonts.len() {
+        let item = fonts[fi]
+        if !item.path.is_empty() {
+            out.push(ExternalFile {
+                old: item.old,
+                name: item.name.clone(),
+                kind: ExternalKind.VFont,
+                path: item.path.clone(),
+                packed: item.packed,
+            })
+        }
+        fi += 1u64
+    }
+    let sounds = Blend.sounds(f)
+    let si: u64 = 0u64
+    while si < sounds.len() {
+        let item = sounds[si]
+        if !item.path.is_empty() {
+            out.push(ExternalFile {
+                old: item.old,
+                name: item.name.clone(),
+                kind: ExternalKind.Sound,
+                path: item.path.clone(),
+                packed: item.packed,
+            })
+        }
+        si += 1u64
+    }
+    return out
+}
+
+priv fn lib_strip_verbatim(p: str) -> str {
+    if p.starts_with("\\\\?\\") {
+        if p.len() >= 7u64 && p.byte(5u64) == 58u8 {
+            return p[4u64..p.len()].clone()
+        }
+        if p.starts_with("\\\\?\\UNC\\") {
+            return "\\\\${p[8u64..p.len()].clone()}"
+        }
+    }
+    return p.clone()
+}
+
+priv fn lib_resolved_is_normal(resolved: str) -> bool {
+    if resolved.is_empty() {
+        return false
+    }
+    let flavor = std.path.host_flavor()
+    if std.path.is_abs_in(flavor, resolved) {
+        return false
+    }
+    let bytes = std.bytes.of_str(resolved)
+    let windows = std.os.windows()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    let leading = true
+    while i <= bytes.len() {
+        let sep = i == bytes.len() || bytes[i] == 47u8 || (windows && bytes[i] == 92u8)
+        if sep {
+            let seglen = i - seg_start
+            if seglen == 2u64 && bytes[seg_start] == 46u8 && bytes[seg_start + 1u64] == 46u8 {
+                return false
+            }
+            if leading && seglen == 1u64 && bytes[seg_start] == 46u8 {
+                return false
+            }
+            if windows && seg_start == 0u64 && seglen >= 2u64 && bytes[seg_start + 1u64] == 58u8 {
+                return false
+            }
+            if seglen > 0u64 {
+                leading = false
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    return true
+}
+
+priv fn lib_confined_path(root: str, request: LibraryRequest) -> Option<str> needs { std.sys.Fs } {
+    if !request.raw_path.starts_with("//") || !request.raw_path.ends_with(".blend") {
+        return .None
+    }
+    if !lib_resolved_is_normal(request.resolved_path) {
+        return .None
+    }
+    let flavor = std.path.host_flavor()
+    let joined = std.path.join_in(flavor, root, request.resolved_path)
+    let canonical = try { std.sys.Fs.resolve(joined)? } catch { std.sys.IoError { .. } => return .None }
+    let path = lib_strip_verbatim(canonical)
+    if !std.path.is_under_in(flavor, path, root) {
+        return .None
+    }
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return .None }
+    if !(st.kind is std.sys.FileKind.File) {
+        return .None
+    }
+    return .Some(path)
+}
+
+/// Confined, per-import reader. Keep aliases of one canonical file from
+/// racing a second disk read, without caching stale data across imports.
+pub struct FileLibraryProvider {
+    pub root: str,
+    pub cache: Map<str, Vec<u8>>,
+}
+
+/// Create a provider confined to a directory.
+pub fn FileLibraryProvider.new(dir: str) -> Option<FileLibraryProvider> needs { std.sys.Fs } {
+    let resolved = try { std.sys.Fs.resolve(dir)? } catch { std.sys.IoError { .. } => return .None }
+    return .Some(FileLibraryProvider {
+        root: lib_strip_verbatim(resolved),
+        cache: Map.new<str, Vec<u8>>(),
+    })
+}
+
+/// Load a document-relative .blend inside the provider root, or Ok(None).
+pub fn FileLibraryProvider.load(mut p: FileLibraryProvider, request: LibraryRequest) -> Result<Option<Vec<u8>>, str> needs { std.sys.Fs } {
+    let path_opt = lib_confined_path(p.root, request)
+    if path_opt is .None {
+        return .Ok(.None)
+    }
+    let .Some(path) = path_opt else {
+        return .Ok(.None)
+    }
+    if p.cache.lookup(path.clone()) is .Some(bytes) {
+        return .Ok(.Some(bytes))
+    }
+    let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .Ok(.None) }
+    p.cache.insert(path, data.clone())
+    return .Ok(.Some(data))
+}
+
+priv fn lib_load_confined(root: str, request: LibraryRequest) -> Result<Option<Vec<u8>>, str> needs { std.sys.Fs } {
+    let path_opt = lib_confined_path(root, request)
+    if path_opt is .None {
+        return .Ok(.None)
+    }
+    let .Some(path) = path_opt else {
+        return .Ok(.None)
+    }
+    let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .Ok(.None) }
+    return .Ok(.Some(data))
+}
+
+/// Resolve document-relative libraries once and retain the exact decoded data
+/// blocks for Rig::read_linked.
+/// Pass the document path when available. A directory alone denotes an
+/// unnamed, in-memory root; no sibling filename is reserved in that case.
+pub fn resolve_file_libraries(file: Blend, location: str) -> Option<(LinkedGraph, Vec<BlendOwned>)> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let loc_resolved = try { std.sys.Fs.resolve(location)? } catch { std.sys.IoError { .. } => location.clone() }
+    let is_dir = false
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(loc_resolved)?) } catch { std.sys.IoError { .. } => .None }
+    if st_opt is .Some(st) {
+        if st.kind is std.sys.FileKind.Dir {
+            is_dir = true
+        }
+    }
+    let dir: str = ""
+    let root_path: Option<str> = .None
+    if is_dir {
+        dir = location.clone()
+    } else {
+        let parent_opt: Option<str> = try { .Some(std.path.parent_in(flavor, location)?) } catch { std.NotFound { .. } => .None }
+        if parent_opt is .Some(parent) {
+            if parent.is_empty() {
+                dir = "."
+            } else {
+                dir = parent
+            }
+        } else {
+            dir = "."
+        }
+        let fname = try { std.path.file_name_in(flavor, location)? } catch { std.NotFound { .. } => return .None }
+        root_path = .Some(fname)
+    }
+    let .Some(provider) = FileLibraryProvider.new(dir) else {
+        return .None
+    }
+    let root_bound: Option<str> = .Some(provider.root.clone())
+    let root = provider.root.clone()
+    let options = ResolveOptions {
+        root_path: root_path,
+        max_depth: DEFAULT_MAX_DEPTH,
+        max_files: DEFAULT_MAX_FILES,
+    }
+    let resolved = LinkedGraph.resolve_retaining(file, options, { request => lib_load_confined(root.clone(), request) })
+    let .Ok(pair) = resolved else {
+        return .None
+    }
+    let graph = pair.0
+    let retained = pair.1
+    if graph.files.len() == 1u64 {
+        return .None
+    }
+    let files: Vec<BlendOwned> = []
+    let root_parsed = BlendOwned.parse(file.bytes)
+    let .Ok(root_owned) = root_parsed else {
+        return .None
+    }
+    root_owned.evaluation = file.evaluation
+    root_owned.root_bound = root_bound.clone()
+    files.push(root_owned)
+    let skip_root_slot = retained.len() == graph.files.len() && retained.len() > 0u64
+    let slot: u64 = 0u64
+    for child_opt in move retained {
+        if skip_root_slot && slot == 0u64 {
+            slot += 1u64
+            continue
+        }
+        slot += 1u64
+        if child_opt is .Some(child) {
+            child.evaluation = file.evaluation
+            child.root_bound = root_bound.clone()
+            files.push(child)
+        } else {
+            return .None
+        }
+    }
+    return .Some((graph, files))
+}

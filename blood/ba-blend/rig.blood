@@ -1,0 +1,1235 @@
+namespace ba_blend
+
+// Typed armature and action views for Blender 5.0+ files.
+//
+// Armatures expose bones in depth-first hierarchy order with their local and
+// armature-space rest data. Actions expose legacy bAction.curves F-Curves and
+// the layered slot/layer/strip/channel-bag model. Animation data exposes the
+// active action, slot, action influence and NLA tracks/strips; F-Curves expose
+// extrapolation, easing and their first cyclic F-Modifier. Everything is an
+// owned snapshot.
+
+priv const rig_fmodifier_type_cycles: i32 = 4i32
+
+@derive(Copy, Show)
+pub struct Cycles {
+    pub before_mode: i32 = 0i32
+    pub after_mode: i32 = 0i32
+    pub before_cycles: i32 = 0i32
+    pub after_cycles: i32 = 0i32
+    pub flag: i32 = 0i32
+    pub influence: f32 = 0.0f32
+    pub sfra: f32 = 0.0f32
+    pub efra: f32 = 0.0f32
+    pub blendin: f32 = 0.0f32
+    pub blendout: f32 = 0.0f32
+}
+
+pub fn Cycles.eq(a: Cycles, b: Cycles) -> bool {
+    a.before_mode == b.before_mode &&
+        a.after_mode == b.after_mode &&
+        a.before_cycles == b.before_cycles &&
+        a.after_cycles == b.after_cycles &&
+        a.flag == b.flag &&
+        a.influence == b.influence &&
+        a.sfra == b.sfra &&
+        a.efra == b.efra &&
+        a.blendin == b.blendin &&
+        a.blendout == b.blendout
+}
+
+@derive(Copy, Show)
+pub struct Keyframe {
+    pub frame: f32 = 0.0f32
+    pub value: f32 = 0.0f32
+    pub co: [f32; 2] = [0.0f32, 0.0f32]
+    pub handle_left: [f32; 2] = [0.0f32, 0.0f32]
+    pub handle_right: [f32; 2] = [0.0f32, 0.0f32]
+    pub interpolation: u8 = 0u8
+    pub handle_left_type: u8 = 0u8
+    pub handle_right_type: u8 = 0u8
+    pub easing: u8 = 0u8
+    pub back: f32 = 0.0f32
+    pub amplitude: f32 = 0.0f32
+    pub period: f32 = 0.0f32
+    pub sampled: bool = false
+}
+
+pub struct FCurve {
+    pub old: u64 = 0u64
+    pub rna_path: str = ""
+    pub array_index: i32 = 0i32
+    pub group: str = ""
+    pub flag: i32 = 0i32
+    pub extend: i32 = 0i32
+    pub cycles: Option<Cycles> = .None
+    pub keyframes: Vec<Keyframe> = []
+}
+
+pub fn FCurve.keys(k: FCurve) -> Vec<Keyframe> {
+    let out = Vec.with_capacity<Keyframe>(k.keyframes.len())
+    let i = 0u64
+    while i < k.keyframes.len() {
+        if k.keyframes.get_cloned(i) is .Some(kf) {
+            out.push(kf)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn FCurve.path(k: FCurve) -> str {
+    return k.rna_path.clone()
+}
+
+pub struct ActionGroup {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub fcurve_range_start: i32 = 0i32
+    pub fcurve_range_length: i32 = 0i32
+}
+
+pub struct ActionChannelBag {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub slot_handle: i32 = 0i32
+    pub groups: Vec<ActionGroup> = []
+    pub fcurves: Vec<FCurve> = []
+}
+
+pub struct ActionStrip {
+    pub old: u64 = 0u64
+    pub strip_type: i8 = 0i8
+    pub data_index: i32 = 0i32
+    pub frame_start: f32 = 0.0f32
+    pub frame_end: f32 = 0.0f32
+    pub frame_offset: f32 = 0.0f32
+    pub channelbags: Vec<ActionChannelBag> = []
+}
+
+pub struct ActionLayer {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub influence: f32 = 0.0f32
+    pub flags: i32 = 0i32
+    pub mix_mode: i32 = 0i32
+    pub strips: Vec<ActionStrip> = []
+}
+
+pub struct ActionSlot {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub idtype: i16 = 0i16
+    pub handle: i32 = 0i32
+    pub flag: i32 = 0i32
+}
+
+pub fn ActionSlot.identifier(s: ActionSlot) -> str {
+    return s.name.clone()
+}
+
+pub fn ActionSlot.channels(s: ActionSlot, action: Action) -> Vec<FCurve> {
+    return Action.slot_fcurves(action, s.handle)
+}
+
+pub struct Action {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub frame_start: f32 = 0.0f32
+    pub frame_end: f32 = 0.0f32
+    pub idroot: i32 = 0i32
+    pub fcurves: Vec<FCurve> = []
+    pub slots: Vec<ActionSlot> = []
+    pub layers: Vec<ActionLayer> = []
+}
+
+pub fn Action.slot(a: Action, handle: i32) -> Option<ActionSlot> {
+    let i = 0u64
+    while i < a.slots.len() {
+        if a.slots[i].handle == handle {
+            return a.slots.get_cloned(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn Action.slot_named(a: Action, name: str) -> Option<ActionSlot> {
+    let i = 0u64
+    while i < a.slots.len() {
+        if a.slots[i].name == name {
+            return a.slots.get_cloned(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn Action.channelbags(a: Action) -> Vec<ActionChannelBag> {
+    let out = Vec.new<ActionChannelBag>()
+    let li = 0u64
+    while li < a.layers.len() {
+        if a.layers.get_view(li) is .Some(layer) {
+            let si = 0u64
+            while si < layer.strips.len() {
+                if layer.strips.get_view(si) is .Some(strip) {
+                    let bi = 0u64
+                    while bi < strip.channelbags.len() {
+                        if strip.channelbags.get_cloned(bi) is .Some(bag) {
+                            out.push(bag)
+                        }
+                        bi += 1u64
+                    }
+                }
+                si += 1u64
+            }
+        }
+        li += 1u64
+    }
+    out
+}
+
+pub fn Action.slot_fcurves(a: Action, handle: i32) -> Vec<FCurve> {
+    let out = Vec.new<FCurve>()
+    let li = 0u64
+    while li < a.layers.len() {
+        if a.layers.get_view(li) is .Some(layer) {
+            let si = 0u64
+            while si < layer.strips.len() {
+                if layer.strips.get_view(si) is .Some(strip) {
+                    let bi = 0u64
+                    while bi < strip.channelbags.len() {
+                        if strip.channelbags.get_view(bi) is .Some(bag) {
+                            if bag.slot_handle == handle {
+                                let fi = 0u64
+                                while fi < bag.fcurves.len() {
+                                    if bag.fcurves.get_cloned(fi) is .Some(fc) {
+                                        out.push(fc)
+                                    }
+                                    fi += 1u64
+                                }
+                            }
+                        }
+                        bi += 1u64
+                    }
+                }
+                si += 1u64
+            }
+        }
+        li += 1u64
+    }
+    out
+}
+
+pub fn Action.all_fcurves(a: Action) -> Vec<FCurve> {
+    let out = Vec.new<FCurve>()
+    let i = 0u64
+    while i < a.fcurves.len() {
+        if a.fcurves.get_cloned(i) is .Some(fc) {
+            out.push(fc)
+        }
+        i += 1u64
+    }
+    let li = 0u64
+    while li < a.layers.len() {
+        if a.layers.get_view(li) is .Some(layer) {
+            let si = 0u64
+            while si < layer.strips.len() {
+                if layer.strips.get_view(si) is .Some(strip) {
+                    let bi = 0u64
+                    while bi < strip.channelbags.len() {
+                        if strip.channelbags.get_view(bi) is .Some(bag) {
+                            let fi = 0u64
+                            while fi < bag.fcurves.len() {
+                                if bag.fcurves.get_cloned(fi) is .Some(fc) {
+                                    out.push(fc)
+                                }
+                                fi += 1u64
+                            }
+                        }
+                        bi += 1u64
+                    }
+                }
+                si += 1u64
+            }
+        }
+        li += 1u64
+    }
+    out
+}
+
+pub struct Bone {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub parent: Option<u64> = .None
+    pub parent_old: u64 = 0u64
+    pub children: Vec<u64> = []
+    pub head: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub tail: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub roll: f32 = 0.0f32
+    pub arm_head: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub arm_tail: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub arm_roll: f32 = 0.0f32
+    pub rest: [[f32; 4]; 4] = [[0.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32]]
+    pub bone_mat: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]]
+    pub length: f32 = 0.0f32
+    pub flag: i32 = 0i32
+    pub segments: i16 = 0i16
+    pub inherit_scale_mode: i32 = 0i32
+}
+
+pub fn Bone.rest_matrix(b: Bone) -> [[f32; 4]; 4] {
+    return b.rest
+}
+
+pub fn Bone.parent_bone(b: Bone, armature: Armature) -> Option<Bone> {
+    if b.parent is .Some(pi) {
+        return armature.bones.get_cloned(pi)
+    }
+    .None
+}
+
+pub fn Bone.child_bones(b: Bone, armature: Armature) -> Vec<Bone> {
+    let out = Vec.with_capacity<Bone>(b.children.len())
+    let i = 0u64
+    while i < b.children.len() {
+        let ci = b.children[i]
+        if armature.bones.get_cloned(ci) is .Some(cb) {
+            out.push(cb)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub struct Armature {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub flag: i32 = 0i32
+    pub bones: Vec<Bone> = []
+    pub roots: Vec<u64> = []
+}
+
+pub fn Armature.bone(a: Armature, name: str) -> Option<Bone> {
+    let i = 0u64
+    while i < a.bones.len() {
+        if a.bones[i].name == name {
+            return a.bones.get_cloned(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn Armature.root_bones(a: Armature) -> Vec<Bone> {
+    let out = Vec.with_capacity<Bone>(a.roots.len())
+    let i = 0u64
+    while i < a.roots.len() {
+        let ri = a.roots[i]
+        if a.bones.get_cloned(ri) is .Some(b) {
+            out.push(b)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub struct NlaStrip {
+    pub action: u64 = 0u64
+    pub slot_handle: i32 = 0i32
+    pub start: f32 = 0.0f32
+    pub end: f32 = 0.0f32
+    pub actstart: f32 = 0.0f32
+    pub actend: f32 = 0.0f32
+    pub repeat: f32 = 0.0f32
+    pub scale: f32 = 0.0f32
+    pub influence: f32 = 0.0f32
+    pub blend_mode: i32 = 0i32
+    pub extend_mode: i32 = 0i32
+    pub flags: i32 = 0i32
+    pub blend_in: f32 = 0.0f32
+    pub blend_out: f32 = 0.0f32
+}
+
+pub struct NlaTrack {
+    pub flags: i32 = 0i32
+    pub strips: Vec<NlaStrip> = []
+}
+
+pub struct AnimData {
+    pub action: u64 = 0u64
+    pub slot_handle: i32 = 0i32
+    pub influence: f32 = 0.0f32
+    pub blend_mode: i32 = 0i32
+    pub extend_mode: i32 = 0i32
+    pub flags: i32 = 0i32
+    pub tracks: Vec<NlaTrack> = []
+}
+
+priv fn rig_as_i32(v: Value, name: str) -> i32 {
+    let x = v.int(name)
+    if x < -2147483648i64 || x > 2147483647i64 {
+        return 0i32
+    }
+    return x.to_i32()
+}
+
+priv fn rig_as_i16(v: Value, name: str) -> i16 {
+    let x = v.int(name)
+    if x < -32768i64 || x > 32767i64 {
+        return 0i16
+    }
+    return x.to_i16()
+}
+
+priv fn rig_as_i8(v: Value, name: str) -> i8 {
+    let x = v.int(name)
+    if x < -128i64 || x > 127i64 {
+        return 0i8
+    }
+    return x.to_i8()
+}
+
+priv fn rig_as_u8(v: Value, name: str) -> u8 {
+    let x = v.int(name)
+    if x < 0i64 || x > 255i64 {
+        return 0u8
+    }
+    return x.to_u8()
+}
+
+priv fn rig_as_u64(v: Value, name: str) -> u64 {
+    let x = v.int(name)
+    if x < 0i64 {
+        return 0u64
+    }
+    return x.to_u64()
+}
+
+priv fn rig_mat3(v: Value, name: str) -> [[f32; 3]; 3] {
+    let f = v.floats9(name)
+    let out: [[f32; 3]; 3] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32]
+    ]
+    for col in 0u64..3u64 {
+        for row in 0u64..3u64 {
+            out[col][row] = f[col * 3u64 + row]
+        }
+    }
+    out
+}
+
+priv fn rig_field_string(v: Value, names: [str]) -> str {
+    for name in names {
+        if v.field(name) is .Some(_) {
+            return v.string(name)
+        }
+    }
+    ""
+}
+
+priv fn rig_field_i32(v: Value, names: [str]) -> i32 {
+    for name in names {
+        if v.field(name) is .Some(_) {
+            return rig_as_i32(v, name)
+        }
+    }
+    0i32
+}
+
+priv fn rig_field_f32(v: Value, names: [str]) -> f32 {
+    for name in names {
+        if v.field(name) is .Some(_) {
+            return v.float(name)
+        }
+    }
+    0.0f32
+}
+
+priv fn rig_field_ptr(v: Value, names: [str]) -> u64 {
+    for name in names {
+        if v.field(name) is .Some(_) {
+            return v.ptr(name)
+        }
+    }
+    0u64
+}
+
+// Follow a pointer field and verify the target's SDNA structure. This also
+// handles untyped void * fields such as FModifier.data.
+priv fn rig_follow_typed(v: Value, field: str, ty: str) -> Option<Value> from { v } {
+    let old = v.ptr(field)
+    if old == 0u64 {
+        return .None
+    }
+    let target = match v.follow(field) {
+        .Some(t) => t,
+        .None => match v.get(old) {
+            .Some(t2) => t2,
+            .None => { return .None }
+        }
+    }
+    if target.ty_eq(ty) {
+        return .Some(target)
+    }
+    return .None
+}
+
+// Follow a raw pointer array block using its sibling count field. Iteration is
+// limited by the declared count and the size of the pointer array.
+priv fn rig_pointer_values(owner: Value, field: str, count_field: str) -> Vec<Value> from { owner } {
+    let out = Vec.new<Value>()
+    let pts = owner.pointers(field)
+    let n = rig_as_u64(owner, count_field)
+    let limit = if n < pts.len() { n } else { pts.len() }
+    let i = 0u64
+    while i < limit {
+        if owner.get(pts[i]) is .Some(val) {
+            out.push(val)
+        }
+        i += 1u64
+    }
+    return out
+}
+
+priv fn rig_layered_items(owner: Value, array_field: str, count_field: str, list_field: str) -> Vec<Value> from { owner } {
+    if owner.field(array_field) is .Some(_) {
+        return rig_pointer_values(owner, array_field, count_field)
+    }
+    return owner.list(list_field)
+}
+
+priv fn rig_get_raw(file: Blend, from_raw: u64, old: u64) -> Option<Value> from { file } {
+    let .Some(b) = file.resolve_raw(from_raw, old) else {
+        return .None
+    }
+    return Value.from_raw(file, b, 0u64)
+}
+
+priv fn rig_follow_raw(file: Blend, field_val: Value, field_name: str) -> Option<Value> from { file } {
+    let .Some(field) = field_val.field(field_name) else {
+        return .None
+    }
+    let old = field.ptr("")
+    let gb = file.global_raw(old)
+    if gb is .Some(b) {
+        let target = Value.from_raw(file, b, 0u64)
+        if target is .Some(t) {
+            if t.ty == field.ty || field.ty == "ID" || t.ty == "ID" {
+                return .Some(t)
+            }
+        }
+    }
+    return rig_get_raw(file, field_val.start, old)
+}
+
+priv fn rig_list_from(file: Blend, owner: Value, name: str) -> Vec<Value> from { file } {
+    let out = Vec.new<Value>()
+    let seen = Set.new<u64>()
+    let .Some(f) = owner.field(name) else {
+        return out
+    }
+    let .Some(first) = rig_follow_raw(file, f, "first") else {
+        return out
+    }
+    let next = first
+    while true {
+        if !seen.insert(next.old) {
+            break
+        }
+        out.push(next)
+        if next.data.len() < 8u64 {
+            break
+        }
+        let next_old = std.bytes.load_u64_le(next.data, 0u64)
+        let .Some(link) = rig_get_raw(file, next.start, next_old) else {
+            break
+        }
+        next = link
+    }
+    return out
+}
+
+@derive(Copy)
+priv struct rig_byte_field {
+    ok: bool
+    off: u64
+    signed: bool
+}
+
+@derive(Copy)
+priv struct rig_f32_field {
+    ok: bool
+    off: u64
+}
+
+@derive(Copy)
+priv struct rig_bezt_layout {
+    elem_size: u64
+    vec_off: u64
+    vec_floats: u64
+    ipo: rig_byte_field
+    h1: rig_byte_field
+    h2: rig_byte_field
+    easing: rig_byte_field
+    back: rig_f32_field
+    amplitude: rig_f32_field
+    period: rig_f32_field
+}
+
+@derive(Copy)
+priv struct rig_fpt_layout {
+    elem_size: u64
+    vec_off: u64
+    vec_floats: u64
+}
+
+priv fn rig_byte_field_of(dna: Dna, sdna: u64, name: str, elem_size: u64) -> rig_byte_field {
+    let missing = rig_byte_field { ok: false, off: 0u64, signed: false }
+    let .Some(f) = dna.field(sdna, name) else {
+        return missing
+    }
+    if f.pointer || f.size < 1u64 || f.offset > elem_size {
+        return missing
+    }
+    if f.size > elem_size - f.offset {
+        return missing
+    }
+    let tyname = dna.type_name(f.ty)
+    let unsigned = tyname.starts_with("u") || tyname == "bool" || tyname == "char"
+    return rig_byte_field { ok: true, off: f.offset, signed: !unsigned }
+}
+
+priv fn rig_f32_field_of(dna: Dna, sdna: u64, name: str, elem_size: u64) -> rig_f32_field {
+    let missing = rig_f32_field { ok: false, off: 0u64 }
+    let .Some(f) = dna.field(sdna, name) else {
+        return missing
+    }
+    if f.pointer || f.size < 4u64 || f.offset > elem_size {
+        return missing
+    }
+    if f.size > elem_size - f.offset {
+        return missing
+    }
+    return rig_f32_field { ok: true, off: f.offset }
+}
+
+priv fn rig_bezt_layout_of(dna: Dna, sdna: u64) -> Option<rig_bezt_layout> {
+    let .Some(st) = dna.structure(sdna) else {
+        return .None
+    }
+    if st.name != "BezTriple" {
+        return .None
+    }
+    let elem_size = st.size
+    if elem_size == 0u64 {
+        return .None
+    }
+    let vec_off: u64 = 0u64
+    let vec_floats: u64 = 0u64
+    if dna.field(sdna, "vec") is .Some(f) {
+        if !f.pointer && f.offset <= elem_size {
+            if f.size <= elem_size - f.offset {
+                vec_off = f.offset
+                let bytes = if f.size < 36u64 { f.size } else { 36u64 }
+                vec_floats = bytes / 4u64
+            }
+        }
+    }
+    return .Some(rig_bezt_layout {
+        elem_size: elem_size,
+        vec_off: vec_off,
+        vec_floats: vec_floats,
+        ipo: rig_byte_field_of(dna, sdna, "ipo", elem_size),
+        h1: rig_byte_field_of(dna, sdna, "h1", elem_size),
+        h2: rig_byte_field_of(dna, sdna, "h2", elem_size),
+        easing: rig_byte_field_of(dna, sdna, "easing", elem_size),
+        back: rig_f32_field_of(dna, sdna, "back", elem_size),
+        amplitude: rig_f32_field_of(dna, sdna, "amplitude", elem_size),
+        period: rig_f32_field_of(dna, sdna, "period", elem_size)
+    })
+}
+
+priv fn rig_fpt_layout_of(dna: Dna, sdna: u64) -> Option<rig_fpt_layout> {
+    let .Some(st) = dna.structure(sdna) else {
+        return .None
+    }
+    if st.name != "FPoint" {
+        return .None
+    }
+    let elem_size = st.size
+    if elem_size == 0u64 {
+        return .None
+    }
+    let vec_off: u64 = 0u64
+    let vec_floats: u64 = 0u64
+    if dna.field(sdna, "vec") is .Some(f) {
+        if !f.pointer && f.offset <= elem_size {
+            if f.size <= elem_size - f.offset {
+                vec_off = f.offset
+                let bytes = if f.size < 8u64 { f.size } else { 8u64 }
+                vec_floats = bytes / 4u64
+            }
+        }
+    }
+    return .Some(rig_fpt_layout {
+        elem_size: elem_size,
+        vec_off: vec_off,
+        vec_floats: vec_floats
+    })
+}
+
+priv fn rig_read_byte(payload: [u8], base: u64, f: rig_byte_field) -> u8 {
+    if !f.ok {
+        return 0u8
+    }
+    let b = payload[base + f.off]
+    if f.signed && b >= 128u8 {
+        return 0u8
+    }
+    return b
+}
+
+priv fn rig_read_f32(payload: [u8], base: u64, f: rig_f32_field) -> f32 {
+    if !f.ok {
+        return 0.0f32
+    }
+    return bl_load_f32_le(payload, base + f.off)
+}
+
+priv fn rig_vec_at(payload: [u8], base: u64, off: u64, floats: u64, idx: u64) -> f32 {
+    if idx >= floats {
+        return 0.0f32
+    }
+    return bl_load_f32_le(payload, base + off + idx * 4u64)
+}
+
+priv fn rig_read_bezt_keys(v: Value, old: u64, want: u64, mut out: Vec<Keyframe>) {
+    let .Some(b) = v.file.local_data_raw(v.start, old) else {
+        return
+    }
+    if b.sdna == 0u64 {
+        return
+    }
+    let .Some(layout) = rig_bezt_layout_of(v.file.dna, b.sdna) else {
+        return
+    }
+    let payload = v.file.payload_raw(b)
+    let count = if b.count < want { b.count } else { want }
+    let available = payload.len() / layout.elem_size
+    let end = if available < count { available } else { count }
+    let i = 0u64
+    while i < end {
+        let base = i * layout.elem_size
+        let fx = rig_vec_at(payload, base, layout.vec_off, layout.vec_floats, 3u64)
+        let fy = rig_vec_at(payload, base, layout.vec_off, layout.vec_floats, 4u64)
+        let hlx = rig_vec_at(payload, base, layout.vec_off, layout.vec_floats, 0u64)
+        let hly = rig_vec_at(payload, base, layout.vec_off, layout.vec_floats, 1u64)
+        let hrx = rig_vec_at(payload, base, layout.vec_off, layout.vec_floats, 6u64)
+        let hry = rig_vec_at(payload, base, layout.vec_off, layout.vec_floats, 7u64)
+        out.push(Keyframe {
+            frame: fx,
+            value: fy,
+            co: [fx, fy],
+            handle_left: [hlx, hly],
+            handle_right: [hrx, hry],
+            interpolation: rig_read_byte(payload, base, layout.ipo),
+            handle_left_type: rig_read_byte(payload, base, layout.h1),
+            handle_right_type: rig_read_byte(payload, base, layout.h2),
+            easing: rig_read_byte(payload, base, layout.easing),
+            back: rig_read_f32(payload, base, layout.back),
+            amplitude: rig_read_f32(payload, base, layout.amplitude),
+            period: rig_read_f32(payload, base, layout.period),
+            sampled: false
+        })
+        i += 1u64
+    }
+}
+
+priv fn rig_read_fpt_keys(v: Value, old: u64, want: u64, mut out: Vec<Keyframe>) {
+    let .Some(b) = v.file.local_data_raw(v.start, old) else {
+        return
+    }
+    if b.sdna == 0u64 {
+        return
+    }
+    let .Some(layout) = rig_fpt_layout_of(v.file.dna, b.sdna) else {
+        return
+    }
+    let payload = v.file.payload_raw(b)
+    let count = if b.count < want { b.count } else { want }
+    let available = payload.len() / layout.elem_size
+    let end = if available < count { available } else { count }
+    let i = 0u64
+    while i < end {
+        let base = i * layout.elem_size
+        let fx = rig_vec_at(payload, base, layout.vec_off, layout.vec_floats, 0u64)
+        let fy = rig_vec_at(payload, base, layout.vec_off, layout.vec_floats, 1u64)
+        out.push(Keyframe {
+            frame: fx,
+            value: fy,
+            co: [fx, fy],
+            handle_left: [0.0f32, 0.0f32],
+            handle_right: [0.0f32, 0.0f32],
+            interpolation: 0u8,
+            handle_left_type: 0u8,
+            handle_right_type: 0u8,
+            easing: 0u8,
+            back: 0.0f32,
+            amplitude: 0.0f32,
+            period: 0.0f32,
+            sampled: true
+        })
+        i += 1u64
+    }
+}
+
+priv struct rig_parse_state {
+    seen: Set<U64Pair>
+    seen_curves: Set<U64Pair>
+    seen_key_arrays: Set<u64>
+}
+
+priv fn rig_parse_state_new() -> rig_parse_state {
+    rig_parse_state {
+        seen: Set.new<U64Pair>(),
+        seen_curves: Set.new<U64Pair>(),
+        seen_key_arrays: Set.new<u64>()
+    }
+}
+
+priv fn rig_state_mark(mut st: rig_parse_state, v: Value) -> bool {
+    return st.seen.insert(U64Pair { a: v.old, b: v.offset })
+}
+
+priv fn rig_parse_cycles(v: Value) -> Option<Cycles> {
+    // Blender only evaluates a CYCLES F-Modifier when it is first in the stack.
+    let mods = v.list("modifiers")
+    if mods.len() == 0u64 {
+        return .None
+    }
+    let modifier = mods[0]
+    if !modifier.ty_eq("FModifier") || rig_as_i32(modifier, "type") != rig_fmodifier_type_cycles || (modifier.int("flag") & 9i64) != 0i64 {
+        return .None
+    }
+    let old = modifier.ptr("data")
+    if old == 0u64 {
+        return .None
+    }
+    let .Some(data) = modifier.get(old) else {
+        return .None
+    }
+    // FModifier.data is a void pointer; accept the 5.3 block type or a
+    // layout that visibly contains the cycles fields.
+    if !data.ty_eq("FMod_Cycles") {
+        if data.field("before_mode") is .None || data.field("after_mode") is .None {
+            return .None
+        }
+    }
+    return .Some(Cycles {
+        before_mode: rig_as_i32(data, "before_mode"),
+        after_mode: rig_as_i32(data, "after_mode"),
+        before_cycles: rig_as_i32(data, "before_cycles"),
+        after_cycles: rig_as_i32(data, "after_cycles"),
+        flag: rig_as_i32(modifier, "flag"),
+        influence: modifier.float("influence"),
+        sfra: modifier.float("sfra"),
+        efra: modifier.float("efra"),
+        blendin: modifier.float("blendin"),
+        blendout: modifier.float("blendout")
+    })
+}
+
+priv fn rig_parse_fcurve(v: Value, mut state: rig_parse_state) -> Option<FCurve> {
+    if !v.ty_eq("FCurve") {
+        return .None
+    }
+    if !state.seen_curves.insert(U64Pair { a: v.old, b: v.offset }) {
+        return .None
+    }
+    let rna_path = rig_field_string(v, ["rna_path", "rna_path_ptr"])
+    let group = match v.follow("grp") {
+        .Some(g) => g.string("name"),
+        .None => ""
+    }
+    let keyframes = Vec.new<Keyframe>()
+    let want = rig_as_u64(v, "totvert")
+    if want > 0u64 {
+        let bezt_old = v.ptr("bezt")
+        if bezt_old != 0u64 {
+            if rig_follow_typed(v, "bezt", "BezTriple") is .Some(_) {
+                if state.seen_key_arrays.insert(bezt_old) {
+                    rig_read_bezt_keys(v, bezt_old, want, mut keyframes)
+                }
+            }
+        } else {
+            let fpt_old = v.ptr("fpt")
+            if fpt_old != 0u64 {
+                if rig_follow_typed(v, "fpt", "FPoint") is .Some(_) {
+                    if state.seen_key_arrays.insert(fpt_old) {
+                        rig_read_fpt_keys(v, fpt_old, want, mut keyframes)
+                    }
+                }
+            }
+        }
+    }
+    return .Some(FCurve {
+        old: v.old,
+        rna_path: rna_path,
+        array_index: rig_as_i32(v, "array_index"),
+        group: group,
+        flag: rig_as_i32(v, "flag"),
+        extend: rig_as_i32(v, "extend"),
+        cycles: rig_parse_cycles(v),
+        keyframes: keyframes
+    })
+}
+
+priv fn rig_parse_slot(v: Value) -> ActionSlot {
+    return ActionSlot {
+        old: v.old,
+        name: rig_field_string(v, ["identifier", "name"]),
+        idtype: rig_as_i16(v, "idtype"),
+        handle: rig_as_i32(v, "handle"),
+        flag: rig_field_i32(v, ["slot_flags", "flag"])
+    }
+}
+
+priv fn rig_parse_nla_strip(v: Value) -> Option<NlaStrip> {
+    if !v.ty_eq("NlaStrip") {
+        return .None
+    }
+    return .Some(NlaStrip {
+        action: rig_field_ptr(v, ["act", "action"]),
+        slot_handle: rig_field_i32(v, ["action_slot_handle", "slot_handle"]),
+        start: v.float("start"),
+        end: v.float("end"),
+        actstart: v.float("actstart"),
+        actend: v.float("actend"),
+        repeat: v.float("repeat"),
+        scale: v.float("scale"),
+        influence: v.float("influence"),
+        blend_mode: rig_field_i32(v, ["blendmode", "blend_mode"]),
+        extend_mode: rig_field_i32(v, ["extendmode", "extend_mode"]),
+        flags: rig_field_i32(v, ["flag", "flags"]),
+        blend_in: rig_field_f32(v, ["blendin", "blend_in"]),
+        blend_out: rig_field_f32(v, ["blendout", "blend_out"])
+    })
+}
+
+priv fn rig_parse_nla_track(v: Value) -> Option<NlaTrack> {
+    if !v.ty_eq("NlaTrack") {
+        return .None
+    }
+    let strips = Vec.new<NlaStrip>()
+    for strip in rig_layered_items(v, "strip_array", "strip_array_num", "strips") {
+        if rig_parse_nla_strip(strip) is .Some(s) {
+            strips.push(s)
+        }
+    }
+    return .Some(NlaTrack {
+        flags: rig_field_i32(v, ["flag", "flags"]),
+        strips: strips
+    })
+}
+
+priv fn rig_parse_nla_tracks(v: Value) -> Vec<NlaTrack> {
+    let tracks = Vec.new<NlaTrack>()
+    for track in rig_layered_items(v, "track_array", "track_array_num", "nla_tracks") {
+        if rig_parse_nla_track(track) is .Some(t) {
+            tracks.push(t)
+        }
+    }
+    return tracks
+}
+
+priv fn rig_parse_anim_data(v: Value) -> AnimData {
+    return AnimData {
+        action: rig_field_ptr(v, ["action"]),
+        slot_handle: rig_field_i32(v, ["slot_handle", "action_slot_handle"]),
+        influence: rig_field_f32(v, ["act_influence", "influence"]),
+        blend_mode: rig_field_i32(v, ["act_blendmode", "blend_mode", "blendmode"]),
+        extend_mode: rig_field_i32(v, ["act_extendmode", "extend_mode", "extendmode"]),
+        flags: rig_field_i32(v, ["flag", "flags"]),
+        tracks: rig_parse_nla_tracks(v)
+    }
+}
+
+priv fn rig_parse_group(v: Value, mut state: rig_parse_state) -> Option<ActionGroup> {
+    if !rig_state_mark(mut state, v) {
+        return .None
+    }
+    return .Some(ActionGroup {
+        old: v.old,
+        name: v.string("name"),
+        fcurve_range_start: rig_as_i32(v, "fcurve_range_start"),
+        fcurve_range_length: rig_as_i32(v, "fcurve_range_length")
+    })
+}
+
+priv fn rig_slot_name(slots: [ActionSlot], handle: i32) -> str {
+    let i = 0u64
+    while i < slots.len() {
+        if slots[i].handle == handle {
+            return slots[i].name.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn rig_parse_channelbag(v: Value, slots: [ActionSlot], mut state: rig_parse_state) -> Option<ActionChannelBag> {
+    if !rig_state_mark(mut state, v) {
+        return .None
+    }
+    let slot_handle = rig_as_i32(v, "slot_handle")
+    let name = rig_slot_name(slots, slot_handle)
+    let groups = Vec.new<ActionGroup>()
+    for group in rig_layered_items(v, "group_array", "group_array_num", "groups") {
+        if rig_parse_group(group, mut state) is .Some(g) {
+            groups.push(g)
+        }
+    }
+    let fcurves = Vec.new<FCurve>()
+    for fcurve in rig_layered_items(v, "fcurve_array", "fcurve_array_num", "fcurves") {
+        if rig_parse_fcurve(fcurve, mut state) is .Some(fc) {
+            fcurves.push(fc)
+        }
+    }
+    return .Some(ActionChannelBag {
+        old: v.old,
+        name: name,
+        slot_handle: slot_handle,
+        groups: groups,
+        fcurves: fcurves
+    })
+}
+
+priv fn rig_parse_strip_data(v: Value, slots: [ActionSlot], mut state: rig_parse_state) -> Vec<ActionChannelBag> {
+    let bags = Vec.new<ActionChannelBag>()
+    for bag in rig_layered_items(v, "channelbag_array", "channelbag_array_num", "channelbags") {
+        if rig_parse_channelbag(bag, slots, mut state) is .Some(b) {
+            bags.push(b)
+        }
+    }
+    return bags
+}
+
+priv fn rig_parse_action(v: Value) -> Action {
+    let state = rig_parse_state_new()
+    let slots = Vec.new<ActionSlot>()
+    for slot in rig_layered_items(v, "slot_array", "slot_array_num", "slots") {
+        if rig_state_mark(mut state, slot) {
+            slots.push(rig_parse_slot(slot))
+        }
+    }
+
+    let strip_data = rig_layered_items(v, "strip_keyframe_data_array", "strip_keyframe_data_array_num", "strip_keyframe_data")
+    let sources = Map.new<u64, U64Pair>()
+    let layers = Vec.new<ActionLayer>()
+    for layer in rig_layered_items(v, "layer_array", "layer_array_num", "layers") {
+        if !rig_state_mark(mut state, layer) {
+            continue
+        }
+        let strips = Vec.new<ActionStrip>()
+        for strip in rig_layered_items(layer, "strip_array", "strip_array_num", "strips") {
+            if !rig_state_mark(mut state, strip) {
+                continue
+            }
+            let strip_type = rig_as_i8(strip, "strip_type")
+            let data_index = rig_as_i32(strip, "data_index")
+            let channelbags = Vec.new<ActionChannelBag>()
+            if data_index >= 0i32 {
+                let idx = data_index.to_u64()
+                if idx < strip_data.len() {
+                    let cached = sources.lookup(idx)
+                    if cached is .Some(pair) {
+                        if pair.a == layers.len() {
+                            if pair.b < strips.len() {
+                                channelbags = strips[pair.b].channelbags.clone()
+                            }
+                        } else if pair.a < layers.len() {
+                            if pair.b < layers[pair.a].strips.len() {
+                                channelbags = layers[pair.a].strips[pair.b].channelbags.clone()
+                            }
+                        }
+                    } else {
+                        let _ = sources.insert(idx, U64Pair { a: layers.len(), b: strips.len() })
+                        channelbags = rig_parse_strip_data(strip_data[idx], slots, mut state)
+                    }
+                }
+            }
+            strips.push(ActionStrip {
+                old: strip.old,
+                strip_type: strip_type,
+                data_index: data_index,
+                frame_start: strip.float("frame_start"),
+                frame_end: strip.float("frame_end"),
+                frame_offset: strip.float("frame_offset"),
+                channelbags: channelbags
+            })
+        }
+        layers.push(ActionLayer {
+            old: layer.old,
+            name: layer.string("name"),
+            influence: layer.float("influence"),
+            flags: rig_as_i32(layer, "layer_flags"),
+            mix_mode: rig_as_i32(layer, "layer_mix_mode"),
+            strips: strips
+        })
+    }
+
+    // Blender 4.4+ can also expose the first slot via the legacy curves
+    // list for compatibility. Let the authoritative channel bags claim
+    // those pointers first so the fallback never steals a slot's curves.
+    let fcurves = Vec.new<FCurve>()
+    for curve in v.list("curves") {
+        if rig_parse_fcurve(curve, mut state) is .Some(fc) {
+            fcurves.push(fc)
+        }
+    }
+    return Action {
+        old: v.old,
+        name: v.id_name(),
+        frame_start: v.float("frame_start"),
+        frame_end: v.float("frame_end"),
+        idroot: rig_as_i32(v, "idroot"),
+        fcurves: fcurves,
+        slots: slots,
+        layers: layers
+    }
+}
+
+priv fn rig_parse_armature(v: Value) -> Armature {
+    let bonebase = v.list("bonebase")
+    let stack = Vec.new<(Value, Option<u64>)>()
+    let bi = bonebase.len()
+    while bi > 0u64 {
+        bi -= 1u64
+        stack.push((bonebase[bi], .None))
+    }
+    let bones = Vec.new<Bone>()
+    let roots = Vec.new<u64>()
+    let seen = Set.new<U64Pair>()
+    while true {
+        let item = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        let bv = item.0
+        let parent = item.1
+        if !seen.insert(U64Pair { a: bv.old, b: bv.offset }) {
+            continue
+        }
+        let index = bones.len()
+        if parent is .Some(parent_index) {
+            if parent_index < bones.len() {
+                bones[parent_index].children.push(index)
+            }
+        } else {
+            roots.push(index)
+        }
+        let children = rig_list_from(v.file, bv, "childbase")
+        let ci = children.len()
+        while ci > 0u64 {
+            ci -= 1u64
+            stack.push((children[ci], .Some(index)))
+        }
+        bones.push(Bone {
+            old: bv.old,
+            name: bv.string("name"),
+            parent: parent,
+            parent_old: bv.ptr("parent"),
+            children: Vec.new<u64>(),
+            head: bv.floats3("head"),
+            tail: bv.floats3("tail"),
+            roll: bv.float("roll"),
+            arm_head: bv.floats3("arm_head"),
+            arm_tail: bv.floats3("arm_tail"),
+            arm_roll: bv.float("arm_roll"),
+            rest: bv.mat4("arm_mat"),
+            bone_mat: rig_mat3(bv, "bone_mat"),
+            length: bv.float("length"),
+            flag: rig_as_i32(bv, "flag"),
+            segments: rig_as_i16(bv, "segments"),
+            inherit_scale_mode: rig_as_i32(bv, "inherit_scale_mode")
+        })
+    }
+    return Armature {
+        old: v.old,
+        name: v.id_name(),
+        flag: rig_as_i32(v, "flag"),
+        bones: bones,
+        roots: roots
+    }
+}
+
+/// Decode a driver F-Curve's optional mapping of driver output to property value.
+pub fn rig_driver_curve(value: Value) -> Option<FCurve> {
+    let state = rig_parse_state_new()
+    let .Some(curve) = rig_parse_fcurve(value, mut state) else {
+        return .None
+    }
+    let total = value.int("totvert")
+    if total < 0i64 {
+        return .None
+    }
+    if total.to_u64() != curve.keyframes.len() {
+        return .None
+    }
+    return .Some(curve)
+}
+
+/// Read a resolved action without decoding unrelated actions in the file.
+pub fn rig_action(v: Value) -> Option<Action> {
+    if v.ty_eq("bAction") {
+        return .Some(rig_parse_action(v))
+    }
+    return .None
+}
+
+/// Read the animation data attached to an ID block such as Object or Key.
+///
+/// Returns None when the ID has no AnimData pointer. Passing an
+/// AnimData value directly is also accepted.
+pub fn rig_anim_data(owner: Value) -> Option<AnimData> {
+    let adt = if owner.ty_eq("AnimData") {
+        owner
+    } else {
+        let .Some(t) = rig_follow_typed(owner, "adt", "AnimData") else {
+            return .None
+        }
+        t
+    }
+    return .Some(rig_parse_anim_data(adt))
+}
+
+/// Iterate armature datablocks (AR) as owned snapshots.
+pub fn Blend.armatures(f: Blend) -> Vec<Armature> {
+    let out = Vec.new<Armature>()
+    let ids = f.ids("AR")
+    let i = 0u64
+    while i < ids.len() {
+        let v = ids[i]
+        if v.ty_eq("bArmature") {
+            out.push(rig_parse_armature(v))
+        }
+        i += 1u64
+    }
+    return out
+}
+
+/// Iterate action datablocks (AC) as owned snapshots, including both legacy
+/// F-Curve lists and layered slot/channel-bag channels.
+pub fn Blend.actions(f: Blend) -> Vec<Action> {
+    let out = Vec.new<Action>()
+    let ids = f.ids("AC")
+    let i = 0u64
+    while i < ids.len() {
+        let v = ids[i]
+        if v.ty_eq("bAction") {
+            out.push(rig_parse_action(v))
+        }
+        i += 1u64
+    }
+    return out
+}

@@ -167,8 +167,9 @@ pub fn main() -> u8 {
         let _ = ba_daemon_job_cb(0u64, THREAD_NOOP)
         let _ = ba_daemon_render_cb(0u64, THREAD_NOOP)
     }
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, ba_bridge.Bridge, Os, DaemonSyms, ba_farm.FarmOs, crypto.awslc.Sys, crypto.awslc.Live, ba_farm.FarmTransport.P2p, tls.Unaudited, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, ba_bridge.Bridge, Os, DaemonSyms, ba_farm.FarmOs, crypto.awslc.Sys, crypto.awslc.Live, ba_farm.FarmTransport.P2p, tls.Unaudited, ba_supervisor.SupOs, ba_supervisor.SupSyms, ba_data.DataSyms } {
         ba_bridge.Bridge.eng_install_cp_hook(ba_supervisor.cp_hook_tramp_addr(), 0u64)
+        ba_bridge.Bridge.eng_install_data_hook(ba_data.data_hook_addr(), 0u64)
         Os.set_thread_entry(std.ffi.CFn.raw(DaemonSyms.thread_entry_sym()))
         Os.set_progress_cb(std.ffi.CFn.raw(DaemonSyms.progress_cb_sym()))
         Os.set_job_cb(std.ffi.CFn.raw(DaemonSyms.job_cb_sym()))

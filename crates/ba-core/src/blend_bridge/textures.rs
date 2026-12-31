@@ -1,16 +1,16 @@
 //! Procedural texture nodes (noise, wave, voronoi, brick, checker, gradient, white noise).
 
 use super::surface::Definition;
-use ba_blend::{Blend, material::Node};
-use ba_scene_graph::shader::Value;
+use ba_data_abi::blend::{Blend, material::Node};
+use ba_data_abi::scene_graph::shader::Value;
 
-fn integer(storage: Option<ba_blend::Value<'_>>, name: &str, default: i64) -> i64 {
+fn integer(storage: Option<ba_data_abi::blend::Value<'_>>, name: &str, default: i64) -> i64 {
     storage.map_or(default, |value| {
         value.field(name).map_or(default, |field| field.int(""))
     })
 }
 
-fn real(storage: Option<ba_blend::Value<'_>>, name: &str, default: f32) -> f32 {
+fn real(storage: Option<ba_data_abi::blend::Value<'_>>, name: &str, default: f32) -> f32 {
     storage.map_or(default, |value| {
         value.field(name).map_or(default, |field| field.float(""))
     })
@@ -264,7 +264,7 @@ pub(super) fn describe(file: &Blend<'_>, n: &Node) -> Option<Definition> {
 pub(super) fn tex_ies(
     file: &Blend<'_>,
     n: &Node,
-    scene: &mut ba_scene_graph::Scene,
+    scene: &mut ba_data_abi::scene_graph::Scene,
     base: &std::path::Path,
 ) -> Option<Definition> {
     let storage = file.get(n.old)?.follow("storage")?;

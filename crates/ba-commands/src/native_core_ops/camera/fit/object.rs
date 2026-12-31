@@ -6,8 +6,8 @@ use crate::native_core_ops::geom::author::{Handle, object_handle};
 use crate::native_core_ops::geom::capture;
 use crate::native_core_ops::geom::math::{M4, V3, identity, invert, mat_mul};
 use crate::native_core_ops::support::{invalid_state, shim};
-use ba_blend::Value;
-use ba_blend::rig::{Action, AnimData};
+use ba_data_abi::blend::Value;
+use ba_data_abi::blend::rig::{Action, AnimData};
 use ba_core::dom::NativeEngine;
 use ba_core::engine_abi::CommandError;
 use serde_json::json;
@@ -349,7 +349,7 @@ fn animated_channels(engine: &NativeEngine, owner: Handle, props: &[&str]) -> Ve
         return Vec::new();
     };
     let mut out = Vec::new();
-    if let Some(animation) = ba_blend::rig::anim_data(owner) {
+    if let Some(animation) = ba_data_abi::blend::rig::anim_data(owner) {
         let played = played(&animation);
         if !played.is_empty() {
             for action in engine.document().actions() {
@@ -381,7 +381,7 @@ mod tests {
     use super::*;
     use crate::native_core_ops::geom::author;
     use crate::native_core_ops::testkit::Harness;
-    use ba_blend::rig::{FCurve, NlaStrip, NlaTrack};
+    use ba_data_abi::blend::rig::{FCurve, NlaStrip, NlaTrack};
 
     fn curve(path: &str, index: i32, flag: i32) -> FCurve {
         FCurve {

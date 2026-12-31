@@ -1978,12 +1978,12 @@ mod tests {
         }
         let data_handle = engine.ptr(object, "data").unwrap().unwrap();
         let point_data =
-            ba_blend::strands::read_pointcloud_data(engine.document(), data_handle.old()).unwrap();
+            ba_data_abi::blend::strands::read_pointcloud_data(engine.document(), data_handle.old()).unwrap();
         let flake_shade = point_data
             .attrs
             .iter()
             .find_map(|(name, values)| match (name.as_str(), values) {
-                ("flake_shade", ba_blend::strands::PointAttrValues::Float4(values)) => {
+                ("flake_shade", ba_data_abi::blend::strands::PointAttrValues::Float4(values)) => {
                     Some(values.as_slice())
                 }
                 _ => None,
@@ -2249,14 +2249,14 @@ mod tests {
         }
         let data_handle = engine.ptr(object, "data").unwrap().unwrap();
         let point_data =
-            ba_blend::strands::read_pointcloud_data(engine.document(), data_handle.old()).unwrap();
+            ba_data_abi::blend::strands::read_pointcloud_data(engine.document(), data_handle.old()).unwrap();
         assert_eq!(point_data.positions.len(), 2);
         assert_eq!(point_data.radii, vec![0.015, 0.005]);
         let snow_state = point_data
             .attrs
             .iter()
             .find_map(|(name, values)| match (name.as_str(), values) {
-                ("snow_state", ba_blend::strands::PointAttrValues::Float4(values)) => {
+                ("snow_state", ba_data_abi::blend::strands::PointAttrValues::Float4(values)) => {
                     Some(values.as_slice())
                 }
                 _ => None,

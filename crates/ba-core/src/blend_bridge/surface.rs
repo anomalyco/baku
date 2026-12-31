@@ -35,7 +35,7 @@ use super::{
     textures,
 };
 use anyhow::{Context, Result, ensure};
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     material::{
         Material, Mix, Node as BlenderNode, NodeTree, SOCK_FLOAT, SOCK_RGBA, SOCK_VECTOR, Socket,
@@ -43,7 +43,7 @@ use ba_blend::{
     },
     writer::Shader,
 };
-use ba_scene_graph::{
+use ba_data_abi::scene_graph::{
     MaterialGraph, Scene,
     shader::{Link, LinkKind, Node, Value},
 };
@@ -214,7 +214,7 @@ struct TextureSettings {
 
 fn texture_definition(
     env: bool,
-    hash: ba_scene_graph::H,
+    hash: ba_data_abi::scene_graph::H,
     space: &str,
     alpha: Option<i64>,
     storage: Option<TextureSettings>,
@@ -422,7 +422,7 @@ fn describe_with_sources(
 // Blender's node_tree_update.cc: generic internal links prefer the
 // highest compatible socket type, with linked sockets breaking ties.
 fn mute_priority(from: i32, to: i32) -> Option<usize> {
-    use ba_blend::material::SOCK_BOOLEAN;
+    use ba_data_abi::blend::material::SOCK_BOOLEAN;
     const SOCK_INT: i32 = 6;
     let order: &[i32] = match to {
         SOCK_RGBA | SOCK_VECTOR => &[SOCK_BOOLEAN, SOCK_INT, SOCK_FLOAT, to],
@@ -456,7 +456,7 @@ fn warn_unsupported(
 
 struct Sources<'a> {
     nodes: HashMap<u64, &'a BlenderNode>,
-    links: HashMap<(u64, u64), &'a ba_blend::material::Link>,
+    links: HashMap<(u64, u64), &'a ba_data_abi::blend::material::Link>,
 }
 impl<'a> Sources<'a> {
     fn upstream(
@@ -765,7 +765,7 @@ fn graph_with_context(
     let expand_script = |node: &BlenderNode,
                          graph: &mut MaterialGraph,
                          next_id: &mut u32,
-                         staged: &mut Vec<(ba_scene_graph::H, Vec<u8>)>|
+                         staged: &mut Vec<(ba_data_abi::scene_graph::H, Vec<u8>)>|
      -> Option<super::osl::LoweredScript> {
         let original;
         let mut owner = (file, dir);
@@ -1205,7 +1205,7 @@ fn graph_with_context(
         for (node_id, _, def) in &mut pending {
             let node_id = *node_id;
             if let Some(bytes) = def.curve.take() {
-                let hash = ba_scene_graph::wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
+                let hash = ba_data_abi::scene_graph::wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
                 staged.push((hash, bytes));
                 let marker = graph.nodes.len() as u32 + 1;
                 graph.nodes.insert(
@@ -1519,7 +1519,7 @@ fn material_graph_with_context(
 /// adapter as imported Principled Volume nodes. Coefficients are per metre.
 pub fn add_medium(
     graph: &mut MaterialGraph,
-    assets: &mut ba_scene_graph::AssetIndex,
+    assets: &mut ba_data_abi::scene_graph::AssetIndex,
     absorption: [f32; 3],
     scatter: [f32; 3],
     anisotropy: f32,
@@ -1547,7 +1547,7 @@ pub fn add_medium(
 /// Bind a world-space OpenVDB density grid to its own volume-only shader.
 pub fn add_smoke(
     scene: &mut Scene,
-    id: ba_scene_graph::Id,
+    id: ba_data_abi::scene_graph::Id,
     name: &str,
     bytes: Vec<u8>,
     color: [f32; 3],
@@ -1562,7 +1562,7 @@ pub fn add_smoke(
 #[allow(clippy::too_many_arguments)]
 pub fn add_smoke_ex(
     scene: &mut Scene,
-    id: ba_scene_graph::Id,
+    id: ba_data_abi::scene_graph::Id,
     name: &str,
     bytes: Vec<u8>,
     color: [f32; 3],
@@ -1608,7 +1608,7 @@ pub fn add_smoke_ex(
             params: BTreeMap::from([("strength", Value::F32(density))]),
         },
     );
-    volume.links.push(ba_scene_graph::shader::Link {
+    volume.links.push(ba_data_abi::scene_graph::shader::Link {
         src: 1,
         out: "emission",
         dst: 0,
@@ -1626,12 +1626,12 @@ pub fn add_smoke_ex(
 }
 
 fn medium(
-    assets: &mut ba_scene_graph::AssetIndex,
+    assets: &mut ba_data_abi::scene_graph::AssetIndex,
     color: [f32; 3],
     tint: [f32; 3],
     density: f32,
     anisotropy: f32,
-    binding: Option<ba_scene_graph::H>,
+    binding: Option<ba_data_abi::scene_graph::H>,
 ) -> Result<MaterialGraph> {
     let mut bytes = b"BACL0001".to_vec();
     bytes.extend(3u32.to_le_bytes());
@@ -1663,7 +1663,7 @@ fn medium(
             params: BTreeMap::from([("strength", Value::F32(density))]),
         },
     );
-    volume.links.push(ba_scene_graph::shader::Link {
+    volume.links.push(ba_data_abi::scene_graph::shader::Link {
         src: 1,
         out: "emission",
         dst: 0,
@@ -1675,7 +1675,7 @@ fn medium(
     Ok(volume)
 }
 
-pub(super) fn world(w: &ba_blend::scene::World, scene: &mut Scene) -> Result<()> {
+pub(super) fn world(w: &ba_data_abi::blend::scene::World, scene: &mut Scene) -> Result<()> {
     scene.world.shader = scene.resources.material(&MaterialGraph {
         nodes: BTreeMap::from([(
             1,
@@ -1699,7 +1699,7 @@ pub(super) fn world(w: &ba_blend::scene::World, scene: &mut Scene) -> Result<()>
 
 pub(super) fn world_with_warnings(
     blend: &Blend<'_>,
-    w: &ba_blend::scene::World,
+    w: &ba_data_abi::blend::scene::World,
     scene: &mut Scene,
     base: &Path,
     warnings: &mut Vec<String>,

@@ -664,7 +664,7 @@ fn rt_ext_guide_op(payload: &[u8]) -> i32 {
                 }
             };
             let cwd = ext_guide_cwd(cwd_raw);
-            let guides = ba_ext::native_v2::discover_guides(&[], cwd.as_deref());
+            let guides = ba_data_abi::ext::native_v2::discover_guides(&[], cwd.as_deref());
             let arr: Vec<Value> = guides
                 .iter()
                 .map(|g| {
@@ -710,7 +710,7 @@ fn ext_guide_cwd(cwd_raw: &str) -> Option<PathBuf> {
 }
 
 fn ext_guide_render_root(
-    guide: &ba_ext::native_v2::ExtensionGuide,
+    guide: &ba_data_abi::ext::native_v2::ExtensionGuide,
 ) -> Result<String, (u8, String)> {
     let body = std::fs::read_to_string(&guide.path).map_err(|err| {
         (
@@ -726,7 +726,7 @@ fn ext_guide_render_root(
         "Extension directory: {}\n\n{body}",
         guide.root_dir.display()
     );
-    let topics = ba_ext::native_v2::guide_topic_names(guide, &body);
+    let topics = ba_data_abi::ext::native_v2::guide_topic_names(guide, &body);
     if !topics.is_empty() {
         if !out.ends_with('\n') {
             out.push('\n');
@@ -741,7 +741,7 @@ fn ext_guide_render_root(
 }
 
 fn ext_guide_render_topic(
-    guide: &ba_ext::native_v2::ExtensionGuide,
+    guide: &ba_data_abi::ext::native_v2::ExtensionGuide,
     topic: &str,
 ) -> Result<String, (u8, String)> {
     let trimmed = topic.trim();
@@ -771,14 +771,14 @@ fn ext_guide_render_topic(
         }
         return Ok(out);
     }
-    if let Some(sub) = ba_ext::native_v2::find_subguide(guide, trimmed) {
+    if let Some(sub) = ba_data_abi::ext::native_v2::find_subguide(guide, trimmed) {
         return std::fs::read_to_string(&sub.path).map_err(|e| io_err(&sub.path, e));
     }
     let body = std::fs::read_to_string(&guide.path).map_err(|e| io_err(&guide.path, e))?;
-    if let Some(section) = ba_ext::native_v2::find_guide_section(&body, trimmed) {
+    if let Some(section) = ba_data_abi::ext::native_v2::find_guide_section(&body, trimmed) {
         return Ok(section);
     }
-    let valid = ba_ext::native_v2::guide_topic_names(guide, &body);
+    let valid = ba_data_abi::ext::native_v2::guide_topic_names(guide, &body);
     let hint = if valid.is_empty() {
         format!(
             "Extension '{}' has no sub-topics. Run: ba guide {}.",
@@ -823,14 +823,14 @@ fn ext_guide_read_topic(rest: &[u8]) -> i32 {
         }
     };
     let cwd = ext_guide_cwd(&cwd_raw);
-    let guides = ba_ext::native_v2::discover_guides(&[], cwd.as_deref());
+    let guides = ba_data_abi::ext::native_v2::discover_guides(&[], cwd.as_deref());
     let mut topic = explicit_topic;
     let mut guide = if topic.is_some() {
-        ba_ext::native_v2::find_guide(&guides, &spec).cloned()
-    } else if let Some(found) = ba_ext::native_v2::find_guide(&guides, &spec).cloned() {
+        ba_data_abi::ext::native_v2::find_guide(&guides, &spec).cloned()
+    } else if let Some(found) = ba_data_abi::ext::native_v2::find_guide(&guides, &spec).cloned() {
         Some(found)
     } else if let Some((a, b)) = spec.split_once(' ') {
-        match ba_ext::native_v2::find_guide(&guides, a).cloned() {
+        match ba_data_abi::ext::native_v2::find_guide(&guides, a).cloned() {
             Some(found) => {
                 topic = Some(b.trim().to_string());
                 Some(found)
@@ -841,7 +841,7 @@ fn ext_guide_read_topic(rest: &[u8]) -> i32 {
         None
     };
     if guide.is_none() && topic.is_none() {
-        guide = ba_ext::native_v2::find_guide(&guides, &spec).cloned();
+        guide = ba_data_abi::ext::native_v2::find_guide(&guides, &spec).cloned();
     }
     let guide = match guide {
         Some(g) => g,
@@ -937,7 +937,7 @@ fn ext_guide_search(rest: &[u8]) -> i32 {
         return 0;
     }
     let cwd = ext_guide_cwd(&cwd_raw);
-    let guides = ba_ext::native_v2::discover_guides(&[], cwd.as_deref());
+    let guides = ba_data_abi::ext::native_v2::discover_guides(&[], cwd.as_deref());
     let mut hits: Vec<String> = Vec::new();
     for guide in &guides {
         let Ok(text) = std::fs::read_to_string(&guide.path) else {

@@ -1,0 +1,1191 @@
+namespace ba_scene_graph
+
+// BSG1 material shader graph codec and strict validator.
+
+/// Extra references carry distinct stream contracts, even though both
+/// payloads have kind 13. A LUT is not interchangeable with an encoded image.
+@derive(Copy, Eq)
+pub enum ShaderResource {
+    Image { hash: [u8; 32] }
+    Ramp { hash: [u8; 32] }
+}
+
+pub enum ShaderValue {
+    Bool(bool)
+    I32(i32)
+    U32(u32)
+    F32(f32)
+    F2([f32; 2])
+    F3([f32; 3])
+    Enum(str)
+    Str(str)
+    Affine([f32; 12])
+    Asset([u8; 32])
+    Array([u8; 32])
+    U64(u64)
+}
+
+pub struct ShaderNode {
+    pub ty: str
+    pub params: Map<str, ShaderValue>
+}
+
+pub struct ShaderLink {
+    pub src: u32
+    pub out: str
+    pub dst: u32
+    pub inlet: str
+}
+
+pub struct MaterialGraph {
+    pub nodes: Vec<(u32, ShaderNode)>
+    pub links: Vec<ShaderLink>
+}
+
+priv struct ShdReader {
+    data: [u8]
+    pos: u64
+}
+
+priv struct ShdNodeMeta {
+    id: u32
+    spec_idx: u64
+    satisfied: Vec<bool>
+}
+
+priv fn ShdReader.u16(mut r: ShdReader) -> Result<u16, BsgError> {
+    if r.pos > r.data.len() || r.data.len() - r.pos < 2u64 {
+        return .Err(BsgError.Size)
+    }
+    let v = std.bytes.load_u16_le(r.data, r.pos)
+    r.pos = r.pos + 2u64
+    .Ok(v)
+}
+
+priv fn ShdReader.u32(mut r: ShdReader) -> Result<u32, BsgError> {
+    if r.pos > r.data.len() || r.data.len() - r.pos < 4u64 {
+        return .Err(BsgError.Size)
+    }
+    let v = std.bytes.load_u32_le(r.data, r.pos)
+    r.pos = r.pos + 4u64
+    .Ok(v)
+}
+
+priv fn ShdReader.u64(mut r: ShdReader) -> Result<u64, BsgError> {
+    if r.pos > r.data.len() || r.data.len() - r.pos < 8u64 {
+        return .Err(BsgError.Size)
+    }
+    let v = std.bytes.load_u64_le(r.data, r.pos)
+    r.pos = r.pos + 8u64
+    .Ok(v)
+}
+
+priv fn shd_slice_h(bs: [u8], pos: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = bs[pos + i]
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn ShdReader.h32(mut r: ShdReader) -> Result<[u8; 32], BsgError> {
+    if r.pos > r.data.len() || r.data.len() - r.pos < 32u64 {
+        return .Err(BsgError.Size)
+    }
+    let v = shd_slice_h(r.data, r.pos)
+    r.pos = r.pos + 32u64
+    .Ok(v)
+}
+
+priv fn ShdReader.take(mut r: ShdReader, n: u64) -> Result<[u8], BsgError> from { r } {
+    if r.pos > r.data.len() || r.data.len() - r.pos < n {
+        return .Err(BsgError.Size)
+    }
+    let start = r.pos
+    r.pos = r.pos + n
+    .Ok(r.data[start..start + n])
+}
+
+priv fn shd_push_h(mut out: Vec<u8>, h: [u8; 32]) {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out.push(h[i])
+        i = i + 1u64
+    }
+}
+
+priv fn shd_cmp_u32(a: u32, b: u32) -> std.Ordering {
+    if a < b {
+        return .Less
+    }
+    if a > b {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn shd_cmp_str(a: str, b: str) -> std.Ordering {
+    if a < b {
+        return .Less
+    }
+    if a > b {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn shd_link_key_cmp(da: u32, ia: str, db: u32, ib: str) -> std.Ordering {
+    let d = shd_cmp_u32(da, db)
+    if d != std.Ordering.Equal {
+        return d
+    }
+    shd_cmp_str(ia, ib)
+}
+
+priv fn shd_ty_tag(t: ShaderTy) -> Option<u16> {
+    match t {
+        .Bool => .Some(1u16)
+        .I32 => .Some(2u16)
+        .U32 => .Some(3u16)
+        .F32 => .Some(4u16)
+        .F2 => .Some(5u16)
+        .Color => .Some(6u16)
+        .Vector => .Some(6u16)
+        .Enum => .Some(7u16)
+        .Str => .Some(8u16)
+        .Affine => .Some(9u16)
+        .Asset => .Some(10u16)
+        .Array => .Some(11u16)
+        .U64 => .Some(12u16)
+        .Closure => .None
+    }
+}
+
+priv fn shd_ty_size(t: ShaderTy) -> Option<u64> {
+    match t {
+        .Bool => .Some(1u64)
+        .I32 | .U32 | .F32 | .Enum | .Str => .Some(4u64)
+        .F2 | .U64 => .Some(8u64)
+        .Color | .Vector => .Some(12u64)
+        .Asset | .Array => .Some(32u64)
+        .Affine => .Some(48u64)
+        .Closure => .None
+    }
+}
+
+priv fn shd_ty_link_kind(t: ShaderTy) -> Option<LinkKind> {
+    match t {
+        .F32 => .Some(LinkKind.Float)
+        .Color => .Some(LinkKind.Color)
+        .Vector => .Some(LinkKind.Vector)
+        .Closure => .Some(LinkKind.Closure)
+        .I32 => .Some(LinkKind.Integer)
+        _ => .None
+    }
+}
+
+priv fn shd_strs_contains(xs: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn shd_enc_f32_bits(v: f32) -> u32 {
+    if v == 0.0f32 {
+        0u32
+    } else {
+        std.f32.to_bits(v)
+    }
+}
+
+priv fn shd_dec_f32(raw: [u8], at: u64) -> Result<f32, BsgError> {
+    let bits = std.bytes.load_u32_le(raw, at)
+    let f = std.f32.from_bits(bits)
+    if !std.f32.is_finite(f) || bits == 0x80000000u32 {
+        return .Err(BsgError.Invalid { msg: "noncanonical float" })
+    }
+    .Ok(f)
+}
+
+priv fn shd_used_str(table: [str], sid: u32, mut used: [bool]) -> Result<str, BsgError> {
+    let idx = sid.to_u64()
+    if idx >= table.len() {
+        return .Err(BsgError.Invalid { msg: "string SID out of range" })
+    }
+    used[idx] = true
+    .Ok(table[idx].clone())
+}
+
+priv fn shd_parse_strings(bytes: [u8]) -> Result<Vec<str>, BsgError> {
+    if bytes.len() < 4u64 {
+        return .Err(BsgError.Size)
+    }
+    let count = std.bytes.load_u32_le(bytes, 0u64)
+    let out: Vec<str> = Vec.new<str>()
+    let pos: u64 = 4u64
+    let has_prev = false
+    let prev_text: str = ""
+    let i: u32 = 0u32
+    while i < count {
+        if pos > bytes.len() || bytes.len() - pos < 4u64 {
+            return .Err(BsgError.Size)
+        }
+        let len = std.bytes.load_u32_le(bytes, pos).to_u64()
+        pos = pos + 4u64
+        if len == 0u64 {
+            return .Err(BsgError.Invalid { msg: "invalid string length" })
+        }
+        if pos > bytes.len() || bytes.len() - pos < len {
+            return .Err(BsgError.Size)
+        }
+        let raw = bytes[pos..pos + len]
+        pos = pos + len
+        let text = try {
+            std.text.from_utf8_slice(raw)?
+        } catch {
+            std.Malformed { .. } => return .Err(BsgError.Invalid { msg: "invalid UTF-8 string" })
+        }
+        if text.contains("\0") {
+            return .Err(BsgError.Invalid { msg: "NUL in string" })
+        }
+        if has_prev && (text < prev_text || text == prev_text) {
+            return .Err(BsgError.Invalid { msg: "string table not sorted unique" })
+        }
+        has_prev = true
+        prev_text = text.clone()
+        out.push(move text)
+        i = i + 1u32
+    }
+    if pos != bytes.len() {
+        return .Err(BsgError.Invalid { msg: "trailing shader bytes" })
+    }
+    .Ok(out)
+}
+
+/// Validate a kind-14 string table slab.
+pub fn shader_validate_strings(bytes: [u8]) -> Result<(), BsgError> {
+    let _ = shd_parse_strings(bytes)?
+    .Ok(())
+}
+
+priv fn shd_encode_strings(strings: [str]) -> Result<Vec<u8>, BsgError> {
+    if strings.len() > 4294967295u64 {
+        return .Err(BsgError.Size)
+    }
+    let count = strings.len().to_u32()
+    let total: u64 = 4u64
+    let i: u64 = 0u64
+    while i < strings.len() {
+        let text = strings[i]
+        if text.is_empty() || text.contains("\0") {
+            return .Err(BsgError.Invalid { msg: "invalid string" })
+        }
+        if text.len() > 4294967295u64 {
+            return .Err(BsgError.Size)
+        }
+        let entry = text.len() + 4u64
+        if total > std.u64.MAX - entry {
+            return .Err(BsgError.Size)
+        }
+        total = total + entry
+        i = i + 1u64
+    }
+    let out = Vec.with_capacity<u8>(total)
+    out.push_u32_le(count)
+    i = 0u64
+    while i < strings.len() {
+        let text = strings[i]
+        out.push_u32_le(text.len().to_u32())
+        let tb = std.bytes.of_str(text)
+        out.push_bytes(tb.view_of())
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn ShaderNode.named(name: str) -> Option<ShaderNode> {
+    match shader_spec_lookup(name) {
+        .Some(spec) => .Some(ShaderNode {
+            ty: spec.name.clone()
+            params: Map.new<str, ShaderValue>()
+        })
+        .None => .None
+    }
+}
+
+pub fn ShaderNode.output_name(n: ShaderNode, name: str) -> Option<str> {
+    let spec = match shader_spec_lookup(n.ty) {
+        .Some(s) => s
+        .None => return .None
+    }
+    let i: u64 = 0u64
+    while i < spec.outputs.len() {
+        if spec.outputs[i].name == name {
+            return .Some(spec.outputs[i].name.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn ShaderNode.input_name(n: ShaderNode, name: str) -> Option<str> {
+    let spec = match shader_spec_lookup(n.ty) {
+        .Some(s) => s
+        .None => return .None
+    }
+    let i: u64 = 0u64
+    while i < spec.inputs.len() {
+        if spec.inputs[i].name == name {
+            return .Some(spec.inputs[i].name.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Resolve and check a constant, including string-valued enum labels.
+pub fn ShaderNode.constant(n: ShaderNode, name: str, mut value: ShaderValue) -> Option<(str, ShaderValue)> {
+    let spec = match shader_spec_lookup(n.ty) {
+        .Some(s) => s
+        .None => return .None
+    }
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < spec.inputs.len() {
+        if spec.inputs[i].name == name {
+            found = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    let idx = match found {
+        .Some(x) => x
+        .None => return .None
+    }
+    let input = spec.inputs[idx].clone()
+    let label_opt: Option<str> = match value.clone() {
+        .Str(label) => .Some(label)
+        _ => .None
+    }
+    if label_opt is .Some(label) {
+        if input.ty == ShaderTy.Enum && shd_strs_contains(input.enums.view_of(), label) {
+            value = ShaderValue.Enum(label)
+        }
+    }
+    let tag: u16 = match value.clone() {
+        .Bool(_) => 1u16
+        .I32(_) => 2u16
+        .U32(_) => 3u16
+        .F32(_) => 4u16
+        .F2(_) => 5u16
+        .F3(_) => 6u16
+        .Enum(label) => {
+            if shd_strs_contains(input.enums.view_of(), label) {
+                7u16
+            } else {
+                return .None
+            }
+        }
+        .Str(_) => 8u16
+        .Affine(_) => 9u16
+        .Asset(_) => 10u16
+        .Array(_) => 11u16
+        .U64(_) => 12u16
+    }
+    let expected = shd_ty_tag(input.ty)
+    if expected is .Some(et) {
+        if et == tag {
+            return .Some((input.name.clone(), value.clone()))
+        }
+    }
+    .None
+}
+
+pub fn ShaderNode.input_kind(n: ShaderNode, name: str) -> Option<LinkKind> {
+    let spec = match shader_spec_lookup(n.ty) {
+        .Some(s) => s
+        .None => return .None
+    }
+    let i: u64 = 0u64
+    while i < spec.inputs.len() {
+        if spec.inputs[i].name == name && spec.inputs[i].linkable {
+            return shd_ty_link_kind(spec.inputs[i].ty)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn ShaderNode.output_kind(n: ShaderNode, name: str) -> Option<LinkKind> {
+    let spec = match shader_spec_lookup(n.ty) {
+        .Some(s) => s
+        .None => return .None
+    }
+    let i: u64 = 0u64
+    while i < spec.outputs.len() {
+        if spec.outputs[i].name == name {
+            return shd_ty_link_kind(spec.outputs[i].ty)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn ShaderNode.input_names(n: ShaderNode) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let spec = match shader_spec_lookup(n.ty) {
+        .Some(s) => s
+        .None => return out
+    }
+    let i: u64 = 0u64
+    while i < spec.inputs.len() {
+        out.push(spec.inputs[i].name.clone())
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn ShaderNode.linkable_input_names(n: ShaderNode) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let spec = match shader_spec_lookup(n.ty) {
+        .Some(s) => s
+        .None => return out
+    }
+    let i: u64 = 0u64
+    while i < spec.inputs.len() {
+        if spec.inputs[i].linkable {
+            out.push(spec.inputs[i].name.clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn ShaderNode.output_names(n: ShaderNode) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let spec = match shader_spec_lookup(n.ty) {
+        .Some(s) => s
+        .None => return out
+    }
+    let i: u64 = 0u64
+    while i < spec.outputs.len() {
+        out.push(spec.outputs[i].name.clone())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn shd_output_spec() -> NodeSpec {
+    let inputs: Vec<InputSpec> = Vec.new<InputSpec>()
+    inputs.push(InputSpec {
+        name: "surface"
+        ty: ShaderTy.Closure
+        required: true
+        linkable: true
+        enums: Vec.new<str>()
+    })
+    inputs.push(InputSpec {
+        name: "volume"
+        ty: ShaderTy.Closure
+        required: false
+        linkable: true
+        enums: Vec.new<str>()
+    })
+    inputs.push(InputSpec {
+        name: "displacement"
+        ty: ShaderTy.Vector
+        required: false
+        linkable: true
+        enums: Vec.new<str>()
+    })
+    NodeSpec {
+        name: "output"
+        inputs: move inputs
+        outputs: Vec.new<OutputSpec>()
+    }
+}
+
+priv fn shd_decode_param(input: InputSpec, tag: u16, raw: [u8], table: [str], mut used: [bool], mut refs: Vec<ShaderResource>) -> Result<ShaderValue, BsgError> {
+    let expected_tag = match shd_ty_tag(input.ty) {
+        .Some(t) => t
+        .None => return .Err(BsgError.Invalid { msg: "socket is not settable" })
+    }
+    if tag != expected_tag {
+        return .Err(BsgError.Invalid { msg: "parameter tag mismatch" })
+    }
+    let expected_len = match shd_ty_size(input.ty) {
+        .Some(n) => n
+        .None => return .Err(BsgError.Invalid { msg: "parameter has no size" })
+    }
+    if raw.len() != expected_len {
+        return .Err(BsgError.Invalid { msg: "parameter length mismatch" })
+    }
+    match input.ty {
+        .Bool => {
+            if raw[0] > 1u8 {
+                return .Err(BsgError.Invalid { msg: "invalid bool" })
+            }
+            .Ok(ShaderValue.Bool(raw[0] == 1u8))
+        }
+        .I32 => .Ok(ShaderValue.I32(std.bytes.load_i32_le(raw, 0u64)))
+        .U32 => .Ok(ShaderValue.U32(std.bytes.load_u32_le(raw, 0u64)))
+        .U64 => .Ok(ShaderValue.U64(std.bytes.load_u64_le(raw, 0u64)))
+        .F32 => .Ok(ShaderValue.F32(shd_dec_f32(raw, 0u64)?))
+        .F2 => .Ok(ShaderValue.F2([shd_dec_f32(raw, 0u64)?, shd_dec_f32(raw, 4u64)?]))
+        .Color | .Vector => .Ok(ShaderValue.F3([shd_dec_f32(raw, 0u64)?, shd_dec_f32(raw, 4u64)?, shd_dec_f32(raw, 8u64)?]))
+        .Affine => {
+            let arr: [f32; 12] = [0.0f32; 12]
+            let k: u64 = 0u64
+            while k < 12u64 {
+                arr[k] = shd_dec_f32(raw, k * 4u64)?
+                k = k + 1u64
+            }
+            .Ok(ShaderValue.Affine(arr))
+        }
+        .Enum | .Str => {
+            let sid = std.bytes.load_u32_le(raw, 0u64)
+            let label = shd_used_str(table, sid, mut used)?
+            if input.ty == ShaderTy.Enum {
+                if !shd_strs_contains(input.enums.view_of(), label) {
+                    return .Err(BsgError.Invalid { msg: "unknown enum label" })
+                }
+                .Ok(ShaderValue.Enum(label))
+            } else {
+                .Ok(ShaderValue.Str(label))
+            }
+        }
+        .Asset | .Array => {
+            let hash = shd_slice_h(raw, 0u64)
+            if h_is_null(hash) {
+                return .Err(BsgError.Invalid { msg: "missing asset" })
+            }
+            if input.ty == ShaderTy.Asset {
+                refs.push(ShaderResource.Image { hash: hash })
+                .Ok(ShaderValue.Asset(hash))
+            } else {
+                refs.push(ShaderResource.Ramp { hash: hash })
+                .Ok(ShaderValue.Array(hash))
+            }
+        }
+        .Closure => .Err(BsgError.Invalid { msg: "closure socket is not settable" }),
+    }
+}
+
+priv fn shd_node_index(metas: [ShdNodeMeta], id: u32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = metas.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let mid_id = metas[mid].id
+        if mid_id == id {
+            return .Some(mid)
+        }
+        if mid_id < id {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn shd_find_output(spec: NodeSpec, name: str) -> Option<OutputSpec> {
+    let i: u64 = 0u64
+    while i < spec.outputs.len() {
+        if spec.outputs[i].name == name {
+            return .Some(spec.outputs[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn shd_find_input_pos(spec: NodeSpec, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < spec.inputs.len() {
+        if spec.inputs[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn shd_resource_rank(r: ShaderResource) -> u32 {
+    match r {
+        .Image { .. } => 0u32
+        .Ramp { .. } => 1u32
+    }
+}
+
+priv fn shd_resource_hash(r: ShaderResource) -> [u8; 32] {
+    match r {
+        .Image { hash } => hash
+        .Ramp { hash } => hash
+    }
+}
+
+priv fn shd_resource_cmp(a: ShaderResource, b: ShaderResource) -> std.Ordering {
+    let ra = shd_resource_rank(a)
+    let rb = shd_resource_rank(b)
+    let rd = shd_cmp_u32(ra, rb)
+    if rd != std.Ordering.Equal {
+        return rd
+    }
+    let c = h_cmp(shd_resource_hash(a), shd_resource_hash(b))
+    if c < 0i32 {
+        return .Less
+    }
+    if c > 0i32 {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn shd_resource_eq(a: ShaderResource, b: ShaderResource) -> bool {
+    if shd_resource_rank(a) != shd_resource_rank(b) {
+        return false
+    }
+    h_eq(shd_resource_hash(a), shd_resource_hash(b))
+}
+
+priv fn shd_parse_graph(graph: [u8], strings: [u8]) -> Result<(MaterialGraph, Vec<ShaderResource>), BsgError> {
+    let table = shd_parse_strings(strings)?
+    let r = ShdReader { data: graph, pos: 0u64 }
+    let registry = r.h32()?
+    if !h_eq(registry, SHADER_REGISTRY_HASH) {
+        return .Err(BsgError.Invalid { msg: "unknown shader registry" })
+    }
+    let strings_hash = r.h32()?
+    let expected_hash = slab_hash(14u16, 1u16, 1u32, strings.len(), strings)
+    if !h_eq(strings_hash, expected_hash) {
+        return .Err(BsgError.Digest)
+    }
+    let node_count = r.u32()?
+    let link_count = r.u32()?
+    let options = r.h32()?
+    if !h_is_null(options) {
+        return .Err(BsgError.Invalid { msg: "unsupported shader options" })
+    }
+
+    let used = Vec.filled<bool>(table.len(), false)
+    let reg = shader_build_registry()
+    let nodes: Vec<(u32, ShaderNode)> = Vec.new<(u32, ShaderNode)>()
+    let metas: Vec<ShdNodeMeta> = Vec.new<ShdNodeMeta>()
+    let refs: Vec<ShaderResource> = Vec.new<ShaderResource>()
+    let prev_node_id: u32 = 0u32
+    let has_prev_node = false
+    let ni: u32 = 0u32
+    while ni < node_count {
+        let id = r.u32()?
+        if id == 0u32 {
+            return .Err(BsgError.Invalid { msg: "node id 0 is reserved" })
+        }
+        if has_prev_node && id <= prev_node_id {
+            return .Err(BsgError.Invalid { msg: "nodes not sorted unique" })
+        }
+        has_prev_node = true
+        prev_node_id = id
+        let type_sid = r.u32()?
+        let type_name = shd_used_str(table.view_of(), type_sid, mut used)?
+        if type_name == "output" {
+            return .Err(BsgError.Invalid { msg: "output node is implicit" })
+        }
+        let spec_idx = match reg.by_name.lookup(type_name) {
+            .Some(x) => x
+            .None => return .Err(BsgError.Invalid { msg: "unknown node type" })
+        }
+        let spec = reg.specs[spec_idx].clone()
+        let param_count = r.u32()?
+        if param_count.to_u64() > spec.inputs.len() {
+            return .Err(BsgError.Invalid { msg: "too many node parameters" })
+        }
+        let params = Map.new<str, ShaderValue>()
+        let present = Vec.filled<bool>(spec.inputs.len(), false)
+        let prev_sid: Option<u32> = .None
+        let pi: u32 = 0u32
+        while pi < param_count {
+            let socket_sid = r.u32()?
+            if prev_sid is .Some(prev) {
+                if socket_sid <= prev {
+                    return .Err(BsgError.Invalid { msg: "parameters not sorted unique" })
+                }
+            }
+            prev_sid = .Some(socket_sid)
+            let socket_name = shd_used_str(table.view_of(), socket_sid, mut used)?
+            let in_idx = match shd_find_input_pos(spec, socket_name) {
+                .Some(x) => x
+                .None => return .Err(BsgError.Invalid { msg: "unknown input socket" })
+            }
+            if present[in_idx] {
+                return .Err(BsgError.Invalid { msg: "duplicate parameter" })
+            }
+            present[in_idx] = true
+            let input = spec.inputs[in_idx].clone()
+            let tag = r.u16()?
+            let flags = r.u16()?
+            if flags != 0u16 {
+                return .Err(BsgError.Invalid { msg: "nonzero parameter flags" })
+            }
+            let len = r.u32()?.to_u64()
+            let raw = r.take(len)?
+            let val = shd_decode_param(input.clone(), tag, raw, table.view_of(), mut used, mut refs)?
+            params.insert(input.name.clone(), move val)
+            pi = pi + 1u32
+        }
+        nodes.push((id, ShaderNode { ty: spec.name.clone(), params: move params }))
+        metas.push(ShdNodeMeta { id: id, spec_idx: spec_idx, satisfied: move present })
+        ni = ni + 1u32
+    }
+
+    let decoded = MaterialGraph { nodes: move nodes, links: Vec.new<ShaderLink>() }
+    let links_edges: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
+    let prev_dst: u32 = 0u32
+    let prev_in_sid: u32 = 0u32
+    let has_prev_key = false
+    let linked_output = false
+    let li: u32 = 0u32
+    while li < link_count {
+        let src = r.u32()?
+        let out_sid = r.u32()?
+        let dst = r.u32()?
+        let in_sid = r.u32()?
+        if has_prev_key {
+            if dst < prev_dst || (dst == prev_dst && in_sid <= prev_in_sid) {
+                return .Err(BsgError.Invalid { msg: "links not sorted or duplicate input" })
+            }
+        }
+        has_prev_key = true
+        prev_dst = dst
+        prev_in_sid = in_sid
+        let out_name = shd_used_str(table.view_of(), out_sid, mut used)?
+        let in_name = shd_used_str(table.view_of(), in_sid, mut used)?
+        let src_idx = match shd_node_index(metas.view_of(), src) {
+            .Some(x) => x
+            .None => return .Err(BsgError.Invalid { msg: "link source missing" })
+        }
+        let src_spec = reg.specs[metas[src_idx].spec_idx].clone()
+        let output = match shd_find_output(src_spec, out_name) {
+            .Some(o) => o
+            .None => return .Err(BsgError.Invalid { msg: "unknown output socket" })
+        }
+        let dst_spec: NodeSpec = if dst == 0u32 {
+            shd_output_spec()
+        } else {
+            let idx = match shd_node_index(metas.view_of(), dst) {
+                .Some(x) => x
+                .None => return .Err(BsgError.Invalid { msg: "link destination missing" })
+            }
+            reg.specs[metas[idx].spec_idx].clone()
+        }
+        let dst_idx_opt: Option<u64> = if dst == 0u32 {
+            .None
+        } else {
+            shd_node_index(metas.view_of(), dst)
+        }
+        let in_pos = match shd_find_input_pos(dst_spec, in_name) {
+            .Some(x) => x
+            .None => return .Err(BsgError.Invalid { msg: "unknown input socket" })
+        }
+        let input = dst_spec.inputs[in_pos].clone()
+        let out_kind = shd_ty_link_kind(output.ty)
+        let in_kind = shd_ty_link_kind(input.ty)
+        let compatible = false
+        if input.linkable {
+            if out_kind is .Some(ok) && in_kind is .Some(ik) {
+                compatible = (ok == LinkKind.Closure) == (ik == LinkKind.Closure)
+            }
+        }
+        if !compatible {
+            return .Err(BsgError.Invalid { msg: "incompatible link" })
+        }
+        if dst_idx_opt is .Some(di) {
+            if metas[di].satisfied[in_pos] {
+                return .Err(BsgError.Invalid { msg: "linked socket already has a constant" })
+            }
+            metas[di].satisfied[in_pos] = true
+        } else {
+            linked_output = true
+        }
+        decoded.links.push(ShaderLink {
+            src: src
+            out: output.name.clone()
+            dst: dst
+            inlet: input.name.clone()
+        })
+        links_edges.push((src, dst))
+        li = li + 1u32
+    }
+    if r.pos != graph.len() {
+        return .Err(BsgError.Invalid { msg: "trailing shader bytes" })
+    }
+    if !linked_output {
+        return .Err(BsgError.Invalid { msg: "output is not connected" })
+    }
+    let ci: u64 = 0u64
+    while ci < metas.len() {
+        let spec = reg.specs[metas[ci].spec_idx].clone()
+        let ip: u64 = 0u64
+        while ip < spec.inputs.len() {
+            if spec.inputs[ip].required && !metas[ci].satisfied[ip] {
+                return .Err(BsgError.Invalid { msg: "missing required input" })
+            }
+            ip = ip + 1u64
+        }
+        ci = ci + 1u64
+    }
+    let ui: u64 = 0u64
+    while ui < used.len() {
+        if !used[ui] {
+            return .Err(BsgError.Invalid { msg: "unused string table entry" })
+        }
+        ui = ui + 1u64
+    }
+
+    let total_nodes = metas.len() + 1u64
+    let adjacency: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    let incoming: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    let indegree: Vec<u32> = Vec.new<u32>()
+    let vi: u64 = 0u64
+    while vi < total_nodes {
+        adjacency.push(Vec.new<u64>())
+        incoming.push(Vec.new<u64>())
+        indegree.push(0u32)
+        vi = vi + 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < links_edges.len() {
+        let src = links_edges[ei].0
+        let dst = links_edges[ei].1
+        let s = match shd_node_index(metas.view_of(), src) {
+            .Some(x) => x + 1u64
+            .None => return .Err(BsgError.Invalid { msg: "link source missing" })
+        }
+        let d: u64 = if dst == 0u32 {
+            0u64
+        } else {
+            match shd_node_index(metas.view_of(), dst) {
+                .Some(x) => x + 1u64
+                .None => return .Err(BsgError.Invalid { msg: "link destination missing" })
+            }
+        }
+        adjacency[s].push(d)
+        incoming[d].push(s)
+        if indegree[d] == 4294967295u32 {
+            return .Err(BsgError.Size)
+        }
+        indegree[d] = indegree[d] + 1u32
+        ei = ei + 1u64
+    }
+    let queue: Vec<u64> = Vec.new<u64>()
+    let qi: u64 = 0u64
+    while qi < total_nodes {
+        if indegree[qi] == 0u32 {
+            queue.push(qi)
+        }
+        qi = qi + 1u64
+    }
+    let depth = Vec.filled<u32>(total_nodes, 0u32)
+    let processed: u64 = 0u64
+    let qhead: u64 = 0u64
+    while qhead < queue.len() {
+        let u = queue[qhead]
+        qhead = qhead + 1u64
+        processed = processed + 1u64
+        let current = depth[u]
+        let ai: u64 = 0u64
+        while ai < adjacency[u].len() {
+            let v = adjacency[u][ai]
+            ai = ai + 1u64
+            if current == 4294967295u32 {
+                return .Err(BsgError.Size)
+            }
+            let next = current + 1u32
+            if next > depth[v] {
+                depth[v] = next
+            }
+            indegree[v] = indegree[v] - 1u32
+            if indegree[v] == 0u32 {
+                queue.push(v)
+            }
+        }
+    }
+    if processed != total_nodes {
+        return .Err(BsgError.Depth)
+    }
+
+    let visited = Vec.filled<bool>(total_nodes, false)
+    let stack: Vec<u64> = Vec.new<u64>()
+    stack.push(0u64)
+    visited[0] = true
+    let reached: u64 = 1u64
+    while stack.len() > 0u64 {
+        let u = stack[stack.len() - 1u64]
+        stack.truncate(stack.len() - 1u64)
+        let pi2: u64 = 0u64
+        while pi2 < incoming[u].len() {
+            let prev = incoming[u][pi2]
+            pi2 = pi2 + 1u64
+            if !visited[prev] {
+                visited[prev] = true
+                reached = reached + 1u64
+                stack.push(prev)
+            }
+        }
+    }
+    if reached != total_nodes {
+        return .Err(BsgError.Invalid { msg: "orphan shader node" })
+    }
+
+    refs.sort_by { a, b => shd_resource_cmp(a, b) }
+    let unique: Vec<ShaderResource> = Vec.new<ShaderResource>()
+    let ri: u64 = 0u64
+    while ri < refs.len() {
+        if unique.len() == 0u64 || !shd_resource_eq(unique[unique.len() - 1u64], refs[ri]) {
+            unique.push(refs[ri])
+        }
+        ri = ri + 1u64
+    }
+    .Ok((decoded, unique))
+}
+
+/// Validate a kind-6 graph and its kind-14 string table, returning referenced
+/// external payload hashes and stream roles.
+pub fn shader_validate(graph: [u8], strings: [u8]) -> Result<Vec<ShaderResource>, BsgError> {
+    let (graph_decoded, resources) = shd_parse_graph(graph, strings)?
+    let _ = graph_decoded
+    .Ok(move resources)
+}
+
+pub fn MaterialGraph.decode(graph: [u8], strings: [u8]) -> Result<MaterialGraph, BsgError> {
+    let (graph_decoded, resources) = shd_parse_graph(graph, strings)?
+    let _ = resources
+    .Ok(move graph_decoded)
+}
+
+/// Build a single Principled BSDF material wired to the implicit output node.
+pub fn MaterialGraph.principled(color: [f32; 3]) -> MaterialGraph {
+    let params = Map.new<str, ShaderValue>()
+    params.insert("base_color", ShaderValue.F3(color))
+    params.insert("metallic", ShaderValue.F32(0.0f32))
+    params.insert("roughness", ShaderValue.F32(0.5f32))
+    params.insert("ior", ShaderValue.F32(1.5f32))
+    params.insert("alpha", ShaderValue.F32(1.0f32))
+    params.insert("emission_color", ShaderValue.F3([1.0f32, 1.0f32, 1.0f32]))
+    params.insert("emission_strength", ShaderValue.F32(0.0f32))
+    params.insert("transmission", ShaderValue.F32(0.0f32))
+    params.insert("coat", ShaderValue.F32(0.0f32))
+    let nodes: Vec<(u32, ShaderNode)> = Vec.new<(u32, ShaderNode)>()
+    nodes.push((1u32, ShaderNode { ty: "principled_bsdf", params: move params }))
+    let links: Vec<ShaderLink> = Vec.new<ShaderLink>()
+    links.push(ShaderLink { src: 1u32, out: "BSDF", dst: 0u32, inlet: "surface" })
+    MaterialGraph { nodes: move nodes, links: move links }
+}
+
+priv fn shd_push_name(mut names: Vec<str>, s: str) {
+    names.push(s.clone())
+}
+
+priv fn shd_sid_of(sid: Map<str, u32>, name: str) -> Result<u32, BsgError> {
+    match sid.lookup(name) {
+        .Some(v) => .Ok(v)
+        .None => .Err(BsgError.Invalid { msg: "invalid string" })
+    }
+}
+
+/// Encode into (kind 6 graph bytes, kind 14 strings bytes).
+pub fn MaterialGraph.encode(g: MaterialGraph) -> Result<(Vec<u8>, Vec<u8>), BsgError> {
+    if g.nodes.len() > 4294967295u64 {
+        return .Err(BsgError.Size)
+    }
+    if g.links.len() > 4294967295u64 {
+        return .Err(BsgError.Size)
+    }
+    let node_count = g.nodes.len().to_u32()
+    let link_count = g.links.len().to_u32()
+
+    let names: Vec<str> = Vec.new<str>()
+    let ni: u64 = 0u64
+    while ni < g.nodes.len() {
+        shd_push_name(mut names, g.nodes[ni].1.ty)
+        let keys = g.nodes[ni].1.params.keys_view()
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let key = keys[ki].clone()
+            shd_push_name(mut names, key)
+            let val = g.nodes[ni].1.params.lookup(key)
+            if val is .Some(v) {
+                match v {
+                    .Str(label) => shd_push_name(mut names, label)
+                    .Enum(label) => shd_push_name(mut names, label)
+                    _ => {}
+                }
+            }
+            ki = ki + 1u64
+        }
+        ni = ni + 1u64
+    }
+    let lni: u64 = 0u64
+    while lni < g.links.len() {
+        shd_push_name(mut names, g.links[lni].out)
+        shd_push_name(mut names, g.links[lni].inlet)
+        lni = lni + 1u64
+    }
+    names.sort_by { a, b => shd_cmp_str(a, b) }
+    let uniq_names: Vec<str> = Vec.new<str>()
+    let si: u64 = 0u64
+    while si < names.len() {
+        if uniq_names.len() == 0u64 || uniq_names[uniq_names.len() - 1u64] != names[si] {
+            uniq_names.push(names[si].clone())
+        }
+        si = si + 1u64
+    }
+    let string_bytes = shd_encode_strings(uniq_names.view_of())?
+    let sid = Map.new<str, u32>()
+    let mi: u64 = 0u64
+    while mi < uniq_names.len() {
+        sid.insert(uniq_names[mi].clone(), mi.to_u32())
+        mi = mi + 1u64
+    }
+
+    let out = Vec.new<u8>()
+    shd_push_h(mut out, SHADER_REGISTRY_HASH)
+    let strings_hash = slab_hash(14u16, 1u16, 1u32, string_bytes.len(), string_bytes.view_of())
+    shd_push_h(mut out, strings_hash)
+    out.push_u32_le(node_count)
+    out.push_u32_le(link_count)
+    let zero_h: [u8; 32] = [0u8; 32]
+    shd_push_h(mut out, zero_h)
+
+    let order: Vec<u64> = Vec.new<u64>()
+    let oi: u64 = 0u64
+    while oi < g.nodes.len() {
+        order.push(oi)
+        oi = oi + 1u64
+    }
+    order.sort_by { a, b => shd_cmp_u32(g.nodes[a].0, g.nodes[b].0) }
+    let oi2: u64 = 0u64
+    while oi2 < order.len() {
+        let entry_idx = order[oi2]
+        let id = g.nodes[entry_idx].0
+        out.push_u32_le(id)
+        let ty_sid = shd_sid_of(sid, g.nodes[entry_idx].1.ty)?
+        out.push_u32_le(ty_sid)
+        let pkeys: Vec<str> = Vec.new<str>()
+        let keys = g.nodes[entry_idx].1.params.keys_view()
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            pkeys.push(keys[ki].clone())
+            ki = ki + 1u64
+        }
+        pkeys.sort_by { a, b => shd_cmp_str(a, b) }
+        if pkeys.len() > 4294967295u64 {
+            return .Err(BsgError.Size)
+        }
+        out.push_u32_le(pkeys.len().to_u32())
+        let pi: u64 = 0u64
+        while pi < pkeys.len() {
+            let socket = pkeys[pi]
+            let socket_sid = shd_sid_of(sid, socket)?
+            out.push_u32_le(socket_sid)
+            let val = match g.nodes[entry_idx].1.params.lookup(socket) {
+                .Some(v) => v
+                .None => return .Err(BsgError.Invalid { msg: "invalid string" })
+            }
+            let tag: u16 = 0u16
+            let payload: Vec<u8> = Vec.new<u8>()
+            match val {
+                .Bool(v) => {
+                    tag = 1u16
+                    payload.push(if v { 1u8 } else { 0u8 })
+                }
+                .I32(v) => {
+                    tag = 2u16
+                    payload.push_u32_le(v.to_u32())
+                }
+                .U32(v) => {
+                    tag = 3u16
+                    payload.push_u32_le(v)
+                }
+                .F32(v) => {
+                    tag = 4u16
+                    payload.push_u32_le(shd_enc_f32_bits(v))
+                }
+                .F2(v) => {
+                    tag = 5u16
+                    payload.push_u32_le(shd_enc_f32_bits(v[0]))
+                    payload.push_u32_le(shd_enc_f32_bits(v[1]))
+                }
+                .F3(v) => {
+                    tag = 6u16
+                    payload.push_u32_le(shd_enc_f32_bits(v[0]))
+                    payload.push_u32_le(shd_enc_f32_bits(v[1]))
+                    payload.push_u32_le(shd_enc_f32_bits(v[2]))
+                }
+                .Enum(label) => {
+                    tag = 7u16
+                    payload.push_u32_le(shd_sid_of(sid, label)?)
+                }
+                .Str(label) => {
+                    tag = 8u16
+                    payload.push_u32_le(shd_sid_of(sid, label)?)
+                }
+                .Affine(v) => {
+                    tag = 9u16
+                    let k: u64 = 0u64
+                    while k < 12u64 {
+                        payload.push_u32_le(shd_enc_f32_bits(v[k]))
+                        k = k + 1u64
+                    }
+                }
+                .Asset(h) => {
+                    tag = 10u16
+                    shd_push_h(mut payload, h)
+                }
+                .Array(h) => {
+                    tag = 11u16
+                    shd_push_h(mut payload, h)
+                }
+                .U64(v) => {
+                    tag = 12u16
+                    payload.push_u64_le(v)
+                }
+            }
+            out.push_u16_le(tag)
+            out.push_u16_le(0u16)
+            if payload.len() > 4294967295u64 {
+                return .Err(BsgError.Size)
+            }
+            out.push_u32_le(payload.len().to_u32())
+            out.push_bytes(payload.view_of())
+            pi = pi + 1u64
+        }
+        oi2 = oi2 + 1u64
+    }
+
+    let link_order: Vec<u64> = Vec.new<u64>()
+    let li: u64 = 0u64
+    while li < g.links.len() {
+        link_order.push(li)
+        li = li + 1u64
+    }
+    link_order.sort_by { a, b => shd_link_key_cmp(g.links[a].dst, g.links[a].inlet, g.links[b].dst, g.links[b].inlet) }
+    let li2: u64 = 0u64
+    while li2 < link_order.len() {
+        let l_idx = link_order[li2]
+        out.push_u32_le(g.links[l_idx].src)
+        out.push_u32_le(shd_sid_of(sid, g.links[l_idx].out)?)
+        out.push_u32_le(g.links[l_idx].dst)
+        out.push_u32_le(shd_sid_of(sid, g.links[l_idx].inlet)?)
+        li2 = li2 + 1u64
+    }
+    let _ = shader_validate(out.view_of(), string_bytes.view_of())?
+    .Ok((move out, move string_bytes))
+}

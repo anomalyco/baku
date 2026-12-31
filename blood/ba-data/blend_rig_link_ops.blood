@@ -1,0 +1,1547 @@
+namespace ba_data
+
+// Rig, pose, library, linked-graph, linker and writer opcodes (0x0280..=0x02FF).
+// All blend/rig/pose/linked/linker/writer logic executes in ba_blend; this file
+// only encodes/decodes the packed LE RPC payloads and bridges Rust callbacks.
+
+priv const brl_op_pose: u32 = 0x0280u32
+priv const brl_op_constraints: u32 = 0x0281u32
+priv const brl_op_driver_curve: u32 = 0x0282u32
+priv const brl_op_rig_action: u32 = 0x0283u32
+priv const brl_op_rig_anim_data: u32 = 0x0284u32
+priv const brl_op_armatures: u32 = 0x0285u32
+priv const brl_op_actions: u32 = 0x0286u32
+priv const brl_op_libraries: u32 = 0x0287u32
+priv const brl_op_images: u32 = 0x0288u32
+priv const brl_op_vfonts: u32 = 0x0289u32
+priv const brl_op_sounds: u32 = 0x028Au32
+priv const brl_op_packed_bytes: u32 = 0x028Bu32
+priv const brl_op_linked_ids: u32 = 0x028Cu32
+priv const brl_op_linked_ids_from: u32 = 0x028Du32
+priv const brl_op_external_files: u32 = 0x028Eu32
+priv const brl_op_resolve_file_libs: u32 = 0x028Fu32
+priv const brl_op_linked_resolve: u32 = 0x0290u32
+priv const brl_op_normalize_library_path: u32 = 0x0291u32
+priv const brl_op_resolve_library_path: u32 = 0x0292u32
+priv const brl_op_linker_inspect: u32 = 0x0293u32
+priv const brl_op_linker_catalogs: u32 = 0x0294u32
+priv const brl_op_linker_merge: u32 = 0x0295u32
+priv const brl_op_linker_merge_with: u32 = 0x0296u32
+priv const brl_op_linker_reload: u32 = 0x0297u32
+priv const brl_op_linker_reload_with: u32 = 0x0298u32
+priv const brl_op_writer_encode: u32 = 0x0299u32
+
+priv fn brl_cb_text(bs: [u8]) -> str {
+    match (try std.text.from_utf8_slice(bs)) {
+        .Ok(s) => s,
+        .Err(_) => "invalid UTF-8 from callback",
+    }
+}
+
+priv fn brl_cb_err(resp: [u8]) -> ba_blend.BlendError {
+    if resp.len() == 0u64 {
+        return ba_blend.err_invalid("")
+    }
+    let tag = resp[0u64]
+    let msg = brl_cb_text(resp[1u64..resp.len()])
+    if tag == 1u8 {
+        return ba_blend.err_io(msg)
+    }
+    return ba_blend.err_invalid(msg)
+}
+
+priv fn brl_cb_merge_read(cb_fp: u64, cb_ctx: u64, path: str) -> Result<Vec<u8>, ba_blend.BlendError> needs { DataOs } {
+    let input = W.new()
+    input.str(path)
+    let (rc, resp) = dos_call_rust(cb_fp, cb_ctx, 2u32, input.view_of())
+    if rc == 0i32 {
+        return .Ok(resp)
+    }
+    return .Err(brl_cb_err(resp))
+}
+
+priv fn brl_cb_reload_read(cb_fp: u64, cb_ctx: u64, path: str) -> Result<Option<Vec<u8>>, ba_blend.BlendError> needs { DataOs } {
+    let input = W.new()
+    input.str(path)
+    let (rc, resp) = dos_call_rust(cb_fp, cb_ctx, 3u32, input.view_of())
+    if rc != 0i32 {
+        return .Err(brl_cb_err(resp))
+    }
+    if resp.len() == 0u64 {
+        return .Err(ba_blend.err_invalid("invalid reload callback response"))
+    }
+    if resp[0u64] == 0u8 {
+        return .Ok(.None)
+    }
+    return .Ok(.Some(resp[1u64..resp.len()].to_vec()))
+}
+
+// ---------------------------------------------------------------------------
+// Pose
+// ---------------------------------------------------------------------------
+
+priv fn brl_w_constraint(mut w: W, c: ba_blend.Constraint) {
+    w.str(c.name)
+    w.i32(c.kind)
+    w.i32(c.flags)
+    w.f32(c.influence)
+    w.i32(c.owner_space)
+    w.i32(c.target_space)
+    w.u64(c.target)
+    w.str(c.subtarget)
+    w.f32(c.head_tail)
+    w.i32(c.data_flags)
+    w.mat4(c.inverse)
+    w.f32_3(c.min)
+    w.f32_3(c.max)
+    w.i32(c.track_axis)
+    w.i32(c.up_axis)
+    w.u64(c.pole_target)
+    w.str(c.pole_subtarget)
+    w.f32(c.pole_angle)
+    w.u64(c.chain_length)
+    w.u64(c.iterations)
+    w.i32(c.mix_mode)
+    w.i32(c.euler_order)
+    w.f32(c.power)
+}
+
+priv fn brl_w_constraints(mut w: W, xs: [ba_blend.Constraint]) {
+    w.u64(xs.len())
+    for i in 0u64..xs.len() {
+        brl_w_constraint(mut w, xs[i])
+    }
+}
+
+priv fn brl_w_pose_channel(mut w: W, ch: ba_blend.PoseChannel) {
+    w.str(ch.name)
+    w.f32_3(ch.location)
+    w.f32_3(ch.rotation_euler)
+    w.f32_4(ch.rotation_quaternion)
+    w.f32_3(ch.axis)
+    w.f32(ch.angle)
+    w.i32(ch.rotation_mode)
+    w.f32_3(ch.scale)
+    brl_w_constraints(mut w, ch.constraints)
+}
+
+priv fn brl_w_pose(mut w: W, p: ba_blend.Pose) {
+    w.u64(p.channels.len())
+    for i in 0u64..p.channels.len() {
+        brl_w_pose_channel(mut w, p.channels[i])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rig
+// ---------------------------------------------------------------------------
+
+priv fn brl_w_cycles(mut w: W, c: ba_blend.Cycles) {
+    w.i32(c.before_mode)
+    w.i32(c.after_mode)
+    w.i32(c.before_cycles)
+    w.i32(c.after_cycles)
+    w.i32(c.flag)
+    w.f32(c.influence)
+    w.f32(c.sfra)
+    w.f32(c.efra)
+    w.f32(c.blendin)
+    w.f32(c.blendout)
+}
+
+priv fn brl_w_keyframe(mut w: W, k: ba_blend.Keyframe) {
+    w.f32(k.frame)
+    w.f32(k.value)
+    w.f32_2(k.co)
+    w.f32_2(k.handle_left)
+    w.f32_2(k.handle_right)
+    w.u8(k.interpolation)
+    w.u8(k.handle_left_type)
+    w.u8(k.handle_right_type)
+    w.u8(k.easing)
+    w.f32(k.back)
+    w.f32(k.amplitude)
+    w.f32(k.period)
+    w.bool(k.sampled)
+}
+
+priv fn brl_w_fcurve(mut w: W, f: ba_blend.FCurve) {
+    w.u64(f.old)
+    w.str(f.rna_path)
+    w.i32(f.array_index)
+    w.str(f.group)
+    w.i32(f.flag)
+    w.i32(f.extend)
+    match f.cycles {
+        .Some(c) => {
+            w.u8(1u8)
+            brl_w_cycles(mut w, c)
+        },
+        .None => w.u8(0u8),
+    }
+    w.u64(f.keyframes.len())
+    for i in 0u64..f.keyframes.len() {
+        brl_w_keyframe(mut w, f.keyframes[i])
+    }
+}
+
+priv fn brl_w_fcurves(mut w: W, xs: [ba_blend.FCurve]) {
+    w.u64(xs.len())
+    for i in 0u64..xs.len() {
+        brl_w_fcurve(mut w, xs[i])
+    }
+}
+
+priv fn brl_w_action_group(mut w: W, g: ba_blend.ActionGroup) {
+    w.u64(g.old)
+    w.str(g.name)
+    w.i32(g.fcurve_range_start)
+    w.i32(g.fcurve_range_length)
+}
+
+priv fn brl_w_action_channelbag(mut w: W, b: ba_blend.ActionChannelBag) {
+    w.u64(b.old)
+    w.str(b.name)
+    w.i32(b.slot_handle)
+    w.u64(b.groups.len())
+    for i in 0u64..b.groups.len() {
+        brl_w_action_group(mut w, b.groups[i])
+    }
+    brl_w_fcurves(mut w, b.fcurves)
+}
+
+priv fn brl_w_action_strip(mut w: W, s: ba_blend.ActionStrip) {
+    w.u64(s.old)
+    w.i8(s.strip_type)
+    w.i32(s.data_index)
+    w.f32(s.frame_start)
+    w.f32(s.frame_end)
+    w.f32(s.frame_offset)
+    w.u64(s.channelbags.len())
+    for i in 0u64..s.channelbags.len() {
+        brl_w_action_channelbag(mut w, s.channelbags[i])
+    }
+}
+
+priv fn brl_w_action_layer(mut w: W, l: ba_blend.ActionLayer) {
+    w.u64(l.old)
+    w.str(l.name)
+    w.f32(l.influence)
+    w.i32(l.flags)
+    w.i32(l.mix_mode)
+    w.u64(l.strips.len())
+    for i in 0u64..l.strips.len() {
+        brl_w_action_strip(mut w, l.strips[i])
+    }
+}
+
+priv fn brl_w_action_slot(mut w: W, s: ba_blend.ActionSlot) {
+    w.u64(s.old)
+    w.str(s.name)
+    w.i16(s.idtype)
+    w.i32(s.handle)
+    w.i32(s.flag)
+}
+
+priv fn brl_w_action(mut w: W, a: ba_blend.Action) {
+    w.u64(a.old)
+    w.str(a.name)
+    w.f32(a.frame_start)
+    w.f32(a.frame_end)
+    w.i32(a.idroot)
+    brl_w_fcurves(mut w, a.fcurves)
+    w.u64(a.slots.len())
+    for i in 0u64..a.slots.len() {
+        brl_w_action_slot(mut w, a.slots[i])
+    }
+    w.u64(a.layers.len())
+    for i in 0u64..a.layers.len() {
+        brl_w_action_layer(mut w, a.layers[i])
+    }
+}
+
+priv fn brl_w_bone(mut w: W, b: ba_blend.Bone) {
+    w.u64(b.old)
+    w.str(b.name)
+    w.opt_u64(b.parent)
+    w.u64(b.parent_old)
+    w.u64s(b.children)
+    w.f32_3(b.head)
+    w.f32_3(b.tail)
+    w.f32(b.roll)
+    w.f32_3(b.arm_head)
+    w.f32_3(b.arm_tail)
+    w.f32(b.arm_roll)
+    w.mat4(b.rest)
+    w.mat3(b.bone_mat)
+    w.f32(b.length)
+    w.i32(b.flag)
+    w.i16(b.segments)
+    w.i32(b.inherit_scale_mode)
+}
+
+priv fn brl_w_armature(mut w: W, a: ba_blend.Armature) {
+    w.u64(a.old)
+    w.str(a.name)
+    w.i32(a.flag)
+    w.u64(a.bones.len())
+    for i in 0u64..a.bones.len() {
+        brl_w_bone(mut w, a.bones[i])
+    }
+    w.u64s(a.roots)
+}
+
+priv fn brl_w_anim_data(mut w: W, a: ba_blend.AnimData) {
+    w.u64(a.action)
+    w.i32(a.slot_handle)
+    w.f32(a.influence)
+    w.i32(a.blend_mode)
+    w.i32(a.extend_mode)
+    w.i32(a.flags)
+    w.u64(a.tracks.len())
+    for i in 0u64..a.tracks.len() {
+        let tr = a.tracks[i]
+        w.i32(tr.flags)
+        w.u64(tr.strips.len())
+        for j in 0u64..tr.strips.len() {
+            let s = tr.strips[j]
+            w.u64(s.action)
+            w.i32(s.slot_handle)
+            w.f32(s.start)
+            w.f32(s.end)
+            w.f32(s.actstart)
+            w.f32(s.actend)
+            w.f32(s.repeat)
+            w.f32(s.scale)
+            w.f32(s.influence)
+            w.i32(s.blend_mode)
+            w.i32(s.extend_mode)
+            w.i32(s.flags)
+            w.f32(s.blend_in)
+            w.f32(s.blend_out)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Library
+// ---------------------------------------------------------------------------
+
+priv fn brl_w_packed(mut w: W, p: ba_blend.PackedFile) {
+    w.u64(p.owner_start)
+    w.u64(p.old)
+    w.u64(p.size)
+    w.i32(p.seek)
+    w.u64(p.data)
+}
+
+priv fn brl_w_opt_packed(mut w: W, p: Option<ba_blend.PackedFile>) {
+    match p {
+        .Some(pf) => {
+            w.u8(1u8)
+            brl_w_packed(mut w, pf)
+        },
+        .None => w.u8(0u8),
+    }
+}
+
+priv fn brl_w_image_packed(mut w: W, p: ba_blend.ImagePackedFile) {
+    w.u64(p.old)
+    w.str(p.path)
+    w.i32(p.r#view)
+    w.i32(p.tile_number)
+    brl_w_opt_packed(mut w, p.packed)
+}
+
+priv fn brl_w_image(mut w: W, img: ba_blend.Image) {
+    w.u64(img.old)
+    w.str(img.name)
+    w.str(img.path)
+    w.i16(img.source)
+    w.i16(img.image_type)
+    w.i32(img.flag)
+    brl_w_opt_packed(mut w, img.packed)
+    w.u64(img.packed_files.len())
+    for i in 0u64..img.packed_files.len() {
+        brl_w_image_packed(mut w, img.packed_files[i])
+    }
+}
+
+priv fn brl_w_vfont(mut w: W, f: ba_blend.VFont) {
+    w.u64(f.old)
+    w.str(f.name)
+    w.str(f.path)
+    brl_w_opt_packed(mut w, f.packed)
+}
+
+priv fn brl_w_sound(mut w: W, s: ba_blend.Sound) {
+    w.u64(s.old)
+    w.str(s.name)
+    w.str(s.path)
+    brl_w_opt_packed(mut w, s.packed)
+    w.f32(s.volume)
+    w.f32(s.pitch)
+    w.f32(s.attenuation)
+    w.f32(s.min_gain)
+    w.f32(s.max_gain)
+    w.f32(s.distance)
+    w.i32(s.samplerate)
+    w.i32(s.channels)
+    w.u16(s.flags)
+    w.i16(s.stream_index)
+}
+
+priv fn brl_w_library(mut w: W, lib: ba_blend.Library) {
+    w.u64(lib.old)
+    w.str(lib.name)
+    w.str(lib.path)
+    w.u16(lib.flag)
+    w.u64(lib.archive_parent)
+    brl_w_opt_packed(mut w, lib.packed)
+}
+
+priv fn brl_w_external_kind(mut w: W, k: ba_blend.ExternalKind) {
+    match k {
+        .Library => w.u8(0u8),
+        .Image => w.u8(1u8),
+        .VFont => w.u8(2u8),
+        .Sound => w.u8(3u8),
+    }
+}
+
+priv fn brl_w_external_file(mut w: W, e: ba_blend.ExternalFile) {
+    w.u64(e.old)
+    w.str(e.name)
+    brl_w_external_kind(mut w, e.kind)
+    w.str(e.path)
+    brl_w_opt_packed(mut w, e.packed)
+}
+
+priv fn brl_w_linked_id(mut w: W, l: ba_blend.LinkedId) {
+    w.u64(l.old)
+    w.str(l.name)
+    w.str(l.code)
+    w.u64(l.library)
+}
+
+// ---------------------------------------------------------------------------
+// Linked graph
+// ---------------------------------------------------------------------------
+
+priv fn brl_w_id_key(mut w: W, k: ba_blend.IdKey) {
+    w.str(k.code)
+    w.str(k.name)
+}
+
+priv fn brl_w_opt_id_key(mut w: W, k: Option<ba_blend.IdKey>) {
+    match k.clone() {
+        .Some(v) => {
+            w.u8(1u8)
+            brl_w_id_key(mut w, v)
+        },
+        .None => w.u8(0u8),
+    }
+}
+
+priv fn brl_w_id_location(mut w: W, loc: ba_blend.IdLocation) {
+    w.u64(loc.file)
+    w.u64(loc.old)
+    brl_w_id_key(mut w, loc.key)
+}
+
+priv fn brl_w_opt_id_location(mut w: W, loc: Option<ba_blend.IdLocation>) {
+    match loc.clone() {
+        .Some(v) => {
+            w.u8(1u8)
+            brl_w_id_location(mut w, v)
+        },
+        .None => w.u8(0u8),
+    }
+}
+
+priv fn brl_w_id_pointer(mut w: W, p: ba_blend.IdPointer) {
+    w.u64(p.pointer)
+    brl_w_opt_id_location(mut w, p.id)
+    brl_w_opt_id_location(mut w, p.original)
+}
+
+priv fn brl_w_override_operation(mut w: W, op: ba_blend.OverrideOperation) {
+    w.i16(op.operation)
+    w.i16(op.flag)
+    w.i16(op.tag)
+    w.opt_str(op.subitem_reference_name)
+    w.opt_str(op.subitem_local_name)
+    w.i32(op.subitem_reference_index)
+    w.i32(op.subitem_local_index)
+    brl_w_id_pointer(mut w, op.subitem_reference_id)
+    brl_w_id_pointer(mut w, op.subitem_local_id)
+    w.opt_str(op.label)
+    w.opt_str(op.tooltip)
+}
+
+priv fn brl_w_override_property(mut w: W, p: ba_blend.OverrideProperty) {
+    w.str(p.rna_path)
+    w.i32(p.rna_prop_type)
+    w.i16(p.tag)
+    w.u64(p.operations.len())
+    for i in 0u64..p.operations.len() {
+        brl_w_override_operation(mut w, p.operations[i])
+    }
+    w.bool(p.operations_truncated)
+}
+
+priv fn brl_w_id_override(mut w: W, o: ba_blend.IdOverride) {
+    brl_w_id_pointer(mut w, o.reference)
+    brl_w_id_pointer(mut w, o.hierarchy_root)
+    w.i32(o.flag)
+    w.u64(o.properties.len())
+    for i in 0u64..o.properties.len() {
+        brl_w_override_property(mut w, o.properties[i])
+    }
+    w.bool(o.properties_truncated)
+}
+
+priv fn brl_w_opt_id_override(mut w: W, o: Option<ba_blend.IdOverride>) {
+    match o.clone() {
+        .Some(v) => {
+            w.u8(1u8)
+            brl_w_id_override(mut w, v)
+        },
+        .None => w.u8(0u8),
+    }
+}
+
+priv fn brl_unresolved_tag(r: ba_blend.UnresolvedReason) -> u8 {
+    return match r {
+        .BadLibrary => 0u8,
+        .MissingLibrary => 1u8,
+        .LimitedLibrary => 2u8,
+        .UnavailableLibrary => 3u8,
+        .NotFound => 4u8,
+        .Cycle => 5u8,
+    }
+}
+
+priv fn brl_w_id_resolution(mut w: W, r: ba_blend.IdResolution) {
+    match r {
+        .Local => w.u8(0u8),
+        .Resolved => w.u8(1u8),
+        .Embedded => w.u8(2u8),
+        .Unresolved(reason) => {
+            w.u8(3u8)
+            w.u8(brl_unresolved_tag(reason))
+        },
+    }
+}
+
+priv fn brl_w_linked_id_info(mut w: W, info: ba_blend.LinkedIdInfo) {
+    w.u64(info.old)
+    brl_w_id_key(mut w, info.key)
+    w.bool(info.local)
+    w.u64(info.library)
+    brl_w_id_resolution(mut w, info.resolution)
+    brl_w_opt_id_location(mut w, info.original)
+    brl_w_id_pointer(mut w, info.orig_id)
+    brl_w_opt_id_override(mut w, info.override_library)
+}
+
+priv fn brl_w_library_status(mut w: W, s: ba_blend.LibraryStatus) {
+    match s {
+        .Loaded(target) => {
+            w.u8(0u8)
+            w.u64(target)
+        },
+        .Cycle(target) => {
+            w.u8(1u8)
+            w.u64(target)
+        },
+        .Virtual => w.u8(2u8),
+        .Missing => w.u8(3u8),
+        .EmptyPath => w.u8(4u8),
+        .DepthLimited => w.u8(5u8),
+        .FileLimit => w.u8(6u8),
+        .InvalidPacked => w.u8(7u8),
+    }
+}
+
+priv fn brl_w_library_link(mut w: W, link: ba_blend.LibraryLink) {
+    w.u64(link.file)
+    w.u64(link.old)
+    w.str(link.name)
+    w.str(link.raw_path)
+    w.str(link.resolved_path)
+    w.u16(link.flag)
+    w.u64(link.archive_parent)
+    w.bool(link.packed)
+    brl_w_library_status(mut w, link.status)
+}
+
+priv fn brl_w_warning_kind(mut w: W, k: ba_blend.LinkedWarningKind) {
+    match k {
+        .Cycle { path, target } => {
+            w.u8(0u8)
+            w.str(path)
+            w.u64(target)
+        },
+        .DepthLimit { path, limit } => {
+            w.u8(1u8)
+            w.str(path)
+            w.u64(limit)
+        },
+        .FileLimit { path, limit } => {
+            w.u8(2u8)
+            w.str(path)
+            w.u64(limit)
+        },
+        .MissingLibrary { path } => {
+            w.u8(3u8)
+            w.str(path)
+        },
+        .EmptyLibraryPath => w.u8(4u8),
+        .InvalidPackedLibrary { path } => {
+            w.u8(5u8)
+            w.str(path)
+        },
+        .UnresolvedId { key, reason } => {
+            w.u8(6u8)
+            brl_w_id_key(mut w, key)
+            w.u8(brl_unresolved_tag(reason))
+        },
+        .InvalidIdName { name } => {
+            w.u8(7u8)
+            w.str(name)
+        },
+        .DuplicateId { key } => {
+            w.u8(8u8)
+            brl_w_id_key(mut w, key)
+        },
+        .InvalidOverridePointer { pointer } => {
+            w.u8(9u8)
+            w.u64(pointer)
+        },
+        .InvalidListEntry { expected, found } => {
+            w.u8(10u8)
+            w.str(expected)
+            w.str(found)
+        },
+        .CyclicList { list } => {
+            w.u8(11u8)
+            w.str(list)
+        },
+        .DanglingIdPointer { pointer, context } => {
+            w.u8(12u8)
+            w.u64(pointer)
+            w.str(context)
+        },
+        .DanglingListLink { pointer } => {
+            w.u8(13u8)
+            w.u64(pointer)
+        },
+    }
+}
+
+priv fn brl_w_linked_warning(mut w: W, warning: ba_blend.LinkedWarning) {
+    w.u64(warning.file)
+    brl_w_opt_id_key(mut w, warning.id)
+    brl_w_warning_kind(mut w, warning.kind)
+}
+
+priv fn brl_w_linked_file(mut w: W, f: ba_blend.LinkedFile) {
+    w.u64(f.id)
+    w.str(f.path)
+    w.opt_u64(f.parent)
+    w.u64(f.depth)
+    w.u64(f.libraries.len())
+    for i in 0u64..f.libraries.len() {
+        brl_w_library_link(mut w, f.libraries[i])
+    }
+    w.u64(f.ids.len())
+    for i in 0u64..f.ids.len() {
+        brl_w_linked_id_info(mut w, f.ids[i])
+    }
+}
+
+priv fn brl_w_linked_graph(mut w: W, g: ba_blend.LinkedGraph) {
+    w.u64(g.files.len())
+    for i in 0u64..g.files.len() {
+        brl_w_linked_file(mut w, g.files[i])
+    }
+    w.u64(g.warnings.len())
+    for i in 0u64..g.warnings.len() {
+        brl_w_linked_warning(mut w, g.warnings[i])
+    }
+}
+
+priv fn brl_w_blend_error(mut w: W, e: ba_blend.BlendError) {
+    match e {
+        .Invalid { msg } => {
+            w.u8(0u8)
+            w.str(msg)
+        },
+        .Io { msg } => {
+            w.u8(1u8)
+            w.str(msg)
+        },
+    }
+}
+
+priv fn brl_w_linked_error(mut w: W, e: ba_blend.LinkedError) {
+    match e {
+        .Provider { path, message } => {
+            w.u8(0u8)
+            w.str(path)
+            w.str(message)
+        },
+        .Blend { path, source } => {
+            w.u8(1u8)
+            w.str(path)
+            brl_w_blend_error(mut w, source)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linker
+// ---------------------------------------------------------------------------
+
+priv fn brl_w_link_entry(mut w: W, e: ba_blend.LinkEntry) {
+    w.u64(e.old)
+    w.str(e.name)
+    w.str(e.code)
+    w.str(e.plural)
+    w.u64(e.library)
+    w.u64(e.lib)
+    w.bool(e.linked)
+    w.bool(e.asset)
+    w.bool(e.is_asset)
+    w.str(e.description)
+    w.str(e.author)
+    w.str(e.license)
+    w.str(e.copyright)
+    w.str(e.catalog_id)
+    w.str(e.catalog)
+    w.str(e.catalog_simple_name)
+    w.strs(e.tags)
+}
+
+priv fn brl_w_catalog(mut w: W, c: ba_blend.AssetCatalog) {
+    w.str(c.id)
+    w.str(c.path)
+    w.str(c.simple_name)
+}
+
+// ---------------------------------------------------------------------------
+// Writer
+// ---------------------------------------------------------------------------
+
+priv fn brl_dec_writer_args(mut r: R) -> Result<(ba_blend.Compression, ba_blend.WriterScene, Vec<Option<str>>), str> {
+    let mode_tag = r.u8()?
+    let mode: ba_blend.Compression = match mode_tag {
+        0u8 => ba_blend.Compression.Raw,
+        1u8 => ba_blend.Compression.Zstd,
+        _ => return .Err("invalid compression mode"),
+    }
+    let mat_n = r.u64()?
+    let materials = Vec.with_capacity<ba_blend.WriterShader>(mat_n)
+    let mi = 0u64
+    while mi < mat_n {
+        let name = r.str()?
+        let base_color = r.f32_4()?
+        let roughness = r.f32()?
+        let metallic = r.f32()?
+        let emission_color = r.f32_3()?
+        let emission_strength = r.f32()?
+        let transmission = r.f32()?
+        let bump_strength = r.f32()?
+        let noise_scale = r.f32()?
+        materials.push(ba_blend.WriterShader {
+            name: name,
+            base_color: base_color,
+            roughness: roughness,
+            metallic: metallic,
+            emission_color: emission_color,
+            emission_strength: emission_strength,
+            transmission: transmission,
+            bump_strength: bump_strength,
+            noise_scale: noise_scale,
+        })
+        mi += 1u64
+    }
+    let mesh_n = r.u64()?
+    let meshes = Vec.with_capacity<ba_blend.WriterMeshObject>(mesh_n)
+    let msi = 0u64
+    while msi < mesh_n {
+        let name = r.str()?
+        let tloc = r.f32_3()?
+        let trot = r.f32_3()?
+        let tscale = r.f32_3()?
+        let tf = ba_blend.WriterTransform {
+            location: tloc,
+            rotation: trot,
+            scale: tscale,
+        }
+        let positions = r.f32_3s()?
+        let edges_n = r.u64()?
+        let edges = Vec.with_capacity<[i32; 2]>(edges_n)
+        let ei = 0u64
+        while ei < edges_n {
+            let ea = r.i32()?
+            let eb = r.i32()?
+            edges.push([ea, eb])
+            ei += 1u64
+        }
+        let face_offsets = r.i32s()?
+        let corner_verts = r.i32s()?
+        let uvs = r.f32_2s()?
+        let material_indices = r.i32s()?
+        let geo = ba_blend.WriterGeometry {
+            positions: positions,
+            edges: edges,
+            face_offsets: face_offsets,
+            corner_verts: corner_verts,
+            uvs: uvs,
+            material_indices: material_indices,
+        }
+        meshes.push(ba_blend.WriterMeshObject {
+            name: name,
+            transform: tf,
+            geometry: geo,
+        })
+        msi += 1u64
+    }
+    let cloc = r.f32_3()?
+    let crot = r.f32_3()?
+    let cscale = r.f32_3()?
+    let camera = ba_blend.WriterTransform {
+        location: cloc,
+        rotation: crot,
+        scale: cscale,
+    }
+    let lens = r.f32()?
+    let lloc = r.f32_3()?
+    let lrot = r.f32_3()?
+    let lscale = r.f32_3()?
+    let light = ba_blend.WriterTransform {
+        location: lloc,
+        rotation: lrot,
+        scale: lscale,
+    }
+    let energy = r.f32()?
+    let light_color = r.f32_3()?
+    let world_color = r.f32_3()?
+    let scene = ba_blend.WriterScene {
+        materials: materials,
+        meshes: meshes,
+        camera: camera,
+        lens: lens,
+        light: light,
+        energy: energy,
+        light_color: light_color,
+        world_color: world_color,
+    }
+    let names_n = r.u64()?
+    let names = Vec.with_capacity<Option<str>>(names_n)
+    let ni = 0u64
+    while ni < names_n {
+        names.push(r.opt_str()?)
+        ni += 1u64
+    }
+    return .Ok((mode, scene, names))
+}
+
+// ---------------------------------------------------------------------------
+// Linked-graph callback bridge
+// ---------------------------------------------------------------------------
+
+priv struct brl_FileLibMeta {
+    old: u64,
+    flag: u16,
+    path: str,
+}
+
+priv struct brl_LoadState {
+    libs: Map<u64, Vec<brl_FileLibMeta>>,
+    pos: Map<u64, u64>,
+    next_id: u64,
+}
+
+priv fn brl_libs_meta(blend: ba_blend.Blend) -> Vec<brl_FileLibMeta> {
+    let libs = ba_blend.Blend.libraries(blend)
+    let out = Vec.with_capacity<brl_FileLibMeta>(libs.len())
+    let i = 0u64
+    while i < libs.len() {
+        if libs.get_view(i) is .Some(lib) {
+            out.push(brl_FileLibMeta {
+                old: lib.old,
+                flag: lib.flag,
+                path: lib.path.clone(),
+            })
+        }
+        i += 1u64
+    }
+    return out
+}
+
+priv fn brl_linked_load(cb_fp: u64, cb_ctx: u64, mut st: brl_LoadState, request: ba_blend.LibraryRequest) -> Result<Option<Vec<u8>>, str> needs { DataOs } {
+    let from_file = request.from_file
+    let lib_old = 0u64
+    let lib_flag = 0u16
+    if st.libs.lookup(from_file) is .Some(libs) {
+        let start = st.pos.lookup(from_file) ?? 0u64
+        let idx = start
+        let found = false
+        while idx < libs.len() && !found {
+            if libs[idx].path == request.raw_path {
+                lib_old = libs[idx].old
+                lib_flag = libs[idx].flag
+                found = true
+            }
+            idx += 1u64
+        }
+        if found {
+            st.pos.insert(from_file, idx)
+        }
+    }
+    let input = W.new()
+    input.u64(from_file)
+    input.u64(lib_old)
+    input.str(request.raw_path)
+    input.opt_str(request.from_path)
+    input.str(request.resolved_path)
+    input.u64(request.depth)
+    input.u16(lib_flag)
+    let (rc, resp) = dos_call_rust(cb_fp, cb_ctx, 1u32, input.view_of())
+    if rc != 0i32 {
+        return .Err(brl_cb_text(resp))
+    }
+    if resp.len() == 0u64 {
+        return .Err("invalid library provider callback response")
+    }
+    if resp[0u64] == 0u8 {
+        return .Ok(.None)
+    }
+    let data = resp[1u64..resp.len()].to_vec()
+    let parsed = ba_blend.BlendOwned.parse(data)
+    if parsed is .Ok(owned) {
+        let view = owned.as_view()
+        let metas = brl_libs_meta(view)
+        st.libs.insert(st.next_id, metas)
+        st.next_id += 1u64
+    }
+    return .Ok(.Some(data))
+}
+
+// ---------------------------------------------------------------------------
+// Decoders
+// ---------------------------------------------------------------------------
+
+priv fn brl_dec_handle(input: [u8]) -> Result<u64, str> {
+    let r = R.new(input)
+    let handle = r.u64()?
+    return .Ok(handle)
+}
+
+priv fn brl_dec_two_handles_path_roots_mode(input: [u8]) -> Result<(u64, u64, str, Vec<u64>, u8), str> {
+    let r = R.new(input)
+    let h1 = r.u64()?
+    let h2 = r.u64()?
+    let path = r.str()?
+    let roots = r.u64s()?
+    let mode = r.u8()?
+    return .Ok((h1, h2, path, roots, mode))
+}
+
+priv fn brl_dec_two_handles_paths_roots_mode_cb(input: [u8]) -> Result<(u64, u64, str, str, Vec<u64>, u8, u64, u64), str> {
+    let r = R.new(input)
+    let h1 = r.u64()?
+    let h2 = r.u64()?
+    let source_path = r.str()?
+    let stored_path = r.str()?
+    let roots = r.u64s()?
+    let mode = r.u8()?
+    let cb_fp = r.u64()?
+    let cb_ctx = r.u64()?
+    return .Ok((h1, h2, source_path, stored_path, roots, mode, cb_fp, cb_ctx))
+}
+
+priv fn brl_link_mode(tag: u8) -> Result<ba_blend.LinkMode, str> {
+    return match tag {
+        0u8 => .Ok(ba_blend.LinkMode.Append),
+        1u8 => .Ok(ba_blend.LinkMode.Link),
+        2u8 => .Ok(ba_blend.LinkMode.Override),
+        _ => .Err("invalid link mode"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Op implementations
+// ---------------------------------------------------------------------------
+
+priv fn brl_inner_pose(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let r = R.new(input)
+    let handle = r.u64()?
+    return .Ok(bd_with_view(handle, aux, wfp, wctx, { f =>
+        let .Ok(value) = bd_read_value_ref(f, mut r) else {
+            return dos_proto_err(wfp, wctx, "invalid pose value reference")
+        }
+        match ba_blend.pose_read(value) {
+            .Ok(opt) => {
+                let out = W.new()
+                match opt {
+                    .Some(p) => {
+                        out.u8(1u8)
+                        brl_w_pose(mut out, p)
+                    },
+                    .None => out.u8(0u8),
+                }
+                dos_ok(wfp, wctx, out.view_of())
+            },
+            .Err(e) => bd_err(wfp, wctx, e),
+        }
+    }))
+}
+
+priv fn brl_inner_constraints(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let r = R.new(input)
+    let handle = r.u64()?
+    return .Ok(bd_with_view(handle, aux, wfp, wctx, { f =>
+        let .Ok(value) = bd_read_value_ref(f, mut r) else {
+            return dos_proto_err(wfp, wctx, "invalid constraints value reference")
+        }
+        match ba_blend.pose_constraints(value) {
+            .Ok(xs) => {
+                let out = W.new()
+                brl_w_constraints(mut out, xs)
+                dos_ok(wfp, wctx, out.view_of())
+            },
+            .Err(e) => bd_err(wfp, wctx, e),
+        }
+    }))
+}
+
+priv fn brl_inner_driver_curve(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let r = R.new(input)
+    let handle = r.u64()?
+    return .Ok(bd_with_view(handle, aux, wfp, wctx, { f =>
+        let .Ok(value) = bd_read_value_ref(f, mut r) else {
+            return dos_proto_err(wfp, wctx, "invalid driver curve value reference")
+        }
+        let out = W.new()
+        match ba_blend.rig_driver_curve(value) {
+            .Some(curve) => {
+                out.u8(1u8)
+                brl_w_fcurve(mut out, curve)
+            },
+            .None => out.u8(0u8),
+        }
+        dos_ok(wfp, wctx, out.view_of())
+    }))
+}
+
+priv fn brl_inner_rig_action(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let r = R.new(input)
+    let handle = r.u64()?
+    return .Ok(bd_with_view(handle, aux, wfp, wctx, { f =>
+        let .Ok(value) = bd_read_value_ref(f, mut r) else {
+            return dos_proto_err(wfp, wctx, "invalid rig action value reference")
+        }
+        let out = W.new()
+        match ba_blend.rig_action(value) {
+            .Some(action) => {
+                out.u8(1u8)
+                brl_w_action(mut out, action)
+            },
+            .None => out.u8(0u8),
+        }
+        dos_ok(wfp, wctx, out.view_of())
+    }))
+}
+
+priv fn brl_inner_rig_anim_data(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let r = R.new(input)
+    let handle = r.u64()?
+    return .Ok(bd_with_view(handle, aux, wfp, wctx, { f =>
+        let .Ok(value) = bd_read_value_ref(f, mut r) else {
+            return dos_proto_err(wfp, wctx, "invalid anim data value reference")
+        }
+        let out = W.new()
+        match ba_blend.rig_anim_data(value) {
+            .Some(ad) => {
+                out.u8(1u8)
+                brl_w_anim_data(mut out, ad)
+            },
+            .None => out.u8(0u8),
+        }
+        dos_ok(wfp, wctx, out.view_of())
+    }))
+}
+
+priv fn brl_inner_armatures(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let handle = brl_dec_handle(input)?
+    return .Ok(bd_with_view(handle, aux, wfp, wctx, { f =>
+        let xs = ba_blend.Blend.armatures(f)
+        let out = W.new()
+        out.u64(xs.len())
+        for i in 0u64..xs.len() {
+            brl_w_armature(mut out, xs[i])
+        }
+        dos_ok(wfp, wctx, out.view_of())
+    }))
+}
+
+priv fn brl_inner_actions(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let handle = brl_dec_handle(input)?
+    return .Ok(bd_with_view(handle, aux, wfp, wctx, { f =>
+        let xs = ba_blend.Blend.actions(f)
+        let out = W.new()
+        out.u64(xs.len())
+        for i in 0u64..xs.len() {
+            brl_w_action(mut out, xs[i])
+        }
+        dos_ok(wfp, wctx, out.view_of())
+    }))
+}
+
+priv fn brl_inner_libraries(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let handle = brl_dec_handle(input)?
+    return .Ok(bd_with_view(handle, aux, wfp, wctx, { f =>
+        let xs = ba_blend.Blend.libraries(f)
+        let out = W.new()
+        out.u64(xs.len())
+        for i in 0u64..xs.len() {
+            brl_w_library(mut out, xs[i])
+        }
+        dos_ok(wfp, wctx, out.view_of())
+    }))
+}
+
+priv fn brl_inner_images(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let handle = brl_dec_handle(input)?
+    return .Ok(bd_with_view(handle, aux, wfp, wctx, { f =>
+        let xs = ba_blend.Blend.images(f)
+        let out = W.new()
+        out.u64(xs.len())
+        for i in 0u64..xs.len() {
+            brl_w_image(mut out, xs[i])
+        }
+        dos_ok(wfp, wctx, out.view_of())
+    }))
+}
+
+priv fn brl_inner_vfonts(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let handle = brl_dec_handle(input)?
+    return .Ok(bd_with_view(handle, aux, wfp, wctx, { f =>
+        let xs = ba_blend.Blend.vfonts(f)
+        let out = W.new()
+        out.u64(xs.len())
+        for i in 0u64..xs.len() {
+            brl_w_vfont(mut out, xs[i])
+        }
+        dos_ok(wfp, wctx, out.view_of())
+    }))
+}
+
+priv fn brl_inner_sounds(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let handle = brl_dec_handle(input)?
+    return .Ok(bd_with_view(handle, aux, wfp, wctx, { f =>
+        let xs = ba_blend.Blend.sounds(f)
+        let out = W.new()
+        out.u64(xs.len())
+        for i in 0u64..xs.len() {
+            brl_w_sound(mut out, xs[i])
+        }
+        dos_ok(wfp, wctx, out.view_of())
+    }))
+}
+
+priv fn brl_inner_packed_bytes(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let r = R.new(input)
+    let handle = r.u64()?
+    let owner_start = r.u64()?
+    let old = r.u64()?
+    let size = r.u64()?
+    let seek = r.i32()?
+    let data = r.u64()?
+    return .Ok(bd_with_view(handle, aux, wfp, wctx, { f =>
+        let pf = ba_blend.PackedFile {
+            owner_start: owner_start,
+            old: old,
+            size: size,
+            seek: seek,
+            data: data,
+        }
+        let out = W.new()
+        match ba_blend.PackedFile.bytes(pf, f) {
+            .Some(bs) => {
+                let n = bs.len()
+                let ptr = DataOs.slice_ptr(bs)
+                out.u8(1u8)
+                out.u64(ptr)
+                out.u64(n)
+            },
+            .None => out.u8(0u8),
+        }
+        dos_ok(wfp, wctx, out.view_of())
+    }))
+}
+
+priv fn brl_inner_linked_ids(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let handle = brl_dec_handle(input)?
+    return .Ok(bd_with_view(handle, aux, wfp, wctx, { f =>
+        let xs = ba_blend.Blend.linked_ids(f)
+        let out = W.new()
+        out.u64(xs.len())
+        for i in 0u64..xs.len() {
+            brl_w_linked_id(mut out, xs[i])
+        }
+        dos_ok(wfp, wctx, out.view_of())
+    }))
+}
+
+priv fn brl_inner_linked_ids_from(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let r = R.new(input)
+    let handle = r.u64()?
+    let library = r.u64()?
+    return .Ok(bd_with_view(handle, aux, wfp, wctx, { f =>
+        let xs = ba_blend.Blend.linked_ids_from(f, library)
+        let out = W.new()
+        out.u64(xs.len())
+        for i in 0u64..xs.len() {
+            brl_w_linked_id(mut out, xs[i])
+        }
+        dos_ok(wfp, wctx, out.view_of())
+    }))
+}
+
+priv fn brl_inner_external_files(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let handle = brl_dec_handle(input)?
+    return .Ok(bd_with_view(handle, aux, wfp, wctx, { f =>
+        let xs = ba_blend.Blend.external_files(f)
+        let out = W.new()
+        out.u64(xs.len())
+        for i in 0u64..xs.len() {
+            brl_w_external_file(mut out, xs[i])
+        }
+        dos_ok(wfp, wctx, out.view_of())
+    }))
+}
+
+priv fn brl_inner_resolve_file_libs(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let r = R.new(input)
+    let handle = r.u64()?
+    let location = r.str()?
+    return .Ok(bd_with_view(handle, aux, wfp, wctx, { f =>
+        match ba_blend.resolve_file_libraries(f, location.clone()) {
+            .None => {
+                let out = W.new()
+                out.u8(0u8)
+                dos_ok(wfp, wctx, out.view_of())
+            },
+            .Some(pair) => {
+                let graph = pair.0
+                let owned_vec = pair.1
+                let out = W.new()
+                out.u8(1u8)
+                let count = owned_vec.len()
+                out.u64(count)
+                for owned in move owned_vec {
+                    let header = owned.header
+                    let eval_mode = owned.evaluation
+                    let root_bound = owned.root_bound.clone()
+                    let serialized_len = ba_blend.Blend.serialized_len(ba_blend.BlendOwned.as_view(owned))
+                    let is_struct = owned.overlay.structural
+                    let (h, bp, bl, bid, did) = bd_insert_owned(move owned)
+                    bd_write_doc_meta(mut out, h, header, false, bp, bl, bid, 0u64, is_struct, serialized_len, did, eval_mode, root_bound)
+                }
+                brl_w_linked_graph(mut out, graph)
+                dos_ok(wfp, wctx, out.view_of())
+            },
+        }
+    }))
+}
+
+priv fn brl_inner_linked_resolve(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let r = R.new(input)
+    let handle = r.u64()?
+    let root_path = r.opt_str()?
+    let max_depth = r.u64()?
+    let max_files = r.u64()?
+    let cb_fp = r.u64()?
+    let cb_ctx = r.u64()?
+    return .Ok(bd_with_view(handle, aux, wfp, wctx, { f =>
+        let options = ba_blend.ResolveOptions {
+            root_path: root_path.clone(),
+            max_depth: max_depth,
+            max_files: max_files,
+        }
+        let st = brl_LoadState {
+            libs: Map.new<u64, Vec<brl_FileLibMeta>>(),
+            pos: Map.new<u64, u64>(),
+            next_id: 1u64,
+        }
+        st.libs.insert(0u64, brl_libs_meta(f))
+        let res = ba_blend.LinkedGraph.resolve(f, options, { request => brl_linked_load(cb_fp, cb_ctx, mut st, request) })
+        match res {
+            .Ok(graph) => {
+                let out = W.new()
+                brl_w_linked_graph(mut out, graph)
+                dos_ok(wfp, wctx, out.view_of())
+            },
+            .Err(e) => {
+                let out = W.new()
+                brl_w_linked_error(mut out, e)
+                let _ = dos_ok(wfp, wctx, out.view_of())
+                return 1i32
+            },
+        }
+    }))
+}
+
+priv fn brl_inner_normalize_library_path(input: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let r = R.new(input)
+    let s = r.str()?
+    let res = ba_blend.normalize_library_path(s)
+    let out = W.new()
+    out.str(res)
+    return .Ok(dos_ok(wfp, wctx, out.view_of()))
+}
+
+priv fn brl_inner_resolve_library_path(input: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let r = R.new(input)
+    let declaring = r.opt_str()?
+    let lib_path = r.str()?
+    let res = ba_blend.resolve_library_path(declaring, lib_path)
+    let out = W.new()
+    out.str(res)
+    return .Ok(dos_ok(wfp, wctx, out.view_of()))
+}
+
+priv fn brl_inner_linker_inspect(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let r = R.new(input)
+    let handle = r.u64()?
+    let assets_only = r.bool()?
+    return .Ok(bd_with_view(handle, aux, wfp, wctx, { f =>
+        let xs = ba_blend.linker_inspect(f, assets_only)
+        let out = W.new()
+        out.u64(xs.len())
+        for i in 0u64..xs.len() {
+            brl_w_link_entry(mut out, xs[i])
+        }
+        dos_ok(wfp, wctx, out.view_of())
+    }))
+}
+
+priv fn brl_inner_linker_catalogs(input: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, DataOs } {
+    let r = R.new(input)
+    let path = r.str()?
+    match ba_blend.linker_catalogs(path) {
+        .Ok(xs) => {
+            let out = W.new()
+            out.u64(xs.len())
+            for i in 0u64..xs.len() {
+                brl_w_catalog(mut out, xs[i])
+            }
+            return .Ok(dos_ok(wfp, wctx, out.view_of()))
+        },
+        .Err(e) => return .Ok(bd_err(wfp, wctx, e)),
+    }
+}
+
+priv fn brl_inner_linker_merge(input: [u8], aux1: [u8], aux2: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let full = brl_dec_two_handles_path_roots_mode(input)?
+    let h1 = full.0
+    let h2 = full.1
+    let path = full.2
+    let roots = full.3
+    let mode = brl_link_mode(full.4)?
+    return .Ok(bd_with_two_views(h1, aux1, h2, aux2, wfp, wctx, { f1, f2 =>
+        match ba_blend.linker_merge(f1, f2, path.clone(), roots, mode) {
+            .Ok(merge) => {
+                let out = W.new()
+                out.bytes(merge.bytes)
+                out.u64s(merge.roots)
+                dos_ok(wfp, wctx, out.view_of())
+            },
+            .Err(e) => bd_err(wfp, wctx, e),
+        }
+    }))
+}
+
+priv fn brl_inner_linker_merge_with(input: [u8], aux1: [u8], aux2: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let full = brl_dec_two_handles_paths_roots_mode_cb(input)?
+    let h1 = full.0
+    let h2 = full.1
+    let source_path = full.2
+    let stored_path = full.3
+    let roots = full.4
+    let mode = brl_link_mode(full.5)?
+    let cb_fp = full.6
+    let cb_ctx = full.7
+    return .Ok(bd_with_two_views(h1, aux1, h2, aux2, wfp, wctx, { f1, f2 =>
+        let res = ba_blend.linker_merge_with(f1, f2, source_path.clone(), stored_path.clone(), roots, mode, { p => brl_cb_merge_read(cb_fp, cb_ctx, p) })
+        match res {
+            .Ok(merge) => {
+                let out = W.new()
+                out.bytes(merge.bytes)
+                out.u64s(merge.roots)
+                dos_ok(wfp, wctx, out.view_of())
+            },
+            .Err(e) => bd_err(wfp, wctx, e),
+        }
+    }))
+}
+
+priv fn brl_inner_linker_reload(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let r = R.new(input)
+    let handle = r.u64()?
+    let doc_path = r.str()?
+    return .Ok(bd_with_view(handle, aux, wfp, wctx, { f =>
+        match ba_blend.linker_reload_libraries(f, doc_path.clone()) {
+            .Ok(opt) => {
+                let out = W.new()
+                match opt {
+                    .Some(bytes) => {
+                        out.u8(1u8)
+                        out.bytes(bytes)
+                    },
+                    .None => out.u8(0u8),
+                }
+                dos_ok(wfp, wctx, out.view_of())
+            },
+            .Err(e) => bd_err(wfp, wctx, e),
+        }
+    }))
+}
+
+priv fn brl_inner_linker_reload_with(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let r = R.new(input)
+    let handle = r.u64()?
+    let doc_path = r.opt_str()?
+    let cb_fp = r.u64()?
+    let cb_ctx = r.u64()?
+    return .Ok(bd_with_view(handle, aux, wfp, wctx, { f =>
+        let res = ba_blend.linker_reload_libraries_with(f, doc_path.clone(), { p => brl_cb_reload_read(cb_fp, cb_ctx, p) })
+        match res {
+            .Ok(opt) => {
+                let out = W.new()
+                match opt {
+                    .Some(bytes) => {
+                        out.u8(1u8)
+                        out.bytes(bytes)
+                    },
+                    .None => out.u8(0u8),
+                }
+                dos_ok(wfp, wctx, out.view_of())
+            },
+            .Err(e) => bd_err(wfp, wctx, e),
+        }
+    }))
+}
+
+priv fn brl_inner_writer_encode(input: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let r = R.new(input)
+    let args = brl_dec_writer_args(mut r)?
+    let mode = args.0
+    let scene = args.1
+    let names = args.2
+    match ba_blend.WriterScene.encode_shared(scene, mode, names) {
+        .Ok(bytes) => return .Ok(dos_ok(wfp, wctx, bytes)),
+        .Err(e) => return .Ok(bd_err(wfp, wctx, e)),
+    }
+}
+
+priv fn brl_finish(r: Result<i32, str>, wfp: u64, wctx: u64) -> i32 needs { DataOs } {
+    match r {
+        .Ok(rc) => rc,
+        .Err(msg) => dos_proto_err(wfp, wctx, msg),
+    }
+}
+
+pub fn dispatch_blend_rig_link(
+    op: u32,
+    input: [u8],
+    aux1: [u8],
+    aux2: [u8],
+    wfp: u64,
+    wctx: u64,
+) -> i32 needs { std.sys.Fs, std.sys.Env, DataOs } {
+    if op == brl_op_pose {
+        return brl_finish(brl_inner_pose(input, aux1, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_constraints {
+        return brl_finish(brl_inner_constraints(input, aux1, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_driver_curve {
+        return brl_finish(brl_inner_driver_curve(input, aux1, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_rig_action {
+        return brl_finish(brl_inner_rig_action(input, aux1, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_rig_anim_data {
+        return brl_finish(brl_inner_rig_anim_data(input, aux1, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_armatures {
+        return brl_finish(brl_inner_armatures(input, aux1, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_actions {
+        return brl_finish(brl_inner_actions(input, aux1, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_libraries {
+        return brl_finish(brl_inner_libraries(input, aux1, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_images {
+        return brl_finish(brl_inner_images(input, aux1, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_vfonts {
+        return brl_finish(brl_inner_vfonts(input, aux1, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_sounds {
+        return brl_finish(brl_inner_sounds(input, aux1, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_packed_bytes {
+        return brl_finish(brl_inner_packed_bytes(input, aux1, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_linked_ids {
+        return brl_finish(brl_inner_linked_ids(input, aux1, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_linked_ids_from {
+        return brl_finish(brl_inner_linked_ids_from(input, aux1, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_external_files {
+        return brl_finish(brl_inner_external_files(input, aux1, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_resolve_file_libs {
+        return brl_finish(brl_inner_resolve_file_libs(input, aux1, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_linked_resolve {
+        return brl_finish(brl_inner_linked_resolve(input, aux1, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_normalize_library_path {
+        return brl_finish(brl_inner_normalize_library_path(input, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_resolve_library_path {
+        return brl_finish(brl_inner_resolve_library_path(input, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_linker_inspect {
+        return brl_finish(brl_inner_linker_inspect(input, aux1, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_linker_catalogs {
+        return brl_finish(brl_inner_linker_catalogs(input, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_linker_merge {
+        return brl_finish(brl_inner_linker_merge(input, aux1, aux2, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_linker_merge_with {
+        return brl_finish(brl_inner_linker_merge_with(input, aux1, aux2, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_linker_reload {
+        return brl_finish(brl_inner_linker_reload(input, aux1, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_linker_reload_with {
+        return brl_finish(brl_inner_linker_reload_with(input, aux1, wfp, wctx), wfp, wctx)
+    }
+    if op == brl_op_writer_encode {
+        return brl_finish(brl_inner_writer_encode(input, wfp, wctx), wfp, wctx)
+    }
+    dos_proto_err(wfp, wctx, "unknown blend rig/link opcode ${op}")
+}

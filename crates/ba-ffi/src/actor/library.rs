@@ -1,7 +1,7 @@
 //! Browsable extension presets and applying one to an actor.
 
 use super::*;
-use ba_ext::eval_v3::ApplyResult;
+use ba_data_abi::ext::eval_v3::ApplyResult;
 
 /// Key the item's channels at the given frame instead of holding them.
 pub const BA_APPLY_KEY: u32 = 1;

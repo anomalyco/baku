@@ -1,6 +1,6 @@
 //! Scenes the engine cannot author, patched into a document's bytes.
 
-use ba_blend::{Blend, Block, Dna};
+use ba_data_abi::blend::{Blend, Block, Dna};
 use ba_core::dom::{Handle, NativeEngine};
 
 fn field(dna: &Dna, ty: &str, path: &str) -> (usize, usize) {

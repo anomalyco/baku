@@ -116,7 +116,7 @@ impl Smoke {
 
     pub fn append(
         &mut self,
-        g: &mut ba_scene_graph::Scene,
+        g: &mut ba_data_abi::scene_graph::Scene,
         i: usize,
         frame: u32,
     ) -> anyhow::Result<()> {

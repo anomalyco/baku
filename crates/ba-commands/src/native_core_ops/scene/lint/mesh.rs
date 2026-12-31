@@ -4,7 +4,7 @@ use super::geometry::{Bounds, Surface, Tri};
 use super::shader::{Graph, Shader};
 use super::{fitted, parallel_mut, triangulate, uv};
 use crate::native_core_ops::geom::{self, TriBvh};
-use ba_blend::{Blend, Value, scene::Object};
+use ba_data_abi::blend::{Blend, Value, scene::Object};
 use ba_core::dom::NativeEngine;
 use glam::{DMat4, DVec2, DVec3};
 use std::{
@@ -68,7 +68,7 @@ impl Mesh {
 /// The authored mesh behind an object, for what evaluation does not carry:
 /// named UV maps, polygon sizes, vertex groups and shape keys.
 pub(super) struct Authored {
-    pub mesh: ba_blend::mesh::Mesh,
+    pub mesh: ba_data_abi::blend::mesh::Mesh,
     pub shape_keys: bool,
     active: String,
     render: String,

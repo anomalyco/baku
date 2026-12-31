@@ -7,7 +7,7 @@ mod oracle;
 mod studio;
 use anyhow::{Result, bail, ensure};
 use ba_edit::{Build, Op, Project, Timeline, codec};
-use ba_frames::{Frozen, Store};
+use ba_data_abi::frames::{Frozen, Store};
 use image::{Rgb, RgbImage};
 use serde_json::{Value, json};
 use std::{
@@ -31,7 +31,7 @@ fn render(run: &[i32], dir: &Path) -> Result<()> {
             }
         });
         let bytes = ba_imaging::encode_png_rgb8(&image).map_err(anyhow::Error::msg)?;
-        fs::write(ba_frames::path(dir, f), bytes)?;
+        fs::write(ba_data_abi::frames::path(dir, f), bytes)?;
     }
     Ok(())
 }

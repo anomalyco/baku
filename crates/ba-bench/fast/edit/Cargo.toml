@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 ba-edit = { path = "../../../ba-edit" }
-ba-frames = { path = "../../../ba-frames" }
+ba-data-abi = { path = "../../../ba-data-abi", features = ["frames"] }
 ba-imaging = { path = "../../../ba-imaging" }
 anyhow.workspace = true
 image.workspace = true

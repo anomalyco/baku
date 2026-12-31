@@ -1,6 +1,6 @@
 //! Which UV maps a material reads, and whether its image lookups can be
 //! sampled as an atlas. Follows links through reroutes and node groups.
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     material::{Material, Node, NodeTree},
 };
@@ -182,7 +182,7 @@ impl<'a> Graph<'a> {
             .collect()
     }
 
-    fn storage(&self, node: &Node) -> Option<ba_blend::Value<'a>> {
+    fn storage(&self, node: &Node) -> Option<ba_data_abi::blend::Value<'a>> {
         self.file.get(node.old)?.follow("storage")
     }
 

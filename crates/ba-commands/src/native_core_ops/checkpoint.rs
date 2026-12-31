@@ -639,7 +639,7 @@ fn verify_identity(expected: &Identity, got: &Identity) -> Result<(), String> {
 
 /// The checkpoint's content digest: the scene hash `session.info digest=true` reports for the
 /// same camera list, and the number of hashed datablocks.
-fn digest_of(doc: &ba_blend::Blend<'_>, cameras: &[String]) -> Result<Value, String> {
+fn digest_of(doc: &ba_data_abi::blend::Blend<'_>, cameras: &[String]) -> Result<Value, String> {
     let digest = crate::blend_digest::digest_blend_doc(doc, cameras)?;
     let cameras: Map<String, Value> = digest
         .cameras
@@ -658,7 +658,7 @@ fn digest_of(doc: &ba_blend::Blend<'_>, cameras: &[String]) -> Result<Value, Str
 /// back with it: a mismatch means the metadata and the scene are not the same parked state.
 fn verify_digest(
     fields: &Map<String, Value>,
-    raw: &ba_blend::Blend<'_>,
+    raw: &ba_data_abi::blend::Blend<'_>,
     got: &Identity,
 ) -> Result<(), String> {
     let recorded = fields.get("digest").ok_or_else(|| {
@@ -1159,7 +1159,7 @@ mod tests {
     /// again gives their datablocks new addresses, and edits made since the park.
     #[test]
     fn a_parked_scene_with_linked_libraries_wakes_as_it_was() {
-        use ba_blend::{Blend, Compression, linker::Mode, writer};
+        use ba_data_abi::blend::{Blend, Compression, linker::Mode, writer};
         let master = |width: f32| {
             let mut scene = writer::Scene::default();
             for i in 0..12 {
@@ -1229,7 +1229,7 @@ mod tests {
     /// A library edited while its session is parked must not become the verified one.
     #[test]
     fn a_woken_session_refuses_a_library_edited_while_it_was_parked() {
-        use ba_blend::{Blend, Compression, linker::Mode, writer};
+        use ba_data_abi::blend::{Blend, Compression, linker::Mode, writer};
         let mut h = Harness::factory();
         let library = h.path("master.blend");
         let bytes = writer::Scene {

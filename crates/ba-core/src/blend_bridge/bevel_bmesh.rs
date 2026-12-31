@@ -1,7 +1,7 @@
 //! BMesh element pools and adjacency cycles with Blender's allocation,
 //! iteration and Mesh conversion order. Freed slots are reused last-in
 //! first-out, as in BLI_mempool, and iteration walks slots in address order.
-use ba_blend::mesh::{Float2Attribute, Mesh};
+use ba_data_abi::blend::mesh::{Float2Attribute, Mesh};
 
 pub(super) type V3 = [f32; 3];
 pub(super) const NIL: u32 = u32::MAX;
@@ -301,8 +301,8 @@ impl BMesh {
             out.sharp_face.push(!f.smooth);
         }
         if any_custom_no {
-            out.custom_normals = Some(ba_blend::mesh::CustomNormals::Float(
-                ba_blend::mesh::MeshDomain::Corner,
+            out.custom_normals = Some(ba_data_abi::blend::mesh::CustomNormals::Float(
+                ba_data_abi::blend::mesh::MeshDomain::Corner,
                 corner_normals,
             ));
         }

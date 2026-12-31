@@ -1,8 +1,8 @@
 //! Blender applies view curves to scene-linear pixels *before* OCIO.
 //! Bake the RGB channels followed by the combined curve, as in
 //! BKE_curvemapping_premultiply (the opposite order to a shader RGB curve).
-use ba_blend::{Blend, Value};
-use ba_scene_graph::{Scene, wire};
+use ba_data_abi::blend::{Blend, Value};
+use ba_data_abi::scene_graph::{Scene, wire};
 use glam::Vec2;
 
 pub(super) struct Channel {

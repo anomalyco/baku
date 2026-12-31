@@ -7,9 +7,9 @@
 //! without requiring a Blender runtime or exposing test-only hooks in production crates.
 #![allow(dead_code)]
 
-use ba_blend::{Blend, Block, Dna, Header};
+use ba_data_abi::blend::{Blend, Block, Dna, Header};
 use ba_core::dom::mesh::MeshGeometry;
-use ba_scene_graph::Snapshot;
+use ba_data_abi::scene_graph::Snapshot;
 
 #[derive(Clone)]
 pub struct RawBlock {

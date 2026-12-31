@@ -12,12 +12,12 @@ use super::math::{
     normalize, normalized_axes, scale, sub, transform_dir, transform_point, translation, v3,
     with_translation,
 };
-use ba_blend::strands::{PointAttrValues, read_pointcloud_data};
-use ba_blend::{Blend, Value};
+use ba_data_abi::blend::strands::{PointAttrValues, read_pointcloud_data};
+use ba_data_abi::blend::{Blend, Value};
 use ba_core::dom::eval::{EvaluatedMesh, evaluated_mesh_named, evaluated_meshes};
 use ba_core::dom::{NativeEngine, ShimError};
 use ba_core::engine_abi::{CommandError, ErrorCode};
-use ba_scene_graph::{Affine, Entity, Snapshot};
+use ba_data_abi::scene_graph::{Affine, Entity, Snapshot};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -460,7 +460,7 @@ fn collections_by_object(file: &Blend<'_>, scene: Option<Value<'_>>) -> HashMap<
     out
 }
 
-fn mat4_of(m: &ba_blend::scene::Mat4) -> M4 {
+fn mat4_of(m: &ba_data_abi::blend::scene::Mat4) -> M4 {
     let mut out = identity();
     for (r, row) in out.iter_mut().enumerate() {
         for (c, cell) in row.iter_mut().enumerate() {
@@ -648,7 +648,7 @@ fn instance_cloud_bounds(
 fn object_info(
     file: &Blend<'_>,
     index: &SceneIndex,
-    object: &ba_blend::scene::Object,
+    object: &ba_data_abi::blend::scene::Object,
 ) -> ObjectInfo {
     let in_scene = index
         .members

@@ -4,7 +4,7 @@ use crate::{
     constraints, ik,
 };
 use anyhow::{Context, Result, bail, ensure};
-use ba_blend::{
+use ba_data_abi::blend::{
     pose::{Constraint, Pose},
     rig::Armature,
 };
@@ -68,7 +68,7 @@ struct Chain {
 /// aligned with the pose channels, and the actions it refers to.
 pub type Extras = (
     Vec<Vec<Option<constraints::rig_constraints::Data>>>,
-    Vec<ba_blend::rig::Action>,
+    Vec<ba_data_abi::blend::rig::Action>,
 );
 
 /// Input object transforms. Local is relative to the parent, without parent inverse.
@@ -98,7 +98,7 @@ pub struct PosePlan {
     /// not modelled; empty where the previous evaluator's order stands.
     settled: Option<Vec<bool>>,
     /// Actions of the Action constraints.
-    actions: Vec<ba_blend::rig::Action>,
+    actions: Vec<ba_data_abi::blend::rig::Action>,
     /// The file carries a saved pose matrix for every channel.
     has_saved: bool,
     /// Evaluate by returning the saved pose matrices directly.
@@ -686,7 +686,7 @@ impl PosePlan {
                     } else {
                         self.basis(i, c.owner_space, world_inv)? * solved
                     }
-                } else if c.kind == ba_blend::pose::CHILD_OF && target.is_some() {
+                } else if c.kind == ba_data_abi::blend::pose::CHILD_OF && target.is_some() {
                     // Child Of returns world space directly (SPACEONCE).
                     world_inv * constraints::child_of(c, owner, target, world)?
                 } else {

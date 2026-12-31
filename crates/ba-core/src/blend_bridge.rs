@@ -34,12 +34,12 @@ mod topology;
 
 use crate::{SceneStore, scene};
 use anyhow::{Context, Result, ensure};
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend, Compression,
     scene::{Camera, Light, LightType, Object, ObjectType, SensorFit},
     writer,
 };
-use ba_scene_graph::{self as graph, Entity, Id, MaterialGraph, NULL, Scene, Snapshot};
+use ba_data_abi::scene_graph::{self as graph, Entity, Id, MaterialGraph, NULL, Scene, Snapshot};
 use glam::{EulerRot, Mat4, Vec3};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -150,9 +150,9 @@ impl BlendSidecar {
     /// copy-on-write cloning of overlay metadata across consecutive edits.
     pub(crate) fn apply_delta_unlowered(
         &mut self,
-        delta: ba_blend::BlockDelta,
+        delta: ba_data_abi::blend::BlockDelta,
         empty_graph: Arc<Snapshot>,
-    ) -> ba_blend::Result<()> {
+    ) -> ba_data_abi::blend::Result<()> {
         if let Some(blend) = Arc::get_mut(&mut self.blend) {
             blend.apply_delta_in_place(delta)?;
         } else {
@@ -572,7 +572,7 @@ fn lower_light_with_context(
         .and_then(|v| v.follow("nodetree"))
         .filter(|v| v.ty() == "bNodeTree")
     {
-        let mut tree = ba_blend::material::NodeTree::from_value(tree_val);
+        let mut tree = ba_data_abi::blend::material::NodeTree::from_value(tree_val);
         animation::sample_node_tree(blend, tree_val, frame, &mut tree);
         if let Some(graph) = surface::light_graph_with_warnings(blend, &tree, scene, dir, warnings)?
         {
@@ -606,7 +606,7 @@ fn visibility(o: &Object) -> u32 {
 
 fn background(
     blend: &Blend<'_>,
-    world: &ba_blend::scene::World,
+    world: &ba_data_abi::blend::scene::World,
     _frame: f32,
     scene: &mut Scene,
     dir: &Path,
@@ -618,7 +618,7 @@ fn background(
 // File-level OB blocks include other scenes, library helpers, and unlinked
 // datablocks. Traverse membership, not view-layer visibility: a hidden
 // Boolean operand still belongs to the scene. Older files use Scene.base.
-fn members(scene: ba_blend::Value<'_>) -> Option<HashSet<u64>> {
+fn members(scene: ba_data_abi::blend::Value<'_>) -> Option<HashSet<u64>> {
     let mut out = HashSet::new();
     if scene.field("master_collection").is_none() {
         scene.field("base")?;
@@ -791,7 +791,7 @@ impl EvalCache {
         &self,
         authored_rev: u64,
     ) -> Option<(
-        Arc<Vec<ba_blend::rig::Action>>,
+        Arc<Vec<ba_data_abi::blend::rig::Action>>,
         Arc<ba_anim::fmodifier::Stacks>,
     )> {
         let guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
@@ -899,7 +899,7 @@ struct CachedLower {
     document_id: Id,
     frame_bits: u32,
     subframe_bits: u32,
-    evaluation: ba_blend::scene::InstanceMode,
+    evaluation: ba_data_abi::blend::scene::InstanceMode,
     /// Scene metadata with `meshes` always empty; `snapshot` is the sole copy
     /// of evaluated mesh geometry slabs.
     base_scene: Scene,
@@ -933,7 +933,7 @@ impl CachedLower {
         document_id: Id,
         frame_bits: u32,
         subframe_bits: u32,
-        evaluation: ba_blend::scene::InstanceMode,
+        evaluation: ba_data_abi::blend::scene::InstanceMode,
     ) -> (Self, BTreeMap<Id, graph::Mesh>) {
         let LoweredScene {
             mut scene,
@@ -1066,7 +1066,7 @@ fn is_rebuilt_asset(data: &[u8]) -> bool {
         || data.starts_with(b"BAORD001")
 }
 
-fn source_scene<'a>(blend: &'a Blend<'_>) -> Option<ba_blend::Value<'a>> {
+fn source_scene<'a>(blend: &'a Blend<'_>) -> Option<ba_data_abi::blend::Value<'a>> {
     blend
         .ids("GLOB")
         .next()
@@ -1075,7 +1075,7 @@ fn source_scene<'a>(blend: &'a Blend<'_>) -> Option<ba_blend::Value<'a>> {
         .or_else(|| blend.ids("SC").next())
 }
 
-fn hash_block(hasher: &mut blake3::Hasher, block: &ba_blend::Block, payload: &[u8]) {
+fn hash_block(hasher: &mut blake3::Hasher, block: &ba_data_abi::blend::Block, payload: &[u8]) {
     hasher.update(&block.code);
     hasher.update(&block.old.to_le_bytes());
     hasher.update(&(block.sdna as u64).to_le_bytes());
@@ -1101,7 +1101,7 @@ fn apply_light_settings(blend: &Blend<'_>, scene: &mut Scene, object_id: &impl F
     surface::light_settings::sync_with_ids(blend, scene, object_id);
 }
 
-fn collect_idprop(value: ba_blend::Value<'_>, out: &mut HashSet<u64>) {
+fn collect_idprop(value: ba_data_abi::blend::Value<'_>, out: &mut HashSet<u64>) {
     if !out.insert(value.old()) {
         return;
     }
@@ -1116,7 +1116,7 @@ fn collect_idprop(value: ba_blend::Value<'_>, out: &mut HashSet<u64>) {
     }
 }
 
-fn excluded_scene_data(scene: ba_blend::Value<'_>) -> HashSet<u64> {
+fn excluded_scene_data(scene: ba_data_abi::blend::Value<'_>) -> HashSet<u64> {
     let mut out = HashSet::new();
     for field in ["id.system_properties", "id.properties"] {
         let Some(root) = scene.follow(field) else {
@@ -1181,7 +1181,7 @@ fn time_modifier(kind: &str) -> bool {
 
 fn scene_has_time_mods(
     blend: &Blend<'_>,
-    objects: &[ba_blend::scene::Object],
+    objects: &[ba_data_abi::blend::scene::Object],
     linked_nonempty: bool,
 ) -> bool {
     if linked_nonempty {
@@ -1214,7 +1214,7 @@ fn scene_has_time_mods(
     })
 }
 
-fn id_or_tree_has_adt(id: ba_blend::Value<'_>) -> bool {
+fn id_or_tree_has_adt(id: ba_data_abi::blend::Value<'_>) -> bool {
     if id.field("adt").is_some() && id.ptr("adt") != 0 {
         return true;
     }
@@ -1258,7 +1258,7 @@ fn hash_pose(hasher: &mut blake3::Hasher, pose: &rigs::Pose) {
 fn hash_worlds(
     worlds: &HashMap<u64, Mat4>,
     entities: &BTreeMap<Id, Entity>,
-    objects: &[ba_blend::scene::Object],
+    objects: &[ba_data_abi::blend::scene::Object],
     namespace: Id,
 ) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
@@ -1318,14 +1318,14 @@ fn mesh_key_animated(blend: &Blend<'_>, mesh_old: u64) -> bool {
         .is_some_and(|keys| keys.ptr("adt") != 0)
 }
 
-fn object_mesh_data_old(blend: &Blend<'_>, object: &ba_blend::scene::Object) -> u64 {
+fn object_mesh_data_old(blend: &Blend<'_>, object: &ba_data_abi::blend::scene::Object) -> u64 {
     blend
         .get(object.old)
         .map(|value| value.ptr("data"))
         .unwrap_or(object.data)
 }
 
-fn modifier_targets(blend: &Blend<'_>, object: &ba_blend::scene::Object) -> Vec<u64> {
+fn modifier_targets(blend: &Blend<'_>, object: &ba_data_abi::blend::scene::Object) -> Vec<u64> {
     const FIELDS: [&str; 12] = [
         "object",
         "target",
@@ -1363,7 +1363,7 @@ fn modifier_targets(blend: &Blend<'_>, object: &ba_blend::scene::Object) -> Vec<
 fn dep_time_dep(
     blend: &Blend<'_>,
     old: u64,
-    objects: &HashMap<u64, &ba_blend::scene::Object>,
+    objects: &HashMap<u64, &ba_data_abi::blend::scene::Object>,
     visited: &mut HashSet<u64>,
 ) -> bool {
     if !visited.insert(old) {
@@ -1387,7 +1387,7 @@ fn dep_time_dep(
 fn dep_state_hash(
     blend: &Blend<'_>,
     old: u64,
-    objects: &HashMap<u64, &ba_blend::scene::Object>,
+    objects: &HashMap<u64, &ba_data_abi::blend::scene::Object>,
     worlds: &HashMap<u64, Mat4>,
     skins: &HashMap<u64, Vec<[f32; 3]>>,
     poses: &HashMap<u64, rigs::Pose>,
@@ -1520,7 +1520,7 @@ pub(super) fn simplify_subdiv_cap(blend: &Blend<'_>) -> Option<u32> {
     if scene.int("r.mode") & (1 << 24) == 0 {
         return None;
     }
-    let field = if blend.evaluation() == ba_blend::scene::InstanceMode::Render {
+    let field = if blend.evaluation() == ba_data_abi::blend::scene::InstanceMode::Render {
         "r.simplify_subsurf_render"
     } else {
         "r.simplify_subsurf"
@@ -1535,8 +1535,8 @@ fn mesh_input_hash(
     mesh_old: u64,
     id: Id,
     slots: &[Id],
-    owner: Option<&ba_blend::scene::Object>,
-    objects: &HashMap<u64, &ba_blend::scene::Object>,
+    owner: Option<&ba_data_abi::blend::scene::Object>,
+    objects: &HashMap<u64, &ba_data_abi::blend::scene::Object>,
     worlds: &HashMap<u64, Mat4>,
     skins: &HashMap<u64, Vec<[f32; 3]>>,
     poses: &HashMap<u64, rigs::Pose>,
@@ -1599,7 +1599,7 @@ fn mesh_input_hash(
     (hash, frame_sensitive)
 }
 
-fn tree_has_object_tex_coord(tree: &ba_blend::material::NodeTree) -> bool {
+fn tree_has_object_tex_coord(tree: &ba_data_abi::blend::material::NodeTree) -> bool {
     tree.nodes_of("ShaderNodeTexCoord").any(|coord| {
         coord.custom1 == 0
             && (coord.id != 0
@@ -1628,7 +1628,7 @@ fn materials_frame_stable(blend: &Blend<'_>) -> bool {
         }
     }
     for group_val in blend.ids("NT").filter(|v| v.ty() == "bNodeTree") {
-        let group_tree = ba_blend::material::NodeTree::from_value(group_val);
+        let group_tree = ba_data_abi::blend::material::NodeTree::from_value(group_val);
         if tree_has_object_tex_coord(&group_tree) {
             return false;
         }
@@ -1768,7 +1768,7 @@ fn refresh_scene(
     Ok(scene)
 }
 
-fn object_color_property(value: Option<ba_blend::Value<'_>>) -> Option<[f32; 4]> {
+fn object_color_property(value: Option<ba_data_abi::blend::Value<'_>>) -> Option<[f32; 4]> {
     let value = value?;
     let field = value.field("color").or_else(|| value.field("col"))?;
     if field.bytes().len() != 16 {
@@ -1782,7 +1782,7 @@ fn scalar_rgba(value: f32) -> Option<[f32; 4]> {
     value.is_finite().then_some([value, value, value, 1.0])
 }
 
-fn idprop_rgba(prop: ba_blend::Value<'_>, endian: ba_blend::Endian) -> Option<[f32; 4]> {
+fn idprop_rgba(prop: ba_data_abi::blend::Value<'_>, endian: ba_data_abi::blend::Endian) -> Option<[f32; 4]> {
     let kind = prop.int("type");
     let scalar = |value: f32| scalar_rgba(value);
     match kind {
@@ -1845,7 +1845,7 @@ fn idprop_rgba(prop: ba_blend::Value<'_>, endian: ba_blend::Endian) -> Option<[f
     }
 }
 
-fn idprop_lookup(id: ba_blend::Value<'_>, name: &str) -> Option<[f32; 4]> {
+fn idprop_lookup(id: ba_data_abi::blend::Value<'_>, name: &str) -> Option<[f32; 4]> {
     let endian = id.header().endian;
     for field in ["id.system_properties", "id.properties"] {
         let Some(root) = id.follow(field) else {
@@ -1866,7 +1866,7 @@ fn idprop_lookup(id: ba_blend::Value<'_>, name: &str) -> Option<[f32; 4]> {
     None
 }
 
-fn object_property_rgba(id: ba_blend::Value<'_>, name: &str) -> Option<[f32; 4]> {
+fn object_property_rgba(id: ba_data_abi::blend::Value<'_>, name: &str) -> Option<[f32; 4]> {
     if id.ty() == "Object" {
         match name {
             "color" => {
@@ -1945,7 +1945,7 @@ fn decode_entity_attributes(scene: &Scene, hash: graph::H) -> Result<Vec<graph::
 fn attach_object_attributes(
     blend: &Blend<'_>,
     scene: &mut Scene,
-    objects: &[ba_blend::scene::Object],
+    objects: &[ba_data_abi::blend::scene::Object],
     namespace: Id,
     dupli_order: &HashMap<u64, Vec<Id>>,
 ) -> Result<()> {
@@ -1956,7 +1956,7 @@ fn attach_object_attributes(
             if node.ty != "attribute" {
                 continue;
             }
-            let Some(ba_scene_graph::shader::Value::Str(name)) = node.params.get("attribute")
+            let Some(ba_data_abi::scene_graph::shader::Value::Str(name)) = node.params.get("attribute")
             else {
                 continue;
             };
@@ -2274,7 +2274,7 @@ fn lower_impl(
         }
         // BKE_object_visibility: Show Instancer off hides the emitter self,
         // not the evaluated mesh it contributes to object queries.
-        let instancer_flag = if blend.evaluation() == ba_blend::scene::InstanceMode::Render {
+        let instancer_flag = if blend.evaluation() == ba_data_abi::blend::scene::InstanceMode::Render {
             1 << 1
         } else {
             1
@@ -2329,7 +2329,7 @@ fn lower_impl(
                 // `nonmesh::collect` omits empty or zero-radius Curves; surface
                 // malformed or overflowing Curves data-blocks loudly instead of
                 // dropping the object silently.
-                ba_blend::strands::try_render_proxy(blend, o.data)
+                ba_data_abi::blend::strands::try_render_proxy(blend, o.data)
                     .with_context(|| format!("Object '{}': invalid Curves data", o.name))?;
             }
             ObjectType::Light if entity.visibility != 0 && lights.contains_key(&o.data) => {
@@ -2482,7 +2482,7 @@ fn lower_impl(
     } else {
         ([0; 32], [0; 32], false)
     };
-    let object_index: HashMap<u64, &ba_blend::scene::Object> =
+    let object_index: HashMap<u64, &ba_data_abi::blend::scene::Object> =
         objects.iter().map(|o| (o.old, o)).collect();
     let mut eval_cages: HashMap<u64, Vec<[f32; 3]>> = HashMap::new();
     let mut remaining = usize::MAX;
@@ -2616,7 +2616,7 @@ fn lower_impl(
                             eval_cages.insert(owner_object.old, cage.positions.clone());
                         }
                         if result.indices.is_empty()
-                            && blend.evaluation() == ba_blend::scene::InstanceMode::Render
+                            && blend.evaluation() == ba_data_abi::blend::scene::InstanceMode::Render
                         {
                             let particles = owner_object
                                 .modifiers
@@ -2839,7 +2839,7 @@ fn lower_impl(
         &|old| key(b"OB", old),
         &reused_slots,
     )?;
-    if blend.evaluation() == ba_blend::scene::InstanceMode::Render {
+    if blend.evaluation() == ba_data_abi::blend::scene::InstanceMode::Render {
         let mut base_order = Vec::new();
         if let Some(sc) = source {
             let vl = sc
@@ -3452,7 +3452,7 @@ fn decompose(m: Mat4) -> Result<writer::Transform> {
         rotation: [x, y, z],
         scale: scale.to_array(),
     };
-    let actual = ba_blend::scene::mat4_from_trs(t.location, t.rotation, t.scale);
+    let actual = ba_data_abi::blend::scene::mat4_from_trs(t.location, t.rotation, t.scale);
     ensure!(
         m.to_cols_array()
             .into_iter()
@@ -4133,7 +4133,7 @@ pub fn evaluate_polygon_mesh(
     blend: &Blend<'_>,
     dir: &Path,
     object_old: u64,
-) -> Result<ba_blend::mesh::Mesh> {
+) -> Result<ba_data_abi::blend::mesh::Mesh> {
     evaluate_polygon_mesh_at(blend, dir, object_old, None)
 }
 
@@ -4163,7 +4163,7 @@ pub fn evaluate_polygon_mesh_at(
     dir: &Path,
     object_old: u64,
     frame_override: Option<f32>,
-) -> Result<ba_blend::mesh::Mesh> {
+) -> Result<ba_data_abi::blend::mesh::Mesh> {
     let source = source_scene(blend);
     let frame = frame_override.unwrap_or_else(|| {
         source

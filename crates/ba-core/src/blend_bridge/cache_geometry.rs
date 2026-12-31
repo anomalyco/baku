@@ -6,7 +6,7 @@
 //! memory-mapped and cached across frame evaluations, invalidated automatically
 //! when a file's metadata changes.
 
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend, Value,
     mesh::{
         GenericAttribute, Mesh,
@@ -1054,7 +1054,7 @@ mod tests {
 
     #[test]
     fn embedded_cloth_uses_owner_space_and_saved_frame() {
-        let file = Blend::parse(include_bytes!("../../../ba-blend/tests/cloth.blend")).unwrap();
+        let file = Blend::parse(include_bytes!("../../../../blood/ba-blend/testdata/cloth.blend")).unwrap();
         let objects: Vec<_> = file.objects().collect();
         let owner = objects.iter().find(|o| o.name == "Falling cloth").unwrap();
         let mut samples = HashMap::new();

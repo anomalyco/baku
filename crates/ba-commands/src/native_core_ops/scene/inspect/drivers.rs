@@ -7,7 +7,7 @@
 //! a path nothing here can judge.
 
 use super::props;
-use ba_blend::{Blend, Value as Record};
+use ba_data_abi::blend::{Blend, Value as Record};
 use ba_core::dom::NativeEngine;
 use ba_core::dom::drivers::driver_expression_is_simple_with_self;
 use serde_json::{Map, Value, json};
@@ -992,13 +992,13 @@ pub(in crate::native_core_ops::scene) fn fcurves(
     file: &Blend<'_>,
     object: Record<'_>,
 ) -> Vec<Value> {
-    let Some(data) = ba_blend::rig::anim_data(object).filter(|data| data.action != 0) else {
+    let Some(data) = ba_data_abi::blend::rig::anim_data(object).filter(|data| data.action != 0) else {
         return Vec::new();
     };
     let Some(record) = file.get(data.action) else {
         return Vec::new();
     };
-    let Some(action) = ba_blend::rig::action(record) else {
+    let Some(action) = ba_data_abi::blend::rig::action(record) else {
         return Vec::new();
     };
     action

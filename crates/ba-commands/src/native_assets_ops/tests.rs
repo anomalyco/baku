@@ -720,7 +720,7 @@ fn library_lists_loads_and_tags_catalogs() {
     assert!(run(&mut engine, "asset.catalog", bad).is_err());
 
     // Tagging marks the data-block as an asset of that catalog.
-    let catalogs = ba_blend::linker::catalogs(&library).unwrap();
+    let catalogs = ba_data_abi::blend::linker::catalogs(&library).unwrap();
     let crates = catalogs.iter().find(|c| c.path == "props/crates").unwrap();
     let bytes = std::fs::read(&library).unwrap();
     let tagged = library::tag_asset(&bytes, "objects", "Cube", crates).unwrap();
@@ -732,9 +732,9 @@ fn library_lists_loads_and_tags_catalogs() {
     let mut wide = crates.clone();
     wide.simple_name = "角".repeat(30);
     let named = library::tag_asset(&bytes, "objects", "Cube", &wide).unwrap();
-    let parsed = ba_blend::Blend::parse(&named).unwrap();
+    let parsed = ba_data_abi::blend::Blend::parse(&named).unwrap();
     assert_eq!(
-        ba_blend::linker::inspect(&parsed, true)[0].catalog,
+        ba_data_abi::blend::linker::inspect(&parsed, true)[0].catalog,
         "角".repeat(21)
     );
     std::fs::write(&library, &tagged).unwrap();
@@ -754,8 +754,8 @@ fn library_lists_loads_and_tags_catalogs() {
         json!({"path": text(&library), "datablocks": {"objects": ["Cube"]}, "assets_only": true});
     let loaded = run(&mut fresh, "asset.load", only).unwrap();
     assert_eq!(loaded["datablocks"]["objects"], json!(["Cube"]));
-    let listing = ba_blend::Blend::parse(fresh.exact_save()).unwrap();
-    let entry = ba_blend::linker::inspect(&listing, true);
+    let listing = ba_data_abi::blend::Blend::parse(fresh.exact_save()).unwrap();
+    let entry = ba_data_abi::blend::linker::inspect(&listing, true);
     assert_eq!(entry.len(), 1);
     assert_eq!(
         (entry[0].catalog_id.as_str(), entry[0].catalog.as_str()),

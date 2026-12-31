@@ -46,6 +46,7 @@ fn still_path_has_no_sequence_work() {
         .0;
     for forbidden in [
         "ba_frames",
+        "ba_data_abi::frames",
         "sequence_digest",
         "freeze_sequence",
         "file_save_exact",
@@ -182,7 +183,7 @@ fn sequence_child() {
             times.push(now.elapsed().as_micros());
         }
         times.sort_unstable();
-        let hashes = ba_frames::HASH_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let hashes = ba_data_abi::frames::HASH_CALLS.load(std::sync::atomic::Ordering::Relaxed);
         let freezes = render::SEQUENCE_FREEZES.load(std::sync::atomic::Ordering::Relaxed);
         assert_eq!((hashes, freezes), (0, 0));
         assert!(!root.join("store").exists());
@@ -200,7 +201,7 @@ fn sequence_child() {
         json!({"device":device,"width":64,"height":40,"samples":1,"path":root.join("one.png")});
     call("render.frame", &still).unwrap();
     assert_eq!(
-        ba_frames::HASH_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+        ba_data_abi::frames::HASH_CALLS.load(std::sync::atomic::Ordering::Relaxed),
         0
     );
     assert!(
@@ -249,18 +250,18 @@ fn sequence_child() {
     };
     assert_eq!(sequence(&req)["frames_rendered"], 7);
     assert_srgb(&root.join("one.png"));
-    assert_srgb(&ba_frames::path(&out, 1));
+    assert_srgb(&ba_data_abi::frames::path(&out, 1));
     let frozen = || {
-        serde_json::from_slice::<ba_frames::Manifest>(&fs::read(out.join("frames.json")).unwrap())
+        serde_json::from_slice::<ba_data_abi::frames::Manifest>(&fs::read(out.join("frames.json")).unwrap())
             .unwrap()
     };
     let first = frozen();
-    fs::write(ba_frames::path(&out, 3), []).unwrap();
+    fs::write(ba_data_abi::frames::path(&out, 3), []).unwrap();
     assert_eq!(sequence(&req)["frames_rendered"], 0);
-    assert!(ba_frames::path(&out, 3).metadata().unwrap().len() > 0);
+    assert!(ba_data_abi::frames::path(&out, 3).metadata().unwrap().len() > 0);
     assert_eq!(first.frames, frozen().frames);
 
-    let store = ba_frames::Store::new(&cache);
+    let store = ba_data_abi::frames::Store::new(&cache);
     for i in [0, 1, 4] {
         fs::write(
             store.blob(&first.frames[i]).unwrap(),

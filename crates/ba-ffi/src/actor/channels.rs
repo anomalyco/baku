@@ -1,7 +1,7 @@
 //! Keyable channels, stored as custom properties with ordinary F-curves.
 
 use super::*;
-use ba_blend::rig::{Action, FCurve};
+use ba_data_abi::blend::rig::{Action, FCurve};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Integers above this are not exact in an F-curve.
@@ -30,12 +30,12 @@ fn unit(q: [f32; 4]) -> Option<[f32; 4]> {
 }
 
 /// The object's own action, parsed once per sample.
-fn own_action(blend: &ba_blend::Blend<'_>, object: ba_blend::Value<'_>) -> Option<(Action, i32)> {
-    let data = ba_blend::rig::anim_data(object)?;
+fn own_action(blend: &ba_data_abi::blend::Blend<'_>, object: ba_data_abi::blend::Value<'_>) -> Option<(Action, i32)> {
+    let data = ba_data_abi::blend::rig::anim_data(object)?;
     if data.action == 0 {
         return None;
     }
-    let action = ba_blend::rig::action(blend.get(data.action)?)?;
+    let action = ba_data_abi::blend::rig::action(blend.get(data.action)?)?;
     Some((action, data.slot_handle))
 }
 
@@ -83,7 +83,7 @@ fn keys(action: Option<&(Action, i32)>, path: &str, width: usize) -> Vec<(f32, [
         .collect()
 }
 
-fn stored(object: ba_blend::Value<'_>, name: &str, width: usize) -> Option<[f32; 4]> {
+fn stored(object: ba_data_abi::blend::Value<'_>, name: &str, width: usize) -> Option<[f32; 4]> {
     let item = ["id.system_properties", "id.properties"]
         .into_iter()
         .filter_map(|field| object.follow(field))
@@ -166,8 +166,8 @@ fn sample_clip(
 }
 
 pub(super) fn sample(
-    blend: &ba_blend::Blend<'_>,
-    object: ba_blend::Value<'_>,
+    blend: &ba_data_abi::blend::Blend<'_>,
+    object: ba_data_abi::blend::Value<'_>,
     binding: &Binding,
     actor: &NativeActorInfo,
     frame: f32,
@@ -208,7 +208,7 @@ pub(super) fn sample(
             continue;
         }
         if let Some((action, _)) = &action
-            && let Some(data) = ba_blend::rig::anim_data(object)
+            && let Some(data) = ba_data_abi::blend::rig::anim_data(object)
         {
             if values.is_none() {
                 let actions = std::slice::from_ref(action);
@@ -249,14 +249,14 @@ pub(super) fn sample(
         }
         out.push(value);
     }
-    if actor.flags & ba_ext::eval_v3::BA_EXT_ACTOR_RIG != 0
+    if actor.flags & ba_data_abi::ext::eval_v3::BA_EXT_ACTOR_RIG != 0
         && object
             .follow("data")
             .is_some_and(|data| data.ty() == "bArmature")
     {
         bone_channels(blend, object, &mut out, frame)?;
     }
-    if actor.flags & ba_ext::eval_v3::BA_EXT_ACTOR_HEARS_HIDDEN != 0 {
+    if actor.flags & ba_data_abi::ext::eval_v3::BA_EXT_ACTOR_HEARS_HIDDEN != 0 {
         hidden_channels(blend, object, binding, &mut out);
     }
     Ok(out)
@@ -265,8 +265,8 @@ pub(super) fn sample(
 /// Extra `hidden:PART` float channels for parts hidden by the scene (not the
 /// actor itself) or deleted, in part order then deletion order.
 fn hidden_channels(
-    blend: &ba_blend::Blend<'_>,
-    object: ba_blend::Value<'_>,
+    blend: &ba_data_abi::blend::Blend<'_>,
+    object: ba_data_abi::blend::Value<'_>,
     binding: &Binding,
     out: &mut Vec<ChannelValue>,
 ) {
@@ -362,13 +362,13 @@ fn bone_property(path: &str) -> Option<(String, &str)> {
 }
 
 fn raw_nla_strip_names(
-    blend: &ba_blend::Blend<'_>,
-    object: ba_blend::Value<'_>,
+    blend: &ba_data_abi::blend::Blend<'_>,
+    object: ba_data_abi::blend::Value<'_>,
 ) -> Vec<Vec<String>> {
     let Some(adt) = object.follow("adt").filter(|a| a.ty() == "AnimData") else {
         return Vec::new();
     };
-    let tracks: Vec<ba_blend::Value<'_>> = if adt.field("track_array").is_some() {
+    let tracks: Vec<ba_data_abi::blend::Value<'_>> = if adt.field("track_array").is_some() {
         let count = adt.int("track_array_num").max(0) as usize;
         adt.pointers("track_array")
             .take(count)
@@ -380,7 +380,7 @@ fn raw_nla_strip_names(
     tracks
         .into_iter()
         .map(|track| {
-            let strips: Vec<ba_blend::Value<'_>> = if track.field("strip_array").is_some() {
+            let strips: Vec<ba_data_abi::blend::Value<'_>> = if track.field("strip_array").is_some() {
                 let count = track.int("strip_array_num").max(0) as usize;
                 track
                     .pointers("strip_array")
@@ -404,7 +404,7 @@ fn raw_nla_strip_names(
         .collect()
 }
 
-fn nla_strip_influence(strip: &ba_blend::rig::NlaStrip, cframe: f32) -> f32 {
+fn nla_strip_influence(strip: &ba_data_abi::blend::rig::NlaStrip, cframe: f32) -> f32 {
     let blend_in = strip.blend_in.abs();
     let blend_out = strip.blend_out.abs();
     if blend_in != 0.0 && cframe <= strip.start + blend_in {
@@ -416,7 +416,7 @@ fn nla_strip_influence(strip: &ba_blend::rig::NlaStrip, cframe: f32) -> f32 {
     1.0
 }
 
-fn nla_strip_time(strip: &ba_blend::rig::NlaStrip, frame: f32) -> f32 {
+fn nla_strip_time(strip: &ba_data_abi::blend::rig::NlaStrip, frame: f32) -> f32 {
     let repeat = if strip.repeat == 0.0 { 1.0 } else { strip.repeat };
     let scale = if strip.scale == 0.0 {
         1.0
@@ -451,7 +451,7 @@ struct SelectedStrip {
 
 /// Blender's NLA strip selection for one track, after dropping `baku.made`.
 fn select_strip(
-    strips: &[ba_blend::rig::NlaStrip],
+    strips: &[ba_data_abi::blend::rig::NlaStrip],
     names: &[String],
     frame: f32,
 ) -> Option<SelectedStrip> {
@@ -538,7 +538,7 @@ fn layer_bones(
     actions: &[Action],
     stacks: &ba_anim::fmodifier::Stacks,
 ) -> DomResult<HashMap<String, LayerBone>> {
-    let data = ba_blend::rig::AnimData {
+    let data = ba_data_abi::blend::rig::AnimData {
         action: action.old,
         slot_handle: slot,
         influence: 1.0,
@@ -646,7 +646,7 @@ fn rotation_of(m: glam::Mat4) -> glam::Mat3 {
 }
 
 fn ik_local_quat(
-    armature: &ba_blend::rig::Armature,
+    armature: &ba_data_abi::blend::rig::Armature,
     matrices: &[glam::Mat4],
     index: usize,
 ) -> Option<glam::Quat> {
@@ -668,15 +668,15 @@ fn ik_local_quat(
 /// declared ones. Blender stores quaternions `[w, x, y, z]`; `BCI1`
 /// `ChannelKind::Quat` is `[x, y, z, w]`.
 fn bone_channels(
-    blend: &ba_blend::Blend<'_>,
-    object: ba_blend::Value<'_>,
+    blend: &ba_data_abi::blend::Blend<'_>,
+    object: ba_data_abi::blend::Value<'_>,
     out: &mut Vec<ChannelValue>,
     frame: f32,
 ) -> DomResult<()> {
-    let pose = ba_blend::pose::pose(object)
+    let pose = ba_data_abi::blend::pose::pose(object)
         .map_err(|e| fail(format!("bind pose: {e}")))?
         .unwrap_or_default();
-    let data = ba_blend::rig::anim_data(object);
+    let data = ba_data_abi::blend::rig::anim_data(object);
     let actions: Vec<Action> = blend.actions().collect();
     let stacks = ba_anim::fmodifier::stacks(blend, &actions);
     let mut layers: Vec<BoneLayer> = Vec::new();
@@ -814,7 +814,7 @@ fn bone_channels(
     let mut chain_specs: Vec<(String, usize, i32)> = Vec::new();
     for channel in &pose.channels {
         for c in &channel.constraints {
-            if c.kind != ba_blend::pose::IK
+            if c.kind != ba_data_abi::blend::pose::IK
                 || c.flags & ((1 << 2) | (1 << 9)) != 0
                 || c.influence <= 0.0
                 || c.target == 0
@@ -1205,7 +1205,7 @@ fn interpolate(
     let mut edits = engine.field_edits();
     let value = engine.value(object)?;
     let data =
-        ba_blend::rig::anim_data(value).ok_or_else(|| fail("keyed object lost its action"))?;
+        ba_data_abi::blend::rig::anim_data(value).ok_or_else(|| fail("keyed object lost its action"))?;
     let action = engine
         .document()
         .get(data.action)

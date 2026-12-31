@@ -301,9 +301,9 @@ pub fn dispatch_direct_cycles(
         Err(err) => {
             if matches!(op, Operation::Sequence) {
                 if let Some(dir) = params["out_dir"].as_str().filter(|s| !s.is_empty()) {
-                    ba_frames::sweep(std::path::Path::new(dir));
+                    ba_data_abi::frames::sweep(std::path::Path::new(dir));
                 }
-                if let Some(store) = ba_frames::Store::from_env() {
+                if let Some(store) = ba_data_abi::frames::Store::from_env() {
                     store.sweep();
                 }
             }
@@ -625,9 +625,9 @@ fn dispatch_timed(
         Err(err) => {
             if matches!(op, Operation::Sequence) {
                 if let Some(dir) = params["out_dir"].as_str().filter(|s| !s.is_empty()) {
-                    ba_frames::sweep(std::path::Path::new(dir));
+                    ba_data_abi::frames::sweep(std::path::Path::new(dir));
                 }
-                if let Some(store) = ba_frames::Store::from_env() {
+                if let Some(store) = ba_data_abi::frames::Store::from_env() {
                     store.sweep();
                 }
             }

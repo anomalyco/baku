@@ -1376,7 +1376,7 @@ fn linked_masters_continuity_oracle_is_strict() {
     }
 
     let master_bytes = fs::read(&master_path).unwrap();
-    let master_blend = ba_blend::Blend::parse(&master_bytes).unwrap();
+    let master_blend = ba_data_abi::blend::Blend::parse(&master_bytes).unwrap();
     let hero_old = master_blend
         .ids("OB")
         .find(|v| v.id_name() == "Hero")
@@ -1398,7 +1398,7 @@ fn linked_masters_continuity_oracle_is_strict() {
                 master_path.to_str().unwrap(),
                 "//assets/hero.blend",
                 &[hero_old, head_old],
-                ba_blend::linker::Mode::Override,
+                ba_data_abi::blend::linker::Mode::Override,
             )
             .unwrap();
         let hero = handles[0];
@@ -1446,7 +1446,7 @@ fn linked_masters_continuity_oracle_is_strict() {
                 master_path.to_str().unwrap(),
                 "//assets/hero.blend",
                 &[hero_old, head_old],
-                ba_blend::linker::Mode::Append,
+                ba_data_abi::blend::linker::Mode::Append,
             )
             .unwrap();
         eng.file_save_exact(&shot_copied).unwrap();

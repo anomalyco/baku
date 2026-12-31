@@ -19,7 +19,7 @@ use super::super::{
     scene, state,
 };
 use super::sim::{self, Family, Result, Subject, failed};
-use ba_blend::{Value, mesh::cache::PointCacheKind};
+use ba_data_abi::blend::{Value, mesh::cache::PointCacheKind};
 use ba_cloth_gpu::Point;
 use ba_core::dom::{FieldEdits, Handle, NativeEngine};
 use std::path::{Component, Path, PathBuf};
@@ -623,7 +623,7 @@ fn mark(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_blend::mesh::cache::parse_bphys;
+    use ba_data_abi::blend::mesh::cache::parse_bphys;
 
     #[test]
     fn frames_decode_to_the_positions_they_were_written_from() {

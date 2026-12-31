@@ -1,0 +1,2011 @@
+namespace ba_blend
+
+// Byte-preserving block index, copy-on-write overlay and streaming writer.
+// Payloads stay in file order; SDNA is consulted only for typed validation
+// and narrow lookups, never to reserialize unknown data.
+
+pub const OVERLAY_START_BIT: u64 = 0x8000_0000_0000_0000u64
+
+@derive(Copy, Eq, Show)
+pub struct BlockMeta {
+    pub code: [u8; 4]
+    pub old: u64
+    pub sdna: u64
+    pub count: u64
+    pub len: u64
+}
+
+pub fn BlockMeta.from_block(b: Block) -> BlockMeta {
+    BlockMeta {
+        code: b.code
+        old: b.old
+        sdna: b.sdna
+        count: b.count
+        len: b.len
+    }
+}
+
+pub struct AddedBlockSpec {
+    pub owner: Option<u64>
+    pub code: [u8; 4]
+    pub old: u64
+    pub sdna: u64
+    pub count: u64
+    pub payload: Vec<u8>
+}
+
+pub struct BlockDelta {
+    pub added: Vec<AddedBlockSpec>
+    pub deleted_ids: Vec<u64>
+    pub deleted_data: Vec<(u64, u64)>
+    pub changed_ids: Vec<(u64, Vec<u8>)>
+    pub changed_data: Vec<(u64, u64, Vec<u8>)>
+}
+
+pub fn BlockDelta.empty() -> BlockDelta {
+    BlockDelta {
+        added: []
+        deleted_ids: []
+        deleted_data: []
+        changed_ids: []
+        changed_data: []
+    }
+}
+
+pub fn BlockDelta.is_empty(d: BlockDelta) -> bool {
+    d.added.is_empty() && d.deleted_ids.is_empty() && d.deleted_data.is_empty() && d.changed_ids.is_empty() && d.changed_data.is_empty()
+}
+
+pub struct BlockLayout {
+    pub blocks: Vec<Block>
+    pub index: Map<u64, u64>
+    pub unique_data: Map<u64, u64>
+    pub scoped: Map<U64Pair, u64>
+    pub owners: Vec<u64>
+    pub owner_olds: Vec<u64>
+    pub dna_block_idx: u64
+}
+
+pub struct AddedBlock {
+    pub block: Block
+    pub owner_old: u64
+    pub payload: Vec<u8>
+}
+
+pub struct BlockOverlay {
+    pub base_overrides: Map<u64, Vec<u8>>
+    pub deleted_ids: Set<u64>
+    pub deleted_data: Set<U64Pair>
+    pub added: Vec<Option<AddedBlock>>
+    pub added_id_order: Vec<u64>
+    pub added_ids: Map<u64, u64>
+    pub added_data_order: Map<u64, Vec<u64>>
+    pub added_data_by_owner: Map<U64Pair, u64>
+    pub added_data_unique: Map<u64, u64>
+    pub live_added_count: u64
+    pub structural: bool
+    pub has_any: bool
+}
+
+pub fn BlockOverlay.empty() -> BlockOverlay {
+    BlockOverlay {
+        base_overrides: Map.new<u64, Vec<u8>>()
+        deleted_ids: Set.new<u64>()
+        deleted_data: Set.new<U64Pair>()
+        added: Vec.new<Option<AddedBlock>>()
+        added_id_order: Vec.new<u64>()
+        added_ids: Map.new<u64, u64>()
+        added_data_order: Map.new<u64, Vec<u64>>()
+        added_data_by_owner: Map.new<U64Pair, u64>()
+        added_data_unique: Map.new<u64, u64>()
+        live_added_count: 0u64
+        structural: false
+        has_any: false
+    }
+}
+
+pub struct MaterializedLayout {
+    pub layout: BlockLayout
+    pub raw_starts: Vec<u64>
+    pub raw_to_real: Map<u64, u64>
+}
+
+@derive(Copy)
+pub struct Blend {
+    pub header: Header
+    pub bytes: [u8]
+    pub layout: view BlockLayout
+    pub dna: view Dna
+    pub overlay: view BlockOverlay
+    pub evaluation: InstanceMode
+    pub has_root_bound: bool
+    pub root_bound: view str
+}
+
+pub struct BlendOwned {
+    pub header: Header
+    pub bytes: Vec<u8>
+    pub layout: BlockLayout
+    pub dna: Dna
+    pub overlay: BlockOverlay
+    pub evaluation: InstanceMode
+    pub root_bound: Option<str>
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CdcIdKey {
+    pub c0: u8
+    pub c1: u8
+    pub c2: u8
+    pub c3: u8
+}
+
+pub struct NameIndex {
+    pub built: Set<u32>
+    pub names: Map<u32, Set<str>>
+    pub hints: Map<str, u64>
+}
+
+pub struct IdIndex {
+    pub order: Map<Code4, Vec<u64>>
+    pub seen: Map<Code4, Set<u64>>
+}
+
+pub struct BlendIndexes {
+    pub names: NameIndex
+    pub ids: IdIndex
+}
+
+priv fn cdc_code_eq4(a: [u8; 4], b: [u8; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+priv fn cdc_code_key4(c: [u8; 4]) -> Code4 {
+    Code4 { b0: c[0], b1: c[1], b2: c[2], b3: c[3] }
+}
+
+priv fn cdc_is_tracked_id(code: [u8; 4], old: u64) -> bool {
+    old != 0u64 && !bl_code_eq(code, 'R', 'E', 'N', 'D') && !bl_code_eq(code, 'T', 'E', 'S', 'T') && !bl_code_eq(code, 'D', 'N', 'A', '1') && !bl_code_eq(code, 'E', 'N', 'D', 'B')
+}
+
+priv fn cdc_slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cdc_map_has_u64_value(m: Map<u64, u64>, value: u64) -> bool {
+    let vs = m.values_view()
+    let i: u64 = 0u64
+    while i < vs.len() {
+        if vs[i] == value {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cdc_find_block_start(blocks: [Block], start: u64) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = blocks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if blocks[mid].start < start {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < blocks.len() && blocks[lo].start == start {
+        return .Some(lo)
+    }
+    .None
+}
+
+pub fn BlockLayout.owner_pos(layout: BlockLayout, from: u64) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = layout.owners.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if layout.owners[mid] <= from {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 {
+        return .None
+    }
+    .Some(lo - 1u64)
+}
+
+pub fn BlockLayout.owner_start(layout: BlockLayout, from: u64) -> Option<u64> {
+    let .Some(pos) = BlockLayout.owner_pos(layout, from) else {
+        return .None
+    }
+    .Some(layout.owners[pos])
+}
+
+pub fn BlockLayout.owner_old(layout: BlockLayout, from: u64) -> Option<u64> {
+    let .Some(pos) = BlockLayout.owner_pos(layout, from) else {
+        return .None
+    }
+    .Some(layout.owner_olds[pos])
+}
+
+pub fn BlockLayout.local_data(layout: BlockLayout, from: u64, old: u64) -> Option<Block> {
+    let .Some(i) = layout.unique_data.lookup(old) else {
+        return .None
+    }
+    let .Some(owner) = BlockLayout.owner_start(layout, from) else {
+        return .None
+    }
+    if i == std.u64.MAX {
+        let key = U64Pair { a: owner, b: old }
+        let .Some(idx) = layout.scoped.lookup(key) else {
+            return .None
+        }
+        if idx >= layout.blocks.len() {
+            return .None
+        }
+        return .Some(layout.blocks[idx])
+    }
+    if i >= layout.blocks.len() {
+        return .None
+    }
+    let b = layout.blocks[i]
+    if BlockLayout.owner_start(layout, b.start) == .Some(owner) {
+        return .Some(b)
+    }
+    .None
+}
+
+priv fn cdc_global_raw_parts(layout: BlockLayout, ov: BlockOverlay, old: u64) -> Option<Block> {
+    if ov.added_ids.lookup(old) is .Some(slot) {
+        if slot < ov.added.len() {
+            if ov.added[slot] is .Some(entry) {
+                return .Some(entry.block)
+            }
+        }
+        return .None
+    }
+    if ov.deleted_ids.contains(old) {
+        return .None
+    }
+    if layout.index.lookup(old) is .Some(i) {
+        if i < layout.blocks.len() {
+            return .Some(layout.blocks[i])
+        }
+    }
+    .None
+}
+
+priv fn cdc_base_unique_data_live(layout: BlockLayout, ov: BlockOverlay, old: u64) -> Option<Block> {
+    let .Some(i) = layout.unique_data.lookup(old) else {
+        return .None
+    }
+    if i >= layout.blocks.len() {
+        return .None
+    }
+    let b = layout.blocks[i]
+    if ov.structural {
+        if BlockLayout.owner_old(layout, b.start) is .Some(owner_old) {
+            let key = U64Pair { a: owner_old, b: old }
+            if ov.deleted_ids.contains(owner_old) || ov.deleted_data.contains(key) {
+                return .None
+            }
+        }
+    }
+    .Some(b)
+}
+
+priv fn cdc_unique_data_raw_parts(layout: BlockLayout, ov: BlockOverlay, old: u64) -> Option<Block> {
+    if ov.structural {
+        if ov.added_data_unique.lookup(old) is .Some(slot) {
+            if slot == std.u64.MAX || cdc_base_unique_data_live(layout, ov, old) is .Some(_) {
+                return .None
+            }
+            if slot < ov.added.len() {
+                if ov.added[slot] is .Some(entry) {
+                    return .Some(entry.block)
+                }
+            }
+            return .None
+        }
+    }
+    cdc_base_unique_data_live(layout, ov, old)
+}
+
+priv fn cdc_block_raw_parts(layout: BlockLayout, ov: BlockOverlay, old: u64) -> Option<Block> {
+    if cdc_global_raw_parts(layout, ov, old) is .Some(b) {
+        return .Some(b)
+    }
+    cdc_unique_data_raw_parts(layout, ov, old)
+}
+
+priv fn cdc_local_data_raw_parts(layout: BlockLayout, ov: BlockOverlay, from_raw: u64, old: u64) -> Option<Block> {
+    if !ov.structural {
+        return BlockLayout.local_data(layout, from_raw, old)
+    }
+    let owner_old: u64 = 0u64
+    let base_owner_start: Option<u64> = .None
+    if from_raw & OVERLAY_START_BIT != 0u64 {
+        let slot = from_raw & 0x7fff_ffff_ffff_ffffu64
+        if slot >= ov.added.len() {
+            return .None
+        }
+        if !(ov.added[slot] is .Some(_)) {
+            return .None
+        }
+        if ov.added[slot] is .Some(entry) {
+            owner_old = entry.owner_old
+            if ov.added_ids.contains(entry.owner_old) {
+                let key = U64Pair { a: owner_old, b: old }
+                let .Some(dslot) = ov.added_data_by_owner.lookup(key) else {
+                    return .None
+                }
+                if dslot < ov.added.len() {
+                    if ov.added[dslot] is .Some(d) {
+                        return .Some(d.block)
+                    }
+                }
+                return .None
+            }
+            if layout.index.lookup(owner_old) is .Some(idx) {
+                if idx < layout.blocks.len() {
+                    base_owner_start = .Some(layout.blocks[idx].start)
+                }
+            }
+        }
+    } else {
+        let .Some(pos) = BlockLayout.owner_pos(layout, from_raw) else {
+            return .None
+        }
+        owner_old = layout.owner_olds[pos]
+        base_owner_start = .Some(layout.owners[pos])
+    }
+    if ov.deleted_ids.contains(owner_old) {
+        return .None
+    }
+    let key = U64Pair { a: owner_old, b: old }
+    if ov.added_data_by_owner.lookup(key) is .Some(dslot) {
+        if dslot < ov.added.len() {
+            if ov.added[dslot] is .Some(d) {
+                return .Some(d.block)
+            }
+        }
+        return .None
+    }
+    if ov.deleted_data.contains(key) {
+        return .None
+    }
+    let .Some(base_start) = base_owner_start else {
+        return .None
+    }
+    BlockLayout.local_data(layout, base_start, old)
+}
+
+priv fn cdc_local_data_by_owner_raw_parts(layout: BlockLayout, ov: BlockOverlay, owner_old: u64, old: u64) -> Option<Block> {
+    let .Some(owner_block) = cdc_global_raw_parts(layout, ov, owner_old) else {
+        return .None
+    }
+    cdc_local_data_raw_parts(layout, ov, owner_block.start, old)
+}
+
+priv fn cdc_resolve_raw_parts(layout: BlockLayout, dna: Dna, ov: BlockOverlay, from_raw: u64, old: u64) -> Option<Block> {
+    if cdc_local_data_raw_parts(layout, ov, from_raw, old) is .Some(b) {
+        return .Some(b)
+    }
+    if cdc_global_raw_parts(layout, ov, old) is .Some(b) {
+        return .Some(b)
+    }
+    if cdc_unique_data_raw_parts(layout, ov, old) is .Some(b) {
+        if dna.structure(b.sdna) is .Some(st) {
+            if st.name == "ViewLayer" || st.name == "WorkSpaceInstanceHook" || st.name == "WorkSpaceLayout" {
+                return .Some(b)
+            }
+        }
+    }
+    .None
+}
+
+priv fn cdc_validate_blocks(blocks: [Block], dna: Dna) -> Result<(), BlendError> {
+    let i: u64 = 0u64
+    while i < blocks.len() {
+        let b = blocks[i]
+        if b.sdna != 0u64 {
+            let st = match dna.structure(b.sdna) {
+                .Some(s) => s
+                .None => return .Err(err_invalid("bad SDNA index"))
+            }
+            if st.size == 0u64 || b.count == 0u64 {
+                return .Err(err_invalid("inconsistent typed block size"))
+            }
+            match bl_checked_mul(st.size, b.count) {
+                .Some(total) => {
+                    if total != b.len {
+                        return .Err(err_invalid("inconsistent typed block size"))
+                    }
+                }
+                .None => return .Err(err_invalid("inconsistent typed block size"))
+            }
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn cdc_build_scoped(blocks: [Block], unique_data: Map<u64, u64>, mut scoped: Map<U64Pair, u64>) -> Result<(), BlendError> {
+    let owner: u64 = 0u64
+    let i: u64 = 0u64
+    while i < blocks.len() {
+        let b = blocks[i]
+        if !bl_code_eq(b.code, 'D', 'A', 'T', 'A') {
+            owner = b.start
+        }
+        if bl_code_eq(b.code, 'D', 'A', 'T', 'A') {
+            if unique_data.lookup(b.old) is .Some(v) {
+                if v == std.u64.MAX {
+                    let key = U64Pair { a: owner, b: b.old }
+                    if scoped.contains(key) {
+                        return .Err(err_invalid("duplicate DATA address within ID"))
+                    }
+                    scoped.insert(key, i)
+                }
+            }
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+pub fn blend_parse_layout(raw: [u8], prev_dna: Option<view Dna>) -> Result<(Header, BlockLayout, Option<Dna>), BlendError> {
+    let header = Header.parse(raw)?
+    let offset: u64 = header.len_bytes()
+    let blocks: Vec<Block> = Vec.with_capacity<Block>(16u64)
+    let index: Map<u64, u64> = Map.new<u64, u64>()
+    let unique_data: Map<u64, u64> = Map.new<u64, u64>()
+    let owners: Vec<u64> = Vec.with_capacity<u64>(16u64)
+    let owner_olds: Vec<u64> = Vec.with_capacity<u64>(16u64)
+    let dna_opt: Option<Dna> = .None
+    let reused_prev: bool = false
+    let seen_dna: bool = false
+    let dna_block_idx: u64 = 0u64
+    let done: bool = false
+    let cur_offset: u64 = offset
+    while !done {
+        let block = Block.parse(raw, cur_offset, header)?
+        cur_offset = block.start + block.len
+        let last = bl_code_eq(block.code, 'E', 'N', 'D', 'B')
+        if last && (block.len != 0u64 || cur_offset != raw.len()) {
+            return .Err(err_invalid("bad end block"))
+        }
+        if bl_code_eq(block.code, 'D', 'N', 'A', '1') {
+            if seen_dna {
+                return .Err(err_invalid("duplicate DNA1"))
+            }
+            seen_dna = true
+            dna_block_idx = blocks.len()
+            let payload: [u8] = raw[block.start..cur_offset]
+            let matched: bool = false
+            if prev_dna is .Some(pd) {
+                match Dna.encode(pd) {
+                    .Ok(enc) => {
+                        if cdc_slice_eq(enc, payload) {
+                            matched = true
+                        }
+                    }
+                    .Err(_) => ()
+                }
+            }
+            if matched {
+                reused_prev = true
+            } else {
+                let parsed = Dna.parse(payload, header)?
+                dna_opt = .Some(parsed)
+            }
+        }
+        if bl_code_eq(block.code, 'D', 'A', 'T', 'A') {
+            if owners.is_empty() {
+                return .Err(err_invalid("orphan DATA block"))
+            }
+            if block.old != 0u64 {
+                if unique_data.contains(block.old) {
+                    unique_data.insert(block.old, std.u64.MAX)
+                } else {
+                    unique_data.insert(block.old, blocks.len())
+                }
+            }
+        } else {
+            owners.push(block.start)
+            owner_olds.push(block.old)
+            if cdc_is_tracked_id(block.code, block.old) {
+                if index.contains(block.old) {
+                    return .Err(err_invalid("duplicate ID address"))
+                }
+                index.insert(block.old, blocks.len())
+            }
+        }
+        blocks.push(block)
+        if last {
+            done = true
+        }
+    }
+    if !seen_dna {
+        return .Err(err_invalid("missing DNA1"))
+    }
+    let has_dup = cdc_map_has_u64_value(unique_data, std.u64.MAX)
+    let scoped: Map<U64Pair, u64> = Map.new<U64Pair, u64>()
+    if reused_prev {
+        if prev_dna is .Some(pd) {
+            cdc_validate_blocks(blocks, pd)?
+            if has_dup {
+                cdc_build_scoped(blocks, unique_data, mut scoped)?
+            }
+        } else {
+            return .Err(err_invalid("missing DNA1"))
+        }
+        let layout = BlockLayout {
+            blocks
+            index
+            unique_data
+            scoped
+            owners
+            owner_olds
+            dna_block_idx
+        }
+        return .Ok((header, layout, .None))
+    }
+    let dna = match dna_opt {
+        .Some(d) => d
+        .None => return .Err(err_invalid("missing DNA1"))
+    }
+    cdc_validate_blocks(blocks, dna)?
+    if has_dup {
+        cdc_build_scoped(blocks, unique_data, mut scoped)?
+    }
+    let layout = BlockLayout {
+        blocks
+        index
+        unique_data
+        scoped
+        owners
+        owner_olds
+        dna_block_idx
+    }
+    .Ok((header, layout, .Some(dna)))
+}
+
+pub fn BlendOwned.parse(input: [u8]) -> Result<BlendOwned, BlendError> {
+    BlendOwned.parse_with_limit(input, std.u64.MAX)
+}
+
+pub fn BlendOwned.parse_with_limit(input: [u8], max_inflated: u64) -> Result<BlendOwned, BlendError> {
+    let raw = comp_decode_owned(input, max_inflated)?
+    let (header, layout, dna_opt) = blend_parse_layout(raw, .None)?
+    let dna = match dna_opt {
+        .Some(d) => d
+        .None => return .Err(err_invalid("missing DNA1"))
+    }
+    .Ok(BlendOwned {
+        header
+        bytes: raw
+        layout
+        dna
+        overlay: BlockOverlay.empty()
+        evaluation: InstanceMode.Render
+        root_bound: .None
+    })
+}
+
+pub fn BlendOwned.as_view(b: BlendOwned) -> Blend from { b } {
+    let has_rb = b.root_bound.is_some()
+    let rb: view str = match b.root_bound {
+        .Some(s) => s
+        .None => ""
+    }
+    Blend {
+        header: b.header
+        bytes: b.bytes.view_of()
+        layout: b.layout
+        dna: b.dna
+        overlay: b.overlay
+        evaluation: b.evaluation
+        has_root_bound: has_rb
+        root_bound: rb
+    }
+}
+
+priv fn cdc_data_target(layout: BlockLayout, ov: BlockOverlay, owner: u64, old: u64) -> Result<Block, BlendError> {
+    if owner == 0u64 {
+        if cdc_block_raw_parts(layout, ov, old) is .Some(b) {
+            return .Ok(b)
+        }
+        return .Err(err_invalid("missing block"))
+    }
+    if cdc_global_raw_parts(layout, ov, owner) is .Some(id) {
+        if cdc_local_data_raw_parts(layout, ov, id.start, old) is .Some(b) {
+            return .Ok(b)
+        }
+        return .Err(err_invalid("missing block"))
+    }
+    .Err(err_invalid("unknown DATA owner"))
+}
+
+pub fn overlay_ensure_block_mut(header: Header, bytes: [u8], layout: BlockLayout, mut ov: BlockOverlay, owner: u64, old: u64) -> Result<u64, BlendError> {
+    let block = cdc_data_target(layout, ov, owner, old)?
+    let raw_start = block.start
+    if raw_start & OVERLAY_START_BIT != 0u64 {
+        let slot = raw_start & 0x7fff_ffff_ffff_ffffu64
+        if slot < ov.added.len() {
+            if ov.added[slot] is .Some(_) {
+                return .Ok(raw_start)
+            }
+        }
+        return .Err(err_invalid("missing block"))
+    }
+    if ov.base_overrides.contains(raw_start) {
+        return .Ok(raw_start)
+    }
+    let .Some(end) = bl_checked_add(raw_start, block.len) else {
+        return .Err(err_invalid("missing block"))
+    }
+    if end > bytes.len() {
+        return .Err(err_invalid("missing block"))
+    }
+    let copied: Vec<u8> = Vec.with_capacity<u8>(block.len)
+    copied.push_bytes(bytes[raw_start..end])
+    ov.base_overrides.insert(raw_start, move copied)
+    ov.has_any = true
+    .Ok(raw_start)
+}
+
+pub fn BlendOwned.patch_bytes_in(mut b: BlendOwned, owner: u64, old: u64, offset: u64, data: [u8]) -> Result<(), BlendError> {
+    let block = cdc_data_target(b.layout, b.overlay, owner, old)?
+    let .Some(end) = bl_checked_add(offset, data.len()) else {
+        return .Err(err_invalid("edit outside block"))
+    }
+    if end > block.len {
+        return .Err(err_invalid("edit outside block"))
+    }
+    let raw_start = overlay_ensure_block_mut(b.header, b.bytes.view_of(), b.layout, mut b.overlay, owner, old)?
+    if raw_start & OVERLAY_START_BIT != 0u64 {
+        let slot = raw_start & 0x7fff_ffff_ffff_ffffu64
+        if slot < b.overlay.added.len() {
+            if b.overlay.added[slot] is .Some(entry) {
+                let blk = entry.block
+                let owner_old = entry.owner_old
+                let new_payload: Vec<u8> = Vec.with_capacity<u8>(blk.len)
+                new_payload.push_bytes(entry.payload.view_of())
+                new_payload.copy_from_slice(offset, data, 0u64, data.len())
+                b.overlay.added[slot] = .Some(AddedBlock { block: blk, owner_old, payload: new_payload })
+                return .Ok(())
+            }
+        }
+        return .Err(err_invalid("missing block"))
+    }
+    let found = b.overlay.base_overrides.modify(raw_start, { mut buf =>
+        buf.copy_from_slice(offset, data, 0u64, data.len())
+    })
+    if found {
+        return .Ok(())
+    }
+    .Err(err_invalid("missing block"))
+}
+
+pub fn BlendOwned.patch_in(mut b: BlendOwned, owner: u64, old: u64, offset: u64, values: [f32]) -> Result<(), BlendError> {
+    let .Some(byte_len) = bl_checked_mul(values.len(), 4u64) else {
+        return .Err(err_invalid("edit outside block"))
+    }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(byte_len)
+    let i: u64 = 0u64
+    while i < values.len() {
+        bl_push_f32_le(mut bytes, values[i])
+        i += 1u64
+    }
+    BlendOwned.patch_bytes_in(mut b, owner, old, offset, bytes)
+}
+
+pub fn BlendOwned.patch_f32(mut b: BlendOwned, old: u64, offset: u64, values: [f32]) -> Result<(), BlendError> {
+    BlendOwned.patch_in(mut b, 0u64, old, offset, values)
+}
+
+pub fn overlay_apply_delta(header: Header, layout: BlockLayout, dna: Dna, mut ov: BlockOverlay, move delta: BlockDelta) -> Result<(), BlendError> {
+    if BlockDelta.is_empty(delta) {
+        return .Ok(())
+    }
+    let existing_slots = ov.added.len()
+    match bl_checked_add(existing_slots, delta.added.len()) {
+        .Some(total) => {
+            if total >= OVERLAY_START_BIT {
+                return .Err(err_invalid("overlay block index overflow"))
+            }
+        }
+        .None => return .Err(err_invalid("overlay block index overflow"))
+    }
+    let new_ids: Set<u64> = Set.new<u64>()
+    let ai: u64 = 0u64
+    while ai < delta.added.len() {
+        let spec = delta.added[ai]
+        let probe = Block {
+            code: spec.code
+            old: spec.old
+            sdna: spec.sdna
+            count: spec.count
+            len: spec.payload.len()
+            start: 0u64
+        }
+        Block.validate_header(probe, header)?
+        if spec.owner is .None {
+            new_ids.insert(spec.old)
+        }
+        ai += 1u64
+    }
+    let ai2: u64 = 0u64
+    while ai2 < delta.added.len() {
+        let spec = delta.added[ai2]
+        if spec.owner is .Some(owner_old) {
+            if !bl_code_eq(spec.code, 'D', 'A', 'T', 'A') {
+                return .Err(err_invalid("owned block must have DATA code"))
+            }
+            let deleted = false
+            let di: u64 = 0u64
+            while di < delta.deleted_ids.len() {
+                if delta.deleted_ids[di] == owner_old {
+                    deleted = true
+                }
+                di += 1u64
+            }
+            let owner_known = new_ids.contains(owner_old) || cdc_global_raw_parts(layout, ov, owner_old) is .Some(_)
+            if deleted || !owner_known {
+                return .Err(err_invalid("unknown DATA owner"))
+            }
+        }
+        ai2 += 1u64
+    }
+    let resolved_changed_ids: Vec<u64> = Vec.with_capacity<u64>(delta.changed_ids.len())
+    let ci: u64 = 0u64
+    while ci < delta.changed_ids.len() {
+        let id_old = delta.changed_ids[ci].0
+        let plen = delta.changed_ids[ci].1.len()
+        let .Some(b) = cdc_global_raw_parts(layout, ov, id_old) else {
+            return .Err(err_invalid("missing edited ID block"))
+        }
+        if b.len != plen {
+            return .Err(err_invalid("edited ID block length mismatch"))
+        }
+        resolved_changed_ids.push(b.start)
+        ci += 1u64
+    }
+    let resolved_changed_data: Vec<u64> = Vec.with_capacity<u64>(delta.changed_data.len())
+    let cd: u64 = 0u64
+    while cd < delta.changed_data.len() {
+        let owner_old = delta.changed_data[cd].0
+        let data_old = delta.changed_data[cd].1
+        let plen = delta.changed_data[cd].2.len()
+        let .Some(b) = cdc_local_data_by_owner_raw_parts(layout, ov, owner_old, data_old) else {
+            return .Err(err_invalid("missing edited DATA block"))
+        }
+        if b.len != plen {
+            return .Err(err_invalid("edited DATA block length mismatch"))
+        }
+        resolved_changed_data.push(b.start)
+        cd += 1u64
+    }
+    let has_structural = !delta.added.is_empty() || !delta.deleted_ids.is_empty() || !delta.deleted_data.is_empty()
+    if has_structural {
+        ov.structural = true
+    }
+    ov.has_any = true
+    let di: u64 = 0u64
+    while di < delta.deleted_ids.len() {
+        let id_old = delta.deleted_ids[di]
+        if ov.added_ids.remove(id_old) is .Some(slot) {
+            if slot < ov.added.len() {
+                if ov.added[slot] is .Some(_) {
+                    ov.added[slot] = .None
+                    ov.live_added_count -= 1u64
+                }
+            }
+            if ov.added_id_order.len() > 0u64 {
+                if ov.added_id_order[ov.added_id_order.len() - 1u64] == slot {
+                    ov.added_id_order.truncate(ov.added_id_order.len() - 1u64)
+                }
+            }
+        } else {
+            ov.deleted_ids.insert(id_old)
+            if layout.index.lookup(id_old) is .Some(idx) {
+                if idx < layout.blocks.len() {
+                    ov.base_overrides.remove(layout.blocks[idx].start)
+                }
+            }
+        }
+        if ov.added_data_order.remove(id_old) is .Some(dslots) {
+            let k: u64 = 0u64
+            while k < dslots.len() {
+                let dslot = dslots[k]
+                if dslot < ov.added.len() {
+                    if ov.added[dslot] is .Some(entry) {
+                        let data_old = entry.block.old
+                        let key = U64Pair { a: id_old, b: data_old }
+                        ov.added_data_by_owner.remove(key)
+                        if ov.added_data_unique.lookup(data_old) == .Some(dslot) {
+                            ov.added_data_unique.remove(data_old)
+                        }
+                        ov.added[dslot] = .None
+                        ov.live_added_count -= 1u64
+                    }
+                }
+                k += 1u64
+            }
+        }
+        di += 1u64
+    }
+    let dd: u64 = 0u64
+    while dd < delta.deleted_data.len() {
+        let owner_old = delta.deleted_data[dd].0
+        let data_old = delta.deleted_data[dd].1
+        let key = U64Pair { a: owner_old, b: data_old }
+        if ov.added_data_by_owner.remove(key) is .Some(slot) {
+            if slot < ov.added.len() {
+                if ov.added[slot] is .Some(_) {
+                    ov.added[slot] = .None
+                    ov.live_added_count -= 1u64
+                }
+            }
+            if ov.added_data_unique.lookup(data_old) == .Some(slot) {
+                ov.added_data_unique.remove(data_old)
+            }
+        } else {
+            ov.deleted_data.insert(key)
+            if layout.index.lookup(owner_old) is .Some(id_idx) {
+                if id_idx < layout.blocks.len() {
+                    let owner_start = layout.blocks[id_idx].start
+                    if BlockLayout.local_data(layout, owner_start, data_old) is .Some(b) {
+                        ov.base_overrides.remove(b.start)
+                    }
+                }
+            }
+        }
+        dd += 1u64
+    }
+    let ri: u64 = 0u64
+    for item in move delta.changed_ids {
+        let payload = item.1
+        let raw_start = resolved_changed_ids[ri]
+        ri += 1u64
+        if raw_start & OVERLAY_START_BIT != 0u64 {
+            let slot = raw_start & 0x7fff_ffff_ffff_ffffu64
+            if slot < ov.added.len() {
+                if ov.added[slot] is .Some(entry) {
+                    let blk = entry.block
+                    let owner_old = entry.owner_old
+                    ov.added[slot] = .Some(AddedBlock { block: blk, owner_old, payload })
+                }
+            }
+        } else {
+            ov.base_overrides.insert(raw_start, move payload)
+        }
+    }
+    let rdi: u64 = 0u64
+    for item in move delta.changed_data {
+        let payload = item.2
+        let raw_start = resolved_changed_data[rdi]
+        rdi += 1u64
+        if raw_start & OVERLAY_START_BIT != 0u64 {
+            let slot = raw_start & 0x7fff_ffff_ffff_ffffu64
+            if slot < ov.added.len() {
+                if ov.added[slot] is .Some(entry) {
+                    let blk = entry.block
+                    let owner_old = entry.owner_old
+                    ov.added[slot] = .Some(AddedBlock { block: blk, owner_old, payload })
+                }
+            }
+        } else {
+            ov.base_overrides.insert(raw_start, move payload)
+        }
+    }
+    for spec in move delta.added {
+        let code = spec.code
+        let old = spec.old
+        let spec_sdna = spec.sdna
+        let spec_count = spec.count
+        let owner = spec.owner
+        let payload = spec.payload
+        let slot = ov.added.len()
+        let raw_start = OVERLAY_START_BIT | slot
+        let block_len = payload.len()
+        let block = Block {
+            code
+            old
+            sdna: spec_sdna
+            count: spec_count
+            len: block_len
+            start: raw_start
+        }
+        let owner_old = match owner {
+            .Some(o) => o
+            .None => old
+        }
+        let is_data = match owner {
+            .Some(_) => true
+            .None => false
+        }
+        ov.added.push(.Some(AddedBlock { block, owner_old, payload }))
+        if is_data {
+            std.Map.push_entry(mut ov.added_data_order, owner_old, slot)
+            if old != 0u64 {
+                ov.added_data_by_owner.insert(U64Pair { a: owner_old, b: old }, slot)
+                if ov.added_data_unique.contains(old) {
+                    ov.added_data_unique.insert(old, std.u64.MAX)
+                } else {
+                    ov.added_data_unique.insert(old, slot)
+                }
+            }
+        } else {
+            ov.added_id_order.push(slot)
+            if cdc_is_tracked_id(code, old) {
+                ov.added_ids.insert(old, slot)
+            }
+        }
+        ov.live_added_count += 1u64
+    }
+    .Ok(())
+}
+
+pub fn BlendOwned.apply_delta(mut b: BlendOwned, move delta: BlockDelta) -> Result<(), BlendError> {
+    overlay_apply_delta(b.header, b.layout, b.dna, mut b.overlay, move delta)
+}
+
+pub fn overlay_apply_overrides(header: Header, layout: BlockLayout, mut ov: BlockOverlay, move patches: Vec<(u64, Vec<u8>)>) -> Result<(), BlendError> {
+    let resolved: Vec<(u64, Vec<u8>)> = Vec.with_capacity<(u64, Vec<u8>)>(patches.len())
+    if ov.structural {
+        let ml = cdc_materialize_parts(header, layout, ov)
+        for item in move patches {
+            let start = item.0
+            let data = item.1
+            let .Some(idx) = cdc_find_block_start(ml.layout.blocks, start) else {
+                return .Err(err_invalid("block override offset not found"))
+            }
+            if ml.layout.blocks[idx].len != data.len() {
+                return .Err(err_invalid("block override length mismatch"))
+            }
+            resolved.push((ml.raw_starts[idx], data))
+        }
+    } else {
+        for item in move patches {
+            let start = item.0
+            let data = item.1
+            let .Some(idx) = cdc_find_block_start(layout.blocks, start) else {
+                return .Err(err_invalid("block override offset not found"))
+            }
+            if layout.blocks[idx].len != data.len() {
+                return .Err(err_invalid("block override length mismatch"))
+            }
+            resolved.push((start, data))
+        }
+    }
+    if resolved.is_empty() {
+        return .Ok(())
+    }
+    ov.has_any = true
+    for item in move resolved {
+        let raw_start = item.0
+        let data = item.1
+        if raw_start & OVERLAY_START_BIT != 0u64 {
+            let slot = raw_start & 0x7fff_ffff_ffff_ffffu64
+            if slot < ov.added.len() {
+                if ov.added[slot] is .Some(entry) {
+                    let blk = entry.block
+                    let owner_old = entry.owner_old
+                    ov.added[slot] = .Some(AddedBlock { block: blk, owner_old, payload: data })
+                    continue
+                }
+            }
+            return .Err(err_invalid("block override offset not found"))
+        }
+        ov.base_overrides.insert(raw_start, move data)
+    }
+    .Ok(())
+}
+
+pub fn BlendOwned.apply_block_overrides(mut b: BlendOwned, move patches: Vec<(u64, Vec<u8>)>) -> Result<(), BlendError> {
+    overlay_apply_overrides(b.header, b.layout, mut b.overlay, move patches)
+}
+
+priv struct CdcMlState {
+    blocks: Vec<Block>
+    raw_starts: Vec<u64>
+    raw_to_real: Map<u64, u64>
+    index: Map<u64, u64>
+    unique_data: Map<u64, u64>
+    owners: Vec<u64>
+    owner_olds: Vec<u64>
+    dna_block_idx: u64
+    cursor: u64
+    head_size: u64
+    has_duplicate_data: bool
+}
+
+priv fn cdc_ml_push(mut st: CdcMlState, src: Block, raw_start: u64) {
+    let start = st.cursor + st.head_size
+    st.cursor = start + src.len
+    let idx = st.blocks.len()
+    if bl_code_eq(src.code, 'D', 'A', 'T', 'A') {
+        if src.old != 0u64 {
+            if st.unique_data.contains(src.old) {
+                st.unique_data.insert(src.old, std.u64.MAX)
+                st.has_duplicate_data = true
+            } else {
+                st.unique_data.insert(src.old, idx)
+            }
+        }
+    } else {
+        st.owners.push(start)
+        st.owner_olds.push(src.old)
+        if cdc_is_tracked_id(src.code, src.old) {
+            st.index.insert(src.old, idx)
+        }
+    }
+    if bl_code_eq(src.code, 'D', 'N', 'A', '1') {
+        st.dna_block_idx = idx
+    }
+    let nb = src
+    nb.start = start
+    st.blocks.push(nb)
+    st.raw_starts.push(raw_start)
+    st.raw_to_real.insert(raw_start, start)
+}
+
+priv fn cdc_materialize_parts(header: Header, layout: BlockLayout, ov: BlockOverlay) -> MaterializedLayout {
+    let cap = layout.blocks.len() + ov.live_added_count
+    let st = CdcMlState {
+        blocks: Vec.with_capacity<Block>(cap)
+        raw_starts: Vec.with_capacity<u64>(cap)
+        raw_to_real: Map.with_capacity<u64, u64>(cap)
+        index: Map.with_capacity<u64, u64>(layout.index.len() + ov.added_ids.len())
+        unique_data: Map.with_capacity<u64, u64>(layout.unique_data.len() + ov.added_data_by_owner.len())
+        owners: Vec.with_capacity<u64>(layout.owners.len() + ov.added_ids.len())
+        owner_olds: Vec.with_capacity<u64>(layout.owners.len() + ov.added_ids.len())
+        dna_block_idx: 0u64
+        cursor: header.len_bytes()
+        head_size: header.block_size()
+        has_duplicate_data: false
+    }
+    let owner: u64 = 0u64
+    let owner_tracked: bool = false
+    let ids_emitted: bool = false
+    let bi: u64 = 0u64
+    while bi < layout.blocks.len() {
+        let b = layout.blocks[bi]
+        if !bl_code_eq(b.code, 'D', 'A', 'T', 'A') {
+            if owner_tracked && !ov.deleted_ids.contains(owner) {
+                if ov.added_data_order.get_view(owner) is .Some(dslots) {
+                    let di: u64 = 0u64
+                    while di < dslots.len() {
+                        let dslot = dslots[di]
+                        if dslot < ov.added.len() {
+                            if ov.added[dslot] is .Some(entry) {
+                                cdc_ml_push(mut st, entry.block, entry.block.start)
+                            }
+                        }
+                        di += 1u64
+                    }
+                }
+            }
+            owner = b.old
+            owner_tracked = cdc_is_tracked_id(b.code, b.old)
+            if !ids_emitted && (bl_code_eq(b.code, 'D', 'N', 'A', '1') || bl_code_eq(b.code, 'E', 'N', 'D', 'B')) {
+                ids_emitted = true
+                let si: u64 = 0u64
+                while si < ov.added_id_order.len() {
+                    let slot = ov.added_id_order[si]
+                    if slot < ov.added.len() {
+                        if ov.added[slot] is .Some(id_entry) {
+                            cdc_ml_push(mut st, id_entry.block, id_entry.block.start)
+                            if ov.added_data_order.get_view(id_entry.block.old) is .Some(dslots) {
+                                let di: u64 = 0u64
+                                while di < dslots.len() {
+                                    let dslot = dslots[di]
+                                    if dslot < ov.added.len() {
+                                        if ov.added[dslot] is .Some(d_entry) {
+                                            cdc_ml_push(mut st, d_entry.block, d_entry.block.start)
+                                        }
+                                    }
+                                    di += 1u64
+                                }
+                            }
+                        }
+                    }
+                    si += 1u64
+                }
+            }
+        }
+        if cdc_is_tracked_id(b.code, b.old) {
+            if bl_code_eq(b.code, 'D', 'A', 'T', 'A') {
+                let key = U64Pair { a: owner, b: b.old }
+                if owner_tracked && (ov.deleted_ids.contains(owner) || ov.deleted_data.contains(key)) {
+                    bi += 1u64
+                    continue
+                }
+            } else if ov.deleted_ids.contains(b.old) {
+                bi += 1u64
+                continue
+            }
+        }
+        cdc_ml_push(mut st, b, b.start)
+        bi += 1u64
+    }
+    let scoped: Map<U64Pair, u64> = Map.new<U64Pair, u64>()
+    if st.has_duplicate_data {
+        let cur_owner: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.blocks.len() {
+            let b = st.blocks[i]
+            if !bl_code_eq(b.code, 'D', 'A', 'T', 'A') {
+                cur_owner = b.start
+            } else {
+                if st.unique_data.lookup(b.old) == .Some(std.u64.MAX) {
+                    scoped.insert(U64Pair { a: cur_owner, b: b.old }, i)
+                }
+            }
+            i += 1u64
+        }
+    }
+    MaterializedLayout {
+        layout: BlockLayout {
+            blocks: st.blocks
+            index: st.index
+            unique_data: st.unique_data
+            scoped
+            owners: st.owners
+            owner_olds: st.owner_olds
+            dna_block_idx: st.dna_block_idx
+        }
+        raw_starts: st.raw_starts
+        raw_to_real: st.raw_to_real
+    }
+}
+
+priv fn cdc_flush_run(sink: ([u8]) -> bool, raw: [u8], start: u64, end: u64) -> Result<(), BlendError> {
+    if start < end {
+        if !sink(raw[start..end]) {
+            return .Err(err_io("blend output sink failed"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn cdc_write_parts(header: Header, raw: [u8], layout: BlockLayout, ov: BlockOverlay, sink: ([u8]) -> bool) -> Result<(), BlendError> {
+    if !ov.structural {
+        if ov.base_overrides.len() == 0u64 {
+            if !sink(raw) {
+                return .Err(err_io("blend output sink failed"))
+            }
+            return .Ok(())
+        }
+        let starts: Vec<u64> = Vec.with_capacity<u64>(ov.base_overrides.len())
+        let ks = ov.base_overrides.keys_view()
+        let ki: u64 = 0u64
+        while ki < ks.len() {
+            starts.push(ks[ki])
+            ki += 1u64
+        }
+        starts.sort()
+        let cursor: u64 = 0u64
+        let si: u64 = 0u64
+        while si < starts.len() {
+            let start = starts[si]
+            if ov.base_overrides.get_view(start) is .Some(data_v) {
+                let data = data_v.view_of()
+                let valid = match bl_checked_add(start, data.len()) {
+                    .Some(end) => end <= raw.len()
+                    .None => false
+                }
+                if valid {
+                    if start > cursor {
+                        if !sink(raw[cursor..start]) {
+                            return .Err(err_io("blend output sink failed"))
+                        }
+                        cursor = start
+                    }
+                    let skip = if cursor > start { cursor - start } else { 0u64 }
+                    if skip < data.len() {
+                        if !sink(data[skip..]) {
+                            return .Err(err_io("blend output sink failed"))
+                        }
+                        cursor = start + data.len()
+                    }
+                }
+            }
+            si += 1u64
+        }
+        if cursor < raw.len() {
+            if !sink(raw[cursor..]) {
+                return .Err(err_io("blend output sink failed"))
+            }
+        }
+        return .Ok(())
+    }
+    let head_size = header.block_size()
+    let ml = cdc_materialize_parts(header, layout, ov)
+    let head_buf: Vec<u8> = Vec.with_capacity<u8>(head_size)
+    let run_start: u64 = 0u64
+    let run_end: u64 = header.len_bytes()
+    let bi: u64 = 0u64
+    while bi < ml.layout.blocks.len() {
+        let block = ml.layout.blocks[bi]
+        let raw_start = ml.raw_starts[bi]
+        if raw_start & OVERLAY_START_BIT != 0u64 {
+            cdc_flush_run(sink, raw, run_start, run_end)?
+            run_start = 0u64
+            run_end = 0u64
+            let slot = raw_start & 0x7fff_ffff_ffff_ffffu64
+            if slot >= ov.added.len() {
+                return .Err(err_invalid("materialized overlay slot is missing"))
+            }
+            if ov.added[slot] is .Some(entry) {
+                head_buf.clear()
+                Block.encode_into(block, header, mut head_buf)?
+                if !sink(head_buf.view_of()) {
+                    return .Err(err_io("blend output sink failed"))
+                }
+                if entry.payload.len() > 0u64 {
+                    if !sink(entry.payload.view_of()) {
+                        return .Err(err_io("blend output sink failed"))
+                    }
+                }
+            } else {
+                return .Err(err_invalid("materialized overlay slot is missing"))
+            }
+        } else if ov.base_overrides.get_view(raw_start) is .Some(ov_data) {
+            if raw_start < head_size {
+                return .Err(err_invalid("bad block override offset"))
+            }
+            let old_head = raw_start - head_size
+            if run_start < run_end && run_end == old_head {
+                run_end = raw_start
+                cdc_flush_run(sink, raw, run_start, run_end)?
+                run_start = 0u64
+                run_end = 0u64
+            } else {
+                cdc_flush_run(sink, raw, run_start, run_end)?
+                run_start = 0u64
+                run_end = 0u64
+                if !sink(raw[old_head..raw_start]) {
+                    return .Err(err_io("blend output sink failed"))
+                }
+            }
+            if ov_data.len() > 0u64 {
+                if !sink(ov_data.view_of()) {
+                    return .Err(err_io("blend output sink failed"))
+                }
+            }
+        } else {
+            if raw_start < head_size {
+                return .Err(err_invalid("bad block offset"))
+            }
+            let old_head = raw_start - head_size
+            let old_end = raw_start + block.len
+            if run_start < run_end && run_end == old_head {
+                run_end = old_end
+            } else {
+                cdc_flush_run(sink, raw, run_start, run_end)?
+                run_start = old_head
+                run_end = old_end
+            }
+        }
+        bi += 1u64
+    }
+    cdc_flush_run(sink, raw, run_start, run_end)?
+    .Ok(())
+}
+
+pub fn Blend.is_structural(f: Blend) -> bool {
+    f.overlay.structural
+}
+
+pub fn Blend.has_overlay(f: Blend) -> bool {
+    f.overlay.has_any || f.overlay.structural || f.overlay.base_overrides.len() > 0u64
+}
+
+pub fn Blend.materialize_layout(f: Blend) -> MaterializedLayout {
+    cdc_materialize_parts(f.header, f.layout, f.overlay)
+}
+
+pub fn Blend.blocks_vec(f: Blend) -> Vec<Block> {
+    if Blend.is_structural(f) {
+        let ml = Blend.materialize_layout(f)
+        return ml.layout.blocks
+    }
+    f.layout.blocks.clone()
+}
+
+pub fn Blend.real_start(f: Blend, raw_start: u64) -> u64 {
+    if !Blend.is_structural(f) {
+        return raw_start
+    }
+    let ml = Blend.materialize_layout(f)
+    if ml.raw_to_real.lookup(raw_start) is .Some(v) {
+        return v
+    }
+    raw_start
+}
+
+pub fn Blend.raw_start_of_real(f: Blend, real_start: u64) -> Option<u64> {
+    if !Blend.is_structural(f) {
+        return .Some(real_start)
+    }
+    let ml = Blend.materialize_layout(f)
+    let .Some(idx) = cdc_find_block_start(ml.layout.blocks, real_start) else {
+        return .None
+    }
+    .Some(ml.raw_starts[idx])
+}
+
+pub fn Blend.global_raw(f: Blend, old: u64) -> Option<Block> {
+    cdc_global_raw_parts(f.layout, f.overlay, old)
+}
+
+pub fn Blend.local_data_raw(f: Blend, from_raw: u64, old: u64) -> Option<Block> {
+    cdc_local_data_raw_parts(f.layout, f.overlay, from_raw, old)
+}
+
+pub fn Blend.block_raw(f: Blend, old: u64) -> Option<Block> {
+    cdc_block_raw_parts(f.layout, f.overlay, old)
+}
+
+pub fn Blend.resolve_raw(f: Blend, from_raw: u64, old: u64) -> Option<Block> {
+    cdc_resolve_raw_parts(f.layout, f.dna, f.overlay, from_raw, old)
+}
+
+pub fn Blend.payload_by_raw_start(f: Blend, raw_start: u64, len: u64) -> [u8] from { f } {
+    if raw_start & OVERLAY_START_BIT != 0u64 {
+        let slot = raw_start & 0x7fff_ffff_ffff_ffffu64
+        if slot < f.overlay.added.len() {
+            if f.overlay.added[slot] is .Some(entry) {
+                return entry.payload.view_of()
+            }
+        }
+        return []
+    }
+    if f.overlay.base_overrides.get_view(raw_start) is .Some(data_v) {
+        if data_v.len() == len {
+            return data_v.view_of()
+        }
+    }
+    let end = if raw_start > std.u64.MAX - len { std.u64.MAX } else { raw_start + len }
+    if raw_start <= f.bytes.len() && end <= f.bytes.len() {
+        return f.bytes[raw_start..end]
+    }
+    []
+}
+
+pub fn Blend.payload_raw(f: Blend, b: Block) -> [u8] from { f } {
+    Blend.payload_by_raw_start(f, b.start, b.len)
+}
+
+pub fn Blend.block_meta(f: Blend, old: u64) -> Option<BlockMeta> {
+    if Blend.block_raw(f, old) is .Some(b) {
+        return .Some(BlockMeta.from_block(b))
+    }
+    .None
+}
+
+pub fn Blend.id_block_meta(f: Blend, old: u64) -> Option<BlockMeta> {
+    if Blend.global_raw(f, old) is .Some(b) {
+        return .Some(BlockMeta.from_block(b))
+    }
+    .None
+}
+
+pub fn Blend.id_payload(f: Blend, old: u64) -> Option<[u8]> from { f } {
+    if Blend.global_raw(f, old) is .Some(b) {
+        return .Some(Blend.payload_raw(f, b))
+    }
+    .None
+}
+
+pub fn Blend.local_block_meta(f: Blend, owner: u64, old: u64) -> Option<BlockMeta> {
+    if cdc_local_data_by_owner_raw_parts(f.layout, f.overlay, owner, old) is .Some(b) {
+        return .Some(BlockMeta.from_block(b))
+    }
+    .None
+}
+
+pub fn Blend.local_payload(f: Blend, owner: u64, old: u64) -> Option<[u8]> from { f } {
+    if cdc_local_data_by_owner_raw_parts(f.layout, f.overlay, owner, old) is .Some(b) {
+        return .Some(Blend.payload_raw(f, b))
+    }
+    .None
+}
+
+pub fn Blend.owned_data_olds(f: Blend, owner: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let ov = f.overlay
+    if ov.structural && ov.deleted_ids.contains(owner) {
+        return out
+    }
+    if !(ov.structural && ov.added_ids.contains(owner)) {
+        if f.layout.index.lookup(owner) is .Some(idx) {
+            let i = idx + 1u64
+            while i < f.layout.blocks.len() {
+                let b = f.layout.blocks[i]
+                if !bl_code_eq(b.code, 'D', 'A', 'T', 'A') {
+                    break
+                }
+                if b.old != 0u64 {
+                    let key = U64Pair { a: owner, b: b.old }
+                    if !(ov.structural && ov.deleted_data.contains(key)) {
+                        out.push(b.old)
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+    if ov.structural {
+        if ov.added_data_order.get_view(owner) is .Some(dslots) {
+            let k: u64 = 0u64
+            while k < dslots.len() {
+                let dslot = dslots[k]
+                if dslot < ov.added.len() {
+                    if ov.added[dslot] is .Some(entry) {
+                        if entry.block.old != 0u64 {
+                            out.push(entry.block.old)
+                        }
+                    }
+                }
+                k += 1u64
+            }
+        }
+    }
+    out
+}
+
+pub fn Blend.data(f: Blend, old: u64) -> Option<[u8]> from { f } {
+    if Blend.block_raw(f, old) is .Some(b) {
+        return .Some(Blend.payload_raw(f, b))
+    }
+    .None
+}
+
+pub fn Blend.get(f: Blend, old: u64) -> Option<Value> from { f } {
+    if Blend.block_raw(f, old) is .Some(b) {
+        return Value.from_raw(f, b, 0u64)
+    }
+    .None
+}
+
+pub fn Blend.id_olds(f: Blend, code: str) -> Vec<u64> {
+    let list: Vec<u64> = []
+    let len = code.len()
+    if len == 0u64 || len > 4u64 {
+        return list
+    }
+    let key: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let ki: u64 = 0u64
+    while ki < len {
+        key[ki] = code.byte(ki)
+        ki += 1u64
+    }
+    let ov = f.overlay
+    let bi: u64 = 0u64
+    while bi < f.layout.blocks.len() {
+        let block = f.layout.blocks[bi]
+        if cdc_code_eq4(block.code, key) {
+            let deleted = false
+            if ov.structural && cdc_is_tracked_id(block.code, block.old) && ov.deleted_ids.contains(block.old) {
+                deleted = true
+            }
+            if !deleted {
+                list.push(block.old)
+            }
+        }
+        bi += 1u64
+    }
+    if ov.structural {
+        let si: u64 = 0u64
+        while si < ov.added_id_order.len() {
+            let slot = ov.added_id_order[si]
+            if slot < ov.added.len() {
+                if ov.added[slot] is .Some(entry) {
+                    if cdc_code_eq4(entry.block.code, key) {
+                        list.push(entry.block.old)
+                    }
+                }
+            }
+            si += 1u64
+        }
+    }
+    list
+}
+
+pub fn Blend.ids(f: Blend, code: str) -> Vec<Value> from { f } {
+    let out: Vec<Value> = []
+    let len = code.len()
+    if len == 0u64 || len > 4u64 {
+        return out
+    }
+    let olds = Blend.id_olds(f, code)
+    let i: u64 = 0u64
+    while i < olds.len() {
+        if Blend.get(f, olds[i]) is .Some(v) {
+            out.push(v)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn Blend.array(f: Blend, old: u64) -> Vec<Value> from { f } {
+    let out: Vec<Value> = []
+    if Blend.block_raw(f, old) is .Some(b) {
+        if b.sdna != 0u64 {
+            let i: u64 = 0u64
+            while i < b.count {
+                if Value.from_raw(f, b, i) is .Some(v) {
+                    out.push(v)
+                }
+                i += 1u64
+            }
+        }
+    }
+    out
+}
+
+pub fn Blend.serialized_len(f: Blend) -> u64 {
+    if f.overlay.structural {
+        let ml = Blend.materialize_layout(f)
+        if ml.layout.blocks.is_empty() {
+            return f.header.len_bytes()
+        }
+        let b = ml.layout.blocks[ml.layout.blocks.len() - 1u64]
+        return b.start + b.len
+    }
+    f.bytes.len()
+}
+
+pub fn Blend.write_chunks(f: Blend, sink: ([u8]) -> bool) -> Result<(), BlendError> {
+    cdc_write_parts(f.header, f.bytes, f.layout, f.overlay, sink)
+}
+
+pub fn Blend.bytes_eq(f: Blend, other: [u8]) -> bool {
+    if Blend.serialized_len(f) != other.len() {
+        return false
+    }
+    if !Blend.has_overlay(f) {
+        return cdc_slice_eq(f.bytes, other)
+    }
+    let pos: u64 = 0u64
+    let ok: bool = true
+    let res = Blend.write_chunks(f, { chunk =>
+        if !ok {
+            false
+        } else {
+            let same = match bl_checked_add(pos, chunk.len()) {
+                .Some(end) => {
+                    if end <= other.len() {
+                        if cdc_slice_eq(other[pos..end], chunk) {
+                            pos = end
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                .None => false
+            }
+            if !same {
+                ok = false
+            }
+            same
+        }
+    })
+    if res is .Err(_) {
+        return false
+    }
+    ok && pos == other.len()
+}
+
+pub fn Blend.to_raw_bytes(f: Blend) -> Result<Vec<u8>, BlendError> {
+    if !Blend.has_overlay(f) {
+        return .Ok(f.bytes.to_vec())
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(Blend.serialized_len(f))
+    let res = Blend.write_chunks(f, { chunk =>
+        out.push_bytes(chunk)
+        true
+    })
+    match res {
+        .Ok(_) => .Ok(out)
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn Blend.to_bytes(f: Blend, mode: Compression) -> Result<Vec<u8>, BlendError> {
+    if !Blend.has_overlay(f) {
+        return comp_encode(f.bytes, mode)
+    }
+    let raw = Blend.to_raw_bytes(f)?
+    match mode {
+        .Raw => .Ok(raw)
+        .Zstd => comp_encode(raw, mode)
+    }
+}
+
+pub fn BlendOwned.flatten(mut b: BlendOwned) -> Result<(), BlendError> {
+    if !b.overlay.has_any && !b.overlay.structural && b.overlay.base_overrides.len() == 0u64 {
+        return .Ok(())
+    }
+    if b.overlay.structural {
+        let out: Vec<u8> = Vec.with_capacity<u8>(cdc_serialized_len_parts(b.header, b.layout, b.overlay))
+        let res = cdc_write_parts(b.header, b.bytes.view_of(), b.layout, b.overlay, { chunk =>
+            out.push_bytes(chunk)
+            true
+        })
+        res?
+        let ml = cdc_materialize_parts(b.header, b.layout, b.overlay)
+        b.bytes = out
+        b.layout = ml.layout
+        b.overlay = BlockOverlay.empty()
+        return .Ok(())
+    }
+    if b.overlay.base_overrides.len() > 0u64 {
+        let starts: Vec<u64> = Vec.with_capacity<u64>(b.overlay.base_overrides.len())
+        let ks = b.overlay.base_overrides.keys_view()
+        let ki: u64 = 0u64
+        while ki < ks.len() {
+            starts.push(ks[ki])
+            ki += 1u64
+        }
+        let si: u64 = 0u64
+        while si < starts.len() {
+            let start = starts[si]
+            if b.overlay.base_overrides.get_view(start) is .Some(data_v) {
+                let data = data_v.view_of()
+                let valid = match bl_checked_add(start, data.len()) {
+                    .Some(end) => end <= b.bytes.len()
+                    .None => false
+                }
+                if valid {
+                    b.bytes.copy_from_slice(start, data, 0u64, data.len())
+                }
+            }
+            si += 1u64
+        }
+    }
+    b.overlay = BlockOverlay.empty()
+    .Ok(())
+}
+
+priv fn cdc_serialized_len_parts(header: Header, layout: BlockLayout, ov: BlockOverlay) -> u64 {
+    let ml = cdc_materialize_parts(header, layout, ov)
+    if ml.layout.blocks.is_empty() {
+        return header.len_bytes()
+    }
+    let b = ml.layout.blocks[ml.layout.blocks.len() - 1u64]
+    b.start + b.len
+}
+
+pub fn NameIndex.new() -> NameIndex {
+    NameIndex {
+        built: Set.new<u32>()
+        names: Map.new<u32, Set<str>>()
+        hints: Map.new<str, u64>()
+    }
+}
+
+pub fn NameIndex.reset(mut idx: NameIndex) {
+    idx.built.clear()
+    idx.names.clear()
+    idx.hints.clear()
+}
+
+pub fn IdIndex.new() -> IdIndex {
+    IdIndex {
+        order: Map.new<Code4, Vec<u64>>()
+        seen: Map.new<Code4, Set<u64>>()
+    }
+}
+
+pub fn IdIndex.reset(mut idx: IdIndex) {
+    idx.order.clear()
+    idx.seen.clear()
+}
+
+pub fn BlendIndexes.new() -> BlendIndexes {
+    BlendIndexes { names: NameIndex.new(), ids: IdIndex.new() }
+}
+
+pub fn BlendIndexes.empty() -> BlendIndexes {
+    BlendIndexes.new()
+}
+
+pub fn BlendIndexes.reset(mut idx: BlendIndexes) {
+    NameIndex.reset(mut idx.names)
+    IdIndex.reset(mut idx.ids)
+}
+
+priv fn cdc_code_pair_key(code: str) -> Option<u32> {
+    if code.len() != 2u64 {
+        return .None
+    }
+    let b0 = code.byte(0u64)
+    let b1 = code.byte(1u64)
+    .Some((b0.to_u32() << 8u32) | b1.to_u32())
+}
+
+priv fn cdc_code_prefix4(code: [u8; 4]) -> Option<str> {
+    let s: str = std.text.from_utf8_slice(code[0..2]) ?? ""
+    if s.is_empty() {
+        return .None
+    }
+    .Some(s)
+}
+
+priv fn cdc_name_ensure(mut idx: NameIndex, file: Blend, code: str, key: u32) {
+    if idx.built.contains(key) {
+        return
+    }
+    let names: Set<str> = Set.new<str>()
+    let vals = Blend.ids(file, code)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let v = vals[i]
+        let lib = if Value.ty_eq(v, "ID") {
+            Value.ptr(v, "lib")
+        } else {
+            Value.ptr(v, "id.lib")
+        }
+        if lib == 0u64 {
+            names.insert(Value.id_name(v))
+        }
+        i += 1u64
+    }
+    idx.names.insert(key, move names)
+    let _ = idx.built.insert(key)
+}
+
+priv fn cdc_name_contains(mut idx: NameIndex, file: Blend, code: str, name: str) -> bool {
+    let .Some(key) = cdc_code_pair_key(code) else {
+        return false
+    }
+    cdc_name_ensure(mut idx, file, code, key)
+    if idx.names.get_view(key) is .Some(used) {
+        return used.contains(name)
+    }
+    false
+}
+
+priv fn cdc_stem(name: str) -> str {
+    let len = name.len()
+    let dot_idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < len {
+        if name.byte(i) == '.' {
+            dot_idx = .Some(i)
+        }
+        i += 1u64
+    }
+    if dot_idx is .Some(dot) {
+        if dot + 1u64 < len {
+            let all_digits: bool = true
+            let j = dot + 1u64
+            while j < len {
+                let b = name.byte(j)
+                if b < '0' || b > '9' {
+                    all_digits = false
+                }
+                j += 1u64
+            }
+            if all_digits {
+                let head: view str = name[0..dot]
+                return head.to_owned()
+            }
+        }
+    }
+    name.clone()
+}
+
+priv fn cdc_suffix(i: u64) -> str {
+    if i < 10u64 {
+        return ".00$i"
+    }
+    if i < 100u64 {
+        return ".0$i"
+    }
+    ".$i"
+}
+
+priv fn cdc_name_unique(mut idx: NameIndex, file: Blend, code: str, name: str, max_len: u64) -> Option<str> {
+    let .Some(key) = cdc_code_pair_key(code) else {
+        return .None
+    }
+    cdc_name_ensure(mut idx, file, code, key)
+    let .Some(used) = idx.names.get_view(key) else {
+        return .None
+    }
+    if !used.contains(name) {
+        return .Some(name.clone())
+    }
+    let stem: str = cdc_stem(name)
+    let hint_key: str = "${code}${stem}"
+    let start: u64 = 1u64
+    if idx.hints.lookup(hint_key) is .Some(h) {
+        start = h
+    }
+    let limit = used.len() + 1u64
+    let i = if start < limit { start } else { limit }
+    if i < 1u64 {
+        i = 1u64
+    }
+    let chosen: Option<str> = .None
+    let chosen_i: u64 = 0u64
+    while i <= limit {
+        let suffix = cdc_suffix(i)
+        let suffix_len = suffix.len()
+        let avail_max = if max_len > suffix_len { max_len - suffix_len } else { 0u64 }
+        let avail = if avail_max < stem.len() { avail_max } else { stem.len() }
+        let end = std.text.floor_char_boundary(stem, avail)
+        let head: view str = stem[0..end]
+        let candidate: str = "${head}${suffix}"
+        if !used.contains(candidate) {
+            chosen = .Some(candidate)
+            chosen_i = i
+            break
+        }
+        i += 1u64
+    }
+    if chosen_i > 0u64 {
+        idx.hints.insert(hint_key, chosen_i + 1u64)
+    }
+    chosen
+}
+
+priv fn cdc_name_add(mut idx: NameIndex, code: str, name: str) {
+    let .Some(key) = cdc_code_pair_key(code) else {
+        return
+    }
+    if idx.built.contains(key) {
+        let _ = idx.names.modify(key, { mut used =>
+            let _ = used.insert(name.clone())
+        })
+    }
+}
+
+priv fn cdc_name_remove(mut idx: NameIndex, code: str, name: str) {
+    let .Some(key) = cdc_code_pair_key(code) else {
+        return
+    }
+    if idx.built.contains(key) {
+        let _ = idx.names.modify(key, { mut used =>
+            let _ = used.remove(name)
+        })
+        let drop_keys: Vec<str> = []
+        let kv = idx.hints.keys_view()
+        let i: u64 = 0u64
+        while i < kv.len() {
+            if kv[i].starts_with(code) {
+                drop_keys.push(kv[i].clone())
+            }
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < drop_keys.len() {
+            idx.hints.remove(drop_keys[j])
+            j += 1u64
+        }
+    }
+}
+
+pub fn blend_has_id_name(f: Blend, mut idx: BlendIndexes, code: str, name: str) -> bool {
+    cdc_name_contains(mut idx.names, f, code, name)
+}
+
+pub fn blend_unique_name(f: Blend, mut idx: BlendIndexes, code: str, name: str, max_len: u64) -> Option<str> {
+    cdc_name_unique(mut idx.names, f, code, name, max_len)
+}
+
+pub fn BlendIndexes.has_id_name(mut idx: BlendIndexes, f: Blend, code: str, name: str) -> bool {
+    cdc_name_contains(mut idx.names, f, code, name)
+}
+
+pub fn BlendIndexes.unique_name(mut idx: BlendIndexes, f: Blend, code: str, name: str, max_len: u64) -> Option<str> {
+    cdc_name_unique(mut idx.names, f, code, name, max_len)
+}
+
+priv fn cdc_id_get(idx: IdIndex, code: Code4) -> Option<Vec<u64>> {
+    idx.order.lookup(code)
+}
+
+priv fn cdc_id_put(mut idx: IdIndex, code: Code4, move order: Vec<u64>) {
+    if idx.order.contains(code) {
+        return
+    }
+    let set: Set<u64> = Set.new<u64>()
+    let i: u64 = 0u64
+    while i < order.len() {
+        set.insert(order[i])
+        i += 1u64
+    }
+    idx.seen.insert(code, move set)
+    idx.order.insert(code, move order)
+}
+
+priv fn cdc_id_insert(mut idx: IdIndex, code: Code4, old: u64) {
+    if idx.seen.contains(code) {
+        let _ = idx.seen.modify(code, { mut s =>
+            let _ = s.insert(old)
+        })
+        let _ = idx.order.modify(code, { mut o =>
+            let already: bool = false
+            let i: u64 = 0u64
+            while i < o.len() {
+                if o[i] == old {
+                    already = true
+                }
+                i += 1u64
+            }
+            if !already {
+                o.push(old)
+            }
+        })
+    }
+}
+
+priv fn cdc_id_remove(mut idx: IdIndex, code: Code4, old: u64) {
+    if idx.seen.contains(code) {
+        let _ = idx.seen.modify(code, { mut s =>
+            let _ = s.remove(old)
+        })
+        let _ = idx.order.modify(code, { mut o =>
+            let keep: Vec<u64> = Vec.with_capacity<u64>(o.len())
+            let i: u64 = 0u64
+            while i < o.len() {
+                if o[i] != old {
+                    keep.push(o[i])
+                }
+                i += 1u64
+            }
+            o.clear()
+            let j: u64 = 0u64
+            while j < keep.len() {
+                o.push(keep[j])
+                j += 1u64
+            }
+        })
+    }
+}
+
+pub fn BlendIndexes.note_id_added(mut idx: BlendIndexes, code: [u8; 4], old: u64, name: str) {
+    if cdc_code_prefix4(code) is .Some(prefix) {
+        cdc_name_add(mut idx.names, prefix, name)
+    }
+    cdc_id_insert(mut idx.ids, cdc_code_key4(code), old)
+}
+
+pub fn BlendIndexes.note_id_removed(mut idx: BlendIndexes, code: [u8; 4], old: u64, name: str) {
+    if cdc_code_prefix4(code) is .Some(prefix) {
+        cdc_name_remove(mut idx.names, prefix, name)
+    }
+    cdc_id_remove(mut idx.ids, cdc_code_key4(code), old)
+}
+
+pub fn BlendIndexes.note_id_renamed(mut idx: BlendIndexes, code: [u8; 4], old_name: str, new_name: str) {
+    if cdc_code_prefix4(code) is .Some(prefix) {
+        cdc_name_remove(mut idx.names, prefix, old_name)
+        cdc_name_add(mut idx.names, prefix, new_name)
+    }
+}

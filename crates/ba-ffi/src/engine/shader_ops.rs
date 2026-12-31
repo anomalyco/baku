@@ -7,7 +7,7 @@ use ba_core::dom::{
     BA_ERR_NOT_FOUND, Handle, Kind, NativeEngine, StorageField,
     media::{ImagePixels, decode_image_pixels, encode_image_pixels},
 };
-use ba_scene_graph::shader::Value as GraphValue;
+use ba_data_abi::scene_graph::shader::Value as GraphValue;
 use serde_json::{Value as JsonValue, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -5351,7 +5351,7 @@ fn graph_volume_present(meta: Option<&crate::optics::OpticsMatMeta>) -> bool {
 }
 
 fn graph_helper_node(
-    node: &ba_scene_graph::shader::Node,
+    node: &ba_data_abi::scene_graph::shader::Node,
     meta: Option<&crate::optics::OpticsMatMeta>,
 ) -> bool {
     if !graph_volume_present(meta) {
@@ -5574,8 +5574,8 @@ fn install_graph_volume(
 /// The image files that a material graph names by hash, and the images made of them.
 pub(crate) struct GraphImages<'a> {
     pub name: String,
-    pub files: &'a ba_scene_graph::AssetIndex,
-    pub made: HashMap<(ba_scene_graph::H, String), Handle>,
+    pub files: &'a ba_data_abi::scene_graph::AssetIndex,
+    pub made: HashMap<(ba_data_abi::scene_graph::H, String), Handle>,
 }
 
 impl GraphImages<'_> {
@@ -5613,7 +5613,7 @@ impl GraphImages<'_> {
 pub(crate) fn install_material_graph(
     engine: &mut NativeEngine,
     mat_h: Handle,
-    graph: &ba_scene_graph::MaterialGraph,
+    graph: &ba_data_abi::scene_graph::MaterialGraph,
     meta: Option<&crate::optics::OpticsMatMeta>,
 ) -> Result {
     install_graph(engine, mat_h, graph, meta, None)
@@ -5622,7 +5622,7 @@ pub(crate) fn install_material_graph(
 pub(crate) fn install_textured_graph(
     engine: &mut NativeEngine,
     mat_h: Handle,
-    graph: &ba_scene_graph::MaterialGraph,
+    graph: &ba_data_abi::scene_graph::MaterialGraph,
     images: &mut GraphImages<'_>,
 ) -> Result {
     install_graph(engine, mat_h, graph, None, Some(images))
@@ -5631,7 +5631,7 @@ pub(crate) fn install_textured_graph(
 fn install_graph(
     engine: &mut NativeEngine,
     mat_h: Handle,
-    graph: &ba_scene_graph::MaterialGraph,
+    graph: &ba_data_abi::scene_graph::MaterialGraph,
     meta: Option<&crate::optics::OpticsMatMeta>,
     mut images: Option<&mut GraphImages<'_>>,
 ) -> Result {

@@ -2,7 +2,7 @@
 //! fan covers the same flat region, but has different diagonals and can
 //! interpolate corner attributes differently. Split only strictly convex
 //! planar faces, and only after all cage operations are complete.
-use ba_blend::{
+use ba_data_abi::blend::{
     Value,
     mesh::{CustomNormals, Mesh, MeshDomain},
 };
@@ -98,7 +98,7 @@ pub(super) fn split(mesh: &mut Mesh) {
                 .push(mesh.sharp_face.get(f).copied().unwrap_or(false));
         };
         if face.len() > 4 && convex(&mesh.positions, face) {
-            ba_blend::triangulate::convex_ears(face.len(), |indices| {
+            ba_data_abi::blend::triangulate::convex_ears(face.len(), |indices| {
                 emit(&indices.map(|i| face[i]), Some(indices))
             });
         } else {

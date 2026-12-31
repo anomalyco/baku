@@ -3054,7 +3054,7 @@ fn collect_owner_curve_ipos(engine: &NativeEngine, owner: Handle) -> Vec<(String
         return Vec::new();
     };
     let action_value = engine.value(action).expect("action value");
-    let parsed = ba_blend::rig::action(action_value).expect("parse action");
+    let parsed = ba_data_abi::blend::rig::action(action_value).expect("parse action");
     let mut curves: Vec<_> = parsed.slot_fcurves(slot).collect();
     if curves.is_empty() {
         curves = parsed.all_fcurves().collect();
@@ -3747,7 +3747,7 @@ fn direct_engine_material_edits_cow_rollback_roundtrip_and_linear_scaling() {
 
     // 4. Verify serialized .blend block offsets match a fresh parse and reload cleanly.
     let saved = engine.exact_save().to_vec();
-    let parsed = ba_blend::Blend::parse(&saved).expect("serialized blend must parse");
+    let parsed = ba_data_abi::blend::Blend::parse(&saved).expect("serialized blend must parse");
     assert_eq!(engine.document().blocks(), parsed.blocks());
     for mat in engine.items(Kind::Material) {
         assert_eq!(engine.document().block(mat.old()), parsed.block(mat.old()));
@@ -3903,7 +3903,7 @@ fn key_test_ball(s: u64, ball: u32) {
     }
 }
 
-fn decode_exported_snapshot(descriptor: &[u8], arena: &[u8]) -> ba_scene_graph::Snapshot {
+fn decode_exported_snapshot(descriptor: &[u8], arena: &[u8]) -> ba_data_abi::scene_graph::Snapshot {
     assert!(descriptor.len() >= 128 && &descriptor[..4] == b"BSG1");
     let count = u32::from_le_bytes(descriptor[24..28].try_into().unwrap()) as usize;
     assert_eq!(descriptor.len(), 128 + count * 64);
@@ -3921,7 +3921,7 @@ fn decode_exported_snapshot(descriptor: &[u8], arena: &[u8]) -> ba_scene_graph::
         offset += length + padding;
     }
     assert_eq!(offset, arena.len());
-    ba_scene_graph::Snapshot::read_payloads(
+    ba_data_abi::scene_graph::Snapshot::read_payloads(
         descriptor,
         std::io::Cursor::new(&payloads),
         payloads.len() as u64,
@@ -3933,7 +3933,7 @@ fn export_scene_snapshot(
     engine: &mut NativeEngine,
     overlay: &mut EngineOverlay,
     frame: u32,
-) -> ba_scene_graph::Snapshot {
+) -> ba_data_abi::scene_graph::Snapshot {
     let temp = tempfile::tempdir().unwrap();
     let descriptor_path = temp.path().join("scene.bsg1");
     let arena_path = temp.path().join("scene.arena");
@@ -3953,7 +3953,7 @@ fn export_scene_snapshot(
     decode_exported_snapshot(&descriptor, &arena)
 }
 
-fn snapshot_string(snapshot: &ba_scene_graph::Snapshot, hash: ba_scene_graph::H) -> Option<String> {
+fn snapshot_string(snapshot: &ba_data_abi::scene_graph::Snapshot, hash: ba_data_abi::scene_graph::H) -> Option<String> {
     let bytes = snapshot.bytes(hash)?;
     if bytes.len() < 8 {
         return None;
@@ -3963,16 +3963,16 @@ fn snapshot_string(snapshot: &ba_scene_graph::Snapshot, hash: ba_scene_graph::H)
 }
 
 fn snapshot_entity_named(
-    snapshot: &ba_scene_graph::Snapshot,
+    snapshot: &ba_data_abi::scene_graph::Snapshot,
     name: &str,
-) -> Option<ba_scene_graph::Entity> {
+) -> Option<ba_data_abi::scene_graph::Entity> {
     ba_core::scene::entities(snapshot)
         .find(|entity| snapshot_string(snapshot, entity.name).as_deref() == Some(name))
 }
 
 fn snow_center_top(
-    snapshot: &ba_scene_graph::Snapshot,
-    entity: &ba_scene_graph::Entity,
+    snapshot: &ba_data_abi::scene_graph::Snapshot,
+    entity: &ba_data_abi::scene_graph::Entity,
     radius: f32,
 ) -> f32 {
     let mesh = snapshot.mesh_view(entity.geometry).unwrap();
@@ -4013,7 +4013,7 @@ fn direct_engine_snow_snapshot_shows_keyed_print_and_motion() {
     assert!(!view.positions.is_empty());
     assert!(view.normals.is_some(), "snow surface must carry normals");
     assert_eq!(view.tri_material.len(), view.indices.len());
-    assert_ne!(view.record.deform, ba_scene_graph::NULL, "snow must carry velocity motion");
+    assert_ne!(view.record.deform, ba_data_abi::scene_graph::NULL, "snow must carry velocity motion");
     assert!(frame6.material(view.slots[0]).is_some(), "snow material missing");
     assert!(
         frame6.slabs().any(|slab| {
@@ -5258,7 +5258,7 @@ fn on_scene<T>(
 }
 
 /// World positions of an evaluated mesh.
-fn world_points(snapshot: &ba_scene_graph::Snapshot, name: &str) -> Vec<glam::Vec3> {
+fn world_points(snapshot: &ba_data_abi::scene_graph::Snapshot, name: &str) -> Vec<glam::Vec3> {
     let entity = snapshot_entity_named(snapshot, name).unwrap();
     let t = entity.transform;
     let view = snapshot.mesh_view(entity.geometry).unwrap();
@@ -5478,7 +5478,7 @@ fn direct_engine_garment_blurs_by_the_motion_of_the_cloth() {
     let points = poses.each_ref().map(|s| world_points(s, "Cape"));
     let entity = snapshot_entity_named(&poses[1], "Cape").unwrap();
     let motion = poses[1].mesh_view(entity.geometry).unwrap().record.deform;
-    assert_ne!(motion, ba_scene_graph::NULL, "the cloth has no deformation blur");
+    assert_ne!(motion, ba_data_abi::scene_graph::NULL, "the cloth has no deformation blur");
     let bytes = |h| poses[1].bytes(h).unwrap();
     let floats = |b: &[u8]| -> Vec<f32> {
         b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()

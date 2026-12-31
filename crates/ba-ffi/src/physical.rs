@@ -1,7 +1,7 @@
 //! The writer stores snapshot values. Rich Cycles graphs belong to BSG1.
 use super::*;
-use ba_blend::writer::Shader;
-use ba_scene_graph::{
+use ba_data_abi::blend::writer::Shader;
+use ba_data_abi::scene_graph::{
     MaterialGraph,
     shader::{Link, Node, Value::*},
 };
@@ -49,7 +49,7 @@ impl BaPbr {
     }
     pub(super) fn graph(
         self,
-        assets: &mut ba_scene_graph::AssetIndex,
+        assets: &mut ba_data_abi::scene_graph::AssetIndex,
     ) -> anyhow::Result<MaterialGraph> {
         let p = self;
         anyhow::ensure!(
@@ -155,7 +155,7 @@ pub unsafe extern "C" fn ba_scene_pbr(
 
 pub(super) fn map(
     graph: &mut MaterialGraph,
-    hash: ba_scene_graph::H,
+    hash: ba_data_abi::scene_graph::H,
     channel: u32,
     strength: f32,
 ) -> anyhow::Result<()> {
@@ -164,7 +164,7 @@ pub(super) fn map(
 
 pub(super) fn map_node(
     graph: &mut MaterialGraph,
-    hash: ba_scene_graph::H,
+    hash: ba_data_abi::scene_graph::H,
     channel: u32,
     strength: f32,
 ) -> anyhow::Result<u32> {

@@ -80,7 +80,7 @@ fn profiles_and_publication_are_a_single_verified_generation() -> Result<()> {
     assert_eq!(repairs, [[8, 12]]);
     let current = masters.join("current.json");
     let old = fs::read(&current)?;
-    let proof = ba_frames::Frozen::new([160, 90], &"test", &"CPU")?;
+    let proof = ba_data_abi::frames::Frozen::new([160, 90], &"test", &"CPU")?;
     let add = serde_json::from_value(json!({"op":"take.add","shot":"lead","take":"scene",
         "media":{"available":[0,12],"source":{"kind":"scene","frozen":proof}}}))?;
     p.apply(
@@ -107,7 +107,7 @@ fn profiles_and_publication_are_a_single_verified_generation() -> Result<()> {
                 }],
             )?;
             for &f in run {
-                RgbImage::from_pixel(160, 90, Rgb([44, 62, 20])).save(ba_frames::path(dir, f))?;
+                RgbImage::from_pixel(160, 90, Rgb([44, 62, 20])).save(ba_data_abi::frames::path(dir, f))?;
             }
             Ok(())
         })

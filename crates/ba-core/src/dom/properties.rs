@@ -1,7 +1,7 @@
 //! Writable RNA properties map to explicit SDNA fields. Never expose raw
 //! pointers, length fields, internal flags or cache state as numeric setters.
 use super::{Handle, Key, Kind, NativeEngine, Result, ShimError};
-use ba_blend::{Blend, Value as Record};
+use ba_data_abi::blend::{Blend, Value as Record};
 use glam::{Mat3, Mat4, Quat, Vec3};
 use serde_json::{Value, json};
 
@@ -2175,7 +2175,7 @@ impl NativeEngine {
             (_, "use_fake_user") => return Ok(json!(v.int("id.flag") & 512 != 0)),
             (Kind::Object, "type") => {
                 return Ok(json!(
-                    ba_blend::scene::ObjectType::from_raw(v.int("type") as i16).as_str()
+                    ba_data_abi::blend::scene::ObjectType::from_raw(v.int("type") as i16).as_str()
                 ));
             }
             (Kind::Object, "instance_type") => {
@@ -3418,8 +3418,8 @@ impl NativeEngine {
                     let endian = e.file.header().endian;
                     let bits = f.to_bits();
                     let (first, second) = match endian {
-                        ba_blend::Endian::Little => (bits as u32, (bits >> 32) as u32),
-                        ba_blend::Endian::Big => ((bits >> 32) as u32, bits as u32),
+                        ba_data_abi::blend::Endian::Little => (bits as u32, (bits >> 32) as u32),
+                        ba_data_abi::blend::Endian::Big => ((bits >> 32) as u32, bits as u32),
                     };
                     e.int(item, "data.val", i64::from(first))?;
                     e.int(item, "data.val2", i64::from(second))?;
@@ -5802,8 +5802,8 @@ impl NativeEngine {
                 .get_mut(start..start + 4)
                 .ok_or_else(|| ShimError::range(field))?;
             match endian {
-                ba_blend::Endian::Little => slice.copy_from_slice(&code.to_le_bytes()),
-                ba_blend::Endian::Big => slice.copy_from_slice(&code.to_be_bytes()),
+                ba_data_abi::blend::Endian::Little => slice.copy_from_slice(&code.to_le_bytes()),
+                ba_data_abi::blend::Endian::Big => slice.copy_from_slice(&code.to_be_bytes()),
             }
             Ok(())
         })
@@ -5829,7 +5829,7 @@ mod tests {
     /// recorded when a material is lowered.
     fn saved_by_blender() -> Result<NativeEngine> {
         let mut engine =
-            NativeEngine::from_bytes(include_bytes!("../../../ba-blend/tests/cloth.blend"))?;
+            NativeEngine::from_bytes(include_bytes!("../../../../blood/ba-blend/testdata/cloth.blend"))?;
         engine.create(Kind::Material, "Paint")?;
         Ok(engine)
     }
@@ -6258,7 +6258,7 @@ mod tests {
 
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../ba-blend/tests/surfaces.blend"
+            "/../../blood/ba-blend/testdata/surfaces.blend"
         );
         let bytes = std::fs::read(path)?;
         let mut fixture = NativeEngine::from_bytes(&bytes)?;

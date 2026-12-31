@@ -2,7 +2,7 @@
 //! is representable here. Never export an arbitrary node from a mixed DAG.
 use super::Document;
 use anyhow::{Context, Result, ensure};
-use ba_scene_graph::{
+use ba_data_abi::scene_graph::{
     H, Id, MaterialGraph, Scene,
     shader::{Node, Value},
 };
@@ -229,7 +229,7 @@ impl Document {
                     .iter()
                     .map(|(&id, bytes)| {
                         (
-                            ba_scene_graph::wire::slab_hash(13, 1, 1, bytes.len() as u64, bytes),
+                            ba_data_abi::scene_graph::wire::slab_hash(13, 1, 1, bytes.len() as u64, bytes),
                             id,
                         )
                     })

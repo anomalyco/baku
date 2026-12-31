@@ -1,0 +1,1137 @@
+namespace ba_data
+
+// Pure-Blood SceneStore, Epoch/Lease and Region transport for BSG1 scene
+// snapshots. Every operation executes against the pure-Blood ba_scene_graph
+// state tables in SLOT_BSG_*; Rust only marshals packed little-endian RPC.
+
+priv const DSS_OP_STORE_NEW: u32 = 0x0500u32
+priv const DSS_OP_STORE_HEAD: u32 = 0x0501u32
+priv const DSS_OP_STORE_PIN: u32 = 0x0502u32
+priv const DSS_OP_STORE_COMMIT: u32 = 0x0503u32
+priv const DSS_OP_STORE_CHECKOUT: u32 = 0x0504u32
+priv const DSS_OP_STORE_SUBSCRIBE: u32 = 0x0505u32
+priv const DSS_OP_STORE_DELTA_AFTER: u32 = 0x0506u32
+priv const DSS_OP_STORE_DROP: u32 = 0x0507u32
+
+priv const DSS_OP_EPOCH_NEW: u32 = 0x0510u32
+priv const DSS_OP_EPOCH_LEASE: u32 = 0x0511u32
+priv const DSS_OP_EPOCH_PUBLISH: u32 = 0x0512u32
+priv const DSS_OP_EPOCH_RETIRE: u32 = 0x0513u32
+priv const DSS_OP_EPOCH_DROP: u32 = 0x0514u32
+priv const DSS_OP_LEASE_DROP: u32 = 0x0515u32
+
+priv const DSS_OP_DESC_ENCODE: u32 = 0x0520u32
+priv const DSS_OP_DESC_DECODE: u32 = 0x0521u32
+priv const DSS_OP_REGION_CREATE: u32 = 0x0522u32
+priv const DSS_OP_REGION_FROM_FD: u32 = 0x0523u32
+priv const DSS_OP_REGION_FROM_HANDLE: u32 = 0x0524u32
+priv const DSS_OP_REGION_MAP_COPY: u32 = 0x0525u32
+priv const DSS_OP_REGION_DROP: u32 = 0x0526u32
+priv const DSS_OP_REGION_DUP_FD: u32 = 0x0527u32
+priv const DSS_OP_REGION_WIN_DUP_TO_PROC: u32 = 0x0528u32
+priv const DSS_OP_RL_MAP: u32 = 0x0529u32
+priv const DSS_OP_RL_MAP_FROM_GUARD: u32 = 0x052Au32
+priv const DSS_OP_RL_CLOSE: u32 = 0x052Bu32
+
+priv struct dss_EpochBox {
+    pub state: ba_scene_graph.EpochState
+    pub has_published: bool
+    pub published_rev: u64
+}
+
+priv struct dss_LeaseBox {
+    pub guard: ba_scene_graph.LeaseGuard
+}
+
+priv struct dss_RlBox {
+    pub lease: ba_scene_graph.ReadLease
+}
+
+priv fn dss_role_code(role: ba_scene_graph.ActorRole) -> u8 {
+    if role == ba_scene_graph.ActorRole.Agent {
+        return 0u8
+    }
+    if role == ba_scene_graph.ActorRole.Ui {
+        return 1u8
+    }
+    if role == ba_scene_graph.ActorRole.Extension {
+        return 2u8
+    }
+    3u8
+}
+
+priv fn dss_role_from(code: u8) -> Result<ba_scene_graph.ActorRole, str> {
+    if code == 0u8 {
+        return .Ok(ba_scene_graph.ActorRole.Agent)
+    }
+    if code == 1u8 {
+        return .Ok(ba_scene_graph.ActorRole.Ui)
+    }
+    if code == 2u8 {
+        return .Ok(ba_scene_graph.ActorRole.Extension)
+    }
+    if code == 3u8 {
+        return .Ok(ba_scene_graph.ActorRole.Other)
+    }
+    .Err("bad bsg_store actor role")
+}
+
+priv fn dss_align_from(code: u8) -> Result<ba_scene_graph.Alignment, str> {
+    if code == 0u8 {
+        return .Ok(ba_scene_graph.Alignment.Cpu)
+    }
+    if code == 1u8 {
+        return .Ok(ba_scene_graph.Alignment.Metal)
+    }
+    if code == 2u8 {
+        return .Ok(ba_scene_graph.Alignment.Windows)
+    }
+    .Err("bad bsg_store alignment")
+}
+
+priv fn dss_read_affine(mut r: R) -> Result<[f32; 12], str> {
+    let out: [f32; 12] = [0.0f32; 12]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        out[i] = r.f32()?
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dss_read_field_edit(mut r: R) -> Result<ba_scene_graph.FieldEdit, str> {
+    let tag = r.u8()?
+    if tag == 0u8 {
+        let id = r.b16()?
+        let tr = dss_read_affine(mut r)?
+        return .Ok(ba_scene_graph.FieldEdit.Transform { id: id, transform: tr })
+    }
+    if tag == 1u8 {
+        let id = r.b16()?
+        let mesh = r.b16()?
+        return .Ok(ba_scene_graph.FieldEdit.Mesh { id: id, mesh: mesh })
+    }
+    if tag == 2u8 {
+        let id = r.b16()?
+        let vis = r.u32()?
+        return .Ok(ba_scene_graph.FieldEdit.Visibility { id: id, visibility: vis })
+    }
+    if tag == 3u8 {
+        let id = r.b16()?
+        let mat = r.b16()?
+        return .Ok(ba_scene_graph.FieldEdit.Material { id: id, material: mat })
+    }
+    if tag == 4u8 {
+        let id = r.b16()?
+        let lens = r.f32()?
+        return .Ok(ba_scene_graph.FieldEdit.Lens { id: id, lens: lens })
+    }
+    if tag == 5u8 {
+        let id = r.b16()?
+        let energy = r.f32()?
+        return .Ok(ba_scene_graph.FieldEdit.Energy { id: id, energy: energy })
+    }
+    if tag == 6u8 {
+        let id = r.b16()?
+        let name = r.str()?
+        let value = r.f32()?
+        return .Ok(ba_scene_graph.FieldEdit.Attribute { id: id, name: name, value: value })
+    }
+    if tag == 7u8 {
+        let id = r.b16()?
+        let frame = r.i32()?
+        let tr = dss_read_affine(mut r)?
+        return .Ok(ba_scene_graph.FieldEdit.Keyframe { id: id, frame: frame, transform: tr })
+    }
+    if tag == 8u8 {
+        let id = r.b16()?
+        let cr = r.f32()?
+        let cg = r.f32()?
+        let cb = r.f32()?
+        return .Ok(ba_scene_graph.FieldEdit.AddMaterial { id: id, color: [cr, cg, cb] })
+    }
+    if tag == 9u8 {
+        let id = r.b16()?
+        let name = r.str()?
+        return .Ok(ba_scene_graph.FieldEdit.Name { id: id, name: name })
+    }
+    .Err("bad bsg_store field edit tag")
+}
+
+priv fn dss_read_scene_op(mut r: R) -> Result<ba_scene_graph.SceneOp, str> {
+    let tag = r.u8()?
+    if tag == 0u8 {
+        let e = bsg_r_entity(mut r)?
+        return .Ok(ba_scene_graph.SceneOp.Put { entity: e })
+    }
+    if tag == 1u8 {
+        let id = r.b16()?
+        return .Ok(ba_scene_graph.SceneOp.Delete { id: id })
+    }
+    .Err("bad bsg_store scene op tag")
+}
+
+priv fn dss_read_snapshot(mut r: R) -> Result<ba_scene_graph.Snapshot, str> {
+    bsg_r_snapshot(mut r)
+}
+
+priv fn dss_read_subscribe(mut r: R) -> Result<(u64, str), str> {
+    let handle = r.u64()?
+    let sid = r.str()?
+    .Ok((handle, sid))
+}
+
+priv fn dss_read_commit(mut r: R) -> Result<(u64, u64, str, Vec<ba_scene_graph.SceneOp>, ba_scene_graph.ActorRole, Vec<ba_scene_graph.FieldEdit>), str> {
+    let handle = r.u64()?
+    let base = r.u64()?
+    let actor = r.str()?
+    let nops = r.u64()?
+    if nops > r.rem() {
+        return .Err("bad bsg_store commit ops count")
+    }
+    let ops: Vec<ba_scene_graph.SceneOp> = Vec.with_capacity<ba_scene_graph.SceneOp>(nops)
+    let j: u64 = 0u64
+    while j < nops {
+        ops.push(dss_read_scene_op(mut r)?)
+        j = j + 1u64
+    }
+    let role_code = r.u8()?
+    let role = dss_role_from(role_code)?
+    let nfields = r.u64()?
+    if nfields > r.rem() {
+        return .Err("bad bsg_store commit fields count")
+    }
+    let fields: Vec<ba_scene_graph.FieldEdit> = Vec.with_capacity<ba_scene_graph.FieldEdit>(nfields)
+    j = 0u64
+    while j < nfields {
+        fields.push(dss_read_field_edit(mut r)?)
+        j = j + 1u64
+    }
+    .Ok((handle, base, actor, ops, role, fields))
+}
+
+priv fn dss_read_epoch_lease(mut r: R) -> Result<(u64, ba_scene_graph.Alignment, ba_scene_graph.Snapshot), str> {
+    let handle = r.u64()?
+    let align_code = r.u8()?
+    let align = dss_align_from(align_code)?
+    let snap = bsg_r_snapshot(mut r)?
+    .Ok((handle, align, snap))
+}
+
+priv fn dss_read_rl_map(mut r: R) -> Result<(u8, u64, Vec<u8>, Vec<u8>, ba_scene_graph.Alignment), str> {
+    let kind = r.u8()?
+    let handle = r.u64()?
+    let ticket_bytes = r.bytes_vec()?
+    let wire = r.bytes_vec()?
+    let align_code = r.u8()?
+    let align = dss_align_from(align_code)?
+    .Ok((kind, handle, ticket_bytes, wire, align))
+}
+
+priv fn dss_read_two_u64(mut r: R) -> Result<(u64, u64), str> {
+    let a = r.u64()?
+    let b = r.u64()?
+    .Ok((a, b))
+}
+
+priv fn dss_read_tag_handle(mut r: R) -> Result<(u8, u64), str> {
+    let a = r.u8()?
+    let b = r.u64()?
+    .Ok((a, b))
+}
+
+priv fn dss_read_tag_handle_u64(mut r: R) -> Result<(u8, u64, u64), str> {
+    let a = r.u8()?
+    let b = r.u64()?
+    let c = r.u64()?
+    .Ok((a, b, c))
+}
+
+priv fn dss_read_desc_encode(mut r: R) -> Result<ba_scene_graph.LeaseDescriptor, str> {
+    let lease_id = r.u64()?
+    let revision = r.u64()?
+    let root = r.b32()?
+    let n = r.u64()?
+    if n > r.rem() / 56u64 {
+        return .Err("truncated lease descriptor entries")
+    }
+    let entries: Vec<ba_scene_graph.Locator> = Vec.with_capacity<ba_scene_graph.Locator>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let hash = r.b32()?
+        let region_slot = r.u32()?
+        let flags = r.u32()?
+        let offset = r.u64()?
+        let allocation_len = r.u64()?
+        entries.push(ba_scene_graph.Locator {
+            hash: hash,
+            region_slot: region_slot,
+            flags: flags,
+            offset: offset,
+            allocation_len: allocation_len,
+        })
+        i = i + 1u64
+    }
+    .Ok(ba_scene_graph.LeaseDescriptor {
+        lease_id: lease_id,
+        revision: revision,
+        root: root,
+        entries: entries,
+    })
+}
+
+priv fn dss_w_descriptor(mut w: W, d: ba_scene_graph.LeaseDescriptor) {
+    w.u64(d.lease_id)
+    w.u64(d.revision)
+    w.b32(d.root)
+    let entries = d.entries.clone()
+    w.u64(entries.len())
+    for l in entries {
+        w.b32(l.hash)
+        w.u32(l.region_slot)
+        w.u32(l.flags)
+        w.u64(l.offset)
+        w.u64(l.allocation_len)
+    }
+}
+
+priv fn dss_w_receipt(mut w: W, rec: ba_scene_graph.CommitReceipt) {
+    w.u64(rec.revision)
+    w.b32(rec.root)
+    let slabs = rec.changed_slabs.clone()
+    w.u64(slabs.len())
+    for h in slabs {
+        w.b32(h)
+    }
+    w.u64(rec.bytes_written)
+}
+
+priv fn dss_w_conflict(mut w: W, err: ba_scene_graph.ConflictError) {
+    w.u64(err.base_revision)
+    w.u64(err.head_revision)
+    let ids = err.conflicting_entities.clone()
+    w.u64(ids.len())
+    for id in ids {
+        w.b16(id)
+    }
+    let cause = err.cause.clone()
+    match cause {
+        .StaleBase => w.u8(0u8),
+        .DeletedIdReuse => w.u8(1u8),
+        .Invalid { reason } => {
+            w.u8(2u8)
+            w.str(reason)
+        },
+        .RevisionExhausted => w.u8(3u8),
+    }
+}
+
+priv fn dss_w_delta(mut w: W, d: ba_scene_graph.RevisionDelta) {
+    w.u8(dss_role_code(d.actor_role))
+    let changed = d.changed_fields.clone()
+    w.u64(changed.len())
+    for (id, field) in changed {
+        w.b16(id)
+        w.str(field)
+    }
+    let superseded = d.superseded.clone()
+    w.u64(superseded.len())
+    for (id, field) in superseded {
+        w.b16(id)
+        w.str(field)
+    }
+    w.u64(d.revision)
+    w.u64(d.parent_revision)
+    w.str(d.actor_id)
+    w.opt_u64(d.checkout_from)
+    w.b32(d.root)
+    let added = d.added_entities.clone()
+    w.u64(added.len())
+    for id in added {
+        w.b16(id)
+    }
+    let modified = d.modified_entities.clone()
+    w.u64(modified.len())
+    for id in modified {
+        w.b16(id)
+    }
+    let removed = d.removed_entities.clone()
+    w.u64(removed.len())
+    for id in removed {
+        w.b16(id)
+    }
+    let slabs = d.changed_slabs.clone()
+    w.u64(slabs.len())
+    for h in slabs {
+        w.b32(h)
+    }
+}
+
+priv fn dss_io_error() -> ba_scene_graph.BsgError needs { ba_scene_graph.BsgOs } {
+    let n = ba_scene_graph.BsgOs.error_len()
+    if n == 0u64 {
+        return ba_scene_graph.BsgError.Io { msg: "private region operation failed" }
+    }
+    let buf = Vec.filled<u8>(n, 0u8)
+    let got = ba_scene_graph.BsgOs.error_copy(mut buf)
+    let len = if got < n { got } else { n }
+    let msg: str = try {
+        std.text.from_utf8_slice(buf[0u64..len])?
+    } catch {
+        std.Malformed { .. } => "invalid operating system error text",
+    }
+    ba_scene_graph.BsgError.Io { msg: msg }
+}
+
+priv fn dss_resolve_region(kind: u8, handle: u64) -> Result<ba_scene_graph.Region, ba_scene_graph.BsgError> needs { DataOs } {
+    if kind == 0u8 {
+        let root = mt_root<ba_scene_graph.Region>(SLOT_BSG_REGIONS)
+        let found = std.sync.Shared.with_mutex(root, { mut tbl => mt_get(tbl, handle) })
+        std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+        let .Some(sh) = found else {
+            return .Err(ba_scene_graph.BsgError.Io { msg: "invalid region handle" })
+        }
+        let h = std.sync.Shared.with_mutex(sh, { mut rb => rb.handle })
+        std.sync.Shared.release_mutex(move sh)
+        return .Ok(ba_scene_graph.Region { handle: h })
+    }
+    if kind == 1u8 {
+        let root = mt_root<dss_LeaseBox>(SLOT_BSG_LEASES)
+        let found = std.sync.Shared.with_mutex(root, { mut tbl => mt_get(tbl, handle) })
+        std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+        let .Some(sh) = found else {
+            return .Err(ba_scene_graph.BsgError.Io { msg: "invalid lease region handle" })
+        }
+        let reg = std.sync.Shared.with_mutex(sh, { mut lb => lb.guard.region() })
+        std.sync.Shared.release_mutex(move sh)
+        return .Ok(reg)
+    }
+    .Err(ba_scene_graph.BsgError.Io { msg: "invalid region kind" })
+}
+
+priv fn dss_rl_snapshot(rec: ba_scene_graph.ReadLease, wire: [u8]) -> Result<ba_scene_graph.Snapshot, ba_scene_graph.BsgError> needs { ba_scene_graph.BsgOs } {
+    let parsed = ba_scene_graph.wire_parse(wire)?
+    let (rev, root, entries) = parsed
+    let slabs: Map<ba_scene_graph.HashKey32, ba_scene_graph.Slab> = Map.new<ba_scene_graph.HashKey32, ba_scene_graph.Slab>()
+    let order: Vec<[u8; 32]> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        let found = rec.bytes(e.hash)
+        let .Some(bs) = found else {
+            return .Err(ba_scene_graph.BsgError.Reference)
+        }
+        slabs.insert(ba_scene_graph.h_to_key(e.hash), ba_scene_graph.Slab { entry: e, bytes: move bs, is_heap: false })
+        order.push(e.hash)
+        i = i + 1u64
+    }
+    .Ok(ba_scene_graph.Snapshot { revision: rev, root: root, slabs: slabs, order: order })
+}
+
+priv fn dss_finish_read_lease(move rec: ba_scene_graph.ReadLease, wire: Vec<u8>, wfp: u64, wctx: u64) -> i32 needs { DataOs, ba_scene_graph.BsgOs } {
+    let snap = match dss_rl_snapshot(rec, wire.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            rec.close()
+            return bsg_err(wfp, wctx, e)
+        },
+    }
+    let box_val = dss_RlBox { lease: rec }
+    let root = mt_root<dss_RlBox>(SLOT_BSG_READ_LEASES)
+    let rh = std.sync.Shared.with_mutex(root, { mut tbl => mt_insert(mut tbl, move box_val) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+    let w = W.new()
+    w.u64(rh)
+    bsg_w_snapshot(mut w, snap)
+    dos_ok(wfp, wctx, W.into_vec(move w))
+}
+
+// ---------------- SceneStore ----------------
+
+priv fn dss_op_store_new(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs } {
+    let r = R.new(input)
+    let snap = match dss_read_snapshot(mut r) {
+        .Ok(v) => v,
+        .Err(_) => return dos_proto_err(wfp, wctx, "bsg_store: bad snapshot payload"),
+    }
+    let val = ba_scene_graph.SceneStoreState.new(snap)
+    let root = mt_root<ba_scene_graph.SceneStoreState>(SLOT_BSG_STORES)
+    let id = std.sync.Shared.with_mutex(root, { mut tbl => mt_insert(mut tbl, move val) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+    let w = W.new()
+    w.u64(id)
+    dos_ok(wfp, wctx, W.into_vec(move w))
+}
+
+priv fn dss_op_store_head(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs } {
+    let r = R.new(input)
+    let handle = match r.u64() {
+        .Ok(v) => v,
+        .Err(_) => return dos_proto_err(wfp, wctx, "bsg_store: bad head payload"),
+    }
+    let root = mt_root<ba_scene_graph.SceneStoreState>(SLOT_BSG_STORES)
+    let found = std.sync.Shared.with_mutex(root, { mut tbl => mt_get(tbl, handle) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+    let .Some(sh) = found else {
+        return dos_proto_err(wfp, wctx, "bsg store handle not found")
+    }
+    let snap = std.sync.Shared.with_mutex(sh, { mut st => st.head() })
+    std.sync.Shared.release_mutex(move sh)
+    let w = W.new()
+    bsg_w_snapshot(mut w, snap)
+    dos_ok(wfp, wctx, W.into_vec(move w))
+}
+
+priv fn dss_op_store_pin(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs } {
+    let r = R.new(input)
+    let parts = match dss_read_two_u64(mut r) {
+        .Ok(v) => v,
+        .Err(_) => return dos_proto_err(wfp, wctx, "bsg_store: bad pin payload"),
+    }
+    let (handle, revision) = parts
+    let root = mt_root<ba_scene_graph.SceneStoreState>(SLOT_BSG_STORES)
+    let found = std.sync.Shared.with_mutex(root, { mut tbl => mt_get(tbl, handle) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+    let .Some(sh) = found else {
+        return dos_proto_err(wfp, wctx, "bsg store handle not found")
+    }
+    let snap_opt = std.sync.Shared.with_mutex(sh, { mut st => st.pin(revision) })
+    std.sync.Shared.release_mutex(move sh)
+    let w = W.new()
+    match snap_opt {
+        .Some(snap) => {
+            w.u8(1u8)
+            bsg_w_snapshot(mut w, snap)
+        },
+        .None => w.u8(0u8),
+    }
+    dos_ok(wfp, wctx, W.into_vec(move w))
+}
+
+priv fn dss_op_store_commit(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs } {
+    let r = R.new(input)
+    let parts = dss_read_commit(mut r)
+    let .Ok(decoded) = parts else {
+        return dos_proto_err(wfp, wctx, "bsg_store: bad commit payload")
+    }
+    let (handle, base, actor, ops, role, fields) = decoded
+    let req = ba_scene_graph.CommitRequest { base_revision: base, actor_id: actor, ops: ops }
+    let root = mt_root<ba_scene_graph.SceneStoreState>(SLOT_BSG_STORES)
+    let found = std.sync.Shared.with_mutex(root, { mut tbl => mt_get(tbl, handle) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+    let .Some(sh) = found else {
+        return dos_proto_err(wfp, wctx, "bsg store handle not found")
+    }
+    let res = std.sync.Shared.with_mutex(sh, { mut st => st.commit_as(req.clone(), role, fields.clone()) })
+    std.sync.Shared.release_mutex(move sh)
+    match res {
+        .Ok(receipt) => {
+            let w = W.new()
+            dss_w_receipt(mut w, receipt)
+            dos_ok(wfp, wctx, W.into_vec(move w))
+        },
+        .Err(conflict) => {
+            let w = W.new()
+            w.u8(6u8)
+            dss_w_conflict(mut w, conflict)
+            DataOs.write_out(wfp, wctx, W.into_vec(move w))
+            1i32
+        },
+    }
+}
+
+priv fn dss_op_store_checkout(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs } {
+    let r = R.new(input)
+    let parts = match dss_read_two_u64(mut r) {
+        .Ok(v) => v,
+        .Err(_) => return dos_proto_err(wfp, wctx, "bsg_store: bad checkout payload"),
+    }
+    let (handle, revision) = parts
+    let root = mt_root<ba_scene_graph.SceneStoreState>(SLOT_BSG_STORES)
+    let found = std.sync.Shared.with_mutex(root, { mut tbl => mt_get(tbl, handle) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+    let .Some(sh) = found else {
+        return dos_proto_err(wfp, wctx, "bsg store handle not found")
+    }
+    let res = std.sync.Shared.with_mutex(sh, { mut st => st.checkout_revision(revision) })
+    std.sync.Shared.release_mutex(move sh)
+    match res {
+        .Ok(snap) => {
+            let w = W.new()
+            bsg_w_snapshot(mut w, snap)
+            dos_ok(wfp, wctx, W.into_vec(move w))
+        },
+        .Err(e) => bsg_err(wfp, wctx, e),
+    }
+}
+
+priv fn dss_op_store_subscribe(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs } {
+    let r = R.new(input)
+    let parts = dss_read_subscribe(mut r)
+    let .Ok(decoded) = parts else {
+        return dos_proto_err(wfp, wctx, "bsg_store: bad subscribe payload")
+    }
+    let (handle, sid) = decoded
+    let root = mt_root<ba_scene_graph.SceneStoreState>(SLOT_BSG_STORES)
+    let found = std.sync.Shared.with_mutex(root, { mut tbl => mt_get(tbl, handle) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+    let .Some(sh) = found else {
+        return dos_proto_err(wfp, wctx, "bsg store handle not found")
+    }
+    let cursor = std.sync.Shared.with_mutex(sh, { mut st => {
+        let sub = st.subscribe(sid.clone())
+        sub.cursor()
+    } })
+    std.sync.Shared.release_mutex(move sh)
+    let w = W.new()
+    w.u64(cursor)
+    dos_ok(wfp, wctx, W.into_vec(move w))
+}
+
+priv fn dss_op_store_delta_after(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs } {
+    let r = R.new(input)
+    let parts = match dss_read_two_u64(mut r) {
+        .Ok(v) => v,
+        .Err(_) => return dos_proto_err(wfp, wctx, "bsg_store: bad delta payload"),
+    }
+    let (handle, cursor) = parts
+    let root = mt_root<ba_scene_graph.SceneStoreState>(SLOT_BSG_STORES)
+    let found = std.sync.Shared.with_mutex(root, { mut tbl => mt_get(tbl, handle) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+    let .Some(sh) = found else {
+        return dos_proto_err(wfp, wctx, "bsg store handle not found")
+    }
+    let delta_opt = std.sync.Shared.with_mutex(sh, { mut st => st.delta_after(cursor) })
+    std.sync.Shared.release_mutex(move sh)
+    let w = W.new()
+    match delta_opt {
+        .Some(delta) => {
+            w.u8(1u8)
+            dss_w_delta(mut w, delta)
+        },
+        .None => w.u8(0u8),
+    }
+    dos_ok(wfp, wctx, W.into_vec(move w))
+}
+
+priv fn dss_op_store_drop(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs } {
+    let r = R.new(input)
+    let handle = match r.u64() {
+        .Ok(v) => v,
+        .Err(_) => return dos_proto_err(wfp, wctx, "bsg_store: bad drop payload"),
+    }
+    let root = mt_root<ba_scene_graph.SceneStoreState>(SLOT_BSG_STORES)
+    let taken = std.sync.Shared.with_mutex(root, { mut tbl => mt_take(mut tbl, handle) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+    match taken {
+        .Some(sh) => std.sync.Shared.release_mutex(move sh),
+        .None => {},
+    }
+    let _ = wfp
+    let _ = wctx
+    0i32
+}
+
+// ---------------- Epoch ----------------
+
+priv fn dss_op_epoch_new(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs } {
+    let _ = input
+    let val = dss_EpochBox {
+        state: ba_scene_graph.EpochState.new(),
+        has_published: false,
+        published_rev: 0u64,
+    }
+    let root = mt_root<dss_EpochBox>(SLOT_BSG_EPOCHS)
+    let id = std.sync.Shared.with_mutex(root, { mut tbl => mt_insert(mut tbl, move val) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+    let w = W.new()
+    w.u64(id)
+    dos_ok(wfp, wctx, W.into_vec(move w))
+}
+
+priv fn dss_op_epoch_lease(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, ba_scene_graph.BsgOs } {
+    let r = R.new(input)
+    let parts = dss_read_epoch_lease(mut r)
+    let .Ok(decoded) = parts else {
+        return dos_proto_err(wfp, wctx, "bsg_store: bad epoch lease payload")
+    }
+    let (handle, align, snap) = decoded
+    let root = mt_root<dss_EpochBox>(SLOT_BSG_EPOCHS)
+    let found = std.sync.Shared.with_mutex(root, { mut tbl => mt_get(tbl, handle) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+    let .Some(sh) = found else {
+        return dos_proto_err(wfp, wctx, "bsg epoch handle not found")
+    }
+    let res = std.sync.Shared.with_mutex(sh, { mut eb => eb.state.lease(snap.clone(), align) })
+    std.sync.Shared.release_mutex(move sh)
+    let guard = match res {
+        .Ok(v) => v,
+        .Err(e) => return bsg_err(wfp, wctx, e),
+    }
+    let ticket = guard.ticket()
+    let ticket_bytes = match ticket.encode() {
+        .Ok(v) => v,
+        .Err(e) => {
+            guard.close()
+            return bsg_err(wfp, wctx, e)
+        },
+    }
+    let wire = guard.descriptor().to_vec()
+    let box_val = dss_LeaseBox { guard: guard }
+    let lroot = mt_root<dss_LeaseBox>(SLOT_BSG_LEASES)
+    let lh = std.sync.Shared.with_mutex(lroot, { mut tbl => mt_insert(mut tbl, move box_val) })
+    std.sync.Shared.release_mutex_with(move lroot, { move tbl => mt_drop(move tbl) })
+    let w = W.new()
+    w.u64(lh)
+    w.bytes(ticket_bytes.view_of())
+    w.bytes(wire.view_of())
+    dos_ok(wfp, wctx, W.into_vec(move w))
+}
+
+priv fn dss_op_epoch_publish(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs } {
+    let r = R.new(input)
+    let parts = match dss_read_two_u64(mut r) {
+        .Ok(v) => v,
+        .Err(_) => return dos_proto_err(wfp, wctx, "bsg_store: bad publish payload"),
+    }
+    let (handle, revision) = parts
+    let root = mt_root<dss_EpochBox>(SLOT_BSG_EPOCHS)
+    let found = std.sync.Shared.with_mutex(root, { mut tbl => mt_get(tbl, handle) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+    let .Some(sh) = found else {
+        return dos_proto_err(wfp, wctx, "bsg epoch handle not found")
+    }
+    let ok = std.sync.Shared.with_mutex(sh, { mut eb => {
+        if eb.has_published && eb.published_rev >= revision {
+            false
+        } else {
+            eb.has_published = true
+            eb.published_rev = revision
+            true
+        }
+    } })
+    std.sync.Shared.release_mutex(move sh)
+    let w = W.new()
+    w.bool(ok)
+    dos_ok(wfp, wctx, W.into_vec(move w))
+}
+
+priv fn dss_op_epoch_retire(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs } {
+    let r = R.new(input)
+    let handle = match r.u64() {
+        .Ok(v) => v,
+        .Err(_) => return dos_proto_err(wfp, wctx, "bsg_store: bad retire payload"),
+    }
+    let root = mt_root<dss_EpochBox>(SLOT_BSG_EPOCHS)
+    let found = std.sync.Shared.with_mutex(root, { mut tbl => mt_get(tbl, handle) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+    let .Some(sh) = found else {
+        return dos_proto_err(wfp, wctx, "bsg epoch handle not found")
+    }
+    std.sync.Shared.with_mutex(sh, { mut eb => {
+        eb.state.retire()
+        eb.has_published = false
+        eb.published_rev = 0u64
+    } })
+    std.sync.Shared.release_mutex(move sh)
+    let _ = wfp
+    let _ = wctx
+    0i32
+}
+
+priv fn dss_op_epoch_drop(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs } {
+    let r = R.new(input)
+    let handle = match r.u64() {
+        .Ok(v) => v,
+        .Err(_) => return dos_proto_err(wfp, wctx, "bsg_store: bad epoch drop payload"),
+    }
+    let root = mt_root<dss_EpochBox>(SLOT_BSG_EPOCHS)
+    let taken = std.sync.Shared.with_mutex(root, { mut tbl => mt_take(mut tbl, handle) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+    match taken {
+        .Some(sh) => std.sync.Shared.release_mutex(move sh),
+        .None => {},
+    }
+    let _ = wfp
+    let _ = wctx
+    0i32
+}
+
+priv fn dss_op_lease_drop(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, ba_scene_graph.BsgOs } {
+    let r = R.new(input)
+    let handle = match r.u64() {
+        .Ok(v) => v,
+        .Err(_) => return dos_proto_err(wfp, wctx, "bsg_store: bad lease drop payload"),
+    }
+    let root = mt_root<dss_LeaseBox>(SLOT_BSG_LEASES)
+    let taken = std.sync.Shared.with_mutex(root, { mut tbl => mt_take(mut tbl, handle) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+    match taken {
+        .Some(sh) => {
+            std.sync.Shared.with_mutex(sh, { mut lb => lb.guard.close() })
+            std.sync.Shared.release_mutex(move sh)
+        },
+        .None => {},
+    }
+    let _ = wfp
+    let _ = wctx
+    0i32
+}
+
+// ---------------- Lease descriptor and Region ----------------
+
+priv fn dss_op_desc_encode(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs } {
+    let r = R.new(input)
+    let desc = match dss_read_desc_encode(mut r) {
+        .Ok(v) => v,
+        .Err(_) => return dos_proto_err(wfp, wctx, "bsg_store: bad descriptor payload"),
+    }
+    match desc.encode() {
+        .Ok(bytes) => {
+            let w = W.new()
+            w.bytes(bytes.view_of())
+            dos_ok(wfp, wctx, W.into_vec(move w))
+        },
+        .Err(e) => bsg_err(wfp, wctx, e),
+    }
+}
+
+priv fn dss_op_desc_decode(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs } {
+    match ba_scene_graph.LeaseDescriptor.decode(input) {
+        .Ok(desc) => {
+            let w = W.new()
+            dss_w_descriptor(mut w, desc)
+            dos_ok(wfp, wctx, W.into_vec(move w))
+        },
+        .Err(e) => bsg_err(wfp, wctx, e),
+    }
+}
+
+priv fn dss_op_region_create(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, ba_scene_graph.BsgOs } {
+    let r = R.new(input)
+    let data = match r.bytes_vec() {
+        .Ok(v) => v,
+        .Err(_) => return dos_proto_err(wfp, wctx, "bsg_store: bad region bytes payload"),
+    }
+    let len = data.len()
+    let reg = match ba_scene_graph.Region.begin(len) {
+        .Ok(v) => v,
+        .Err(e) => return bsg_err(wfp, wctx, e),
+    }
+    let ptr = match reg.writable_ptr() {
+        .Ok(v) => v,
+        .Err(e) => {
+            reg.close()
+            return bsg_err(wfp, wctx, e)
+        },
+    }
+    if ba_scene_graph.BsgOs.copy_from_ptr(ptr, len, 0u64, data.view_of()) != 0i32 {
+        let err = dss_io_error()
+        reg.close()
+        return bsg_err(wfp, wctx, err)
+    }
+    match reg.commit() {
+        .Ok(_) => {},
+        .Err(e) => {
+            reg.close()
+            return bsg_err(wfp, wctx, e)
+        },
+    }
+    let reg_copy = reg
+    let root = mt_root<ba_scene_graph.Region>(SLOT_BSG_REGIONS)
+    let rh = std.sync.Shared.with_mutex(root, { mut tbl => mt_insert(mut tbl, move reg_copy) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+    let w = W.new()
+    w.u64(rh)
+    dos_ok(wfp, wctx, W.into_vec(move w))
+}
+
+priv fn dss_op_region_from_fd(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, ba_scene_graph.BsgOs } {
+    let r = R.new(input)
+    let fd = match r.i64() {
+        .Ok(v) => v,
+        .Err(_) => return dos_proto_err(wfp, wctx, "bsg_store: bad region fd payload"),
+    }
+    let reg = match ba_scene_graph.Region.from_fd(fd) {
+        .Ok(v) => v,
+        .Err(e) => return bsg_err(wfp, wctx, e),
+    }
+    let reg_copy = reg
+    let root = mt_root<ba_scene_graph.Region>(SLOT_BSG_REGIONS)
+    let rh = std.sync.Shared.with_mutex(root, { mut tbl => mt_insert(mut tbl, move reg_copy) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+    let w = W.new()
+    w.u64(rh)
+    dos_ok(wfp, wctx, W.into_vec(move w))
+}
+
+priv fn dss_op_region_from_handle(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, ba_scene_graph.BsgOs } {
+    let r = R.new(input)
+    let raw = match r.u64() {
+        .Ok(v) => v,
+        .Err(_) => return dos_proto_err(wfp, wctx, "bsg_store: bad region handle payload"),
+    }
+    let reg = match ba_scene_graph.Region.from_handle(raw) {
+        .Ok(v) => v,
+        .Err(e) => return bsg_err(wfp, wctx, e),
+    }
+    let reg_copy = reg
+    let root = mt_root<ba_scene_graph.Region>(SLOT_BSG_REGIONS)
+    let rh = std.sync.Shared.with_mutex(root, { mut tbl => mt_insert(mut tbl, move reg_copy) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+    let w = W.new()
+    w.u64(rh)
+    dos_ok(wfp, wctx, W.into_vec(move w))
+}
+
+priv fn dss_op_region_map_copy(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, ba_scene_graph.BsgOs } {
+    let r = R.new(input)
+    let parts = match dss_read_tag_handle_u64(mut r) {
+        .Ok(v) => v,
+        .Err(_) => return dos_proto_err(wfp, wctx, "bsg_store: bad region map payload"),
+    }
+    let (kind, handle, len) = parts
+    let reg = match dss_resolve_region(kind, handle) {
+        .Ok(v) => v,
+        .Err(e) => return bsg_err(wfp, wctx, e),
+    }
+    let ptr = match reg.map_ro(len) {
+        .Ok(v) => v,
+        .Err(e) => return bsg_err(wfp, wctx, e),
+    }
+    let buf = Vec.filled<u8>(len, 0u8)
+    if len > 0u64 {
+        if ba_scene_graph.BsgOs.read_bytes(ptr, len, 0u64, mut buf, len) != 0i32 {
+            let err = dss_io_error()
+            let _ = ba_scene_graph.BsgOs.unmap_ro(ptr, len)
+            return bsg_err(wfp, wctx, err)
+        }
+    }
+    let _ = ba_scene_graph.BsgOs.unmap_ro(ptr, len)
+    let w = W.new()
+    w.bytes(buf.view_of())
+    dos_ok(wfp, wctx, W.into_vec(move w))
+}
+
+priv fn dss_op_region_drop(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, ba_scene_graph.BsgOs } {
+    let r = R.new(input)
+    let handle = match r.u64() {
+        .Ok(v) => v,
+        .Err(_) => return dos_proto_err(wfp, wctx, "bsg_store: bad region drop payload"),
+    }
+    let root = mt_root<ba_scene_graph.Region>(SLOT_BSG_REGIONS)
+    let taken = std.sync.Shared.with_mutex(root, { mut tbl => mt_take(mut tbl, handle) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+    match taken {
+        .Some(sh) => {
+            let h = std.sync.Shared.with_mutex(sh, { mut rb => rb.handle })
+            std.sync.Shared.release_mutex(move sh)
+            let reg = ba_scene_graph.Region { handle: h }
+            reg.close()
+        },
+        .None => {},
+    }
+    let _ = wfp
+    let _ = wctx
+    0i32
+}
+
+priv fn dss_op_region_dup_fd(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, ba_scene_graph.BsgOs } {
+    let r = R.new(input)
+    let parts = match dss_read_tag_handle(mut r) {
+        .Ok(v) => v,
+        .Err(_) => return dos_proto_err(wfp, wctx, "bsg_store: bad dup fd payload"),
+    }
+    let (kind, handle) = parts
+    let reg = match dss_resolve_region(kind, handle) {
+        .Ok(v) => v,
+        .Err(e) => return bsg_err(wfp, wctx, e),
+    }
+    match reg.dup_fd() {
+        .Ok(fd) => {
+            let w = W.new()
+            w.i64(fd)
+            dos_ok(wfp, wctx, W.into_vec(move w))
+        },
+        .Err(e) => bsg_err(wfp, wctx, e),
+    }
+}
+
+priv fn dss_op_region_win_dup(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, ba_scene_graph.BsgOs } {
+    let r = R.new(input)
+    let parts = match dss_read_tag_handle_u64(mut r) {
+        .Ok(v) => v,
+        .Err(_) => return dos_proto_err(wfp, wctx, "bsg_store: bad win dup payload"),
+    }
+    let (kind, handle, proc_handle) = parts
+    let reg = match dss_resolve_region(kind, handle) {
+        .Ok(v) => v,
+        .Err(e) => return bsg_err(wfp, wctx, e),
+    }
+    match reg.win_dup_to_proc(proc_handle) {
+        .Ok(out) => {
+            let w = W.new()
+            w.u64(out)
+            dos_ok(wfp, wctx, W.into_vec(move w))
+        },
+        .Err(e) => bsg_err(wfp, wctx, e),
+    }
+}
+
+// ---------------- ReadLease ----------------
+
+priv fn dss_op_rl_map(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, ba_scene_graph.BsgOs } {
+    let r = R.new(input)
+    let parts = dss_read_rl_map(mut r)
+    let .Ok(decoded) = parts else {
+        return dos_proto_err(wfp, wctx, "bsg_store: bad read lease map payload")
+    }
+    let (kind, handle, ticket_bytes, wire, align) = decoded
+    let reg = match dss_resolve_region(kind, handle) {
+        .Ok(v) => v,
+        .Err(e) => return bsg_err(wfp, wctx, e),
+    }
+    let ticket = match ba_scene_graph.LeaseDescriptor.decode(ticket_bytes.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => return bsg_err(wfp, wctx, e),
+    }
+    let rec = match ba_scene_graph.ReadLease.map(reg, ticket, wire.view_of(), align) {
+        .Ok(v) => v,
+        .Err(e) => return bsg_err(wfp, wctx, e),
+    }
+    dss_finish_read_lease(move rec, wire, wfp, wctx)
+}
+
+priv fn dss_op_rl_map_from_guard(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, ba_scene_graph.BsgOs } {
+    let r = R.new(input)
+    let handle = match r.u64() {
+        .Ok(v) => v,
+        .Err(_) => return dos_proto_err(wfp, wctx, "bsg_store: bad guard map payload"),
+    }
+    let root = mt_root<dss_LeaseBox>(SLOT_BSG_LEASES)
+    let found = std.sync.Shared.with_mutex(root, { mut tbl => mt_get(tbl, handle) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+    let .Some(sh) = found else {
+        return dos_proto_err(wfp, wctx, "bsg lease handle not found")
+    }
+    let res: Result<(ba_scene_graph.ReadLease, Vec<u8>), ba_scene_graph.BsgError> = std.sync.Shared.with_mutex(sh, { mut lb => {
+        let wire = lb.guard.descriptor().to_vec()
+        match lb.guard.map() {
+            .Ok(rec) => .Ok((rec, wire)),
+            .Err(e) => .Err(e),
+        }
+    } })
+    std.sync.Shared.release_mutex(move sh)
+    match res {
+        .Ok(pair) => {
+            let (rec, wire) = pair
+            dss_finish_read_lease(move rec, wire, wfp, wctx)
+        },
+        .Err(e) => bsg_err(wfp, wctx, e),
+    }
+}
+
+priv fn dss_op_rl_close(input: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, ba_scene_graph.BsgOs } {
+    let r = R.new(input)
+    let handle = match r.u64() {
+        .Ok(v) => v,
+        .Err(_) => return dos_proto_err(wfp, wctx, "bsg_store: bad read lease close payload"),
+    }
+    let root = mt_root<dss_RlBox>(SLOT_BSG_READ_LEASES)
+    let taken = std.sync.Shared.with_mutex(root, { mut tbl => mt_take(mut tbl, handle) })
+    std.sync.Shared.release_mutex_with(move root, { move tbl => mt_drop(move tbl) })
+    match taken {
+        .Some(sh) => {
+            std.sync.Shared.with_mutex(sh, { mut rb => rb.lease.close() })
+            std.sync.Shared.release_mutex(move sh)
+        },
+        .None => {},
+    }
+    let _ = wfp
+    let _ = wctx
+    0i32
+}
+
+pub fn dispatch_bsg_store(op: u32, input: [u8], aux1: [u8], aux2: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, ba_scene_graph.BsgOs } {
+    let _ = aux1
+    let _ = aux2
+    if op == DSS_OP_STORE_NEW {
+        return dss_op_store_new(input, wfp, wctx)
+    }
+    if op == DSS_OP_STORE_HEAD {
+        return dss_op_store_head(input, wfp, wctx)
+    }
+    if op == DSS_OP_STORE_PIN {
+        return dss_op_store_pin(input, wfp, wctx)
+    }
+    if op == DSS_OP_STORE_COMMIT {
+        return dss_op_store_commit(input, wfp, wctx)
+    }
+    if op == DSS_OP_STORE_CHECKOUT {
+        return dss_op_store_checkout(input, wfp, wctx)
+    }
+    if op == DSS_OP_STORE_SUBSCRIBE {
+        return dss_op_store_subscribe(input, wfp, wctx)
+    }
+    if op == DSS_OP_STORE_DELTA_AFTER {
+        return dss_op_store_delta_after(input, wfp, wctx)
+    }
+    if op == DSS_OP_STORE_DROP {
+        return dss_op_store_drop(input, wfp, wctx)
+    }
+    if op == DSS_OP_EPOCH_NEW {
+        return dss_op_epoch_new(input, wfp, wctx)
+    }
+    if op == DSS_OP_EPOCH_LEASE {
+        return dss_op_epoch_lease(input, wfp, wctx)
+    }
+    if op == DSS_OP_EPOCH_PUBLISH {
+        return dss_op_epoch_publish(input, wfp, wctx)
+    }
+    if op == DSS_OP_EPOCH_RETIRE {
+        return dss_op_epoch_retire(input, wfp, wctx)
+    }
+    if op == DSS_OP_EPOCH_DROP {
+        return dss_op_epoch_drop(input, wfp, wctx)
+    }
+    if op == DSS_OP_LEASE_DROP {
+        return dss_op_lease_drop(input, wfp, wctx)
+    }
+    if op == DSS_OP_DESC_ENCODE {
+        return dss_op_desc_encode(input, wfp, wctx)
+    }
+    if op == DSS_OP_DESC_DECODE {
+        return dss_op_desc_decode(input, wfp, wctx)
+    }
+    if op == DSS_OP_REGION_CREATE {
+        return dss_op_region_create(input, wfp, wctx)
+    }
+    if op == DSS_OP_REGION_FROM_FD {
+        return dss_op_region_from_fd(input, wfp, wctx)
+    }
+    if op == DSS_OP_REGION_FROM_HANDLE {
+        return dss_op_region_from_handle(input, wfp, wctx)
+    }
+    if op == DSS_OP_REGION_MAP_COPY {
+        return dss_op_region_map_copy(input, wfp, wctx)
+    }
+    if op == DSS_OP_REGION_DROP {
+        return dss_op_region_drop(input, wfp, wctx)
+    }
+    if op == DSS_OP_REGION_DUP_FD {
+        return dss_op_region_dup_fd(input, wfp, wctx)
+    }
+    if op == DSS_OP_REGION_WIN_DUP_TO_PROC {
+        return dss_op_region_win_dup(input, wfp, wctx)
+    }
+    if op == DSS_OP_RL_MAP {
+        return dss_op_rl_map(input, wfp, wctx)
+    }
+    if op == DSS_OP_RL_MAP_FROM_GUARD {
+        return dss_op_rl_map_from_guard(input, wfp, wctx)
+    }
+    if op == DSS_OP_RL_CLOSE {
+        return dss_op_rl_close(input, wfp, wctx)
+    }
+    dos_proto_err(wfp, wctx, "unknown bsg_store opcode ${op}")
+}

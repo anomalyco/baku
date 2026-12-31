@@ -4,7 +4,7 @@
 //! the last immutable head. Never publish a transaction's private revisions.
 use super::{Document, NativeEngine, Result, ShimError};
 use crate::{SceneStore, scene};
-use ba_scene_graph::{Id, RevisionDelta, Snapshot};
+use ba_data_abi::scene_graph::{Id, RevisionDelta, Snapshot};
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},

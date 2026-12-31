@@ -221,16 +221,16 @@ fn sequence_png_profile(eng: &NativeEngine) -> Result<SequencePng, &'static str>
 pub(crate) enum SequenceProfile {
     Png(SequencePng),
     Exr {
-        format: ba_frames::FrameFormat,
+        format: ba_data_abi::frames::FrameFormat,
         depth: &'static str,
         mode: &'static str,
     },
 }
 
 impl SequenceProfile {
-    pub(crate) fn format(self) -> ba_frames::FrameFormat {
+    pub(crate) fn format(self) -> ba_data_abi::frames::FrameFormat {
         match self {
-            Self::Png(_) => ba_frames::FrameFormat::Png,
+            Self::Png(_) => ba_data_abi::frames::FrameFormat::Png,
             Self::Exr { format, .. } => format,
         }
     }
@@ -261,9 +261,9 @@ pub(super) fn sequence_profile_from_meta(
 ) -> Result<SequenceProfile, &'static str> {
     if meta.is_exr() {
         let format = if meta.is_multilayer_exr() {
-            ba_frames::FrameFormat::OpenExrMultilayer
+            ba_data_abi::frames::FrameFormat::OpenExrMultilayer
         } else {
-            ba_frames::FrameFormat::OpenExr
+            ba_data_abi::frames::FrameFormat::OpenExr
         };
         let depth = if meta.color_depth == "16" { "16" } else { "32" };
         let mode = match meta.color_mode.as_str() {
@@ -293,9 +293,9 @@ pub(crate) fn sequence_profile(eng: &NativeEngine) -> Result<SequenceProfile, &'
     match fmt.as_deref() {
         Some("OPEN_EXR") | Some("OPEN_EXR_MULTILAYER") => {
             let format = if fmt.as_deref() == Some("OPEN_EXR_MULTILAYER") {
-                ba_frames::FrameFormat::OpenExrMultilayer
+                ba_data_abi::frames::FrameFormat::OpenExrMultilayer
             } else {
-                ba_frames::FrameFormat::OpenExr
+                ba_data_abi::frames::FrameFormat::OpenExr
             };
             let depth = match rna_str(eng, "scene.render.image_settings.color_depth").as_deref() {
                 Some("16") => "16",
@@ -526,14 +526,14 @@ fn render_sequence_unit(
         } => {
             let explicit = super::scene_exr_passes_override(eng)?;
             let (vl_name, requested) = match format {
-                ba_frames::FrameFormat::OpenExrMultilayer => {
+                ba_data_abi::frames::FrameFormat::OpenExrMultilayer => {
                     super::resolve_exr_aov_passes(eng, explicit.as_deref())
                 }
-                ba_frames::FrameFormat::OpenExr => match explicit {
+                ba_data_abi::frames::FrameFormat::OpenExr => match explicit {
                     Some(list) => (super::active_view_layer_aov_passes(eng).0, list),
                     None => (String::new(), Vec::new()),
                 },
-                ba_frames::FrameFormat::Png => unreachable!(),
+                ba_data_abi::frames::FrameFormat::Png => unreachable!(),
             };
             let exr_codec = rna_str(eng, "scene.render.image_settings.exr_codec")
                 .unwrap_or_else(|| "ZIP".into());
@@ -804,7 +804,7 @@ impl<'a> FarmLane<'a> {
                 render_plan::checked_exr(
                     bytes,
                     self.dims,
-                    format == ba_frames::FrameFormat::OpenExrMultilayer,
+                    format == ba_data_abi::frames::FrameFormat::OpenExrMultilayer,
                 )
                 .map_err(|e| {
                     CommandError::new(
@@ -867,7 +867,7 @@ impl<'a> FarmLane<'a> {
         if let Some(out_dir) = &self.live_out_dir {
             let format = self
                 .expected
-                .map_or(ba_frames::FrameFormat::Png, |p| p.format());
+                .map_or(ba_data_abi::frames::FrameFormat::Png, |p| p.format());
             commit_frame_atomic(out_dir, self.frames[ordinal], format, bytes)?;
         }
         self.staged[ordinal] = true;
@@ -1080,7 +1080,7 @@ pub(super) struct SequenceFarm {
     pub worker: Option<Worker>,
     pub scene: SequenceScene,
     recipe: Recipe,
-    format: ba_frames::FrameFormat,
+    format: ba_data_abi::frames::FrameFormat,
     session: String,
     stage: TempDir,
     /// Optional final `--out_dir` where verified frames are atomically
@@ -1090,7 +1090,7 @@ pub(super) struct SequenceFarm {
     batch: Option<Batch>,
     pub mixed: bool,
     pub remote_device: Option<Device>,
-    pub provenance: ba_frames::Provenance,
+    pub provenance: ba_data_abi::frames::Provenance,
     pub rendered_here: bool,
     /// Captured before `Client::run` consumes the one-shot thread-local cloud permit.
     pub skip_home: bool,
@@ -1149,10 +1149,10 @@ fn atomic_write_file(dir: &Path, dst: &Path, bytes: &[u8]) -> Result<(), Command
 fn commit_frame_atomic(
     out_dir: &Path,
     frame: i32,
-    format: ba_frames::FrameFormat,
+    format: ba_data_abi::frames::FrameFormat,
     bytes: &[u8],
 ) -> Result<(), CommandError> {
-    let dst = ba_frames::path_for(out_dir, frame, format);
+    let dst = ba_data_abi::frames::path_for(out_dir, frame, format);
     atomic_write_file(out_dir, &dst, bytes)
 }
 
@@ -1160,7 +1160,7 @@ fn resume_key(
     scene_bytes: Option<&[u8]>,
     pin: Option<&RemoteScenePin>,
     recipe: Recipe,
-    format: ba_frames::FrameFormat,
+    format: ba_data_abi::frames::FrameFormat,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(RESUME_MAGIC);
@@ -1243,15 +1243,15 @@ impl SequenceFarm {
             .iter()
             .map(|&frame| {
                 (
-                    ba_frames::path_for(self.directory(), frame, self.format),
-                    ba_frames::path_for(dir, frame, self.format),
+                    ba_data_abi::frames::path_for(self.directory(), frame, self.format),
+                    ba_data_abi::frames::path_for(dir, frame, self.format),
                 )
             })
             .collect();
         let cached_json = self.directory().join("frames.json").is_file();
         let cached_bin = self
             .directory()
-            .join(ba_frames::binary::MANIFEST_FILE)
+            .join(ba_data_abi::frames::binary::MANIFEST_FILE)
             .is_file();
         let cached = cached_json || cached_bin;
         if cached_json {
@@ -1261,8 +1261,8 @@ impl SequenceFarm {
         }
         if cached_bin {
             for name in [
-                ba_frames::binary::REPORT_FILE,
-                ba_frames::binary::MANIFEST_FILE,
+                ba_data_abi::frames::binary::REPORT_FILE,
+                ba_data_abi::frames::binary::MANIFEST_FILE,
             ] {
                 files.push((self.directory().join(name), dir.join(name)));
             }
@@ -1278,7 +1278,7 @@ impl SequenceFarm {
                 if cached {
                     Ok(Vec::new())
                 } else {
-                    ba_frames::delivery_sidecars(dir)
+                    ba_data_abi::frames::delivery_sidecars(dir)
                 }
             },
             jobs::is_cancelled,
@@ -1370,7 +1370,7 @@ impl SequenceFarm {
             }
         };
         if self.worker.is_none() && matches!(completed.outcome, Outcome::Mixed(_)) {
-            self.provenance = ba_frames::Provenance::Mixed;
+            self.provenance = ba_data_abi::frames::Provenance::Mixed;
         }
         match completed.outcome {
             Outcome::Complete => {}
@@ -1426,7 +1426,7 @@ impl SequenceFarm {
                     .stage
                     .path()
                     .join(format!("{index:010}.{}", self.format.extension())),
-                ba_frames::path_for(stage, frame, self.format),
+                ba_data_abi::frames::path_for(stage, frame, self.format),
             )?;
             times.push(batch.elapsed_ms[index] as f64);
         }
@@ -1865,7 +1865,7 @@ fn run_with_worker_retry(
     eng: &mut NativeEngine,
     parent_dir: &Path,
     live_out_dir: Option<&Path>,
-    format: ba_frames::FrameFormat,
+    format: ba_data_abi::frames::FrameFormat,
     recipe: Recipe,
     frames: &[i32],
     chunk_size: u32,
@@ -1904,7 +1904,7 @@ fn run_with_worker_retry(
                 if !resumable.contains(&frame) {
                     continue;
                 }
-                let path = ba_frames::path_for(out_dir, frame, format);
+                let path = ba_data_abi::frames::path_for(out_dir, frame, format);
                 let Ok(bytes) = std::fs::read(&path) else {
                     continue;
                 };
@@ -1912,7 +1912,7 @@ fn run_with_worker_retry(
                     render_plan::checked_exr(
                         &bytes,
                         dims,
-                        format == ba_frames::FrameFormat::OpenExrMultilayer,
+                        format == ba_data_abi::frames::FrameFormat::OpenExrMultilayer,
                     )
                     .is_ok()
                 } else {
@@ -2385,7 +2385,7 @@ pub(crate) fn augment_ext_sources_from_session(
         extra_dirs.push(proj.join(".baku").join("extensions"));
     }
     let cwd = std::env::current_dir().ok();
-    let (discovered, _) = ba_ext::native_v2::discover_manifests(&extra_dirs, cwd.as_deref());
+    let (discovered, _) = ba_data_abi::ext::native_v2::discover_manifests(&extra_dirs, cwd.as_deref());
     for req in required {
         if out.iter().any(|s| s.id == req.id && s.target.is_none()) {
             continue;
@@ -2483,17 +2483,17 @@ pub(super) fn remote_only_local_error(session: &str, pin: &RemoteScenePin) -> Co
 pub(super) fn remote_file_format(
     params: &serde_json::Value,
     pin: &RemoteScenePin,
-) -> Result<ba_frames::FrameFormat, CommandError> {
+) -> Result<ba_data_abi::frames::FrameFormat, CommandError> {
     let meta = &pin.meta;
     let explicit = super::get_str(params, "file_format")?;
     let format = match explicit {
-        Some(raw) => ba_frames::FrameFormat::parse(raw).map_err(|_| {
+        Some(raw) => ba_data_abi::frames::FrameFormat::parse(raw).map_err(|_| {
             super::invalid(
                 format!("Unsupported file_format '{raw}'"),
                 "Use one of: PNG, OPEN_EXR, OPEN_EXR_MULTILAYER.",
             )
         })?,
-        None => ba_frames::FrameFormat::parse(&meta.file_format).map_err(|_| {
+        None => ba_data_abi::frames::FrameFormat::parse(&meta.file_format).map_err(|_| {
             CommandError::new(
                 ErrorCode::InternalError,
                 format!(
@@ -2768,7 +2768,7 @@ fn prepare_sequence_remote(
         batch: None,
         mixed: false,
         remote_device: None,
-        provenance: ba_frames::Provenance::Exact,
+        provenance: ba_data_abi::frames::Provenance::Exact,
         rendered_here: false,
         skip_home,
         wait_for_worker,
@@ -2975,7 +2975,7 @@ pub(super) fn prepare_sequence(
         .transpose()?;
     let format = sequence_profile(ctx.engine)
         .map(SequenceProfile::format)
-        .unwrap_or(ba_frames::FrameFormat::Png);
+        .unwrap_or(ba_data_abi::frames::FrameFormat::Png);
     Ok(Some(SequenceFarm {
         worker,
         scene,
@@ -2988,7 +2988,7 @@ pub(super) fn prepare_sequence(
         batch: None,
         mixed: false,
         remote_device: None,
-        provenance: ba_frames::Provenance::Exact,
+        provenance: ba_data_abi::frames::Provenance::Exact,
         rendered_here: false,
         skip_home,
         wait_for_worker,
@@ -3176,7 +3176,7 @@ pub(crate) fn run_sheet(
         ctx.engine,
         sheet_root.path(),
         None,
-        ba_frames::FrameFormat::Png,
+        ba_data_abi::frames::FrameFormat::Png,
         recipe,
         frames,
         TILE_CHUNK,
@@ -4336,7 +4336,7 @@ fn pinned_worker_sequence_and_sheet_never_fall_back_and_reuse_verified() {
         );
         assert!(seen_devices.lock().unwrap().iter().all(|&d| d == expected_gpu));
         for f in [1, 2, 3] {
-            let p = ba_frames::path_for(out_dir.path(), f, ba_frames::FrameFormat::Png);
+            let p = ba_data_abi::frames::path_for(out_dir.path(), f, ba_data_abi::frames::FrameFormat::Png);
             assert_eq!(std::fs::read(&p).unwrap(), frame_png(f));
         }
     }
@@ -4383,8 +4383,8 @@ fn pinned_worker_sequence_and_sheet_never_fall_back_and_reuse_verified() {
         if matches!(step, Step::YieldAfterFirst) {
             // Streaming atomic commit preserves already-verified frame 1 on failure
             // while never writing unverified frame 2.
-            let f1 = ba_frames::path_for(out_dir.path(), 1, ba_frames::FrameFormat::Png);
-            let f2 = ba_frames::path_for(out_dir.path(), 2, ba_frames::FrameFormat::Png);
+            let f1 = ba_data_abi::frames::path_for(out_dir.path(), 1, ba_data_abi::frames::FrameFormat::Png);
+            let f2 = ba_data_abi::frames::path_for(out_dir.path(), 2, ba_data_abi::frames::FrameFormat::Png);
             assert_eq!(std::fs::read(&f1).unwrap(), frame_png(1));
             assert!(!f2.exists(), "unverified frame 2 must not be written");
         } else {
@@ -4725,7 +4725,7 @@ fn pinned_worker_survives_broker_restart_and_offline_but_rejects_unknown_and_rev
             vec![vec![10, 11, 12], vec![11, 12], vec![11, 12], vec![11, 12]]
         );
         for f in [10, 11, 12] {
-            let p = ba_frames::path_for(out_dir.path(), f, ba_frames::FrameFormat::Png);
+            let p = ba_data_abi::frames::path_for(out_dir.path(), f, ba_data_abi::frames::FrameFormat::Png);
             assert_eq!(std::fs::read(&p).unwrap(), png_for(f));
         }
     }
@@ -4992,7 +4992,7 @@ fn streaming_atomic_commit_preserves_verified_frames_on_failure_and_resumes_clea
 
     // Assert frames 1 & 2 are ALREADY atomically committed on disk in --out_dir!
     for f in [1, 2] {
-        let p = ba_frames::path_for(out_dir.path(), f, ba_frames::FrameFormat::Png);
+        let p = ba_data_abi::frames::path_for(out_dir.path(), f, ba_data_abi::frames::FrameFormat::Png);
         assert!(
             p.is_file(),
             "verified frame {f} must be committed immediately to out_dir even when run fails"
@@ -5000,7 +5000,7 @@ fn streaming_atomic_commit_preserves_verified_frames_on_failure_and_resumes_clea
         assert_eq!(std::fs::read(&p).unwrap(), png_for_frame(f));
     }
     assert!(
-        !ba_frames::path_for(out_dir.path(), 3, ba_frames::FrameFormat::Png).exists(),
+        !ba_data_abi::frames::path_for(out_dir.path(), 3, ba_data_abi::frames::FrameFormat::Png).exists(),
         "unverified frame 3 must not exist yet"
     );
     // Ensure zero stray .part files were left behind.
@@ -5037,7 +5037,7 @@ fn streaming_atomic_commit_preserves_verified_frames_on_failure_and_resumes_clea
         "resume must dispatch ONLY missing frames [3, 4] and reuse committed [1, 2]"
     );
     for f in 1..=4 {
-        let p = ba_frames::path_for(out_dir.path(), f, ba_frames::FrameFormat::Png);
+        let p = ba_data_abi::frames::path_for(out_dir.path(), f, ba_data_abi::frames::FrameFormat::Png);
         assert_eq!(std::fs::read(&p).unwrap(), png_for_frame(f));
     }
     assert!(

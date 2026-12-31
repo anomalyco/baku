@@ -2970,7 +2970,7 @@ mod tests {
             surface.nodes.values().any(|n| {
                 n.ty == "principled_bsdf"
                     && n.params.get("subsurface_method")
-                        == Some(&ba_scene_graph::shader::Value::Enum(
+                        == Some(&ba_data_abi::scene_graph::shader::Value::Enum(
                             "random_walk".to_owned(),
                         ))
             }),
@@ -3241,14 +3241,14 @@ mod tests {
             .find(|(_, n)| n.ty == "principled_bsdf")
             .expect("snow body");
         let shade = |state: [f32; 4]| {
-            let probe = ba_scene_graph::shader::probe::Probe {
+            let probe = ba_data_abi::scene_graph::shader::probe::Probe {
                 graph: surface,
                 attribute: &|name| (name == "snow_state").then_some(state),
                 ramp: &|hash| eval.resources.bytes(*hash).map(<[u8]>::to_vec),
                 position: [0.31, -0.12, 0.24],
                 normal: [0.0, 0.0, 1.0],
                 view_distance: 1.5,
-                ray: ba_scene_graph::shader::probe::Ray::Camera,
+                ray: ba_data_abi::scene_graph::shader::probe::Ray::Camera,
             };
             ["base_color", "roughness", "subsurface_weight", "subsurface_scale"]
                 .map(|inlet| probe.input(body, inlet).unwrap())

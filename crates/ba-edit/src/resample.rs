@@ -225,7 +225,7 @@ mod tests {
             }
         }
         assert_eq!(
-            ba_frames::sha256(&bytes),
+            ba_data_abi::frames::sha256(&bytes),
             "49d088c961be97ae6c6b2aac0d3e6874d83397b3273e37ab9b0d517eba570659"
         );
         Ok(())

@@ -10,7 +10,7 @@ mod targets;
 
 use super::inspect::{inspect_op, scene_facts, scene_samples};
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
-use ba_blend::Value as Record;
+use ba_data_abi::blend::Value as Record;
 use ba_core::dom::NativeEngine;
 use ba_core::engine_abi::CommandError;
 use serde_json::{Value, json};
@@ -342,7 +342,7 @@ mod tests {
     use super::super::inspect::drivers;
     use super::*;
     use crate::native_core_ops::testkit::Harness;
-    use ba_blend::Blend;
+    use ba_data_abi::blend::Blend;
     use ba_core::dom::{Handle, Kind, NativeEngine};
     use ba_core::engine_abi::ErrorCode;
 

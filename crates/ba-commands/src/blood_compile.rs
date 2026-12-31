@@ -587,7 +587,7 @@ pub fn check_missing_extension_imports(
         None
     };
     let cwd = project_cwd.or(fallback_cwd.as_deref());
-    let searched = ba_ext::native_v2::default_search_dirs(&[], cwd);
+    let searched = ba_data_abi::ext::native_v2::default_search_dirs(&[], cwd);
 
     let mut msg = String::new();
     for (pkg, file, line_no) in &missing {
@@ -629,14 +629,14 @@ pub fn check_missing_extension_imports_in(
     check_missing_extension_imports(source, display_name, modules, &ext_pkg_names, project_cwd)
 }
 
-fn discover_blood_ext_packages(project_cwd: Option<&Path>) -> Vec<ba_ext::native_v2::BloodPackageSpec> {
+fn discover_blood_ext_packages(project_cwd: Option<&Path>) -> Vec<ba_data_abi::ext::native_v2::BloodPackageSpec> {
     let fallback_cwd = if project_cwd.is_none() {
         std::env::current_dir().ok()
     } else {
         None
     };
     let cwd = project_cwd.or(fallback_cwd.as_deref());
-    let (manifests, _errors) = ba_ext::native_v2::discover_manifests(&[], cwd);
+    let (manifests, _errors) = ba_data_abi::ext::native_v2::discover_manifests(&[], cwd);
     let mut pkgs: Vec<_> = manifests
         .into_iter()
         .filter_map(|m| m.blood_package)

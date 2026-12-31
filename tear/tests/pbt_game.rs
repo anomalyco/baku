@@ -836,7 +836,7 @@ fn gltf_multi_uv_skinned_rig_roundtrip() {
                             mesh.uv_maps.iter().map(|m| &m.name).collect::<Vec<_>>()
                         )
                     });
-                    assert_eq!(layer.domain, ba_blend::mesh::MeshDomain::Corner);
+                    assert_eq!(layer.domain, ba_data_abi::blend::mesh::MeshDomain::Corner);
                     assert_eq!(layer.values.len(), 6);
                     for corner in 0..6 {
                         let raw_vertex = mesh.corner_verts[corner] as usize;
@@ -853,7 +853,7 @@ fn gltf_multi_uv_skinned_rig_roundtrip() {
                 let color_layer = mesh
                     .colors
                     .iter()
-                    .find(|layer| layer.domain == ba_blend::mesh::MeshDomain::Corner)
+                    .find(|layer| layer.domain == ba_data_abi::blend::mesh::MeshDomain::Corner)
                     .expect("imported corner colour layer");
                 assert_eq!(color_layer.values.len(), 6);
                 for corner in 0..6 {

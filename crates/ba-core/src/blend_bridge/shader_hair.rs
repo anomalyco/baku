@@ -2,8 +2,8 @@
 //! The worker selects keys only while the proxy's positions and topology match.
 use super::super::geometry::color_bytes;
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use ba_blend::{Blend, Value, mesh::Mesh};
-use ba_scene_graph::{Id, Scene, shader::Value as ShaderValue, wire};
+use ba_data_abi::blend::{Blend, Value, mesh::Mesh};
+use ba_data_abi::scene_graph::{Id, Scene, shader::Value as ShaderValue, wire};
 use std::collections::{BTreeMap, HashSet};
 
 const DEFAULT_RADIUS: f32 = 0.01;
@@ -184,7 +184,7 @@ fn strands(file: &Blend<'_>, cv: Value<'_>, cached_proxy: Option<&Mesh>) -> Resu
     let proxy = match cached_proxy {
         Some(proxy) => proxy,
         None => {
-            let Some(built) = ba_blend::strands::try_render_proxy(file, cv.old())? else {
+            let Some(built) = ba_data_abi::blend::strands::try_render_proxy(file, cv.old())? else {
                 return Ok(None);
             };
             owned_proxy = built;
@@ -259,7 +259,7 @@ fn strands(file: &Blend<'_>, cv: Value<'_>, cached_proxy: Option<&Mesh>) -> Resu
 pub(in crate::blend_bridge) fn stage_attributes(
     file: &Blend<'_>,
     scene: &mut Scene,
-    objects: &[ba_blend::scene::Object],
+    objects: &[ba_data_abi::blend::scene::Object],
     object_id: &impl Fn(u64) -> Id,
     reused_slots: &std::collections::HashMap<Id, &[Id]>,
 ) -> Result<()> {
@@ -308,7 +308,7 @@ pub(in crate::blend_bridge) fn stage_attributes(
         if !uses_uv && wanted.is_empty() {
             continue;
         }
-        let Some((points, strands, attributes)) = ba_blend::strands::try_attributes(cv)
+        let Some((points, strands, attributes)) = ba_data_abi::blend::strands::try_attributes(cv)
             .with_context(|| format!("Curves '{}': reading strand attributes", cv.id_name()))?
         else {
             continue;

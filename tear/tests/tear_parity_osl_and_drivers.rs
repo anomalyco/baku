@@ -11,9 +11,9 @@
 #[path = "support/blend53.rs"]
 mod blend53;
 
-use ba_blend::Blend;
+use ba_data_abi::blend::Blend;
 use ba_core::dom::{Handle, Kind, NativeEngine};
-use ba_scene_graph::Scene;
+use ba_data_abi::scene_graph::Scene;
 use blend53::BlendPatch;
 use serde_json::json;
 use std::fs;
@@ -285,7 +285,7 @@ shader tint_scale(
             .any(|l| l.dst == bsdf_id && l.inlet == "base_color");
         let folded_to_scaled = matches!(
             bsdf_node.params.get("base_color"),
-            Some(ba_scene_graph::shader::Value::F3(c))
+            Some(ba_data_abi::scene_graph::shader::Value::F3(c))
                 if (c[0] - 0.4).abs() < 1e-3 && (c[1] - 0.8).abs() < 1e-3 && (c[2] - 1.6).abs() < 1e-3
         );
         assert!(

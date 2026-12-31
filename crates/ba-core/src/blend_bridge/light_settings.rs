@@ -2,8 +2,8 @@
 //! Light linking runtime indices are evaluated data. Build the sets from
 //! authored receiver/blocker collections rather than reading saved pointers.
 use crate::blend_bridge::rigs::ObjectNames;
-use ba_blend::{Blend, Value};
-use ba_scene_graph::{Scene, wire};
+use ba_data_abi::blend::{Blend, Value};
+use ba_data_abi::scene_graph::{Scene, wire};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) fn properties<'a>(id: Value<'a>, name: &str) -> Option<Value<'a>> {
@@ -381,7 +381,7 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {
 pub(in crate::blend_bridge) fn sync_with_ids(
     file: &Blend<'_>,
     scene: &mut Scene,
-    object_id: &impl Fn(u64) -> ba_scene_graph::Id,
+    object_id: &impl Fn(u64) -> ba_data_abi::scene_graph::Id,
 ) {
     let Some((mut data, default_header)) = settings_header(file, scene, b"BALIT002") else {
         return;

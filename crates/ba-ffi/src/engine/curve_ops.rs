@@ -99,8 +99,8 @@ pub(crate) fn read(ctx: &EngineCtx<'_>, id: u32) -> Result<CurvesData> {
     let mut offsets = Vec::with_capacity(curve_count + 1);
     for chunk in off_bytes[..need].as_chunks::<4>().0 {
         let v = match endian {
-            ba_blend::Endian::Little => i32::from_le_bytes(*chunk),
-            ba_blend::Endian::Big => i32::from_be_bytes(*chunk),
+            ba_data_abi::blend::Endian::Little => i32::from_le_bytes(*chunk),
+            ba_data_abi::blend::Endian::Big => i32::from_be_bytes(*chunk),
         };
         let u = u32::try_from(v).map_err(|_| invalid("negative curve offset"))?;
         offsets.push(u);
@@ -191,7 +191,7 @@ pub(crate) fn set_shape(ctx: &mut EngineCtx<'_>, shape: u32, subdivisions: u32) 
 pub(crate) fn restore_curves(
     bytes: &[u8],
     doc: &crate::Document,
-    snapshot: &ba_blend::writer::Scene,
+    snapshot: &ba_data_abi::blend::writer::Scene,
 ) -> Result<Vec<u8>> {
     let mut engine = dom(NativeEngine::from_bytes(bytes))?;
     for (&id, strands) in &doc.film.objects.curves {

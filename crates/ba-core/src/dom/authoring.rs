@@ -4,7 +4,7 @@
 
 use super::edit::{Edit, Key};
 use super::{Handle, Kind, NativeEngine, Result, ShimError, unique_name};
-use ba_blend::{Endian, Value as Record};
+use ba_data_abi::blend::{Endian, Value as Record};
 use glam::{Mat4, Vec3};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -359,7 +359,7 @@ impl NativeEngine {
         let mut points = base_positions.clone();
         if from_mix
             && existing_key_old != 0
-            && let Ok(Some(sk)) = ba_blend::shape::shape_keys(self.value(mesh_h)?)
+            && let Ok(Some(sk)) = ba_data_abi::blend::shape::shape_keys(self.value(mesh_h)?)
             && sk.relative
             && !sk.blocks.is_empty()
         {
@@ -1436,7 +1436,7 @@ impl NativeEngine {
             let mut remap: HashMap<u64, u64> = HashMap::with_capacity(owned_data.len() + 1);
             remap.insert(src_old, new_id.old);
 
-            let mut cloned_data: Vec<(Key, ba_blend::Block)> = Vec::with_capacity(owned_data.len());
+            let mut cloned_data: Vec<(Key, ba_data_abi::blend::Block)> = Vec::with_capacity(owned_data.len());
             for b in &owned_data {
                 let payload = e.file.payload(b);
                 let dk = if b.sdna == 0 {
@@ -1462,10 +1462,10 @@ impl NativeEngine {
             let ptr_size = e.file.header().pointer_size;
             let endian = e.file.header().endian;
             let pointer_offsets =
-                |dna: &ba_blend::Dna, sdna: usize, count: usize| -> Vec<(usize, bool)> {
+                |dna: &ba_data_abi::blend::Dna, sdna: usize, count: usize| -> Vec<(usize, bool)> {
                     let mut offs = Vec::new();
                     fn walk(
-                        dna: &ba_blend::Dna,
+                        dna: &ba_data_abi::blend::Dna,
                         sdna: usize,
                         base: usize,
                         ptr_size: usize,

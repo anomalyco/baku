@@ -13,7 +13,7 @@ bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
 glam = "0.30"
 pollster = "0.4"
 rayon = "1"
-ba-frames = { path = "../ba-frames" }
+ba-data-abi = { path = "../ba-data-abi", features = ["frames"] }
 ba-imaging = { path = "../ba-imaging" }
 serde.workspace = true
 serde_json.workspace = true

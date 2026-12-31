@@ -19,12 +19,12 @@ fn scene_graph_properties() {
     assert!(status.success(), "P-SG-1..6");
 }
 #[cfg(feature = "standalone-pbt")]
-#[path = "../../crates/ba-scene-graph/tests/common/mod.rs"]
+#[path = "support/bsg_common.rs"]
 mod common;
 #[cfg(feature = "standalone-pbt")]
 mod bsg {
     use super::common::*;
-    use ba_scene_graph::{lease::*, *};
+    use ba_data_abi::scene_graph::{lease::*, *};
     use std::{
         io::{Read, Write},
         process::{Command, Stdio},

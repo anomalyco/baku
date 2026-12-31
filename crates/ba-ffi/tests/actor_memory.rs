@@ -2,7 +2,7 @@
 //! drags a slider. Counted to the byte, so that a small leak fails as surely as a large one.
 
 use ba_core::dom::{Kind, NativeEngine};
-use ba_ext::native_v2::{host_target_triple, target_lib_filenames};
+use ba_data_abi::ext::native_v2::{host_target_triple, target_lib_filenames};
 use ba_ffi::*;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ffi::CString;
@@ -119,8 +119,8 @@ fn ok(status: BaStatus) {
 }
 
 fn load(out: &Path, blood: &Path) {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let source = crates.join("ba-ext/testdata/actor_ext");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    let source = repo.join("blood/ba-ext/testdata/actor_ext");
     copy_dir(&source, out);
     let target = host_target_triple();
     let filename = target_lib_filenames("baku_test_actor", &target)

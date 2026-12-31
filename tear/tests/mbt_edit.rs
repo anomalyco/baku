@@ -125,7 +125,7 @@ struct Machine {
 }
 
 fn open(root: &Path) -> Result<Project> {
-    Ok(Project::open(root)?.with_store(ba_frames::Store::new(root.join(".test-source"))))
+    Ok(Project::open(root)?.with_store(ba_data_abi::frames::Store::new(root.join(".test-source"))))
 }
 
 impl Machine {
@@ -140,7 +140,7 @@ impl Machine {
             for i in 0..14 {
                 let source = origin + i32::from(i);
                 let id = base + i;
-                edit::bars(id).save(ba_frames::path(&dir, source))?;
+                edit::bars(id).save(ba_data_abi::frames::path(&dir, source))?;
                 // One trigger per source picture. Its identity can be
                 // compared directly with the ID decoded from the movie.
                 events.push(json!({"id":format!("hit{id}"),"kind":"contact",
@@ -235,7 +235,7 @@ impl Machine {
         for (name, k) in &self.state.bin {
             let src = self.p.directory().join(format!("v{k}.wav"));
             ensure!(
-                self.p.asset(name)?.blob.sha256 == ba_frames::file_hash(&src)?,
+                self.p.asset(name)?.blob.sha256 == ba_data_abi::frames::file_hash(&src)?,
                 "M-EDIT-2: bin {name}"
             );
         }

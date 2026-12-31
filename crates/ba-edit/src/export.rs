@@ -227,7 +227,7 @@ fn stems(project: &Project, t: &Timeline, dir: &Path, ids: &[String]) -> Result<
         return Ok(vec![]);
     }
     let header = header(samples)?;
-    let keys = ba_frames::key("export-keys:v1", &dialogue)?;
+    let keys = ba_data_abi::frames::key("export-keys:v1", &dialogue)?;
     let workers = parallel::workers(0);
     let mut files = Vec::new();
     for &(i, _) in &selected {
@@ -302,7 +302,7 @@ fn stems(project: &Project, t: &Timeline, dir: &Path, ids: &[String]) -> Result<
             // prints only, with the picture boundary and dry sidechains pinned.
             if !s.fx.is_empty() && from == lo && to == hi && to - from <= 480_000 {
                 let id =
-                    ba_frames::key("export-pcm24:v2", &(s, n, s.duck.as_ref().map(|_| &keys)))?;
+                    ba_data_abi::frames::key("export-pcm24:v2", &(s, n, s.duck.as_ref().map(|_| &keys)))?;
                 let pcm = crate::cache::cached(&project.state, &id, || {
                     let mut data = Vec::with_capacity((to - from) * 6);
                     print(&mut data)?;
@@ -326,7 +326,7 @@ fn stems(project: &Project, t: &Timeline, dir: &Path, ids: &[String]) -> Result<
             &s.id,
             json!({"id":s.id,"path":name,"role":s.role,"sample_rate":48_000,"channels":2,
             "codec":"pcm_s24le","samples":samples,"start_offset_samples":0,
-            "sha256":ba_frames::file_hash(&files[i].0)?}),
+            "sha256":ba_data_abi::frames::file_hash(&files[i].0)?}),
         ))
     })?;
     audio.sort_unstable_by_key(|x| x.0);
@@ -400,7 +400,7 @@ fn compose(p: &Project, t: &Timeline, dir: &Path) -> Result<()> {
             bail!("render missing scene frames {frames:?} to the shared store first")
         },
         true,
-        &ba_frames::Versions::default(),
+        &ba_data_abi::frames::Versions::default(),
     )?;
     let (files, events, audio) = std::thread::scope(|scope| -> Result<_> {
         let sound = scope.spawn(|| stems(p, t, dir, &[]));

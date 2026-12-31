@@ -790,8 +790,8 @@ mod tests {
     /// `bytes` with the integer `value` written over `field` of `record`, `width` bytes wide.
     fn poke(
         bytes: &mut [u8],
-        file: &ba_blend::Blend<'_>,
-        record: ba_blend::Value<'_>,
+        file: &ba_data_abi::blend::Blend<'_>,
+        record: ba_data_abi::blend::Value<'_>,
         field: &str,
         value: u64,
         width: usize,

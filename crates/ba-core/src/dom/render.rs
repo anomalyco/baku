@@ -7,7 +7,7 @@ use crate::{
     preview_raster::{self, Camera, Projection},
     schema_oracle,
 };
-use ba_scene_graph::Snapshot;
+use ba_data_abi::scene_graph::Snapshot;
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use serde_json::{Value, json};
 use std::{
@@ -181,8 +181,8 @@ struct CachedPolyDigest {
 
 #[derive(Clone)]
 struct CachedInstanceCloud {
-    entity: ba_scene_graph::Id,
-    geometry: ba_scene_graph::Id,
+    entity: ba_data_abi::scene_graph::Id,
+    geometry: ba_data_abi::scene_graph::Id,
     transforms: Arc<[[f32; 12]]>,
     colors: Option<Arc<[[f32; 4]]>>,
     last_gen: u64,
@@ -190,8 +190,8 @@ struct CachedInstanceCloud {
 
 #[derive(Clone)]
 struct CachedPointCloud {
-    entity: ba_scene_graph::Id,
-    material: ba_scene_graph::Id,
+    entity: ba_data_abi::scene_graph::Id,
+    material: ba_data_abi::scene_graph::Id,
     flags: u32,
     points: Arc<[[f32; 4]]>,
     colors: Option<Arc<[[f32; 4]]>>,
@@ -356,7 +356,7 @@ fn hash_preview_polygons(poly: &crate::blend_bridge::PreviewPolygons) -> [u8; 32
 }
 
 fn preview_mesh_key(
-    record: &ba_scene_graph::MeshRecord,
+    record: &ba_data_abi::scene_graph::MeshRecord,
     slot_volume: &[bool],
     poly_digest: Option<&[u8; 32]>,
 ) -> preview_raster::MeshKey {
@@ -471,7 +471,7 @@ fn decode_bsg_positions(raw: &[[u8; 12]]) -> Vec<[f32; 3]> {
 
 fn build_prepared_mesh(
     key: preview_raster::MeshKey,
-    view: &ba_scene_graph::MeshView<'_>,
+    view: &ba_data_abi::scene_graph::MeshView<'_>,
     poly: Option<&crate::blend_bridge::PreviewPolygons>,
     slot_volume: &[bool],
     slot_count: usize,
@@ -532,12 +532,12 @@ fn build_prepared_mesh(
 
 fn cached_preview_mesh(
     snapshot: &Snapshot,
-    mesh_entity: &ba_scene_graph::Entity,
-    geometry: ba_scene_graph::Id,
+    mesh_entity: &ba_data_abi::scene_graph::Entity,
+    geometry: ba_data_abi::scene_graph::Id,
     poly_map: Option<&crate::blend_bridge::PreviewPolygonMap>,
     cache: &Mutex<PreviewMeshCache>,
     frame_gen: u64,
-    is_vol: &mut impl FnMut(ba_scene_graph::Id) -> bool,
+    is_vol: &mut impl FnMut(ba_data_abi::scene_graph::Id) -> bool,
 ) -> Result<Option<Arc<preview_raster::PreparedMesh>>> {
     let Some(view) = snapshot.mesh_view(geometry) else {
         return Ok(None);
@@ -594,8 +594,8 @@ fn preview_scene_with_sidecar(
         .unwrap_or_else(|e| e.into_inner())
         .begin_frame();
     let poly_map = sidecar.map(crate::blend_bridge::BlendSidecar::polygons_map);
-    let mut volume_cache: HashMap<ba_scene_graph::Id, bool> = HashMap::new();
-    let mut is_vol = |mat_id: ba_scene_graph::Id| -> bool {
+    let mut volume_cache: HashMap<ba_data_abi::scene_graph::Id, bool> = HashMap::new();
+    let mut is_vol = |mat_id: ba_data_abi::scene_graph::Id| -> bool {
         *volume_cache
             .entry(mat_id)
             .or_insert_with(|| is_volume_only_material(snapshot, mat_id))
@@ -1300,7 +1300,7 @@ impl NativeEngine {
     }
 
     /// Material names by their ID in [`Self::snapshot`].
-    pub fn material_names(&self) -> HashMap<ba_scene_graph::Id, String> {
+    pub fn material_names(&self) -> HashMap<ba_data_abi::scene_graph::Id, String> {
         let evaluated = self.doc.evaluated.iter().flat_map(|s| s.material_names());
         self.doc.file.material_names().chain(evaluated).collect()
     }
@@ -1375,7 +1375,7 @@ fn affine_columns(affine: &[f32; 12]) -> [Vec3; 3] {
 /// True when a BSG1 material graph contains only Cycles volume closures
 /// (`BACL0001` / `BACL0002` with kind 1..=3: absorption, scatter, principled
 /// volume) and no surface shader, such as a fog/haze domain box.
-fn is_volume_only_material(snapshot: &Snapshot, material_id: ba_scene_graph::Id) -> bool {
+fn is_volume_only_material(snapshot: &Snapshot, material_id: ba_data_abi::scene_graph::Id) -> bool {
     if material_id == [0; 16] {
         return false;
     }
@@ -1420,7 +1420,7 @@ fn is_volume_only_material(snapshot: &Snapshot, material_id: ba_scene_graph::Id)
                     .and_then(|l| graph.nodes.get(&l.src))
                     .and_then(|tex| tex.params.get("filename").or_else(|| tex.params.get("image")))
                     .and_then(|val| match val {
-                        ba_scene_graph::shader::Value::Asset(h) => snapshot
+                        ba_data_abi::scene_graph::shader::Value::Asset(h) => snapshot
                             .bytes(*h)
                             .or_else(|| snapshot.asset(h[..16].try_into().ok()?)),
                         _ => None,
@@ -1444,10 +1444,10 @@ fn is_volume_only_material(snapshot: &Snapshot, material_id: ba_scene_graph::Id)
 
 fn entity_slot_ids(
     snapshot: &Snapshot,
-    entity: &ba_scene_graph::Entity,
-    mesh_slots: &[ba_scene_graph::Id],
-) -> Vec<ba_scene_graph::Id> {
-    if entity.override_slots != ba_scene_graph::NULL
+    entity: &ba_data_abi::scene_graph::Entity,
+    mesh_slots: &[ba_data_abi::scene_graph::Id],
+) -> Vec<ba_data_abi::scene_graph::Id> {
+    if entity.override_slots != ba_data_abi::scene_graph::NULL
         && let Some(bytes) = snapshot.bytes(entity.override_slots)
     {
         return bytes
@@ -1472,9 +1472,9 @@ fn preview_mesh_inner(
     sidecar: Option<&crate::blend_bridge::BlendSidecar>,
 ) -> Result<Mesh> {
     let mut mesh = Mesh::default();
-    let mut volume_cache: std::collections::HashMap<ba_scene_graph::Id, bool> =
+    let mut volume_cache: std::collections::HashMap<ba_data_abi::scene_graph::Id, bool> =
         std::collections::HashMap::new();
-    let mut is_vol = |mat_id: ba_scene_graph::Id| -> bool {
+    let mut is_vol = |mat_id: ba_data_abi::scene_graph::Id| -> bool {
         *volume_cache
             .entry(mat_id)
             .or_insert_with(|| is_volume_only_material(snapshot, mat_id))

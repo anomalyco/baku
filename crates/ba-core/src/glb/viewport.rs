@@ -2,11 +2,11 @@
 //! Keep the direct MESH inspection API on its original object domain.
 use crate::blend_bridge::{animation, key, matrix, world_transform};
 use anyhow::{Result, ensure};
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     scene::{InstanceLimits, InstanceMode, ObjectType},
 };
-use ba_scene_graph::{Entity, Id, MaterialGraph, Scene};
+use ba_data_abi::scene_graph::{Entity, Id, MaterialGraph, Scene};
 use std::collections::{HashMap, HashSet};
 
 pub(super) fn append(
@@ -45,9 +45,9 @@ pub(super) fn append(
                 return None;
             }
             let mesh = match o.ty {
-                ObjectType::Font => ba_blend::font::tessellate(file, o.data),
-                ObjectType::Curve => ba_blend::curves::tessellate(file, o.data),
-                _ => ba_blend::metaballs::tessellate(file, o.data),
+                ObjectType::Font => ba_data_abi::blend::font::tessellate(file, o.data),
+                ObjectType::Curve => ba_data_abi::blend::curves::tessellate(file, o.data),
+                _ => ba_data_abi::blend::metaballs::tessellate(file, o.data),
             }?;
             if mesh.corner_verts.is_empty()
                 || mesh.corner_verts.len().max(mesh.positions.len()) > budget

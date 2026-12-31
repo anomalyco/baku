@@ -1,0 +1,385 @@
+namespace ba_scene_graph
+
+// Evaluates the scalar and colour part of a material graph at one point.
+//
+// Textures return a smooth stand-in that depends on their coordinates and
+// scale only, so a pattern that swims shows up as a changed value.
+
+/// What asks for the shading.
+@derive(Copy)
+pub enum Ray {
+    Camera
+    /// A ray towards a light that met this surface after so many metres.
+    Shadow(f32)
+}
+
+/// The surface point being shaded.
+pub struct Probe {
+    pub graph: view MaterialGraph
+    /// Point attribute by name, without .cycles.attr.
+    pub attribute: Map<str, [f32; 4]>
+    /// Colour ramp bytes (rows of four floats) by content hash.
+    pub ramp: Map<HashKey32, Vec<u8>>
+    pub position: [f32; 3]
+    pub normal: [f32; 3]
+    pub view_distance: f32
+    pub ray: Ray
+}
+
+priv fn prb_mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+priv fn prb_wave(p: [f32; 4], scale: f32, seed: f32) -> f32 {
+    let a0 = std.f32.sin(scale * (p[0] * 1.0f32 + p[1] * 0.7f32 + p[2] * 0.4f32) + seed)
+    let a1 = std.f32.sin(scale * (p[0] * -0.6f32 + p[1] * 1.1f32 + p[2] * 0.8f32) + seed)
+    let a2 = std.f32.sin(scale * (p[0] * 0.3f32 + p[1] * -0.9f32 + p[2] * 1.3f32) + seed)
+    0.5f32 + 0.11f32 * (a0 + a1 + a2)
+}
+
+priv fn prb_len(v: [f32; 4]) -> f32 {
+    std.f32.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+}
+
+priv fn prb_node_idx(p: Probe, id: u32) -> u64 {
+    let i: u64 = 0u64
+    while i < p.graph.nodes.len() {
+        if p.graph.nodes[i].0 == id {
+            return i
+        }
+        i = i + 1u64
+    }
+    assert false
+    0u64
+}
+
+priv fn prb_param(p: Probe, id: u32, name: str) -> Option<ShaderValue> {
+    let idx = prb_node_idx(p, id)
+    p.graph.nodes[idx].1.params.lookup(name)
+}
+
+priv fn prb_get(p: Probe, id: u32, name: str, default: f32) -> [f32; 4] {
+    match p.input(id, name) {
+        .Some(v) => v
+        .None => [default; 4]
+    }
+}
+
+priv fn prb_num(p: Probe, id: u32, name: str, default: f32) -> f32 {
+    prb_get(p, id, name, default)[0]
+}
+
+priv fn prb_op(p: Probe, id: u32, name: str) -> str {
+    match prb_param(p, id, name) {
+        .Some(.Enum(op)) => op
+        _ => ""
+    }
+}
+
+priv fn prb_flag(p: Probe, id: u32, name: str) -> bool {
+    match prb_param(p, id, name) {
+        .Some(.Bool(b)) => b
+        _ => false
+    }
+}
+
+/// Value arriving at inlet, or None when nothing sets it.
+pub fn Probe.input(p: Probe, node: u32, inlet: str) -> Option<[f32; 4]> {
+    let i: u64 = 0u64
+    while i < p.graph.links.len() {
+        if p.graph.links[i].dst == node && p.graph.links[i].inlet == inlet {
+            let src = p.graph.links[i].src
+            let out_name = p.graph.links[i].out.clone()
+            return .Some(p.output(src, out_name))
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < p.graph.nodes.len() {
+        if p.graph.nodes[j].0 == node {
+            let param = p.graph.nodes[j].1.params.lookup(inlet)
+            if param is .Some(v) {
+                match v {
+                    .F32(f) => return .Some([f, f, f, f])
+                    .F3(v) => return .Some([v[0], v[1], v[2], 1.0f32])
+                    _ => return .None
+                }
+            }
+            return .None
+        }
+        j = j + 1u64
+    }
+    .None
+}
+
+pub fn Probe.output(p: Probe, id: u32, out: str) -> [f32; 4] {
+    let idx = prb_node_idx(p, id)
+    let ty: str = p.graph.nodes[idx].1.ty.clone()
+    if ty == "attribute" {
+        let name = match prb_param(p, id, "attribute") {
+            .Some(.Str(s)) => s
+            _ => {
+                assert false
+                return [0.0f32; 4]
+            }
+        }
+        let prefix: str = ".cycles.attr."
+        let attr_name: str = if name.starts_with(prefix) && name.len() >= prefix.len() {
+            name[prefix.len()..name.len()].clone()
+        } else {
+            name.clone()
+        }
+        let v = match p.attribute.lookup(attr_name) {
+            .Some(x) => x
+            .None => {
+                let m = prb_get(p, id, "missing", 0.0f32)
+                [m[0], m[1], m[2], prb_num(p, id, "missing_alpha", 0.0f32)]
+            }
+        }
+        if out == "alpha" {
+            return [v[3], v[3], v[3], v[3]]
+        }
+        if out == "fac" {
+            let f = (v[0] + v[1] + v[2]) / 3.0f32
+            return [f, f, f, f]
+        }
+        return v
+    }
+    if ty == "geometry" {
+        let g: [f32; 3] = if out == "position" { p.position } else { p.normal }
+        return [g[0], g[1], g[2], 1.0f32]
+    }
+    if ty == "texture_coordinate" {
+        return [p.position[0], p.position[1], p.position[2], 1.0f32]
+    }
+    if ty == "camera_info" {
+        let d = p.view_distance
+        return [d, d, d, d]
+    }
+    if ty == "light_path" {
+        let v: f32 = 0.0f32
+        let ray = p.ray
+        if out == "is_camera_ray" {
+            match ray {
+                .Camera => { v = 1.0f32 }
+                _ => {}
+            }
+        } else if out == "is_shadow_ray" {
+            match ray {
+                .Shadow(_) => { v = 1.0f32 }
+                _ => {}
+            }
+        } else if out == "ray_length" {
+            match ray {
+                .Shadow(length) => { v = length }
+                _ => {}
+            }
+        }
+        return [v, v, v, v]
+    }
+    if ty == "value" {
+        return prb_get(p, id, "value", 0.0f32)
+    }
+    if ty == "separate_color" || ty == "separate_xyz" {
+        let v: [f32; 4] = [0.0f32; 4]
+        let vc = p.input(id, "color")
+        let vv = p.input(id, "vector")
+        if vc is .Some(a) {
+            v = a
+        } else if vv is .Some(b) {
+            v = b
+        }
+        let k: u64 = 2u64
+        if out == "r" || out == "x" {
+            k = 0u64
+        } else if out == "g" || out == "y" {
+            k = 1u64
+        }
+        return [v[k], v[k], v[k], v[k]]
+    }
+    if ty == "map_range" {
+        let a = prb_num(p, id, "from_min", 0.0f32)
+        let b = prb_num(p, id, "from_max", 1.0f32)
+        let t = (prb_num(p, id, "value", 1.0f32) - a) / (b - a)
+        let clamp = match prb_param(p, id, "clamp") {
+            .Some(.Bool(flag)) => flag
+            _ => true
+        }
+        let tc = if clamp { std.f32.clamp(t, 0.0f32, 1.0f32) } else { t }
+        let r = prb_mix(prb_num(p, id, "to_min", 0.0f32), prb_num(p, id, "to_max", 1.0f32), tc)
+        return [r, r, r, r]
+    }
+    if ty == "math" {
+        let a = prb_num(p, id, "value1", 0.5f32)
+        let b = prb_num(p, id, "value2", 0.5f32)
+        let op = prb_op(p, id, "math_type")
+        let v: f32 = 0.0f32
+        if op == "add" || op == "" {
+            v = a + b
+        } else if op == "subtract" {
+            v = a - b
+        } else if op == "multiply" {
+            v = a * b
+        } else if op == "divide" {
+            v = a / b
+        } else if op == "maximum" {
+            v = std.f32.max(a, b)
+        } else if op == "minimum" {
+            v = std.f32.min(a, b)
+        } else if op == "greater_than" {
+            if a > b { v = 1.0f32 } else { v = 0.0f32 }
+        } else if op == "less_than" {
+            if a < b { v = 1.0f32 } else { v = 0.0f32 }
+        } else if op == "power" {
+            v = std.f32.pow(a, b)
+        } else {
+            assert false
+        }
+        let r = if prb_flag(p, id, "use_clamp") { std.f32.clamp(v, 0.0f32, 1.0f32) } else { v }
+        return [r, r, r, r]
+    }
+    if ty == "vector_math" {
+        let a = prb_get(p, id, "vector1", 0.0f32)
+        let b = prb_get(p, id, "vector2", 0.0f32)
+        let op = prb_op(p, id, "math_type")
+        let res: [f32; 4] = [0.0f32; 4]
+        let k: u64 = 0u64
+        if op == "add" || op == "" {
+            while k < 4u64 {
+                res[k] = a[k] + b[k]
+                k = k + 1u64
+            }
+        } else if op == "subtract" {
+            while k < 4u64 {
+                res[k] = a[k] - b[k]
+                k = k + 1u64
+            }
+        } else if op == "multiply" {
+            while k < 4u64 {
+                res[k] = a[k] * b[k]
+                k = k + 1u64
+            }
+        } else if op == "scale" {
+            let sc = prb_num(p, id, "scale", 1.0f32)
+            while k < 4u64 {
+                res[k] = a[k] * sc
+                k = k + 1u64
+            }
+        } else if op == "length" {
+            let l = prb_len(a)
+            while k < 4u64 {
+                res[k] = l
+                k = k + 1u64
+            }
+        } else if op == "normalize" {
+            let m = std.f32.max(prb_len(a), 1e-20f32)
+            while k < 4u64 {
+                res[k] = a[k] / m
+                k = k + 1u64
+            }
+        } else {
+            assert false
+        }
+        return res
+    }
+    if ty == "mix" || ty == "mix_color" {
+        let a: [f32; 4] = [0.0f32; 4]
+        let b: [f32; 4] = [0.0f32; 4]
+        let kind_name: str = ""
+        if ty == "mix" {
+            a = prb_get(p, id, "color1", 0.0f32)
+            b = prb_get(p, id, "color2", 0.0f32)
+            kind_name = "mix_type"
+        } else {
+            a = prb_get(p, id, "a", 0.0f32)
+            b = prb_get(p, id, "b", 0.0f32)
+            kind_name = "blend_type"
+        }
+        let t = std.f32.clamp(prb_num(p, id, "fac", 0.5f32), 0.0f32, 1.0f32)
+        let op = prb_op(p, id, kind_name)
+        let res: [f32; 4] = [0.0f32; 4]
+        let k: u64 = 0u64
+        if op == "mix" || op == "" {
+            while k < 4u64 {
+                res[k] = prb_mix(a[k], b[k], t)
+                k = k + 1u64
+            }
+        } else if op == "multiply" {
+            while k < 4u64 {
+                res[k] = prb_mix(a[k], a[k] * b[k], t)
+                k = k + 1u64
+            }
+        } else {
+            assert false
+        }
+        return res
+    }
+    if ty == "rgb_ramp" {
+        let t = std.f32.clamp(prb_num(p, id, "fac", 0.5f32), 0.0f32, 1.0f32)
+        let hash = match prb_param(p, id, "color_ramp") {
+            .Some(.Array(h)) => h
+            _ => {
+                assert false
+                return [0.0f32; 4]
+            }
+        }
+        let table = match p.ramp.lookup(h_to_key(hash)) {
+            .Some(v) => v
+            .None => {
+                assert false
+                return [0.0f32; 4]
+            }
+        }
+        let tv = table.view_of()
+        let row_count = tv.len() / 16u64
+        assert row_count >= 2u64
+        let at = t * (row_count - 1u64).to_f32()
+        let i = at.to_u64()
+        let last = row_count - 2u64
+        let i_clamped = if i > last { last } else { i }
+        let frac = at - i_clamped.to_f32()
+        let res: [f32; 4] = [0.0f32; 4]
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let v0 = std.f32.from_bits(std.bytes.load_u32_le(tv, i_clamped * 16u64 + 4u64 * k))
+            let v1 = std.f32.from_bits(std.bytes.load_u32_le(tv, (i_clamped + 1u64) * 16u64 + 4u64 * k))
+            res[k] = prb_mix(v0, v1, frac)
+            k = k + 1u64
+        }
+        return res
+    }
+    if ty == "noise_texture" || ty == "voronoi_texture" {
+        let pv = prb_get(p, id, "vector", 0.0f32)
+        let scale = prb_num(p, id, "scale", 1.0f32)
+        if out == "color" {
+            let res: [f32; 4] = [0.0f32; 4]
+            let k: u64 = 0u64
+            while k < 4u64 {
+                res[k] = prb_wave(pv, scale, 1.7f32 * k.to_f32())
+                k = k + 1u64
+            }
+            return res
+        }
+        let w = prb_wave(pv, scale, 0.0f32)
+        return [w, w, w, w]
+    }
+    if ty == "bump" {
+        let n: [f32; 4] = [0.0f32; 4]
+        let nv = p.input(id, "normal")
+        if nv is .Some(v) {
+            n = v
+        } else {
+            n = [p.normal[0], p.normal[1], p.normal[2], 1.0f32]
+        }
+        let h = prb_num(p, id, "strength", 1.0f32) * prb_num(p, id, "distance", 1.0f32) * prb_num(p, id, "height", 1.0f32)
+        let res: [f32; 4] = [0.0f32; 4]
+        let k: u64 = 0u64
+        while k < 4u64 {
+            res[k] = n[k] + h
+            k = k + 1u64
+        }
+        return res
+    }
+    assert false
+    [0.0f32; 4]
+}

@@ -133,8 +133,8 @@ struct FallbackCamera {
 }
 
 impl FallbackCamera {
-    fn transform(&self) -> ba_blend::writer::Transform {
-        ba_blend::writer::Transform {
+    fn transform(&self) -> ba_data_abi::blend::writer::Transform {
+        ba_data_abi::blend::writer::Transform {
             location: self.location,
             rotation: self.rotation,
             scale: self.scale,
@@ -497,7 +497,7 @@ fn fallback_translate_mesh_world(doc: &mut Document, id: u32, delta: Vec3) -> Re
     Ok(())
 }
 
-fn fallback_object_transform(doc: &Document, id: u32) -> Result<ba_blend::writer::Transform> {
+fn fallback_object_transform(doc: &Document, id: u32) -> Result<ba_data_abi::blend::writer::Transform> {
     match decode_fb_object(doc, id)? {
         FbObject::Mesh(mesh_id) => Ok(doc
             .scene
@@ -527,7 +527,7 @@ fn fallback_object_transform(doc: &Document, id: u32) -> Result<ba_blend::writer
 fn fallback_set_object_transform(
     doc: &mut Document,
     id: u32,
-    transform: ba_blend::writer::Transform,
+    transform: ba_data_abi::blend::writer::Transform,
 ) -> Result {
     match decode_fb_object(doc, id)? {
         FbObject::Mesh(mesh_id) => {
@@ -1363,7 +1363,7 @@ fn fallback_duplicate_object(
             let rigid = doc.film.objects.rigid.get(&mesh_id).cloned();
             let visibility = doc.film.objects.visibility.get(&mesh_id).copied();
             let parent = doc.film.parents.get(&mesh_id).copied();
-            doc.scene.meshes.push(ba_blend::writer::MeshObject {
+            doc.scene.meshes.push(ba_data_abi::blend::writer::MeshObject {
                 name,
                 transform,
                 geometry,
@@ -2152,7 +2152,7 @@ fn fallback_join_meshes(doc: &mut Document, target_id: u32, other_ids: &[u32]) -
             }
         }
     }
-    let geometry = ba_blend::writer::Geometry {
+    let geometry = ba_data_abi::blend::writer::Geometry {
         positions,
         edges: Vec::new(),
         face_offsets,

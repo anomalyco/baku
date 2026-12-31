@@ -6,7 +6,7 @@ use crate::native_core_ops::geom::math::M4;
 use crate::native_core_ops::support::{
     bool_param, not_found, shim, str_param, validation,
 };
-use ba_blend::Value as Record;
+use ba_data_abi::blend::Value as Record;
 use ba_core::dom::NativeEngine;
 use ba_core::engine_abi::CommandError;
 use serde_json::{Value, json};

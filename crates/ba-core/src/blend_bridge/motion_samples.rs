@@ -4,12 +4,12 @@
 use crate::blend_bridge::{animation, constraints, matrix, members, rigs, shapes, world_transform};
 use crate::dom::frame_data::{self, DeformSample};
 use anyhow::Result;
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend,
     mesh::Mesh,
     scene::{Object, ObjectType},
 };
-use ba_scene_graph::{Entity, Id, Scene, wire};
+use ba_data_abi::scene_graph::{Entity, Id, Scene, wire};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -140,7 +140,7 @@ fn sample_frame(
         let mut entity = Entity::new(id);
         entity.transform = world_transform(object);
         if matrix(entity.transform).determinant() == 0. {
-            entity.transform = ba_scene_graph::IDENTITY;
+            entity.transform = ba_data_abi::scene_graph::IDENTITY;
             for i in 0..3 {
                 entity.transform[i * 4 + 3] = object.matrix_world[3][i];
             }

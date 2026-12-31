@@ -1,0 +1,2401 @@
+namespace ba_data
+
+// Scene, collection-instance, material, node-tree, grease-pencil and GLB
+// operations (opcode range 0x0200..=0x027F).
+
+priv const bsc_OP_OBJECTS: u32 = 0x0200u32
+priv const bsc_OP_OBJECT: u32 = 0x0201u32
+priv const bsc_OP_OBJECT_WORLD: u32 = 0x0202u32
+priv const bsc_OP_CAMERAS: u32 = 0x0203u32
+priv const bsc_OP_CAMERA: u32 = 0x0204u32
+priv const bsc_OP_LIGHTS: u32 = 0x0205u32
+priv const bsc_OP_LIGHT: u32 = 0x0206u32
+priv const bsc_OP_WORLDS: u32 = 0x0207u32
+priv const bsc_OP_SET_FLOATS: u32 = 0x0208u32
+priv const bsc_OP_SET_I16: u32 = 0x0209u32
+priv const bsc_OP_SET_BASE_COLOR: u32 = 0x020Au32
+priv const bsc_OP_COLLECTIONS: u32 = 0x020Bu32
+priv const bsc_OP_COLLECTION_INSTANCES: u32 = 0x020Cu32
+priv const bsc_OP_LINKED_COLLECTION_INSTANCES: u32 = 0x020Du32
+priv const bsc_OP_OPEN_LINKED_FILES: u32 = 0x020Eu32
+priv const bsc_OP_LINKED_RESOLVE: u32 = 0x020Fu32
+priv const bsc_OP_LINKED_PATH: u32 = 0x0210u32
+priv const bsc_OP_CAMERA_FROM_VALUE: u32 = 0x0211u32
+priv const bsc_OP_LIGHT_FROM_VALUE: u32 = 0x0212u32
+priv const bsc_OP_WORLD_FROM_VALUE: u32 = 0x0213u32
+priv const bsc_OP_COLLECTION_FROM_VALUE: u32 = 0x0214u32
+priv const bsc_OP_MATERIALS: u32 = 0x0220u32
+priv const bsc_OP_NODE_TREES: u32 = 0x0221u32
+priv const bsc_OP_MATERIAL_FROM_VALUE: u32 = 0x0222u32
+priv const bsc_OP_NODE_TREE_FROM_VALUE: u32 = 0x0223u32
+priv const bsc_OP_GP_GREASE_PENCIL: u32 = 0x0230u32
+priv const bsc_OP_GP_GREASE_PENCILS: u32 = 0x0231u32
+priv const bsc_OP_GP_DECODE_DRAWING: u32 = 0x0232u32
+priv const bsc_OP_GP_MATERIAL_STYLE: u32 = 0x0233u32
+priv const bsc_OP_GP_MODIFIERS: u32 = 0x0234u32
+priv const bsc_OP_GLB_EXPORT: u32 = 0x0240u32
+
+// ---------------------------------------------------------------------------
+// Wire writers
+// ---------------------------------------------------------------------------
+
+priv fn bsc_w_vis(mut w: W, v: ba_blend.Visibility) {
+    let bits: i64 = 0i64
+    if v.hide_viewport { bits |= 1i64 }
+    if v.hide_select { bits |= 2i64 }
+    if v.hide_render { bits |= 4i64 }
+    if v.hide_camera { bits |= 8i64 }
+    if v.hide_diffuse { bits |= 16i64 }
+    if v.hide_glossy { bits |= 32i64 }
+    if v.hide_transmission { bits |= 64i64 }
+    if v.hide_volume_scatter { bits |= 128i64 }
+    if v.hide_shadow { bits |= 256i64 }
+    if v.holdout { bits |= 512i64 }
+    if v.shadow_catcher { bits |= 1024i64 }
+    if v.hide_probe_volume { bits |= 2048i64 }
+    if v.hide_probe_cubemap { bits |= 4096i64 }
+    if v.hide_probe_planar { bits |= 8192i64 }
+    if v.hide_surface_pick { bits |= 16384i64 }
+    if v.hide_raycast { bits |= 32768i64 }
+    w.i64(bits)
+}
+
+priv fn bsc_w_opt_u32(mut w: W, v: Option<u32>) {
+    if v is .Some(x) {
+        w.bool(true)
+        w.u32(x)
+    } else {
+        w.bool(false)
+    }
+}
+
+priv fn bsc_w_opt_f32_3(mut w: W, v: Option<[f32; 3]>) {
+    if v is .Some(x) {
+        w.bool(true)
+        w.f32_3(x)
+    } else {
+        w.bool(false)
+    }
+}
+
+priv fn bsc_w_opt_bool_3(mut w: W, v: Option<[bool; 3]>) {
+    if v is .Some(x) {
+        w.bool(true)
+        w.bool(x[0u64])
+        w.bool(x[1u64])
+        w.bool(x[2u64])
+    } else {
+        w.bool(false)
+    }
+}
+
+priv fn bsc_w_material_slot(mut w: W, s: ba_blend.MaterialSlot) {
+    w.u64(s.index)
+    w.u64(s.material)
+    w.str(s.name)
+    w.bool(s.linked_to_object)
+}
+
+priv fn bsc_w_modifier(mut w: W, m: ba_blend.ModifierSummary) {
+    w.u64(m.old)
+    w.str(m.name)
+    w.str(m.kind)
+    w.str(m.ty)
+    w.i32(m.type_id)
+    w.u32(m.mode)
+    w.bool(m.enabled)
+    w.bool(m.show_viewport)
+    w.bool(m.show_render)
+    w.bool(m.show_in_editmode)
+    w.bool(m.show_on_cage)
+    w.i32(m.persistent_uid)
+    w.str(m.error)
+    w.opt_u64(m.target)
+    w.opt_u64(m.node_group)
+    bsc_w_opt_u32(mut w, m.levels)
+    bsc_w_opt_u32(mut w, m.render_levels)
+    w.bool(m.simple)
+    bsc_w_opt_u32(mut w, m.count)
+    w.opt_f32(m.width)
+    bsc_w_opt_u32(mut w, m.segments)
+    w.opt_f32(m.thickness)
+    bsc_w_opt_f32_3(mut w, m.offset)
+    bsc_w_opt_bool_3(mut w, m.axes)
+    w.bool(m.clipping)
+}
+
+priv fn bsc_w_object(mut w: W, o: ba_blend.Object) {
+    w.u64(o.old)
+    w.str(o.name)
+    w.str(o.kind)
+    let ty = o.ty
+    let raw_ty: i16 = match ty {
+        .Empty => 0i16
+        .Mesh => 1i16
+        .Curve => 2i16
+        .Surface => 3i16
+        .Font => 4i16
+        .Metaball => 5i16
+        .Light => 10i16
+        .Camera => 11i16
+        .Speaker => 12i16
+        .LightProbe => 13i16
+        .Lattice => 22i16
+        .Armature => 25i16
+        .GreasePencilLegacy => 26i16
+        .Curves => 27i16
+        .PointCloud => 28i16
+        .Volume => 29i16
+        .GreasePencil => 30i16
+        .Other(v) => v
+    }
+    w.i16(raw_ty)
+    w.i32(o.object_type)
+    w.opt_u64(o.parent)
+    w.u64(o.parent_old)
+    w.mat4(o.matrix_world)
+    w.f32_3(o.loc)
+    w.f32_3(o.rot)
+    w.f32_4(o.quat)
+    w.f32_3(o.scale)
+    w.i32(o.rotmode)
+    bsc_w_vis(mut w, o.visibility)
+    w.bool(o.hide_viewport)
+    w.bool(o.hide_select)
+    w.bool(o.hide_render)
+    w.bool(o.hide_camera)
+    w.bool(o.holdout)
+    w.bool(o.shadow_catcher)
+    w.bool(o.visible)
+    w.u64(o.data)
+    w.opt_str(o.data_name)
+    w.u64(o.material_slots.len())
+    let si = 0u64
+    while si < o.material_slots.len() {
+        bsc_w_material_slot(mut w, o.material_slots[si])
+        si += 1u64
+    }
+    w.u64(o.modifiers.len())
+    let mi = 0u64
+    while mi < o.modifiers.len() {
+        bsc_w_modifier(mut w, o.modifiers[mi])
+        mi += 1u64
+    }
+    w.i16(o.transflag)
+    w.u8(o.duplicator_visibility_flag)
+    w.u64(o.instance_collection)
+    w.i32(o.instance_type)
+}
+
+priv fn bsc_w_dof(mut w: W, d: ba_blend.DofSettings) {
+    w.bool(d.enabled)
+    w.opt_u64(d.focus_object)
+    w.opt_str(d.focus_object_name)
+    w.str(d.focus_subtarget)
+    w.f32(d.focus_distance)
+    w.f32(d.aperture_fstop)
+    w.f32(d.aperture_rotation)
+    w.f32(d.aperture_ratio)
+    w.i32(d.aperture_blades)
+}
+
+priv fn bsc_w_camera(mut w: W, c: ba_blend.Camera) {
+    w.u64(c.old)
+    w.str(c.name)
+    w.str(c.kind)
+    w.str(c.ty)
+    w.i32(c.camera_type)
+    w.f32(c.lens)
+    w.f32(c.sensor_x)
+    w.f32(c.sensor_y)
+    w.f32(c.sensor_width)
+    w.f32(c.sensor_height)
+    let sf = c.sensor_fit
+    let sfc: u8 = match sf {
+        .Auto => 0u8
+        .Horizontal => 1u8
+        .Vertical => 2u8
+    }
+    w.u8(sfc)
+    w.f32(c.shift_x)
+    w.f32(c.shift_y)
+    w.f32(c.shiftx)
+    w.f32(c.shifty)
+    w.f32(c.clip_start)
+    w.f32(c.clip_end)
+    w.f32(c.clipsta)
+    w.f32(c.clipend)
+    w.f32(c.ortho_scale)
+    w.bool(c.use_dof)
+    w.opt_u64(c.focus_object)
+    w.opt_str(c.focus_object_name)
+    w.str(c.focus_subtarget)
+    w.f32(c.focus_distance)
+    w.f32(c.aperture_fstop)
+    w.f32(c.aperture_rotation)
+    w.f32(c.aperture_ratio)
+    w.i32(c.aperture_blades)
+    bsc_w_dof(mut w, c.dof)
+}
+
+priv fn bsc_w_light(mut w: W, l: ba_blend.Light) {
+    w.u64(l.old)
+    w.str(l.name)
+    w.str(l.kind)
+    let lty = l.ty
+    let raw_ty: i32 = match lty {
+        .Point => 0i32
+        .Sun => 1i32
+        .Spot => 2i32
+        .Area => 4i32
+        .Other(v) => v
+    }
+    w.i32(raw_ty)
+    w.i32(l.light_type)
+    w.f32(l.energy)
+    w.f32(l.exposure)
+    w.f32(l.temperature)
+    w.f32_3(l.color)
+    w.f32_3(l.rgb)
+    w.f32(l.r)
+    w.f32(l.g)
+    w.f32(l.b)
+    w.f32(l.radius)
+    w.f32(l.spot_size)
+    w.f32(l.spot_blend)
+    w.f32(l.spotsize)
+    w.f32(l.spotblend)
+    w.f32(l.sun_angle)
+    w.str(l.area_shape)
+    w.i32(l.area_shape_id)
+    w.f32(l.area_size)
+    w.f32(l.area_size_x)
+    w.f32(l.area_size_y)
+    w.f32(l.area_size_z)
+    w.f32(l.area_spread)
+    w.bool(l.use_shadow)
+    w.bool(l.use_soft_falloff)
+    w.bool(l.use_temperature)
+    w.bool(l.normalized)
+    w.bool(l.use_nodes)
+    w.u32(l.mode)
+}
+
+priv fn bsc_w_world(mut w: W, x: ba_blend.World) {
+    w.u64(x.old)
+    w.str(x.name)
+    w.f32_3(x.color)
+    w.f32_3(x.rgb)
+    w.f32(x.horr)
+    w.f32(x.horg)
+    w.f32(x.horb)
+    w.f32(x.exposure)
+    w.f32(x.exp)
+    w.f32(x.range)
+    w.i32(x.mode)
+    w.i32(x.flag)
+    w.bool(x.use_nodes)
+    w.bool(x.use_mist)
+    w.str(x.mist_type)
+    w.f32(x.mist_intensity)
+    w.f32(x.mist_start)
+    w.f32(x.mist_depth)
+    w.f32(x.mist_height)
+    w.f32(x.ao_distance)
+    w.f32(x.ao_energy)
+    w.i32(x.probe_resolution)
+    w.f32(x.sun_threshold)
+    w.f32(x.sun_angle)
+    w.f32(x.sun_shadow_maximum_resolution)
+    w.f32(x.sun_shadow_jitter_overblur)
+    w.f32(x.sun_shadow_filter_radius)
+    w.bool(x.use_sun_shadow)
+}
+
+priv fn bsc_w_collection(mut w: W, c: ba_blend.Collection) {
+    w.u64(c.old)
+    w.str(c.name)
+    w.i64(c.flag)
+    w.f32_3(c.instance_offset)
+}
+
+priv fn bsc_w_instance(mut w: W, ins: ba_blend.Instance) {
+    bsc_w_object(mut w, ins.object)
+    w.mat4(ins.matrix)
+    w.u64s(ins.path)
+    w.u64s(ins.path_files)
+    bsc_w_vis(mut w, ins.visibility)
+    w.u64(ins.file)
+    w.u32s(ins.indices)
+}
+
+priv fn bsc_w_socket_value(mut w: W, v: ba_blend.SocketValue) {
+    match v.clone() {
+        .None => w.u8(0u8)
+        .Float(x) => {
+            w.u8(1u8)
+            w.f32(x)
+        }
+        .Vector(x) => {
+            w.u8(2u8)
+            w.f32_4(x)
+        }
+        .Color(x) => {
+            w.u8(3u8)
+            w.f32_4(x)
+        }
+        .Int(x) => {
+            w.u8(4u8)
+            w.i32(x)
+        }
+        .Bool(x) => {
+            w.u8(5u8)
+            w.bool(x)
+        }
+        .String(s) => {
+            w.u8(6u8)
+            w.str(s)
+        }
+        .Image(x) => {
+            w.u8(7u8)
+            w.u64(x)
+        }
+        .Object(x) => {
+            w.u8(8u8)
+            w.u64(x)
+        }
+        .Material(x) => {
+            w.u8(9u8)
+            w.u64(x)
+        }
+        .Texture(x) => {
+            w.u8(10u8)
+            w.u64(x)
+        }
+        .Menu(x) => {
+            w.u8(11u8)
+            w.i32(x)
+        }
+    }
+}
+
+priv fn bsc_w_socket(mut w: W, s: ba_blend.Socket) {
+    w.u64(s.old)
+    w.str(s.identifier)
+    w.str(s.name)
+    w.str(s.idname)
+    w.i32(s.type_code)
+    w.i32(s.flag)
+    w.i32(s.in_out)
+    w.bool(s.is_input)
+    w.bool(s.is_output)
+    w.bool(s.linked)
+    let d = s.default
+    bsc_w_socket_value(mut w, d)
+}
+
+priv fn bsc_w_link(mut w: W, l: ba_blend.Link) {
+    w.u64(l.old)
+    w.u64(l.from_node)
+    w.u64(l.to_node)
+    w.u64(l.from_socket)
+    w.u64(l.to_socket)
+    w.str(l.from_node_name)
+    w.str(l.to_node_name)
+    w.str(l.from_socket_name)
+    w.str(l.to_socket_name)
+    w.str(l.from_socket_identifier)
+    w.str(l.to_socket_identifier)
+    w.i32(l.flag)
+    w.i32(l.multi_input_index)
+    w.bool(l.muted)
+}
+
+priv fn bsc_w_ramp_stop(mut w: W, s: ba_blend.RampStop) {
+    w.f32(s.position)
+    w.f32(s.pos)
+    w.f32_4(s.color)
+}
+
+priv fn bsc_w_color_ramp(mut w: W, r: ba_blend.ColorRamp) {
+    w.u64(r.old)
+    w.str(r.name)
+    w.u64(r.storage_old)
+    w.u8(r.interpolation)
+    w.u8(r.hue_interpolation)
+    w.u8(r.color_mode)
+    w.u64(r.active)
+    w.u64(r.stops.len())
+    let i = 0u64
+    while i < r.stops.len() {
+        bsc_w_ramp_stop(mut w, r.stops[i])
+        i += 1u64
+    }
+}
+
+priv fn bsc_w_principled(mut w: W, p: ba_blend.PrincipledBsdf) {
+    w.u64(p.old)
+    w.str(p.name)
+    w.f32_4(p.base_color)
+    w.f32(p.metallic)
+    w.f32(p.roughness)
+    w.f32(p.ior)
+    w.f32(p.alpha)
+    w.f32_3(p.normal)
+    w.f32(p.weight)
+    w.f32(p.diffuse_roughness)
+    w.f32(p.subsurface_weight)
+    w.f32_3(p.subsurface_radius)
+    w.f32(p.subsurface_scale)
+    w.f32(p.subsurface_ior)
+    w.f32(p.subsurface_anisotropy)
+    w.f32(p.specular_ior_level)
+    w.f32_4(p.specular_tint)
+    w.f32(p.anisotropic)
+    w.f32(p.anisotropic_rotation)
+    w.f32_3(p.tangent)
+    w.f32(p.transmission_weight)
+    w.f32(p.transmission_dispersion)
+    w.f32(p.transmission_dispersion_scale)
+    w.f32(p.transmission_dispersion_abbe_number)
+    w.f32(p.coat_weight)
+    w.f32(p.coat_roughness)
+    w.f32(p.coat_ior)
+    w.f32_4(p.coat_tint)
+    w.f32_3(p.coat_normal)
+    w.f32(p.sheen_weight)
+    w.f32(p.sheen_roughness)
+    w.f32_4(p.sheen_tint)
+    w.f32_4(p.emission_color)
+    w.f32(p.emission_strength)
+    w.bool(p.thin_wall)
+    w.f32(p.thin_film_thickness)
+    w.f32(p.thin_film_ior)
+    w.u64(p.inputs.len())
+    let i = 0u64
+    while i < p.inputs.len() {
+        bsc_w_socket(mut w, p.inputs[i])
+        i += 1u64
+    }
+}
+
+priv fn bsc_w_noise(mut w: W, n: ba_blend.Noise) {
+    w.u64(n.old)
+    w.str(n.name)
+    w.i32(n.dimensions)
+    w.u8(n.noise_type)
+    w.bool(n.normalize)
+    w.f32_3(n.vector)
+    w.f32(n.scale)
+    w.f32(n.detail)
+    w.f32(n.roughness)
+    w.f32(n.lacunarity)
+    w.f32(n.offset)
+    w.f32(n.gain)
+    w.f32(n.distortion)
+}
+
+priv fn bsc_w_wave(mut w: W, x: ba_blend.Wave) {
+    w.u64(x.old)
+    w.str(x.name)
+    w.i32(x.wave_type)
+    w.i32(x.bands_direction)
+    w.i32(x.rings_direction)
+    w.i32(x.wave_profile)
+    w.f32(x.scale)
+    w.f32(x.distortion)
+    w.f32(x.detail)
+    w.f32(x.detail_scale)
+    w.f32(x.detail_roughness)
+    w.f32(x.phase_offset)
+}
+
+priv fn bsc_w_image_texture(mut w: W, x: ba_blend.ImageTexture) {
+    w.u64(x.old)
+    w.str(x.name)
+    w.opt_str(x.image_name)
+    w.opt_str(x.image)
+    w.u64(x.image_old)
+    w.i32(x.projection)
+    w.i32(x.interpolation)
+    w.i32(x.extension)
+    w.f32(x.projection_blend)
+    w.i32(x.color_space)
+}
+
+priv fn bsc_w_bump(mut w: W, b: ba_blend.Bump) {
+    w.u64(b.old)
+    w.str(b.name)
+    w.bool(b.invert)
+    w.f32(b.strength)
+    w.f32(b.distance)
+    w.f32(b.filter_width)
+    w.f32(b.height)
+    w.f32_3(b.normal)
+}
+
+priv fn bsc_w_mix(mut w: W, m: ba_blend.Mix) {
+    w.u64(m.old)
+    w.str(m.name)
+    w.i32(m.data_type)
+    w.i32(m.factor_mode)
+    w.bool(m.clamp_factor)
+    w.bool(m.clamp_result)
+    w.i32(m.blend_type)
+    w.f32(m.factor)
+    w.f32_3(m.factor_vector)
+    w.f32(m.a_float)
+    w.f32(m.b_float)
+    w.f32_3(m.a_vector)
+    w.f32_3(m.b_vector)
+    w.f32_4(m.a_color)
+    w.f32_4(m.b_color)
+}
+
+priv fn bsc_w_mapping(mut w: W, m: ba_blend.Mapping) {
+    w.u64(m.old)
+    w.str(m.name)
+    w.i32(m.mapping_type)
+    w.f32_3(m.vector)
+    w.f32_3(m.location)
+    w.f32_3(m.rotation)
+    w.f32_3(m.scale)
+}
+
+priv fn bsc_w_tex_coord(mut w: W, t: ba_blend.TexCoord) {
+    w.u64(t.old)
+    w.str(t.name)
+    w.opt_u64(t.object)
+    w.opt_str(t.object_name)
+    w.bool(t.from_instancer)
+}
+
+priv fn bsc_w_node(mut w: W, n: ba_blend.Node) {
+    w.u64(n.old)
+    w.str(n.name)
+    w.str(n.idname)
+    w.str(n.label)
+    w.i16(n.node_type)
+    w.i32(n.identifier)
+    w.i32(n.flag)
+    w.f32_2(n.location)
+    w.f32(n.width)
+    w.f32(n.height)
+    w.i16(n.custom1)
+    w.i16(n.custom2)
+    w.f32(n.custom3)
+    w.f32(n.custom4)
+    w.u64(n.id)
+    w.u64(n.inputs.len())
+    let ii = 0u64
+    while ii < n.inputs.len() {
+        bsc_w_socket(mut w, n.inputs[ii])
+        ii += 1u64
+    }
+    w.u64(n.outputs.len())
+    let oi = 0u64
+    while oi < n.outputs.len() {
+        bsc_w_socket(mut w, n.outputs[oi])
+        oi += 1u64
+    }
+    if n.principled is .Some(x) {
+        w.bool(true)
+        bsc_w_principled(mut w, x)
+    } else {
+        w.bool(false)
+    }
+    if n.noise is .Some(x) {
+        w.bool(true)
+        bsc_w_noise(mut w, x)
+    } else {
+        w.bool(false)
+    }
+    if n.wave is .Some(x) {
+        w.bool(true)
+        bsc_w_wave(mut w, x)
+    } else {
+        w.bool(false)
+    }
+    if n.image is .Some(x) {
+        w.bool(true)
+        bsc_w_image_texture(mut w, x)
+    } else {
+        w.bool(false)
+    }
+    if n.color_ramp is .Some(x) {
+        w.bool(true)
+        bsc_w_color_ramp(mut w, x)
+    } else {
+        w.bool(false)
+    }
+    if n.bump is .Some(x) {
+        w.bool(true)
+        bsc_w_bump(mut w, x)
+    } else {
+        w.bool(false)
+    }
+    if n.mix is .Some(x) {
+        w.bool(true)
+        bsc_w_mix(mut w, x)
+    } else {
+        w.bool(false)
+    }
+    if n.mapping is .Some(x) {
+        w.bool(true)
+        bsc_w_mapping(mut w, x)
+    } else {
+        w.bool(false)
+    }
+    if n.tex_coord is .Some(x) {
+        w.bool(true)
+        bsc_w_tex_coord(mut w, x)
+    } else {
+        w.bool(false)
+    }
+}
+
+priv fn bsc_w_node_tree(mut w: W, t: ba_blend.NodeTree) {
+    w.u64(t.old)
+    w.str(t.name)
+    w.str(t.idname)
+    w.str(t.description)
+    w.i32(t.tree_type)
+    w.u64(t.owner_id)
+    w.u64(t.nodes.len())
+    let ni = 0u64
+    while ni < t.nodes.len() {
+        bsc_w_node(mut w, t.nodes[ni])
+        ni += 1u64
+    }
+    w.u64(t.links.len())
+    let li = 0u64
+    while li < t.links.len() {
+        bsc_w_link(mut w, t.links[li])
+        li += 1u64
+    }
+}
+
+priv fn bsc_w_material(mut w: W, m: ba_blend.Material) {
+    w.u64(m.old)
+    w.str(m.name)
+    w.f32(m.r)
+    w.f32(m.g)
+    w.f32(m.b)
+    w.f32(m.a)
+    w.f32_4(m.base_color)
+    w.f32(m.metallic)
+    w.f32(m.roughness)
+    w.bool(m.use_nodes)
+    if m.node_tree is .Some(t) {
+        w.bool(true)
+        bsc_w_node_tree(mut w, t)
+    } else {
+        w.bool(false)
+    }
+}
+// ---------------------------------------------------------------------------
+// Grease Pencil wire writers
+// ---------------------------------------------------------------------------
+
+priv fn bsc_w_cap_type(mut w: W, v: ba_blend.GpCapType) {
+    match v {
+        .Round => w.u8(0u8)
+        .Flat => w.u8(1u8)
+    }
+}
+
+priv fn bsc_w_blend_mode(mut w: W, v: ba_blend.GpBlendMode) {
+    match v {
+        .Regular => w.u8(0u8)
+        .HardLight => w.u8(1u8)
+        .Add => w.u8(2u8)
+        .Subtract => w.u8(3u8)
+        .Multiply => w.u8(4u8)
+        .Divide => w.u8(5u8)
+    }
+}
+
+priv fn bsc_w_frame(mut w: W, f: ba_blend.GpFrame) {
+    w.i32(f.drawing_index)
+    w.u32(f.flag)
+    w.bool(f.implicit_hold)
+    w.i8(f.key_type)
+}
+
+priv fn bsc_w_layer_mask(mut w: W, m: ba_blend.GpLayerMask) {
+    w.str(m.layer_name)
+    w.bool(m.hide)
+    w.bool(m.invert)
+}
+
+priv fn bsc_w_layer_group(mut w: W, g: ba_blend.GpLayerGroup) {
+    w.u64(g.old)
+    w.str(g.name)
+    w.opt_u64(g.parent)
+    w.u32(g.flag)
+    w.bool(g.hidden)
+    w.bool(g.visible)
+    w.i8(g.color_tag)
+}
+
+priv fn bsc_w_layer(mut w: W, l: ba_blend.GpLayer) {
+    w.u64(l.old)
+    w.u64(l.index)
+    w.str(l.name)
+    w.opt_u64(l.parent_group)
+    w.u32(l.flag)
+    w.bool(l.hidden)
+    w.bool(l.visible)
+    w.bool(l.use_lights)
+    w.bool(l.use_masks)
+    w.f32(l.opacity)
+    let bm = l.blend_mode
+    bsc_w_blend_mode(mut w, bm)
+    w.u64(l.masks.len())
+    let mi = 0u64
+    while mi < l.masks.len() {
+        bsc_w_layer_mask(mut w, l.masks[mi])
+        mi += 1u64
+    }
+    w.u64(l.parent)
+    w.str(l.parent_bone)
+    w.mat4(l.parent_inv)
+    w.f32_3(l.translation)
+    w.f32_3(l.rotation)
+    w.f32_3(l.scale)
+    w.str(l.view_layer_name)
+    w.i32(l.pass_index)
+    w.f32(l.radius_offset)
+    w.f32_4(l.tint_color)
+    w.u64(l.frames.len())
+    let fi = 0u64
+    while fi < l.frames.len() {
+        let fr = l.frames[fi]
+        w.i32(fr.0)
+        bsc_w_frame(mut w, fr.1)
+        fi += 1u64
+    }
+}
+
+priv fn bsc_w_grease_pencil(mut w: W, g: ba_blend.GreasePencil) {
+    w.u64(g.old)
+    w.str(g.name)
+    w.u32(g.flag)
+    w.bool(g.stroke_order_3d)
+    w.u64(g.layers.len())
+    let li = 0u64
+    while li < g.layers.len() {
+        bsc_w_layer(mut w, g.layers[li])
+        li += 1u64
+    }
+    w.u64(g.groups.len())
+    let gi = 0u64
+    while gi < g.groups.len() {
+        bsc_w_layer_group(mut w, g.groups[gi])
+        gi += 1u64
+    }
+    w.u64s(g.drawing_ptrs)
+    w.u64s(g.materials)
+    w.strs(g.vertex_group_names)
+    w.u32(g.file_version.0)
+    w.i64(g.file_version.1)
+}
+
+priv fn bsc_w_opt_f32_3s(mut w: W, v: Option<Vec<[f32; 3]>>) {
+    if v is .Some(xs) {
+        w.bool(true)
+        w.f32_3s(xs)
+    } else {
+        w.bool(false)
+    }
+}
+
+priv fn bsc_w_i8s(mut w: W, xs: [i8]) {
+    w.u64(xs.len())
+    let i = 0u64
+    while i < xs.len() {
+        w.i8(xs[i])
+        i += 1u64
+    }
+}
+
+priv fn bsc_w_cap_types(mut w: W, xs: [ba_blend.GpCapType]) {
+    w.u64(xs.len())
+    let i = 0u64
+    while i < xs.len() {
+        let c = xs[i]
+        bsc_w_cap_type(mut w, c)
+        i += 1u64
+    }
+}
+
+priv fn bsc_w_drawing(mut w: W, d: ba_blend.GpDrawing) {
+    w.u64(d.old)
+    w.u64s(d.curve_offsets)
+    w.f32_3s(d.positions)
+    w.f32s(d.radii)
+    w.f32s(d.opacities)
+    w.f32_4s(d.vertex_colors)
+    w.f32s(d.rotations)
+    w.f32s(d.miter_angles)
+    w.u64(d.weights.len())
+    let wi = 0u64
+    while wi < d.weights.len() {
+        w.u64(d.weights[wi].len())
+        let wj = 0u64
+        while wj < d.weights[wi].len() {
+            let pair = d.weights[wi][wj]
+            w.u32(pair.0)
+            w.f32(pair.1)
+            wj += 1u64
+        }
+        wi += 1u64
+    }
+    bsc_w_opt_f32_3s(mut w, d.handle_left)
+    bsc_w_opt_f32_3s(mut w, d.handle_right)
+    bsc_w_i8s(mut w, d.curve_types)
+    w.i32s(d.resolutions)
+    w.bools(d.cyclic)
+    w.i32s(d.material_indices)
+    w.f32_4s(d.fill_colors)
+    w.f32s(d.fill_opacities)
+    w.i32s(d.fill_ids)
+    w.bool(d.has_fill_id_attr)
+    w.bools(d.hide_stroke)
+    w.bool(d.has_hide_stroke_attr)
+    w.bools(d.is_fill_guide)
+    w.f32s(d.init_times)
+    bsc_w_cap_types(mut w, d.start_caps)
+    bsc_w_cap_types(mut w, d.end_caps)
+    w.f32s(d.aspect_ratios)
+    w.f32s(d.softness)
+    w.f32s(d.u_scales)
+    w.f32s(d.u_translations)
+    w.f32s(d.uv_rotations)
+    w.f32_2s(d.uv_translations)
+    w.f32_2s(d.uv_scales)
+}
+
+priv fn bsc_w_stroke_style(mut w: W, v: ba_blend.GpStrokeStyle) {
+    match v {
+        .Solid => w.u8(0u8)
+        .Texture => w.u8(1u8)
+    }
+}
+
+priv fn bsc_w_fill_style(mut w: W, v: ba_blend.GpFillStyle) {
+    match v {
+        .Solid => w.u8(0u8)
+        .Gradient => w.u8(1u8)
+        .Checker => w.u8(2u8)
+        .Texture => w.u8(3u8)
+    }
+}
+
+priv fn bsc_w_gradient_type(mut w: W, v: ba_blend.GpGradientType) {
+    match v {
+        .Linear => w.u8(0u8)
+        .Radial => w.u8(1u8)
+    }
+}
+
+priv fn bsc_w_material_mode(mut w: W, v: ba_blend.GpMaterialMode) {
+    match v {
+        .Line => w.u8(0u8)
+        .Dot => w.u8(1u8)
+        .Square => w.u8(2u8)
+    }
+}
+
+priv fn bsc_w_color_mode(mut w: W, v: ba_blend.GpColorMode) {
+    match v {
+        .Stroke => w.u8(0u8)
+        .Fill => w.u8(1u8)
+        .Both => w.u8(2u8)
+        .Hardness => w.u8(3u8)
+    }
+}
+
+priv fn bsc_w_gp_style(mut w: W, s: ba_blend.GpMaterialStyle) {
+    w.u64(s.stroke_image)
+    w.u64(s.fill_image)
+    w.f32_4(s.stroke_rgba)
+    w.f32_4(s.fill_rgba)
+    w.f32_4(s.mix_rgba)
+    w.i32(s.flag)
+    w.bool(s.hide)
+    w.bool(s.show_stroke)
+    w.bool(s.show_fill)
+    w.bool(s.tex_clamp)
+    w.bool(s.disable_stencil)
+    w.bool(s.stroke_holdout)
+    w.bool(s.fill_holdout)
+    w.i16(s.pass_index)
+    bsc_w_stroke_style(mut w, s.stroke_style)
+    bsc_w_fill_style(mut w, s.fill_style)
+    bsc_w_gradient_type(mut w, s.gradient_type)
+    if s.gradient is .Some(g) {
+        w.bool(true)
+        bsc_w_color_ramp(mut w, g)
+    } else {
+        w.bool(false)
+    }
+    let mm = s.mode
+    bsc_w_material_mode(mut w, mm)
+    w.f32(s.mix_factor)
+    w.f32(s.mix_stroke_factor)
+    w.f32(s.texture_angle)
+    w.f32_2(s.texture_scale)
+    w.f32_2(s.texture_offset)
+    w.f32(s.texture_pixsize)
+    w.i16(s.alignment_mode)
+    w.f32(s.alignment_rotation)
+}
+
+priv fn bsc_w_influence(mut w: W, inf: ba_blend.GpInfluence) {
+    w.i32(inf.flag)
+    w.str(inf.layer_name)
+    w.u64(inf.material)
+    w.i32(inf.layer_pass)
+    w.i32(inf.material_pass)
+    w.str(inf.vertex_group_name)
+}
+
+priv fn bsc_w_time_segment(mut w: W, seg: ba_blend.GpTimeSegment) {
+    w.i32(seg.start)
+    w.i32(seg.end)
+    w.i32(seg.mode)
+    w.i32(seg.repeat)
+}
+
+priv fn bsc_w_modifier_kind(mut w: W, k: ba_blend.GpModifierKind) {
+    match k.clone() {
+        .Opacity { use_weight_as_factor, use_uniform_opacity, color_mode, color_factor, hardness_factor } => {
+            w.u8(0u8)
+            w.bool(use_weight_as_factor)
+            w.bool(use_uniform_opacity)
+            bsc_w_color_mode(mut w, color_mode)
+            w.f32(color_factor)
+            w.f32(hardness_factor)
+        }
+        .Thickness { normalize, weight_factor, thickness_fac, thickness } => {
+            w.u8(1u8)
+            w.bool(normalize)
+            w.bool(weight_factor)
+            w.f32(thickness_fac)
+            w.f32(thickness)
+        }
+        .Offset { uniform_random_scale, offset_mode, loc, rot, scale, stroke_loc, stroke_rot, stroke_scale, seed, stroke_step, stroke_start_offset } => {
+            w.u8(2u8)
+            w.bool(uniform_random_scale)
+            w.i32(offset_mode)
+            w.f32_3(loc)
+            w.f32_3(rot)
+            w.f32_3(scale)
+            w.f32_3(stroke_loc)
+            w.f32_3(stroke_rot)
+            w.f32_3(stroke_scale)
+            w.i32(seed)
+            w.i32(stroke_step)
+            w.i32(stroke_start_offset)
+        }
+        .Noise { use_random, full_stroke, factor, factor_strength, factor_thickness, factor_uvs, noise_scale, noise_offset, noise_mode, step, seed } => {
+            w.u8(3u8)
+            w.bool(use_random)
+            w.bool(full_stroke)
+            w.f32(factor)
+            w.f32(factor_strength)
+            w.f32(factor_thickness)
+            w.f32(factor_uvs)
+            w.f32(noise_scale)
+            w.f32(noise_offset)
+            w.i16(noise_mode)
+            w.i32(step)
+            w.i32(seed)
+        }
+        .Subdiv { simple, level } => {
+            w.u8(4u8)
+            w.bool(simple)
+            w.i32(level)
+        }
+        .Smooth { mod_location, mod_strength, mod_thickness, mod_uv, keep_shape, smooth_ends, factor, step } => {
+            w.u8(5u8)
+            w.bool(mod_location)
+            w.bool(mod_strength)
+            w.bool(mod_thickness)
+            w.bool(mod_uv)
+            w.bool(keep_shape)
+            w.bool(smooth_ends)
+            w.f32(factor)
+            w.i32(step)
+        }
+        .Array { object, count, use_offset, use_relative, use_ob_offset, uniform_random_scale, offset, shift, rnd_offset, rnd_rot, rnd_scale, seed, mat_rpl } => {
+            w.u8(6u8)
+            w.u64(object)
+            w.i32(count)
+            w.bool(use_offset)
+            w.bool(use_relative)
+            w.bool(use_ob_offset)
+            w.bool(uniform_random_scale)
+            w.f32_3(offset)
+            w.f32_3(shift)
+            w.f32_3(rnd_offset)
+            w.f32_3(rnd_rot)
+            w.f32_3(rnd_scale)
+            w.i32(seed)
+            w.i32(mat_rpl)
+        }
+        .Mirror { object, axes } => {
+            w.u8(7u8)
+            w.u64(object)
+            w.bool(axes[0u64])
+            w.bool(axes[1u64])
+            w.bool(axes[2u64])
+        }
+        .Armature { object, deformflag } => {
+            w.u8(8u8)
+            w.u64(object)
+            w.i16(deformflag)
+        }
+        .Lattice { object, strength } => {
+            w.u8(9u8)
+            w.u64(object)
+            w.f32(strength)
+        }
+        .Tint { use_weight_as_factor, color_mode, gradient_mode, factor, radius, color, object, color_ramp } => {
+            w.u8(10u8)
+            w.bool(use_weight_as_factor)
+            bsc_w_color_mode(mut w, color_mode)
+            w.bool(gradient_mode)
+            w.f32(factor)
+            w.f32(radius)
+            w.f32_3(color)
+            w.u64(object)
+            if color_ramp is .Some(ramp) {
+                w.bool(true)
+                bsc_w_color_ramp(mut w, ramp)
+            } else {
+                w.bool(false)
+            }
+        }
+        .Time { keep_loop, custom_range, offset, frame_scale, mode, sfra, efra, segments } => {
+            w.u8(11u8)
+            w.bool(keep_loop)
+            w.bool(custom_range)
+            w.i32(offset)
+            w.f32(frame_scale)
+            w.i32(mode)
+            w.i32(sfra)
+            w.i32(efra)
+            w.u64(segments.len())
+            let i = 0u64
+            while i < segments.len() {
+                bsc_w_time_segment(mut w, segments[i])
+                i += 1u64
+            }
+        }
+    }
+}
+
+priv fn bsc_w_gp_modifier(mut w: W, m: ba_blend.GpModifier) {
+    w.u64(m.old)
+    w.str(m.name)
+    w.bool(m.show_render)
+    w.bool(m.show_viewport)
+    bsc_w_influence(mut w, m.influence)
+    bsc_w_modifier_kind(mut w, m.kind)
+}
+
+// ---------------------------------------------------------------------------
+// Wire readers (structures passed from Rust to Blood)
+// ---------------------------------------------------------------------------
+
+priv fn bsc_r_opt_str(mut r: R) -> Result<Option<str>, str> {
+    if r.bool()? {
+        let s = r.str()?.clone()
+        return .Ok(.Some(s))
+    }
+    return .Ok(.None)
+}
+
+priv fn bsc_r_opt_u32(mut r: R) -> Result<Option<u32>, str> {
+    if r.bool()? {
+        return .Ok(.Some(r.u32()?))
+    }
+    return .Ok(.None)
+}
+
+priv fn bsc_r_opt_f32_3(mut r: R) -> Result<Option<[f32; 3]>, str> {
+    if r.bool()? {
+        return .Ok(.Some(r.f32_3()?))
+    }
+    return .Ok(.None)
+}
+
+priv fn bsc_r_opt_bool_3(mut r: R) -> Result<Option<[bool; 3]>, str> {
+    if r.bool()? {
+        let a = r.bool()?
+        let b = r.bool()?
+        let c = r.bool()?
+        return .Ok(.Some([a, b, c]))
+    }
+    return .Ok(.None)
+}
+
+priv fn bsc_r_material_slot(mut r: R) -> Result<ba_blend.MaterialSlot, str> {
+    let index = r.u64()?
+    let material = r.u64()?
+    let name = r.str()?.clone()
+    let linked_to_object = r.bool()?
+    return .Ok(ba_blend.MaterialSlot {
+        index: index
+        material: material
+        name: name
+        linked_to_object: linked_to_object
+    })
+}
+
+priv fn bsc_r_modifier(mut r: R) -> Result<ba_blend.ModifierSummary, str> {
+    let old = r.u64()?
+    let name = r.str()?.clone()
+    let kind = r.str()?.clone()
+    let ty = r.str()?.clone()
+    let type_id = r.i32()?
+    let mode = r.u32()?
+    let enabled = r.bool()?
+    let show_viewport = r.bool()?
+    let show_render = r.bool()?
+    let show_editmode = r.bool()?
+    let show_on_cage = r.bool()?
+    let persistent_uid = r.i32()?
+    let error = r.str()?.clone()
+    let target = r.opt_u64()?
+    let node_group = r.opt_u64()?
+    let levels = bsc_r_opt_u32(mut r)?
+    let render_levels = bsc_r_opt_u32(mut r)?
+    let simple = r.bool()?
+    let count = bsc_r_opt_u32(mut r)?
+    let width = r.opt_f32()?
+    let segments = bsc_r_opt_u32(mut r)?
+    let thickness = r.opt_f32()?
+    let offset = bsc_r_opt_f32_3(mut r)?
+    let axes = bsc_r_opt_bool_3(mut r)?
+    let clipping = r.bool()?
+    return .Ok(ba_blend.ModifierSummary {
+        old: old
+        name: name
+        kind: kind
+        ty: ty
+        type_id: type_id
+        mode: mode
+        enabled: enabled
+        show_viewport: show_viewport
+        show_render: show_render
+        show_in_editmode: show_editmode
+        show_on_cage: show_on_cage
+        persistent_uid: persistent_uid
+        error: error
+        target: target
+        node_group: node_group
+        levels: levels
+        render_levels: render_levels
+        simple: simple
+        count: count
+        width: width
+        segments: segments
+        thickness: thickness
+        offset: offset
+        axes: axes
+        clipping: clipping
+    })
+}
+
+priv fn bsc_r_object(mut r: R) -> Result<ba_blend.Object, str> {
+    let old = r.u64()?
+    let name = r.str()?.clone()
+    let kind = r.str()?.clone()
+    let raw_ty = r.i16()?
+    let ty = ba_blend.ObjectType.from_raw(raw_ty)
+    let object_type = r.i32()?
+    let parent = r.opt_u64()?
+    let parent_old = r.u64()?
+    let matrix_world = r.mat4()?
+    let loc = r.f32_3()?
+    let rot = r.f32_3()?
+    let quat = r.f32_4()?
+    let scale = r.f32_3()?
+    let rotmode = r.i32()?
+    let vis_bits = r.i64()?
+    let visibility = ba_blend.Visibility.from_bits(vis_bits)
+    let hide_viewport = r.bool()?
+    let hide_select = r.bool()?
+    let hide_render = r.bool()?
+    let hide_camera = r.bool()?
+    let holdout = r.bool()?
+    let shadow_catcher = r.bool()?
+    let visible = r.bool()?
+    let data = r.u64()?
+    let data_name = bsc_r_opt_str(mut r)?
+    let nslots = r.u64()?
+    let material_slots: Vec<ba_blend.MaterialSlot> = Vec.with_capacity<ba_blend.MaterialSlot>(nslots)
+    let si = 0u64
+    while si < nslots {
+        let slot = bsc_r_material_slot(mut r)?
+        material_slots.push(move slot)
+        si += 1u64
+    }
+    let nmods = r.u64()?
+    let modifiers: Vec<ba_blend.ModifierSummary> = Vec.with_capacity<ba_blend.ModifierSummary>(nmods)
+    let mi = 0u64
+    while mi < nmods {
+        let m = bsc_r_modifier(mut r)?
+        modifiers.push(move m)
+        mi += 1u64
+    }
+    let transflag = r.i16()?
+    let duplicator_visibility_flag = r.u8()?
+    let instance_collection = r.u64()?
+    let instance_type = r.i32()?
+    return .Ok(ba_blend.Object {
+        old: old
+        name: name
+        kind: kind
+        ty: ty
+        object_type: object_type
+        parent: parent
+        parent_old: parent_old
+        matrix_world: matrix_world
+        loc: loc
+        rot: rot
+        quat: quat
+        scale: scale
+        rotmode: rotmode
+        visibility: visibility
+        hide_viewport: hide_viewport
+        hide_select: hide_select
+        hide_render: hide_render
+        hide_camera: hide_camera
+        holdout: holdout
+        shadow_catcher: shadow_catcher
+        visible: visible
+        data: data
+        data_name: data_name
+        material_slots: material_slots
+        modifiers: modifiers
+        transflag: transflag
+        duplicator_visibility_flag: duplicator_visibility_flag
+        instance_collection: instance_collection
+        instance_type: instance_type
+    })
+}
+
+priv fn bsc_r_objects(mut r: R) -> Result<Vec<ba_blend.Object>, str> {
+    let n = r.u64()?
+    let out: Vec<ba_blend.Object> = Vec.with_capacity<ba_blend.Object>(n)
+    let i = 0u64
+    while i < n {
+        let o = bsc_r_object(mut r)?
+        out.push(move o)
+        i += 1u64
+    }
+    return .Ok(out)
+}
+
+priv fn bsc_r_mode(mut r: R) -> Result<ba_blend.InstanceMode, str> {
+    let v = r.u8()?
+    if v == 0u8 {
+        return .Ok(ba_blend.InstanceMode.Render)
+    }
+    return .Ok(ba_blend.InstanceMode.Viewport)
+}
+
+priv fn bsc_r_limits(mut r: R) -> Result<ba_blend.InstanceLimits, str> {
+    let max_depth = r.u64()?
+    let max_instances = r.u64()?
+    let max_work = r.u64()?
+    return .Ok(ba_blend.InstanceLimits {
+        max_depth: max_depth
+        max_instances: max_instances
+        max_work: max_work
+    })
+}
+// ---------------------------------------------------------------------------
+// Validation / patch planning
+// ---------------------------------------------------------------------------
+
+priv fn bsc_field_first(v: ba_blend.Value, names: [str]) -> Option<ba_blend.Value> {
+    let i = 0u64
+    while i < names.len() {
+        if ba_blend.Value.field(v, names[i]) is .Some(f) {
+            return .Some(f)
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+priv fn bsc_base_color_socket_patch(socket: ba_blend.Value) -> Result<(u64, u64), ba_blend.BlendError> {
+    let block_old = ba_blend.Value.ptr(socket, "default_value")
+    if block_old == 0u64 {
+        return .Err(ba_blend.err_invalid("missing base color value"))
+    }
+    let .Some(value) = ba_blend.Value.follow(socket, "default_value") else {
+        return .Err(ba_blend.err_invalid("missing base color value"))
+    }
+    let .Some(vf) = ba_blend.Value.field(value, "value") else {
+        return .Err(ba_blend.err_invalid("missing base color value"))
+    }
+    let offset = vf.offset
+    if value.ty != "bNodeSocketValueRGBA" {
+        return .Err(ba_blend.err_invalid("invalid base color type"))
+    }
+    let len = value.data.len()
+    let .Some(end) = ba_blend.bl_checked_add(offset, 16u64) else {
+        return .Err(ba_blend.err_invalid("missing base color value"))
+    }
+    if end > len {
+        return .Err(ba_blend.err_invalid("missing base color value"))
+    }
+    return .Ok((block_old, offset))
+}
+
+priv fn bsc_principled_base_patch(tree: ba_blend.Value) -> Result<Option<(u64, u64)>, ba_blend.BlendError> {
+    let outputs = Set.new<u64>()
+    let links = ba_blend.Value.list(tree, "links")
+    let li = 0u64
+    while li < links.len() {
+        let link = links[li]
+        if ba_blend.Value.follow(link, "tonode") is .Some(to) {
+            if ba_blend.Value.string(to, "idname") == "ShaderNodeOutputMaterial" {
+                outputs.insert(ba_blend.Value.ptr(link, "fromnode"))
+            }
+        }
+        li += 1u64
+    }
+    let nodes = ba_blend.Value.list(tree, "nodes")
+    let pass = 0u64
+    while pass < 2u64 {
+        let ni = 0u64
+        while ni < nodes.len() {
+            let node = nodes[ni]
+            if ba_blend.Value.string(node, "idname") == "ShaderNodeBsdfPrincipled" {
+                let wanted = if pass == 0u64 { outputs.contains(node.old) } else { true }
+                if wanted {
+                    let inputs = ba_blend.Value.list(node, "inputs")
+                    let si = 0u64
+                    while si < inputs.len() {
+                        let s = inputs[si]
+                        if ba_blend.Value.string(s, "identifier") == "Base Color" || ba_blend.Value.string(s, "name") == "Base Color" {
+                            let patch = bsc_base_color_socket_patch(s)?
+                            return .Ok(.Some(patch))
+                        }
+                        si += 1u64
+                    }
+                }
+            }
+            ni += 1u64
+        }
+        pass += 1u64
+    }
+    return .Ok(.None)
+}
+
+priv fn bsc_base_color_targets(f: ba_blend.Blend, old: u64, rgba: [f32; 4]) -> Result<([u64; 4], Option<(u64, u64)>), ba_blend.BlendError> {
+    if !std.f32.is_finite(rgba[0u64]) || !std.f32.is_finite(rgba[1u64]) || !std.f32.is_finite(rgba[2u64]) || !std.f32.is_finite(rgba[3u64]) {
+        return .Err(ba_blend.err_invalid("non-finite base color"))
+    }
+    let .Some(meta) = ba_blend.Blend.block_meta(f, old) else {
+        return .Err(ba_blend.err_invalid("missing material"))
+    }
+    if !ba_blend.bl_code_eq(meta.code, 77u8, 65u8, 0u8, 0u8) {
+        return .Err(ba_blend.err_invalid("not a material"))
+    }
+    let .Some(material) = ba_blend.Blend.get(f, old) else {
+        return .Err(ba_blend.err_invalid("missing material"))
+    }
+    if material.ty != "Material" {
+        return .Err(ba_blend.err_invalid("not a material"))
+    }
+    let offsets: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let ci = 0u64
+    while ci < 4u64 {
+        let fname = if ci == 0u64 { "r" } else if ci == 1u64 { "g" } else if ci == 2u64 { "b" } else { "a" }
+        let .Some(fld) = ba_blend.Value.field(material, fname) else {
+            return .Err(ba_blend.err_invalid("material color field missing"))
+        }
+        if fld.ty != "float" || fld.data.len() != 4u64 {
+            return .Err(ba_blend.err_invalid("malformed material color"))
+        }
+        offsets[ci] = fld.offset
+        ci += 1u64
+    }
+    let base_patch: Option<(u64, u64)> = .None
+    if ba_blend.Value.follow(material, "nodetree") is .Some(tree) {
+        if tree.ty == "bNodeTree" {
+            let patch = bsc_principled_base_patch(tree)?
+            if patch is .Some(p) {
+                base_patch = .Some(p)
+            }
+        }
+    }
+    return .Ok((offsets, base_patch))
+}
+
+// ---------------------------------------------------------------------------
+// Linked files table helpers
+// ---------------------------------------------------------------------------
+
+priv fn bsc_linked_get(linked_id: u64) -> Option<std.sync.Shared<ba_blend.LinkedFiles>> needs { DataOs } {
+    let root = st_root<ba_blend.LinkedFiles>(SLOT_BLEND_LINKED)
+    let got = std.sync.Shared.with_mutex(root, { mut tbl => st_get(tbl, linked_id) })
+    std.sync.Shared.release_mutex_with(move root) { move tbl => st_drop(move tbl) }
+    return got
+}
+
+priv fn bsc_linked_put(move lf: ba_blend.LinkedFiles) -> u64 needs { DataOs } {
+    let root = st_root<ba_blend.LinkedFiles>(SLOT_BLEND_LINKED)
+    let sh = std.sync.Shared.new(move lf)
+    let id = std.sync.Shared.with_mutex(root, { mut tbl => st_insert(mut tbl, move sh) })
+    std.sync.Shared.release_mutex_with(move root) { move tbl => st_drop(move tbl) }
+    return id
+}
+
+// ---------------------------------------------------------------------------
+// Opcode handlers
+// ---------------------------------------------------------------------------
+
+priv fn bsc_op_objects(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let objs = ba_blend.Blend.objects(f)
+        let out = W.new()
+        out.u64(objs.len())
+        let i = 0u64
+        while i < objs.len() {
+            bsc_w_object(mut out, objs[i])
+            i += 1u64
+        }
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_object(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let old = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let out = W.new()
+        if ba_blend.Blend.object(f, old) is .Some(o) {
+            out.bool(true)
+            bsc_w_object(mut out, o)
+        } else {
+            out.bool(false)
+        }
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_object_world(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let old = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let out = W.new()
+        if ba_blend.Blend.object_world(f, old) is .Some(m) {
+            out.bool(true)
+            out.mat4(m)
+        } else {
+            out.bool(false)
+        }
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_cameras(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let cams = ba_blend.Blend.cameras(f)
+        let out = W.new()
+        out.u64(cams.len())
+        let i = 0u64
+        while i < cams.len() {
+            bsc_w_camera(mut out, cams[i])
+            i += 1u64
+        }
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_camera(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let old = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let out = W.new()
+        if ba_blend.Blend.camera(f, old) is .Some(c) {
+            out.bool(true)
+            bsc_w_camera(mut out, c)
+        } else {
+            out.bool(false)
+        }
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_lights(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let ls = ba_blend.Blend.lights(f)
+        let out = W.new()
+        out.u64(ls.len())
+        let i = 0u64
+        while i < ls.len() {
+            bsc_w_light(mut out, ls[i])
+            i += 1u64
+        }
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_light(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let old = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let out = W.new()
+        if ba_blend.Blend.light(f, old) is .Some(l) {
+            out.bool(true)
+            bsc_w_light(mut out, l)
+        } else {
+            out.bool(false)
+        }
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_worlds(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let xs = ba_blend.Blend.worlds(f)
+        let out = W.new()
+        out.u64(xs.len())
+        let i = 0u64
+        while i < xs.len() {
+            bsc_w_world(mut out, xs[i])
+            i += 1u64
+        }
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_set_floats(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let old = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let names = match r.strs() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let values = match r.f32s() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        match ba_blend.scene_object_field_patch(f, old, names.view_of(), values.view_of()) {
+            .Ok(pair) => {
+                let out = W.new()
+                out.u64(1u64)
+                out.u64(0u64)
+                out.u64(old)
+                out.u64(pair.0)
+                out.bytes(pair.1.view_of())
+                return dos_ok(wfp, wctx, W.view_of(out))
+            }
+            .Err(e) => return bd_err(wfp, wctx, e)
+        }
+    })
+}
+
+priv fn bsc_op_set_i16(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let old = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let names = match r.strs() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let value = match r.i16() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let .Some(v) = ba_blend.Blend.get(f, old) else {
+            return bd_err(wfp, wctx, ba_blend.err_invalid("missing object block"))
+        }
+        if v.ty != "Object" {
+            return bd_err(wfp, wctx, ba_blend.err_invalid("not an object block"))
+        }
+        let .Some(fld) = bsc_field_first(v, names.view_of()) else {
+            return bd_err(wfp, wctx, ba_blend.err_invalid("missing object field"))
+        }
+        if fld.data.len() != 2u64 {
+            return bd_err(wfp, wctx, ba_blend.err_invalid("unexpected object field size"))
+        }
+        let bytes = Vec.with_capacity<u8>(2u64)
+        ba_blend.bl_push_u16_le(mut bytes, value.to_u16())
+        let out = W.new()
+        out.u64(1u64)
+        out.u64(0u64)
+        out.u64(old)
+        out.u64(fld.offset)
+        out.bytes(bytes.view_of())
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_set_base_color(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let old = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let rgba = match r.f32_4() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let targets = match bsc_base_color_targets(f, old, rgba) {
+            .Ok(v) => v,
+            .Err(e) => return bd_err(wfp, wctx, e),
+        }
+        let offsets = targets.0
+        let base: Option<(u64, u64)> = targets.1
+        let has_base = if base is .Some(_) { true } else { false }
+        let count = if has_base { 5u64 } else { 4u64 }
+        let out = W.new()
+        out.u64(count)
+        let i = 0u64
+        while i < 4u64 {
+            let data = Vec.with_capacity<u8>(4u64)
+            ba_blend.bl_push_f32_le(mut data, rgba[i])
+            out.u64(0u64)
+            out.u64(old)
+            out.u64(offsets[i])
+            out.bytes(data.view_of())
+            i += 1u64
+        }
+        if base is .Some(bp) {
+            let data = Vec.with_capacity<u8>(16u64)
+            ba_blend.bl_push_f32_le(mut data, rgba[0u64])
+            ba_blend.bl_push_f32_le(mut data, rgba[1u64])
+            ba_blend.bl_push_f32_le(mut data, rgba[2u64])
+            ba_blend.bl_push_f32_le(mut data, rgba[3u64])
+            out.u64(old)
+            out.u64(bp.0)
+            out.u64(bp.1)
+            out.bytes(data.view_of())
+        }
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_collections(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let xs = ba_blend.Blend.collections(f)
+        let out = W.new()
+        out.u64(xs.len())
+        let i = 0u64
+        while i < xs.len() {
+            bsc_w_collection(mut out, xs[i])
+            i += 1u64
+        }
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_w_instances_result(wfp: u64, wctx: u64, res: Result<Vec<ba_blend.Instance>, ba_blend.BlendError>) -> i32 needs { DataOs } {
+    match res {
+        .Ok(insts) => {
+            let out = W.new()
+            out.u64(insts.len())
+            let i = 0u64
+            while i < insts.len() {
+                bsc_w_instance(mut out, insts[i])
+                i += 1u64
+            }
+            return dos_ok(wfp, wctx, W.view_of(out))
+        }
+        .Err(e) => return bd_err(wfp, wctx, e)
+    }
+}
+
+priv fn bsc_r_scene_query(mut r: R) -> Result<(u64, Vec<ba_blend.Object>, Vec<u64>, ba_blend.InstanceMode, ba_blend.InstanceLimits), str> {
+    let h = r.u64()?
+    let objs = bsc_r_objects(mut r)?
+    let roots_vec = r.u64s()?
+    let mode = bsc_r_mode(mut r)?
+    let limits = bsc_r_limits(mut r)?
+    return .Ok((h, objs, roots_vec, mode, limits))
+}
+
+priv fn bsc_op_collection_instances(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let parsed = bsc_r_scene_query(mut r)
+    let (h, objs, roots_vec, mode, limits) = match parsed {
+        .Ok(p) => p,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let roots = Set.new<u64>()
+    let ri = 0u64
+    while ri < roots_vec.len() {
+        roots.insert(roots_vec[ri])
+        ri += 1u64
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let res = ba_blend.Blend.collection_instances_with(f, objs.view_of(), roots, mode, limits)
+        return bsc_w_instances_result(wfp, wctx, res)
+    })
+}
+
+priv fn bsc_op_linked_collection_instances(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let linked_id = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let objs = match bsc_r_objects(mut r) {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let roots_vec = match r.u64s() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let mode = match bsc_r_mode(mut r) {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let limits = match bsc_r_limits(mut r) {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let roots = Set.new<u64>()
+    let ri = 0u64
+    while ri < roots_vec.len() {
+        roots.insert(roots_vec[ri])
+        ri += 1u64
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        if bsc_linked_get(linked_id) is .Some(shared) {
+            let res = std.sync.Shared.with(shared, { lf => ba_blend.LinkedFiles.collection_instances_with(lf, f, objs.view_of(), roots, mode, limits) })
+            std.sync.Shared.release(move shared)
+            return bsc_w_instances_result(wfp, wctx, res)
+        }
+        let out = W.new()
+        out.u64(0u64)
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_open_linked_files(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let location = match r.str() {
+        .Ok(v) => v.clone(),
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let lf = ba_blend.Blend.open_linked_files(f, location)
+        let file_count = lf.files.len()
+        let paths: Vec<Option<str>> = Vec.with_capacity<Option<str>>(file_count)
+        let pi = 0u64
+        while pi < file_count {
+            let p = ba_blend.LinkedFiles.path(lf, pi)
+            paths.push(move p)
+            pi += 1u64
+        }
+        let child_count = if file_count > 0u64 { file_count - 1u64 } else { 0u64 }
+        let child_metas: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(child_count)
+        let ci = 1u64
+        while ci < file_count {
+            let child = lf.files[ci].clone()
+            let header = child.header
+            let eval_mode = child.evaluation
+            let rbound = child.root_bound.clone()
+            let ser_len = ba_blend.Blend.serialized_len(ba_blend.BlendOwned.as_view(child))
+            let ins = bd_insert_owned(move child)
+            let meta = W.new()
+            bd_write_doc_meta(mut meta, ins.0, header, false, ins.1, ins.2, ins.3, 0u64, false, ser_len, ins.4, eval_mode, rbound)
+            let mb = W.into_vec(move meta)
+            child_metas.push(move mb)
+            ci += 1u64
+        }
+        let linked_id = bsc_linked_put(move lf)
+        let out = W.new()
+        out.u64(linked_id)
+        out.u64(paths.len())
+        let pi2 = 0u64
+        while pi2 < paths.len() {
+            let po = paths[pi2]
+            if po is .Some(s) {
+                out.bool(true)
+                out.str(s)
+            } else {
+                out.bool(false)
+            }
+            pi2 += 1u64
+        }
+        out.u64(child_metas.len())
+        let mi = 0u64
+        while mi < child_metas.len() {
+            out.bytes(child_metas[mi].view_of())
+            mi += 1u64
+        }
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_linked_resolve(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let linked_id = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let file = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let old = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let out = W.new()
+        if bsc_linked_get(linked_id) is .Some(shared) {
+            let res = std.sync.Shared.with(shared, { lf => ba_blend.LinkedFiles.resolve(lf, f, file, old) })
+            std.sync.Shared.release(move shared)
+            if res is .Some(pair) {
+                out.bool(true)
+                out.u64(pair.0)
+                out.u64(pair.1)
+            } else {
+                out.bool(false)
+            }
+        } else {
+            out.bool(false)
+        }
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_linked_path(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let linked_id = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let index = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let out = W.new()
+    if bsc_linked_get(linked_id) is .Some(shared) {
+        let res = std.sync.Shared.with(shared, { lf => ba_blend.LinkedFiles.path(lf, index) })
+        std.sync.Shared.release(move shared)
+        if res is .Some(s) {
+            out.bool(true)
+            out.str(s)
+        } else {
+            out.bool(false)
+        }
+    } else {
+        out.bool(false)
+    }
+    return dos_ok(wfp, wctx, W.view_of(out))
+}
+
+// ---------------------------------------------------------------------------
+// from_value and material/node-tree queries
+// ---------------------------------------------------------------------------
+
+priv fn bsc_op_camera_from_value(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let pos = r.pos
+    let rest = input[pos..input.len()]
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let rr = R.new(rest)
+        let val = match bd_read_value_ref(f, mut rr) {
+            .Ok(v) => v,
+            .Err(e) => return dos_proto_err(wfp, wctx, e),
+        }
+        let c = ba_blend.Camera.from_value(f, val)
+        let out = W.new()
+        bsc_w_camera(mut out, c)
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_light_from_value(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let pos = r.pos
+    let rest = input[pos..input.len()]
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let rr = R.new(rest)
+        let val = match bd_read_value_ref(f, mut rr) {
+            .Ok(v) => v,
+            .Err(e) => return dos_proto_err(wfp, wctx, e),
+        }
+        let x = ba_blend.Light.from_value(val)
+        let out = W.new()
+        bsc_w_light(mut out, x)
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_world_from_value(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let pos = r.pos
+    let rest = input[pos..input.len()]
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let rr = R.new(rest)
+        let val = match bd_read_value_ref(f, mut rr) {
+            .Ok(v) => v,
+            .Err(e) => return dos_proto_err(wfp, wctx, e),
+        }
+        let x = ba_blend.World.from_value(val)
+        let out = W.new()
+        bsc_w_world(mut out, x)
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_collection_from_value(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let pos = r.pos
+    let rest = input[pos..input.len()]
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let rr = R.new(rest)
+        let val = match bd_read_value_ref(f, mut rr) {
+            .Ok(v) => v,
+            .Err(e) => return dos_proto_err(wfp, wctx, e),
+        }
+        let x = ba_blend.Collection.from_value(val)
+        let out = W.new()
+        bsc_w_collection(mut out, x)
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_materials(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let xs = ba_blend.Blend.materials(f)
+        let out = W.new()
+        out.u64(xs.len())
+        let i = 0u64
+        while i < xs.len() {
+            bsc_w_material(mut out, xs[i])
+            i += 1u64
+        }
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_node_trees(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let xs = ba_blend.Blend.node_trees(f)
+        let out = W.new()
+        out.u64(xs.len())
+        let i = 0u64
+        while i < xs.len() {
+            bsc_w_node_tree(mut out, xs[i])
+            i += 1u64
+        }
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_material_from_value(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let pos = r.pos
+    let rest = input[pos..input.len()]
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let rr = R.new(rest)
+        let val = match bd_read_value_ref(f, mut rr) {
+            .Ok(v) => v,
+            .Err(e) => return dos_proto_err(wfp, wctx, e),
+        }
+        let m = ba_blend.Material.from_value(val)
+        let out = W.new()
+        bsc_w_material(mut out, m)
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_node_tree_from_value(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let pos = r.pos
+    let rest = input[pos..input.len()]
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let rr = R.new(rest)
+        let val = match bd_read_value_ref(f, mut rr) {
+            .Ok(v) => v,
+            .Err(e) => return dos_proto_err(wfp, wctx, e),
+        }
+        let t = ba_blend.NodeTree.from_value(val)
+        let out = W.new()
+        bsc_w_node_tree(mut out, t)
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Grease Pencil and GLB queries
+// ---------------------------------------------------------------------------
+
+priv fn bsc_op_gp_one(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let old = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let out = W.new()
+        if ba_blend.Blend.grease_pencil(f, old) is .Some(g) {
+            out.bool(true)
+            bsc_w_grease_pencil(mut out, g)
+        } else {
+            out.bool(false)
+        }
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_gp_all(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let xs = ba_blend.Blend.grease_pencils(f)
+        let out = W.new()
+        out.u64(xs.len())
+        let i = 0u64
+        while i < xs.len() {
+            bsc_w_grease_pencil(mut out, xs[i])
+            i += 1u64
+        }
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_gp_decode_body(move f: ba_blend.Blend, gp_old: u64, index: u64, wfp: u64, wctx: u64) -> i32 needs { DataOs } {
+    let out = W.new()
+    let gp_opt = ba_blend.Blend.grease_pencil(f, gp_old)
+    match move gp_opt {
+        .Some(gp) => {
+            let d_opt = ba_blend.GreasePencil.decode_drawing(gp, f, index)
+            match move d_opt {
+                .Some(d) => {
+                    out.bool(true)
+                    bsc_w_drawing(mut out, d)
+                }
+                .None => out.bool(false)
+            }
+        }
+        .None => out.bool(false)
+    }
+    return dos_ok(wfp, wctx, W.view_of(out))
+}
+
+priv fn bsc_op_gp_decode_drawing(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let gp_old = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let index = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f => bsc_gp_decode_body(move f, gp_old, index, wfp, wctx) })
+}
+
+priv fn bsc_op_gp_style(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let mat_old = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let out = W.new()
+        if ba_blend.read_material_gp_style(f, mat_old) is .Some(s) {
+            out.bool(true)
+            bsc_w_gp_style(mut out, s)
+        } else {
+            out.bool(false)
+        }
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_gp_modifiers(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let ob_old = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        let xs = ba_blend.read_gp_modifiers(f, ob_old)
+        let out = W.new()
+        out.u64(xs.len())
+        let i = 0u64
+        while i < xs.len() {
+            bsc_w_gp_modifier(mut out, xs[i])
+            i += 1u64
+        }
+        return dos_ok(wfp, wctx, W.view_of(out))
+    })
+}
+
+priv fn bsc_op_glb_export(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let r = R.new(input)
+    let h = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    let base = match r.opt_str() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    return bd_with_view(h, aux, wfp, wctx, { f =>
+        match ba_blend.glb_export(f, base) {
+            .Ok(bytes) => return dos_ok(wfp, wctx, bytes.view_of()),
+            .Err(e) => return bd_err(wfp, wctx, e),
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Dispatcher
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_blend_scene(op: u32, input: [u8], aux1: [u8], aux2: [u8], wfp: u64, wctx: u64) -> i32 needs { std.sys.Fs, std.sys.Env, DataOs } {
+    let _ = aux2
+    if op == bsc_OP_OBJECTS {
+        return bsc_op_objects(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_OBJECT {
+        return bsc_op_object(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_OBJECT_WORLD {
+        return bsc_op_object_world(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_CAMERAS {
+        return bsc_op_cameras(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_CAMERA {
+        return bsc_op_camera(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_LIGHTS {
+        return bsc_op_lights(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_LIGHT {
+        return bsc_op_light(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_WORLDS {
+        return bsc_op_worlds(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_SET_FLOATS {
+        return bsc_op_set_floats(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_SET_I16 {
+        return bsc_op_set_i16(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_SET_BASE_COLOR {
+        return bsc_op_set_base_color(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_COLLECTIONS {
+        return bsc_op_collections(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_COLLECTION_INSTANCES {
+        return bsc_op_collection_instances(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_LINKED_COLLECTION_INSTANCES {
+        return bsc_op_linked_collection_instances(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_OPEN_LINKED_FILES {
+        return bsc_op_open_linked_files(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_LINKED_RESOLVE {
+        return bsc_op_linked_resolve(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_LINKED_PATH {
+        return bsc_op_linked_path(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_CAMERA_FROM_VALUE {
+        return bsc_op_camera_from_value(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_LIGHT_FROM_VALUE {
+        return bsc_op_light_from_value(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_WORLD_FROM_VALUE {
+        return bsc_op_world_from_value(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_COLLECTION_FROM_VALUE {
+        return bsc_op_collection_from_value(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_MATERIALS {
+        return bsc_op_materials(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_NODE_TREES {
+        return bsc_op_node_trees(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_MATERIAL_FROM_VALUE {
+        return bsc_op_material_from_value(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_NODE_TREE_FROM_VALUE {
+        return bsc_op_node_tree_from_value(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_GP_GREASE_PENCIL {
+        return bsc_op_gp_one(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_GP_GREASE_PENCILS {
+        return bsc_op_gp_all(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_GP_DECODE_DRAWING {
+        return bsc_op_gp_decode_drawing(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_GP_MATERIAL_STYLE {
+        return bsc_op_gp_style(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_GP_MODIFIERS {
+        return bsc_op_gp_modifiers(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_GLB_EXPORT {
+        return bsc_op_glb_export(input, aux1, wfp, wctx)
+    }
+    return dos_proto_err(wfp, wctx, "unknown blend scene opcode ${op}")
+}

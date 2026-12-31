@@ -8,7 +8,7 @@
 use super::gn_volume::build_edges_from_faces;
 use super::mesh_nodes::{Attr, Data, Domain, Geo, Kind, Storage};
 use anyhow::{Result, bail, ensure};
-use ba_blend::{Blend, mesh::Mesh as BlendMesh};
+use ba_data_abi::blend::{Blend, mesh::Mesh as BlendMesh};
 use glam::{Mat3, Mat4, Quat, Vec3};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -727,7 +727,7 @@ impl CurvesGeo {
         out
     }
 
-    /// Lower to a 6-sided uncapped tube `BlendMesh` matching `ba_blend::strands::render_proxy`
+    /// Lower to a 6-sided uncapped tube `BlendMesh` matching `ba_data_abi::blend::strands::render_proxy`
     /// so GN-generated curves/hair render directly in Baku's pipeline.
     pub(super) fn to_render_proxy_mesh(&self) -> BlendMesh {
         const SIDES: usize = 6;

@@ -1,0 +1,2611 @@
+namespace ba_data
+
+// Core document handle table, DNA cache, noise cache and shared blend ops
+// (opcode range 0x0100..=0x017F). All blend parsing, layout, SDNA, overlay,
+// compression and noise evaluation execute in pure ba_blend.
+
+pub const OP_BLEND_PARSE: u32 = 0x0100u32
+pub const OP_BLEND_DROP: u32 = 0x0101u32
+pub const OP_BLEND_CLONE: u32 = 0x0102u32
+pub const OP_BLEND_SET_META: u32 = 0x0103u32
+pub const OP_BLEND_META: u32 = 0x0104u32
+pub const OP_BLEND_BLOCKS: u32 = 0x0105u32
+pub const OP_BLEND_SERIALIZED_LEN: u32 = 0x0106u32
+pub const OP_BLEND_HAS_OVERLAY: u32 = 0x0107u32
+pub const OP_BLEND_IS_STRUCTURAL: u32 = 0x0108u32
+pub const OP_BLEND_RAW_START_OF_REAL: u32 = 0x0109u32
+pub const OP_BLEND_REAL_START: u32 = 0x010Au32
+pub const OP_BLEND_RESOLVE: u32 = 0x010Bu32
+pub const OP_BLEND_LOCAL_DATA_REAL: u32 = 0x010Cu32
+pub const OP_BLEND_BLOCK_META: u32 = 0x010Du32
+pub const OP_BLEND_ID_BLOCK_META: u32 = 0x010Eu32
+pub const OP_BLEND_LOCAL_BLOCK_META: u32 = 0x010Fu32
+pub const OP_BLEND_LOCAL_BLOCK_META_FROM: u32 = 0x0110u32
+pub const OP_BLEND_ID_OLDS: u32 = 0x0111u32
+pub const OP_BLEND_OWNED_DATA_OLDS: u32 = 0x0112u32
+pub const OP_BLEND_WRITE_TO: u32 = 0x0113u32
+pub const OP_BLEND_TO_RAW_BYTES: u32 = 0x0114u32
+pub const OP_BLEND_TO_BYTES: u32 = 0x0115u32
+pub const OP_BLEND_BYTES_EQ: u32 = 0x0116u32
+pub const OP_BLEND_PAYLOAD_PTR: u32 = 0x0117u32
+pub const OP_BLEND_PATCH: u32 = 0x0118u32
+pub const OP_BLEND_APPLY_DELTA_IN_PLACE: u32 = 0x0119u32
+pub const OP_BLEND_APPLY_OVERRIDES_IN_PLACE: u32 = 0x011Au32
+pub const OP_BLEND_FLATTEN_TO_EXT: u32 = 0x011Bu32
+pub const OP_BLEND_ADOPT_BYTES: u32 = 0x011Cu32
+pub const OP_BLEND_FROM_EDIT_BYTES: u32 = 0x011Du32
+pub const OP_BLEND_FROM_EDIT_PARTS: u32 = 0x011Eu32
+pub const OP_BLEND_DNA_PARSE: u32 = 0x011Fu32
+pub const OP_BLEND_DNA_ENCODE: u32 = 0x0120u32
+pub const OP_BLEND_DNA_GET: u32 = 0x0121u32
+pub const OP_BLEND_HEADER_PARSE: u32 = 0x0122u32
+pub const OP_BLEND_HEADER_ENCODE: u32 = 0x0123u32
+pub const OP_BLEND_HEADER_VALIDATE: u32 = 0x0124u32
+pub const OP_BLEND_BLOCK_PARSE: u32 = 0x0125u32
+pub const OP_BLEND_BLOCK_ENCODE: u32 = 0x0126u32
+pub const OP_BLEND_BLOCK_VALIDATE: u32 = 0x0127u32
+pub const OP_BLEND_HAS_ID_NAME: u32 = 0x0128u32
+pub const OP_BLEND_UNIQUE_NAME: u32 = 0x0129u32
+pub const OP_BLEND_RESET_INDEXES: u32 = 0x012Au32
+pub const OP_BLEND_NOTE_ID_ADDED: u32 = 0x012Bu32
+pub const OP_BLEND_NOTE_ID_REMOVED: u32 = 0x012Cu32
+pub const OP_BLEND_NOTE_ID_RENAMED: u32 = 0x012Du32
+pub const OP_BLEND_MESH_BUFFERS: u32 = 0x012Eu32
+pub const OP_BLEND_NOISE_TABLES: u32 = 0x012Fu32
+pub const OP_BLEND_NOISE_SIGNED: u32 = 0x0130u32
+pub const OP_BLEND_NOISE_UNSIGNED: u32 = 0x0131u32
+pub const OP_BLEND_NOISE_TURBULENCE: u32 = 0x0132u32
+pub const OP_BLEND_NOISE_NEAREST: u32 = 0x0133u32
+pub const OP_BLEND_NOISE_BLI: u32 = 0x0134u32
+pub const OP_BLEND_TRI_TRIANGLES: u32 = 0x0135u32
+pub const OP_BLEND_TRI_CONVEX_EARS: u32 = 0x0136u32
+
+// ---------------------------------------------------------------------------
+// Document snapshots and shared piece tables.
+// ---------------------------------------------------------------------------
+
+pub struct BlendDoc {
+    pub header: ba_blend.Header
+    pub is_external: bool
+    pub backing_id: u64
+    pub base_len: u64
+    pub layout_id: u64
+    pub overlay_id: u64
+    pub dna_id: u64
+    pub index_id: u64
+    pub evaluation: ba_blend.InstanceMode
+    pub root_bound: Option<str>
+    pub serialized_len: u64
+    pub structural: bool
+}
+
+pub linear struct BcStore {
+    pub next_handle: u64
+    pub docs: Map<u64, BlendDoc>
+    pub backings: SharedTable<Vec<u8>>
+    pub layouts: SharedTable<ba_blend.BlockLayout>
+    pub overlays: SharedTable<ba_blend.BlockOverlay>
+    pub indexes: MutexTable<ba_blend.BlendIndexes>
+    pub backing_refs: Map<u64, u64>
+    pub layout_refs: Map<u64, u64>
+    pub overlay_refs: Map<u64, u64>
+    pub index_refs: Map<u64, u64>
+    pub dna_by_hash: Map<u64, u64>
+    pub dna_raw: Map<u64, Vec<u8>>
+}
+
+priv fn bc_store_new() -> BcStore {
+    BcStore {
+        next_handle: 1u64
+        docs: Map.new<u64, BlendDoc>()
+        backings: st_new<Vec<u8>>()
+        layouts: st_new<ba_blend.BlockLayout>()
+        overlays: st_new<ba_blend.BlockOverlay>()
+        indexes: mt_new<ba_blend.BlendIndexes>()
+        backing_refs: Map.new<u64, u64>()
+        layout_refs: Map.new<u64, u64>()
+        overlay_refs: Map.new<u64, u64>()
+        index_refs: Map.new<u64, u64>()
+        dna_by_hash: Map.new<u64, u64>()
+        dna_raw: Map.new<u64, Vec<u8>>()
+    }
+}
+
+priv fn bc_store_drop(move s: BcStore) {
+    let BcStore {
+        next_handle: _,
+        docs: _,
+        backings,
+        layouts,
+        overlays,
+        indexes,
+        backing_refs: _,
+        layout_refs: _,
+        overlay_refs: _,
+        index_refs: _,
+        dna_by_hash: _,
+        dna_raw: _,
+    } = move s
+    st_drop<Vec<u8>>(move backings)
+    st_drop<ba_blend.BlockLayout>(move layouts)
+    st_drop<ba_blend.BlockOverlay>(move overlays)
+    mt_drop<ba_blend.BlendIndexes>(move indexes)
+}
+
+priv fn bc_store_root() -> std.sync.Shared<std.sync.Mutex<BcStore>> needs { DataOs } {
+    let h = DataOs.slot_get(SLOT_BLEND_DOCS)
+    if h == 0u64 {
+        let fresh = std.sync.Shared.new_mutex(bc_store_new())
+        let cand = match std.hot.try_box_new_shared(move fresh) {
+            .Ok(raw) => raw
+            .Err(f2) => {
+                f2.release_mutex_with({ move tbl => bc_store_drop(move tbl) })
+                assert false
+                0u64
+            }
+        }
+        if DataOs.slot_cas(SLOT_BLEND_DOCS, 0u64, cand) == 1i32 {
+            h = cand
+        } else {
+            match std.hot.try_box_into_inner<std.sync.Shared<std.sync.Mutex<BcStore>>>(cand) {
+                .Some(loser) => loser.release_mutex_with({ move tbl => bc_store_drop(move tbl) })
+                .None => {}
+            }
+            h = DataOs.slot_get(SLOT_BLEND_DOCS)
+        }
+    }
+    while true {
+        let got = std.hot.try_with_box<std.sync.Shared<std.sync.Mutex<BcStore>>, std.sync.Shared<std.sync.Mutex<BcStore>>>(
+            h, { s => s.share() }
+        )
+        match move got {
+            .Some(s) => return s
+            .None => DataOs.yield_now()
+        }
+    }
+    assert false
+    std.sync.Shared.new_mutex(bc_store_new())
+}
+
+priv fn bc_store_release(move root: std.sync.Shared<std.sync.Mutex<BcStore>>) {
+    std.sync.Shared.release_mutex_with(root, { move st => bc_store_drop(move st) })
+}
+
+priv fn bc_ref_inc(mut m: Map<u64, u64>, id: u64) {
+    match m.get_view(id) {
+        .Some(v) => { m.insert(id, v + 1u64) }
+        .None => { m.insert(id, 1u64) }
+    }
+}
+
+priv fn bc_retain_all(mut st: BcStore, doc: BlendDoc) {
+    bc_ref_inc(mut st.backing_refs, doc.backing_id)
+    bc_ref_inc(mut st.layout_refs, doc.layout_id)
+    bc_ref_inc(mut st.overlay_refs, doc.overlay_id)
+    bc_ref_inc(mut st.index_refs, doc.index_id)
+}
+
+priv fn bc_release_all(mut st: BcStore, doc: BlendDoc) {
+    let bid = doc.backing_id
+    let bn = match st.backing_refs.lookup(bid) { .Some(v) => v, .None => 0u64 }
+    if bn <= 1u64 {
+        st.backing_refs.remove(bid)
+        let _ = st_remove<Vec<u8>>(mut st.backings, bid)
+    } else {
+        st.backing_refs.insert(bid, bn - 1u64)
+    }
+    let lid = doc.layout_id
+    let ln = match st.layout_refs.lookup(lid) { .Some(v) => v, .None => 0u64 }
+    if ln <= 1u64 {
+        st.layout_refs.remove(lid)
+        let _ = st_remove<ba_blend.BlockLayout>(mut st.layouts, lid)
+    } else {
+        st.layout_refs.insert(lid, ln - 1u64)
+    }
+    let oid = doc.overlay_id
+    let on = match st.overlay_refs.lookup(oid) { .Some(v) => v, .None => 0u64 }
+    if on <= 1u64 {
+        st.overlay_refs.remove(oid)
+        let _ = st_remove<ba_blend.BlockOverlay>(mut st.overlays, oid)
+    } else {
+        st.overlay_refs.insert(oid, on - 1u64)
+    }
+    let iid = doc.index_id
+    let inum = match st.index_refs.lookup(iid) { .Some(v) => v, .None => 0u64 }
+    if inum <= 1u64 {
+        st.index_refs.remove(iid)
+        match mt_take<ba_blend.BlendIndexes>(mut st.indexes, iid) {
+            .Some(h) => std.sync.Shared.release_mutex(h)
+            .None => {}
+        }
+    } else {
+        st.index_refs.insert(iid, inum - 1u64)
+    }
+}
+
+priv fn bc_doc_lookup(root: std.sync.Shared<std.sync.Mutex<BcStore>>, handle: u64) -> Option<BlendDoc> needs { DataOs } {
+    std.sync.Shared.with_mutex(root, { mut st => st.docs.lookup(handle) })
+}
+
+priv fn bc_doc_insert(root: std.sync.Shared<std.sync.Mutex<BcStore>>, move doc: BlendDoc) -> u64 needs { DataOs } {
+    std.sync.Shared.with_mutex(root, { mut st => {
+        let h = st.next_handle
+        st.next_handle = h + 1u64
+        bc_retain_all(mut st, doc)
+        st.docs.insert(h, move doc)
+        h
+    } })
+}
+
+priv fn bc_doc_replace(root: std.sync.Shared<std.sync.Mutex<BcStore>>, handle: u64, move doc: BlendDoc) -> bool needs { DataOs } {
+    std.sync.Shared.with_mutex(root, { mut st => {
+        match st.docs.lookup(handle) {
+            .Some(old) => {
+                bc_retain_all(mut st, doc)
+                st.docs.insert(handle, move doc)
+                bc_release_all(mut st, old)
+                true
+            }
+            .None => false
+        }
+    } })
+}
+
+priv fn bc_doc_remove(root: std.sync.Shared<std.sync.Mutex<BcStore>>, handle: u64) -> bool needs { DataOs } {
+    std.sync.Shared.with_mutex(root, { mut st => {
+        match st.docs.remove(handle) {
+            .Some(old) => {
+                bc_release_all(mut st, old)
+                true
+            }
+            .None => false
+        }
+    } })
+}
+
+priv fn bc_add_backing(root: std.sync.Shared<std.sync.Mutex<BcStore>>, move bytes: Vec<u8>) -> (u64, u64, u64) needs { DataOs } {
+    let sh = std.sync.Shared.new<Vec<u8>>(move bytes)
+    let ptr = std.sync.Shared.with(sh, { v => DataOs.slice_ptr(v.view_of()) })
+    let len = std.sync.Shared.with(sh, { v => v.len() })
+    let id = std.sync.Shared.with_mutex(root, { mut st => st_insert<Vec<u8>>(mut st.backings, move sh) })
+    (id, ptr, len)
+}
+
+priv fn bc_add_layout(root: std.sync.Shared<std.sync.Mutex<BcStore>>, move layout: ba_blend.BlockLayout) -> u64 needs { DataOs } {
+    let sh = std.sync.Shared.new<ba_blend.BlockLayout>(move layout)
+    std.sync.Shared.with_mutex(root, { mut st => st_insert<ba_blend.BlockLayout>(mut st.layouts, move sh) })
+}
+
+priv fn bc_add_overlay(root: std.sync.Shared<std.sync.Mutex<BcStore>>, move ov: ba_blend.BlockOverlay) -> u64 needs { DataOs } {
+    let sh = std.sync.Shared.new<ba_blend.BlockOverlay>(move ov)
+    std.sync.Shared.with_mutex(root, { mut st => st_insert<ba_blend.BlockOverlay>(mut st.overlays, move sh) })
+}
+
+priv fn bc_add_indexes(root: std.sync.Shared<std.sync.Mutex<BcStore>>) -> u64 needs { DataOs } {
+    let idx = ba_blend.BlendIndexes.new()
+    std.sync.Shared.with_mutex(root, { mut st => mt_insert<ba_blend.BlendIndexes>(mut st.indexes, move idx) })
+}
+
+priv fn bc_get_backing(root: std.sync.Shared<std.sync.Mutex<BcStore>>, id: u64) -> Option<std.sync.Shared<Vec<u8>>> needs { DataOs } {
+    std.sync.Shared.with_mutex(root, { mut st => st_get<Vec<u8>>(st.backings, id) })
+}
+
+priv fn bc_get_layout(root: std.sync.Shared<std.sync.Mutex<BcStore>>, id: u64) -> Option<std.sync.Shared<ba_blend.BlockLayout>> needs { DataOs } {
+    std.sync.Shared.with_mutex(root, { mut st => st_get<ba_blend.BlockLayout>(st.layouts, id) })
+}
+
+priv fn bc_get_overlay(root: std.sync.Shared<std.sync.Mutex<BcStore>>, id: u64) -> Option<std.sync.Shared<ba_blend.BlockOverlay>> needs { DataOs } {
+    std.sync.Shared.with_mutex(root, { mut st => st_get<ba_blend.BlockOverlay>(st.overlays, id) })
+}
+
+priv fn bc_get_index(root: std.sync.Shared<std.sync.Mutex<BcStore>>, id: u64) -> Option<std.sync.Shared<std.sync.Mutex<ba_blend.BlendIndexes>>> needs { DataOs } {
+    std.sync.Shared.with_mutex(root, { mut st => mt_get<ba_blend.BlendIndexes>(st.indexes, id) })
+}
+
+priv fn bc_index_for_handle(root: std.sync.Shared<std.sync.Mutex<BcStore>>, handle: u64) -> Option<std.sync.Shared<std.sync.Mutex<ba_blend.BlendIndexes>>> needs { DataOs } {
+    match bc_doc_lookup(root, handle) {
+        .Some(doc) => bc_get_index(root, doc.index_id)
+        .None => Option.None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DNA table (SLOT_BLEND_DNAS) with content-hash dedupe.
+// ---------------------------------------------------------------------------
+
+priv fn bc_dna_insert(move dna: ba_blend.Dna) -> u64 needs { DataOs } {
+    let root = st_root<ba_blend.Dna>(SLOT_BLEND_DNAS)
+    let sh = std.sync.Shared.new<ba_blend.Dna>(move dna)
+    let id = std.sync.Shared.with_mutex(root, { mut t => st_insert<ba_blend.Dna>(mut t, move sh) })
+    std.sync.Shared.release_mutex_with(root, { move t => st_drop<ba_blend.Dna>(move t) })
+    id
+}
+
+priv fn bc_dna_get(id: u64) -> Option<std.sync.Shared<ba_blend.Dna>> needs { DataOs } {
+    let root = st_root<ba_blend.Dna>(SLOT_BLEND_DNAS)
+    let out = std.sync.Shared.with_mutex(root, { mut t => st_get<ba_blend.Dna>(t, id) })
+    std.sync.Shared.release_mutex_with(root, { move t => st_drop<ba_blend.Dna>(move t) })
+    out
+}
+
+priv fn bc_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bc_dna_lookup_or_insert(payload: [u8], move dna: ba_blend.Dna) -> u64 needs { DataOs } {
+    let store = bc_store_root()
+    let h = std.hash.fnv1a(payload)
+    let existing = std.sync.Shared.with_mutex(store, { mut st => {
+        match st.dna_by_hash.lookup(h) {
+            .Some(id) => match st.dna_raw.lookup(id) {
+                .Some(raw) => if bc_bytes_eq(raw, payload) { Option.Some(id) } else { Option.None }
+                .None => Option.None
+            }
+            .None => Option.None
+        }
+    } })
+    match existing {
+        .Some(id) => {
+            bc_store_release(store)
+            return id
+        }
+        .None => {}
+    }
+    let new_id = bc_dna_insert(move dna)
+    std.sync.Shared.with_mutex(store, { mut st => {
+        st.dna_by_hash.insert(h, new_id)
+        st.dna_raw.insert(new_id, payload.to_vec())
+    } })
+    bc_store_release(store)
+    new_id
+}
+
+priv fn bc_dna_from_layout(raw: [u8], layout: ba_blend.BlockLayout, move dna: ba_blend.Dna) -> u64 needs { DataOs } {
+    let block = layout.blocks[layout.dna_block_idx]
+    let payload = raw[block.start..block.start + block.len]
+    bc_dna_lookup_or_insert(payload, move dna)
+}
+
+priv fn bc_layout_for_raw(raw: [u8], prev_dna_id: u64) -> Result<(ba_blend.Header, ba_blend.BlockLayout, u64), ba_blend.BlendError> needs { DataOs } {
+    if prev_dna_id != 0u64 {
+        match bc_dna_get(prev_dna_id) {
+            .Some(pd) => {
+                let res = std.sync.Shared.with(pd, { dv => ba_blend.blend_parse_layout(raw, Option.Some(dv)) })
+                std.sync.Shared.release(pd)
+                match res {
+                    .Ok(v) => {
+                        let (header, layout, dna_opt) = v
+                        match dna_opt {
+                            .Some(d) => {
+                                let id = bc_dna_from_layout(raw, layout, move d)
+                                return .Ok((header, layout, id))
+                            }
+                            .None => return .Ok((header, layout, prev_dna_id))
+                        }
+                    }
+                    .Err(e) => return .Err(e)
+                }
+            }
+            .None => {}
+        }
+    }
+    let res = ba_blend.blend_parse_layout(raw, Option.None)
+    match res {
+        .Ok(v) => {
+            let (header, layout, dna_opt) = v
+            match dna_opt {
+                .Some(d) => {
+                    let id = bc_dna_from_layout(raw, layout, move d)
+                    .Ok((header, layout, id))
+                }
+                .None => .Err(ba_blend.err_invalid("missing DNA1"))
+            }
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn bc_dna_schema_wire(mut w: W, d: ba_blend.Dna) {
+    w.strs(d.names.view_of())
+    w.strs(d.types.view_of())
+    w.u64s(d.type_sizes.view_of())
+    w.u64(d.structures.len())
+    let si: u64 = 0u64
+    while si < d.structures.len() {
+        let st = d.structures[si]
+        w.str(st.name)
+        w.u64(st.size)
+        w.u64(st.ty)
+        w.u64(st.fields.len())
+        let fi: u64 = 0u64
+        while fi < st.fields.len() {
+            let f = st.fields[fi]
+            w.u64(f.name)
+            w.u64(f.offset)
+            w.u64(f.size)
+            w.u64(f.count)
+            w.bool(f.pointer)
+            w.u64(f.ty)
+            fi += 1u64
+        }
+        si += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire helpers shared with sibling ops.
+// ---------------------------------------------------------------------------
+
+pub fn bd_err(wfp: u64, wctx: u64, e: ba_blend.BlendError) -> i32 needs { DataOs } {
+    match e {
+        .Invalid { msg } => dos_err(wfp, wctx, 0u8, msg)
+        .Io { msg } => dos_err(wfp, wctx, 1u8, msg)
+    }
+}
+
+pub fn bd_write_header(mut w: W, h: ba_blend.Header) {
+    let e: u8 = match h.endian {
+        .Little => 0u8
+        .Big => 1u8
+    }
+    w.u8(e)
+    w.u64(h.pointer_size)
+    w.u16(h.version)
+    w.bool(h.large)
+}
+
+pub fn bd_read_header(mut r: R) -> Result<ba_blend.Header, str> {
+    let e = r.u8()?
+    let endian = if e == 0u8 {
+        ba_blend.Endian.Little
+    } else if e == 1u8 {
+        ba_blend.Endian.Big
+    } else {
+        return .Err("invalid blend endian")
+    }
+    let pointer_size = r.u64()?
+    let version = r.u16()?
+    let large = r.bool()?
+    .Ok(ba_blend.Header { endian: endian, pointer_size: pointer_size, version: version, large: large })
+}
+
+pub fn bd_write_doc_meta(
+    mut w: W,
+    handle: u64,
+    header: ba_blend.Header,
+    is_ext: bool,
+    base_ptr: u64,
+    base_len: u64,
+    backing_id: u64,
+    overlay_id: u64,
+    is_structural: bool,
+    serialized_len: u64,
+    dna_id: u64,
+    eval_mode: ba_blend.InstanceMode,
+    root_bound: Option<str>,
+) {
+    w.u64(handle)
+    bd_write_header(mut w, header)
+    w.bool(is_ext)
+    w.u64(base_ptr)
+    w.u64(base_len)
+    w.u64(backing_id)
+    w.u64(overlay_id)
+    w.bool(is_structural)
+    w.u64(serialized_len)
+    w.u64(dna_id)
+    let ev: u8 = match eval_mode {
+        .Render => 0u8
+        .Viewport => 1u8
+    }
+    w.u8(ev)
+    w.opt_str(root_bound)
+}
+
+priv fn bc_meta_base(root: std.sync.Shared<std.sync.Mutex<BcStore>>, doc: BlendDoc) -> (u64, u64) needs { DataOs } {
+    if doc.is_external {
+        return (0u64, doc.base_len)
+    }
+    match bc_get_backing(root, doc.backing_id) {
+        .Some(bh) => {
+            let ptr = std.sync.Shared.with(bh, { v => DataOs.slice_ptr(v.view_of()) })
+            std.sync.Shared.release(bh)
+            (ptr, doc.base_len)
+        }
+        .None => (0u64, doc.base_len)
+    }
+}
+
+priv fn bc_emit_meta(mut w: W, root: std.sync.Shared<std.sync.Mutex<BcStore>>, handle: u64) -> bool needs { DataOs } {
+    match bc_doc_lookup(root, handle) {
+        .Some(doc) => {
+            let (ptr, len) = bc_meta_base(root, doc)
+            bc_write_doc_meta_doc(mut w, handle, doc, ptr, len)
+            true
+        }
+        .None => false
+    }
+}
+
+priv fn bc_write_doc_meta_doc(mut w: W, handle: u64, doc: BlendDoc, base_ptr: u64, base_len: u64) {
+    bd_write_doc_meta(
+        mut w,
+        handle,
+        doc.header,
+        doc.is_external,
+        base_ptr,
+        base_len,
+        doc.backing_id,
+        doc.overlay_id,
+        doc.structural,
+        doc.serialized_len,
+        doc.dna_id,
+        doc.evaluation,
+        doc.root_bound.clone(),
+    )
+}
+
+priv fn bc_w_block(mut w: W, b: ba_blend.Block) {
+    w.b4(b.code)
+    w.u64(b.old)
+    w.u64(b.sdna)
+    w.u64(b.count)
+    w.u64(b.len)
+    w.u64(b.start)
+}
+
+priv fn bc_r_block(mut r: R) -> Result<ba_blend.Block, str> {
+    let code = r.b4()?
+    let old = r.u64()?
+    let sdna = r.u64()?
+    let count = r.u64()?
+    let len = r.u64()?
+    let start = r.u64()?
+    .Ok(ba_blend.Block { code: code, old: old, sdna: sdna, count: count, len: len, start: start })
+}
+
+priv fn bc_w_block_meta(mut w: W, m: ba_blend.BlockMeta) {
+    w.b4(m.code)
+    w.u64(m.old)
+    w.u64(m.sdna)
+    w.u64(m.count)
+    w.u64(m.len)
+}
+
+priv fn bc_w_blend_err(mut w: W, e: ba_blend.BlendError) {
+    match e {
+        .Invalid { msg } => { w.u8(0u8); w.str(msg) }
+        .Io { msg } => { w.u8(1u8); w.str(msg) }
+    }
+}
+
+priv fn bc_starts_blender(bs: [u8]) -> bool {
+    if bs.len() < 7u64 {
+        return false
+    }
+    bs[0u64] == 66u8 && bs[1u64] == 76u8 && bs[2u64] == 69u8 && bs[3u64] == 78u8 && bs[4u64] == 68u8 && bs[5u64] == 69u8 && bs[6u64] == 82u8
+}
+
+// ---------------------------------------------------------------------------
+// View construction.
+// ---------------------------------------------------------------------------
+
+priv fn bc_view_call(
+    doc: BlendDoc,
+    bytes: [u8],
+    layout_h: std.sync.Shared<ba_blend.BlockLayout>,
+    ov_h: std.sync.Shared<ba_blend.BlockOverlay>,
+    dna_h: std.sync.Shared<ba_blend.Dna>,
+    f: (ba_blend.Blend) -> i32,
+) -> i32 {
+    std.sync.Shared.with(layout_h, { layout =>
+        std.sync.Shared.with(ov_h, { ov =>
+            std.sync.Shared.with(dna_h, { dna =>
+                let has_rb = match doc.root_bound {
+                    .Some(_) => true
+                    .None => false
+                }
+                let rb: view str = match doc.root_bound {
+                    .Some(s) => s
+                    .None => ""
+                }
+                let view = ba_blend.Blend {
+                    header: doc.header
+                    bytes: bytes
+                    layout: layout
+                    dna: dna
+                    overlay: ov
+                    evaluation: doc.evaluation
+                    has_root_bound: has_rb
+                    root_bound: rb
+                }
+                f(view)
+            })
+        })
+    })
+}
+
+priv fn bc_view_after_handles(
+    store: std.sync.Shared<std.sync.Mutex<BcStore>>,
+    doc: BlendDoc,
+    aux: [u8],
+    layout_h: std.sync.Shared<ba_blend.BlockLayout>,
+    ov_h: std.sync.Shared<ba_blend.BlockOverlay>,
+    dna_h: std.sync.Shared<ba_blend.Dna>,
+    f: (ba_blend.Blend) -> i32,
+    wfp: u64,
+    wctx: u64,
+) -> i32 needs { DataOs } {
+    if doc.is_external {
+        return bc_view_call(doc, aux, layout_h, ov_h, dna_h, f)
+    }
+    match bc_get_backing(store, doc.backing_id) {
+        .Some(bh) => {
+            let r = std.sync.Shared.with(bh, { b => bc_view_call(doc, b.view_of(), layout_h, ov_h, dna_h, f) })
+            std.sync.Shared.release(bh)
+            r
+        }
+        .None => dos_proto_err(wfp, wctx, "blend backing missing")
+    }
+}
+
+pub fn bd_with_view(
+    handle: u64,
+    aux: [u8],
+    wfp: u64,
+    wctx: u64,
+    f: (ba_blend.Blend) -> i32,
+) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let store = bc_store_root()
+    let doc = match bc_doc_lookup(store, handle) {
+        .Some(d) => d
+        .None => {
+            bc_store_release(store)
+            return dos_proto_err(wfp, wctx, "unknown blend handle ${handle}")
+        }
+    }
+    let lh = match bc_get_layout(store, doc.layout_id) {
+        .Some(v) => v
+        .None => {
+            bc_store_release(store)
+            return dos_proto_err(wfp, wctx, "blend layout missing")
+        }
+    }
+    let oh = match bc_get_overlay(store, doc.overlay_id) {
+        .Some(v) => v
+        .None => {
+            std.sync.Shared.release(lh)
+            bc_store_release(store)
+            return dos_proto_err(wfp, wctx, "blend overlay missing")
+        }
+    }
+    let dh = match bc_dna_get(doc.dna_id) {
+        .Some(v) => v
+        .None => {
+            std.sync.Shared.release(lh)
+            std.sync.Shared.release(oh)
+            bc_store_release(store)
+            return dos_proto_err(wfp, wctx, "blend DNA missing")
+        }
+    }
+    let r = bc_view_after_handles(store, doc, aux, lh, oh, dh, f, wfp, wctx)
+    std.sync.Shared.release(lh)
+    std.sync.Shared.release(oh)
+    std.sync.Shared.release(dh)
+    bc_store_release(store)
+    r
+}
+
+pub fn bd_with_two_views(
+    h1: u64,
+    aux1: [u8],
+    h2: u64,
+    aux2: [u8],
+    wfp: u64,
+    wctx: u64,
+    f: (ba_blend.Blend, ba_blend.Blend) -> i32,
+) -> i32 needs { DataOs, std.sys.Fs, std.sys.Env } {
+    bd_with_view(h1, aux1, wfp, wctx, { v1 =>
+        bd_with_view(h2, aux2, wfp, wctx, { v2 => f(v1, v2) })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Doc creation helpers.
+// ---------------------------------------------------------------------------
+
+priv fn bc_create_doc(
+    root: std.sync.Shared<std.sync.Mutex<BcStore>>,
+    header: ba_blend.Header,
+    is_external: bool,
+    move backing: Option<Vec<u8>>,
+    base_len_in: u64,
+    move layout: ba_blend.BlockLayout,
+    move overlay: ba_blend.BlockOverlay,
+    dna_id: u64,
+    index_id: u64,
+    evaluation: ba_blend.InstanceMode,
+    root_bound: Option<str>,
+    serialized_len: u64,
+    structural: bool,
+) -> (u64, u64, u64, u64) needs { DataOs } {
+    let backing_id: u64 = 0u64
+    let base_ptr: u64 = 0u64
+    let base_len: u64 = base_len_in
+    match backing {
+        .Some(bytes) => {
+            let (bid, ptr, len) = bc_add_backing(root, move bytes)
+            backing_id = bid
+            base_ptr = ptr
+            base_len = len
+        }
+        .None => {}
+    }
+    let layout_id = bc_add_layout(root, move layout)
+    let overlay_id = bc_add_overlay(root, move overlay)
+    let iid = if index_id == 0u64 { bc_add_indexes(root) } else { index_id }
+    let doc = BlendDoc {
+        header: header
+        is_external: is_external
+        backing_id: backing_id
+        base_len: base_len
+        layout_id: layout_id
+        overlay_id: overlay_id
+        dna_id: dna_id
+        index_id: iid
+        evaluation: evaluation
+        root_bound: root_bound.clone()
+        serialized_len: serialized_len
+        structural: structural
+    }
+    let handle = bc_doc_insert(root, move doc)
+    (handle, base_ptr, base_len, backing_id)
+}
+
+pub fn bd_insert_owned(move owned: ba_blend.BlendOwned) -> (u64, u64, u64, u64, u64) needs { DataOs } {
+    let slen = ba_blend.Blend.serialized_len(ba_blend.BlendOwned.as_view(owned))
+    let enc = match ba_blend.Dna.encode(owned.dna) {
+        .Ok(v) => v
+        .Err(_) => {
+            return (0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+    let root = bc_store_root()
+    let dna_id = bc_dna_lookup_or_insert(enc.view_of(), owned.dna.clone())
+    let structural = owned.overlay.structural
+    let header = owned.header
+    let evaluation = owned.evaluation
+    let root_bound = owned.root_bound.clone()
+    let bytes = owned.bytes
+    let layout = owned.layout
+    let overlay = owned.overlay
+    let (handle, base_ptr, base_len, backing_id) = bc_create_doc(
+        root,
+        header,
+        false,
+        Option.Some(move bytes),
+        0u64,
+        move layout,
+        move overlay,
+        dna_id,
+        0u64,
+        evaluation,
+        root_bound,
+        slen,
+        structural,
+    )
+    bc_store_release(root)
+    (handle, base_ptr, base_len, backing_id, dna_id)
+}
+
+// ---------------------------------------------------------------------------
+// Shared view helpers.
+// ---------------------------------------------------------------------------
+
+priv fn bc_target_block(f: ba_blend.Blend, owner: u64, old: u64) -> Result<ba_blend.Block, ba_blend.BlendError> {
+    if owner == 0u64 {
+        match ba_blend.Blend.block_raw(f, old) {
+            .Some(b) => .Ok(b)
+            .None => .Err(ba_blend.err_invalid("missing block"))
+        }
+    } else {
+        match ba_blend.Blend.global_raw(f, owner) {
+            .Some(id) => match ba_blend.Blend.local_data_raw(f, id.start, old) {
+                .Some(b) => .Ok(b)
+                .None => .Err(ba_blend.err_invalid("missing block"))
+            }
+            .None => .Err(ba_blend.err_invalid("unknown DATA owner"))
+        }
+    }
+}
+
+priv fn bc_type_view(d: ba_blend.Dna, name: str) -> view str from { d } {
+    let i: u64 = 0u64
+    while i < d.types.len() {
+        match d.types.get_view(i) {
+            .Some(ts) => {
+                if ts == name {
+                    return ts
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    d.type_name(0u64)
+}
+
+pub fn bd_read_value_ref(f: ba_blend.Blend, mut r: R) -> Result<ba_blend.Value, str> from { f } {
+    let raw_start = r.u64()?
+    let old = r.u64()?
+    let offset = r.u64()?
+    let len = r.u64()?
+    let ty_in = r.str()?
+    let count = r.u64()?
+    let pointer = r.bool()?
+    let .Some(end) = ba_blend.bl_checked_add(offset, len) else {
+        return .Err("value offset overflow".clone())
+    }
+    let data: [u8] = []
+    if raw_start & ba_blend.OVERLAY_START_BIT != 0u64 {
+        let full = ba_blend.Blend.payload_by_raw_start(f, raw_start, 0u64)
+        if end > full.len() {
+            return .Err("value outside block payload".clone())
+        }
+        data = full[offset..end]
+    } else {
+        let blocks = f.layout.blocks
+        let lo: u64 = 0u64
+        let hi: u64 = blocks.len()
+        let blen: u64 = offset + len
+        let found: bool = false
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let b = blocks[mid]
+            if b.start == raw_start {
+                blen = b.len
+                found = true
+                break
+            } else if b.start < raw_start {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        if found {
+            let full = ba_blend.Blend.payload_by_raw_start(f, raw_start, blen)
+            if end > full.len() {
+                return .Err("value outside block payload".clone())
+            }
+            data = full[offset..end]
+        } else {
+            let full = ba_blend.Blend.payload_by_raw_start(f, raw_start, offset + len)
+            if end > full.len() {
+                return .Err("value outside block payload".clone())
+            }
+            data = full[offset..end]
+        }
+    }
+    let d = f.dna
+    let ty_view: view str = d.type_name(0u64)
+    let ti: u64 = 0u64
+    while ti < d.types.len() {
+        match d.types.get_view(ti) {
+            .Some(ts) => {
+                if ts == ty_in {
+                    ty_view = ts
+                    break
+                }
+            }
+            .None => {}
+        }
+        ti += 1u64
+    }
+    .Ok(ba_blend.Value {
+        file: f
+        old: old
+        start: raw_start
+        offset: offset
+        data: data
+        ty: ty_view
+        count: count
+        pointer: pointer
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Patch and mutation helpers.
+// ---------------------------------------------------------------------------
+
+priv fn bc_patch_on_view(
+    view: ba_blend.Blend,
+    store: std.sync.Shared<std.sync.Mutex<BcStore>>,
+    doc: BlendDoc,
+    handle: u64,
+    owner: u64,
+    old: u64,
+    offset: u64,
+    data: [u8],
+) -> Result<u64, ba_blend.BlendError> needs { DataOs } {
+    let target = bc_target_block(view, owner, old)?
+    let .Some(end) = ba_blend.bl_checked_add(offset, data.len()) else {
+        return .Err(ba_blend.err_invalid("edit outside block"))
+    }
+    if end > target.len {
+        return .Err(ba_blend.err_invalid("edit outside block"))
+    }
+    let ov_new = view.overlay.to_owned()
+    let raw_start = ba_blend.overlay_ensure_block_mut(view.header, view.bytes, view.layout, mut ov_new, owner, old)?
+    if raw_start & ba_blend.OVERLAY_START_BIT != 0u64 {
+        let slot = raw_start & 0x7fff_ffff_ffff_ffffu64
+        if slot >= ov_new.added.len() {
+            return .Err(ba_blend.err_invalid("missing block"))
+        }
+        let old_opt = std.mem.replace(mut ov_new.added[slot], Option.None)
+        match move old_opt {
+            .Some(entry) => {
+                let blk = entry.block
+                let owner_old = entry.owner_old
+                let new_payload = Vec.with_capacity<u8>(blk.len)
+                new_payload.push_bytes(entry.payload.view_of())
+                new_payload.copy_from_slice(offset, data, 0u64, data.len())
+                ov_new.added[slot] = Option.Some(ba_blend.AddedBlock { block: blk, owner_old: owner_old, payload: new_payload })
+            }
+            .None => return .Err(ba_blend.err_invalid("missing block"))
+        }
+    } else {
+        let found = ov_new.base_overrides.modify(raw_start, { mut buf => buf.copy_from_slice(offset, data, 0u64, data.len()) })
+        if !found {
+            return .Err(ba_blend.err_invalid("missing block"))
+        }
+    }
+    let new_ov_id = bc_add_overlay(store, move ov_new)
+    let newdoc = BlendDoc {
+        header: doc.header
+        is_external: doc.is_external
+        backing_id: doc.backing_id
+        base_len: doc.base_len
+        layout_id: doc.layout_id
+        overlay_id: new_ov_id
+        dna_id: doc.dna_id
+        index_id: doc.index_id
+        evaluation: doc.evaluation
+        root_bound: doc.root_bound.clone()
+        serialized_len: doc.serialized_len
+        structural: doc.structural
+    }
+    let _ = bc_doc_replace(store, handle, move newdoc)
+    .Ok(new_ov_id)
+}
+
+pub fn bd_apply_patch_bytes(
+    handle: u64,
+    aux: [u8],
+    owner: u64,
+    old: u64,
+    offset: u64,
+    data: [u8],
+) -> Result<u64, ba_blend.BlendError> needs { DataOs } {
+    let store = bc_store_root()
+    let doc = match bc_doc_lookup(store, handle) {
+        .Some(d) => d
+        .None => {
+            bc_store_release(store)
+            return .Err(ba_blend.err_invalid("unknown blend handle"))
+        }
+    }
+    let lh = match bc_get_layout(store, doc.layout_id) {
+        .Some(v) => v
+        .None => {
+            bc_store_release(store)
+            return .Err(ba_blend.err_invalid("missing block"))
+        }
+    }
+    let oh = match bc_get_overlay(store, doc.overlay_id) {
+        .Some(v) => v
+        .None => {
+            std.sync.Shared.release(lh)
+            bc_store_release(store)
+            return .Err(ba_blend.err_invalid("missing block"))
+        }
+    }
+    let dh = match bc_dna_get(doc.dna_id) {
+        .Some(v) => v
+        .None => {
+            std.sync.Shared.release(lh)
+            std.sync.Shared.release(oh)
+            bc_store_release(store)
+            return .Err(ba_blend.err_invalid("missing block"))
+        }
+    }
+    let r = if doc.is_external {
+        std.sync.Shared.with(lh, { layout =>
+            std.sync.Shared.with(oh, { ov =>
+                std.sync.Shared.with(dh, { dna =>
+                    let view = bc_make_view(doc, aux, layout, dna, ov)
+                    bc_patch_on_view(view, store, doc, handle, owner, old, offset, data)
+                })
+            })
+        })
+    } else {
+        match bc_get_backing(store, doc.backing_id) {
+            .Some(bh) => {
+                let r2 = std.sync.Shared.with(bh, { b =>
+                    std.sync.Shared.with(lh, { layout =>
+                        std.sync.Shared.with(oh, { ov =>
+                            std.sync.Shared.with(dh, { dna =>
+                                let view = bc_make_view(doc, b.view_of(), layout, dna, ov)
+                                bc_patch_on_view(view, store, doc, handle, owner, old, offset, data)
+                            })
+                        })
+                    })
+                })
+                std.sync.Shared.release(bh)
+                r2
+            }
+            .None => .Err(ba_blend.err_invalid("missing block"))
+        }
+    }
+    std.sync.Shared.release(lh)
+    std.sync.Shared.release(oh)
+    std.sync.Shared.release(dh)
+    bc_store_release(store)
+    r
+}
+
+priv fn bc_make_view(
+    doc: BlendDoc,
+    bytes: [u8],
+    layout: ba_blend.BlockLayout,
+    dna: ba_blend.Dna,
+    ov: ba_blend.BlockOverlay,
+) -> ba_blend.Blend {
+    let has_rb = match doc.root_bound {
+        .Some(_) => true
+        .None => false
+    }
+    let rb: view str = match doc.root_bound {
+        .Some(s) => s
+        .None => ""
+    }
+    ba_blend.Blend {
+        header: doc.header
+        bytes: bytes
+        layout: layout
+        dna: dna
+        overlay: ov
+        evaluation: doc.evaluation
+        has_root_bound: has_rb
+        root_bound: rb
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Opcode handlers.
+// ---------------------------------------------------------------------------
+
+priv fn bc_read_delta(mut r: R) -> Result<ba_blend.BlockDelta, str> {
+    let d = ba_blend.BlockDelta.empty()
+    let added_n = r.u64()?
+    let ai: u64 = 0u64
+    while ai < added_n {
+        let owner = r.opt_u64()?
+        let code = r.b4()?
+        let old = r.u64()?
+        let sdna = r.u64()?
+        let count = r.u64()?
+        let payload = r.bytes_vec()?
+        d.added.push(ba_blend.AddedBlockSpec { owner: owner, code: code, old: old, sdna: sdna, count: count, payload: payload })
+        ai += 1u64
+    }
+    let del_ids = r.u64s()?
+    let di: u64 = 0u64
+    while di < del_ids.len() {
+        d.deleted_ids.push(del_ids[di])
+        di += 1u64
+    }
+    let del_data_n = r.u64()?
+    let ddi: u64 = 0u64
+    while ddi < del_data_n {
+        let a = r.u64()?
+        let b = r.u64()?
+        d.deleted_data.push((a, b))
+        ddi += 1u64
+    }
+    let ch_ids_n = r.u64()?
+    let ci: u64 = 0u64
+    while ci < ch_ids_n {
+        let old = r.u64()?
+        let payload = r.bytes_vec()?
+        d.changed_ids.push((old, payload))
+        ci += 1u64
+    }
+    let ch_data_n = r.u64()?
+    let cd: u64 = 0u64
+    while cd < ch_data_n {
+        let owner = r.u64()?
+        let old = r.u64()?
+        let payload = r.bytes_vec()?
+        d.changed_data.push((owner, old, payload))
+        cd += 1u64
+    }
+    .Ok(move d)
+}
+
+priv fn bc_read_overrides(mut r: R) -> Result<Vec<(u64, Vec<u8>)>, str> {
+    let n = r.u64()?
+    let out = Vec.with_capacity<(u64, Vec<u8>)>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let start = r.u64()?
+        let data = r.bytes_vec()?
+        out.push((start, data))
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+priv fn bc_h_parse(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let limit = r.u64()?
+    let prev_id = r.u64()?
+    let mode = r.u8()?
+    let decoded: Vec<u8> = []
+    let raw: [u8] = aux
+    let is_ext = true
+    if mode == 2u8 {
+        is_ext = true
+    } else if mode == 0u8 || mode == 1u8 {
+        if bc_starts_blender(aux) {
+            if mode == 1u8 && aux.len() > limit {
+                return .Ok(bd_err(wfp, wctx, ba_blend.err_invalid("decompression limit exceeded")))
+            }
+            is_ext = true
+        } else {
+            match ba_blend.comp_decode_owned(aux, limit) {
+                .Ok(v) => {
+                    decoded = v
+                    raw = decoded.view_of()
+                    is_ext = false
+                }
+                .Err(e) => return .Ok(bd_err(wfp, wctx, e))
+            }
+        }
+    } else {
+        return .Err("invalid blend parse mode".clone())
+    }
+    let parsed = match bc_layout_for_raw(raw, prev_id) {
+        .Ok(v) => v
+        .Err(e) => return .Ok(bd_err(wfp, wctx, e))
+    }
+    let (header, layout, dna_id) = parsed
+    let raw_len = raw.len()
+    let backing_opt: Option<Vec<u8>> = if is_ext { Option.None } else { Option.Some(move decoded) }
+    let root = bc_store_root()
+    let (handle, _bp, _bl, _bid) = bc_create_doc(
+        root,
+        header,
+        is_ext,
+        move backing_opt,
+        raw_len,
+        move layout,
+        ba_blend.BlockOverlay.empty(),
+        dna_id,
+        0u64,
+        ba_blend.InstanceMode.Render,
+        Option.None,
+        raw_len,
+        false,
+    )
+    let w = W.new()
+    let _ = bc_emit_meta(mut w, root, handle)
+    bc_store_release(root)
+    .Ok(dos_ok(wfp, wctx, W.into_vec(move w)))
+}
+
+priv fn bc_h_drop(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let handle = r.u64()?
+    let root = bc_store_root()
+    let _ = bc_doc_remove(root, handle)
+    bc_store_release(root)
+    .Ok(dos_ok(wfp, wctx, []))
+}
+
+priv fn bc_h_clone(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let handle = r.u64()?
+    let root = bc_store_root()
+    match bc_doc_lookup(root, handle) {
+        .Some(doc) => {
+            let new_handle = bc_doc_insert(root, move doc)
+            let w = W.new()
+            let _ = bc_emit_meta(mut w, root, new_handle)
+            bc_store_release(root)
+            .Ok(dos_ok(wfp, wctx, W.into_vec(move w)))
+        }
+        .None => {
+            bc_store_release(root)
+            .Ok(dos_proto_err(wfp, wctx, "unknown blend handle ${handle}"))
+        }
+    }
+}
+
+priv fn bc_h_set_meta(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let handle = r.u64()?
+    let ev = r.u8()?
+    let rb = r.opt_str()?
+    let evaluation = if ev == 0u8 {
+        ba_blend.InstanceMode.Render
+    } else if ev == 1u8 {
+        ba_blend.InstanceMode.Viewport
+    } else {
+        return .Err("invalid evaluation mode".clone())
+    }
+    let root = bc_store_root()
+    match bc_doc_lookup(root, handle) {
+        .Some(doc) => {
+            let newdoc = BlendDoc {
+                header: doc.header
+                is_external: doc.is_external
+                backing_id: doc.backing_id
+                base_len: doc.base_len
+                layout_id: doc.layout_id
+                overlay_id: doc.overlay_id
+                dna_id: doc.dna_id
+                index_id: doc.index_id
+                evaluation: evaluation
+                root_bound: rb
+                serialized_len: doc.serialized_len
+                structural: doc.structural
+            }
+            let _ = bc_doc_replace(root, handle, move newdoc)
+            let w = W.new()
+            let _ = bc_emit_meta(mut w, root, handle)
+            bc_store_release(root)
+            .Ok(dos_ok(wfp, wctx, W.into_vec(move w)))
+        }
+        .None => {
+            bc_store_release(root)
+            .Ok(dos_proto_err(wfp, wctx, "unknown blend handle ${handle}"))
+        }
+    }
+}
+
+priv fn bc_h_meta(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let handle = r.u64()?
+    let root = bc_store_root()
+    let w = W.new()
+    let ok = bc_emit_meta(mut w, root, handle)
+    bc_store_release(root)
+    if !ok {
+        return .Ok(dos_proto_err(wfp, wctx, "unknown blend handle ${handle}"))
+    }
+    .Ok(dos_ok(wfp, wctx, W.into_vec(move w)))
+}
+
+priv fn bc_h_blocks(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        let bs = view.blocks_vec()
+        let w = W.new()
+        w.u64(bs.len())
+        let i: u64 = 0u64
+        while i < bs.len() {
+            bc_w_block(mut w, bs[i])
+            i += 1u64
+        }
+        dos_ok(wfp, wctx, W.into_vec(move w))
+    }))
+}
+
+priv fn bc_h_serialized_len(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        let w = W.new()
+        w.u64(view.serialized_len())
+        dos_ok(wfp, wctx, W.into_vec(move w))
+    }))
+}
+
+priv fn bc_h_has_overlay(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        let w = W.new()
+        w.bool(view.has_overlay())
+        dos_ok(wfp, wctx, W.into_vec(move w))
+    }))
+}
+
+priv fn bc_h_is_structural(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        let w = W.new()
+        w.bool(view.is_structural())
+        dos_ok(wfp, wctx, W.into_vec(move w))
+    }))
+}
+
+priv fn bc_h_raw_start_of_real(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    let real_start = r.u64()?
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        let w = W.new()
+        match view.raw_start_of_real(real_start) {
+            .Some(raw) => { w.bool(true); w.u64(raw) }
+            .None => w.bool(false)
+        }
+        dos_ok(wfp, wctx, W.into_vec(move w))
+    }))
+}
+
+priv fn bc_h_real_start(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    let raw_start = r.u64()?
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        let w = W.new()
+        w.u64(view.real_start(raw_start))
+        dos_ok(wfp, wctx, W.into_vec(move w))
+    }))
+}
+
+priv fn bc_h_resolve(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    let mode = r.u8()?
+    let from_raw = r.u64()?
+    let old = r.u64()?
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        let block_opt: Option<ba_blend.Block> = if mode == 0u8 {
+            view.resolve_raw(from_raw, old)
+        } else if mode == 1u8 {
+            view.local_data_raw(from_raw, old)
+        } else if mode == 2u8 {
+            view.block_raw(old)
+        } else if mode == 3u8 {
+            view.global_raw(old)
+        } else if mode == 4u8 {
+            match view.global_raw(from_raw) {
+                .Some(id) => view.local_data_raw(id.start, old)
+                .None => Option.None
+            }
+        } else if mode == 5u8 {
+            match view.block_raw(old) {
+                .Some(b) => {
+                    let real = view.real_start(b.start)
+                    Option.Some(ba_blend.Block { code: b.code, old: b.old, sdna: b.sdna, count: b.count, len: b.len, start: real })
+                }
+                .None => Option.None
+            }
+        } else {
+            Option.None
+        }
+        let w = W.new()
+        match block_opt {
+            .Some(b) => {
+                let payload = if mode == 5u8 { [] } else { view.payload_by_raw_start(b.start, b.len) }
+                let ptr = DataOs.slice_ptr(payload)
+                w.u8(1u8)
+                w.b4(b.code)
+                w.u64(b.old)
+                w.u64(b.sdna)
+                w.u64(b.count)
+                w.u64(b.len)
+                w.u64(b.start)
+                w.u64(ptr)
+            }
+            .None => {
+                w.u8(0u8)
+                w.b4([0u8, 0u8, 0u8, 0u8])
+                w.u64(0u64)
+                w.u64(0u64)
+                w.u64(0u64)
+                w.u64(0u64)
+                w.u64(0u64)
+                w.u64(0u64)
+            }
+        }
+        dos_ok(wfp, wctx, W.into_vec(move w))
+    }))
+}
+
+priv fn bc_h_local_data_real(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    let from_raw = r.u64()?
+    let old = r.u64()?
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        let w = W.new()
+        match view.local_data_raw(from_raw, old) {
+            .Some(b) => {
+                let real = view.real_start(b.start)
+                w.bool(true)
+                let rb = ba_blend.Block { code: b.code, old: b.old, sdna: b.sdna, count: b.count, len: b.len, start: real }
+                bc_w_block(mut w, rb)
+            }
+            .None => w.bool(false)
+        }
+        dos_ok(wfp, wctx, W.into_vec(move w))
+    }))
+}
+
+priv fn bc_h_block_meta(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    let old = r.u64()?
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        let w = W.new()
+        match view.block_meta(old) {
+            .Some(m) => { w.bool(true); bc_w_block_meta(mut w, m) }
+            .None => w.bool(false)
+        }
+        dos_ok(wfp, wctx, W.into_vec(move w))
+    }))
+}
+
+priv fn bc_h_id_block_meta(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    let old = r.u64()?
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        let w = W.new()
+        match view.id_block_meta(old) {
+            .Some(m) => { w.bool(true); bc_w_block_meta(mut w, m) }
+            .None => w.bool(false)
+        }
+        dos_ok(wfp, wctx, W.into_vec(move w))
+    }))
+}
+
+priv fn bc_h_local_block_meta(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    let owner = r.u64()?
+    let old = r.u64()?
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        let w = W.new()
+        match view.local_block_meta(owner, old) {
+            .Some(m) => { w.bool(true); bc_w_block_meta(mut w, m) }
+            .None => w.bool(false)
+        }
+        dos_ok(wfp, wctx, W.into_vec(move w))
+    }))
+}
+
+priv fn bc_h_local_block_meta_from(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    let from_raw = r.u64()?
+    let old = r.u64()?
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        let w = W.new()
+        match view.local_data_raw(from_raw, old) {
+            .Some(b) => { w.bool(true); bc_w_block_meta(mut w, ba_blend.BlockMeta.from_block(b)) }
+            .None => w.bool(false)
+        }
+        dos_ok(wfp, wctx, W.into_vec(move w))
+    }))
+}
+
+priv fn bc_h_id_olds(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    let code = r.str()?
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        let olds = view.id_olds(code)
+        let w = W.new()
+        w.u64s(olds.view_of())
+        dos_ok(wfp, wctx, W.into_vec(move w))
+    }))
+}
+
+priv fn bc_h_owned_data_olds(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    let owner = r.u64()?
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        let olds = view.owned_data_olds(owner)
+        let w = W.new()
+        w.u64s(olds.view_of())
+        dos_ok(wfp, wctx, W.into_vec(move w))
+    }))
+}
+
+priv fn bc_h_write_to(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        match view.write_chunks({ chunk => {
+            DataOs.write_out(wfp, wctx, chunk)
+            true
+        } }) {
+            .Ok(_) => 0i32
+            .Err(_) => 1i32
+        }
+    }))
+}
+
+priv fn bc_h_to_raw_bytes(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        match view.to_raw_bytes() {
+            .Ok(bytes) => dos_ok(wfp, wctx, bytes.view_of())
+            .Err(e) => bd_err(wfp, wctx, e)
+        }
+    }))
+}
+
+priv fn bc_h_to_bytes(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    let mode = r.u8()?
+    let cm = if mode == 0u8 {
+        ba_blend.Compression.Raw
+    } else if mode == 1u8 {
+        ba_blend.Compression.Zstd
+    } else {
+        return .Err("invalid compression mode".clone())
+    }
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        match view.to_bytes(cm) {
+            .Ok(bytes) => dos_ok(wfp, wctx, bytes.view_of())
+            .Err(e) => bd_err(wfp, wctx, e)
+        }
+    }))
+}
+
+priv fn bc_h_bytes_eq(mut r: R, aux: [u8], aux2: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        let w = W.new()
+        w.bool(view.bytes_eq(aux2))
+        dos_ok(wfp, wctx, W.into_vec(move w))
+    }))
+}
+
+priv fn bc_h_payload_ptr(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    let raw_start = r.u64()?
+    let len = r.u64()?
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        let payload = view.payload_by_raw_start(raw_start, len)
+        let ptr = DataOs.slice_ptr(payload)
+        let w = W.new()
+        w.u64(payload.len())
+        w.u64(ptr)
+        dos_ok(wfp, wctx, W.into_vec(move w))
+    }))
+}
+
+priv fn bc_h_patch(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let handle = r.u64()?
+    let owner = r.u64()?
+    let old = r.u64()?
+    let offset = r.u64()?
+    let data = r.bytes_view()?
+    match bd_apply_patch_bytes(handle, aux, owner, old, offset, data) {
+        .Ok(_ov) => {
+            let root = bc_store_root()
+            let w = W.new()
+            let _ = bc_emit_meta(mut w, root, handle)
+            bc_store_release(root)
+            .Ok(dos_ok(wfp, wctx, W.into_vec(move w)))
+        }
+        .Err(e) => .Ok(bd_err(wfp, wctx, e))
+    }
+}
+
+priv fn bc_h_apply_delta(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    let delta = bc_read_delta(mut r)?
+    if ba_blend.BlockDelta.is_empty(delta) {
+        let root = bc_store_root()
+        let w = W.new()
+        let ok = bc_emit_meta(mut w, root, handle)
+        bc_store_release(root)
+        if !ok { return .Ok(dos_proto_err(wfp, wctx, "unknown blend handle ${handle}")) }
+        return .Ok(dos_ok(wfp, wctx, W.into_vec(move w)))
+    }
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        let root = bc_store_root()
+        let doc = match bc_doc_lookup(root, handle) {
+            .Some(d) => d
+            .None => {
+                bc_store_release(root)
+                return dos_proto_err(wfp, wctx, "unknown blend handle ${handle}")
+            }
+        }
+        let ov_new = view.overlay.to_owned()
+        match ba_blend.overlay_apply_delta(view.header, view.layout, view.dna, mut ov_new, move delta.clone()) {
+            .Err(e) => {
+                bc_store_release(root)
+                return bd_err(wfp, wctx, e)
+            }
+            .Ok(_) => {}
+        }
+        let nv = ba_blend.Blend {
+            header: view.header
+            bytes: view.bytes
+            layout: view.layout
+            dna: view.dna
+            overlay: ov_new
+            evaluation: view.evaluation
+            has_root_bound: view.has_root_bound
+            root_bound: view.root_bound
+        }
+        let slen = nv.serialized_len()
+        let structural = nv.is_structural()
+        let new_ov_id = bc_add_overlay(root, move ov_new)
+        let newdoc = BlendDoc {
+            header: doc.header
+            is_external: doc.is_external
+            backing_id: doc.backing_id
+            base_len: doc.base_len
+            layout_id: doc.layout_id
+            overlay_id: new_ov_id
+            dna_id: doc.dna_id
+            index_id: doc.index_id
+            evaluation: doc.evaluation
+            root_bound: doc.root_bound.clone()
+            serialized_len: slen
+            structural: structural
+        }
+        let _ = bc_doc_replace(root, handle, move newdoc)
+        let w = W.new()
+        let _ = bc_emit_meta(mut w, root, handle)
+        bc_store_release(root)
+        dos_ok(wfp, wctx, W.into_vec(move w))
+    }))
+}
+
+priv fn bc_h_apply_overrides(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    let patches = bc_read_overrides(mut r)?
+    if patches.len() == 0u64 {
+        let root = bc_store_root()
+        let w = W.new()
+        let ok = bc_emit_meta(mut w, root, handle)
+        bc_store_release(root)
+        if !ok { return .Ok(dos_proto_err(wfp, wctx, "unknown blend handle ${handle}")) }
+        return .Ok(dos_ok(wfp, wctx, W.into_vec(move w)))
+    }
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        let root = bc_store_root()
+        let doc = match bc_doc_lookup(root, handle) {
+            .Some(d) => d
+            .None => {
+                bc_store_release(root)
+                return dos_proto_err(wfp, wctx, "unknown blend handle ${handle}")
+            }
+        }
+        let ov_new = view.overlay.to_owned()
+        match ba_blend.overlay_apply_overrides(view.header, view.layout, mut ov_new, move patches.clone()) {
+            .Err(e) => {
+                bc_store_release(root)
+                return bd_err(wfp, wctx, e)
+            }
+            .Ok(_) => {}
+        }
+        let new_ov_id = bc_add_overlay(root, move ov_new)
+        let newdoc = BlendDoc {
+            header: doc.header
+            is_external: doc.is_external
+            backing_id: doc.backing_id
+            base_len: doc.base_len
+            layout_id: doc.layout_id
+            overlay_id: new_ov_id
+            dna_id: doc.dna_id
+            index_id: doc.index_id
+            evaluation: doc.evaluation
+            root_bound: doc.root_bound.clone()
+            serialized_len: doc.serialized_len
+            structural: doc.structural
+        }
+        let _ = bc_doc_replace(root, handle, move newdoc)
+        let w = W.new()
+        let _ = bc_emit_meta(mut w, root, handle)
+        bc_store_release(root)
+        dos_ok(wfp, wctx, W.into_vec(move w))
+    }))
+}
+
+priv fn bc_h_flatten_to_ext(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    let owner = r.u64()?
+    let old = r.u64()?
+    let root = bc_store_root()
+    let doc = match bc_doc_lookup(root, handle) {
+        .Some(d) => d
+        .None => {
+            bc_store_release(root)
+            return .Ok(dos_proto_err(wfp, wctx, "unknown blend handle ${handle}"))
+        }
+    }
+    let res = bd_with_view(handle, aux, wfp, wctx, { view =>
+        let target = match bc_target_block(view, owner, old) {
+            .Ok(b) => b
+            .Err(e) => return bd_err(wfp, wctx, e)
+        }
+        let has_ov = view.has_overlay()
+        if doc.is_external && !has_ov {
+            let w = W.new()
+            let _ = bc_emit_meta(mut w, root, handle)
+            w.bool(false)
+            w.u64(target.start)
+            w.u64(target.len)
+            return dos_ok(wfp, wctx, W.into_vec(move w))
+        }
+        let flat = match view.to_raw_bytes() {
+            .Ok(v) => v
+            .Err(e) => return bd_err(wfp, wctx, e)
+        }
+        let is_struct = view.is_structural()
+        let start = view.real_start(target.start)
+        let len = target.len
+        let new_layout_id = if is_struct {
+            let ml = view.materialize_layout()
+            bc_add_layout(root, move ml.layout)
+        } else {
+            doc.layout_id
+        }
+        let new_ov_id = bc_add_overlay(root, ba_blend.BlockOverlay.empty())
+        let newdoc = BlendDoc {
+            header: doc.header
+            is_external: true
+            backing_id: 0u64
+            base_len: flat.len()
+            layout_id: new_layout_id
+            overlay_id: new_ov_id
+            dna_id: doc.dna_id
+            index_id: doc.index_id
+            evaluation: doc.evaluation
+            root_bound: doc.root_bound.clone()
+            serialized_len: flat.len()
+            structural: false
+        }
+        let _ = bc_doc_replace(root, handle, move newdoc)
+        let w = W.new()
+        let _ = bc_emit_meta(mut w, root, handle)
+        w.bool(true)
+        w.u64(start)
+        w.u64(len)
+        w.bytes(flat.view_of())
+        dos_ok(wfp, wctx, W.into_vec(move w))
+    })
+    bc_store_release(root)
+    .Ok(res)
+}
+
+priv fn bc_h_adopt_bytes(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    let new_len = r.u64()?
+    let root = bc_store_root()
+    let res = bd_with_view(handle, aux, wfp, wctx, { view =>
+        let is_struct = view.is_structural()
+        if is_struct {
+            let ml = view.materialize_layout()
+            let expected = if ml.layout.blocks.len() == 0u64 {
+                view.header.len_bytes()
+            } else {
+                let b = ml.layout.blocks[ml.layout.blocks.len() - 1u64]
+                b.start + b.len
+            }
+            if new_len != expected {
+                return bd_err(wfp, wctx, ba_blend.err_invalid("in-place blend byte length mismatch"))
+            }
+            let new_layout_id = bc_add_layout(root, move ml.layout)
+            let new_ov_id = bc_add_overlay(root, ba_blend.BlockOverlay.empty())
+            let old_doc = match bc_doc_lookup(root, handle) {
+                .Some(d) => d
+                .None => return dos_proto_err(wfp, wctx, "unknown blend handle ${handle}")
+            }
+            let newdoc = BlendDoc {
+                header: old_doc.header
+                is_external: true
+                backing_id: 0u64
+                base_len: new_len
+                layout_id: new_layout_id
+                overlay_id: new_ov_id
+                dna_id: old_doc.dna_id
+                index_id: old_doc.index_id
+                evaluation: old_doc.evaluation
+                root_bound: old_doc.root_bound.clone()
+                serialized_len: new_len
+                structural: false
+            }
+            let new_handle = bc_doc_insert(root, move newdoc)
+            let w = W.new()
+            let _ = bc_emit_meta(mut w, root, new_handle)
+            dos_ok(wfp, wctx, W.into_vec(move w))
+        } else {
+            if new_len != view.bytes.len() {
+                return bd_err(wfp, wctx, ba_blend.err_invalid("in-place blend byte length mismatch"))
+            }
+            let new_ov_id = bc_add_overlay(root, ba_blend.BlockOverlay.empty())
+            let old_doc = match bc_doc_lookup(root, handle) {
+                .Some(d) => d
+                .None => return dos_proto_err(wfp, wctx, "unknown blend handle ${handle}")
+            }
+            let newdoc = BlendDoc {
+                header: old_doc.header
+                is_external: true
+                backing_id: 0u64
+                base_len: new_len
+                layout_id: old_doc.layout_id
+                overlay_id: new_ov_id
+                dna_id: old_doc.dna_id
+                index_id: old_doc.index_id
+                evaluation: old_doc.evaluation
+                root_bound: old_doc.root_bound.clone()
+                serialized_len: new_len
+                structural: false
+            }
+            let new_handle = bc_doc_insert(root, move newdoc)
+            let w = W.new()
+            let _ = bc_emit_meta(mut w, root, new_handle)
+            dos_ok(wfp, wctx, W.into_vec(move w))
+        }
+    })
+    bc_store_release(root)
+    .Ok(res)
+}
+
+priv fn bc_h_from_edit_bytes(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let prev_handle = r.u64()?
+    let root = bc_store_root()
+    let prev = match bc_doc_lookup(root, prev_handle) {
+        .Some(d) => d
+        .None => {
+            bc_store_release(root)
+            return .Ok(bd_err(wfp, wctx, ba_blend.err_invalid("missing previous blend")))
+        }
+    }
+    let parsed = match bc_layout_for_raw(aux, prev.dna_id) {
+        .Ok(v) => v
+        .Err(e) => {
+            bc_store_release(root)
+            return .Ok(bd_err(wfp, wctx, e))
+        }
+    }
+    let (header, layout, dna_id) = parsed
+    let raw_len = aux.len()
+    let (handle, _bp, _bl, _bid) = bc_create_doc(
+        root,
+        header,
+        true,
+        Option.None,
+        raw_len,
+        move layout,
+        ba_blend.BlockOverlay.empty(),
+        dna_id,
+        prev.index_id,
+        ba_blend.InstanceMode.Render,
+        Option.None,
+        raw_len,
+        false,
+    )
+    let w = W.new()
+    let _ = bc_emit_meta(mut w, root, handle)
+    bc_store_release(root)
+    .Ok(dos_ok(wfp, wctx, W.into_vec(move w)))
+}
+
+priv fn bc_h_dna_parse(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let header = bd_read_header(mut r)?
+    let dna = match ba_blend.Dna.parse(aux, header) {
+        .Ok(d) => d
+        .Err(e) => return .Ok(bd_err(wfp, wctx, e))
+    }
+    let id = bc_dna_lookup_or_insert(aux, move dna)
+    let w = W.new()
+    w.u64(id)
+    .Ok(dos_ok(wfp, wctx, W.into_vec(move w)))
+}
+
+priv fn bc_h_dna_encode(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let id = r.u64()?
+    let dh = match bc_dna_get(id) {
+        .Some(v) => v
+        .None => return .Ok(dos_proto_err(wfp, wctx, "unknown DNA id ${id}"))
+    }
+    let res = std.sync.Shared.with(dh, { d => ba_blend.Dna.encode(d) })
+    std.sync.Shared.release(dh)
+    match res {
+        .Ok(bytes) => .Ok(dos_ok(wfp, wctx, bytes.view_of()))
+        .Err(e) => .Ok(bd_err(wfp, wctx, e))
+    }
+}
+
+priv fn bc_h_dna_get(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let id = r.u64()?
+    let dh = match bc_dna_get(id) {
+        .Some(v) => v
+        .None => return .Ok(dos_proto_err(wfp, wctx, "unknown DNA id ${id}"))
+    }
+    let w = W.new()
+    std.sync.Shared.with(dh, { d => bc_dna_schema_wire(mut w, d) })
+    std.sync.Shared.release(dh)
+    .Ok(dos_ok(wfp, wctx, W.into_vec(move w)))
+}
+
+priv fn bc_h_header_parse_in(input: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    match ba_blend_header_parse(input) {
+        .Ok(h) => {
+            let w = W.new()
+            bd_write_header(mut w, h)
+            .Ok(dos_ok(wfp, wctx, W.into_vec(move w)))
+        }
+        .Err(e) => .Ok(bd_err(wfp, wctx, e))
+    }
+}
+
+priv fn ba_blend_header_parse(bs: [u8]) -> Result<ba_blend.Header, ba_blend.BlendError> {
+    ba_blend.Header.parse(bs)
+}
+
+priv fn bc_h_header_encode(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let h = bd_read_header(mut r)?
+    match h.encode() {
+        .Ok(bytes) => .Ok(dos_ok(wfp, wctx, bytes.view_of()))
+        .Err(e) => .Ok(bd_err(wfp, wctx, e))
+    }
+}
+
+priv fn bc_h_header_validate(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let h = bd_read_header(mut r)?
+    match h.validate() {
+        .Ok(_) => .Ok(dos_ok(wfp, wctx, []))
+        .Err(e) => .Ok(bd_err(wfp, wctx, e))
+    }
+}
+
+priv fn bc_h_block_parse(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let offset = r.u64()?
+    let h = bd_read_header(mut r)?
+    match ba_blend.Block.parse(aux, offset, h) {
+        .Ok(b) => {
+            let w = W.new()
+            bc_w_block(mut w, b)
+            .Ok(dos_ok(wfp, wctx, W.into_vec(move w)))
+        }
+        .Err(e) => .Ok(bd_err(wfp, wctx, e))
+    }
+}
+
+priv fn bc_h_block_encode(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let b = bc_r_block(mut r)?
+    let h = bd_read_header(mut r)?
+    match ba_blend.Block.encode(b, h) {
+        .Ok(bytes) => .Ok(dos_ok(wfp, wctx, bytes.view_of()))
+        .Err(e) => .Ok(bd_err(wfp, wctx, e))
+    }
+}
+
+priv fn bc_h_block_validate(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let b = bc_r_block(mut r)?
+    let h = bd_read_header(mut r)?
+    match ba_blend.Block.validate_header(b, h) {
+        .Ok(_) => .Ok(dos_ok(wfp, wctx, []))
+        .Err(e) => .Ok(bd_err(wfp, wctx, e))
+    }
+}
+
+priv fn bc_h_has_id_name(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    let code = r.str()?
+    let name = r.str()?
+    let root = bc_store_root()
+    let res = bd_with_view(handle, aux, wfp, wctx, { view =>
+        match bc_index_for_handle(root, handle) {
+            .Some(idx_sh) => {
+                let found = std.sync.Shared.with_mutex(idx_sh, { mut idx => idx.has_id_name(view, code, name) })
+                std.sync.Shared.release_mutex(idx_sh)
+                let w = W.new()
+                w.bool(found)
+                dos_ok(wfp, wctx, W.into_vec(move w))
+            }
+            .None => dos_proto_err(wfp, wctx, "blend index missing")
+        }
+    })
+    bc_store_release(root)
+    .Ok(res)
+}
+
+priv fn bc_h_unique_name(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    let code = r.str()?
+    let name = r.str()?
+    let max_len = r.u64()?
+    let root = bc_store_root()
+    let res = bd_with_view(handle, aux, wfp, wctx, { view =>
+        match bc_index_for_handle(root, handle) {
+            .Some(idx_sh) => {
+                let chosen = std.sync.Shared.with_mutex(idx_sh, { mut idx => idx.unique_name(view, code, name, max_len) })
+                std.sync.Shared.release_mutex(idx_sh)
+                let w = W.new()
+                w.opt_str(chosen)
+                dos_ok(wfp, wctx, W.into_vec(move w))
+            }
+            .None => dos_proto_err(wfp, wctx, "blend index missing")
+        }
+    })
+    bc_store_release(root)
+    .Ok(res)
+}
+
+priv fn bc_h_reset_indexes(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let handle = r.u64()?
+    let root = bc_store_root()
+    let ok = match bc_index_for_handle(root, handle) {
+        .Some(idx_sh) => {
+            std.sync.Shared.with_mutex(idx_sh, { mut idx => idx.reset() })
+            std.sync.Shared.release_mutex(idx_sh)
+            true
+        }
+        .None => false
+    }
+    bc_store_release(root)
+    if !ok {
+        return .Ok(dos_proto_err(wfp, wctx, "blend index missing"))
+    }
+    .Ok(dos_ok(wfp, wctx, []))
+}
+
+priv fn bc_h_note_id(mut r: R, kind: u8, wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let handle = r.u64()?
+    let code = r.b4()?
+    let a = r.u64()?
+    let name = r.str()?
+    let new_name = if kind == 2u8 { r.str()? } else { "" }
+    let root = bc_store_root()
+    let ok = match bc_index_for_handle(root, handle) {
+        .Some(idx_sh) => {
+            std.sync.Shared.with_mutex(idx_sh, { mut idx => {
+                if kind == 0u8 {
+                    idx.note_id_added(code, a, name)
+                } else if kind == 1u8 {
+                    idx.note_id_removed(code, a, name)
+                } else {
+                    idx.note_id_renamed(code, name, new_name)
+                }
+            } })
+            std.sync.Shared.release_mutex(idx_sh)
+            true
+        }
+        .None => false
+    }
+    bc_store_release(root)
+    if !ok {
+        return .Ok(dos_proto_err(wfp, wctx, "blend index missing"))
+    }
+    .Ok(dos_ok(wfp, wctx, []))
+}
+
+priv fn bc_w_buf(mut w: W, b: ba_blend.Buffer) needs { DataOs } {
+    let ptr = DataOs.slice_ptr(b.items)
+    w.u64(ptr)
+    w.u64(b.width)
+    w.u64(b.len)
+    w.u64(b.count)
+}
+
+priv fn bc_w_opt_buf(mut w: W, b: Option<ba_blend.Buffer>) needs { DataOs } {
+    match b {
+        .Some(v) => { w.bool(true); bc_w_buf(mut w, v) }
+        .None => w.bool(false)
+    }
+}
+
+priv fn bc_h_mesh_buffers(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
+    let handle = r.u64()?
+    .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
+        let list = view.mesh_buffers()
+        let w = W.new()
+        w.u64(list.len())
+        let i: u64 = 0u64
+        while i < list.len() {
+            match list[i] {
+                .Ok(mb) => {
+                    w.bool(true)
+                    w.u64(mb.old)
+                    bc_w_buf(mut w, mb.positions)
+                    bc_w_buf(mut w, mb.edges)
+                    bc_w_buf(mut w, mb.corner_verts)
+                    bc_w_buf(mut w, mb.corner_edges)
+                    bc_w_buf(mut w, mb.face_offsets)
+                    bc_w_opt_buf(mut w, mb.uvs)
+                    bc_w_opt_buf(mut w, mb.material_indices)
+                    bc_w_opt_buf(mut w, mb.sharp_faces)
+                }
+                .Err(e) => {
+                    w.bool(false)
+                    bc_w_blend_err(mut w, e)
+                }
+            }
+            i += 1u64
+        }
+        dos_ok(wfp, wctx, W.into_vec(move w))
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Noise tables cache (SLOT_BLEND_NOISE).
+// ---------------------------------------------------------------------------
+
+priv fn bc_noise_shared() -> Option<std.sync.Shared<ba_blend.NoiseTables>> needs { DataOs } {
+    let root = st_root<ba_blend.NoiseTables>(SLOT_BLEND_NOISE)
+    let out = std.sync.Shared.with_mutex(root, { mut t => {
+        match st_get<ba_blend.NoiseTables>(t, 1u64) {
+            .Some(v) => Option.Some(v)
+            .None => {
+                let fresh = std.sync.Shared.new<ba_blend.NoiseTables>(ba_blend.noise_tables())
+                let _ = st_insert<ba_blend.NoiseTables>(mut t, move fresh)
+                st_get<ba_blend.NoiseTables>(t, 1u64)
+            }
+        }
+    } })
+    std.sync.Shared.release_mutex_with(root, { move t => st_drop<ba_blend.NoiseTables>(move t) })
+    out
+}
+
+priv fn bc_basis_from_u8(v: u8) -> Option<ba_blend.NoiseBasis> {
+    if v == 0u8 {
+        Option.Some(ba_blend.NoiseBasis.Bold)
+    } else if v == 1u8 {
+        Option.Some(ba_blend.NoiseBasis.Classic)
+    } else if v == 2u8 {
+        Option.Some(ba_blend.NoiseBasis.Improved)
+    } else if v == 3u8 {
+        Option.Some(ba_blend.NoiseBasis.Cell)
+    } else {
+        Option.None
+    }
+}
+
+priv fn bc_h_noise_tables(wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let sh = match bc_noise_shared() {
+        .Some(v) => v
+        .None => return .Ok(dos_proto_err(wfp, wctx, "noise tables unavailable"))
+    }
+    let w = W.new()
+    std.sync.Shared.with(sh, { t => {
+        w.bytes(t.hash.view_of())
+        w.f32_3s(t.gradients.view_of())
+        w.f32_3s(t.points.view_of())
+    } })
+    std.sync.Shared.release(sh)
+    .Ok(dos_ok(wfp, wctx, W.into_vec(move w)))
+}
+
+priv fn bc_h_noise_signed(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let p = r.f32_3()?
+    let bv = r.u8()?
+    let basis = match bc_basis_from_u8(bv) { .Some(b) => b, .None => return .Err("invalid noise basis".clone()) }
+    let sh = match bc_noise_shared() { .Some(v) => v, .None => return .Ok(dos_proto_err(wfp, wctx, "noise tables unavailable")) }
+    let val = std.sync.Shared.with(sh, { t => ba_blend.noise_signed(t, p, basis) })
+    std.sync.Shared.release(sh)
+    let w = W.new()
+    w.f32(val)
+    .Ok(dos_ok(wfp, wctx, W.into_vec(move w)))
+}
+
+priv fn bc_h_noise_unsigned(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let p = r.f32_3()?
+    let bv = r.u8()?
+    let basis = match bc_basis_from_u8(bv) { .Some(b) => b, .None => return .Err("invalid noise basis".clone()) }
+    let sh = match bc_noise_shared() { .Some(v) => v, .None => return .Ok(dos_proto_err(wfp, wctx, "noise tables unavailable")) }
+    let val = std.sync.Shared.with(sh, { t => ba_blend.noise_unsigned(t, p, basis) })
+    std.sync.Shared.release(sh)
+    let w = W.new()
+    w.f32(val)
+    .Ok(dos_ok(wfp, wctx, W.into_vec(move w)))
+}
+
+priv fn bc_h_noise_turbulence(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let p = r.f32_3()?
+    let oct = r.i32()?
+    let hard = r.bool()?
+    let bv = r.u8()?
+    let basis = match bc_basis_from_u8(bv) { .Some(b) => b, .None => return .Err("invalid noise basis".clone()) }
+    let sh = match bc_noise_shared() { .Some(v) => v, .None => return .Ok(dos_proto_err(wfp, wctx, "noise tables unavailable")) }
+    let val = std.sync.Shared.with(sh, { t => ba_blend.noise_turbulence(t, p, oct, hard, basis) })
+    std.sync.Shared.release(sh)
+    let w = W.new()
+    w.f32(val)
+    .Ok(dos_ok(wfp, wctx, W.into_vec(move w)))
+}
+
+priv fn bc_h_noise_nearest(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let p = r.f32_3()?
+    let sh = match bc_noise_shared() { .Some(v) => v, .None => return .Ok(dos_proto_err(wfp, wctx, "noise tables unavailable")) }
+    let q = std.sync.Shared.with(sh, { t => ba_blend.noise_nearest_point(t, p) })
+    std.sync.Shared.release(sh)
+    let w = W.new()
+    w.f32_3(q)
+    .Ok(dos_ok(wfp, wctx, W.into_vec(move w)))
+}
+
+priv fn bc_h_noise_bli(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let size = r.f32()?
+    let x = r.f32()?
+    let y = r.f32()?
+    let z = r.f32()?
+    let oct = r.i32()?
+    let val = ba_blend.noise_bli_turbulence(size, x, y, z, oct)
+    let w = W.new()
+    w.f32(val)
+    .Ok(dos_ok(wfp, wctx, W.into_vec(move w)))
+}
+
+priv fn bc_h_tri_triangles(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let pts = r.f32_3s()?
+    let out = Vec.with_capacity<[u64; 3]>(pts.len())
+    match ba_blend.tri_triangles(pts.len(), { i => pts[i] }, mut out) {
+        .Err(e) => .Ok(bd_err(wfp, wctx, e))
+        .Ok(_) => {
+            let w = W.new()
+            w.u64(out.len())
+            let i: u64 = 0u64
+            while i < out.len() {
+                let t = out[i]
+                w.u64(t[0])
+                w.u64(t[1])
+                w.u64(t[2])
+                i += 1u64
+            }
+            .Ok(dos_ok(wfp, wctx, W.into_vec(move w)))
+        }
+    }
+}
+
+priv fn bc_h_tri_convex_ears(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let count = r.u64()?
+    let ears = ba_blend.tri_convex_ears(count)
+    let w = W.new()
+    w.u64(ears.len())
+    let i: u64 = 0u64
+    while i < ears.len() {
+        let t = ears[i]
+        w.u64(t[0])
+        w.u64(t[1])
+        w.u64(t[2])
+        i += 1u64
+    }
+    .Ok(dos_ok(wfp, wctx, W.into_vec(move w)))
+}
+
+// ---------------------------------------------------------------------------
+// Dispatcher.
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_blend_core(
+    op: u32,
+    input: [u8],
+    aux1: [u8],
+    aux2: [u8],
+    wfp: u64,
+    wctx: u64,
+) -> i32 needs { std.sys.Fs, std.sys.Env, DataOs } {
+    if op == OP_BLEND_PARSE {
+        return match bc_h_parse(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_DROP {
+        return match bc_h_drop(mut R.new(input), wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_CLONE {
+        return match bc_h_clone(mut R.new(input), wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_SET_META {
+        return match bc_h_set_meta(mut R.new(input), wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_META {
+        return match bc_h_meta(mut R.new(input), wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_BLOCKS {
+        return match bc_h_blocks(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_SERIALIZED_LEN {
+        return match bc_h_serialized_len(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_HAS_OVERLAY {
+        return match bc_h_has_overlay(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_IS_STRUCTURAL {
+        return match bc_h_is_structural(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_RAW_START_OF_REAL {
+        return match bc_h_raw_start_of_real(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_REAL_START {
+        return match bc_h_real_start(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_RESOLVE {
+        return match bc_h_resolve(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_LOCAL_DATA_REAL {
+        return match bc_h_local_data_real(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_BLOCK_META {
+        return match bc_h_block_meta(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_ID_BLOCK_META {
+        return match bc_h_id_block_meta(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_LOCAL_BLOCK_META {
+        return match bc_h_local_block_meta(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_LOCAL_BLOCK_META_FROM {
+        return match bc_h_local_block_meta_from(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_ID_OLDS {
+        return match bc_h_id_olds(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_OWNED_DATA_OLDS {
+        return match bc_h_owned_data_olds(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_WRITE_TO {
+        return match bc_h_write_to(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_TO_RAW_BYTES {
+        return match bc_h_to_raw_bytes(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_TO_BYTES {
+        return match bc_h_to_bytes(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_BYTES_EQ {
+        return match bc_h_bytes_eq(mut R.new(input), aux1, aux2, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_PAYLOAD_PTR {
+        return match bc_h_payload_ptr(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_PATCH {
+        return match bc_h_patch(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_APPLY_DELTA_IN_PLACE {
+        return match bc_h_apply_delta(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_APPLY_OVERRIDES_IN_PLACE {
+        return match bc_h_apply_overrides(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_FLATTEN_TO_EXT {
+        return match bc_h_flatten_to_ext(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_ADOPT_BYTES {
+        return match bc_h_adopt_bytes(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_FROM_EDIT_BYTES || op == OP_BLEND_FROM_EDIT_PARTS {
+        return match bc_h_from_edit_bytes(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_DNA_PARSE {
+        return match bc_h_dna_parse(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_DNA_ENCODE {
+        return match bc_h_dna_encode(mut R.new(input), wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_DNA_GET {
+        return match bc_h_dna_get(mut R.new(input), wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_HEADER_PARSE {
+        return match bc_h_header_parse_in(input, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_HEADER_ENCODE {
+        return match bc_h_header_encode(mut R.new(input), wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_HEADER_VALIDATE {
+        return match bc_h_header_validate(mut R.new(input), wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_BLOCK_PARSE {
+        return match bc_h_block_parse(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_BLOCK_ENCODE {
+        return match bc_h_block_encode(mut R.new(input), wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_BLOCK_VALIDATE {
+        return match bc_h_block_validate(mut R.new(input), wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_HAS_ID_NAME {
+        return match bc_h_has_id_name(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_UNIQUE_NAME {
+        return match bc_h_unique_name(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_RESET_INDEXES {
+        return match bc_h_reset_indexes(mut R.new(input), wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_NOTE_ID_ADDED {
+        return match bc_h_note_id(mut R.new(input), 0u8, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_NOTE_ID_REMOVED {
+        return match bc_h_note_id(mut R.new(input), 1u8, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_NOTE_ID_RENAMED {
+        return match bc_h_note_id(mut R.new(input), 2u8, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_MESH_BUFFERS {
+        return match bc_h_mesh_buffers(mut R.new(input), aux1, wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_NOISE_TABLES {
+        return match bc_h_noise_tables(wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_NOISE_SIGNED {
+        return match bc_h_noise_signed(mut R.new(input), wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_NOISE_UNSIGNED {
+        return match bc_h_noise_unsigned(mut R.new(input), wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_NOISE_TURBULENCE {
+        return match bc_h_noise_turbulence(mut R.new(input), wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_NOISE_NEAREST {
+        return match bc_h_noise_nearest(mut R.new(input), wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_NOISE_BLI {
+        return match bc_h_noise_bli(mut R.new(input), wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_TRI_TRIANGLES {
+        return match bc_h_tri_triangles(mut R.new(input), wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_TRI_CONVEX_EARS {
+        return match bc_h_tri_convex_ears(mut R.new(input), wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    dos_proto_err(wfp, wctx, "unknown blend core opcode ${op}")
+}

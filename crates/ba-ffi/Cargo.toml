@@ -27,12 +27,10 @@ ba-core = { path = "../ba-core", default-features = false }
 ba-edit = { path = "../ba-edit" }
 exr.workspace = true
 ba-anim = { path = "../ba-anim" }
-ba-blend = { path = "../ba-blend" }
-ba-ext = { path = "../ba-ext" }
+ba-data-abi = { path = "../ba-data-abi" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 ba-snow-gpu = { path = "../ba-snow-gpu" }
 ba-geonodes-gpu = { path = "../ba-geonodes-gpu" }
-ba-scene-graph = { path = "../ba-scene-graph" }
 anyhow.workspace = true
 blake3.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
@@ -62,6 +60,7 @@ image.workspace = true
 default = ["standalone-pbt"]
 standalone-pbt = []
 test-hooks = []
+static-data = ["ba-data-abi/static-data"]
 
 [[test]]
 name = "pbt_ffi_aovs_wake"

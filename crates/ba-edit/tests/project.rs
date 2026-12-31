@@ -190,9 +190,9 @@ fn manual_edits_and_the_contract_conflict() {
 fn mapped_scene_take_round_trips_through_tagged_history() -> anyhow::Result<()> {
     use ba_edit::{Source, Take};
     let (d, p) = init();
-    let mut frozen = ba_frames::Frozen::new([1920, 1080], &"scene", &"test")?;
+    let mut frozen = ba_data_abi::frames::Frozen::new([1920, 1080], &"scene", &"test")?;
     for f in [-1, 1] {
-        frozen.mapped.insert(f, ba_frames::sha256(&f.to_le_bytes()));
+        frozen.mapped.insert(f, ba_data_abi::frames::sha256(&f.to_le_bytes()));
     }
     let media = Take {
         available: [-1, 48],

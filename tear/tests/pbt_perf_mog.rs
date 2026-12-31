@@ -27,7 +27,7 @@ fn perf_mog() {
 }
 
 #[cfg(feature = "standalone-pbt")]
-#[path = "../../crates/ba-scene-graph/tests/common/mod.rs"]
+#[path = "support/bsg_common.rs"]
 mod common;
 
 #[cfg(feature = "standalone-pbt")]

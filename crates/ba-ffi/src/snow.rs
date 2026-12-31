@@ -6,7 +6,7 @@ use ba_fluid_gpu::{
     gas_solver::{GasBrickData, GasVolumeFrame},
     vdb_writer,
 };
-use ba_scene_graph::MaterialGraph;
+use ba_data_abi::scene_graph::MaterialGraph;
 use ba_snow_gpu::{
     AirKind, AirborneSnow, ContactLoad, Cover, PowderConfig, SnowCollider, SnowConfig, SnowFrame,
     SnowMaterial,
@@ -1171,7 +1171,7 @@ fn install_material(
     let graph = build(d)?;
     let index = d.scene.materials.len();
     let id = u32::try_from(index).map_err(|_| invalid("material count"))?;
-    d.scene.materials.push(ba_blend::writer::Shader {
+    d.scene.materials.push(ba_data_abi::blend::writer::Shader {
         name: name.to_owned(),
         ..Default::default()
     });
@@ -1180,8 +1180,8 @@ fn install_material(
 }
 
 fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<MaterialGraph> {
-    use ba_scene_graph::MaterialGraph;
-    use ba_scene_graph::shader::Value::*;
+    use ba_data_abi::scene_graph::MaterialGraph;
+    use ba_data_abi::scene_graph::shader::Value::*;
     use snow_recipe as r;
     if !grain.is_finite() || !sparkle.is_finite() {
         return Err(invalid("non-finite snow look parameters"));
@@ -1237,7 +1237,7 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
 
     let tint = shader::add(&mut g, "color_ramp")?;
     let data = shader::ramp(&r::TINT_POS, &r::TINT_COLORS)?;
-    let hash = ba_scene_graph::wire::slab_hash(13, 8, 16, 257, &data);
+    let hash = ba_data_abi::scene_graph::wire::slab_hash(13, 8, 16, 257, &data);
     shader::set(&mut g, tint, "color_ramp", Array(hash))?;
     d.textures.arrays.insert(hash, data);
     shader::link(&mut g, packed, "result", tint, "fac")?;
@@ -1740,8 +1740,8 @@ pub(crate) fn snow_material_graph(d: &mut Document) -> Result<MaterialGraph> {
 }
 
 fn built_flake_graph() -> Result<MaterialGraph> {
-    use ba_scene_graph::MaterialGraph;
-    use ba_scene_graph::shader::Value::*;
+    use ba_data_abi::scene_graph::MaterialGraph;
+    use ba_data_abi::scene_graph::shader::Value::*;
     use snow_recipe as r;
     let mut g = MaterialGraph::principled(r::FLAKE_COLOR);
     shader::set(&mut g, 1, "roughness", F32(r::FLAKE_ROUGHNESS))?;
@@ -1754,8 +1754,8 @@ fn built_flake_graph() -> Result<MaterialGraph> {
 /// Lightweight matte dry-frost material for tiny clinging snow beads: no
 /// random-walk subsurface scattering (which leaks blue on millimetre points).
 pub(crate) fn cling_material_graph() -> Result<MaterialGraph> {
-    use ba_scene_graph::MaterialGraph;
-    use ba_scene_graph::shader::Value::*;
+    use ba_data_abi::scene_graph::MaterialGraph;
+    use ba_data_abi::scene_graph::shader::Value::*;
     use snow_recipe as r;
     let mut g = MaterialGraph::principled(r::CLING_COLOR);
     // Clumps move but do not turn, so their own normal is a coordinate that
@@ -1825,7 +1825,7 @@ fn append_snow_contact_layer(
     g: &mut MaterialGraph,
     is_principled: bool,
 ) -> Result<SnowContactPins> {
-    use ba_scene_graph::shader::Value::*;
+    use ba_data_abi::scene_graph::shader::Value::*;
     use snow_recipe as r;
 
     let map_range = |g: &mut MaterialGraph, range: [f32; 4]| -> Result<u32> {
@@ -2160,7 +2160,7 @@ pub(crate) fn build_snow_contact_fragment(
 }
 
 fn is_snow_attr_source(graph: &MaterialGraph, node_id: u32, expected: &str) -> bool {
-    use ba_scene_graph::shader::Value::Str;
+    use ba_data_abi::scene_graph::shader::Value::Str;
     let Some(node) = graph.nodes.get(&node_id) else {
         return false;
     };
@@ -2191,7 +2191,7 @@ fn is_snow_attr_source(graph: &MaterialGraph, node_id: u32, expected: &str) -> b
 /// Returns `true` if `graph` already carries Baku's universal snow-contact
 /// outer gate (or an explicit `baku_snow_contact` attribute marker).
 pub fn has_snow_contact_shader(graph: &MaterialGraph) -> bool {
-    use ba_scene_graph::shader::Value::{Enum, F32, Str};
+    use ba_data_abi::scene_graph::shader::Value::{Enum, F32, Str};
     if graph.nodes.values().any(|n| {
         n.ty == "attribute"
             && matches!(n.params.get("attribute"), Some(Str(s)) if s == SNOW_CONTACT_MARKER)
@@ -2268,7 +2268,7 @@ pub fn has_snow_contact_shader(graph: &MaterialGraph) -> bool {
 /// in an exported BSG1 `MaterialGraph` to `.cycles.attr.*` so live overlay
 /// `solid_feedback` streams bind even before `s.snow_apply_contact` is called.
 pub(crate) fn rewrite_snow_contact_attr_labels(graph: &mut MaterialGraph) {
-    use ba_scene_graph::shader::Value::Str;
+    use ba_data_abi::scene_graph::shader::Value::Str;
     for node in graph.nodes.values_mut() {
         if node.ty != "attribute" {
             continue;
@@ -2284,7 +2284,7 @@ pub(crate) fn rewrite_snow_contact_attr_labels(graph: &mut MaterialGraph) {
 }
 
 fn splice_snow_contact_graph_inner(graph: &mut MaterialGraph, mat_name: &str) -> Result<bool> {
-    use ba_scene_graph::shader::Value::{F3, F32};
+    use ba_data_abi::scene_graph::shader::Value::{F3, F32};
     if is_builtin_snow_material(mat_name) || has_snow_contact_shader(graph) {
         return Ok(false);
     }
@@ -2593,7 +2593,7 @@ pub(super) struct MistVolume {
 }
 
 pub(super) fn emit_mist(
-    graph: &mut ba_scene_graph::Scene,
+    graph: &mut ba_data_abi::scene_graph::Scene,
     ordinal: usize,
     mist: &MistVolume,
 ) -> anyhow::Result<()> {
@@ -3650,8 +3650,8 @@ pub(super) fn sample_overlay_snow(
 }
 
 pub(super) fn apply_overlay_motion(
-    graph: &mut ba_scene_graph::Scene,
-    entries: &[(ba_scene_graph::Id, f32, Vec<[f32; 3]>)],
+    graph: &mut ba_data_abi::scene_graph::Scene,
+    entries: &[(ba_data_abi::scene_graph::Id, f32, Vec<[f32; 3]>)],
 ) -> anyhow::Result<()> {
     if entries.is_empty() {
         return Ok(());
@@ -3724,7 +3724,7 @@ pub(super) fn apply_overlay_motion(
             hashes.push(graph.resources.raw(7, bytes)?);
         }
         let values = graph.resources.raw(1, hashes.into_flattened())?;
-        let motion = graph.resources.motion(&ba_scene_graph::Motion {
+        let motion = graph.resources.motion(&ba_data_abi::scene_graph::Motion {
             mode: 2,
             n: 3,
             open: seconds[0],
@@ -5111,12 +5111,12 @@ mod tests {
     }
 
     fn shade_snow(grain: f32, state: [f32; 4], stain: [f32; 4], glaze: f32) -> Shaded {
-        use ba_scene_graph::shader::probe::Ray;
+        use ba_data_abi::scene_graph::shader::probe::Ray;
         let mut d = Document::default();
         let graph = built_snow_graph(&mut d, grain, snow_recipe::SPARKLE).unwrap();
         let (bytes, strings) = graph.encode().unwrap();
-        ba_scene_graph::shader::validate(&bytes, &strings).unwrap();
-        let seen = ba_scene_graph::shader::probe::Probe {
+        ba_data_abi::scene_graph::shader::validate(&bytes, &strings).unwrap();
+        let seen = ba_data_abi::scene_graph::shader::probe::Probe {
             graph: &graph,
             attribute: &|name| match name {
                 "snow_state" => Some(state),
@@ -5130,7 +5130,7 @@ mod tests {
             view_distance: 1.5,
             ray: Ray::Camera,
         };
-        let probe = |ray| ba_scene_graph::shader::probe::Probe { ray, ..seen };
+        let probe = |ray| ba_data_abi::scene_graph::shader::probe::Probe { ray, ..seen };
         let body = |inlet: &str| seen.input(1, inlet).unwrap();
         let source = |node: u32, inlet: &str| {
             graph.links.iter().find(|l| l.dst == node && l.inlet == inlet).unwrap().src
@@ -5225,7 +5225,7 @@ mod tests {
         assert!(splice_snow_contact_shader(&mut graph, "Coat").unwrap());
         // Every factor, colour and height of the spliced layer.
         let look = |pack: f32, rest: [f32; 4], position: [f32; 3], normal: [f32; 3]| {
-            let probe = ba_scene_graph::shader::probe::Probe {
+            let probe = ba_data_abi::scene_graph::shader::probe::Probe {
                 graph: &graph,
                 attribute: &|name| match name {
                     "snow_pack" => Some([pack, pack, pack, 1.0]),
@@ -5237,7 +5237,7 @@ mod tests {
                 position,
                 normal,
                 view_distance: 1.0,
-                ray: ba_scene_graph::shader::probe::Ray::Camera,
+                ray: ba_data_abi::scene_graph::shader::probe::Ray::Camera,
             };
             let mut out = Vec::new();
             for (&id, node) in &graph.nodes {
@@ -5855,7 +5855,7 @@ mod tests {
     }
 
     fn build_complex_mix_cloth_graph() -> MaterialGraph {
-        use ba_scene_graph::shader::Value::*;
+        use ba_data_abi::scene_graph::shader::Value::*;
         let mut g = MaterialGraph {
             nodes: std::collections::BTreeMap::new(),
             links: Vec::new(),
@@ -5896,7 +5896,7 @@ mod tests {
     }
 
     fn assert_contact_graph_invariants(g: &MaterialGraph) {
-        use ba_scene_graph::shader::Value::{F3, F32, Str};
+        use ba_data_abi::scene_graph::shader::Value::{F3, F32, Str};
         assert!(has_snow_contact_shader(g));
         // Must encode and pass strict BSG1 DAG, socket-type, and orphan checks.
         let (bytes, strings) = g.encode().expect("spliced graph must encode cleanly");
@@ -5922,7 +5922,7 @@ mod tests {
 
     #[test]
     fn splice_snow_contact_shader_principled_complex_idempotent_and_skips_builtin() {
-        use ba_scene_graph::shader::Value::F32;
+        use ba_data_abi::scene_graph::shader::Value::F32;
 
         // (a) Simple Principled PBR material, 5x idempotency.
         let mut pbr = MaterialGraph::principled([0.12, 0.15, 0.09]);

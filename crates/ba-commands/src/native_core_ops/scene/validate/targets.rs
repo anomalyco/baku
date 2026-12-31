@@ -14,11 +14,11 @@
 use super::{Enabled, tree_holds};
 use crate::native_core_ops::geom::capture;
 use crate::native_core_ops::support::{f64_param, not_found, round, validation};
-use ba_blend::scene::{Light, Object};
+use ba_data_abi::blend::scene::{Light, Object};
 use ba_core::dom::eval::EvaluatedMesh;
 use ba_core::dom::{Kind as Datablock, NativeEngine};
 use ba_core::engine_abi::CommandError;
-use ba_scene_graph::Entity;
+use ba_data_abi::scene_graph::Entity;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;

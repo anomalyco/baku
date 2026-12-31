@@ -1,7 +1,7 @@
 //! Binary vertex-group masks retain all selected vertices (including
 //! loose vertices), and only edges and polygons wholly inside the mask.
 use super::Mesh;
-use ba_blend::Value;
+use ba_data_abi::blend::Value;
 
 pub(super) fn apply(raw: Value<'_>, src: &Mesh) -> Option<Mesh> {
     if raw.ty() != "MaskModifierData" || raw.int("mode") != 0 || raw.int("flag") & !1 != 0 {
@@ -121,7 +121,7 @@ fn filter(src: &Mesh, keep: &[bool]) -> Option<Mesh> {
     }
     out.uvs = uv.into();
     for layer in &src.uv_maps {
-        if layer.domain == ba_blend::mesh::MeshDomain::Corner
+        if layer.domain == ba_data_abi::blend::mesh::MeshDomain::Corner
             && layer.values.len() == src.corner_verts.len()
         {
             let vals: std::sync::Arc<[[f32; 2]]> =
@@ -130,32 +130,32 @@ fn filter(src: &Mesh, keep: &[bool]) -> Option<Mesh> {
                 } else {
                     kept_corners.iter().map(|&c| layer.values[c]).collect()
                 };
-            out.uv_maps.push(ba_blend::mesh::Float2Attribute {
+            out.uv_maps.push(ba_data_abi::blend::mesh::Float2Attribute {
                 name: layer.name.clone(),
-                domain: ba_blend::mesh::MeshDomain::Corner,
+                domain: ba_data_abi::blend::mesh::MeshDomain::Corner,
                 values: vals,
             });
         }
     }
     for attr in &src.float2_attributes {
         let vals: Option<std::sync::Arc<[[f32; 2]]>> = match attr.domain {
-            ba_blend::mesh::MeshDomain::Corner if attr.values.len() == src.corner_verts.len() => {
+            ba_data_abi::blend::mesh::MeshDomain::Corner if attr.values.len() == src.corner_verts.len() => {
                 if let Some(u) = out.uv_maps.iter().find(|u| u.name == attr.name) {
                     Some(u.values.clone())
                 } else {
                     Some(kept_corners.iter().map(|&c| attr.values[c]).collect())
                 }
             }
-            ba_blend::mesh::MeshDomain::Point if attr.values.len() == src.positions.len() => {
+            ba_data_abi::blend::mesh::MeshDomain::Point if attr.values.len() == src.positions.len() => {
                 Some(kept_points.iter().map(|&p| attr.values[p]).collect())
             }
-            ba_blend::mesh::MeshDomain::Face if attr.values.len() == src.face_count() => {
+            ba_data_abi::blend::mesh::MeshDomain::Face if attr.values.len() == src.face_count() => {
                 Some(kept_faces.iter().map(|&f| attr.values[f]).collect())
             }
             _ => None,
         };
         if let Some(values) = vals {
-            out.float2_attributes.push(ba_blend::mesh::Float2Attribute {
+            out.float2_attributes.push(ba_data_abi::blend::mesh::Float2Attribute {
                 name: attr.name.clone(),
                 domain: attr.domain,
                 values,
@@ -164,19 +164,19 @@ fn filter(src: &Mesh, keep: &[bool]) -> Option<Mesh> {
     }
     for color in &src.colors {
         let vals = match color.domain {
-            ba_blend::mesh::MeshDomain::Corner if color.values.len() == src.corner_verts.len() => {
+            ba_data_abi::blend::mesh::MeshDomain::Corner if color.values.len() == src.corner_verts.len() => {
                 Some(kept_corners.iter().map(|&c| color.values[c]).collect())
             }
-            ba_blend::mesh::MeshDomain::Point if color.values.len() == src.positions.len() => {
+            ba_data_abi::blend::mesh::MeshDomain::Point if color.values.len() == src.positions.len() => {
                 Some(kept_points.iter().map(|&p| color.values[p]).collect())
             }
-            ba_blend::mesh::MeshDomain::Face if color.values.len() == src.face_count() => {
+            ba_data_abi::blend::mesh::MeshDomain::Face if color.values.len() == src.face_count() => {
                 Some(kept_faces.iter().map(|&f| color.values[f]).collect())
             }
             _ => None,
         };
         if let Some(values) = vals {
-            out.colors.push(ba_blend::mesh::ColorAttribute {
+            out.colors.push(ba_data_abi::blend::mesh::ColorAttribute {
                 name: color.name.clone(),
                 domain: color.domain,
                 values,

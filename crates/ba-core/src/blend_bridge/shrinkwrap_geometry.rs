@@ -5,7 +5,7 @@
 //! the caller rejects the whole stack rather than applying a partial match.
 
 use super::charge;
-use ba_blend::{
+use ba_data_abi::blend::{
     Blend, Value,
     mesh::{CustomNormals, Mesh, MeshDomain},
     scene::{Object, ObjectType},

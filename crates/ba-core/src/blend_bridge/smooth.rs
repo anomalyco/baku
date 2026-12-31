@@ -1,7 +1,7 @@
 //! The 5.3 writer emits smooth faces by default. Add the optional boolean
 //! face attribute to its mesh when the evaluated output contains flat faces.
 use anyhow::{Context, Result, ensure};
-use ba_blend::{Blend, Block, Endian};
+use ba_data_abi::blend::{Blend, Block, Endian};
 
 pub(super) fn add_sharp_faces(bytes: Vec<u8>, address: u64, flags: &[u8]) -> Result<Vec<u8>> {
     if flags.iter().all(|f| f & 1 != 0) {

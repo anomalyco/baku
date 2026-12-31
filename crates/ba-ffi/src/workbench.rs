@@ -360,7 +360,7 @@ struct SequenceJob<'a> {
     progress_user_data: *mut c_void,
 }
 
-fn render_snapshot_for(scene: u64, frame: u32, cfg: &BaFilm) -> Result<ba_scene_graph::Snapshot> {
+fn render_snapshot_for(scene: u64, frame: u32, cfg: &BaFilm) -> Result<ba_data_abi::scene_graph::Snapshot> {
     if engine::is_engine_scene(scene) {
         let _ = cfg.interval()?;
         let snapshot = engine::with_engine(scene, |ctx| {
@@ -943,7 +943,7 @@ mod tests {
         let beats_hero_dir = dir.path().join("beats_hero");
 
         let render_calls = std::sync::atomic::AtomicUsize::new(0);
-        let mut hook = |_snap: Arc<ba_scene_graph::Snapshot>,
+        let mut hook = |_snap: Arc<ba_data_abi::scene_graph::Snapshot>,
                         w: u32,
                         h: u32,
                         _spp: u32,

@@ -7,8 +7,8 @@
 //! child particles are not synthesized.
 use super::{Mesh, RenderMesh, geometry};
 use anyhow::{Context, Result, ensure};
-use ba_blend::{Blend, Value, scene::Object};
-use ba_scene_graph::{Entity, Id, MaterialGraph, Scene};
+use ba_data_abi::blend::{Blend, Value, scene::Object};
+use ba_data_abi::scene_graph::{Entity, Id, MaterialGraph, Scene};
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 use std::collections::{HashMap, HashSet};
 
@@ -135,7 +135,7 @@ pub(in crate::blend_bridge) fn bind(file: &Blend<'_>, objects: &mut [Object]) {
             }
             if materials.is_empty() {
                 materials.insert(0);
-                object.material_slots.push(ba_blend::scene::MaterialSlot {
+                object.material_slots.push(ba_data_abi::blend::scene::MaterialSlot {
                     index: 0,
                     material: 0,
                     name: String::new(),
@@ -153,7 +153,7 @@ pub(in crate::blend_bridge) fn bind(file: &Blend<'_>, objects: &mut [Object]) {
                     .chain(source.material_slots.is_empty().then_some(0))
                 {
                     if materials.insert(material) {
-                        object.material_slots.push(ba_blend::scene::MaterialSlot {
+                        object.material_slots.push(ba_data_abi::blend::scene::MaterialSlot {
                             index: object.material_slots.len(),
                             material,
                             name: String::new(),
@@ -209,7 +209,7 @@ pub(super) fn lower(
         // Native Cycles Curves strands are staged separately by particle_hair::stage
         // in render mode; keep the legacy parent-tube approximation for direct
         // mesh-only lowering when applicable.
-        if let Some(hair) = ba_blend::strands::particle_paths(modifier, source, remaining) {
+        if let Some(hair) = ba_data_abi::blend::strands::particle_paths(modifier, source, remaining) {
             let hair = geometry::lower_owned(hair, slots.to_vec())?;
             append(&mut mesh, &hair, Mat4::IDENTITY)?;
         }
@@ -1273,7 +1273,7 @@ pub(super) fn member_pick(draw: i64, particle_index: usize, len: usize, rng: &mu
 
 struct InstanceProto {
     geometry: Id,
-    name: ba_scene_graph::H,
+    name: ba_data_abi::scene_graph::H,
     world: Mat4,
     translation: Vec3,
     track: i16,
@@ -1305,7 +1305,7 @@ fn load_proto(
             &owned
         }
     };
-    if object.hide_render || object.ty != ba_blend::scene::ObjectType::Mesh {
+    if object.hide_render || object.ty != ba_data_abi::blend::scene::ObjectType::Mesh {
         return None;
     }
     // Reuse already-lowered scene geometry when the prototype is present in the scene
@@ -1630,7 +1630,7 @@ pub(super) fn instances(
     dupli_order: &mut HashMap<u64, Vec<Id>>,
     reused_nonempty: &std::collections::HashSet<Id>,
 ) -> Result<()> {
-    if file.evaluation() != ba_blend::scene::InstanceMode::Render {
+    if file.evaluation() != ba_data_abi::blend::scene::InstanceMode::Render {
         return Ok(());
     }
     let by_old: HashMap<u64, &Object> = objects.iter().map(|o| (o.old, o)).collect();
@@ -2147,12 +2147,12 @@ pub(super) fn instances(
                     emitter.z_axis.truncate().to_array(),
                 ];
                 let obmat_inv = inverse.to_cols_array_2d();
-                let Some(strands) = ba_blend::hair::particle_strands_with_options(
+                let Some(strands) = ba_data_abi::blend::hair::particle_strands_with_options(
                     mv,
                     &emit_mesh,
                     &source,
                     deformed_only,
-                    ba_blend::hair::HairEvalOptions {
+                    ba_data_abi::blend::hair::HairEvalOptions {
                         simplify_child,
                         use_simplify,
                         use_render_params: true,
@@ -2366,7 +2366,7 @@ mod tests {
 
     #[test]
     fn hair_emitter_lowers_stored_strands() -> Result<()> {
-        let bytes = include_bytes!("../../../ba-blend/tests/surfaces.blend");
+        let bytes = include_bytes!("../../../../blood/ba-blend/testdata/surfaces.blend");
         let file = Blend::parse(bytes)?;
         let emitter = file
             .objects()

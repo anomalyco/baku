@@ -8,6 +8,7 @@ Package {
         Dep { name: "ba_spec" }
         Dep { name: "ba_ui_rpc" }
         Dep { name: "ba_supervisor", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random] }
+        Dep { name: "ba_data", allow_ffi: true, caps: [.Fs, .Env, .Clock, .Random, .Stdio] }
         Dep { name: "ba_mcp", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler] }
         Dep { name: "baku_client", allow_ffi: true, caps: [.Net, .Fs, .Clock, .Env] }
         Dep { name: "ba_farm", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
@@ -20,7 +21,7 @@ Package {
         Dep { name: "semver", source: .Blood }
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["ba_eng_*", "ba_fos_*", "ba_sos_*", "ba_sup_*", "baku_poll_fds", "baku_scm_*"]
+        symbols: ["ba_eng_*", "ba_fos_*", "ba_sos_*", "ba_sup_*", "ba_data_*", "ba_dos_*", "ba_bsg_*", "ba_frm_*", "ba_exos_*", "baku_poll_fds", "baku_scm_*"]
         macos: Link {
             libs: ["ba_ffi", "objc", "pthread"]
             frameworks: ["Security", "CoreFoundation", "SystemConfiguration", "Foundation"]

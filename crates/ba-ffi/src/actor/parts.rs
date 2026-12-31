@@ -4,8 +4,8 @@ use super::*;
 use crate::objects::StrandGeometry;
 use ba_core::dom::mesh::MeshGeometry;
 use ba_core::dom::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
-use ba_ext::eval_v3::{EvalAttribute, EvalCurves, EvalDomain, EvalMesh, EvalNormals};
-use ba_scene_graph::{MaterialGraph, shader::Value};
+use ba_data_abi::ext::eval_v3::{EvalAttribute, EvalCurves, EvalDomain, EvalMesh, EvalNormals};
+use ba_data_abi::scene_graph::{MaterialGraph, shader::Value};
 use serde_json::json;
 
 const SUBDIVISION: &str = "Subdivision";
@@ -37,7 +37,7 @@ fn stem(name: &str) -> &str {
 /// first one. It decides between several of the same mark, and finds the parts in files from
 /// before there were marks. A part that got another parent is still its actor's; of several
 /// actors with its name that is the first in the document, as a copy comes later.
-pub(super) fn resolve(blend: &ba_blend::Blend<'_>, actor: u64, binding: &Binding) -> Vec<Option<u64>> {
+pub(super) fn resolve(blend: &ba_data_abi::blend::Blend<'_>, actor: u64, binding: &Binding) -> Vec<Option<u64>> {
     let mut best: Vec<Option<(u32, u64)>> = vec![None; binding.parts.len()];
     if binding.parts.is_empty() {
         return Vec::new();
@@ -81,12 +81,12 @@ pub(super) fn resolve(blend: &ba_blend::Blend<'_>, actor: u64, binding: &Binding
     best.into_iter().map(|held| Some(held?.1)).collect()
 }
 
-pub(super) fn is_marked(object: ba_blend::Value<'_>) -> bool {
+pub(super) fn is_marked(object: ba_data_abi::blend::Value<'_>) -> bool {
     id_bytes(object, PART_KEY).is_some()
 }
 
 /// Whether an object with another parent than its actor still is that actor's.
-fn stray(blend: &ba_blend::Blend<'_>, actor: u64, parent: u64, name: &str) -> bool {
+fn stray(blend: &ba_data_abi::blend::Blend<'_>, actor: u64, parent: u64, name: &str) -> bool {
     if blend.get(parent).is_some_and(|parent| frame_data::binding(parent).is_some()) {
         return false;
     }
@@ -843,7 +843,7 @@ pub(super) fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_ext::eval_v3::{EvalCurvesTopology, EvalMeshTopology};
+    use ba_data_abi::ext::eval_v3::{EvalCurvesTopology, EvalMeshTopology};
 
     /// A fan of `n` triangles and `n` strands of two points.
     fn output(n: u32, hidden: bool, roughness: f32) -> EvalOutput {
