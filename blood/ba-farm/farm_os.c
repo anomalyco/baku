@@ -1,3 +1,8 @@
+#ifdef _WIN32
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#endif
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -980,7 +985,9 @@ int32_t ba_fos_spawn(const uint8_t *argv_bsl, size_t argv_len,
         if (null_err < 0) { fail_err = errno; goto cleanup; }
     }
     if (make_pipe(ep) != 0) { fail_err = errno; goto cleanup; }
+#if defined(__linux__)
     int parent_pid = (int)getpid();
+#endif
     pid = fork();
     if (pid < 0) { fail_err = errno; goto cleanup; }
     if (pid == 0) {

@@ -1326,7 +1326,7 @@ pub fn man_manifest_stage_from_cas(h: view std.sync.Shared<std.sync.Mutex<CasSta
     let tfd: i32 = -1i32
     let tname = "".clone()
     while attempt < 16u64 {
-        let mix = std.perf.now_ns() ^ (pid << 32u64) ^ (attempt * 0x9e3779b97f4a7c15u64)
+        let mix = std.perf.now_ns() ^ (pid << 32u64) ^ (attempt.wrapping_mul(0x9e3779b97f4a7c15u64))
         let hex = std.text.fmt_hex_u64(mix, 16u64)
         let tn = ".tmp-${hex}"
         let tb = std.bytes.of_str(tn)
@@ -3595,7 +3595,7 @@ pub fn man_slice_restage(path: str, data: [u8]) -> () needs { FarmOs, std.sys.Fs
     let tfd: i32 = -1i32
     let tname = "".clone()
     while attempt < 16u64 {
-        let mix = std.perf.now_ns() ^ (pid << 32u64) ^ (attempt * 0x9e3779b97f4a7c15u64)
+        let mix = std.perf.now_ns() ^ (pid << 32u64) ^ (attempt.wrapping_mul(0x9e3779b97f4a7c15u64))
         let hex = std.text.fmt_hex_u64(mix, 16u64)
         let tn = ".tmp-${hex}"
         let tb = std.bytes.of_str(tn)

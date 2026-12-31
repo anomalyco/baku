@@ -189,6 +189,15 @@ if (-not $SkipBlood) {
 
         Push-Location -LiteralPath $repoRoot
         try {
+            $lockPath = [IO.Path]::Combine($repoRoot, 'package.lock')
+            if ((Test-Path -LiteralPath $lockPath -PathType Leaf) -and $env:BLOOD_OFFLINE -ne '1' -and $env:BLOOD_OFFLINE -ne 'true') {
+                Write-Output '[build-blood-host] fetching locked Blood packages'
+                & $bloodBin --no-color pkg fetch
+                if ($LASTEXITCODE -ne 0) {
+                    Stop-HostBuild "blood pkg fetch failed (exit $LASTEXITCODE)"
+                }
+            }
+
             $baOut = [IO.Path]::Combine($binDir, 'ba.exe')
             Write-Output "[build-blood-host] building blood/ba -> $baOut"
             & $bloodBin --no-color build ba_cli.main $bloodMode -o $baOut

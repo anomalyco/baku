@@ -3058,7 +3058,7 @@ priv fn ipc_stage_scene_file_plain(s: view IpcStream, stage_dir: str, len: u64,
     let fd: i32 = -1i32
     let opened = false
     while !opened && attempt < 16u64 {
-        let taghex = std.text.fmt_hex_u64(fos_now_ms() ^ (pid << 32u64) ^ (attempt * 0x9e3779b97f4a7c15u64), 16u64)
+        let taghex = std.text.fmt_hex_u64(fos_now_ms() ^ (pid << 32u64) ^ (attempt.wrapping_mul(0x9e3779b97f4a7c15u64)), 16u64)
         let cand = std.path.join(stage_dir, ".ipc-fwd-${taghex}.tmp")
         let r = FarmOs.open_nofollow(std.bytes.of_str(cand), FOS_OPEN_RDWR | FOS_OPEN_CREAT | FOS_OPEN_EXCL, FOS_MODE_PRIVATE_FILE)
         if r >= 0i32 {

@@ -50,6 +50,7 @@ uint64_t ba_os_monotonic_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+#if !defined(__APPLE__)
 static uint64_t os_realtime_ns_local(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
@@ -60,6 +61,7 @@ static uint64_t os_realtime_ns_local(void) {
     }
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
+#endif
 
 uint64_t os_platform_random_u64(void) {
     uint64_t v = 0;
