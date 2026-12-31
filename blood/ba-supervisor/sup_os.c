@@ -1225,14 +1225,20 @@ static int win_get_reparse_target(const wchar_t *w, char *out, size_t cap) {
         free(data);
         return fail_errno(EINVAL);
     }
-    /* Reparse header: tag DWORD, data len WORD, reserved WORD; then offsets. */
-    uint16_t sub_off = (uint16_t)(data[8] | ((uint16_t)data[9] << 8));
-    uint16_t sub_len = (uint16_t)(data[10] | ((uint16_t)data[11] << 8));
-    const uint8_t *wbytes = data + 8 + 8 + sub_off;
-    if ((size_t)(8 + 8 + sub_off + sub_len) > (size_t)size) {
+    /* Reparse header: tag DWORD, data len WORD, reserved WORD; then 8-byte
+       offsets/lengths (plus a 4-byte Flags field for IO_REPARSE_TAG_SYMLINK). */
+    size_t hdr = (tag == 0xA000000Cu) ? 20u : 16u;
+    if ((size_t)size < hdr) {
         free(data);
         return fail_errno(EINVAL);
     }
+    uint16_t sub_off = (uint16_t)(data[8] | ((uint16_t)data[9] << 8));
+    uint16_t sub_len = (uint16_t)(data[10] | ((uint16_t)data[11] << 8));
+    if (hdr + (size_t)sub_off + (size_t)sub_len > (size_t)size) {
+        free(data);
+        return fail_errno(EINVAL);
+    }
+    const uint8_t *wbytes = data + hdr + sub_off;
     size_t wchars = sub_len / 2;
     const uint16_t *w16 = (const uint16_t *)(const void *)wbytes;
     if (wchars >= 4 && w16[0] == '\\' && w16[1] == '?' && w16[2] == '?' && w16[3] == '\\') {
@@ -1272,6 +1278,44 @@ int32_t ba_sos_readlink(const uint8_t *path, size_t n) {
 #endif
 }
 
+#ifdef _WIN32
+static int win_build_mount_point_reparse(const wchar_t *full, uint8_t *data, size_t cap, DWORD *out_total) {
+    const wchar_t *tgt = full;
+    if (wcsncmp(tgt, L"\\\\?\\", 4) == 0) tgt += 4;
+    size_t tlen = wcslen(tgt);
+    if (tlen > 2000) return fail_errno(ENAMETOOLONG);
+    uint16_t sub_bytes = (uint16_t)((4u + tlen) * 2u);
+    uint16_t print_bytes = (uint16_t)(tlen * 2u);
+    uint16_t path_bytes = (uint16_t)(sub_bytes + 2u + print_bytes + 2u);
+    /* ReparseDataLength covers the 8-byte MountPointReparseBuffer offset/length
+       metadata (bytes 8..15) plus PathBuffer (bytes 16..16+path_bytes-1). */
+    uint16_t reparse_data_len = (uint16_t)(8u + path_bytes);
+    DWORD total = (DWORD)(8u + (DWORD)reparse_data_len);
+    if ((size_t)total > cap) return fail_errno(ENAMETOOLONG);
+    memset(data, 0, (size_t)total);
+    put_u32le(data + 0, 0xA0000003u); /* IO_REPARSE_TAG_MOUNT_POINT */
+    data[4] = (uint8_t)(reparse_data_len & 0xffu);
+    data[5] = (uint8_t)(reparse_data_len >> 8);
+    data[6] = 0; data[7] = 0;
+    data[8] = 0; data[9] = 0; /* SubstituteNameOffset */
+    data[10] = (uint8_t)(sub_bytes & 0xffu);
+    data[11] = (uint8_t)(sub_bytes >> 8);
+    uint16_t print_off = (uint16_t)(sub_bytes + 2u);
+    data[12] = (uint8_t)(print_off & 0xffu);
+    data[13] = (uint8_t)(print_off >> 8);
+    data[14] = (uint8_t)(print_bytes & 0xffu);
+    data[15] = (uint8_t)(print_bytes >> 8);
+    uint16_t *u16 = (uint16_t *)(void *)(data + 16);
+    u16[0] = '\\'; u16[1] = '?'; u16[2] = '?'; u16[3] = '\\';
+    for (size_t i = 0; i < tlen; i++) u16[4 + i] = (uint16_t)tgt[i];
+    u16[4 + tlen] = 0;
+    for (size_t i = 0; i < tlen; i++) u16[4 + tlen + 1 + i] = (uint16_t)tgt[i];
+    u16[4 + tlen + 1 + tlen] = 0;
+    *out_total = total;
+    return 0;
+}
+#endif
+
 int32_t ba_sos_junction_create(const uint8_t *target, size_t tn, const uint8_t *link, size_t ln) {
 #ifdef _WIN32
     wchar_t *wt = NULL, *wl = NULL;
@@ -1288,46 +1332,31 @@ int32_t ba_sos_junction_create(const uint8_t *target, size_t tn, const uint8_t *
     }
     free(wt);
     if (!full) { free(wl); return fail_errno(EINVAL); }
-    const wchar_t *tgt = full;
-    if (wcsncmp(tgt, L"\\\\?\\", 4) == 0) tgt += 4;
-    size_t tlen = wcslen(tgt);
-    if (tlen > 2000) { free(full); free(wl); return fail_errno(ENAMETOOLONG); }
-    if (!CreateDirectoryW(wl, NULL)) {
+    uint8_t data[16384];
+    DWORD total = 0;
+    if (win_build_mount_point_reparse(full, data, sizeof(data), &total) != 0) {
+        free(full); free(wl); return -1;
+    }
+    int created_dir = 0;
+    if (CreateDirectoryW(wl, NULL)) {
+        created_dir = 1;
+    } else {
         DWORD e = GetLastError();
         if (e != ERROR_ALREADY_EXISTS) { free(full); free(wl); return fail_errno((int)e); }
     }
     HANDLE h = win_open_reparse_point(wl, 1);
-    if (h == INVALID_HANDLE_VALUE) { free(full); free(wl); return -1; }
-    uint8_t data[16384];
-    memset(data, 0, sizeof(data));
-    /* build MOUNT_POINT reparse buffer */
-    uint16_t sub_chars = (uint16_t)(4 + tlen);
-    uint16_t sub_bytes = (uint16_t)(sub_chars * 2);
-    uint16_t print_bytes = (uint16_t)(tlen * 2);
-    uint16_t path_bytes = (uint16_t)(sub_bytes + 2 + print_bytes + 2);
-    put_u32le(data + 0, 0xA0000003u);
-    data[4] = (uint8_t)(path_bytes & 0xff);
-    data[5] = (uint8_t)(path_bytes >> 8);
-    data[6] = 0; data[7] = 0;
-    data[8] = 0; data[9] = 0;
-    data[10] = (uint8_t)(sub_bytes & 0xff);
-    data[11] = (uint8_t)(sub_bytes >> 8);
-    uint16_t print_off = (uint16_t)(sub_bytes + 2);
-    data[12] = (uint8_t)(print_off & 0xff);
-    data[13] = (uint8_t)(print_off >> 8);
-    data[14] = (uint8_t)(print_bytes & 0xff);
-    data[15] = (uint8_t)(print_bytes >> 8);
-    uint16_t *u16 = (uint16_t *)(void *)(data + 16);
-    u16[0] = '\\'; u16[1] = '?'; u16[2] = '?'; u16[3] = '\\';
-    for (size_t i = 0; i < tlen; i++) u16[4 + i] = (uint16_t)tgt[i];
-    u16[4 + tlen] = 0;
-    for (size_t i = 0; i < tlen; i++) u16[4 + tlen + 1 + i] = (uint16_t)tgt[i];
-    u16[4 + tlen + 1 + tlen] = 0;
+    if (h == INVALID_HANDLE_VALUE) {
+        int saved = g_err;
+        if (created_dir) (void)RemoveDirectoryW(wl);
+        free(full); free(wl);
+        g_err = saved;
+        return -1;
+    }
     DWORD written = 0;
-    DWORD total = (DWORD)(16 + path_bytes);
     BOOL ok = DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, data, total, NULL, 0, &written, NULL);
     DWORD e = GetLastError();
     CloseHandle(h);
+    if (!ok && created_dir) (void)RemoveDirectoryW(wl);
     free(full);
     free(wl);
     if (!ok) return fail_errno((int)e);
@@ -1359,9 +1388,6 @@ int32_t ba_sos_junction_retarget(const uint8_t *link, size_t ln, const uint8_t *
     wchar_t *wl = NULL, *wt = NULL;
     if (utf8_to_wide(link, ln, &wl) != 0) return -1;
     if (utf8_to_wide(target, tn, &wt) != 0) { free(wl); return -1; }
-    /* Prepare a fresh junction at <link>.tmp? install.rs copies reparse data from
-       a newly created junction into the live one; here we build the buffer directly
-       from the target path (same bytes as create). */
     HANDLE dh = win_open_reparse_point(wl, 1);
     if (dh == INVALID_HANDLE_VALUE) { free(wl); free(wt); return -1; }
     DWORD need = GetFullPathNameW(wt, 0, NULL, NULL);
@@ -1375,33 +1401,12 @@ int32_t ba_sos_junction_retarget(const uint8_t *link, size_t ln, const uint8_t *
     }
     free(wt);
     if (!full) { CloseHandle(dh); free(wl); return fail_errno(EINVAL); }
-    const wchar_t *tgt = full;
-    if (wcsncmp(tgt, L"\\\\?\\", 4) == 0) tgt += 4;
-    size_t tlen = wcslen(tgt);
-    if (tlen > 2000) { CloseHandle(dh); free(full); free(wl); return fail_errno(ENAMETOOLONG); }
     uint8_t data[16384];
-    memset(data, 0, sizeof(data));
-    uint16_t sub_bytes = (uint16_t)((4 + tlen) * 2);
-    uint16_t print_bytes = (uint16_t)(tlen * 2);
-    uint16_t path_bytes = (uint16_t)(sub_bytes + 2 + print_bytes + 2);
-    put_u32le(data + 0, 0xA0000003u);
-    data[4] = (uint8_t)(path_bytes & 0xff);
-    data[5] = (uint8_t)(path_bytes >> 8);
-    data[10] = (uint8_t)(sub_bytes & 0xff);
-    data[11] = (uint8_t)(sub_bytes >> 8);
-    uint16_t print_off = (uint16_t)(sub_bytes + 2);
-    data[12] = (uint8_t)(print_off & 0xff);
-    data[13] = (uint8_t)(print_off >> 8);
-    data[14] = (uint8_t)(print_bytes & 0xff);
-    data[15] = (uint8_t)(print_bytes >> 8);
-    uint16_t *u16 = (uint16_t *)(void *)(data + 16);
-    u16[0] = '\\'; u16[1] = '?'; u16[2] = '?'; u16[3] = '\\';
-    for (size_t i = 0; i < tlen; i++) u16[4 + i] = (uint16_t)tgt[i];
-    u16[4 + tlen] = 0;
-    for (size_t i = 0; i < tlen; i++) u16[4 + tlen + 1 + i] = (uint16_t)tgt[i];
-    u16[4 + tlen + 1 + tlen] = 0;
+    DWORD total = 0;
+    if (win_build_mount_point_reparse(full, data, sizeof(data), &total) != 0) {
+        CloseHandle(dh); free(full); free(wl); return -1;
+    }
     DWORD written = 0;
-    DWORD total = (DWORD)(16 + path_bytes);
     BOOL ok = DeviceIoControl(dh, FSCTL_SET_REPARSE_POINT, data, total, NULL, 0, &written, NULL);
     DWORD e = GetLastError();
     CloseHandle(dh);
@@ -1792,6 +1797,11 @@ int32_t ba_sos_fd_fsync(int64_t fd) {
     if (!FlushFileBuffers(h)) {
         DWORD e = GetLastError();
         if (e == ERROR_INVALID_HANDLE || e == ERROR_NOT_SUPPORTED) return 0;
+        if (e == ERROR_ACCESS_DENIED) {
+            BY_HANDLE_FILE_INFORMATION fi;
+            if (GetFileInformationByHandle(h, &fi) && (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                return 0;
+        }
         return fail_errno((int)e);
     }
     return 0;
@@ -1923,7 +1933,17 @@ int32_t ba_sos_flock_unlock(int64_t fd) {
  * ========================================================================= */
 #ifdef _WIN32
 static BOOL CALLBACK win_wsa_init(PINIT_ONCE once, PVOID param, PVOID *ctx);
-static uint64_t mono_ms_local(void);
+static int sup_deadline_init(uint64_t timeout_ms, uint64_t *out_deadline) {
+    if (timeout_ms == UINT64_MAX) { *out_deadline = UINT64_MAX; return 0; }
+    uint64_t now = ba_sos_mono_ms();
+    *out_deadline = (timeout_ms > UINT64_MAX - now) ? UINT64_MAX : (now + timeout_ms);
+    return 1;
+}
+static uint64_t sup_deadline_rem(int bounded, uint64_t deadline) {
+    if (!bounded) return UINT64_MAX;
+    uint64_t now = ba_sos_mono_ms();
+    return now >= deadline ? 0u : (deadline - now);
+}
 static int win_sock_ready(void) {
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     static int ok = 0;
@@ -1936,12 +1956,13 @@ static BOOL CALLBACK win_wsa_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     return WSAStartup(MAKEWORD(2, 2), &wd) == 0 ? TRUE : FALSE;
 }
 static int win_poll_sock(SOCKET s, int events, uint64_t timeout_ms) {
-    uint64_t deadline = (timeout_ms != UINT64_MAX) ? mono_ms_local() + timeout_ms : 0;
+    uint64_t deadline = 0;
+    int bounded = sup_deadline_init(timeout_ms, &deadline);
     for (;;) {
         int wait_ms = -1;
-        if (timeout_ms != UINT64_MAX) {
-            uint64_t now = mono_ms_local();
-            wait_ms = now >= deadline ? 0 : (int)((deadline - now) > 0x7fffffffULL ? 0x7fffffffULL : (deadline - now));
+        if (bounded) {
+            uint64_t rem = sup_deadline_rem(1, deadline);
+            wait_ms = (int)(rem > 0x7fffffffULL ? 0x7fffffffULL : rem);
         }
         WSAPOLLFD pfd;
         pfd.fd = s;
@@ -1949,7 +1970,15 @@ static int win_poll_sock(SOCKET s, int events, uint64_t timeout_ms) {
         pfd.revents = 0;
         int r = WSAPoll(&pfd, 1, wait_ms);
         if (r > 0) {
-            if (pfd.revents & (POLLERR | POLLNVAL)) return -1;
+            if (pfd.revents & (POLLERR | POLLNVAL)) {
+                int soerr = 0, sl = (int)sizeof(soerr);
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&soerr, &sl) == 0 && soerr != 0) {
+                    g_err = soerr;
+                } else {
+                    g_err = (pfd.revents & POLLNVAL) ? EBADF : ECONNRESET;
+                }
+                return -1;
+            }
             return r;
         }
         if (r == 0) return 0;
@@ -1960,18 +1989,25 @@ static int win_poll_sock(SOCKET s, int events, uint64_t timeout_ms) {
     }
 }
 #else
-static int64_t mono_ms64(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+static int sup_deadline_init(uint64_t timeout_ms, uint64_t *out_deadline) {
+    if (timeout_ms == UINT64_MAX) { *out_deadline = UINT64_MAX; return 0; }
+    uint64_t now = ba_sos_mono_ms();
+    *out_deadline = (timeout_ms > UINT64_MAX - now) ? UINT64_MAX : (now + timeout_ms);
+    return 1;
+}
+static uint64_t sup_deadline_rem(int bounded, uint64_t deadline) {
+    if (!bounded) return UINT64_MAX;
+    uint64_t now = ba_sos_mono_ms();
+    return now >= deadline ? 0u : (deadline - now);
 }
 static int unix_poll_one(int fd, short events, uint64_t timeout_ms, short *rev) {
-    int64_t deadline = (timeout_ms != UINT64_MAX) ? mono_ms64() + (int64_t)(timeout_ms > 0x7fffffffffffffffULL ? 0x7fffffffffffffffULL : timeout_ms) : 0;
+    uint64_t deadline = 0;
+    int bounded = sup_deadline_init(timeout_ms, &deadline);
     for (;;) {
         int wait_ms = -1;
-        if (timeout_ms != UINT64_MAX) {
-            int64_t left = deadline - mono_ms64();
-            wait_ms = left > 0 ? (int)(left > 0x7fffffffLL ? 0x7fffffffLL : left) : 0;
+        if (bounded) {
+            uint64_t rem = sup_deadline_rem(1, deadline);
+            wait_ms = (int)(rem > 0x7fffffffULL ? 0x7fffffffULL : rem);
         }
         struct pollfd pfd;
         pfd.fd = fd;
@@ -2011,12 +2047,6 @@ static int unix_sun_addr(const char *path, struct sockaddr_un *sun, socklen_t *l
 }
 #endif
 
-#ifdef _WIN32
-/* forward declaration order helper */
-static uint64_t mono_ms_local(void) { return (uint64_t)GetTickCount64(); }
-#else
-#endif
-
 int64_t ba_sos_unix_connect(const uint8_t *path, size_t n, uint64_t timeout_ms) {
 #ifdef _WIN32
     if (win_sock_ready() != 0) return -1;
@@ -2030,8 +2060,12 @@ int64_t ba_sos_unix_connect(const uint8_t *path, size_t n, uint64_t timeout_ms) 
     memcpy(sun.sun_path, (const char *)path, n);
     sun.sun_path[n] = 0;
     socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + n + 1);
+    /* Keep the socket non-blocking so timed reads and large writes cannot stall
+       past their deadline when the peer stops draining. */
     u_long nb = 1;
-    ioctlsocket(s, FIONBIO, &nb);
+    if (ioctlsocket(s, FIONBIO, &nb) == SOCKET_ERROR) {
+        int e = WSAGetLastError(); closesocket(s); return fail64(e);
+    }
     int rc = connect(s, (struct sockaddr *)&sun, alen);
     if (rc == SOCKET_ERROR) {
         int e = WSAGetLastError();
@@ -2045,8 +2079,6 @@ int64_t ba_sos_unix_connect(const uint8_t *path, size_t n, uint64_t timeout_ms) 
         }
         if (soerr != 0) { closesocket(s); return fail64(soerr); }
     }
-    nb = 0;
-    ioctlsocket(s, FIONBIO, &nb);
     int64_t id = win_handle_add(NULL, s, 1);
     if (id < 0) closesocket(s);
     return id;
@@ -2061,6 +2093,8 @@ int64_t ba_sos_unix_connect(const uint8_t *path, size_t n, uint64_t timeout_ms) 
     free(s);
     if (fd < 0) return fail64(e);
     (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    /* Keep the socket non-blocking so timed reads and large writes cannot stall
+       past their deadline when the peer stops draining. */
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) {
         e = errno; close(fd); return fail64(e);
@@ -2085,7 +2119,6 @@ int64_t ba_sos_unix_connect(const uint8_t *path, size_t n, uint64_t timeout_ms) 
         }
         if (soerr != 0) { close(fd); return fail64(soerr); }
     }
-    if (fcntl(fd, F_SETFL, fl) != 0) { e = errno; close(fd); return fail64(e); }
     return (int64_t)fd;
 #endif
 }
@@ -2143,6 +2176,10 @@ int64_t ba_sos_unix_accept(int64_t lfd, uint64_t timeout_ms) {
     if (pr < 0) return -1;
     SOCKET a = accept(s, NULL, NULL);
     if (a == INVALID_SOCKET) return fail64(WSAGetLastError());
+    u_long nb = 1;
+    if (ioctlsocket(a, FIONBIO, &nb) == SOCKET_ERROR) {
+        int e = WSAGetLastError(); closesocket(a); return fail64(e);
+    }
     int64_t id = win_handle_add(NULL, a, 1);
     if (id < 0) closesocket(a);
     return id;
@@ -2158,6 +2195,10 @@ int64_t ba_sos_unix_accept(int64_t lfd, uint64_t timeout_ms) {
         return fail64(errno);
     }
     (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) {
+        int e = errno; close(fd); return fail64(e);
+    }
 #if defined(__APPLE__) && defined(SO_NOSIGPIPE)
     int one = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
@@ -2171,18 +2212,23 @@ int32_t ba_sos_sock_read(int64_t fd, uint64_t max, uint64_t timeout_ms) {
     if (max > (64u * 1024u * 1024u)) max = 64u * 1024u * 1024u;
     uint8_t *buf = (uint8_t *)malloc((size_t)max);
     if (!buf) return fail_errno(ENOMEM);
+    uint64_t deadline = 0;
+    int bounded = sup_deadline_init(timeout_ms, &deadline);
 #ifdef _WIN32
     HANDLE h = NULL; SOCKET s = 0; int is_sock = 0;
     if (!win_handle_lookup(fd, &h, &s, &is_sock) || !is_sock) { free(buf); return fail_errno(EINVAL); }
     for (;;) {
-        int pr = win_poll_sock(s, POLLIN, timeout_ms);
+        uint64_t rem = sup_deadline_rem(bounded, deadline);
+        int pr = win_poll_sock(s, POLLIN, rem);
         if (pr == 0) { free(buf); g_err = ETIMEDOUT; return -2; }
         if (pr < 0) { int e = g_err; free(buf); return fail_errno(e); }
         int r = recv(s, (char *)buf, (int)(max > 0x7fffffffULL ? 0x7fffffffULL : max), 0);
         if (r == SOCKET_ERROR) {
             int e = WSAGetLastError();
-            if (e == WSAEWOULDBLOCK) continue;
-            if (e == WSAEINTR) continue;
+            if (e == WSAEWOULDBLOCK || e == WSAEINTR) {
+                if (bounded && ba_sos_mono_ms() >= deadline) { free(buf); g_err = ETIMEDOUT; return -2; }
+                continue;
+            }
             free(buf);
             return fail_errno(e);
         }
@@ -2192,14 +2238,22 @@ int32_t ba_sos_sock_read(int64_t fd, uint64_t max, uint64_t timeout_ms) {
     }
 #else
     if (fd < 0) { free(buf); return fail_errno(EINVAL); }
+    int rflags = 0;
+#if defined(MSG_DONTWAIT)
+    rflags |= MSG_DONTWAIT;
+#endif
     for (;;) {
+        uint64_t rem = sup_deadline_rem(bounded, deadline);
         short rev = 0;
-        int pr = unix_poll_one((int)fd, POLLIN, timeout_ms, &rev);
+        int pr = unix_poll_one((int)fd, POLLIN, rem, &rev);
         if (pr == 0) { free(buf); g_err = ETIMEDOUT; return -2; }
         if (pr < 0) { int e = g_err; free(buf); return fail_errno(e); }
-        ssize_t r = recv((int)fd, buf, (size_t)max, 0);
+        ssize_t r = recv((int)fd, buf, (size_t)max, rflags);
         if (r < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (bounded && ba_sos_mono_ms() >= deadline) { free(buf); g_err = ETIMEDOUT; return -2; }
+                continue;
+            }
             int e = errno; free(buf); return fail_errno(e);
         }
         int32_t rc = tls_set(buf, (size_t)r);
@@ -2214,18 +2268,24 @@ int32_t ba_sos_sock_read_exact(int64_t fd, uint64_t n, uint64_t timeout_ms) {
     uint8_t *buf = n ? (uint8_t *)malloc((size_t)n) : NULL;
     if (n && !buf) return fail_errno(ENOMEM);
     uint64_t got = 0;
+    uint64_t deadline = 0;
+    int bounded = sup_deadline_init(timeout_ms, &deadline);
 #ifdef _WIN32
     HANDLE h = NULL; SOCKET s = 0; int is_sock = 0;
     if (!win_handle_lookup(fd, &h, &s, &is_sock) || !is_sock) { free(buf); return fail_errno(EINVAL); }
     while (got < n) {
-        int pr = win_poll_sock(s, POLLIN, timeout_ms);
+        uint64_t rem = sup_deadline_rem(bounded, deadline);
+        int pr = win_poll_sock(s, POLLIN, rem);
         if (pr == 0) { free(buf); g_err = ETIMEDOUT; return -2; }
         if (pr < 0) { int e = g_err; free(buf); return fail_errno(e); }
         DWORD want = (DWORD)((n - got) > 0x7fffffffULL ? 0x7fffffffULL : (n - got));
         int r = recv(s, (char *)buf + got, (int)want, 0);
         if (r == SOCKET_ERROR) {
             int e = WSAGetLastError();
-            if (e == WSAEINTR || e == WSAEWOULDBLOCK) continue;
+            if (e == WSAEINTR || e == WSAEWOULDBLOCK) {
+                if (bounded && ba_sos_mono_ms() >= deadline) { free(buf); g_err = ETIMEDOUT; return -2; }
+                continue;
+            }
             free(buf);
             return fail_errno(e);
         }
@@ -2237,14 +2297,22 @@ int32_t ba_sos_sock_read_exact(int64_t fd, uint64_t n, uint64_t timeout_ms) {
     }
 #else
     if (fd < 0) { free(buf); return fail_errno(EINVAL); }
+    int rflags = 0;
+#if defined(MSG_DONTWAIT)
+    rflags |= MSG_DONTWAIT;
+#endif
     while (got < n) {
+        uint64_t rem = sup_deadline_rem(bounded, deadline);
         short rev = 0;
-        int pr = unix_poll_one((int)fd, POLLIN, timeout_ms, &rev);
+        int pr = unix_poll_one((int)fd, POLLIN, rem, &rev);
         if (pr == 0) { free(buf); g_err = ETIMEDOUT; return -2; }
         if (pr < 0) { int e = g_err; free(buf); return fail_errno(e); }
-        ssize_t r = recv((int)fd, buf + got, (size_t)(n - got), 0);
+        ssize_t r = recv((int)fd, buf + got, (size_t)(n - got), rflags);
         if (r < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (bounded && ba_sos_mono_ms() >= deadline) { free(buf); g_err = ETIMEDOUT; return -2; }
+                continue;
+            }
             int e = errno; free(buf); return fail_errno(e);
         }
         if (r == 0) {
@@ -2260,42 +2328,55 @@ int32_t ba_sos_sock_read_exact(int64_t fd, uint64_t n, uint64_t timeout_ms) {
 }
 
 int32_t ba_sos_sock_write_all(int64_t fd, const uint8_t *data, size_t len, uint64_t timeout_ms) {
+    if (len > 0 && !data) return fail_errno(EINVAL);
 #ifdef _WIN32
     HANDLE h = NULL; SOCKET s = 0; int is_sock = 0;
     if (!win_handle_lookup(fd, &h, &s, &is_sock) || !is_sock) return fail_errno(EINVAL);
+    u_long nb = 1;
+    (void)ioctlsocket(s, FIONBIO, &nb);
 #else
     if (fd < 0) return fail_errno(EINVAL);
+    int sflags = 0;
+#if defined(MSG_NOSIGNAL)
+    sflags |= MSG_NOSIGNAL;
 #endif
+#if defined(MSG_DONTWAIT)
+    sflags |= MSG_DONTWAIT;
+#endif
+#endif
+    uint64_t deadline = 0;
+    int bounded = sup_deadline_init(timeout_ms, &deadline);
     size_t off = 0;
     while (off < len) {
+        uint64_t rem = sup_deadline_rem(bounded, deadline);
 #ifdef _WIN32
-        int pr = win_poll_sock(s, POLLOUT, timeout_ms);
+        int pr = win_poll_sock(s, POLLOUT, rem);
         if (pr == 0) { g_err = ETIMEDOUT; return -2; }
         if (pr < 0) return -1;
-        int chunk = (int)((len - off) > 0x7fffffffULL ? 0x7fffffffULL : (len - off));
+        size_t avail = len - off;
+        int chunk = (int)(avail > (1024u * 1024u) ? (1024u * 1024u) : avail);
         int w = send(s, (const char *)data + off, chunk, 0);
         if (w == SOCKET_ERROR) {
             int e = WSAGetLastError();
-            if (e == WSAEINTR || e == WSAEWOULDBLOCK) continue;
+            if (e == WSAEINTR || e == WSAEWOULDBLOCK) {
+                if (bounded && ba_sos_mono_ms() >= deadline) { g_err = ETIMEDOUT; return -2; }
+                continue;
+            }
             return fail_errno(e);
         }
         if (w == 0) return fail_errno(EPIPE);
         off += (size_t)w;
 #else
         short rev = 0;
-        int pr = unix_poll_one((int)fd, POLLOUT, timeout_ms, &rev);
+        int pr = unix_poll_one((int)fd, POLLOUT, rem, &rev);
         if (pr == 0) { g_err = ETIMEDOUT; return -2; }
         if (pr < 0) return -1;
-        ssize_t w;
-        {
-#if defined(MSG_NOSIGNAL)
-            w = send((int)fd, data + off, len - off, MSG_NOSIGNAL);
-#else
-            w = send((int)fd, data + off, len - off, 0);
-#endif
-        }
+        ssize_t w = send((int)fd, data + off, len - off, sflags);
         if (w < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (bounded && ba_sos_mono_ms() >= deadline) { g_err = ETIMEDOUT; return -2; }
+                continue;
+            }
             return fail_errno(errno);
         }
         if (w == 0) return fail_errno(EPIPE);
@@ -2358,7 +2439,7 @@ static int win_wake_event_name(const uint8_t *path, size_t n, wchar_t *out, size
     const char *base = p + base_at;
     size_t blen = n - base_at;
     if (blen < 5 || strncmp(base, "wake-", 5) != 0) return -1;
-    if (blen < 11 || strcmp(base + blen - 5, ".sock") != 0) return -1;
+    if (blen < 11 || memcmp(base + blen - 5, ".sock", 5) != 0) return -1;
     const char *rest = base + 5;
     size_t rest_len = blen - 5 - 5;
     const char *dash = NULL;
@@ -2681,12 +2762,121 @@ int32_t ba_sos_proc_signal(uint32_t pid, uint64_t created_at, int32_t sig_kill) 
 #endif
 }
 
+#ifdef _WIN32
+/* Retain spawned child process handles until reaped by ba_sos_waitpid_nb or
+   handed to ba_sos_reap_child_async, so fast-exiting daemons keep their exit
+   code instead of disappearing before OpenProcess runs. */
+typedef struct win_child_node {
+    uint32_t pid;
+    HANDLE h;
+    struct win_child_node *next;
+} win_child_node;
+
+static sup_mutex g_wc_mtx = SUP_MUTEX_INIT;
+static win_child_node *g_wc_head = NULL;
+
+static void win_child_put(uint32_t pid, HANDLE h) {
+    if (!h || h == INVALID_HANDLE_VALUE) return;
+    win_child_node *n = (win_child_node *)calloc(1, sizeof(*n));
+    if (!n) { CloseHandle(h); return; }
+    n->pid = pid;
+    n->h = h;
+    HANDLE stale = NULL;
+    sup_mtx_lock(&g_wc_mtx);
+    win_child_node **pp = &g_wc_head;
+    while (*pp) {
+        if ((*pp)->pid == pid) {
+            win_child_node *old = *pp;
+            *pp = old->next;
+            stale = old->h;
+            free(old);
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    n->next = g_wc_head;
+    g_wc_head = n;
+    sup_mtx_unlock(&g_wc_mtx);
+    if (stale) CloseHandle(stale);
+}
+
+static HANDLE win_child_take(uint32_t pid) {
+    HANDLE out = NULL;
+    sup_mtx_lock(&g_wc_mtx);
+    win_child_node **pp = &g_wc_head;
+    while (*pp) {
+        if ((*pp)->pid == pid) {
+            win_child_node *old = *pp;
+            *pp = old->next;
+            out = old->h;
+            free(old);
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    sup_mtx_unlock(&g_wc_mtx);
+    return out;
+}
+
+static int win_child_poll(uint32_t pid, int32_t *out_pair, int *out_err) {
+    sup_mtx_lock(&g_wc_mtx);
+    win_child_node **pp = &g_wc_head;
+    while (*pp && (*pp)->pid != pid) pp = &(*pp)->next;
+    if (!*pp) {
+        sup_mtx_unlock(&g_wc_mtx);
+        return 0;
+    }
+    HANDLE h = (*pp)->h;
+    DWORD wr = WaitForSingleObject(h, 0);
+    if (wr == WAIT_TIMEOUT) {
+        sup_mtx_unlock(&g_wc_mtx);
+        out_pair[0] = 0; out_pair[1] = 0;
+        *out_err = 0;
+        return 1;
+    }
+    win_child_node *old = *pp;
+    *pp = old->next;
+    free(old);
+    sup_mtx_unlock(&g_wc_mtx);
+    if (wr != WAIT_OBJECT_0) {
+        int e = (int)GetLastError();
+        CloseHandle(h);
+        *out_err = e ? e : EIO;
+        return 1;
+    }
+    DWORD code = 0;
+    int ok = GetExitCodeProcess(h, &code) != 0;
+    int e2 = (int)GetLastError();
+    CloseHandle(h);
+    if (!ok) {
+        *out_err = e2 ? e2 : EIO;
+        return 1;
+    }
+    out_pair[0] = 1; out_pair[1] = (int32_t)code;
+    *out_err = 0;
+    return 1;
+}
+#endif
+
 int32_t ba_sos_waitpid_nb(uint32_t pid, int32_t *out_pair, size_t out_len) {
     if (!out_pair || out_len < 2) return fail_errno(EINVAL);
 #ifdef _WIN32
     if (pid == 0) return fail_errno(EINVAL);
+    int werr = 0;
+    if (win_child_poll(pid, out_pair, &werr)) {
+        if (werr != 0) return fail_errno(werr);
+        return 0;
+    }
     HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!h) return fail_errno((int)GetLastError());
+    if (!h) {
+        DWORD e = GetLastError();
+        if (e == ERROR_INVALID_PARAMETER) {
+            /* PID no longer exists: exited without a retained handle. */
+            out_pair[0] = 3; out_pair[1] = 0;
+            return 0;
+        }
+        return fail_errno((int)e);
+    }
     DWORD wr = WaitForSingleObject(h, 0);
     if (wr == WAIT_TIMEOUT) {
         CloseHandle(h);
@@ -2721,6 +2911,173 @@ int32_t ba_sos_waitpid_nb(uint32_t pid, int32_t *out_pair, size_t out_len) {
     } else {
         out_pair[0] = 0; out_pair[1] = 0;
     }
+    return 0;
+#endif
+}
+
+/* ---- Detached child reaper (prevents zombies in long-lived supervisors) ---- */
+static void sup_write_exit_record(const char *path, uint32_t pid,
+                                  int has_code, int code,
+                                  int has_sig, int sig) {
+    if (!path || path[0] == '\0') return;
+    char body[256];
+    char code_s[32], sig_s[32];
+    if (has_code) snprintf(code_s, sizeof(code_s), "%d", code);
+    else snprintf(code_s, sizeof(code_s), "null");
+    if (has_sig) snprintf(sig_s, sizeof(sig_s), "%d", sig);
+    else snprintf(sig_s, sizeof(sig_s), "null");
+    int blen = snprintf(body, sizeof(body),
+                        "{\"pid\":%u,\"code\":%s,\"signal\":%s,\"oom_hint\":%s}",
+                        (unsigned)pid, code_s, sig_s,
+                        (has_sig && sig == 9) ? "true" : "false");
+    if (blen <= 0 || (size_t)blen >= sizeof(body)) return;
+    size_t plen = strlen(path);
+    char *tmp = (char *)malloc(plen + 64);
+    if (!tmp) return;
+#ifdef _WIN32
+    static volatile LONG g_reap_seq = 0;
+    LONG seq = InterlockedIncrement(&g_reap_seq);
+    snprintf(tmp, plen + 64, "%s.tmp.%lu.%ld", path,
+             (unsigned long)GetCurrentProcessId(), (long)seq);
+    wchar_t *wtmp = NULL, *wpath = NULL;
+    if (utf8_to_wide((const uint8_t *)tmp, strlen(tmp), &wtmp) == 0 &&
+        utf8_to_wide((const uint8_t *)path, plen, &wpath) == 0) {
+        HANDLE fh = CreateFileW(wtmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+        if (fh != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            BOOL ok = WriteFile(fh, body, (DWORD)blen, &written, NULL);
+            CloseHandle(fh);
+            if (ok && written == (DWORD)blen) {
+                if (!MoveFileExW(wtmp, wpath, MOVEFILE_REPLACE_EXISTING)) {
+                    (void)DeleteFileW(wtmp);
+                }
+            } else {
+                (void)DeleteFileW(wtmp);
+            }
+        }
+    }
+    free(wtmp);
+    free(wpath);
+#else
+    static _Atomic uint64_t g_reap_seq = 0;
+    uint64_t seq = atomic_fetch_add_explicit(&g_reap_seq, 1u, memory_order_relaxed) + 1u;
+    snprintf(tmp, plen + 64, "%s.tmp.%ld.%llu", path,
+             (long)getpid(), (unsigned long long)seq);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        size_t off = 0;
+        int ok = 1;
+        while (off < (size_t)blen) {
+            ssize_t w = write(fd, body + off, (size_t)blen - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                ok = 0;
+                break;
+            }
+            if (w == 0) { ok = 0; break; }
+            off += (size_t)w;
+        }
+        if (close(fd) != 0) ok = 0;
+        if (!ok || rename(tmp, path) != 0) {
+            (void)unlink(tmp);
+        }
+    }
+#endif
+    free(tmp);
+}
+
+typedef struct sup_reap_arg {
+    uint32_t pid;
+    char *exit_path;
+#ifdef _WIN32
+    HANDLE h;
+#endif
+} sup_reap_arg;
+
+#ifdef _WIN32
+static DWORD WINAPI sup_reap_thread(LPVOID raw) {
+    sup_reap_arg *arg = (sup_reap_arg *)raw;
+    int has_code = 0, code = 0;
+    if (arg->h) {
+        DWORD wr = WaitForSingleObject(arg->h, INFINITE);
+        DWORD ec = 0;
+        if (wr == WAIT_OBJECT_0 && GetExitCodeProcess(arg->h, &ec)) {
+            has_code = 1;
+            code = (int)ec;
+        }
+        CloseHandle(arg->h);
+    }
+    sup_write_exit_record(arg->exit_path, arg->pid, has_code, code, 0, 0);
+    free(arg->exit_path);
+    free(arg);
+    return 0;
+}
+#else
+static void *sup_reap_thread(void *raw) {
+    sup_reap_arg *arg = (sup_reap_arg *)raw;
+    int status = 0;
+    pid_t r;
+    do {
+        r = waitpid((pid_t)arg->pid, &status, 0);
+    } while (r < 0 && errno == EINTR);
+    int has_code = 0, code = 0, has_sig = 0, sig = 0;
+    if (r > 0) {
+        if (WIFEXITED(status)) { has_code = 1; code = WEXITSTATUS(status); }
+        else if (WIFSIGNALED(status)) { has_sig = 1; sig = WTERMSIG(status); }
+    }
+    sup_write_exit_record(arg->exit_path, arg->pid, has_code, code, has_sig, sig);
+    free(arg->exit_path);
+    free(arg);
+    return NULL;
+}
+#endif
+
+int32_t ba_sos_reap_child_async(uint32_t pid, const uint8_t *exit_path, size_t exit_len) {
+    if (pid == 0) return fail_errno(EINVAL);
+    sup_reap_arg *arg = (sup_reap_arg *)calloc(1, sizeof(*arg));
+    if (!arg) return fail_errno(ENOMEM);
+    arg->pid = pid;
+    if (exit_len > 0) {
+        if (!exit_path || memchr(exit_path, 0, exit_len) != NULL) {
+            free(arg);
+            return fail_errno(EINVAL);
+        }
+        arg->exit_path = (char *)malloc(exit_len + 1u);
+        if (!arg->exit_path) { free(arg); return fail_errno(ENOMEM); }
+        memcpy(arg->exit_path, exit_path, exit_len);
+        arg->exit_path[exit_len] = '\0';
+    }
+#ifdef _WIN32
+    arg->h = win_child_take(pid);
+    if (!arg->h) {
+        arg->h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    }
+    if (!arg->h) {
+        sup_write_exit_record(arg->exit_path, pid, 0, 0, 0, 0);
+        free(arg->exit_path);
+        free(arg);
+        return 0;
+    }
+    HANDLE th = CreateThread(NULL, 0, sup_reap_thread, arg, 0, NULL);
+    if (!th) {
+        int e = (int)GetLastError();
+        CloseHandle(arg->h);
+        free(arg->exit_path);
+        free(arg);
+        return fail_errno(e);
+    }
+    CloseHandle(th);
+    return 0;
+#else
+    pthread_attr_t attr;
+    int rc = pthread_attr_init(&attr);
+    if (rc != 0) { free(arg->exit_path); free(arg); return fail_errno(rc); }
+    (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    rc = pthread_create(&th, &attr, sup_reap_thread, arg);
+    (void)pthread_attr_destroy(&attr);
+    if (rc != 0) { free(arg->exit_path); free(arg); return fail_errno(rc); }
     return 0;
 #endif
 }
@@ -2833,35 +3190,47 @@ int32_t ba_sos_spawn_detached(const uint8_t *exe, size_t exe_len,
         if (!cmdline) { free(exe_dup); free(all); cmdline = NULL; saved = ENOMEM; goto wdone; }
         for (int i = 0; i < nargs; i++) {
             int wn = MultiByteToWideChar(CP_UTF8, 0, all[i], -1, NULL, 0);
-            if (wn <= 0) { free(exe_dup); free(all); cmdline = NULL; saved = EINVAL; goto wdone; }
+            if (wn <= 0) { free(cmdline); free(exe_dup); free(all); cmdline = NULL; saved = EINVAL; goto wdone; }
             wchar_t *w = (wchar_t *)malloc((size_t)wn * sizeof(wchar_t));
-            if (!w) { free(exe_dup); free(all); cmdline = NULL; saved = ENOMEM; goto wdone; }
+            if (!w) { free(cmdline); free(exe_dup); free(all); cmdline = NULL; saved = ENOMEM; goto wdone; }
             MultiByteToWideChar(CP_UTF8, 0, all[i], -1, w, wn);
             size_t wlen = (size_t)wn - 1;
             while (clen + wlen * 2 + 16 >= cap) {
                 cap *= 2;
                 wchar_t *nb = (wchar_t *)realloc(cmdline, cap * sizeof(wchar_t));
-                if (!nb) { free(w); free(exe_dup); free(all); cmdline = NULL; saved = ENOMEM; goto wdone; }
+                if (!nb) { free(w); free(cmdline); free(exe_dup); free(all); cmdline = NULL; saved = ENOMEM; goto wdone; }
                 cmdline = nb;
             }
             if (i > 0) cmdline[clen++] = L' ';
-            cmdline[clen++] = L'"';
-            size_t bs = 0;
-            for (size_t k = 0; k < wlen; k++) {
+            int need_quote = (wlen == 0);
+            for (size_t k = 0; k < wlen && !need_quote; k++) {
                 wchar_t ch = w[k];
-                if (ch == L'\\') bs++;
-                else if (ch == L'"') {
-                    for (size_t z = 0; z < bs * 2 + 1; z++) cmdline[clen++] = L'\\';
-                    bs = 0;
-                    cmdline[clen++] = L'"';
-                } else {
-                    for (size_t z = 0; z < bs; z++) cmdline[clen++] = L'\\';
-                    bs = 0;
-                    cmdline[clen++] = ch;
+                if (ch == L' ' || ch == L'\t' || ch == L'\n' || ch == L'\v' || ch == L'"') {
+                    need_quote = 1;
                 }
             }
-            for (size_t z = 0; z < bs * 2; z++) cmdline[clen++] = L'\\';
-            cmdline[clen++] = L'"';
+            if (!need_quote) {
+                memcpy(cmdline + clen, w, wlen * sizeof(wchar_t));
+                clen += wlen;
+            } else {
+                cmdline[clen++] = L'"';
+                size_t bs = 0;
+                for (size_t k = 0; k < wlen; k++) {
+                    wchar_t ch = w[k];
+                    if (ch == L'\\') bs++;
+                    else if (ch == L'"') {
+                        for (size_t z = 0; z < bs * 2 + 1; z++) cmdline[clen++] = L'\\';
+                        bs = 0;
+                        cmdline[clen++] = L'"';
+                    } else {
+                        for (size_t z = 0; z < bs; z++) cmdline[clen++] = L'\\';
+                        bs = 0;
+                        cmdline[clen++] = ch;
+                    }
+                }
+                for (size_t z = 0; z < bs * 2; z++) cmdline[clen++] = L'\\';
+                cmdline[clen++] = L'"';
+            }
             cmdline[clen] = 0;
             free(w);
         }
@@ -3001,7 +3370,7 @@ int32_t ba_sos_spawn_detached(const uint8_t *exe, size_t exe_len,
         *out_pid = (uint64_t)pi.dwProcessId;
         *out_created = created;
         CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
+        win_child_put((uint32_t)pi.dwProcessId, pi.hProcess);
         rc = 0;
     }
 wdone:
@@ -3241,7 +3610,9 @@ int32_t ba_sos_mem_available(uint64_t *out) {
     vm_statistics64_data_t vm;
     memset(&vm, 0, sizeof(vm));
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count) != KERN_SUCCESS) {
+    kern_return_t kr = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count);
+    (void)mach_port_deallocate(mach_task_self(), host);
+    if (kr != KERN_SUCCESS) {
         return fail_errno(EIO);
     }
     long ps = sysconf(_SC_PAGESIZE);
@@ -3984,3 +4355,896 @@ int32_t ba_sos_os_build(void) {
 #endif
 }
 
+/* =========================================================================
+ * Anonymous pipes, wakeable stdin reader, and detachable async stdout writer
+ * (used by ba_mcp stdio transport so stdout disconnect wakes stdin and a full
+ * stdout pipe never hangs shutdown past its grace period).
+ * ========================================================================= */
+
+int32_t ba_sos_pipe_open(int64_t *out_r, int64_t *out_w) {
+    if (!out_r || !out_w) return fail_errno(EINVAL);
+#ifdef _WIN32
+    HANDLE rh = NULL, wh = NULL;
+    if (!CreatePipe(&rh, &wh, NULL, 0)) return fail_errno((int)GetLastError());
+    int64_t rid = win_handle_add(rh, 0, 0);
+    if (rid < 0) { CloseHandle(rh); CloseHandle(wh); return -1; }
+    int64_t wid = win_handle_add(wh, 0, 0);
+    if (wid < 0) {
+        int is_s = 0; HANDLE th = NULL; SOCKET ts = 0;
+        (void)win_handle_take(rid, &is_s, &th, &ts);
+        CloseHandle(rh); CloseHandle(wh);
+        return -1;
+    }
+    *out_r = rid;
+    *out_w = wid;
+    return 0;
+#else
+    int fds[2] = {-1, -1};
+    if (pipe(fds) != 0) return fail_errno(errno);
+    (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    *out_r = (int64_t)fds[0];
+    *out_w = (int64_t)fds[1];
+    return 0;
+#endif
+}
+
+int32_t ba_sos_pipe_write(int64_t fd, const uint8_t *data, size_t len) {
+    if (len > 0 && !data) return fail_errno(EINVAL);
+#ifdef _WIN32
+    HANDLE h = NULL; SOCKET s = 0; int is_sock = 0;
+    if (!win_handle_lookup(fd, &h, &s, &is_sock) || is_sock || !h) return fail_errno(EBADF);
+    size_t off = 0;
+    while (off < len) {
+        DWORD chunk = (DWORD)((len - off) > 0x7fffffffULL ? 0x7fffffffULL : (len - off));
+        DWORD written = 0;
+        if (!WriteFile(h, data + off, chunk, &written, NULL)) return fail_errno((int)GetLastError());
+        if (written == 0) return fail_errno(EPIPE);
+        off += (size_t)written;
+    }
+    return 0;
+#else
+    if (fd < 0) return fail_errno(EBADF);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write((int)fd, data + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return fail_errno(errno);
+        }
+        if (w == 0) return fail_errno(EPIPE);
+        off += (size_t)w;
+    }
+    return 0;
+#endif
+}
+
+int32_t ba_sos_pipe_read(int64_t fd, uint64_t max) {
+    if (max == 0) max = 1;
+    if (max > (16u * 1024u * 1024u)) max = 16u * 1024u * 1024u;
+    uint8_t *buf = (uint8_t *)malloc((size_t)max);
+    if (!buf) return fail_errno(ENOMEM);
+#ifdef _WIN32
+    HANDLE h = NULL; SOCKET s = 0; int is_sock = 0;
+    if (!win_handle_lookup(fd, &h, &s, &is_sock) || is_sock || !h) { free(buf); return fail_errno(EBADF); }
+    DWORD got = 0;
+    if (!ReadFile(h, buf, (DWORD)max, &got, NULL)) {
+        DWORD e = GetLastError();
+        free(buf);
+        if (e == ERROR_BROKEN_PIPE || e == ERROR_HANDLE_EOF) return tls_set(NULL, 0);
+        return fail_errno((int)e);
+    }
+    int32_t rc = tls_set(buf, (size_t)got);
+    free(buf);
+    return rc;
+#else
+    if (fd < 0) { free(buf); return fail_errno(EBADF); }
+    for (;;) {
+        ssize_t r = read((int)fd, buf, (size_t)max);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            int e = errno; free(buf); return fail_errno(e);
+        }
+        int32_t rc = tls_set(buf, (size_t)r);
+        free(buf);
+        return rc;
+    }
+#endif
+}
+
+/* ---- Wakeable stdin reader ---- */
+typedef struct sup_stdin {
+    int64_t id;
+    int refs;
+    int woken;
+    int closed;
+    sup_mutex mtx;
+#ifdef _WIN32
+    CONDITION_VARIABLE cv;
+    HANDLE in_h;
+    int owns_h;
+    int state; /* 0 = empty, 1 = data, 2 = eof, 3 = err */
+    int err_code;
+    uint8_t *buf;
+    size_t len;
+    size_t off;
+#else
+    int in_fd;
+    int owns_fd;
+    int wake_r;
+    int wake_w;
+#endif
+    struct sup_stdin *next;
+} sup_stdin;
+
+static sup_mutex g_si_mtx = SUP_MUTEX_INIT;
+static sup_stdin *g_si_head = NULL;
+static int64_t g_si_next = 1;
+
+static void sup_stdin_unref(sup_stdin *r) {
+    int dead = 0;
+    sup_mtx_lock(&g_si_mtx);
+    r->refs -= 1;
+    if (r->refs <= 0) dead = 1;
+    sup_mtx_unlock(&g_si_mtx);
+    if (!dead) return;
+#ifdef _WIN32
+    if (r->owns_h && r->in_h && r->in_h != INVALID_HANDLE_VALUE) CloseHandle(r->in_h);
+    free(r->buf);
+#else
+    if (r->wake_r >= 0) close(r->wake_r);
+    if (r->wake_w >= 0) close(r->wake_w);
+    if (r->owns_fd && r->in_fd >= 0) close(r->in_fd);
+    (void)pthread_mutex_destroy(&r->mtx);
+#endif
+    free(r);
+}
+
+static sup_stdin *sup_stdin_get(int64_t id) {
+    if (id <= 0) return NULL;
+    sup_mtx_lock(&g_si_mtx);
+    sup_stdin *r = g_si_head;
+    while (r && r->id != id) r = r->next;
+    if (r) r->refs += 1;
+    sup_mtx_unlock(&g_si_mtx);
+    return r;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI sup_stdin_thread(LPVOID raw) {
+    sup_stdin *r = (sup_stdin *)raw;
+    const DWORD cap = 65536u;
+    uint8_t *tmp = (uint8_t *)malloc(cap);
+    if (!tmp) {
+        sup_mtx_lock(&r->mtx);
+        r->state = 3;
+        r->err_code = ENOMEM;
+        WakeAllConditionVariable(&r->cv);
+        sup_mtx_unlock(&r->mtx);
+        sup_stdin_unref(r);
+        return 0;
+    }
+    for (;;) {
+        sup_mtx_lock(&r->mtx);
+        while (r->state == 1 && !r->closed && !r->woken) {
+            SleepConditionVariableSRW(&r->cv, &r->mtx, INFINITE, 0);
+        }
+        int stop = r->closed || r->woken;
+        sup_mtx_unlock(&r->mtx);
+        if (stop) break;
+        DWORD got = 0;
+        BOOL ok = ReadFile(r->in_h, tmp, cap, &got, NULL);
+        DWORD e = ok ? 0 : GetLastError();
+        sup_mtx_lock(&r->mtx);
+        if (!ok) {
+            if (e == ERROR_BROKEN_PIPE || e == ERROR_HANDLE_EOF) {
+                r->state = 2;
+            } else {
+                r->state = 3;
+                r->err_code = (int)(e ? e : EIO);
+            }
+            WakeAllConditionVariable(&r->cv);
+            sup_mtx_unlock(&r->mtx);
+            break;
+        }
+        if (got == 0) {
+            r->state = 2;
+            WakeAllConditionVariable(&r->cv);
+            sup_mtx_unlock(&r->mtx);
+            break;
+        }
+        memcpy(r->buf, tmp, (size_t)got);
+        r->off = 0;
+        r->len = (size_t)got;
+        r->state = 1;
+        WakeAllConditionVariable(&r->cv);
+        sup_mtx_unlock(&r->mtx);
+    }
+    free(tmp);
+    sup_stdin_unref(r);
+    return 0;
+}
+#endif
+
+int64_t ba_sos_stdin_open(int64_t fd_or_neg1) {
+    sup_stdin *r = (sup_stdin *)calloc(1, sizeof(*r));
+    if (!r) return fail64(ENOMEM);
+#ifdef _WIN32
+    InitializeSRWLock(&r->mtx);
+    InitializeConditionVariable(&r->cv);
+    if (fd_or_neg1 < 0) {
+        r->in_h = GetStdHandle(STD_INPUT_HANDLE);
+        r->owns_h = 0;
+        if (!r->in_h || r->in_h == INVALID_HANDLE_VALUE) {
+            free(r);
+            return fail64(EBADF);
+        }
+    } else {
+        HANDLE h = NULL; SOCKET s = 0; int is_sock = 0;
+        if (!win_handle_lookup(fd_or_neg1, &h, &s, &is_sock) || is_sock || !h) {
+            free(r);
+            return fail64(EBADF);
+        }
+        HANDLE dup_h = NULL;
+        if (!DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &dup_h,
+                             0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            int e = (int)GetLastError();
+            free(r);
+            return fail64(e);
+        }
+        r->in_h = dup_h;
+        r->owns_h = 1;
+    }
+    r->buf = (uint8_t *)malloc(65536u);
+    if (!r->buf) {
+        if (r->owns_h) CloseHandle(r->in_h);
+        free(r);
+        return fail64(ENOMEM);
+    }
+    r->refs = 2;
+    sup_mtx_lock(&g_si_mtx);
+    r->id = g_si_next++;
+    if (r->id <= 0) r->id = g_si_next++;
+    r->next = g_si_head;
+    g_si_head = r;
+    int64_t id = r->id;
+    sup_mtx_unlock(&g_si_mtx);
+    HANDLE th = CreateThread(NULL, 0, sup_stdin_thread, r, 0, NULL);
+    if (!th) {
+        int e = (int)GetLastError();
+        sup_mtx_lock(&g_si_mtx);
+        sup_stdin **pp = &g_si_head;
+        while (*pp && *pp != r) pp = &(*pp)->next;
+        if (*pp) *pp = r->next;
+        sup_mtx_unlock(&g_si_mtx);
+        sup_stdin_unref(r);
+        sup_stdin_unref(r);
+        return fail64(e);
+    }
+    CloseHandle(th);
+    return id;
+#else
+    if (pthread_mutex_init(&r->mtx, NULL) != 0) { free(r); return fail64(ENOMEM); }
+    r->in_fd = -1;
+    r->wake_r = -1;
+    r->wake_w = -1;
+    if (fd_or_neg1 < 0) {
+        r->in_fd = STDIN_FILENO;
+        r->owns_fd = 0;
+    } else {
+        int dfd = dup((int)fd_or_neg1);
+        if (dfd < 0) {
+            int e = errno;
+            (void)pthread_mutex_destroy(&r->mtx);
+            free(r);
+            return fail64(e);
+        }
+        (void)fcntl(dfd, F_SETFD, FD_CLOEXEC);
+        r->in_fd = dfd;
+        r->owns_fd = 1;
+    }
+    int wfds[2] = {-1, -1};
+    if (pipe(wfds) != 0) {
+        int e = errno;
+        if (r->owns_fd) close(r->in_fd);
+        (void)pthread_mutex_destroy(&r->mtx);
+        free(r);
+        return fail64(e);
+    }
+    for (int i = 0; i < 2; i++) {
+        (void)fcntl(wfds[i], F_SETFD, FD_CLOEXEC);
+        int fl = fcntl(wfds[i], F_GETFL, 0);
+        if (fl >= 0) (void)fcntl(wfds[i], F_SETFL, fl | O_NONBLOCK);
+    }
+#if defined(__APPLE__) && defined(F_SETNOSIGPIPE)
+    (void)fcntl(wfds[1], F_SETNOSIGPIPE, 1);
+#endif
+    r->wake_r = wfds[0];
+    r->wake_w = wfds[1];
+    r->refs = 1;
+    sup_mtx_lock(&g_si_mtx);
+    r->id = g_si_next++;
+    if (r->id <= 0) r->id = g_si_next++;
+    r->next = g_si_head;
+    g_si_head = r;
+    int64_t id = r->id;
+    sup_mtx_unlock(&g_si_mtx);
+    return id;
+#endif
+}
+
+/* Returns: 0 = bytes in TLS, 1 = EOF, 2 = woken (disconnect), -1 = error. */
+int32_t ba_sos_stdin_read(int64_t id, uint64_t max) {
+    sup_stdin *r = sup_stdin_get(id);
+    if (!r) return fail_errno(EBADF);
+    if (max == 0) max = 1;
+    if (max > 65536u) max = 65536u;
+#ifdef _WIN32
+    sup_mtx_lock(&r->mtx);
+    while (!r->woken && !r->closed && r->state == 0) {
+        SleepConditionVariableSRW(&r->cv, &r->mtx, INFINITE, 0);
+    }
+    if (r->woken || r->closed) {
+        sup_mtx_unlock(&r->mtx);
+        sup_stdin_unref(r);
+        return 2;
+    }
+    if (r->state == 2) {
+        sup_mtx_unlock(&r->mtx);
+        sup_stdin_unref(r);
+        return 1;
+    }
+    if (r->state == 3) {
+        int e = r->err_code;
+        sup_mtx_unlock(&r->mtx);
+        sup_stdin_unref(r);
+        return fail_errno(e);
+    }
+    size_t avail = r->len - r->off;
+    size_t take = avail > (size_t)max ? (size_t)max : avail;
+    int32_t rc = tls_set(r->buf + r->off, take);
+    r->off += take;
+    if (r->off >= r->len) {
+        r->off = 0;
+        r->len = 0;
+        r->state = 0;
+        WakeAllConditionVariable(&r->cv);
+    }
+    sup_mtx_unlock(&r->mtx);
+    sup_stdin_unref(r);
+    return rc;
+#else
+    uint8_t *buf = (uint8_t *)malloc((size_t)max);
+    if (!buf) { sup_stdin_unref(r); return fail_errno(ENOMEM); }
+    int32_t ret = -1;
+    for (;;) {
+        sup_mtx_lock(&r->mtx);
+        int woken = r->woken || r->closed;
+        int in_fd = r->in_fd;
+        int wake_r = r->wake_r;
+        sup_mtx_unlock(&r->mtx);
+        if (woken || wake_r < 0) { ret = 2; break; }
+        struct pollfd pfds[2];
+        pfds[0].fd = in_fd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        pfds[1].fd = wake_r;
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+        int pr = poll(pfds, 2, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            ret = fail_errno(errno);
+            break;
+        }
+        if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+            ret = 2;
+            break;
+        }
+        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+            ssize_t n = read(in_fd, buf, (size_t)max);
+            if (n < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                ret = fail_errno(errno);
+                break;
+            }
+            if (n == 0) { ret = 1; break; }
+            ret = tls_set(buf, (size_t)n);
+            break;
+        }
+    }
+    free(buf);
+    sup_stdin_unref(r);
+    return ret;
+#endif
+}
+
+int32_t ba_sos_stdin_wake(int64_t id) {
+    sup_stdin *r = sup_stdin_get(id);
+    if (!r) return 0;
+    sup_mtx_lock(&r->mtx);
+    r->woken = 1;
+#ifdef _WIN32
+    WakeAllConditionVariable(&r->cv);
+#else
+    if (r->wake_w >= 0) {
+        const uint8_t b = 1u;
+        ssize_t ignored = write(r->wake_w, &b, 1);
+        (void)ignored;
+    }
+#endif
+    sup_mtx_unlock(&r->mtx);
+    sup_stdin_unref(r);
+    return 0;
+}
+
+int32_t ba_sos_stdin_close(int64_t id) {
+    if (id <= 0) return 0;
+    sup_stdin *r = NULL;
+    sup_mtx_lock(&g_si_mtx);
+    sup_stdin **pp = &g_si_head;
+    while (*pp) {
+        if ((*pp)->id == id) {
+            r = *pp;
+            *pp = r->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    sup_mtx_unlock(&g_si_mtx);
+    if (!r) return 0;
+    sup_mtx_lock(&r->mtx);
+    r->closed = 1;
+    r->woken = 1;
+#ifdef _WIN32
+    WakeAllConditionVariable(&r->cv);
+#else
+    if (r->wake_w >= 0) {
+        const uint8_t b = 1u;
+        ssize_t ignored = write(r->wake_w, &b, 1);
+        (void)ignored;
+        close(r->wake_w);
+        r->wake_w = -1;
+    }
+#endif
+    sup_mtx_unlock(&r->mtx);
+    sup_stdin_unref(r);
+    return 0;
+}
+
+/* ---- Detachable async stdout writer ---- */
+typedef struct sup_wframe {
+    uint8_t *data;
+    size_t len;
+    uint64_t seq; /* 0 for unordered */
+    struct sup_wframe *next;
+} sup_wframe;
+
+typedef struct sup_writer {
+    int64_t id;
+    int refs;
+    int64_t wake_stdin_id;
+    sup_mutex mtx;
+#ifdef _WIN32
+    CONDITION_VARIABLE cv;
+    HANDLE out_h;
+    int owns_h;
+#else
+    pthread_cond_t cv;
+    int out_fd;
+    int owns_fd;
+#endif
+    sup_wframe *head;
+    sup_wframe *tail;
+    uint64_t next_seq;
+    uint64_t acked_seq;
+    int closed;
+    int done;
+    char err[256];
+    struct sup_writer *next;
+} sup_writer;
+
+static sup_mutex g_sw_mtx = SUP_MUTEX_INIT;
+static sup_writer *g_sw_head = NULL;
+static int64_t g_sw_next = 1;
+
+static void sup_writer_broadcast(sup_writer *w) {
+#ifdef _WIN32
+    WakeAllConditionVariable(&w->cv);
+#else
+    (void)pthread_cond_broadcast(&w->cv);
+#endif
+}
+
+static void sup_writer_wait(sup_writer *w) {
+#ifdef _WIN32
+    SleepConditionVariableSRW(&w->cv, &w->mtx, INFINITE, 0);
+#else
+    (void)pthread_cond_wait(&w->cv, &w->mtx);
+#endif
+}
+
+static void sup_writer_wait_ms(sup_writer *w, uint64_t ms) {
+#ifdef _WIN32
+    DWORD d = (DWORD)(ms > 0x7fffffffULL ? 0x7fffffffULL : ms);
+    (void)SleepConditionVariableSRW(&w->cv, &w->mtx, d, 0);
+#elif defined(__APPLE__)
+    struct timespec rel;
+    rel.tv_sec = (time_t)(ms / 1000u);
+    rel.tv_nsec = (long)((ms % 1000u) * 1000000u);
+    (void)pthread_cond_timedwait_relative_np(&w->cv, &w->mtx, &rel);
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return;
+    uint64_t nsec = (uint64_t)ts.tv_nsec + (ms % 1000u) * 1000000ULL;
+    ts.tv_sec += (time_t)(ms / 1000u) + (time_t)(nsec / 1000000000ULL);
+    ts.tv_nsec = (long)(nsec % 1000000000ULL);
+    (void)pthread_cond_timedwait(&w->cv, &w->mtx, &ts);
+#endif
+}
+
+static void sup_writer_unref(sup_writer *w) {
+    int dead = 0;
+    sup_mtx_lock(&g_sw_mtx);
+    w->refs -= 1;
+    if (w->refs <= 0) dead = 1;
+    sup_mtx_unlock(&g_sw_mtx);
+    if (!dead) return;
+    sup_wframe *f = w->head;
+    while (f) {
+        sup_wframe *nx = f->next;
+        free(f->data);
+        free(f);
+        f = nx;
+    }
+#ifdef _WIN32
+    if (w->owns_h && w->out_h && w->out_h != INVALID_HANDLE_VALUE) CloseHandle(w->out_h);
+#else
+    if (w->owns_fd && w->out_fd >= 0) close(w->out_fd);
+    (void)pthread_cond_destroy(&w->cv);
+    (void)pthread_mutex_destroy(&w->mtx);
+#endif
+    free(w);
+}
+
+static sup_writer *sup_writer_get(int64_t id) {
+    if (id <= 0) return NULL;
+    sup_mtx_lock(&g_sw_mtx);
+    sup_writer *w = g_sw_head;
+    while (w && w->id != id) w = w->next;
+    if (w) w->refs += 1;
+    sup_mtx_unlock(&g_sw_mtx);
+    return w;
+}
+
+static int sup_writer_emit(sup_writer *w, const uint8_t *data, size_t len, char *ebuf, size_t ecap) {
+    size_t off = 0;
+    while (off < len) {
+#ifdef _WIN32
+        DWORD chunk = (DWORD)((len - off) > 0x7fffffffULL ? 0x7fffffffULL : (len - off));
+        DWORD written = 0;
+        if (!WriteFile(w->out_h, data + off, chunk, &written, NULL)) {
+            DWORD e = GetLastError();
+            snprintf(ebuf, ecap, "stdout write failed (win32 error %lu)", (unsigned long)e);
+            return -1;
+        }
+        if (written == 0) {
+            snprintf(ebuf, ecap, "stdout write failed (broken pipe)");
+            return -1;
+        }
+        off += (size_t)written;
+#else
+        ssize_t n = write(w->out_fd, data + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            snprintf(ebuf, ecap, "stdout write failed: %s", strerror(errno));
+            return -1;
+        }
+        if (n == 0) {
+            snprintf(ebuf, ecap, "stdout write failed: broken pipe");
+            return -1;
+        }
+        off += (size_t)n;
+#endif
+    }
+    return 0;
+}
+
+static void sup_writer_run(sup_writer *w) {
+#ifndef _WIN32
+    sigset_t ss;
+    sigemptyset(&ss);
+    sigaddset(&ss, SIGPIPE);
+    (void)pthread_sigmask(SIG_BLOCK, &ss, NULL);
+#endif
+    int64_t wake_id = 0;
+    int failed = 0;
+    for (;;) {
+        sup_mtx_lock(&w->mtx);
+        while (!w->head && !w->closed) {
+            sup_writer_wait(w);
+        }
+        sup_wframe *f = w->head;
+        if (!f) {
+            w->done = 1;
+            sup_writer_broadcast(w);
+            sup_mtx_unlock(&w->mtx);
+            break;
+        }
+        w->head = f->next;
+        if (!w->head) w->tail = NULL;
+        sup_mtx_unlock(&w->mtx);
+
+        char ebuf[256];
+        ebuf[0] = '\0';
+        int rc = sup_writer_emit(w, f->data, f->len, ebuf, sizeof(ebuf));
+        uint64_t seq = f->seq;
+        free(f->data);
+        free(f);
+
+        sup_mtx_lock(&w->mtx);
+        if (rc != 0) {
+            if (w->err[0] == '\0') {
+                snprintf(w->err, sizeof(w->err), "%s", ebuf[0] ? ebuf : "stdout write failed");
+            }
+            w->done = 1;
+            wake_id = w->wake_stdin_id;
+            failed = 1;
+            sup_writer_broadcast(w);
+            sup_mtx_unlock(&w->mtx);
+            break;
+        }
+        if (seq > w->acked_seq) {
+            w->acked_seq = seq;
+            sup_writer_broadcast(w);
+        }
+        sup_mtx_unlock(&w->mtx);
+    }
+    if (failed && wake_id > 0) {
+        (void)ba_sos_stdin_wake(wake_id);
+    }
+    sup_writer_unref(w);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI sup_writer_thread(LPVOID raw) {
+    sup_writer_run((sup_writer *)raw);
+    return 0;
+}
+#else
+static void *sup_writer_thread(void *raw) {
+    sup_writer_run((sup_writer *)raw);
+    return NULL;
+}
+#endif
+
+int64_t ba_sos_writer_open(int64_t fd_or_neg1, int64_t wake_stdin_id) {
+    sup_writer *w = (sup_writer *)calloc(1, sizeof(*w));
+    if (!w) return fail64(ENOMEM);
+    w->wake_stdin_id = wake_stdin_id;
+#ifdef _WIN32
+    InitializeSRWLock(&w->mtx);
+    InitializeConditionVariable(&w->cv);
+    if (fd_or_neg1 < 0) {
+        w->out_h = GetStdHandle(STD_OUTPUT_HANDLE);
+        w->owns_h = 0;
+        if (!w->out_h || w->out_h == INVALID_HANDLE_VALUE) {
+            free(w);
+            return fail64(EBADF);
+        }
+    } else {
+        HANDLE h = NULL; SOCKET s = 0; int is_sock = 0;
+        if (!win_handle_lookup(fd_or_neg1, &h, &s, &is_sock) || is_sock || !h) {
+            free(w);
+            return fail64(EBADF);
+        }
+        HANDLE dup_h = NULL;
+        if (!DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &dup_h,
+                             0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            int e = (int)GetLastError();
+            free(w);
+            return fail64(e);
+        }
+        w->out_h = dup_h;
+        w->owns_h = 1;
+    }
+#else
+    if (pthread_mutex_init(&w->mtx, NULL) != 0) { free(w); return fail64(ENOMEM); }
+#if defined(__APPLE__)
+    if (pthread_cond_init(&w->cv, NULL) != 0) {
+        (void)pthread_mutex_destroy(&w->mtx);
+        free(w);
+        return fail64(ENOMEM);
+    }
+#else
+    pthread_condattr_t cattr;
+    if (pthread_condattr_init(&cattr) != 0) {
+        (void)pthread_mutex_destroy(&w->mtx);
+        free(w);
+        return fail64(ENOMEM);
+    }
+    (void)pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    int crc = pthread_cond_init(&w->cv, &cattr);
+    (void)pthread_condattr_destroy(&cattr);
+    if (crc != 0) {
+        (void)pthread_mutex_destroy(&w->mtx);
+        free(w);
+        return fail64(crc);
+    }
+#endif
+    if (fd_or_neg1 < 0) {
+        w->out_fd = STDOUT_FILENO;
+        w->owns_fd = 0;
+    } else {
+        int dfd = dup((int)fd_or_neg1);
+        if (dfd < 0) {
+            int e = errno;
+            (void)pthread_cond_destroy(&w->cv);
+            (void)pthread_mutex_destroy(&w->mtx);
+            free(w);
+            return fail64(e);
+        }
+        (void)fcntl(dfd, F_SETFD, FD_CLOEXEC);
+        w->out_fd = dfd;
+        w->owns_fd = 1;
+    }
+#if defined(__APPLE__) && defined(F_SETNOSIGPIPE)
+    /* On macOS, SIGPIPE on a pipe is delivered process-wide rather than only to
+       the calling thread, so per-thread pthread_sigmask alone cannot suppress it. */
+    (void)fcntl(w->out_fd, F_SETNOSIGPIPE, 1);
+#endif
+#endif
+    w->refs = 2;
+    sup_mtx_lock(&g_sw_mtx);
+    w->id = g_sw_next++;
+    if (w->id <= 0) w->id = g_sw_next++;
+    w->next = g_sw_head;
+    g_sw_head = w;
+    int64_t id = w->id;
+    sup_mtx_unlock(&g_sw_mtx);
+#ifdef _WIN32
+    HANDLE th = CreateThread(NULL, 0, sup_writer_thread, w, 0, NULL);
+    if (!th) {
+        int e = (int)GetLastError();
+        sup_mtx_lock(&g_sw_mtx);
+        sup_writer **pp = &g_sw_head;
+        while (*pp && *pp != w) pp = &(*pp)->next;
+        if (*pp) *pp = w->next;
+        sup_mtx_unlock(&g_sw_mtx);
+        sup_writer_unref(w);
+        sup_writer_unref(w);
+        return fail64(e);
+    }
+    CloseHandle(th);
+#else
+    pthread_attr_t attr;
+    int rc = pthread_attr_init(&attr);
+    if (rc == 0) {
+        (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_t th;
+        rc = pthread_create(&th, &attr, sup_writer_thread, w);
+        (void)pthread_attr_destroy(&attr);
+    }
+    if (rc != 0) {
+        sup_mtx_lock(&g_sw_mtx);
+        sup_writer **pp = &g_sw_head;
+        while (*pp && *pp != w) pp = &(*pp)->next;
+        if (*pp) *pp = w->next;
+        sup_mtx_unlock(&g_sw_mtx);
+        sup_writer_unref(w);
+        sup_writer_unref(w);
+        return fail64(rc);
+    }
+#endif
+    return id;
+}
+
+int32_t ba_sos_writer_push(int64_t id, const uint8_t *data, size_t len, int32_t ordered, uint64_t *out_seq) {
+    if (len > 0 && !data) return fail_errno(EINVAL);
+    sup_writer *w = sup_writer_get(id);
+    if (!w) { tls_set_str("stdout writer closed"); return fail_errno(EBADF); }
+    sup_wframe *f = (sup_wframe *)calloc(1, sizeof(*f));
+    if (!f) { sup_writer_unref(w); tls_set_str("out of memory"); return fail_errno(ENOMEM); }
+    if (len > 0) {
+        f->data = (uint8_t *)malloc(len);
+        if (!f->data) { free(f); sup_writer_unref(w); tls_set_str("out of memory"); return fail_errno(ENOMEM); }
+        memcpy(f->data, data, len);
+    }
+    f->len = len;
+    sup_mtx_lock(&w->mtx);
+    if (w->closed || w->done) {
+        tls_set_str(w->err[0] ? w->err : "stdout writer closed");
+        sup_mtx_unlock(&w->mtx);
+        free(f->data);
+        free(f);
+        sup_writer_unref(w);
+        return fail_errno(EPIPE);
+    }
+    uint64_t seq = 0;
+    if (ordered) {
+        w->next_seq += 1u;
+        seq = w->next_seq;
+    }
+    f->seq = seq;
+    if (w->tail) w->tail->next = f;
+    else w->head = f;
+    w->tail = f;
+    sup_writer_broadcast(w);
+    sup_mtx_unlock(&w->mtx);
+    if (out_seq) *out_seq = seq;
+    sup_writer_unref(w);
+    return 0;
+}
+
+int32_t ba_sos_writer_wait_seq(int64_t id, uint64_t seq) {
+    sup_writer *w = sup_writer_get(id);
+    if (!w) { tls_set_str("stdout writer closed"); return fail_errno(EBADF); }
+    sup_mtx_lock(&w->mtx);
+    while (w->acked_seq < seq && !w->done) {
+        sup_writer_wait(w);
+    }
+    int32_t rc = 0;
+    if (w->acked_seq < seq) {
+        tls_set_str(w->err[0] ? w->err : "stdout writer closed");
+        w->err[0] = '\0';
+        rc = fail_errno(EPIPE);
+    }
+    sup_mtx_unlock(&w->mtx);
+    sup_writer_unref(w);
+    return rc;
+}
+
+/* Returns: 0 = ok, 1 = error (message in TLS, consumed). */
+int32_t ba_sos_writer_check(int64_t id) {
+    sup_writer *w = sup_writer_get(id);
+    if (!w) return 0;
+    int32_t rc = 0;
+    sup_mtx_lock(&w->mtx);
+    if (w->err[0] != '\0') {
+        tls_set_str(w->err);
+        w->err[0] = '\0';
+        rc = 1;
+    }
+    sup_mtx_unlock(&w->mtx);
+    sup_writer_unref(w);
+    return rc;
+}
+
+/* Closes the queue and waits up to grace_ms for the detached writer thread to
+   finish. Never joins a writer blocked past grace_ms.
+   Returns: 0 = flushed cleanly, 1 = grace expired (detached), 2 = error in TLS. */
+int32_t ba_sos_writer_close(int64_t id, uint64_t grace_ms) {
+    if (id <= 0) return 0;
+    sup_writer *w = NULL;
+    sup_mtx_lock(&g_sw_mtx);
+    sup_writer **pp = &g_sw_head;
+    while (*pp) {
+        if ((*pp)->id == id) {
+            w = *pp;
+            *pp = w->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    sup_mtx_unlock(&g_sw_mtx);
+    if (!w) return 0;
+    uint64_t deadline = 0;
+    int bounded = sup_deadline_init(grace_ms, &deadline);
+    sup_mtx_lock(&w->mtx);
+    w->closed = 1;
+    sup_writer_broadcast(w);
+    while (!w->done) {
+        uint64_t rem = sup_deadline_rem(bounded, deadline);
+        if (bounded && rem == 0u) break;
+        sup_writer_wait_ms(w, bounded ? rem : 60000u);
+    }
+    int32_t rc = w->done ? 0 : 1;
+    if (w->err[0] != '\0') {
+        tls_set_str(w->err);
+        w->err[0] = '\0';
+        rc = 2;
+    }
+    sup_mtx_unlock(&w->mtx);
+    sup_writer_unref(w);
+    return rc;
+}

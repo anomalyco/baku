@@ -225,7 +225,7 @@ priv fn tskh_stage(store_dir: str, path: str) -> (str, str) needs { std.sys.Fs, 
 }
 
 priv fn tskh_abs(raw: str) -> str needs { std.sys.Fs } fails { ba_protocol.CommandError } {
-    if std.path.is_abs(raw) {
+    if std.path.is_abs_in(std.path.host_flavor(), raw) {
         return tsk_norm_abs(raw)
     }
     let cwd = try { std.path.resolve(".")? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("resolve", raw.clone(), kind) }
@@ -276,8 +276,8 @@ priv fn tskh_transition_locked(store_dir: str, args: std.json.Value, by: str, op
             match (source, staged_path, staged_digest) {
                 (.Some(path), .Some(temp), .Some(digest)) => {
                     let dig = digest.clone()
-                    let se = std.path.extension_view(path.clone())
-                    let de = std.path.extension_view(h.deliver.clone())
+                    let se = std.path.extension_view_in(std.path.host_flavor(), path.clone())
+                    let de = std.path.extension_view_in(std.path.host_flavor(), h.deliver.clone())
                     let same = match (se, de) {
                         (.Some(a), .Some(b)) => a == b,
                         (.None, .None) => true,

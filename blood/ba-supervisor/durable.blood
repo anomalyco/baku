@@ -28,7 +28,7 @@ pub fn sync_dir(path: str) -> Result<(), str> needs { SupOs } {
 }
 
 priv fn durable_parent(path: str) -> str {
-    match std.path.parent_view(path.clone()) {
+    match std.path.parent_view_in(std.path.host_flavor(), path.clone()) {
         .Some(p) => {
             let s = p.to_owned()
             if s.len() == 0u64 { "." } else { s }

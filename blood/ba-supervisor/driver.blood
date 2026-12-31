@@ -60,7 +60,7 @@ priv fn driver_kernel_module() -> Result<str, str> needs { SupOs, std.sys.Env, s
 }
 
 priv fn driver_runtime_match(path: str) -> bool {
-    let name = match std.path.file_name_view(path) {
+    let name = match std.path.file_name_view_in(std.path.host_flavor(), path) {
         .Some(v) => v.to_owned()
         .None => { return false }
     }

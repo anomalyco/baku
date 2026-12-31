@@ -75,6 +75,8 @@ impl Drop for ForegroundGuard {
 
 /// Take the shared local-foreground demand lock through the supervisor hook.
 pub(super) fn foreground() -> std::io::Result<ForegroundGuard> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::test_cp_hook::ensure();
     if !cp_hook::is_installed() {
         return Ok(ForegroundGuard { handle: 0 });
     }
@@ -109,6 +111,8 @@ pub(super) fn publish_with_retirement(
     if cancelled() {
         return Err(std::io::ErrorKind::Interrupted.into());
     }
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::test_cp_hook::ensure();
     if !cp_hook::is_installed() {
         return Ok(());
     }

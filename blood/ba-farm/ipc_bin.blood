@@ -1490,7 +1490,7 @@ pub fn ipcb_client_pull_scene(root: str, session: str, permit: Option<str>,
     let scope = opened.1
     let generation = opened.2
     defer ipc_close(st)
-    let pv = std.path.parent_view(dest_path)
+    let pv = std.path.parent_view_in(std.path.host_flavor(), dest_path)
     let parent = match pv {
         .Some(p) => p.to_owned(),
         .None => ".",

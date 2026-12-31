@@ -168,8 +168,9 @@ priv fn fp_scope_for(root: str) -> Result<Vec<u8>, str> needs { SupOs, std.sys.E
     paths.push(config)
     paths.push(config_file)
     for p in paths {
+        let np = if std.os.windows() { std.path.normalize_in(std.path.host_flavor(), p) } else { p.clone() }
         domain.push(0u8)
-        domain.push_bytes(std.bytes.of_str(p))
+        domain.push_bytes(std.bytes.of_str(np))
     }
     let digest = std.crypto.sha256(domain.view_of())
     .Ok(digest.to_vec())

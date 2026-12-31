@@ -181,7 +181,7 @@ pub fn write_mesh_shm_to(path: str, mesh: MeshBuffers) -> Result<(), ShmError> n
         .Err(e) => { return .Err(e) }
     }
     let _ = expected
-    let parent: str = try { std.path.parent(path)? } catch { std.NotFound { .. } => "" }
+    let parent: str = try { std.path.parent_in(std.path.host_flavor(), path)? } catch { std.NotFound { .. } => "" }
     let dir: str = if parent.len() == 0 { "." } else { parent }
     if parent.len() != 0 {
         match shm_ensure_private_dir(dir) {
@@ -216,7 +216,7 @@ pub fn write_mesh_shm_to(path: str, mesh: MeshBuffers) -> Result<(), ShmError> n
     let checksum = shm_checksum(header[0..36], payload.view_of())
     shm_put_u64_le(mut header, 36u64, checksum)
 
-    let name: str = try { std.path.file_name(path)? } catch { std.NotFound { .. } => "mesh.bin" }
+    let name: str = try { std.path.file_name_in(std.path.host_flavor(), path)? } catch { std.NotFound { .. } => "mesh.bin" }
     let pid: u32 = std.os.current_pid()
     let last_err: str = "temporary file collision"
     let attempt: u64 = 0u64

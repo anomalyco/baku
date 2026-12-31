@@ -317,6 +317,7 @@ priv fn parse_frames_spec(raw: str, mut opts: RunOpts) fails { ArgParseError } {
     match as_count {
         .Ok(n) => {
             opts.frames = Option.Some(n)
+            opts.frame_list.clear()
             return
         }
         .Err(_) => {}
@@ -350,8 +351,11 @@ priv fn parse_frames_spec(raw: str, mut opts: RunOpts) fails { ArgParseError } {
                     fail ArgParseError { message: "--frames runs from ${start} back to ${end} | fix: write the first frame first, such as ${end}..${start}" }
                 }
                 let cur = start
-                while cur <= end {
+                loop {
                     mut_list.push(cur)
+                    if cur == end {
+                        break
+                    }
                     cur = cur + 1i32
                 }
             }
@@ -368,6 +372,7 @@ priv fn parse_frames_spec(raw: str, mut opts: RunOpts) fails { ArgParseError } {
     if mut_list.is_empty() {
         fail ArgParseError { message: "--frames is empty | fix: pass a count such as 24 or a range such as 1..48" }
     }
+    opts.frames = Option.None
     opts.frame_list = mut_list
 }
 
@@ -1440,86 +1445,9 @@ priv fn rc_run_compiled_body(
         .Some(p) => .Some(abs_path(cwd.clone(), p))
         .None => .None
     }
-    let post_render = std.json.object()
-    let has_post = opts.views is .Some(_) || abs_render is .Some(_) || opts.frames is .Some(_)
-    if has_post {
-        post_render.push("device", .Str { value: rc_effective_device(opts.clone()) })
-        match opts.preset.clone() {
-            .Some(p) => post_render.push("preset", .Str { value: p })
-            .None => {}
-        }
-        match opts.views.clone() {
-            .Some(preset) => {
-                let tile_wh: (u32, u32) = match opts.size {
-                    .Some(wh) => wh
-                    .None => if opts.preview { (320u32, 320u32) } else { (480u32, 480u32) }
-                }
-                let out_sheet = match abs_render.clone() {
-                    .Some(p) => p
-                    .None => std.path.join(cwd.clone(), "contact_sheet.png")
-                }
-                let vmap = std.json.object()
-                vmap.push("preset", .Str { value: preset })
-                vmap.push("path", .Str { value: out_sheet })
-                vmap.push("width", .from_u64(tile_wh.0.to_u64()))
-                vmap.push("height", .from_u64(tile_wh.1.to_u64()))
-                vmap.push("samples", .from_u64(spp.to_u64()))
-                vmap.push("columns", .from_u64(opts.columns.to_u64()))
-                vmap.push("rulers", .Bool { value: opts.rulers })
-                vmap.push("steps", .from_u64(opts.steps.to_u64()))
-                let targets = std.buf.new<std.json.Value>()
-                for t in opts.targets.clone() {
-                    std.buf.push(mut targets, .Str { value: t.clone() })
-                }
-                vmap.push("targets", .List { items: targets })
-                match opts.at_frame {
-                    .Some(f) => vmap.push("frame", .from_u64(f.to_u64()))
-                    .None => {}
-                }
-                post_render.push("views", vmap.finish())
-            }
-            .None => {
-                match abs_render.clone() {
-                    .Some(still_p) => {
-                        let smap = std.json.object()
-                        smap.push("path", .Str { value: still_p })
-                        smap.push("width", .from_u64(base_wh.0.to_u64()))
-                        smap.push("height", .from_u64(base_wh.1.to_u64()))
-                        smap.push("samples", .from_u64(spp.to_u64()))
-                        match opts.at_frame {
-                            .Some(f) => smap.push("frame", .from_u64(f.to_u64()))
-                            .None => {}
-                        }
-                        post_render.push("still", smap.finish())
-                    }
-                    .None => {}
-                }
-            }
-        }
-        match opts.frames {
-            .Some(frames) => {
-                let fwh: (u32, u32) = match opts.frame_size {
-                    .Some(wh) => wh
-                    .None => base_wh
-                }
-                let fspp: u32 = match opts.frame_spp {
-                    .Some(v) => v
-                    .None => spp
-                }
-                let out_dir = match abs_out_dir.clone() {
-                    .Some(d) => d
-                    .None => std.path.join(cwd.clone(), "frames")
-                }
-                let seq = std.json.object()
-                seq.push("out_dir", .Str { value: out_dir })
-                seq.push("frames", .from_u64(frames.to_u64()))
-                seq.push("width", .from_u64(fwh.0.to_u64()))
-                seq.push("height", .from_u64(fwh.1.to_u64()))
-                seq.push("samples", .from_u64(fspp.to_u64()))
-                post_render.push("sequence", seq.finish())
-            }
-            .None => {}
-        }
+    let post_render_opt = match rc_build_post_render(opts.clone(), cwd.clone(), abs_render.clone(), abs_out_dir.clone(), base_wh, spp) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
     }
     let req_params = std.json.object()
     req_params.push("plugin", .Str { value: compiled.plugin_path.clone() })
@@ -1540,8 +1468,8 @@ priv fn rc_run_compiled_body(
         }
         req_params.push("args", .List { items: arr })
     }
-    if has_post {
-        req_params.push("post_render", post_render.finish())
+    if post_render_opt is .Some(pr_val) {
+        req_params.push("post_render", pr_val)
     }
     if opts.reset && use_existing {
         let empty = std.json.object().finish()
@@ -1650,8 +1578,123 @@ priv fn rc_run_compiled_with_cleanup(
     res
 }
 
+pub fn rc_validate_local_frame_list(frame_list: Vec<i32>) -> Result<(), CliError> {
+    for f in frame_list {
+        if f < 0i32 {
+            return .Err(cli_err_validation("--frames has negative frame ${f} | fix: pass frame numbers of 0 or more for local rendering"))
+        }
+    }
+    .Ok(())
+}
+
+pub fn rc_build_post_render(
+    opts: RunOpts,
+    cwd: str,
+    abs_render: Option<str>,
+    abs_out_dir: Option<str>,
+    base_wh: (u32, u32),
+    spp: u32,
+) -> Result<Option<std.json.Value>, CliError> {
+    let has_frame_list = !opts.frame_list.is_empty()
+    if has_frame_list {
+        rc_validate_local_frame_list(opts.frame_list.clone())?
+    }
+    let has_post = opts.views is .Some(_) || abs_render is .Some(_) || opts.frames is .Some(_) || has_frame_list
+    if !has_post {
+        return .Ok(.None)
+    }
+    let post_render = std.json.object()
+    post_render.push("device", .Str { value: rc_effective_device(opts.clone()) })
+    match opts.preset.clone() {
+        .Some(p) => post_render.push("preset", .Str { value: p })
+        .None => {}
+    }
+    match opts.views.clone() {
+        .Some(preset) => {
+            let tile_wh: (u32, u32) = match opts.size {
+                .Some(wh) => wh
+                .None => if opts.preview { (320u32, 320u32) } else { (480u32, 480u32) }
+            }
+            let out_sheet = match abs_render.clone() {
+                .Some(p) => p
+                .None => std.path.join(cwd.clone(), "contact_sheet.png")
+            }
+            let vmap = std.json.object()
+            vmap.push("preset", .Str { value: preset })
+            vmap.push("path", .Str { value: out_sheet })
+            vmap.push("width", .from_u64(tile_wh.0.to_u64()))
+            vmap.push("height", .from_u64(tile_wh.1.to_u64()))
+            vmap.push("samples", .from_u64(spp.to_u64()))
+            vmap.push("columns", .from_u64(opts.columns.to_u64()))
+            vmap.push("rulers", .Bool { value: opts.rulers })
+            vmap.push("steps", .from_u64(opts.steps.to_u64()))
+            let targets = std.buf.new<std.json.Value>()
+            for t in opts.targets.clone() {
+                std.buf.push(mut targets, .Str { value: t.clone() })
+            }
+            vmap.push("targets", .List { items: targets })
+            match opts.at_frame {
+                .Some(f) => vmap.push("frame", .from_u64(f.to_u64()))
+                .None => {}
+            }
+            post_render.push("views", vmap.finish())
+        }
+        .None => {
+            match abs_render.clone() {
+                .Some(still_p) => {
+                    let smap = std.json.object()
+                    smap.push("path", .Str { value: still_p })
+                    smap.push("width", .from_u64(base_wh.0.to_u64()))
+                    smap.push("height", .from_u64(base_wh.1.to_u64()))
+                    smap.push("samples", .from_u64(spp.to_u64()))
+                    match opts.at_frame {
+                        .Some(f) => smap.push("frame", .from_u64(f.to_u64()))
+                        .None => {}
+                    }
+                    post_render.push("still", smap.finish())
+                }
+                .None => {}
+            }
+        }
+    }
+    if has_frame_list || opts.frames is .Some(_) {
+        let fwh: (u32, u32) = match opts.frame_size {
+            .Some(wh) => wh
+            .None => base_wh
+        }
+        let fspp: u32 = match opts.frame_spp {
+            .Some(v) => v
+            .None => spp
+        }
+        let out_dir = match abs_out_dir.clone() {
+            .Some(d) => d
+            .None => std.path.join(cwd.clone(), "frames")
+        }
+        let seq = std.json.object()
+        seq.push("out_dir", .Str { value: out_dir })
+        if has_frame_list {
+            let fl = std.buf.new<std.json.Value>()
+            for f in opts.frame_list.clone() {
+                std.buf.push(mut fl, .from_u64(f.to_i64().to_u64()))
+            }
+            seq.push("frames", .from_u64(opts.frame_list.len()))
+            seq.push("frame_list", .List { items: fl })
+        } else if opts.frames is .Some(frames) {
+            seq.push("frames", .from_u64(frames.to_u64()))
+        }
+        seq.push("width", .from_u64(fwh.0.to_u64()))
+        seq.push("height", .from_u64(fwh.1.to_u64()))
+        seq.push("samples", .from_u64(fspp.to_u64()))
+        post_render.push("sequence", seq.finish())
+    }
+    .Ok(.Some(post_render.finish()))
+}
+
 priv fn rc_exec_run_local(g: Globals, opts: RunOpts, t_all_ns: u64) -> Result<std.json.Value, CliError>
     needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    if !opts.frame_list.is_empty() {
+        rc_validate_local_frame_list(opts.frame_list.clone())?
+    }
     let cwd_res = rc_current_dir()
     let cwd = match cwd_res {
         .Ok(d) => d

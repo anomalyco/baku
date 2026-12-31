@@ -209,7 +209,7 @@ priv fn fsvc_user_home() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, Su
     if !ba_protocol.is_absolute_path(home.clone()) {
         return .Err("the current account's home folder ${home} is not absolute; a per-user service needs an absolute home folder")
     }
-    let has_parent = std.path.parent_view(home.clone()) is .Some(_)
+    let has_parent = std.path.parent_view_in(std.path.host_flavor(), home.clone()) is .Some(_)
     if !has_parent {
         return .Err("the current account's home folder ${home} is the filesystem root; a per-user farm service needs a real home folder")
     }
@@ -322,7 +322,7 @@ priv fn fsvc_check_unix_binary(path: str, canonical: str) -> Result<(), str> nee
     if (mode & 0o6000u32) != 0u32 {
         return .Err("the daemon executable ${canonical} is set-user-ID or set-group-ID; a farm service must not elevate privileges")
     }
-    let parent = match std.path.parent_view(canonical.clone()) {
+    let parent = match std.path.parent_view_in(std.path.host_flavor(), canonical.clone()) {
         .Some(v) => v.to_owned(),
         .None => { return .Err("the daemon executable ${canonical} has no parent folder") }
     }
@@ -405,7 +405,7 @@ priv fn fsvc_trusted_exe(raw: str) -> Result<str, str> needs { SupOs, std.sys.Fs
     if !same {
         return .Err("the daemon executable ${canonical} is not named ba-daemon; install the ba-daemon binary and pass that path")
     }
-    let parent = match std.path.parent_view(canonical.clone()) {
+    let parent = match std.path.parent_view_in(std.path.host_flavor(), canonical.clone()) {
         .Some(v) => v.to_owned(),
         .None => { return .Err("the daemon executable ${canonical} has no parent folder") }
     }
@@ -620,7 +620,7 @@ priv fn fsvc_render_service(kind: FsvcKind, exe: str, role: FsvcRole, windows_us
 }
 
 priv fn fsvc_ensure_parent(path: str, home: str) -> Result<(), str> needs { SupOs, std.sys.Fs } {
-    let parent = match std.path.parent_view(path.clone()) {
+    let parent = match std.path.parent_view_in(std.path.host_flavor(), path.clone()) {
         .Some(v) => {
             if v.len() == 0u64 {
                 return .Err("the service definition path ${path} has no parent folder")
@@ -680,7 +680,7 @@ priv fn fsvc_ensure_parent(path: str, home: str) -> Result<(), str> needs { SupO
                 done = true
                 continue
             }
-            match std.path.parent_view(dir.clone()) {
+            match std.path.parent_view_in(std.path.host_flavor(), dir.clone()) {
                 .Some(v) => {
                     let up = v.to_owned()
                     if up == dir {

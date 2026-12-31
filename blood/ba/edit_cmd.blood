@@ -900,9 +900,9 @@ priv fn ed_cwd() -> Result<str, CliError> needs { std.sys.Fs } {
 
 priv fn ed_project_path(raw: str) -> str needs { std.sys.Env } {
     let p = ba_protocol.expand_home(raw)
-    if std.path.file_name_view(p) is .Some(name) {
+    if std.path.file_name_view_in(std.path.host_flavor(), p) is .Some(name) {
         if name == "project.json" {
-            if std.path.parent_view(p) is .Some(parent) {
+            if std.path.parent_view_in(std.path.host_flavor(), p) is .Some(parent) {
                 if parent.len() == 0 {
                     return "."
                 }
@@ -1349,7 +1349,7 @@ priv fn ed_copy_output(value: std.json.Value, dst: str) -> Result<std.json.Value
     if !has_src {
         return .Err(ed_failure("edit failed: no output movie or contact sheet produced to copy to --out"))
     }
-    if std.path.parent_view(dst) is .Some(parent) {
+    if std.path.parent_view_in(std.path.host_flavor(), dst) is .Some(parent) {
         if parent.len() > 0 {
             let made = try { std.sys.Fs.make_dir_all(parent.to_owned())? } catch { std.sys.IoError { kind, .. } => {
                 return .Err(ed_failure("edit failed: ${ed_io_text(kind)}"))

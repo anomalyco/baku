@@ -1277,7 +1277,7 @@ pub fn extb_host_abi() -> str needs {} {
 }
 
 priv fn extb_parent_dir(path: str) -> str {
-    let p = std.path.parent_view(path)
+    let p = std.path.parent_view_in(std.path.host_flavor(), path)
     if p is .Some(v) {
         return v.to_owned()
     }
@@ -1285,7 +1285,7 @@ priv fn extb_parent_dir(path: str) -> str {
 }
 
 priv fn extb_basename(path: str) -> str {
-    let b = std.path.file_name_view(path)
+    let b = std.path.file_name_view_in(std.path.host_flavor(), path)
     if b is .Some(v) {
         return v.to_owned()
     }

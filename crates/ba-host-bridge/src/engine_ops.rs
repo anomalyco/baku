@@ -3438,7 +3438,7 @@ pub unsafe fn eng_checkpoint(handle: u64, op: u32, args_bin: &[u8]) -> Result<Ve
                     .as_array_mut()
                     .ok_or_else(|| retained("missing job records".into()))?;
                 for row in jobs {
-                    *row = parking_previews(2, &scratch_dir, &dir, row).map_err(&retained)?;
+                    *row = parking_previews(2, &scratch_dir, &dir, row).map_err(retained)?;
                 }
                 ba_commands::checkpoint::restore(&dir, &meta, &mut eng.engine, &mut eng.state)
                     .and_then(|()| {
@@ -3447,9 +3447,9 @@ pub unsafe fn eng_checkpoint(handle: u64, op: u32, args_bin: &[u8]) -> Result<Ve
                             .imported(&eng.engine)
                             .map_err(|e| e.message)
                     })
-                    .map_err(&retained)?;
+                    .map_err(retained)?;
                 eng.cached_entities = None;
-                let bjhb = encode_bjhb(&meta["job_history"]).map_err(&retained)?;
+                let bjhb = encode_bjhb(&meta["job_history"]).map_err(retained)?;
                 let status = eng.capture_status_blob()?;
                 let mut out = Vec::new();
                 push_lp(&mut out, &bjhb);
@@ -3482,7 +3482,9 @@ pub unsafe fn eng_checkpoint(handle: u64, op: u32, args_bin: &[u8]) -> Result<Ve
                         if entry.path().is_file()
                             && !entry.file_name().to_string_lossy().starts_with('.')
                             && !parking_preview_cache(&entry.file_name())?
-                            && !eng.state.snapshots.values().any(|s| s.path == entry.path())
+                            && !eng.state.snapshots.values().any(|s| {
+                                s.path == entry.path() || s.path.with_extension("blrc") == entry.path()
+                            })
                         {
                             return Err("live session scratch output cannot be relocated".into());
                         }

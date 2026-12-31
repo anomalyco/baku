@@ -598,18 +598,23 @@ priv fn cworker_locate(g: CworkerGlobals, env: CworkerEnv) -> CworkerAdmin
     needs { ba_bridge.Bridge, FarmOs } fails { FarmError } {
     let raw_exe = env.exe
     let rc_can = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CANONICALIZE, std.bytes.of_str(raw_exe))
-    let exe = if rc_can == 0 {
+    let exe_raw = if rc_can == 0 {
         ba_bridge.take_out_str()
     } else {
         raw_exe.clone()
     }
+    let exe = if std.os.windows() && exe_raw.len() >= 7u64 && exe_raw.starts_with("\\\\?\\") && exe_raw.byte(5u64) == 58u8 {
+        exe_raw[4u64..exe_raw.len()].clone()
+    } else {
+        exe_raw
+    }
     let dir = try {
-        std.path.parent(exe)?
+        std.path.parent_in(std.path.host_flavor(), exe)?
     } catch {
         std.NotFound { .. } => fail cworker_internal_err("this ba binary ${exe} has no folder")
     }
-    let daemon_name = if exe.ends_with(".exe") { "ba-daemon.exe" } else { "ba-daemon" }
-    let program = std.path.join(dir, daemon_name)
+    let daemon_name = if exe.ends_with(".exe") || std.os.windows() { "ba-daemon.exe" } else { "ba-daemon" }
+    let program = std.path.join_in(std.path.host_flavor(), dir, daemon_name)
     let exists = try {
         let st = fos_lstat(program)?
         st.is_reg()

@@ -503,7 +503,7 @@ priv fn cas_atomic_replace_in_bucket(bucket_fd: i32, file_name: str, data: [u8])
     let fb = std.bytes.of_str(file_name)
     let rrc = FarmOs.renameat(bucket_fd, tb2, fb)
     if rrc != 0i32 { fail cas_os_fail("rename temporary chunk into place", rrc) }
-    let drc = FarmOs.fsync(bucket_fd, 0i32)
+    let drc = FarmOs.fsync(bucket_fd, 1i32)
     if drc != 0i32 { fail cas_os_fail("sync chunk bucket directory", drc) }
 }
 
@@ -1098,7 +1098,8 @@ pub fn cas_open(root: str, cfg: CasConfig) -> std.sync.Shared<std.sync.Mutex<Cas
     let idx_name = std.bytes.of_str("chunks.idx")
     let idx_fd = FarmOs.openat_nofollow(root_fd, idx_name, cas_OPEN_RDWR_CREATE, cas_MODE_FILE)
     if idx_fd < 0i32 { fail cas_os_fail("open chunks.idx journal", idx_fd) }
-    errdefer { let _ = FarmOs.fd_close(idx_fd) }
+    let idx_open = true
+    errdefer { if idx_open { let _ = FarmOs.fd_close(idx_fd) } }
     let idx_stat = cas_fstat_rc(idx_fd)
     if idx_stat.0 != 0i32 { fail cas_os_fail("stat chunks.idx journal", idx_stat.0) }
     if !idx_stat.1.is_reg() || idx_stat.1.nlink != 1u32 {
@@ -1112,6 +1113,10 @@ pub fn cas_open(root: str, cfg: CasConfig) -> std.sync.Shared<std.sync.Mutex<Cas
         let frc = FarmOs.fsync(idx_fd, 0i32)
         if frc != 0i32 { fail cas_os_fail("flush repaired chunk index", frc) }
     }
+    // Close chunks.idx before cas_compact replaces it (Windows MoveFileExW
+    // rejects replacing a file that still has an open handle).
+    let _ = FarmOs.fd_close(idx_fd)
+    idx_open = false
     let budget = cas_disk_budget(root, cfg, replay.used)?
     cas_trim_open(mut replay, budget, blobs_fd)
     let index = Vec.with_capacity<(Hash32, u32)>(replay.entries.len())
@@ -1157,7 +1162,6 @@ pub fn cas_open(root: str, cfg: CasConfig) -> std.sync.Shared<std.sync.Mutex<Cas
         std.sync.Shared.release_mutex(move h)
         fail FarmError { kind: e.kind, message: e.message.clone(), where_at: e.where_at.clone(), fix: e.fix.clone() }
     }
-    let _ = FarmOs.fd_close(idx_fd)
     let _ = FarmOs.fd_close(blobs_fd)
     let _ = FarmOs.fd_close(root_fd)
     h
@@ -1226,7 +1230,7 @@ priv fn cas_compact(h: view std.sync.Shared<std.sync.Mutex<CasState>>) -> () nee
                 if r != 0i32 {
                     (false, r)
                 } else {
-                    let d = FarmOs.fsync(root_fd, 0i32)
+                    let d = FarmOs.fsync(root_fd, 1i32)
                     st.idx_len = entries.len().saturating_mul(cas_RECORD)
                     (false, d)
                 }

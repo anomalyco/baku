@@ -83,8 +83,22 @@ pub shareable extern service SupOs {
     fn pidfd_open(pid: u32) -> i64 = "ba_sos_pidfd_open"
     fn pidfd_send(pidfd: i64, sig_kill: i32) -> i32 = "ba_sos_pidfd_send"
     fn waitpid_nb(pid: u32, mut out: [i32]) -> i32 = "ba_sos_waitpid_nb"
+    fn reap_child_async(pid: u32, exit_path: [u8]) -> i32 = "ba_sos_reap_child_async"
 
     fn spawn_detached(exe: [u8], argv_bsl: [u8], env_bsl: [u8], unset_bsl: [u8], log_path: [u8], cwd: [u8], mut out_pid: u64, mut out_created: u64) -> i32 = "ba_sos_spawn_detached"
+
+    fn pipe_open(mut out_r: i64, mut out_w: i64) -> i32 = "ba_sos_pipe_open"
+    fn pipe_write(fd: i64, data: [u8]) -> i32 = "ba_sos_pipe_write"
+    fn pipe_read(fd: i64, max: u64) -> i32 = "ba_sos_pipe_read"
+    fn stdin_open(fd_or_neg1: i64) -> i64 = "ba_sos_stdin_open"
+    fn stdin_read(id: i64, max: u64) -> i32 = "ba_sos_stdin_read"
+    fn stdin_wake(id: i64) -> i32 = "ba_sos_stdin_wake"
+    fn stdin_close(id: i64) -> i32 = "ba_sos_stdin_close"
+    fn writer_open(fd_or_neg1: i64, wake_stdin_id: i64) -> i64 = "ba_sos_writer_open"
+    fn writer_push(id: i64, data: [u8], ordered: i32, mut out_seq: u64) -> i32 = "ba_sos_writer_push"
+    fn writer_wait_seq(id: i64, seq: u64) -> i32 = "ba_sos_writer_wait_seq"
+    fn writer_check(id: i64) -> i32 = "ba_sos_writer_check"
+    fn writer_close(id: i64, grace_ms: u64) -> i32 = "ba_sos_writer_close"
 
     fn unix_connect(path: [u8], timeout_ms: u64) -> i64 = "ba_sos_unix_connect"
     fn unix_listen(path: [u8]) -> i64 = "ba_sos_unix_listen"
@@ -557,6 +571,137 @@ pub fn sos_waitpid_nb(pid: u32) -> (i32, i32) needs { SupOs } {
         return (-1i32, SupOs.last_errno())
     }
     (out[0], out[1])
+}
+
+/// Spawn a detached OS thread to reap `pid` on exit (avoiding zombies in
+/// long-lived supervisors and releasing the retained Windows process handle)
+/// and, when `exit_path` is non-empty, atomically write its exit record.
+pub fn sos_reap_child_async(pid: u32, exit_path: str) -> Result<(), str> needs { SupOs } {
+    let pb = std.bytes.of_str(exit_path)
+    if SupOs.reap_child_async(pid, pb) != 0 {
+        return .Err(sos_last_error("reap child ${pid}"))
+    }
+    .Ok(())
+}
+
+pub fn sos_pipe_open() -> Result<(i64, i64), str> needs { SupOs } {
+    let r: i64 = -1i64
+    let w: i64 = -1i64
+    if SupOs.pipe_open(mut r, mut w) != 0 {
+        return .Err(sos_last_error("pipe"))
+    }
+    .Ok((r, w))
+}
+
+pub fn sos_pipe_write(fd: i64, data: [u8]) -> Result<(), str> needs { SupOs } {
+    if SupOs.pipe_write(fd, data) != 0 {
+        return .Err(sos_last_error("pipe write"))
+    }
+    .Ok(())
+}
+
+pub fn sos_pipe_read(fd: i64, max: u64) -> Result<Vec<u8>, str> needs { SupOs } {
+    if SupOs.pipe_read(fd, max) != 0 {
+        return .Err(sos_last_error("pipe read"))
+    }
+    .Ok(sos_tls_bytes())
+}
+
+pub enum StdinEvent {
+    Data { bytes: Vec<u8> }
+    Eof
+    Woken
+}
+
+pub fn sos_stdin_open(fd_or_neg1: i64) -> Result<i64, str> needs { SupOs } {
+    let id = SupOs.stdin_open(fd_or_neg1)
+    if id < 0i64 {
+        return .Err(sos_last_error("open stdin reader"))
+    }
+    .Ok(id)
+}
+
+pub fn sos_stdin_read(id: i64, max: u64) -> Result<StdinEvent, str> needs { SupOs } {
+    let rc = SupOs.stdin_read(id, max)
+    if rc == 0i32 {
+        return .Ok(.Data { bytes: sos_tls_bytes() })
+    }
+    if rc == 1i32 {
+        return .Ok(.Eof)
+    }
+    if rc == 2i32 {
+        return .Ok(.Woken)
+    }
+    .Err(sos_last_error("stdin read"))
+}
+
+pub fn sos_stdin_wake(id: i64) needs { SupOs } {
+    let _ = SupOs.stdin_wake(id)
+}
+
+pub fn sos_stdin_close(id: i64) needs { SupOs } {
+    let _ = SupOs.stdin_close(id)
+}
+
+pub fn sos_writer_open(fd_or_neg1: i64, wake_stdin_id: i64) -> Result<i64, str> needs { SupOs } {
+    let id = SupOs.writer_open(fd_or_neg1, wake_stdin_id)
+    if id < 0i64 {
+        return .Err(sos_last_error("open stdout writer"))
+    }
+    .Ok(id)
+}
+
+pub fn sos_writer_push(id: i64, data: [u8], ordered: bool) -> Result<u64, str> needs { SupOs } {
+    let seq: u64 = 0u64
+    let flag: i32 = if ordered { 1i32 } else { 0i32 }
+    if SupOs.writer_push(id, data, flag, mut seq) != 0 {
+        let msg = sos_tls_str()
+        if msg.len() > 0u64 {
+            return .Err(msg)
+        }
+        return .Err("stdout writer closed".clone())
+    }
+    .Ok(seq)
+}
+
+pub fn sos_writer_wait_seq(id: i64, seq: u64) -> Result<(), str> needs { SupOs } {
+    if SupOs.writer_wait_seq(id, seq) != 0 {
+        let msg = sos_tls_str()
+        if msg.len() > 0u64 {
+            return .Err(msg)
+        }
+        return .Err("stdout writer closed".clone())
+    }
+    .Ok(())
+}
+
+pub fn sos_writer_check(id: i64) -> Result<(), str> needs { SupOs } {
+    if SupOs.writer_check(id) == 1i32 {
+        let msg = sos_tls_str()
+        if msg.len() > 0u64 {
+            return .Err(msg)
+        }
+        return .Err("stdout write failed".clone())
+    }
+    .Ok(())
+}
+
+/// Close the writer queue and wait up to `grace_ms` for it to flush.
+/// Returns `Ok(true)` if flushed cleanly, `Ok(false)` if detached after the
+/// grace period expired, or `Err(msg)` if a write error was recorded.
+pub fn sos_writer_close(id: i64, grace_ms: u64) -> Result<bool, str> needs { SupOs } {
+    let rc = SupOs.writer_close(id, grace_ms)
+    if rc == 0i32 {
+        return .Ok(true)
+    }
+    if rc == 1i32 {
+        return .Ok(false)
+    }
+    let msg = sos_tls_str()
+    if msg.len() > 0u64 {
+        return .Err(msg)
+    }
+    .Err("stdout write failed".clone())
 }
 
 pub fn sos_spawn_detached(exe: str, argv: Vec<str>, env_kv: Vec<str>, remove_env: Vec<str>, log_path: str, cwd: str) -> Result<(u32, u64), str> needs { SupOs } {

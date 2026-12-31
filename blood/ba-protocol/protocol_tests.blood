@@ -590,7 +590,9 @@ test "config defaults json roundtrip save permissions and host policy" {
         assert std.text.ends_with(text, "\n")
         assert std.text.contains(text, "\"gpu_slots\": 1")
         let st = std.sys.Fs.stat(path.clone())?
-        assert (st.mode & 511u16) == 384u16
+        if !std.os.windows() {
+            assert (st.mode & 511u16) == 384u16
+        }
         let loaded = pt_cfg(BaConfig.load_file(path.clone()))
         assert BaConfig.equals(loaded.clone(), custom)
 
@@ -906,7 +908,9 @@ test "shm codec roundtrip permissions validation and corruption" {
         match write_mesh_shm_to(path.clone(), mesh.clone()) { .Ok(()) => {}, .Err(_) => assert false }
         let st = std.sys.Fs.stat(path.clone())?
         assert st.len == 140u64
-        assert (st.mode & 511u16) == 384u16
+        if !std.os.windows() {
+            assert (st.mode & 511u16) == 384u16
+        }
         let bytes = std.sys.Fs.read(path.clone())?
         assert bytes.len() == 140u64
         let magic = b"BAMESH01"
@@ -929,7 +933,7 @@ test "shm codec roundtrip permissions validation and corruption" {
 
         let named = match write_mesh_shm("rs01/test mesh", tris.clone()) { .Ok(p) => p, .Err(_) => "" }
         assert std.text.starts_with(named, scratch_dir())
-        let fname = std.path.file_name(named.clone())?
+        let fname = std.path.file_name_in(std.path.host_flavor(), named.clone())?
         assert std.text.starts_with(fname, "mesh-rs01_test_mesh-")
         assert std.text.ends_with(fname, ".bin")
         assert pt_same_mesh(pt_mesh(read_mesh_shm(named.clone())), tris.clone())
@@ -937,7 +941,7 @@ test "shm codec roundtrip permissions validation and corruption" {
         assert read_mesh_shm(named) is .Err(_)
         let long_name: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         let long_path = mesh_shm_path(long_name)
-        let long_fname = std.path.file_name(long_path)?
+        let long_fname = std.path.file_name_in(std.path.host_flavor(), long_path)?
         assert std.text.starts_with(long_fname, "mesh-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-")
 
         let corrupt_path = std.path.join(root, "corrupt.bin")

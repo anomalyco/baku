@@ -2,19 +2,20 @@ namespace ba_mcp
 
 // Process-level stdio entry point used by 'ba mcp' (crates/ba-mcp/src/stdio.rs).
 
+pub fn msp_parse_bool_flag(raw: str) -> Option<bool> {
+    let lower = std.text.ascii_lower_str(std.text.trim(raw))
+    if lower == "1" || lower == "true" || lower == "yes" || lower == "on" {
+        return .Some(true)
+    }
+    if lower == "0" || lower == "false" || lower == "no" || lower == "off" {
+        return .Some(false)
+    }
+    .None
+}
+
 pub fn msp_env_flag(name: str) -> Option<bool> needs { std.sys.Env } {
     match std.sys.Env.var(name) {
-        .Some(raw) => {
-            let trimmed = std.text.trim(std.text.replace(raw.clone(), "\t", " "))
-            let lower = std.text.replace(trimmed, " ", "")
-            if lower == "1" || lower == "true" || lower == "yes" || lower == "on" {
-                return .Some(true)
-            }
-            if lower == "0" || lower == "false" || lower == "no" || lower == "off" {
-                return .Some(false)
-            }
-            .None
-        }
+        .Some(raw) => msp_parse_bool_flag(raw),
         .None => .None
     }
 }
@@ -51,12 +52,12 @@ priv fn msp_canonical_project(path: str) -> Result<str, str> needs { std.sys.Fs 
         return .Err("--edit ${path} is not an existing project directory: No such file or directory")
     } }
     if st.kind is .File {
-        let name = match std.path.file_name_view(resolved.clone()) {
+        let name = match std.path.file_name_view_in(std.path.host_flavor(), resolved.clone()) {
             .Some(n) => n.to_owned(),
             .None => "".clone()
         }
         if name == "project.json" {
-            if std.path.parent_view(resolved.clone()) is .Some(p) {
+            if std.path.parent_view_in(std.path.host_flavor(), resolved.clone()) is .Some(p) {
                 return .Ok(p.to_owned())
             }
         }
@@ -97,10 +98,11 @@ priv fn msp_has_flag(tokens: Vec<str>, flag: str) -> bool {
     false
 }
 
-/// Run the MCP server over stdin/stdout until EOF and return the process exit code.
-pub fn mcp_serve_stdio(opts: McpOptions) -> i32 needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+/// Resolve `(session, runtime_root, routing)` from `McpOptions` and `BAKU_*` env.
+/// A fixed socket never re-reads `BAKU_SOCKET`/`BAKU_TOKEN`; otherwise
+/// `respect_env` stays true so auto-started daemons honor `BAKU_*` overrides.
+pub fn msp_build_routing(opts: McpOptions) -> (str, str, SessionClientOptions) needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } {
     let session = msp_session_name(opts.session.clone())
-    let debug = msp_env_flag("BAKU_MCP_DEBUG") ?? false
     let runtime_env = std.sys.Env.var("BAKU_RUNTIME_DIR")
     let runtime_dir_opt: Option<str> = runtime_env
     if opts.runtime_dir is .Some(rd) {
@@ -132,12 +134,19 @@ pub fn mcp_serve_stdio(opts: McpOptions) -> i32 needs { ba_supervisor.SupOs, std
         socket_path: socket_opt.clone(),
         token: token_opt.clone(),
         autostart: autostart,
-        respect_env: false,
+        respect_env: !fixed,
         daemon_bin: .None,
         cli_bin: .None,
-        extensions: .None,
+        extensions: opts.extensions.clone(),
         idle_shutdown_secs: opts.idle_shutdown_secs,
     }
+    (session, root, routing)
+}
+
+/// Run the MCP server over stdin/stdout until EOF and return the process exit code.
+pub fn mcp_serve_stdio(opts: McpOptions) -> i32 needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+    let debug = msp_env_flag("BAKU_MCP_DEBUG") ?? false
+    let (session, root, routing) = msp_build_routing(opts.clone())
     let legacy_opts = routing.clone()
     let legacy_client = SessionClient.new(legacy_opts)
     // Tasks config is read once at startup (config tasks).
@@ -194,14 +203,7 @@ pub fn mcp_serve_stdio(opts: McpOptions) -> i32 needs { ba_supervisor.SupOs, std
         guide_md: guide_md.clone(),
         instructions_full: instructions_full,
     }
-    let pool = match msp_pool_new(move config) {
-        .Ok(p) => p
-        .Err(e) => {
-            std.sys.Stdio.eprintln("mcp pool: ${e}")
-            return 1
-        }
-    }
-    let serve_res = msp_serve_loop(mut server, move pool, session.clone(), debug)
+    let serve_res = msp_serve_io(mut server, move config, -1i64, -1i64, session.clone(), debug)
     match serve_res {
         .Ok(code) => code,
         .Err(error) => {
@@ -211,7 +213,30 @@ pub fn mcp_serve_stdio(opts: McpOptions) -> i32 needs { ba_supervisor.SupOs, std
     }
 }
 
-priv fn msp_serve_loop(mut server: McpServer, move pool: Pool, session: str, debug: bool) -> Result<i32, str> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+/// Serve newline-delimited JSON-RPC over `in_fd` / `out_fd` (`-1` selects
+/// process stdin/stdout), wiring stdout write failures to wake the stdin reader.
+pub fn msp_serve_io(mut server: McpServer, move config: McpConfig, in_fd: i64, out_fd: i64, session: str, debug: bool) -> Result<i32, str> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+    let stdin_id = match ba_supervisor.sos_stdin_open(in_fd) {
+        .Ok(id) => id,
+        .Err(e) => {
+            server.close()
+            return .Err("mcp stdin: ${e}")
+        }
+    }
+    let pool = match msp_pool_new_with_io(move config, out_fd, stdin_id) {
+        .Ok(p) => p,
+        .Err(e) => {
+            ba_supervisor.sos_stdin_close(stdin_id)
+            server.close()
+            return .Err("mcp pool: ${e}")
+        }
+    }
+    let res = msp_serve_loop(mut server, move pool, stdin_id, session, debug)
+    ba_supervisor.sos_stdin_close(stdin_id)
+    res
+}
+
+pub fn msp_serve_loop(mut server: McpServer, move pool: Pool, stdin_id: i64, session: str, debug: bool) -> Result<i32, str> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
     let handled: u64 = 0u64
     let line = Vec.new<u8>()
     let overlong = false
@@ -222,13 +247,19 @@ priv fn msp_serve_loop(mut server: McpServer, move pool: Pool, session: str, deb
             .Ok(_) => {}
             .Err(e) => { fail_msg = .Some(e.clone()); break }
         }
-        let chunk = std.bytes.Bytes.new()
-        let n_res: Option<u64> = try { .Some(std.sys.Stdio.read_in(mut chunk)?) } catch { _ => .None }
-        let n = match n_res {
-            .Some(n) => n,
-            .None => { fail_msg = .Some("stdin read failed".clone()); break }
+        let chunk = match ba_supervisor.sos_stdin_read(stdin_id, 65536u64) {
+            .Ok(.Data { bytes }) => bytes,
+            .Ok(.Eof) => Vec.new<u8>(),
+            .Ok(.Woken) => {
+                match pool.check() {
+                    .Ok(_) => {}
+                    .Err(e) => { fail_msg = .Some(e.clone()) }
+                }
+                break
+            }
+            .Err(e) => { fail_msg = .Some("stdin read failed: ${e}"); break }
         }
-        if n == 0u64 {
+        if chunk.len() == 0u64 {
             eof = true
             if overlong {
                 let resp = error_response(.Null, ProtocolError.new(PARSE_ERROR, "JSON-RPC message exceeds ${MAX_FRAME_BYTES} bytes"))
@@ -283,9 +314,14 @@ priv fn msp_serve_loop(mut server: McpServer, move pool: Pool, session: str, deb
         }
     }
     server.close()
-    pool.drain(EOF_GRACE_MS)
-    msp_pool_shutdown(move pool)
+    if fail_msg is .None {
+        pool.drain(EOF_GRACE_MS)
+    }
+    let shut_res = msp_pool_shutdown(move pool)
     if fail_msg is .Some(e) {
+        return .Err(e.clone())
+    }
+    if shut_res is .Err(e) {
         return .Err(e.clone())
     }
     if debug {
@@ -358,9 +394,8 @@ priv fn msp_process_line(mut server: McpServer, mut pool: Pool, line: Vec<u8>, h
     }
 }
 
-/// CLI entry for 'ba mcp' matching crates/ba-cli/src/host_bridge.rs::run_mcp.
-pub fn mcp_run_cli(args: Vec<str>, runtime_dir: str, session: Option<str>, socket: Option<str>, token: Option<str>, no_start: bool, idle_shutdown_secs: Option<u64>, pretty: bool) -> i32 needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
-    let _ = pretty
+/// Parse `ba mcp` CLI tokens and globals into `McpOptions`.
+pub fn msp_parse_cli_options(args: Vec<str>, runtime_dir: str, session: Option<str>, socket: Option<str>, token: Option<str>, no_start: bool, idle_shutdown_secs: Option<u64>) -> McpOptions {
     let opts = McpOptions.default()
     opts.session = session.clone()
     if runtime_dir.len() > 0u64 {
@@ -413,13 +448,18 @@ pub fn mcp_run_cli(args: Vec<str>, runtime_dir: str, session: Option<str>, socke
     if msp_has_flag(args.clone(), "--edit") {
         opts.edit_enabled = true
     }
+    match msp_extract_opt(args.clone(), "--extensions") {
+        .Some(v) => {
+            if v.len() > 0u64 {
+                opts.extensions = .Some(v.clone())
+            }
+        }
+        .None => {}
+    }
     match msp_extract_opt(args.clone(), "--tasks") {
         .Some(v) => {
-            let lower = std.text.replace(v.clone(), " ", "")
-            if lower == "1" || lower == "true" || lower == "yes" || lower == "on" {
-                opts.tasks_override = .Some(true)
-            } else if lower == "0" || lower == "false" || lower == "no" || lower == "off" {
-                opts.tasks_override = .Some(false)
+            if msp_parse_bool_flag(v) is .Some(b) {
+                opts.tasks_override = .Some(b)
             }
         }
         .None => {}
@@ -430,5 +470,12 @@ pub fn mcp_run_cli(args: Vec<str>, runtime_dir: str, session: Option<str>, socke
     if msp_has_flag(args.clone(), "--no-output-schema") {
         opts.output_schema = false
     }
+    opts
+}
+
+/// CLI entry for 'ba mcp' matching crates/ba-cli/src/host_bridge.rs::run_mcp.
+pub fn mcp_run_cli(args: Vec<str>, runtime_dir: str, session: Option<str>, socket: Option<str>, token: Option<str>, no_start: bool, idle_shutdown_secs: Option<u64>, pretty: bool) -> i32 needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+    let _ = pretty
+    let opts = msp_parse_cli_options(args, runtime_dir, session, socket, token, no_start, idle_shutdown_secs)
     mcp_serve_stdio(opts)
 }

@@ -89,7 +89,7 @@ priv struct ParkScan {
 
 priv fn park_root_path(root: str) -> str {
     if ba_protocol.is_absolute_path(root) {
-        return std.path.normalize(root)
+        return std.path.normalize_in(std.path.host_flavor(), root)
     }
     root.clone()
 }

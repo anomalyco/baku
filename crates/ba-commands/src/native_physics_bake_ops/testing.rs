@@ -76,7 +76,7 @@ pub fn fixture(name: &str) -> NativeEngine {
 
 /// Check params and result of command against the specification hook (no-op without a hook).
 pub fn assert_contract(command: &str, params: &Value, result: &Value) {
-    match crate::spec_abi::admit_via_hook(command, params) {
+    match crate::spec_abi::admit_describable_via_hook(command, params) {
         Some(crate::spec_abi::AdmitResult::Admitted { .. }) | None => {}
         Some(crate::spec_abi::AdmitResult::Unknown) => panic!("{command} has no spec"),
         Some(crate::spec_abi::AdmitResult::Invalid { message, .. }) => {

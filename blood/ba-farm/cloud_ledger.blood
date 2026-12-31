@@ -526,21 +526,23 @@ priv fn led_ensure_one_dir(path: str) -> () needs { FarmOs } fails { FarmError }
 }
 
 priv fn led_ensure_cloud_dir(cloud_dir: str) -> () needs { FarmOs } fails { FarmError } {
-    if cloud_dir.len() == 0u64 || cloud_dir.byte(0u64) != '/' {
+    let rlen = trust_root_len(cloud_dir)
+    if rlen == 0u64 {
         fail farm_err_at(.Invalid, "a private local farm root is required", "cloud ledger directory", "Pass an absolute state directory.")
     }
-    let prefix = ""
-    let pos: u64 = 1u64
+    let prefix = if std.os.windows() { cloud_dir[0u64..2u64].clone() } else { "".clone() }
+    let sep = if std.os.windows() { "\\" } else { "/" }
+    let pos: u64 = rlen
     let n = cloud_dir.len()
     while pos <= n {
         let end = pos
-        while end < n && cloud_dir.byte(end) != '/' { end = end + 1u64 }
+        while end < n && !trust_is_sep(cloud_dir.byte(end)) { end = end + 1u64 }
         let seg = cloud_dir[pos..end].clone()
         if seg.len() > 0u64 {
             if seg == "." || seg == ".." {
                 fail farm_err_at(.Invalid, "a private local farm root is required", "cloud ledger directory", "Pass an absolute state directory without dot segments.")
             }
-            prefix.push("/")
+            prefix.push(sep)
             prefix.push(seg)
             led_ensure_one_dir(prefix)?
         }

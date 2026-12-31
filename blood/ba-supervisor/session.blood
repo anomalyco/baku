@@ -216,7 +216,7 @@ priv fn sess_liveness_pid(l: Liveness) -> Option<u32> {
 }
 
 priv fn sess_parent(path: str) -> Option<str> {
-    match std.path.parent_view(path.clone()) {
+    match std.path.parent_view_in(std.path.host_flavor(), path.clone()) {
         .Some(p) => {
             let s = p.to_owned()
             if s.len() == 0u64 { .Some("".clone()) } else { .Some(s) }
@@ -226,7 +226,7 @@ priv fn sess_parent(path: str) -> Option<str> {
 }
 
 priv fn sess_basename(path: str) -> Option<str> {
-    match std.path.file_name_view(path.clone()) {
+    match std.path.file_name_view_in(std.path.host_flavor(), path.clone()) {
         .Some(p) => .Some(p.to_owned())
         .None => .None
     }
@@ -275,9 +275,9 @@ priv fn sess_random_token() -> Result<str, SupError> needs { SupOs } {
 priv fn sess_abs_path(path: str) -> str needs { std.sys.Fs } {
     let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "." }
     if ba_protocol.is_absolute_path(path) {
-        return std.path.normalize(path)
+        return std.path.normalize_in(std.path.host_flavor(), path)
     }
-    std.path.normalize(ba_protocol.absolutize(path, cwd))
+    std.path.normalize_in(std.path.host_flavor(), ba_protocol.absolutize(path, cwd))
 }
 
 // --- record JSON ----------------------------------------------------------------------------
@@ -506,7 +506,7 @@ priv fn sess_cache_root(root: str, cache_dir: Option<str>) -> str needs { std.sy
             if std.text.trim(dir.clone()).len() > 0u64 {
                 let expanded = ba_protocol.expand_home(dir)
                 if ba_protocol.is_absolute_path(expanded.clone()) {
-                    std.path.normalize(expanded)
+                    std.path.normalize_in(std.path.host_flavor(), expanded)
                 } else {
                     sess_abs_path(expanded)
                 }
@@ -729,7 +729,7 @@ priv fn sess_socket_dir_allowed(m: SessionManager, path: str) -> bool {
 
 priv fn sess_abs_pure(path: str) -> str {
     if ba_protocol.is_absolute_path(path) {
-        return std.path.normalize(path)
+        return std.path.normalize_in(std.path.host_flavor(), path)
     }
     path.clone()
 }
@@ -1094,7 +1094,7 @@ priv fn sess_resolve_daemon_program(m: SessionManager) -> Result<str, SupError> 
         if sess_is_executable(p0.clone()) {
             return .Ok(p0.clone())
         }
-        if sos_is_windows() && std.path.extension_view(p0.clone()) is .None {
+        if sos_is_windows() && std.path.extension_view_in(std.path.host_flavor(), p0.clone()) is .None {
             let cand = "${p0}.exe"
             searched.push(cand.clone())
             if sess_is_executable(cand.clone()) {
@@ -1109,7 +1109,7 @@ priv fn sess_resolve_daemon_program(m: SessionManager) -> Result<str, SupError> 
         if sess_is_executable(program.clone()) {
             return .Ok(program)
         }
-        if sos_is_windows() && std.path.extension_view(program.clone()) is .None {
+        if sos_is_windows() && std.path.extension_view_in(std.path.host_flavor(), program.clone()) is .None {
             let cand = "${program}.exe"
             searched.push(cand.clone())
             if sess_is_executable(cand.clone()) {
@@ -1365,6 +1365,11 @@ priv fn sess_spawn_daemon(m: SessionManager, session_id: str, token: str, socket
             return .Err(e)
         }
     }
+    // Reap the daemon in the background so a long-lived supervisor (ba mcp)
+    // never accumulates zombie children, and record how it ended for
+    // socket-close diagnostics.
+    let exit_path = std.path.join(m.logs_dir.clone(), "${session_id}.exit.json")
+    let _ = sos_reap_child_async(pair.0, exit_path)
     .Ok(())
 }
 

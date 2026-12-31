@@ -88,31 +88,9 @@ pub fn PoolState.new() -> PoolState {
     }
 }
 
-pub struct OutFrame {
-    pub kind: u8
-    pub payload: str
-    pub seq: u64
-}
-
-pub struct WriterState {
-    pub frames: Vec<OutFrame>
-    pub next_seq: u64
-    pub acked_seq: u64
-    pub closed: bool
-    pub error: str
-    pub done: bool
-}
-
-pub fn WriterState.new() -> WriterState {
-    WriterState {
-        frames: Vec.new<OutFrame>(),
-        next_seq: 0u64,
-        acked_seq: 0u64,
-        closed: false,
-        error: "".clone(),
-        done: false,
-    }
-}
+// Stdout writes run on a detached OS writer thread owned by sup_os.c (referenced
+// by an opaque `i64` handle) so shutdown never blocks past WRITER_GRACE_MS on a
+// full stdout pipe and write failures immediately wake the stdin reader.
 
 /// linear bag of worker threads (joined on shutdown).
 linear struct PoolThreads {
@@ -134,17 +112,16 @@ pub fn PoolThreads.join_all(move b: PoolThreads) {
 
 pub struct Pool {
     pub shared: std.sync.Shared<std.sync.Mutex<PoolState>>
-    pub writer: std.sync.Shared<std.sync.Mutex<WriterState>>
+    pub writer: i64
     pub cfg: std.sync.Shared<std.sync.Mutex<McpConfig>>
     pub threads: PoolThreads
-    pub writer_thread: std.sys.Thread<()>
     pub started: bool
     pub env_map: std.sys.EnvMap
 }
 
 pub struct WorkerCtx {
     pub shared: std.sync.Shared<std.sync.Mutex<PoolState>>
-    pub writer: std.sync.Shared<std.sync.Mutex<WriterState>>
+    pub writer: i64
     pub cfg: std.sync.Shared<std.sync.Mutex<McpConfig>>
     pub lane: u8
     pub env_map: std.sys.EnvMap
@@ -488,128 +465,51 @@ priv fn mp_prepare_payload(frame: std.json.Value) -> Result<Option<str>, str> ne
     .Ok(.Some(bytes_text))
 }
 
-pub fn msp_enqueue_frame(writer: view std.sync.Shared<std.sync.Mutex<WriterState>>, frame: std.json.Value) -> Result<(), str> needs { ba_supervisor.SupOs, std.sys.Stdio } {
+pub fn msp_enqueue_frame(writer: i64, frame: std.json.Value) -> Result<(), str> needs { ba_supervisor.SupOs, std.sys.Stdio } {
     let payload_opt = mp_prepare_payload(frame)?
     if payload_opt is .None {
         return .Ok(())
     }
     let .Some(payload) = payload_opt else { return .Ok(()) }
-    let _ = std.sync.Shared.with_mutex(writer, { st => {
-        st.frames.push(OutFrame { kind: 0u8, payload: payload.clone(), seq: 0u64 })
-    }})
+    let _ = ba_supervisor.sos_writer_push(writer, std.bytes.of_str(payload), false)?
     .Ok(())
 }
 
-pub fn msp_write_ordered(writer: view std.sync.Shared<std.sync.Mutex<WriterState>>, frame: std.json.Value) -> Result<(), str> needs { ba_supervisor.SupOs, std.sys.Stdio } {
+pub fn msp_write_ordered(writer: i64, frame: std.json.Value) -> Result<(), str> needs { ba_supervisor.SupOs, std.sys.Stdio } {
     let payload_opt = mp_prepare_payload(frame)?
     if payload_opt is .None {
         return .Ok(())
     }
     let .Some(payload) = payload_opt else { return .Ok(()) }
-    let seq = std.sync.Shared.with_mutex(writer, { st => {
-        st.next_seq = st.next_seq + 1u64
-        let s = st.next_seq
-        st.frames.push(OutFrame { kind: 1u8, payload: payload.clone(), seq: s })
-        s
-    }})
-    loop {
-        let status = std.sync.Shared.with_mutex(writer, { st => {
-            (st.acked_seq >= seq, st.done, st.error.clone())
-        }})
-        if status.0 {
-            return .Ok(())
-        }
-        if status.1 {
-            if status.2.len() > 0u64 {
-                return .Err(status.2.clone())
-            }
-            return .Err("stdout writer closed".clone())
-        }
-        ba_supervisor.sos_sleep_ms(1u64)
-    }
+    let seq = ba_supervisor.sos_writer_push(writer, std.bytes.of_str(payload), true)?
+    ba_supervisor.sos_writer_wait_seq(writer, seq)
 }
 
-pub fn msp_check(writer: view std.sync.Shared<std.sync.Mutex<WriterState>>) -> Result<(), str> {
-    let err = std.sync.Shared.with_mutex(writer, { st => {
-        let e = st.error.clone()
-        if e.len() > 0u64 {
-            st.error = "".clone()
-        }
-        e
-    }})
-    if err.len() > 0u64 {
-        return .Err(err.clone())
-    }
-    .Ok(())
-}
-
-priv fn msp_writer_entry(move w: std.sync.Shared<std.sync.Mutex<WriterState>>) needs { ba_supervisor.SupOs, std.sys.Stdio, std.sys.Clock } {
-    let running = true
-    while running {
-        let step = std.sync.Shared.with_mutex(w, { st => {
-            if st.frames.len() > 0u64 {
-                let f = try { st.frames.remove(0u64)? } catch { _ => OutFrame { kind: 2u8, payload: "".clone(), seq: 0u64 } }
-                return (0u8, f.payload.clone(), f.kind, f.seq, st.closed)
-            }
-            if st.closed {
-                return (1u8, "".clone(), 0u8, 0u64, st.closed)
-            }
-            (2u8, "".clone(), 0u8, 0u64, st.closed)
-        }})
-        if step.0 == 1u8 {
-            running = false
-        } else if step.0 == 0u8 {
-            let write_res = try { std.sys.Stdio.write_out(std.bytes.of_str(step.1.clone()))? } catch { _ => {
-                let _ = std.sync.Shared.with_mutex(w, { st => {
-                    st.error = "stdout write failed".clone()
-                    st.done = true
-                }})
-                running = false
-                continue
-            } }
-            let _ = write_res
-            if step.2 == 1u8 {
-                let _ = std.sync.Shared.with_mutex(w, { st => {
-                    if step.3 > st.acked_seq {
-                        st.acked_seq = step.3
-                    }
-                }})
-            }
-        } else {
-            ba_supervisor.sos_sleep_ms(1u64)
-        }
-    }
-    let _ = std.sync.Shared.with_mutex(w, { st => { st.done = true }})
-    std.sync.Shared.release_mutex(move w)
+pub fn msp_check(writer: i64) -> Result<(), str> needs { ba_supervisor.SupOs } {
+    ba_supervisor.sos_writer_check(writer)
 }
 
 // --- pool lifecycle ------------------------------------------------------------------------
 
-pub fn msp_pool_new(move config: McpConfig) -> Result<Pool, str> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Threads } {
-    let shared = std.sync.Shared.new_mutex(PoolState.new())
-    let writer = std.sync.Shared.new_mutex(WriterState.new())
-    let cfg = std.sync.Shared.new_mutex(config)
-    let w_for_thread = std.sync.Shared.share(writer)
-    let spawn_res = std.sys.Thread.spawn(move w_for_thread, std.sys.Thread.Options { name: Option.Some("mcp-stdout"), stack_bytes: Option.None }, msp_writer_entry)
-    let writer_thread = match spawn_res {
-        .Ok(t) => t,
-        .Err(std.sys.Thread.SpawnError { arg: failed, error }) => {
-            std.sync.Shared.release_mutex(move failed)
-            std.sync.Shared.release_mutex(move shared)
-            std.sync.Shared.release_mutex(move writer)
-            std.sync.Shared.release_mutex(move cfg)
-            return .Err("cannot spawn stdout writer".clone())
-        }
+pub fn msp_pool_new_with_io(move config: McpConfig, out_fd: i64, wake_stdin_id: i64) -> Result<Pool, str> needs { ba_supervisor.SupOs, std.sys.Env } {
+    let writer = match ba_supervisor.sos_writer_open(out_fd, wake_stdin_id) {
+        .Ok(id) => id,
+        .Err(e) => { return .Err("cannot spawn stdout writer: ${e}") }
     }
+    let shared = std.sync.Shared.new_mutex(PoolState.new())
+    let cfg = std.sync.Shared.new_mutex(config)
     .Ok(Pool {
         shared: shared,
         writer: writer,
         cfg: cfg,
         threads: PoolThreads.new(),
-        writer_thread: writer_thread,
         started: false,
         env_map: std.sys.Env.snapshot(),
     })
+}
+
+pub fn msp_pool_new(move config: McpConfig) -> Result<Pool, str> needs { ba_supervisor.SupOs, std.sys.Env } {
+    msp_pool_new_with_io(move config, -1i64, 0i64)
 }
 
 priv fn mp_spawn_workers(mut p: Pool) -> Result<(), str> needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
@@ -623,7 +523,7 @@ priv fn mp_spawn_workers(mut p: Pool) -> Result<(), str> needs { ba_supervisor.S
         while i < slots {
             let ctx = WorkerCtx {
                 shared: std.sync.Shared.share(p.shared),
-                writer: std.sync.Shared.share(p.writer),
+                writer: p.writer,
                 cfg: std.sync.Shared.share(p.cfg),
                 lane: lane,
                 env_map: p.env_map.clone(),
@@ -646,10 +546,10 @@ priv fn mp_spawn_workers(mut p: Pool) -> Result<(), str> needs { ba_supervisor.S
 
 priv fn mp_release_ctx(move ctx: WorkerCtx) {
     let WorkerCtx { shared, writer, cfg, lane, env_map } = move ctx
+    let _ = writer
     let _ = lane
     let _ = env_map
     std.sync.Shared.release_mutex(move shared)
-    std.sync.Shared.release_mutex(move writer)
     std.sync.Shared.release_mutex(move cfg)
 }
 
@@ -758,7 +658,7 @@ pub fn Pool.write(mut p: Pool, frame: std.json.Value) -> Result<(), str> needs {
     msp_write_ordered(p.writer, frame)
 }
 
-pub fn Pool.check(p: Pool) -> Result<(), str> {
+pub fn Pool.check(p: Pool) -> Result<(), str> needs { ba_supervisor.SupOs } {
     msp_check(p.writer)
 }
 
@@ -778,8 +678,12 @@ pub fn Pool.drain(p: Pool, timeout_ms: u64) needs { ba_supervisor.SupOs, std.sys
     }
 }
 
-pub fn msp_pool_shutdown(move p: Pool) needs { ba_supervisor.SupOs, std.sys.Stdio, std.sys.Clock } {
-    let Pool { shared, writer, cfg, threads, writer_thread, started, env_map } = move p
+/// Shut down workers and wait up to `grace_ms` for the detached stdout writer
+/// to flush. Never joins a writer blocked past `grace_ms`.
+/// Returns `Ok(true)` if flushed, `Ok(false)` if detached after timeout, or
+/// `Err(msg)` if a stdout write error was recorded.
+pub fn msp_pool_shutdown_with_grace(move p: Pool, grace_ms: u64) -> Result<bool, str> needs { ba_supervisor.SupOs, std.sys.Stdio, std.sys.Clock } {
+    let Pool { shared, writer, cfg, threads, started, env_map } = move p
     let _ = started
     let _ = env_map
     let flights = std.sync.Shared.with_mutex(shared, { st => {
@@ -810,7 +714,7 @@ pub fn msp_pool_shutdown(move p: Pool) needs { ba_supervisor.SupOs, std.sys.Stdi
         i = i + 1u64
     }
     // Wait bounded for running jobs to finish.
-    let deadline = ba_supervisor.sos_mono_ms() + WRITER_GRACE_MS
+    let deadline = ba_supervisor.sos_mono_ms() + grace_ms
     loop {
         let running_len = std.sync.Shared.with_mutex(shared, { st => st.running.len() })
         if running_len == 0u64 || ba_supervisor.sos_mono_ms() >= deadline {
@@ -826,20 +730,17 @@ pub fn msp_pool_shutdown(move p: Pool) needs { ba_supervisor.SupOs, std.sys.Stdi
         j = j + 1u64
     }
     threads.join_all()
-    let _ = std.sync.Shared.with_mutex(writer, { st => { st.closed = true }})
-    let wdeadline = ba_supervisor.sos_mono_ms() + WRITER_GRACE_MS
-    let _ = wdeadline
-    loop {
-        let done = std.sync.Shared.with_mutex(writer, { st => st.done })
-        if done || ba_supervisor.sos_mono_ms() >= deadline + WRITER_GRACE_MS {
-            break
-        }
-        ba_supervisor.sos_sleep_ms(1u64)
-    }
-    std.sys.Thread.join(move writer_thread)
+    let close_res = ba_supervisor.sos_writer_close(writer, grace_ms)
     std.sync.Shared.release_mutex(move shared)
-    std.sync.Shared.release_mutex(move writer)
     std.sync.Shared.release_mutex(move cfg)
+    close_res
+}
+
+pub fn msp_pool_shutdown(move p: Pool) -> Result<(), str> needs { ba_supervisor.SupOs, std.sys.Stdio, std.sys.Clock } {
+    match msp_pool_shutdown_with_grace(move p, WRITER_GRACE_MS) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
 }
 
 // --- worker --------------------------------------------------------------------------------
@@ -930,4 +831,3 @@ priv fn mp_worker_main(move ctx: WorkerCtx) needs { ba_supervisor.SupOs, std.sys
     }
     mp_release_ctx(move ctx)
 }
-

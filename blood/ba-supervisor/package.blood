@@ -6,26 +6,21 @@ Package {
     deps: [
         Dep { name: "ba_protocol", caps: [.Env, .Fs, .Clock] }
         Dep { name: "ba_spec" }
-        Dep { name: "ba_bridge", allow_ffi: true }
     ]
     ffi: Ffi {
-        symbols: ["ba_sos_*", "ba_sup_*", "ba_eng_*"]
+        symbols: ["ba_sos_*", "ba_sup_*"]
         common: Link {
             c_sources: ["sup_os.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
         }
         linux: Link {
-            libs: ["ba_ffi", "pthread", "dl", "m"]
+            libs: ["pthread", "dl", "m"]
         }
         macos: Link {
-            libs: ["ba_ffi", "pthread"]
-            ld_flags: [
-                "-Wl,-rpath,@executable_path/../lib"
-                "-Wl,-rpath,@loader_path/../lib"
-            ]
+            libs: ["pthread"]
         }
         windows: Link {
-            libs: ["ba_ffi.dll", "advapi32", "bcrypt", "kernel32", "ntdll", "psapi", "shell32", "userenv", "ws2_32"]
+            libs: ["advapi32", "bcrypt", "kernel32", "ntdll", "psapi", "shell32", "userenv", "ws2_32"]
         }
     }
 }

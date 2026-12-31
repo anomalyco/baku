@@ -259,14 +259,32 @@ priv fn trust_fstat_raw(fd: i32, what: str) -> FosStat needs { FarmOs } fails { 
     FosStat.from_bytes(raw)
 }
 
+priv fn trust_is_sep(b: u8) -> bool {
+    b == '/' || (std.os.windows() && b == '\\')
+}
+
+priv fn trust_root_len(p: str) -> u64 {
+    if std.os.windows() {
+        if p.len() >= 3u64 && p.byte(1u64) == ':' && (p.byte(2u64) == '/' || p.byte(2u64) == '\\') {
+            let c = p.byte(0u64)
+            if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+                return 3u64
+            }
+        }
+        return 0u64
+    }
+    if p.len() > 0u64 && p.byte(0u64) == '/' { 1u64 } else { 0u64 }
+}
+
 priv fn trust_prepare_dir_impl(dir: str) needs { FarmOs } fails { FarmError } {
-    if dir.len() == 0u64 || dir.byte(0u64) != '/' {
+    let rlen = trust_root_len(dir)
+    if rlen == 0u64 {
         let e = farm_err_at(.Invalid, "create the farm trust directory ${dir}: path must be absolute", "farm trust store", "use an absolute private local directory path")
         fail e
     }
-    let i: u64 = 1u64
+    let i: u64 = rlen
     while i < dir.len() {
-        if dir.byte(i) == '/' && i > 1u64 {
+        if trust_is_sep(dir.byte(i)) && i > rlen {
             let prefix = dir[0u64..i]
             let fd = FarmOs.open_dir_anchored(std.bytes.of_str(prefix), 1i32, FOS_MODE_PRIVATE_DIR)
             if fd < 0i32 {
@@ -1719,8 +1737,9 @@ pub fn trust_paths(runtime_root: str) -> TrustPaths
     path_list.push(trust_base.clone())
     path_list.push(config_file.clone())
     for p in path_list {
+        let np = if std.os.windows() { std.path.normalize_in(std.path.host_flavor(), p) } else { p.clone() }
         domain.push(0u8)
-        domain.push_bytes(std.bytes.of_str(p))
+        domain.push_bytes(std.bytes.of_str(np))
     }
     let digest = std.crypto.sha256(domain.view_of())
     let scope = digest.to_vec()
@@ -2171,17 +2190,21 @@ pub fn trust_peek_invite(t: TrustStore, worker: Hash32, id: Id16, token: Hash32,
 // Named session index
 // ---------------------------------------------------------------------------
 
+priv fn trust_scope_path(p: str) -> str {
+    if std.os.windows() { std.path.normalize_in(std.path.host_flavor(), p) } else { p.clone() }
+}
+
 pub fn trust_names_new(state: str, runtime: str, config: str, file: str) -> TrustNames needs {} {
     let v = Vec.with_capacity<u8>(128u64)
     v.push_bytes(trust_NAMES_DOMAIN)
     v.push_byte(0u8)
-    v.push_str(state)
+    v.push_str(trust_scope_path(state))
     v.push_byte(0u8)
-    v.push_str(runtime)
+    v.push_str(trust_scope_path(runtime))
     v.push_byte(0u8)
-    v.push_str(config)
+    v.push_str(trust_scope_path(config))
     v.push_byte(0u8)
-    v.push_str(file)
+    v.push_str(trust_scope_path(file))
     let h = sha256_bytes(v.view_of())
     let hex = hex_encode(h)
     TrustNames { dir: "${state}/names-${hex}", scope: Hash32 { raw: h } }
@@ -3202,16 +3225,17 @@ pub fn trust_policy_default() -> TrustPolicy {
 }
 
 pub fn trust_policy_check_edit_project(root: str) -> () fails { FarmError } {
-    if root.len() == 0u64 || root.byte(0u64) != '/' {
+    let rlen = trust_root_len(root)
+    if rlen == 0u64 {
         let e = farm_err(.Invalid, "edit project must be an absolute project directory without '..'")
         fail e
     }
     let n = root.len()
-    let start: u64 = 0u64
-    let i: u64 = 0u64
+    let start: u64 = rlen
+    let i: u64 = rlen
     let has_seg = false
     while i <= n {
-        if i == n || root.byte(i) == '/' {
+        if i == n || trust_is_sep(root.byte(i)) {
             if i > start {
                 let seg = root[start..i]
                 if seg == ".." {

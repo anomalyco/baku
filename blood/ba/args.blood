@@ -281,7 +281,7 @@ fn expand_home_with(raw: str, home: str) -> str {
 
 fn make_absolute(raw: str, home: str, cwd: str) -> str {
     let expanded = expand_home_with(raw, home)
-    if expanded.starts_with("/") || cwd.is_empty() {
+    if ba_protocol.is_absolute_path(expanded.clone()) || cwd.is_empty() {
         return expanded
     }
     std.path.join(cwd, expanded)

@@ -128,6 +128,12 @@ pub(crate) fn scope_for(root: &Path) -> Result<[u8; 32], String> {
     let mut domain = b"baku/farm/names/1".to_vec();
     for path in [&state, root, &config, &config_file] {
         domain.push(0);
+        #[cfg(windows)]
+        {
+            let norm: PathBuf = path.components().collect();
+            domain.extend_from_slice(norm.as_os_str().as_encoded_bytes());
+        }
+        #[cfg(not(windows))]
         domain.extend_from_slice(path.as_os_str().as_encoded_bytes());
     }
     let digest = Sha256::digest(&domain);

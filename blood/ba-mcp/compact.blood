@@ -541,12 +541,12 @@ pub fn confine_under(root: str, rel: str) -> Result<str, str> needs { std.sys.Fs
         .Ok(b) => b,
         .Err(e) => return .Err("invalid root '${root}': ${mc_io_text(e)}"),
     }
-    let candidate = if std.path.is_abs(rel.clone()) {
+    let candidate = if std.path.is_abs_in(std.path.host_flavor(), rel.clone()) {
         rel.clone()
     } else {
         std.path.join(base.clone(), rel.clone())
     }
-    let parent = match std.path.parent_view(candidate.clone()) {
+    let parent = match std.path.parent_view_in(std.path.host_flavor(), candidate.clone()) {
         .Some(p) => p.to_owned(),
         .None => return .Err("invalid path '${rel}'"),
     }
@@ -558,7 +558,7 @@ pub fn confine_under(root: str, rel: str) -> Result<str, str> needs { std.sys.Fs
     if !mc_path_under(canon_parent.clone(), base.clone()) {
         return .Err("path '${rel}' escapes root '${base}'")
     }
-    let file_name = match std.path.file_name_view(candidate.clone()) {
+    let file_name = match std.path.file_name_view_in(std.path.host_flavor(), candidate.clone()) {
         .Some(f) => f.to_owned(),
         .None => return .Err("missing filename in '${rel}'"),
     }
@@ -725,7 +725,7 @@ priv fn mc_attach_result_images(parsed: std.json.Value, extra: Vec<str>, base: s
             .Err(_) => {
                 match exempt_dir {
                     .Some(ex) => {
-                        if std.path.is_abs(cand.clone()) {
+                        if std.path.is_abs_in(std.path.host_flavor(), cand.clone()) {
                             match confine_under(ex.clone(), cand.clone()) {
                                 .Ok(c) => { resolved_opt = .Some(c) }
                                 .Err(_) => {}

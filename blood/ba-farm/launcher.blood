@@ -560,7 +560,7 @@ priv fn launch_env_list_set(mut list: Vec<str>, key: str, value: str) {
 }
 
 priv fn launch_parent_dir(path: str) -> str {
-    let p = try { std.path.parent(path.clone())? } catch {
+    let p = try { std.path.parent_in(std.path.host_flavor(), path.clone())? } catch {
         _ => return ""
     }
     p

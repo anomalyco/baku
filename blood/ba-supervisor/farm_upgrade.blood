@@ -22,14 +22,14 @@ priv fn fupg_daemon_name() -> str {
 }
 
 priv fn fupg_parent(path: str) -> Option<str> {
-    match std.path.parent_view(path.clone()) {
+    match std.path.parent_view_in(std.path.host_flavor(), path.clone()) {
         .Some(v) => .Some(v.to_owned()),
         .None => .None
     }
 }
 
 priv fn fupg_file_name(path: str) -> Option<str> {
-    match std.path.file_name_view(path.clone()) {
+    match std.path.file_name_view_in(std.path.host_flavor(), path.clone()) {
         .Some(v) => .Some(v.to_owned()),
         .None => .None
     }

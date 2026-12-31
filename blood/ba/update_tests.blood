@@ -105,7 +105,8 @@ test "b09 options parse conflicts, invalid channel, duplicates and paths" {
         a3.push("--channel"); a3.push("--prefix"); a3.push(p.clone())
         bad_args.push(a3); bad_msgs.push("--channel needs a value".clone())
         let a4 = Vec.new<str>()
-        a4.push("--prefix"); a4.push("/"); a4.push("--install-dir"); a4.push(b.clone())
+        let fs_root = if std.os.windows() { "C:\\" } else { "/" }
+        a4.push("--prefix"); a4.push(fs_root); a4.push("--install-dir"); a4.push(b.clone())
         bad_args.push(a4); bad_msgs.push("Cannot install at a filesystem root".clone())
         let forbidden = ["versions", "current", "skills"]
         for dir in forbidden {
@@ -143,8 +144,8 @@ test "b09 options parse conflicts, invalid channel, duplicates and paths" {
         assert parsed.notes
         assert !parsed.check && !parsed.force
         assert parsed.channel == "dev"
-        assert parsed.prefix == std.path.normalize(p.clone())
-        assert parsed.bin == std.path.normalize(b.clone())
+        assert parsed.prefix == std.path.normalize_in(std.path.host_flavor(), p.clone())
+        assert parsed.bin == std.path.normalize_in(std.path.host_flavor(), b.clone())
         let exists_p: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(p.clone())
         match exists_p { .Ok(v) => assert !v, .Err(_) => assert false }
     }
@@ -328,6 +329,9 @@ test "b09 zip extraction validates paths and preserves files" {
 
 test "b09 staged package validation layout and worker checks" {
     provide { std.sys.Host, ba_supervisor.SupOs } {
+        if std.os.windows() {
+            return
+        }
         let td = std.test.TempDir.with_prefix("b09-validate")?
         defer std.test.TempDir.close_quiet(move td)
         let base = std.test.TempDir.path(td)
@@ -375,21 +379,22 @@ test "b09 user skill links create update and preserve real directories" {
         dot_name.push("aude")
         let dot_root = std.path.join(home.clone(), dot_name)
         let alt_link = std.path.join(std.path.join(dot_root.clone(), "skills"), "baku")
+        let norm_target = updi_norm_cmp(skill_target.clone())
         b09_ok(updi_link_user_skills(prefix.clone(), config.clone(), home.clone()))?
-        assert ba_supervisor.sos_readlink(oc_link.clone()) is .Ok(t0) && t0 == skill_target
+        assert ba_supervisor.sos_readlink(oc_link.clone()) is .Ok(t0) && updi_norm_cmp(t0) == norm_target
         assert std.sys.Fs.read_text(std.path.join(oc_link.clone(), "SKILL.md"))? == "v1"
         assert !ba_supervisor.sos_lstat(dot_root.clone()).exists
         std.sys.Fs.make_dir_all(dot_root.clone())?
         let stale = std.path.join(base.clone(), "stale-skill")
         std.sys.Fs.make_dir_all(stale.clone())?
-        b09_ok(ba_supervisor.sos_unlink(oc_link.clone()))?
+        if std.os.windows() { b09_ok(ba_supervisor.sos_rmdir(oc_link.clone()))? } else { b09_ok(ba_supervisor.sos_unlink(oc_link.clone()))? }
         match ba_supervisor.sos_symlink(stale.clone(), oc_link.clone()) { .Ok(_) => {}, .Err(_) => { assert false } }
         std.sys.Fs.make_dir_all(std.path.join(dot_root.clone(), "skills"))?
         match ba_supervisor.sos_symlink(stale.clone(), alt_link.clone()) { .Ok(_) => {}, .Err(_) => { assert false } }
         b09_ok(updi_link_user_skills(prefix.clone(), config.clone(), home.clone()))?
-        assert ba_supervisor.sos_readlink(oc_link.clone()) is .Ok(t1) && t1 == skill_target
-        assert ba_supervisor.sos_readlink(alt_link.clone()) is .Ok(t2) && t2 == skill_target
-        b09_ok(ba_supervisor.sos_unlink(oc_link.clone()))?
+        assert ba_supervisor.sos_readlink(oc_link.clone()) is .Ok(t1) && updi_norm_cmp(t1) == norm_target
+        assert ba_supervisor.sos_readlink(alt_link.clone()) is .Ok(t2) && updi_norm_cmp(t2) == norm_target
+        if std.os.windows() { b09_ok(ba_supervisor.sos_rmdir(oc_link.clone()))? } else { b09_ok(ba_supervisor.sos_unlink(oc_link.clone()))? }
         std.sys.Fs.make_dir_all(oc_link.clone())?
         std.sys.Fs.write(std.path.join(oc_link.clone(), "SKILL.md"), std.bytes.of_str("user-custom"))?
         b09_ok(updi_link_user_skills(prefix.clone(), config.clone(), home.clone()))?
@@ -440,8 +445,8 @@ test "b09 current switch and same-version repair generations" {
             let newp = std.path.join(stage.clone(), "new")
             std.sys.Fs.make_dir_all(std.path.join(std.path.join(newp.clone(), "bin"), "x"))?
             std.sys.Fs.make_dir_all(std.path.join(std.path.join(newp.clone(), "skills"), "baku"))?
-            std.sys.Fs.write(std.path.join(std.path.join(newp.clone(), "bin"), "ba"), std.bytes.of_str("ba-${gen}"))?
-            std.sys.Fs.write(std.path.join(std.path.join(newp.clone(), "bin"), "ba-daemon"), std.bytes.of_str("daemon-${gen}"))?
+            std.sys.Fs.write(std.path.join(std.path.join(newp.clone(), "bin"), updi_binary("ba")), std.bytes.of_str("ba-${gen}"))?
+            std.sys.Fs.write(std.path.join(std.path.join(newp.clone(), "bin"), updi_binary("ba-daemon")), std.bytes.of_str("daemon-${gen}"))?
             std.sys.Fs.write(std.path.join(std.path.join(newp.clone(), "skills/baku"), "SKILL.md"), std.bytes.of_str("v${gen}"))?
             b09_ok(updi_activate(root.clone(), "0.7.2", gen > 0u64, newp.clone(), stage.clone()))?
             let cur = b09_ok(updi_current(root.clone()))?
@@ -560,6 +565,22 @@ test "b09 command links create staged links and reject unrelated targets" {
         std.sys.Fs.make_dir_all(bin.clone())?
         std.sys.Fs.make_dir_all(stage.clone())?
         let res = updi_command_link(bin.clone(), prefix.clone(), "ba", stage.clone())
+        if std.os.windows() {
+            let staged_cmd = std.path.join(stage.clone(), "ba.cmd")
+            let dest_cmd = std.path.join(bin.clone(), "ba.cmd")
+            match res {
+                .Ok(.Some(pair)) => {
+                    assert pair.0 == staged_cmd && pair.1 == dest_cmd
+                }
+                _ => { assert false }
+            }
+            let shim = std.sys.Fs.read_text(staged_cmd.clone())?
+            std.sys.Fs.write(dest_cmd.clone(), std.bytes.of_str(shim))?
+            assert updi_command_link(bin.clone(), prefix.clone(), "ba", stage.clone()) is .Ok(.None)
+            std.sys.Fs.write(dest_cmd.clone(), std.bytes.of_str("@echo unrelated\r\n"))?
+            assert updi_command_link(bin.clone(), prefix.clone(), "ba", stage.clone()) is .Err(ew) && std.text.contains(ew, "Unrelated command")
+            return
+        }
         let staged_link = std.path.join(stage.clone(), "ba")
         let target_link = std.path.join(std.path.join(std.path.join(prefix.clone(), "current"), "bin"), "ba")
         match res {

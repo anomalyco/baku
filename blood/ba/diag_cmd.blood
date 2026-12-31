@@ -524,7 +524,7 @@ priv fn dg_collect_dir(
             }
         } else {
             let is_bperf = false
-            if std.path.extension_view(path.clone()) is .Some(ext) {
+            if std.path.extension_view_in(std.path.host_flavor(), path.clone()) is .Some(ext) {
                 if std.text.eq_ignore_ascii_case(ext, "bperf") {
                     is_bperf = true
                 }
@@ -690,7 +690,7 @@ priv fn dg_load_captures(files: Vec<str>) -> Result<Vec<DgCapture>, CliError> ne
         let role = batches[0].header.role
         let session = batches[0].header.session.clone()
         let pid = batches[0].header.pid
-        let filename = if std.path.file_name_view(path.clone()) is .Some(name) {
+        let filename = if std.path.file_name_view_in(std.path.host_flavor(), path.clone()) is .Some(name) {
             name.to_owned()
         } else {
             path.clone()

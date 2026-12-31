@@ -226,12 +226,15 @@ pub fn boot_wait_ready(pid: u32, log_path: str, log_start: u64, stall_ms: u64, r
     let progressed = sos_mono_ms()
     loop {
         let (kind, val) = sos_waitpid_nb(pid)
-        if kind == 1i32 || kind == 2i32 {
+        let gone = kind == 3i32 || (kind == -1i32 && !sos_proc_alive(pid, 0u64))
+        if kind == 1i32 || kind == 2i32 || gone {
             let _ = boot_log_advance(mut blog)
             let status = if kind == 1i32 {
                 "exit code: ${val}"
-            } else {
+            } else if kind == 2i32 {
                 "signal: ${val}"
+            } else {
+                "exited (status unavailable)".clone()
             }
             let err = SupError.daemon_exited(pid, blog.stage, status, log_path.clone(),
                 boot_log_tail(blog, LOG_TAIL_BYTES))
@@ -253,7 +256,7 @@ pub fn boot_wait_ready(pid: u32, log_path: str, log_start: u64, stall_ms: u64, r
                 let reaped = false
                 while sos_mono_ms() < until {
                     let (k, _) = sos_waitpid_nb(pid)
-                    if k == 1i32 || k == 2i32 {
+                    if k == 1i32 || k == 2i32 || k == 3i32 || (k == -1i32 && !sos_proc_alive(pid, 0u64)) {
                         reaped = true
                         break
                     }
@@ -261,8 +264,18 @@ pub fn boot_wait_ready(pid: u32, log_path: str, log_start: u64, stall_ms: u64, r
                 }
                 if !reaped {
                     let _ = sos_proc_signal(pid, 0u64, true)
-                    let (k, _) = sos_waitpid_nb(pid)
-                    let _ = k
+                    let kill_until = sos_mono_ms() + 250u64
+                    while sos_mono_ms() < kill_until {
+                        let (k, _) = sos_waitpid_nb(pid)
+                        if k == 1i32 || k == 2i32 || k == 3i32 || (k == -1i32 && !sos_proc_alive(pid, 0u64)) {
+                            reaped = true
+                            break
+                        }
+                        sos_sleep_ms(5u64)
+                    }
+                    if !reaped {
+                        let _ = sos_reap_child_async(pid, "".clone())
+                    }
                 }
                 let err = SupError.boot_stalled(pid, blog.stage, budget.to_f64() / 1000.0,
                     log_path.clone(), boot_log_tail(blog, LOG_TAIL_BYTES))

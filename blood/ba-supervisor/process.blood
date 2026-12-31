@@ -23,7 +23,7 @@ pub fn process_open_no_follow(path: str, create: bool) -> Result<i64, str> needs
 }
 
 pub fn process_open_path(path: str) -> Result<i64, str> needs { SupOs, std.sys.Fs } {
-    match std.path.parent_view(path.clone()) {
+    match std.path.parent_view_in(std.path.host_flavor(), path.clone()) {
         .Some(p) => {
             if p.len() > 0u64 {
                 let _ = try { std.sys.Fs.make_dir_all(p.to_owned())? } catch { std.sys.IoError { .. } => {

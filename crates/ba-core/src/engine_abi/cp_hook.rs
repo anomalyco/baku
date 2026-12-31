@@ -25,6 +25,7 @@ pub const CP_SPEC_VALIDATE_SCHEMA: u32 = 2;
 pub const CP_SPEC_VALIDATE_BMESH_OP: u32 = 3;
 pub const CP_SPEC_WRITES_SCENE: u32 = 4;
 pub const CP_SPEC_CHECK_RESULT: u32 = 5;
+pub const CP_SPEC_ADMIT_DESCRIBABLE: u32 = 6;
 pub const CP_GPU_SLOT_ENQUEUE: u32 = 10;
 pub const CP_GPU_SLOT_POLL: u32 = 11;
 pub const CP_GPU_SLOT_CANCEL: u32 = 12;

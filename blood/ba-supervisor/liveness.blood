@@ -23,7 +23,7 @@ pub struct OwnedDir {
 }
 
 pub fn file_lock_acquire(path: str) -> Result<FileLock, str> needs { SupOs, std.sys.Fs } {
-    match std.path.parent_view(path.clone()) {
+    match std.path.parent_view_in(std.path.host_flavor(), path.clone()) {
         .Some(p) => {
             if p.len() > 0u64 {
                 let r = try { std.sys.Fs.make_dir_all(p.to_owned())? } catch { std.sys.IoError { .. } => {
@@ -46,7 +46,7 @@ pub fn file_lock_acquire(path: str) -> Result<FileLock, str> needs { SupOs, std.
 }
 
 pub fn file_lock_try(path: str) -> Result<Option<FileLock>, str> needs { SupOs, std.sys.Fs } {
-    match std.path.parent_view(path.clone()) {
+    match std.path.parent_view_in(std.path.host_flavor(), path.clone()) {
         .Some(p) => {
             if p.len() > 0u64 {
                 let r = try { std.sys.Fs.make_dir_all(p.to_owned())? } catch { std.sys.IoError { .. } => {
@@ -97,7 +97,7 @@ pub fn life_lock_record_json(pid: u32) -> str needs { SupOs } {
 }
 
 pub fn life_lock_acquire(path: str) -> Result<FileLock, str> needs { SupOs, std.sys.Fs } {
-    match std.path.parent_view(path.clone()) {
+    match std.path.parent_view_in(std.path.host_flavor(), path.clone()) {
         .Some(p) => {
             if p.len() > 0u64 {
                 let _ = try { std.sys.Fs.make_dir_all(p.to_owned())? } catch { std.sys.IoError { .. } => {} }

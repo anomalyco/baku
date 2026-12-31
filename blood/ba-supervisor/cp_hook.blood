@@ -19,9 +19,57 @@ pub fn ba_sup_cp_cb(ctx: u64, op: u32) -> i32 {
     }
 }
 
-pub fn install_cp_hook() needs { SupOs, SupSyms, ba_bridge.Bridge } {
+// Control-plane hook opcodes (must match crates/ba-core/src/engine_abi/cp_hook.rs
+// and blood/ba_bridge/bridge.blood). Kept here so ba_supervisor builds as a
+// standalone cdylib without linking libba_ffi.
+pub const CP_NOOP: u32 = 0
+pub const CP_SPEC_ADMIT: u32 = 1
+pub const CP_SPEC_VALIDATE_SCHEMA: u32 = 2
+pub const CP_SPEC_VALIDATE_BMESH_OP: u32 = 3
+pub const CP_SPEC_WRITES_SCENE: u32 = 4
+pub const CP_SPEC_CHECK_RESULT: u32 = 5
+pub const CP_SPEC_ADMIT_DESCRIBABLE: u32 = 6
+pub const CP_GPU_SLOT_ENQUEUE: u32 = 10
+pub const CP_GPU_SLOT_POLL: u32 = 11
+pub const CP_GPU_SLOT_CANCEL: u32 = 12
+pub const CP_GPU_SLOT_RELEASE: u32 = 13
+pub const CP_GPU_SLOT_RESERVE_UPDATE: u32 = 14
+pub const CP_GPU_SLOT_STATES: u32 = 15
+pub const CP_GPU_SLOT_VRAM_PRESSURE: u32 = 16
+pub const CP_GPU_SLOT_IDLE_REG: u32 = 17
+pub const CP_GPU_SLOT_IDLE_DROP: u32 = 18
+pub const CP_GPU_SLOT_IDLE_CHECK: u32 = 19
+pub const CP_GPU_GATE_ENTER: u32 = 20
+pub const CP_PERMIT_ACQUIRE: u32 = 21
+pub const CP_PERMIT_OP: u32 = 22
+pub const CP_SESSION_PROBE: u32 = 23
+pub const CP_PARK_QUERY: u32 = 24
+pub const CP_PARK_BEGIN: u32 = 25
+pub const CP_PARK_FINISH: u32 = 26
+pub const CP_PARK_ABORT: u32 = 27
+pub const CP_PARK_PREVIEWS: u32 = 28
+pub const CP_SHADER_CACHE: u32 = 29
+pub const CP_FARM_FOREGROUND: u32 = 30
+pub const CP_FARM_PUBLISH: u32 = 31
+pub const CP_TASKS_PRODUCER: u32 = 32
+pub const CP_BOOT_STAGE: u32 = 33
+pub const CP_RUNTIME_FS_NET: u32 = 34
+pub const CP_MEMORY_INFO: u32 = 35
+
+/// Register `ba_sup_cp_cb` with the C trampoline and return the `CpHookFn`
+/// address to pass to `ba_eng_install_cp_hook`.
+pub fn cp_hook_tramp_addr() -> u64 needs { SupOs, SupSyms } {
     SupOs.set_cp_cb(std.ffi.CFn.raw(SupSyms.cp_cb_sym()))
-    ba_bridge.Bridge.eng_install_cp_hook(SupOs.cp_tramp_addr(), 0u64)
+    SupOs.cp_tramp_addr()
+}
+
+/// Standalone cdylib entry point for Rust engine unit tests (`cargo test`):
+/// wires `ba_sup_cp_cb` into the C trampoline and returns the `CpHookFn` pointer.
+@export("ba_sup_cp_hook_init")
+pub fn ba_sup_cp_hook_init() -> u64 {
+    provide { SupOs, SupSyms } {
+        cp_hook_tramp_addr()
+    }
 }
 
 // -- small wire helpers ----------------------------------------------------------------------
@@ -192,7 +240,14 @@ priv fn cph_sort_strs(mut xs: Vec<str>) {
 
 // -- specification ops (1..=5) ---------------------------------------------------------------
 
-priv fn cph_spec_admit(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+priv fn cph_find_describable(cmd: str) -> Option<ba_spec.CommandSpec> {
+    match ba_spec.SpecRegistry.find_command(cmd.clone()) {
+        .Some(s) => .Some(s),
+        .None => ba_spec.SpecRegistry.find_script_function(cmd),
+    }
+}
+
+priv fn cph_spec_admit(input: [u8], allow_script_fn: bool) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     let (cmd, at) = match cph_rd_str(input, 0u64, "cmd") {
         .Ok(v) => v,
         .Err(e) => { return cph_malformed(e) }
@@ -208,7 +263,12 @@ priv fn cph_spec_admit(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.En
         .Ok(v) => v,
         .Err(e) => { return cph_malformed(e) }
     }
-    let spec = match ba_spec.SpecRegistry.find_command(cmd.clone()) {
+    let found = if allow_script_fn {
+        cph_find_describable(cmd.clone())
+    } else {
+        ba_spec.SpecRegistry.find_command(cmd.clone())
+    }
+    let spec = match found {
         .Some(s) => s,
         .None => {
             let out = Vec.with_capacity<u8>(1u64)
@@ -355,7 +415,7 @@ priv fn cph_spec_check_result(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std
         .Ok(v) => v,
         .Err(e) => { return cph_malformed(e) }
     }
-    match ba_spec.SpecRegistry.find_command(cmd.clone()) {
+    match cph_find_describable(cmd.clone()) {
         .None => cph_domain_err("no spec for '${cmd}'"),
         .Some(spec) => {
             let errors = ba_spec.validate_params(result, spec.result_schema.clone())
@@ -1130,97 +1190,100 @@ priv fn cph_memory_info(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.E
 
 priv fn cph_dispatch(op: u32) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     let input = sos_cb_in()
-    if op == ba_bridge.CP_SPEC_ADMIT {
-        return cph_spec_admit(input)
+    if op == CP_SPEC_ADMIT {
+        return cph_spec_admit(input, false)
     }
-    if op == ba_bridge.CP_SPEC_VALIDATE_SCHEMA {
+    if op == CP_SPEC_ADMIT_DESCRIBABLE {
+        return cph_spec_admit(input, true)
+    }
+    if op == CP_SPEC_VALIDATE_SCHEMA {
         return cph_spec_validate_schema(input)
     }
-    if op == ba_bridge.CP_SPEC_VALIDATE_BMESH_OP {
+    if op == CP_SPEC_VALIDATE_BMESH_OP {
         return cph_spec_validate_bmesh_op(input)
     }
-    if op == ba_bridge.CP_SPEC_WRITES_SCENE {
+    if op == CP_SPEC_WRITES_SCENE {
         return cph_spec_writes_scene(input)
     }
-    if op == ba_bridge.CP_SPEC_CHECK_RESULT {
+    if op == CP_SPEC_CHECK_RESULT {
         return cph_spec_check_result(input)
     }
-    if op == ba_bridge.CP_GPU_SLOT_ENQUEUE {
+    if op == CP_GPU_SLOT_ENQUEUE {
         return cph_gpu_slot_enqueue(input)
     }
-    if op == ba_bridge.CP_GPU_SLOT_POLL {
+    if op == CP_GPU_SLOT_POLL {
         return cph_gpu_slot_poll(input)
     }
-    if op == ba_bridge.CP_GPU_SLOT_CANCEL {
+    if op == CP_GPU_SLOT_CANCEL {
         return cph_gpu_slot_cancel(input)
     }
-    if op == ba_bridge.CP_GPU_SLOT_RELEASE {
+    if op == CP_GPU_SLOT_RELEASE {
         return cph_gpu_slot_release(input)
     }
-    if op == ba_bridge.CP_GPU_SLOT_RESERVE_UPDATE {
+    if op == CP_GPU_SLOT_RESERVE_UPDATE {
         return cph_gpu_slot_reserve_update(input)
     }
-    if op == ba_bridge.CP_GPU_SLOT_STATES {
+    if op == CP_GPU_SLOT_STATES {
         return cph_gpu_slot_states(input)
     }
-    if op == ba_bridge.CP_GPU_SLOT_VRAM_PRESSURE {
+    if op == CP_GPU_SLOT_VRAM_PRESSURE {
         return cph_gpu_slot_vram_pressure(input)
     }
-    if op == ba_bridge.CP_GPU_SLOT_IDLE_REG {
+    if op == CP_GPU_SLOT_IDLE_REG {
         return cph_gpu_slot_idle_reg(input)
     }
-    if op == ba_bridge.CP_GPU_SLOT_IDLE_DROP {
+    if op == CP_GPU_SLOT_IDLE_DROP {
         return cph_gpu_slot_idle_drop(input)
     }
-    if op == ba_bridge.CP_GPU_SLOT_IDLE_CHECK {
+    if op == CP_GPU_SLOT_IDLE_CHECK {
         return cph_gpu_slot_idle_check(input)
     }
-    if op == ba_bridge.CP_GPU_GATE_ENTER {
+    if op == CP_GPU_GATE_ENTER {
         return cph_gpu_gate_enter(input)
     }
-    if op == ba_bridge.CP_PERMIT_ACQUIRE {
+    if op == CP_PERMIT_ACQUIRE {
         return cph_permit_acquire(input)
     }
-    if op == ba_bridge.CP_PERMIT_OP {
+    if op == CP_PERMIT_OP {
         return cph_permit_op(input)
     }
-    if op == ba_bridge.CP_SESSION_PROBE {
+    if op == CP_SESSION_PROBE {
         return cph_session_probe(input)
     }
-    if op == ba_bridge.CP_PARK_QUERY {
+    if op == CP_PARK_QUERY {
         return cph_park_query(input)
     }
-    if op == ba_bridge.CP_PARK_BEGIN {
+    if op == CP_PARK_BEGIN {
         return cph_park_begin(input)
     }
-    if op == ba_bridge.CP_PARK_FINISH {
+    if op == CP_PARK_FINISH {
         return cph_park_finish(input)
     }
-    if op == ba_bridge.CP_PARK_ABORT {
+    if op == CP_PARK_ABORT {
         return cph_park_abort(input)
     }
-    if op == ba_bridge.CP_PARK_PREVIEWS {
+    if op == CP_PARK_PREVIEWS {
         return cph_park_previews(input)
     }
-    if op == ba_bridge.CP_SHADER_CACHE {
+    if op == CP_SHADER_CACHE {
         return cph_shader_cache(input)
     }
-    if op == ba_bridge.CP_FARM_FOREGROUND {
+    if op == CP_FARM_FOREGROUND {
         return cph_farm_foreground(input)
     }
-    if op == ba_bridge.CP_FARM_PUBLISH {
+    if op == CP_FARM_PUBLISH {
         return cph_farm_publish(input)
     }
-    if op == ba_bridge.CP_TASKS_PRODUCER {
+    if op == CP_TASKS_PRODUCER {
         return cph_tasks_producer(input)
     }
-    if op == ba_bridge.CP_BOOT_STAGE {
+    if op == CP_BOOT_STAGE {
         return cph_boot_stage(input)
     }
-    if op == ba_bridge.CP_RUNTIME_FS_NET {
+    if op == CP_RUNTIME_FS_NET {
         return cph_runtime_fs_net(input)
     }
-    if op == ba_bridge.CP_MEMORY_INFO {
+    if op == CP_MEMORY_INFO {
         return cph_memory_info(input)
     }
     cph_malformed("unknown control-plane op ${op}")

@@ -6,8 +6,8 @@
 //! handlers can still be exercised directly.
 
 use ba_core::engine_abi::cp_hook::{
-    self, CP_SPEC_ADMIT, CP_SPEC_CHECK_RESULT, CP_SPEC_VALIDATE_BMESH_OP,
-    CP_SPEC_VALIDATE_SCHEMA, CP_SPEC_WRITES_SCENE,
+    self, CP_SPEC_ADMIT, CP_SPEC_ADMIT_DESCRIBABLE, CP_SPEC_CHECK_RESULT,
+    CP_SPEC_VALIDATE_BMESH_OP, CP_SPEC_VALIDATE_SCHEMA, CP_SPEC_WRITES_SCENE,
 };
 use serde_json::{Value, json};
 
@@ -193,6 +193,8 @@ fn out_text(out: &[u8]) -> String {
 }
 
 fn call(op: u32, input: &[u8]) -> Option<(i32, Vec<u8>)> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::test_cp_hook::ensure();
     if !cp_hook::is_installed() {
         return None;
     }
@@ -201,10 +203,20 @@ fn call(op: u32, input: &[u8]) -> Option<(i32, Vec<u8>)> {
 
 /// Admit `cmd` with `params` through `CP_SPEC_ADMIT`; `None` when no hook is installed.
 pub fn admit_via_hook(cmd: &str, params: &Value) -> Option<AdmitResult> {
+    admit_with_op(CP_SPEC_ADMIT, cmd, params)
+}
+
+/// Validate `cmd` (wire command or describable script function such as `cloth.solve`)
+/// against its published spec through `CP_SPEC_ADMIT_DESCRIBABLE`.
+pub fn admit_describable_via_hook(cmd: &str, params: &Value) -> Option<AdmitResult> {
+    admit_with_op(CP_SPEC_ADMIT_DESCRIBABLE, cmd, params)
+}
+
+fn admit_with_op(op: u32, cmd: &str, params: &Value) -> Option<AdmitResult> {
     let mut input = Vec::new();
     push_lp_str(&mut input, cmd);
     push_lp(&mut input, &encode_json(params));
-    let (rc, out) = call(CP_SPEC_ADMIT, &input)?;
+    let (rc, out) = call(op, &input)?;
     if rc != 0 {
         return Some(AdmitResult::Invalid {
             message: out_text(&out),

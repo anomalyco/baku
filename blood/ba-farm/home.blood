@@ -1538,7 +1538,7 @@ priv fn home_ext_root_for_path(path: str) -> Option<str> needs { std.sys.Fs } {
         if !home_fs_exists(clean.clone()) {
             return .None
         }
-        let p_opt: Option<str> = try { .Some(std.path.parent(clean.clone())?) } catch { _ => .None }
+        let p_opt: Option<str> = try { .Some(std.path.parent_in(std.path.host_flavor(), clean.clone())?) } catch { _ => .None }
         if p_opt is .Some(p) {
             return .Some(p)
         }

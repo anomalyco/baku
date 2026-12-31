@@ -705,9 +705,9 @@ priv fn sess_comparable(path: str) -> str needs { std.sys.Fs } {
         return resolved
     }
     if ba_protocol.is_absolute_path(path.clone()) {
-        std.path.normalize(path)
+        std.path.normalize_in(std.path.host_flavor(), path)
     } else {
-        std.path.normalize(sess_abs_cwd(path))
+        std.path.normalize_in(std.path.host_flavor(), sess_abs_cwd(path))
     }
 }
 
@@ -1839,7 +1839,7 @@ priv fn sess_try_logical_result(
 // --- run_command / daemon_command -----------------------------------------------------------
 
 priv fn sess_parent_str(path: str) -> Option<str> {
-    match std.path.parent_view(path) {
+    match std.path.parent_view_in(std.path.host_flavor(), path) {
         .Some(p) => {
             let s = p.to_owned()
             if s.len() == 0u64 { .Some("".clone()) } else { .Some(s) }
@@ -2645,12 +2645,12 @@ priv fn sess_mcp_canonical_project(path: str) -> Result<str, CliError> needs { s
         }
     }
     if st.kind is .File {
-        let name = match std.path.file_name_view(resolved.clone()) {
+        let name = match std.path.file_name_view_in(std.path.host_flavor(), resolved.clone()) {
             .Some(n) => n.to_owned()
             .None => "".clone()
         }
         if name == "project.json" {
-            if std.path.parent_view(resolved.clone()) is .Some(p) {
+            if std.path.parent_view_in(std.path.host_flavor(), resolved.clone()) is .Some(p) {
                 return .Ok(p.to_owned())
             }
         }

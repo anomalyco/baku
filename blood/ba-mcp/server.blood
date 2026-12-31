@@ -96,6 +96,7 @@ pub struct McpOptions {
     pub compact: bool
     pub edit_project: Option<str>
     pub edit_enabled: bool
+    pub extensions: Option<str>
     pub strict: bool
     pub tasks_override: Option<bool>
     pub output_schema: bool
@@ -112,6 +113,7 @@ pub fn McpOptions.default() -> McpOptions {
         compact: true,
         edit_project: .None,
         edit_enabled: false,
+        extensions: .None,
         strict: false,
         tasks_override: .None,
         output_schema: true,
@@ -1356,7 +1358,7 @@ priv fn mss_blood_preview_base(arguments: std.json.Value) -> str needs { std.sys
     let cwd = server_cwd.clone()
     if ba_protocol.json_str(arguments.clone(), "cwd") is .Some(raw) {
         if raw.len() > 0u64 {
-            if std.path.is_abs(raw.clone()) {
+            if std.path.is_abs_in(std.path.host_flavor(), raw.clone()) {
                 cwd = raw.clone()
             } else {
                 cwd = std.path.join(server_cwd.clone(), raw.clone())
@@ -1366,7 +1368,7 @@ priv fn mss_blood_preview_base(arguments: std.json.Value) -> str needs { std.sys
     let base = cwd.clone()
     if ba_protocol.json_str(arguments.clone(), "root") is .Some(root_raw) {
         if root_raw.len() > 0u64 {
-            if std.path.is_abs(root_raw.clone()) {
+            if std.path.is_abs_in(std.path.host_flavor(), root_raw.clone()) {
                 base = root_raw.clone()
             } else {
                 base = std.path.join(cwd.clone(), root_raw.clone())
@@ -1381,7 +1383,7 @@ priv fn mss_resolve_preview_path(raw: str, base: str) -> str needs { std.sys.Env
         return raw.clone()
     }
     let expanded = ba_protocol.expand_home(raw.clone())
-    if std.path.is_abs(expanded.clone()) {
+    if std.path.is_abs_in(std.path.host_flavor(), expanded.clone()) {
         return expanded.clone()
     }
     std.path.join(base.clone(), expanded.clone())

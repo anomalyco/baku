@@ -61,7 +61,7 @@ fn capture_farm_env() -> Result<ba_farm.FarmEnv, ba_farm.FarmError>
 pub fn main() -> u8 {
     provide { ba_supervisor.SupOs, ba_supervisor.SupSyms, ba_bridge.Bridge, baku_client.SceneSocket, std.os.Libc, std.sys.Host, std.sys.Threads.Live, ba_farm.FarmOs, ba_farm.Iroh, ba_farm.FarmTransport.Iroh, tls.Unaudited } {
         std.sys.Process.ignore_sigpipe()
-        ba_supervisor.install_cp_hook()
+        ba_bridge.Bridge.eng_install_cp_hook(ba_supervisor.cp_hook_tramp_addr(), 0u64)
         let farm_env_res = capture_farm_env()
         let farm_env = match farm_env_res {
             .Ok(e) => e

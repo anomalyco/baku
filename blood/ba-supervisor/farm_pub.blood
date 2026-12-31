@@ -224,14 +224,14 @@ priv fn fpub_try_exists(path: str) -> Result<bool, str> needs { std.sys.Fs } {
 }
 
 priv fn fpub_parent(path: str) -> Result<str, str> {
-    match std.path.parent_view(path.clone()) {
+    match std.path.parent_view_in(std.path.host_flavor(), path.clone()) {
         .Some(v) => .Ok(v.to_owned()),
         .None => .Err("invalid input")
     }
 }
 
 priv fn fpub_file_name(path: str) -> Result<str, str> {
-    match std.path.file_name_view(path.clone()) {
+    match std.path.file_name_view_in(std.path.host_flavor(), path.clone()) {
         .Some(v) => .Ok(v.to_owned()),
         .None => .Err("invalid input")
     }

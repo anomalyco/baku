@@ -129,6 +129,7 @@ pub const CP_SPEC_VALIDATE_SCHEMA: u32 = 2    // in: lp(val_json)+lp(schema_json
 pub const CP_SPEC_VALIDATE_BMESH_OP: u32 = 3  // in: lp(op_name)+lp(op_json) -> out: 0+BSL1(avail) | 1+lp(schema_json)+BSL1(errors)
 pub const CP_SPEC_WRITES_SCENE: u32 = 4       // in: lp(cmd)+lp(params_json) -> out: u8 (0/1)
 pub const CP_SPEC_CHECK_RESULT: u32 = 5       // in: lp(cmd)+lp(result_json) -> out: BSL1(errors)
+pub const CP_SPEC_ADMIT_DESCRIBABLE: u32 = 6  // same as CP_SPEC_ADMIT, also matching script functions (describable)
 pub const CP_GPU_SLOT_ENQUEUE: u32 = 10       // in: JSON SlotRequest -> out: u64 LE waiter_handle (rc=0) or err msg (rc=1)
 pub const CP_GPU_SLOT_POLL: u32 = 11          // in: waiter_handle:u64+has_free:u8+free_mib:u64 -> out: tag:u8 (0=waiting+lp(Waiting JSON), 1=admitted+lp(Admission JSON incl slot_handle,res_handle))
 pub const CP_GPU_SLOT_CANCEL: u32 = 12        // in: waiter_handle:u64 -> releases ticket

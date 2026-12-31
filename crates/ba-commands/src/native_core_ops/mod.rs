@@ -332,24 +332,20 @@ mod tests {
             )
             .unwrap();
         assert_eq!(admitted.cmd(), "spatial.clearance");
-        if ba_core::engine_abi::cp_hook::is_installed() {
-            assert_eq!(
-                admitted.params(),
-                &json!({"a": "Cube", "b": "Other", "frame": 7})
-            );
-        }
+        assert_eq!(
+            admitted.params(),
+            &json!({"a": "Cube", "b": "Other", "frame": 7})
+        );
         assert_eq!(
             reg.admit("session.ping", &Value::Null, &specs)
                 .unwrap()
                 .params(),
             &json!({})
         );
-        if ba_core::engine_abi::cp_hook::is_installed() {
-            let refused = reg
-                .admit("spatial.clearance", &json!({"a": "Cube"}), &specs)
-                .expect_err("no second object");
-            assert_eq!(refused.code, ErrorCode::ValidationError);
-        }
+        let refused = reg
+            .admit("spatial.clearance", &json!({"a": "Cube"}), &specs)
+            .expect_err("no second object");
+        assert_eq!(refused.code, ErrorCode::ValidationError);
     }
 
     #[test]

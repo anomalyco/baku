@@ -319,6 +319,8 @@ fn capture_producer(
     paths: Vec<PathBuf>,
 ) -> Result<Value, CommandError> {
     use ba_core::engine_abi::cp_hook::{self, CP_TASKS_PRODUCER};
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::test_cp_hook::ensure();
     if !cp_hook::is_installed() {
         return Ok(json!({"content": "", "gpu": "", "fence": ""}));
     }

@@ -165,7 +165,7 @@ priv fn tska_file_hash(path: str, mut observed: Vec<(str, TskaIdentity)>) -> str
 }
 
 priv fn tska_resolve_abs(raw: str) -> str needs { std.sys.Fs } fails { ba_protocol.CommandError } {
-    if std.path.is_abs(raw) {
+    if std.path.is_abs_in(std.path.host_flavor(), raw) {
         return raw.clone()
     }
     let cwd = try { std.path.resolve(".")? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot resolve", raw.clone(), kind) }
@@ -173,6 +173,9 @@ priv fn tska_resolve_abs(raw: str) -> str needs { std.sys.Fs } fails { ba_protoc
 }
 
 priv fn tska_norm_abs(raw: str) -> str {
+    if std.os.windows() {
+        return std.path.normalize_in(std.path.host_flavor(), raw)
+    }
     let out = ""
     let parts = std.text.split(raw.clone(), "/")
     for i in 0..parts.len() {
@@ -198,7 +201,7 @@ priv fn tska_norm_abs(raw: str) -> str {
 }
 
 priv fn tska_absolute(raw: str) -> str needs { std.sys.Fs } fails { ba_protocol.CommandError } {
-    if std.path.is_abs(raw) {
+    if std.path.is_abs_in(std.path.host_flavor(), raw) {
         return tska_norm_abs(raw)
     }
     let cwd = try { std.path.resolve(".")? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot resolve", raw.clone(), kind) }
@@ -321,7 +324,7 @@ priv fn tska_capture_impl(context: std.json.Value, gpu: std.json.Value, generati
     }
     let files = Vec.new<(str, str)>()
     for p in paths_dedup {
-        if !std.path.is_abs(p.clone()) {
+        if !std.path.is_abs_in(std.path.host_flavor(), p.clone()) {
             fail tsk_invalid("Cannot resolve an external dependency; use a plain put")
         }
         let canon = try { std.path.resolve(p.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot resolve", p.clone(), kind) }
@@ -426,7 +429,7 @@ priv fn tska_key(state: State, name: str, inputs: Vec<(str, u64)>, producer: Pro
             fail tsk_invalid("input '${iname}' is stale or cancelled; publish it again")
         }
         let p = art.path.clone()
-        let ext = std.path.extension_view(p.clone())
+        let ext = std.path.extension_view_in(std.path.host_flavor(), p.clone())
         let is_blend = match ext {
             .Some(e) => std.text.eq_ignore_ascii_case(e.clone(), "blend"),
             .None => false,
@@ -615,7 +618,7 @@ priv fn tska_prepare_impl(store_dir: str, name: str, path: str, from: Vec<str>, 
         try { std.sys.Fs.make_dir_all(dir.clone())? } catch { std.sys.IoError { kind, .. } => fail tsk_io_error("cannot create", dir.clone(), kind) }
     }
     let parent = if hit {
-        match std.path.parent_view(path.clone()) {
+        match std.path.parent_view_in(std.path.host_flavor(), path.clone()) {
             .Some(p) => p.to_owned(),
             .None => fail tsk_invalid("reuse needs a file path"),
         }
@@ -656,7 +659,7 @@ priv fn tska_prepare_impl(store_dir: str, name: str, path: str, from: Vec<str>, 
 }
 
 priv fn tska_sync_parent(path: str) needs { std.sys.Fs } fails { ba_protocol.CommandError } {
-    let parent = match std.path.parent_view(path.clone()) {
+    let parent = match std.path.parent_view_in(std.path.host_flavor(), path.clone()) {
         .Some(p) => p.to_owned(),
         .None => fail tsk_invalid("a file path has no folder"),
     }
@@ -735,7 +738,7 @@ priv fn tska_publish_impl(plan: TskaPrepared, name: str, state: State, inputs: V
             },
         }
         tska_sync_parent(plan.destination.clone())?
-        let dir = match std.path.parent_view(plan.destination.clone()) { .Some(p) => p.to_owned(), .None => fail tsk_internal("store has no parent") }
+        let dir = match std.path.parent_view_in(std.path.host_flavor(), plan.destination.clone()) { .Some(p) => p.to_owned(), .None => fail tsk_internal("store has no parent") }
         tska_prune(dir, plan.destination.clone(), TSKA_LIMIT, TSKA_MAX_BLOBS)?
         return (plan.entry.clone(), .None)
     }

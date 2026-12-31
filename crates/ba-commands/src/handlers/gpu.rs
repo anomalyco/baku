@@ -532,6 +532,8 @@ pub fn vram_pressure(config: &BaConfig) -> Option<u64> {
     input.extend_from_slice(&settings.min_free_mib.to_le_bytes());
     input.push(has_free);
     input.extend_from_slice(&free.to_le_bytes());
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::test_cp_hook::ensure();
     let (rc, out) = cp_hook::call(CP_GPU_SLOT_VRAM_PRESSURE, &input)?;
     if rc != 0 {
         return None;
@@ -1101,6 +1103,8 @@ fn acquire_with(pending: Option<Settings>) -> Result<(), CommandError> {
     let Some(settings) = pending else {
         return Ok(());
     };
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::test_cp_hook::ensure();
     if !cp_hook::is_installed() {
         return Ok(());
     }
@@ -1189,6 +1193,8 @@ impl WaitSink<'_> {
 /// Who holds the GPU slots right now, for the waiting log and gpu_queue.
 fn holders(settings: &Settings, probe_sessions: bool) -> Vec<Value> {
     let own = SESSION.get().map(String::as_str);
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::test_cp_hook::ensure();
     let states = if cp_hook::is_installed() {
         let mut input = Vec::new();
         push_lp(&mut input, settings.prefix.as_os_str().as_encoded_bytes());
@@ -1287,6 +1293,8 @@ struct HolderStatus {
 
 /// Each holder's idle seconds and GPU state, probed through the supervisor hook.
 fn probe_holders(names: &[(usize, String)]) -> Vec<(usize, HolderStatus)> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::test_cp_hook::ensure();
     if names.is_empty() || !cp_hook::is_installed() {
         return Vec::new();
     }

@@ -466,7 +466,7 @@ pub fn BaConfig.save(c: BaConfig) -> Result<str, str> needs { std.sys.Env, std.s
 }
 
 pub fn BaConfig.save_to(c: BaConfig, path: str) -> Result<(), str> needs { std.sys.Fs } {
-    let parent: str = try { std.path.parent(path)? } catch { std.NotFound { .. } => "" }
+    let parent: str = try { std.path.parent_in(std.path.host_flavor(), path)? } catch { std.NotFound { .. } => "" }
     let dir: str = if parent.len() == 0 { "." } else { parent }
     if dir != "." {
         try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { kind, .. } => {
@@ -475,7 +475,7 @@ pub fn BaConfig.save_to(c: BaConfig, path: str) -> Result<(), str> needs { std.s
     }
     let text = BaConfig.to_json_pretty(c)
     text.push("\n")
-    let name: str = try { std.path.file_name(path)? } catch { std.NotFound { .. } => "config.json" }
+    let name: str = try { std.path.file_name_in(std.path.host_flavor(), path)? } catch { std.NotFound { .. } => "config.json" }
     let pid: u32 = std.os.current_pid()
     let tmp: str = ""
     let wrote: bool = false

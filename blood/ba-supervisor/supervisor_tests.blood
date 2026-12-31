@@ -477,16 +477,18 @@ test "a09 farm service renders exact definitions and checks trusted exe" {
             .Ok(v) => v,
             .Err(_) => { assert false; return }
         }
-        assert trusted == exe
+        assert std.path.normalize_in(std.path.host_flavor(), trusted) == std.path.normalize_in(std.path.host_flavor(), exe.clone())
         assert fsvc_trusted_exe("") is .Err(m0) && m0.starts_with("the daemon executable path is empty")
         assert fsvc_trusted_exe("ba-daemon") is .Err(_)
         let other = std.path.join(base.clone(), "other")
         std.sys.Fs.write(other.clone(), std.bytes.of_str("x"))?
         assert sos_chmod(other.clone(), 0o700u32) is .Ok(_)
         assert fsvc_trusted_exe(other) is .Err(_)
-        assert sos_chmod(exe.clone(), 0o770u32) is .Ok(_)
-        assert fsvc_trusted_exe(exe.clone()) is .Err(_)
-        assert sos_chmod(exe.clone(), 0o700u32) is .Ok(_)
+        if !sos_is_windows() {
+            assert sos_chmod(exe.clone(), 0o770u32) is .Ok(_)
+            assert fsvc_trusted_exe(exe.clone()) is .Err(_)
+            assert sos_chmod(exe.clone(), 0o700u32) is .Ok(_)
+        }
         let sys_exp = ""
         sys_exp.push("[Unit]\n")
         sys_exp.push("Description=Baku render farm Home service (persistent supervisor)\n")
@@ -663,5 +665,189 @@ test "a09 cp hook wire helpers and wire roundtrips" {
         assert cph_le32(0xdeadbeefu32).len() == 4u64
         let rc0 = ba_sup_cp_cb(0u64, 0u32)
         assert rc0 == 0i32
+    }
+}
+
+test "a10 nonblocking unix socket write enforces timeout on stalled peer" {
+    provide { std.sys.Host, SupOs, std.os.Libc } {
+        let td = std.test.TempDir.with_prefix("s")?
+        defer std.test.TempDir.close_quiet(move td)
+        let sock = std.path.join(std.test.TempDir.path(td), "r.sock")
+        let lfd = match sos_unix_listen(sock.clone()) {
+            .Ok(fd) => fd,
+            .Err(_) => { assert false; return }
+        }
+        let cfd = match sos_unix_connect(sock.clone(), 2000u64) {
+            .Ok(fd) => fd,
+            .Err(_) => { sos_close(lfd); assert false; return }
+        }
+        let sfd = match sos_unix_accept(lfd, 2000u64) {
+            .Ok(fd) => fd,
+            .Err(_) => { sos_close(cfd); sos_close(lfd); assert false; return }
+        }
+        // Small round-trip still works on non-blocking connected & accepted sockets.
+        let ping = std.bytes.of_str("hello-rpc")
+        assert sos_sock_write_all(cfd, ping, 2000u64) is .Ok(_)
+        match sos_sock_read_exact(sfd, 9u64, 2000u64) {
+            .Ok(.Some(got)) => assert std.text.from_utf8_lossy(got) == "hello-rpc",
+            _ => assert false
+        }
+        // Large write to a peer that never reads must time out instead of hanging.
+        let big = Vec.filled(16u64 * 1024u64 * 1024u64, 0x41u8)
+        let t0 = sos_mono_ms()
+        let wres = sos_sock_write_all(cfd, big.view_of(), 100u64)
+        let elapsed = sos_mono_ms() - t0
+        match wres {
+            .Err(e) => assert e == "timeout",
+            .Ok(_) => assert false
+        }
+        assert elapsed < 5000u64
+        // Accepted socket also stays non-blocking and enforces the write deadline.
+        let t1 = sos_mono_ms()
+        let wres2 = sos_sock_write_all(sfd, big.view_of(), 100u64)
+        let elapsed2 = sos_mono_ms() - t1
+        match wres2 {
+            .Err(e) => assert e == "timeout",
+            .Ok(_) => assert false
+        }
+        assert elapsed2 < 5000u64
+        sos_close(cfd)
+        sos_close(sfd)
+        sos_close(lfd)
+        let _ = sos_unlink(sock)
+    }
+}
+
+priv fn a10_exit_cmd(code: u32) -> (str, Vec<str>) needs { SupOs } {
+    let argv = Vec.new<str>()
+    if sos_is_windows() {
+        argv.push("/c".clone())
+        argv.push("exit".clone())
+        argv.push("${code}")
+        return ("C:\\Windows\\System32\\cmd.exe".clone(), argv)
+    }
+    argv.push("-c".clone())
+    argv.push("exit ${code}")
+    ("/bin/sh".clone(), argv)
+}
+
+test "a10 async child reaper prevents zombies and writes exit record" {
+    provide { std.sys.Host, SupOs, std.os.Libc } {
+        let td = std.test.TempDir.with_prefix("a10-reap")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let log = std.path.join(base.clone(), "child.log")
+        let exit_path = std.path.join(base.clone(), "child.exit.json")
+        let (exe, argv) = a10_exit_cmd(7u32)
+        let (pid, created) = match sos_spawn_detached(exe, argv, Vec.new<str>(), Vec.new<str>(), log, "".clone()) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return }
+        }
+        assert sos_reap_child_async(pid, exit_path.clone()) is .Ok(_)
+        let deadline = sos_mono_ms() + 5000u64
+        let raw = "".clone()
+        while sos_mono_ms() < deadline {
+            let r: Option<str> = try { .Some(std.sys.Fs.read_text(exit_path.clone())?) } catch { _ => .None }
+            if r is .Some(txt) {
+                raw = txt
+                break
+            }
+            sos_sleep_ms(10u64)
+        }
+        assert raw.len() > 0u64
+        let parsed = try { std.json.Value.parse(raw)? } catch { _ => std.json.Value.Null }
+        let rec_pid = (ba_protocol.json_obj_get(parsed.clone(), "pid") ?? .Null).as_u64() ?? 0u64
+        let rec_code = (ba_protocol.json_obj_get(parsed.clone(), "code") ?? .Null).as_i64() ?? -999i64
+        let rec_sig = ba_protocol.json_obj_get(parsed.clone(), "signal") ?? .Null
+        let rec_oom = (ba_protocol.json_obj_get(parsed.clone(), "oom_hint") ?? .Null).as_bool() ?? true
+        assert rec_pid == pid.to_u64()
+        assert rec_code == 7i64
+        assert rec_sig is .Null
+        assert !rec_oom
+        assert !sos_proc_alive(pid, created)
+        if !sos_is_windows() {
+            // Already reaped by the detached reaper thread -> waitpid fails (ECHILD), not a zombie.
+            let (wk, _) = sos_waitpid_nb(pid)
+            assert wk == -1i32
+            if SupOs.os_kind() == SOS_KIND_LINUX {
+                let proc_stat = "/proc/${pid}/stat"
+                let still = try { std.sys.Fs.exists(proc_stat)? } catch { _ => false }
+                assert !still
+            }
+        }
+    }
+}
+
+test "a10 boot_wait_ready fails fast on early daemon exit with exit code" {
+    provide { std.sys.Host, SupOs, std.os.Libc } {
+        let td = std.test.TempDir.with_prefix("a10-boot")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let log = std.path.join(base.clone(), "early.log")
+        let (exe, argv) = a10_exit_cmd(42u32)
+        let (pid, _) = match sos_spawn_detached(exe, argv, Vec.new<str>(), Vec.new<str>(), log.clone(), "".clone()) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return }
+        }
+        // Let the child exit before boot_wait_ready polls (exercises retained Windows HANDLE).
+        sos_sleep_ms(200u64)
+        let t0 = sos_mono_ms()
+        let res = boot_wait_ready(pid, log, 0u64, 30000u64) { false }
+        let elapsed = sos_mono_ms() - t0
+        assert elapsed < 5000u64
+        match res {
+            .Err(e) => {
+                assert std.text.contains(e.message.clone(), "exit code: 42")
+                assert !std.text.contains(e.message, "made no progress")
+            }
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "a10 windows junction create get and retarget roundtrip" {
+    provide { std.sys.Host, SupOs, std.os.Libc } {
+        let td = std.test.TempDir.with_prefix("a10-junc")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let dir_a = std.path.join(base.clone(), "v1")
+        let dir_b = std.path.join(base.clone(), "v2")
+        let link = std.path.join(base.clone(), "current")
+        assert sos_mkdir_0700(dir_a.clone()) is .Ok(_)
+        assert sos_mkdir_0700(dir_b.clone()) is .Ok(_)
+        if !sos_is_windows() {
+            assert sos_junction_create(dir_a, link) is .Err(_)
+            return
+        }
+        std.sys.write_text(std.path.join(dir_a.clone(), "marker.txt"), "alpha")?
+        std.sys.write_text(std.path.join(dir_b.clone(), "marker.txt"), "beta")?
+        assert sos_junction_create(dir_a.clone(), link.clone()) is .Ok(_)
+        let got_a = std.sys.Fs.read_text(std.path.join(link.clone(), "marker.txt"))?
+        assert got_a == "alpha"
+        match sos_junction_get(link.clone()) {
+            .Ok(t) => assert std.text.ends_with(std.text.ascii_lower_str(t), "\\v1"),
+            .Err(_) => assert false
+        }
+        assert sos_junction_retarget(link.clone(), dir_b.clone()) is .Ok(_)
+        let got_b = std.sys.Fs.read_text(std.path.join(link.clone(), "marker.txt"))?
+        assert got_b == "beta"
+        match sos_junction_get(link.clone()) {
+            .Ok(t) => assert std.text.ends_with(std.text.ascii_lower_str(t), "\\v2"),
+            .Err(_) => assert false
+        }
+        let _ = sos_rmdir(link)
+    }
+}
+
+test "a10 repeated mem_available queries succeed" {
+    provide { std.sys.Host, SupOs, std.os.Libc } {
+        let i: u64 = 0u64
+        while i < 200u64 {
+            match sos_mem_available_bytes() {
+                .Some(b) => assert b > 0u64,
+                .None => assert false
+            }
+            i = i + 1u64
+        }
     }
 }

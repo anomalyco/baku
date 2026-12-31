@@ -174,7 +174,7 @@ pub fn Pending.sending(mut p: Pending, session: str) -> Result<(), str> needs { 
 }
 
 priv fn durable_parent_for_receipt(path: str) -> str {
-    match std.path.parent_view(path) {
+    match std.path.parent_view_in(std.path.host_flavor(), path) {
         .Some(p) => p.to_owned()
         .None => "."
     }

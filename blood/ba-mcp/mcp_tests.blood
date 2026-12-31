@@ -639,3 +639,325 @@ test "b01 keyed receipt delivery boundary" {
         }
     }
 }
+
+priv fn mt_make_config(root: str, server: McpServer, routing: SessionClientOptions) -> McpConfig {
+    let tools_addressed = ToolIndex.addressed(server.registry_full.clone(), false)
+    McpConfig {
+        compact: server.compact,
+        output_schema: server.output_schema,
+        registry_full: server.registry_full.clone(),
+        edit_project: server.edit_project.clone(),
+        tasks_on: server.tasks_on,
+        tasks_root: root.clone(),
+        tasks_cfg: ba_protocol.BaConfig.default(),
+        routing: routing.clone(),
+        tools_addressed: tools_addressed,
+        guide_md: "".clone(),
+        instructions_full: "".clone(),
+    }
+}
+
+priv fn mt_mock_daemon_once(move lfd: i64) -> str needs { ba_supervisor.SupOs } {
+    let sfd = match ba_supervisor.sos_unix_accept(lfd, 5000u64) {
+        .Ok(fd) => fd,
+        .Err(e) => { return "ACCEPT_ERR:${e}" }
+    }
+    let hdr = match ba_supervisor.sos_sock_read_exact(sfd, 4u64, 5000u64) {
+        .Ok(.Some(b)) => b,
+        _ => { ba_supervisor.sos_close(sfd); return "HDR_ERR".clone() }
+    }
+    let n = match ba_protocol.decode_frame_len_default(hdr.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => { ba_supervisor.sos_close(sfd); return "LEN_ERR:${e}" }
+    }
+    let body = match ba_supervisor.sos_sock_read_exact(sfd, n, 5000u64) {
+        .Ok(.Some(b)) => b,
+        _ => { ba_supervisor.sos_close(sfd); return "BODY_ERR".clone() }
+    }
+    let req_text = std.text.from_utf8_lossy(body)
+    let req_json = mt_parse(req_text.clone())
+    let req_id = ba_protocol.json_str(req_json, "id") ?? "mcp-1".clone()
+    let resp_text = "{\"id\":\"${req_id}\",\"ok\":true,\"ms\":0.1,\"result\":{\"protocol\":6,\"session\":\"default\"}}"
+    if ba_protocol.encode_frame(std.bytes.of_str(resp_text)) is .Ok(frame) {
+        let _ = ba_supervisor.sos_sock_write_all(sfd, frame.view_of(), 5000u64)
+    }
+    ba_supervisor.sos_close(sfd)
+    req_text
+}
+
+test "mcp --extensions DIR propagates from CLI options to daemon request wire frame" {
+    provide { std.sys.Host, std.sys.Threads.Live, ba_supervisor.SupOs, ba_bridge.Bridge } {
+        let td = std.test.TempDir.with_prefix("m")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let sock = std.path.join(base.clone(), "d.sock")
+        let ext_dir = std.path.join(base.clone(), "ext-proj")
+
+        let args = Vec.new<str>()
+        args.push("--extensions".clone())
+        args.push(ext_dir.clone())
+        let opts = msp_parse_cli_options(args, base.clone(), .Some("default".clone()), .Some(sock.clone()), .None, true, .None)
+        assert opts.extensions == .Some(ext_dir.clone())
+
+        let args_eq = Vec.new<str>()
+        args_eq.push("--extensions=${ext_dir}")
+        let opts_eq = msp_parse_cli_options(args_eq, base.clone(), .Some("default".clone()), .None, .None, false, .None)
+        assert opts_eq.extensions == .Some(ext_dir.clone())
+
+        let env = std.sys.EnvMap.empty()
+        let routing = provide { std.sys.Env.Fixed(move env) } {
+            let (_, _, r) = msp_build_routing(opts)
+            r
+        }
+        assert routing.extensions == .Some(ext_dir.clone())
+
+        let lfd = match ba_supervisor.sos_unix_listen(sock.clone()) {
+            .Ok(fd) => fd,
+            .Err(_) => { assert false; return }
+        }
+        let th = match std.sys.Thread.spawn(move lfd, std.sys.Thread.Options { name: .Some("mock-daemon"), stack_bytes: .None }, mt_mock_daemon_once) {
+            .Ok(t) => t,
+            .Err(_) => { ba_supervisor.sos_close(lfd); assert false; return }
+        }
+        let client = SessionClient.new(routing)
+        let call_res = client.call("session.ping".clone(), ba_protocol.json_empty_obj())
+        client.close()
+        let captured = std.sys.Thread.join(move th)
+        ba_supervisor.sos_close(lfd)
+        let _ = ba_supervisor.sos_unlink(sock)
+
+        assert call_res is .Ok(_)
+        let req = mt_parse(captured)
+        assert ba_protocol.json_str(req.clone(), "cmd") == .Some("session.ping")
+        assert ba_protocol.json_str(req, "extensions") == .Some(ext_dir)
+    }
+}
+
+test "mcp routing respects env overrides when autostarting and disables on fixed socket" {
+    provide { std.sys.Host, ba_supervisor.SupOs, ba_bridge.Bridge } {
+        let td = std.test.TempDir.with_prefix("mcp-env")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let missing_cfg = std.path.join(base.clone(), "missing-config.json")
+
+        let env1 = std.sys.EnvMap.empty()
+        env1 = std.sys.EnvMap.set(move env1, "BAKU_CONFIG", missing_cfg.clone())?
+        env1 = std.sys.EnvMap.set(move env1, "BAKU_GPU", "0")?
+        provide { std.sys.Env.Fixed(move env1) } {
+            let opts = McpOptions.default()
+            opts.runtime_dir = .Some(base.clone())
+            let (_, _, routing) = msp_build_routing(opts)
+            assert routing.autostart
+            assert routing.respect_env
+            let cfg_on = match launch_config(routing.respect_env) {
+                .Ok(c) => c,
+                .Err(_) => { assert false; return }
+            }
+            assert cfg_on.gpu == ba_protocol.GpuMode.Off
+            let cfg_off = match launch_config(false) {
+                .Ok(c) => c,
+                .Err(_) => { assert false; return }
+            }
+            assert cfg_off.gpu == ba_protocol.GpuMode.Auto
+        }
+
+        let env2 = std.sys.EnvMap.empty()
+        env2 = std.sys.EnvMap.set(move env2, "BAKU_SOCKET", std.path.join(base.clone(), "fixed.sock"))?
+        env2 = std.sys.EnvMap.set(move env2, "BAKU_TOKEN", "tok-1")?
+        provide { std.sys.Env.Fixed(move env2) } {
+            let opts = McpOptions.default()
+            opts.runtime_dir = .Some(base.clone())
+            let (_, _, routing) = msp_build_routing(opts)
+            assert !routing.autostart
+            assert !routing.respect_env
+            assert routing.token == .Some("tok-1")
+        }
+    }
+}
+
+test "mcp env boolean flags are case-insensitive and trim whitespace" {
+    provide { std.sys.Host, ba_supervisor.SupOs, ba_bridge.Bridge } {
+        assert msp_parse_bool_flag("TRUE") == .Some(true)
+        assert msp_parse_bool_flag("  Yes\t") == .Some(true)
+        assert msp_parse_bool_flag("On") == .Some(true)
+        assert msp_parse_bool_flag("1") == .Some(true)
+        assert msp_parse_bool_flag("FALSE") == .Some(false)
+        assert msp_parse_bool_flag("  False ") == .Some(false)
+        assert msp_parse_bool_flag("NO") == .Some(false)
+        assert msp_parse_bool_flag("Off") == .Some(false)
+        assert msp_parse_bool_flag("0") == .Some(false)
+        assert msp_parse_bool_flag("tr ue") is .None
+        assert msp_parse_bool_flag("maybe") is .None
+        assert msp_parse_bool_flag("") is .None
+
+        let td = std.test.TempDir.with_prefix("mcp-bool")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let env = std.sys.EnvMap.empty()
+        env = std.sys.EnvMap.set(move env, "BAKU_MCP_AUTOSTART", "FALSE")?
+        provide { std.sys.Env.Fixed(move env) } {
+            assert msp_env_flag("BAKU_MCP_AUTOSTART") == .Some(false)
+            let opts = McpOptions.default()
+            opts.runtime_dir = .Some(base.clone())
+            let (_, _, routing) = msp_build_routing(opts)
+            assert !routing.autostart
+        }
+
+        let t_args = Vec.new<str>()
+        t_args.push("--tasks".clone())
+        t_args.push("TRUE".clone())
+        assert msp_parse_cli_options(t_args, base.clone(), .None, .None, .None, false, .None).tasks_override == .Some(true)
+        let f_args = Vec.new<str>()
+        f_args.push("--tasks=FALSE".clone())
+        assert msp_parse_cli_options(f_args, base, .None, .None, .None, false, .None).tasks_override == .Some(false)
+    }
+}
+
+test "mcp pool shutdown detaches instead of hanging on a full stdout pipe" {
+    provide { std.sys.Host, std.sys.Threads.Live, ba_supervisor.SupOs, ba_bridge.Bridge } {
+        let td = std.test.TempDir.with_prefix("mcp-full")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.test.TempDir.path(td)
+
+        // 1. Normal flush completes cleanly and delivers the frame.
+        let (r1, w1) = match ba_supervisor.sos_pipe_open() {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return }
+        }
+        let srv1 = mt_make_server(root.clone(), true, false, .None)
+        let rt1 = srv1.routing.clone() ?? SessionClientOptions.default()
+        let cfg1 = mt_make_config(root.clone(), srv1, rt1)
+        let pool1 = match msp_pool_new_with_io(move cfg1, w1, 0i64) {
+            .Ok(p) => p,
+            .Err(_) => { ba_supervisor.sos_close(r1); ba_supervisor.sos_close(w1); assert false; return }
+        }
+        assert msp_enqueue_frame(pool1.writer, mt_parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}")) is .Ok(_)
+        assert msp_pool_shutdown_with_grace(move pool1, 2000u64) == .Ok(true)
+        ba_supervisor.sos_close(w1)
+        let got1 = match ba_supervisor.sos_pipe_read(r1, 4096u64) {
+            .Ok(b) => std.text.from_utf8_lossy(b),
+            .Err(_) => "".clone()
+        }
+        ba_supervisor.sos_close(r1)
+        assert std.text.contains(got1, "\"id\":1")
+
+        // 2. Full pipe with no reader: shutdown returns Ok(false) right after grace_ms.
+        let (r2, w2) = match ba_supervisor.sos_pipe_open() {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return }
+        }
+        let srv2 = mt_make_server(root.clone(), true, false, .None)
+        let rt2 = srv2.routing.clone() ?? SessionClientOptions.default()
+        let cfg2 = mt_make_config(root.clone(), srv2, rt2)
+        let pool2 = match msp_pool_new_with_io(move cfg2, w2, 0i64) {
+            .Ok(p) => p,
+            .Err(_) => { ba_supervisor.sos_close(r2); ba_supervisor.sos_close(w2); assert false; return }
+        }
+        let pad = std.text.from_utf8_lossy(Vec.filled(1024u64 * 1024u64, 0x61u8))
+        let big_obj = std.json.object()
+        big_obj.push("jsonrpc", .Str { value: "2.0".clone() })
+        big_obj.push("method", .Str { value: "notifications/test".clone() })
+        big_obj.push("data", .Str { value: pad })
+        let big_frame = big_obj.finish()
+        let k: u64 = 0u64
+        while k < 4u64 {
+            assert msp_enqueue_frame(pool2.writer, big_frame.clone()) is .Ok(_)
+            k = k + 1u64
+        }
+        ba_supervisor.sos_sleep_ms(50u64)
+        let t0 = ba_supervisor.sos_mono_ms()
+        let shut = msp_pool_shutdown_with_grace(move pool2, 150u64)
+        let elapsed = ba_supervisor.sos_mono_ms() - t0
+        // Unblock and reclaim the detached writer thread by closing the pipe.
+        ba_supervisor.sos_close(r2)
+        ba_supervisor.sos_close(w2)
+        assert shut == .Ok(false)
+        assert elapsed < 5000u64
+    }
+}
+
+priv fn mt_trigger_broken_write(move writer_id: i64) -> () needs { ba_supervisor.SupOs, std.sys.Stdio } {
+    ba_supervisor.sos_sleep_ms(100u64)
+    let _ = msp_enqueue_frame(writer_id, mt_parse("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/ping\"}"))
+}
+
+test "mcp async stdout disconnect wakes stdin admission loop while stdin stays open" {
+    provide { std.sys.Host, std.sys.Threads.Live, ba_supervisor.SupOs, ba_bridge.Bridge } {
+        let td = std.test.TempDir.with_prefix("mcp-wake")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.test.TempDir.path(td)
+
+        // 1. Direct delayed async write failure while msp_serve_loop is blocked on idle open stdin.
+        let (in_r, in_w) = match ba_supervisor.sos_pipe_open() {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return }
+        }
+        let (out_r, out_w) = match ba_supervisor.sos_pipe_open() {
+            .Ok(p) => p,
+            .Err(_) => { ba_supervisor.sos_close(in_r); ba_supervisor.sos_close(in_w); assert false; return }
+        }
+        // Break stdout immediately while keeping in_w completely open and silent.
+        ba_supervisor.sos_close(out_r)
+        let stdin_id = match ba_supervisor.sos_stdin_open(in_r) {
+            .Ok(id) => id,
+            .Err(_) => { ba_supervisor.sos_close(in_r); ba_supervisor.sos_close(in_w); ba_supervisor.sos_close(out_w); assert false; return }
+        }
+        let srv = mt_make_server(root.clone(), true, false, .None)
+        let rt = srv.routing.clone() ?? SessionClientOptions.default()
+        let cfg = mt_make_config(root.clone(), srv, rt)
+        let pool = match msp_pool_new_with_io(move cfg, out_w, stdin_id) {
+            .Ok(p) => p,
+            .Err(_) => {
+                ba_supervisor.sos_stdin_close(stdin_id)
+                ba_supervisor.sos_close(in_r); ba_supervisor.sos_close(in_w); ba_supervisor.sos_close(out_w)
+                assert false; return
+            }
+        }
+        let wid = pool.writer
+        let th = match std.sys.Thread.spawn(move wid, std.sys.Thread.Options { name: .Some("break-out"), stack_bytes: .None }, mt_trigger_broken_write) {
+            .Ok(t) => t,
+            .Err(_) => {
+                let _ = msp_pool_shutdown_with_grace(move pool, 100u64)
+                ba_supervisor.sos_stdin_close(stdin_id)
+                ba_supervisor.sos_close(in_r); ba_supervisor.sos_close(in_w); ba_supervisor.sos_close(out_w)
+                assert false; return
+            }
+        }
+        let t0 = ba_supervisor.sos_mono_ms()
+        let res = msp_serve_loop(mut srv, move pool, stdin_id, "default".clone(), false)
+        let elapsed = ba_supervisor.sos_mono_ms() - t0
+        std.sys.Thread.join(move th)
+        ba_supervisor.sos_stdin_close(stdin_id)
+        ba_supervisor.sos_close(in_r)
+        ba_supervisor.sos_close(in_w)
+        ba_supervisor.sos_close(out_w)
+        assert res is .Err(_)
+        assert elapsed < 5000u64
+
+        // 2. End-to-end modern request admitted to a worker thread whose reply hits broken stdout.
+        let (in_r2, in_w2) = match ba_supervisor.sos_pipe_open() {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return }
+        }
+        let (out_r2, out_w2) = match ba_supervisor.sos_pipe_open() {
+            .Ok(p) => p,
+            .Err(_) => { ba_supervisor.sos_close(in_r2); ba_supervisor.sos_close(in_w2); assert false; return }
+        }
+        ba_supervisor.sos_close(out_r2)
+        let req = mt_enc(mt_modern_msg(1i64, "ping".clone(), "".clone()))
+        req.push("\n")
+        assert ba_supervisor.sos_pipe_write(in_w2, std.bytes.of_str(req)) is .Ok(_)
+        // Keep in_w2 OPEN so only the stdout-disconnect wake can exit msp_serve_io.
+        let srv2 = mt_make_server(root.clone(), true, false, .None)
+        let rt2 = srv2.routing.clone() ?? SessionClientOptions.default()
+        let cfg2 = mt_make_config(root.clone(), srv2, rt2)
+        let t1 = ba_supervisor.sos_mono_ms()
+        let res2 = msp_serve_io(mut srv2, move cfg2, in_r2, out_w2, "default".clone(), false)
+        let elapsed2 = ba_supervisor.sos_mono_ms() - t1
+        ba_supervisor.sos_close(in_r2)
+        ba_supervisor.sos_close(in_w2)
+        ba_supervisor.sos_close(out_w2)
+        assert res2 is .Err(_)
+        assert elapsed2 < 5000u64
+    }
+}

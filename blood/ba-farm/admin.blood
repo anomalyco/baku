@@ -429,7 +429,7 @@ priv fn admin_scrub_env(env: AdminEnv, role: Role) -> Vec<str> needs { FarmOs } 
     for raw in entries {
         let line = std.text.from_utf8_lossy(raw.view_of())
         let key = admin_env_key(line)
-        let drop = key == "BAKU_JOIN_TOKEN" || key == "BAKU_TOKEN" || key == "BAKU_REQUIRE_CHECKPOINT" || admin_env_key_name(key)
+        let drop = key.len() == 0u64 || key == "BAKU_JOIN_TOKEN" || key == "BAKU_TOKEN" || key == "BAKU_REQUIRE_CHECKPOINT" || admin_env_key_name(key)
         if !drop {
             if key == "RUST_BACKTRACE" {
                 has_bt = true
@@ -513,7 +513,7 @@ priv fn admin_spawn_broker(env: AdminEnv, role: Role, admin_path: str, private: 
     let child = try {
         std.sys.spawn_io(cmd, opts)?
     } catch {
-        std.sys.IoError { .. } => { fail admin_err(.Io, "cannot start broker", "broker launch", "check the executable path and permissions") }
+        std.sys.IoError { kind, path, .. } => { fail admin_err(.Io, "cannot start broker (${kind}: ${path})", "broker launch", "check the executable path and permissions") }
     }
     let c1 = try { rand_hash32()? } catch { CodecError { .. } => { admin_child_consume(move child, false); fail admin_err(.Other, "cannot generate broker capability", "broker launch", "retry the command") } }
     let c2 = try { rand_hash32()? } catch { CodecError { .. } => { admin_child_consume(move child, false); fail admin_err(.Other, "cannot generate broker capability", "broker launch", "retry the command") } }
@@ -608,12 +608,12 @@ priv fn admin_worker_identity(env: AdminEnv) -> (Hash32, bool)
         let opened: Option<TrustStore> = try {
             Option.Some(trust_open(dir.clone(), .Worker, tpaths)?)
         } catch {
-            FarmError { kind, .. } => {
+            FarmError { kind, message, .. } => {
                 if kind is .Conflict && fos_now_ms() < deadline {
                     fos_sleep_ms(50u64)
                     Option.None
                 } else {
-                    fail admin_err(.Invalid, "cannot open farm trust store", "worker trust", "check the trust directory permissions and files")
+                    fail admin_err(.Invalid, "cannot open farm trust store: ${message}", "worker trust", "check the trust directory permissions and files")
                 }
             }
         }

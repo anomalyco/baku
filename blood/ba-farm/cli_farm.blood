@@ -691,7 +691,7 @@ pub fn cfarm_capture_env() -> FarmEnv needs { FarmOs, ba_bridge.Bridge } fails {
     for raw in entries {
         let entry = std.text.from_utf8_lossy(raw)
         let eq = cfarm_find_byte(entry, 61u8)
-        if eq is .Some(pos) {
+        if eq is .Some(pos) && pos > 0u64 {
             let name = entry[0u64..pos].clone()
             let val = entry[pos + 1u64..entry.len()].clone()
             if cfarm_key_name(name) {

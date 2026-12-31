@@ -13,14 +13,14 @@ pub struct UpdOptions {
 }
 
 priv fn upd_parent(path: str) -> str {
-    match std.path.parent_view(path) {
+    match std.path.parent_view_in(std.path.host_flavor(), path) {
         .Some(v) => v.to_owned()
         .None => ""
     }
 }
 
 priv fn upd_base_name(path: str) -> str {
-    match std.path.file_name_view(path) {
+    match std.path.file_name_view_in(std.path.host_flavor(), path) {
         .Some(v) => v.to_owned()
         .None => ""
     }
@@ -156,14 +156,14 @@ priv fn upd_default_prefix() -> Result<str, str> needs { std.sys.Env, std.sys.Fs
 
 priv fn upd_abs_path(p: str) -> Result<str, str> needs { std.sys.Fs } {
     if ba_protocol.is_absolute_path(p.clone()) {
-        return .Ok(std.path.normalize(p))
+        return .Ok(std.path.normalize_in(std.path.host_flavor(), p))
     }
     let cwd_res: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(".")
     let cwd = match cwd_res {
         .Ok(c) => c
         .Err(e) => { return .Err("${e}") }
     }
-    .Ok(std.path.normalize(std.path.join(cwd, p)))
+    .Ok(std.path.normalize_in(std.path.host_flavor(), std.path.join(cwd, p)))
 }
 
 pub fn upd_options_parse(args: Vec<str>) -> Result<UpdOptions, str>
@@ -259,7 +259,7 @@ pub fn upd_options_parse(args: Vec<str>) -> Result<UpdOptions, str>
         }
     }
     let prefix = upd_abs_path(prefix_raw)?
-    match std.path.parent_view(prefix.clone()) {
+    match std.path.parent_view_in(std.path.host_flavor(), prefix.clone()) {
         .Some(_) => {}
         .None => { return .Err("Cannot install at a filesystem root") }
     }

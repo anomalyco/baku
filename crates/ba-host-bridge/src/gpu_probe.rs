@@ -17,6 +17,7 @@ const GP_DEVICES: u8 = 1;
 const GP_COHORT: u8 = 2;
 const GP_INFO: u8 = 3;
 
+#[cfg(any(target_os = "linux", windows))]
 const UNKNOWN_GPU: [u8; 32] = [0xff; 32];
 
 const DEV_CPU: u8 = 0;

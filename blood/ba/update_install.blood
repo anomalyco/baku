@@ -35,7 +35,16 @@ priv fn updi_lstat_exists(path: str) -> bool needs { ba_supervisor.SupOs } {
     ba_supervisor.sos_lstat(path).exists
 }
 
-pub fn updi_path_within(path: str, base: str) -> bool {
+priv fn updi_norm_cmp(p: str) -> str {
+    if std.os.windows() {
+        return std.text.ascii_lower_str(std.path.normalize_in(std.path.host_flavor(), p))
+    }
+    p.clone()
+}
+
+pub fn updi_path_within(path_in: str, base_in: str) -> bool {
+    let path = updi_norm_cmp(path_in)
+    let base = updi_norm_cmp(base_in)
     if path == base {
         return true
     }
@@ -52,7 +61,9 @@ pub fn updi_path_within(path: str, base: str) -> bool {
     std.text.starts_with(path.clone(), prefix)
 }
 
-pub fn updi_path_ends_with(path: str, tail: str) -> bool {
+pub fn updi_path_ends_with(path_in: str, tail_in: str) -> bool {
+    let path = updi_norm_cmp(path_in)
+    let tail = updi_norm_cmp(tail_in)
     let sep = if std.os.windows() { 92u8 } else { 47u8 }
     if path == tail {
         return true
@@ -69,14 +80,14 @@ pub fn updi_path_ends_with(path: str, tail: str) -> bool {
 }
 
 priv fn updi_parent(path: str) -> str {
-    match std.path.parent_view(path) {
+    match std.path.parent_view_in(std.path.host_flavor(), path) {
         .Some(v) => v.to_owned()
         .None => ""
     }
 }
 
 priv fn updi_base_name(path: str) -> str {
-    match std.path.file_name_view(path) {
+    match std.path.file_name_view_in(std.path.host_flavor(), path) {
         .Some(v) => v.to_owned()
         .None => ""
     }
@@ -608,8 +619,8 @@ pub fn updi_current(prefix: str) -> Result<Option<str>, str>
             return .Err("current is not a symlink")
         }
     }
-    let target = std.path.join(prefix.clone(), link)
-    let ba = std.path.join(std.path.join(target.clone(), "bin"), updi_binary("ba"))
+    let target = std.path.join_in(std.path.host_flavor(), prefix.clone(), link)
+    let ba = std.path.join_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), target.clone(), "bin"), updi_binary("ba"))
     if !ba_supervisor.sos_stat(ba).is_file {
         return .Ok(.None)
     }
@@ -751,7 +762,7 @@ pub fn updi_command_link(bin: str, prefix: str, name: str, stage: str) -> Result
         let path = std.path.join(bin.clone(), "${name}.cmd")
         let prefix_disp = ba_supervisor.display_path(prefix.clone())
         let bin_disp = ba_supervisor.display_path(bin.clone())
-        let default_bin = bin_disp == std.path.join(prefix_disp.clone(), "bin")
+        let default_bin = updi_norm_cmp(bin_disp) == updi_norm_cmp(std.path.join_in(std.path.host_flavor(), prefix_disp.clone(), "bin"))
         if !default_bin {
             if !updi_str_ascii(prefix_disp.clone()) || updi_str_bad_shim_chars(prefix_disp.clone()) {
                 return .Err("Use the default command directory with a non-ASCII prefix")
@@ -928,7 +939,7 @@ priv fn updi_ensure_skill_symlink(link: str, target: str) -> Result<(), str>
         if st.is_symlink {
             let cur_res = ba_supervisor.sos_readlink(link.clone())
             let same = match cur_res {
-                .Ok(cur) => cur == target
+                .Ok(cur) => updi_norm_cmp(cur) == updi_norm_cmp(target)
                 .Err(_) => false
             }
             if same {
@@ -944,6 +955,9 @@ priv fn updi_ensure_skill_symlink(link: str, target: str) -> Result<(), str>
             match ba_supervisor.sos_symlink(target.clone(), staged.clone()) {
                 .Ok(_) => {}
                 .Err(e) => { return .Err(e) }
+            }
+            if std.os.windows() {
+                let _ = ba_supervisor.sos_rmdir(link.clone())
             }
             match ba_supervisor.sos_rename(staged, link.clone()) {
                 .Ok(_) => {}
@@ -1006,7 +1020,7 @@ pub fn updi_skills_link(prefix: str) -> Result<(), str>
             ba_supervisor.sos_readlink(path.clone())
         }
         let ok = match existing {
-            .Ok(link) => link == target
+            .Ok(link) => updi_norm_cmp(link) == updi_norm_cmp(target)
             .Err(_) => false
         }
         if !ok {

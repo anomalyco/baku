@@ -1635,6 +1635,9 @@ priv fn tsk_display_path(path: str) -> str {
 }
 
 priv fn tsk_norm_abs(raw: str) -> str {
+    if std.os.windows() {
+        return std.path.normalize_in(std.path.host_flavor(), raw)
+    }
     let out = ""
     let parts = std.text.split(raw.clone(), "/")
     for i in 0..parts.len() {
@@ -1660,7 +1663,7 @@ priv fn tsk_norm_abs(raw: str) -> str {
 }
 
 priv fn tsk_absolute(raw: str) -> str needs { std.sys.Fs } fails { ba_protocol.CommandError } {
-    if std.path.is_abs(raw) {
+    if std.path.is_abs_in(std.path.host_flavor(), raw) {
         return tsk_norm_abs(raw)
     }
     let cwd = try { std.path.resolve(".")? } catch { std.sys.IoError { kind, .. } => fail tsk_invalid("params.path: ${raw}: ${tsk_io_kind_text(kind)}") }

@@ -274,6 +274,11 @@ fn correct_rows(
             }
         }
         if let Some(data) = row.get_mut("data") {
+            if let Some(dof) = data.get_mut("dof").and_then(Value::as_object_mut)
+                && dof.get("focus_object").is_some_and(Value::is_null)
+            {
+                dof.remove("focus_object");
+            }
             zero_nulls(data);
         }
         row.remove("world_bbox");

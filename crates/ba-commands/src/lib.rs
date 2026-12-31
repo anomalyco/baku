@@ -28,6 +28,8 @@ pub mod render_plan;
 pub mod shots;
 pub mod spec_abi;
 pub mod state;
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod test_cp_hook;
 #[cfg(test)]
 mod tests;
 

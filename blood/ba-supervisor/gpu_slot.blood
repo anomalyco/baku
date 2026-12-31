@@ -156,7 +156,7 @@ priv fn gs_make_dir_all(path: str) -> Result<(), str> needs { std.sys.Fs } {
 }
 
 priv fn gs_parent(path: str) -> Option<str> {
-    if std.path.parent_view(path) is .Some(p) {
+    if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(p) {
         if p.len() > 0u64 { return .Some(p.to_owned()) }
     }
     .None
