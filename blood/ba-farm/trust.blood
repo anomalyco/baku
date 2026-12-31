@@ -1994,6 +1994,17 @@ pub fn trust_admitted(t: TrustStore, peer: Hash32) -> bool needs {} {
     trust_raw_admitted(raw, peer)
 }
 
+pub fn trust_peer_paired(t: TrustStore, peer: Hash32) -> bool needs {} {
+    let raw_opt = trust_try_store_raw(t)
+    let .Some(raw) = raw_opt else { return false }
+    for p in raw.peers {
+        if p.id == peer && p.revoked_at is .None && p.paired_at is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn trust_raw_allowed(raw: TrustRawState, peer: Hash32, generation: Id16) -> bool {
     for p in raw.peers {
         if p.id == peer && p.revoked_at is .None {

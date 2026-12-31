@@ -3803,6 +3803,9 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
                         fail home_ferr(.Revoked, "revoked")
                     }
                     if !trust_admitted(st.trust, peer) {
+                        if trust_peer_paired(st.trust, peer) {
+                            fail home_ferr(.Unavailable, "no active session grants")
+                        }
                         fail home_ferr(.Auth, "denied")
                     }
                     HomeAuthOut { cloud: .None, pairing: false }
@@ -3827,6 +3830,9 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
                         .None => {
                             if trust_is_revoked(st.trust, peer) {
                                 fail home_ferr(.Revoked, "revoked")
+                            }
+                            if trust_peer_paired(st.trust, peer) {
+                                fail home_ferr(.Unavailable, "no active session grants")
                             }
                             fail home_ferr(.Auth, "denied")
                         },
@@ -3940,6 +3946,9 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
                 fail home_ferr(.Revoked, "revoked")
             }
         } else if !trust_admitted(st.trust, peer) {
+            if trust_peer_paired(st.trust, peer) && !trust_is_revoked(st.trust, peer) {
+                fail home_ferr(.Unavailable, "no active session grants")
+            }
             fail home_ferr(.Revoked, "revoked")
         }
         let old_names_host = caps.names_host.clone()
@@ -4674,6 +4683,8 @@ pub fn home_serve(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut s: H
                             let admitted = h.with_mutex { mut st => home_peer_live_auth(st, info.remote_id, now) }
                             if admitted {
                                 alive = true
+                            } else if h.with_mutex({ st => trust_peer_paired(st.trust, info.remote_id) }) && !broker_is_revoked(h, info.remote_id) {
+                                home_conn_close(c, 0u32, "end")
                             } else {
                                 home_conn_close(c, CLOSE_REVOKED, "revoked")
                             }
@@ -4958,6 +4969,8 @@ pub fn home_serve_full(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut
                             let admitted = h.with_mutex { mut st => home_peer_live_auth(st, info.remote_id, now) }
                             if admitted {
                                 alive = true
+                            } else if h.with_mutex({ st => trust_peer_paired(st.trust, info.remote_id) }) && !broker_is_revoked(h, info.remote_id) {
+                                home_conn_close(c, 0u32, "end")
                             } else {
                                 home_conn_close(c, CLOSE_REVOKED, "revoked")
                             }

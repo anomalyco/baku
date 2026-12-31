@@ -1,7 +1,7 @@
 namespace ba_farm
 
 // Deterministic unit tests for codec, wire, invite/trust, manifest, outbox,
-// journal, scheduler, image validation and the Iroh loopback transport.
+// journal, scheduler, image validation and the P2P loopback transport.
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -1555,7 +1555,7 @@ test "image_check EXR header validation plain/named/multilayer, deep, bad magic 
 }
 
 // ---------------------------------------------------------------------------
-// FarmTransport.Iroh loopback
+// FarmTransport.P2p loopback
 // ---------------------------------------------------------------------------
 
 priv fn ftest_loopback_cfg(alpns: Vec<str>) -> BindConfig {
@@ -1571,8 +1571,8 @@ priv fn ftest_loopback_cfg(alpns: Vec<str>) -> BindConfig {
     }
 }
 
-test "FarmTransport Iroh loopback streams, write before accept, EOF, close code 2 revoked and shutdown" {
-    provide { std.sys.Host, std.sys.Threads.Live, Iroh, FarmTransport.Iroh } {
+test "FarmTransport P2p loopback streams, write before accept, EOF, close code 2 revoked and shutdown" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live, FarmTransport.P2p } {
         let alpn_list = Vec.new<str>()
         alpn_list.push(ALPN_RENDER_V1.clone())
         let ep_s = FarmTransport.bind(ftest_loopback_cfg(alpn_list.clone()))?

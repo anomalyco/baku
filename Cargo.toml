@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/ba-anim",
     "crates/ba-blend",
-    "crates/ba-iroh-transport",
     "crates/ba-ffi",
     "crates/ba-host-bridge",
     "crates/ba-fluid-gpu",
@@ -81,9 +80,6 @@ flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 
 # Keep the standard executables' hot working set small. The declarative
 # registry is read at boot; networking stays in cold broker entry points.
-[profile.release.package.ba-iroh-transport]
-opt-level = "s"
-codegen-units = 1
 
 [profile.release.package.ba-host-bridge]
 codegen-units = 1

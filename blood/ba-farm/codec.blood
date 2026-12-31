@@ -2,7 +2,7 @@ namespace ba_farm
 
 // Packed binary codecs, strict little-endian readers, canonical LEB128 varints,
 // checksums, encodings, the strict JSON arena parser/writer, IP helpers and the
-// iroh-compatible EndpointAddr/EndpointTicket postcard layout.
+// Canonical EndpointAddr/EndpointTicket postcard layout.
 
 pub struct CodecError {
     pub message: str
@@ -2117,7 +2117,7 @@ pub fn ip_is_public(ip: IpAddr) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// iroh EndpointAddr / EndpointTicket postcard codec
+// EndpointAddr / EndpointTicket postcard codec
 // ---------------------------------------------------------------------------
 
 priv fn ip_addr_cmp(a: IpAddr, b: IpAddr) -> Ordering {
