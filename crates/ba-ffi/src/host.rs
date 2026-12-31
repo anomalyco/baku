@@ -1342,6 +1342,10 @@ pub struct BaHostApi {
         *const c_char,
     ) -> BaStatus,
     pub object_key_hidden: extern "C" fn(u64, u32, u32, u32) -> BaStatus,
+    pub collection_new: unsafe extern "C" fn(u64, *const c_char, u32, *mut u32) -> BaStatus,
+    pub collection_link_object: extern "C" fn(u64, u32, u32, u32) -> BaStatus,
+    pub collection_link_child: extern "C" fn(u64, u32, u32, u32) -> BaStatus,
+    pub id_set_property: unsafe extern "C" fn(u64, u32, u32, *const c_char, *const c_char) -> BaStatus,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -1694,6 +1698,10 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     object_set_instance_ids: crate::ba_object_set_instance_ids,
     scene_liquid_ex: crate::ba_scene_liquid_ex,
     object_key_hidden: crate::ba_object_key_hidden,
+    collection_new: crate::ba_collection_new,
+    collection_link_object: crate::ba_collection_link_object,
+    collection_link_child: crate::ba_collection_link_child,
+    id_set_property: crate::ba_id_set_property,
 };
 
 #[unsafe(no_mangle)]
@@ -1729,13 +1737,13 @@ macro_rules! host_api_slots {
             }
         }
 
-        /// All 346 `BaHostApi` slot field names accepted by `host_lookup_by_name`.
+        /// All 350 `BaHostApi` slot field names accepted by `host_lookup_by_name`.
         pub fn host_lookup_names() -> &'static [&'static str] {
             &[$(stringify!($field)),*]
         }
 
         #[cfg(test)]
-        fn host_api_slot_table() -> [(&'static str, *const c_void); 346] {
+        fn host_api_slot_table() -> [(&'static str, *const c_void); 350] {
             [$((stringify!($field), BA_HOST_API.$field as *const c_void)),*]
         }
     };
@@ -2089,6 +2097,10 @@ host_api_slots! {
     object_set_instance_ids,
     scene_liquid_ex,
     object_key_hidden,
+    collection_new,
+    collection_link_object,
+    collection_link_child,
+    id_set_property,
 }
 
 /// Resolve a `BaHostApi` slot or host callback by UTF-8 name.
@@ -3382,8 +3394,8 @@ mod tests {
     #[test]
     fn host_lookup_resolves_every_vtable_slot_and_gpu_hooks() {
         let table = host_api_slot_table();
-        assert_eq!(table.len(), 346);
-        assert_eq!(host_lookup_names().len(), 346);
+        assert_eq!(table.len(), 350);
+        assert_eq!(host_lookup_names().len(), 350);
         for (name, expected) in table {
             assert!(!expected.is_null(), "slot {name} is null");
             assert_eq!(
@@ -3493,10 +3505,10 @@ mod tests {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 346 function pointers.
+        // 8-byte header (abi_version + struct_size) + 350 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 346 * size_of::<usize>(),
+            8 + 350 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 

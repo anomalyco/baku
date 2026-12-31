@@ -47,7 +47,7 @@ const BAKU_PACKAGE_MANIFEST: &str = "Package {\n\
         symbols: [\n\
             \"ba_hotload_*\", \"ba_host_arg_*\",\n\
             \"ba_scene_*\", \"ba_edit_*\", \"ba_mesh_*\", \"ba_shader_*\", \"ba_object_*\",\n\
-            \"ba_light_*\", \"ba_anim_*\", \"ba_material_*\", \"ba_collection_*\",\n\
+            \"ba_light_*\", \"ba_anim_*\", \"ba_material_*\", \"ba_collection_*\", \"ba_id_*\",\n\
             \"ba_image_*\", \"ba_texture_*\", \"ba_camera_*\", \"ba_spatial_*\", \"ba_visual_diff*\",\n\
             \"ba_ext_*\", \"ba_actor_*\", \"ba_curves_*\", \"ba_armature_*\", \"ba_cloth_*\", \"ba_hair_*\",\n\
             \"ba_last_error\", \"ba_set_last_error\", \"ba_bytes_free\",\n\

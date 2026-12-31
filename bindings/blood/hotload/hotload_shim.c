@@ -1367,3 +1367,15 @@ BA_HIDDEN BaStatus ba_scene_liquid_ex(BaScene s, const char *preset, uint32_t ma
 BA_HIDDEN BaStatus ba_object_key_hidden(BaScene scene, uint32_t id, uint32_t frame, uint32_t hidden) {
   BA_REQ_API(); return BA_TLS_HOST->object_key_hidden(scene, id, frame, hidden);
 }
+BA_HIDDEN BaStatus ba_collection_new(BaScene scene, const char *name, uint32_t parent, uint32_t *out_id) {
+  BA_REQ_API(); return BA_TLS_HOST->collection_new(scene, name, parent, out_id);
+}
+BA_HIDDEN BaStatus ba_collection_link_object(BaScene scene, uint32_t collection, uint32_t object, uint32_t move) {
+  BA_REQ_API(); return BA_TLS_HOST->collection_link_object(scene, collection, object, move);
+}
+BA_HIDDEN BaStatus ba_collection_link_child(BaScene scene, uint32_t parent, uint32_t child, uint32_t move) {
+  BA_REQ_API(); return BA_TLS_HOST->collection_link_child(scene, parent, child, move);
+}
+BA_HIDDEN BaStatus ba_id_set_property(BaScene scene, uint32_t kind, uint32_t id, const char *key, const char *json) {
+  BA_REQ_API(); return BA_TLS_HOST->id_set_property(scene, kind, id, key, json);
+}

@@ -2480,6 +2480,10 @@ typedef struct BaHostApi {
       const BaLiquidOptions *options, const BaWindowKey *window_keys, size_t window_key_count,
       const char *nested_parent_dir, const char *nested_export_dir);
   BaStatus (*object_key_hidden)(BaScene scene, uint32_t id, uint32_t frame, uint32_t hidden);
+  BaStatus (*collection_new)(BaScene scene, const char *name, uint32_t parent, uint32_t *out_id);
+  BaStatus (*collection_link_object)(BaScene scene, uint32_t collection, uint32_t object, uint32_t move);
+  BaStatus (*collection_link_child)(BaScene scene, uint32_t parent, uint32_t child, uint32_t move);
+  BaStatus (*id_set_property)(BaScene scene, uint32_t kind, uint32_t id, const char *key, const char *json);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */
@@ -2551,6 +2555,14 @@ BaStatus ba_scene_liquid_ex(BaScene scene, const char *preset, uint32_t material
 /* Key an object's render and viewport visibility at frame (hidden != 0 hides it from
  * that frame on; the keys hold until the next one). Engine-backed scenes only. */
 BaStatus ba_object_key_hidden(BaScene scene, uint32_t id, uint32_t frame, uint32_t hidden);
+
+/* Catalog grouping and metadata (engine-backed scenes only). parent BA_INVALID_ID is the
+ * scene's own collection; move != 0 also leaves the scene's own collection. kind: 0 scene,
+ * 1 object, 2 collection; json is the property value as JSON text. */
+BaStatus ba_collection_new(BaScene scene, const char *name, uint32_t parent, uint32_t *out_id);
+BaStatus ba_collection_link_object(BaScene scene, uint32_t collection, uint32_t object, uint32_t move);
+BaStatus ba_collection_link_child(BaScene scene, uint32_t parent, uint32_t child, uint32_t move);
+BaStatus ba_id_set_property(BaScene scene, uint32_t kind, uint32_t id, const char *key, const char *json);
 
 const BaHostApi *ba_host_api(void);
 typedef int32_t (*BaBloodEntryFn)(const BaHostApi *api, BaScene scene);
