@@ -293,7 +293,7 @@ run_inner() {
       if [[ ${#tracks[@]} -gt 0 ]]; then
         local t_threads="$threads"
         for tr in "${tracks[@]}"; do
-          if [[ "$tr" == t22_* || "$tr" == t23_* || "$tr" == t24_* || "$tr" == t25_* ]]; then
+          if [[ "$tr" == t22_* || "$tr" == t23_* || "$tr" == t24_* || "$tr" == t25_* || "$tr" == t26_* ]]; then
             t_threads=1
           fi
         done
@@ -307,7 +307,7 @@ run_inner() {
           local tname
           tname="$(basename "$tf" .rs)"
           case "$tname" in
-            t22_*|t23_*|t24_*|t25_*) farm_flags+=(--test "$tname") ;;
+            t22_*|t23_*|t24_*|t25_*|t26_*) farm_flags+=(--test "$tname") ;;
             *) core_flags+=(--test "$tname") ;;
           esac
         done
@@ -323,16 +323,26 @@ run_inner() {
         fi
       fi
       if [[ "$cloud_mock" -eq 1 ]]; then
-        local run_cloud=1
+        local cloud_targets=()
+        local all_cloud=(t25_farm_cloud_broker t25_farm_cloud_deep t26_farm_chaos_monkey)
         if [[ ${#tracks[@]} -gt 0 ]]; then
-          run_cloud=0
-          for tr in "${tracks[@]}"; do
-            if [[ "$tr" == *t25* || "$tr" == *cloud* ]]; then run_cloud=1; fi
+          for ct in "${all_cloud[@]}"; do
+            [[ -f "$repo_root/tear/blackbox/tests/$ct.rs" ]] || continue
+            for tr in "${tracks[@]}"; do
+              if [[ "$tr" == "$ct" || ( "$tr" == *cloud* && "$ct" == *"$tr"* ) ]]; then
+                cloud_targets+=(--test "$ct")
+                break
+              fi
+            done
+          done
+        else
+          for ct in "${all_cloud[@]}"; do
+            [[ -f "$repo_root/tear/blackbox/tests/$ct.rs" ]] && cloud_targets+=(--test "$ct")
           done
         fi
-        if [[ "$run_cloud" -eq 1 ]]; then
+        if [[ ${#cloud_targets[@]} -gt 0 ]]; then
           echo "[blackbox] running cloud-mock HTTP stand-in tests (--test-threads=1)..." >&2
-          cargo test --manifest-path "$manifest" --test t25_farm_cloud_broker -- \
+          cargo test --no-fail-fast --manifest-path "$manifest" "${cloud_targets[@]}" -- \
             --ignored --test-threads=1 cloud_mock_ --skip gpu_ ${pbt_filter[@]+"${pbt_filter[@]}"} || rc=1
         fi
       fi
@@ -350,6 +360,14 @@ run_inner() {
       while IFS=$'\t' read -r id bug_col; do
         local bug="${bug_col#bug=}"
         [[ "$bug" == "-" || -z "$bug" ]] && continue
+        if [[ ${#tracks[@]} -gt 0 ]]; then
+          local matched=0
+          for tr in "${tracks[@]}"; do
+            local prefix="bb_${tr%%_*}_"
+            if [[ "$id" == "$prefix"* ]]; then matched=1; break; fi
+          done
+          [[ "$matched" -eq 1 ]] || continue
+        fi
         checked=$((checked + 1))
         local pb_out pb_rc=0
         pb_out="$("$tear_bin" test --host "$host_bin" --test "$id" --plant-bug --no-shrink --runs 25 --time 90s --jobs 1 2>&1)" || pb_rc=$?

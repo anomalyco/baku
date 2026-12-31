@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -92,6 +92,33 @@ pub fn process_alive(pid: u32) -> bool {
             && let Some(after) = stat.rsplit_once(')').map(|(_, r)| r.trim_start())
             && after.starts_with('Z')
         {
+            return false;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(raw) = i32::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: `proc_bsdinfo` is a plain C struct valid when zero-initialized.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let expected = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        // SAFETY: queries BSD process info for `raw` into a writable buffer of `expected` bytes.
+        let got = unsafe {
+            libc::proc_pidinfo(
+                raw,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&raw mut info).cast::<libc::c_void>(),
+                expected,
+            )
+        };
+        if got <= 0 {
+            // On macOS, proc_pidinfo(PROC_PIDTBSDINFO) returns 0 with ESRCH for
+            // both exited and zombie processes, and EPERM for other-UID processes.
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        }
+        if got == expected && info.pbi_status == libc::SZOMB {
             return false;
         }
     }
@@ -253,12 +280,42 @@ fn pid_owns_inode(pid: u32, path: &Path) -> bool {
     false
 }
 
+/// Find same-UID PIDs holding `path` open on macOS via `lsof` (needed for
+/// zero-byte `flock(2)` files such as `broker.lock`, which have no PID body).
+#[cfg(target_os = "macos")]
+fn macos_open_file_pids(path: &Path) -> Vec<u32> {
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let lsof = if Path::new("/usr/sbin/lsof").is_file() {
+        "/usr/sbin/lsof"
+    } else {
+        "lsof"
+    };
+    let uid = effective_uid().to_string();
+    let Ok(out) = Command::new(lsof)
+        .args(["-nP", "-a", "-u", &uid, "-t", "--"])
+        .arg(&target)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    let me = std::process::id();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .filter(|&pid| pid > 1 && pid != me)
+        .collect()
+}
+
 /// Return all live PIDs currently holding a lock on `path` (excluding self).
 #[must_use]
 pub fn lock_holder_pids(path: &Path) -> Vec<u32> {
     if !is_flock_held(path) {
         return Vec::new();
     }
+    #[cfg(target_os = "macos")]
+    let macos_open = macos_open_file_pids(path);
     let mut pids = BTreeSet::new();
     if let Some(pid) = parse_pid_from_file(path)
         && pid != std::process::id()
@@ -266,7 +323,9 @@ pub fn lock_holder_pids(path: &Path) -> Vec<u32> {
     {
         #[cfg(target_os = "linux")]
         let verified = pid_owns_inode(pid, path);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let verified = macos_open.contains(&pid);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let verified = true;
         if verified {
             pids.insert(pid);
@@ -277,6 +336,16 @@ pub fn lock_holder_pids(path: &Path) -> Vec<u32> {
         for pid in proc_locks_pids(path) {
             if process_alive(pid) {
                 pids.insert(pid);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if is_flock_held(path) {
+            for pid in macos_open {
+                if process_alive(pid) {
+                    pids.insert(pid);
+                }
             }
         }
     }
@@ -333,16 +402,22 @@ fn runtime_lock_files(runtime_root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Find any process on Linux whose `BAKU_RUNTIME_DIR` equals `runtime_root`
+/// Find any live same-UID process whose `BAKU_RUNTIME_DIR` equals `runtime_root`
 /// (catches orphaned render-worker/render-child subprocesses after a broker kill,
 /// while strictly never matching any other runtime root or the user's live daemons).
+#[must_use]
 #[cfg(target_os = "linux")]
-fn pids_with_runtime_env(runtime_root: &Path) -> Vec<u32> {
+pub fn pids_with_runtime_env(runtime_root: &Path) -> Vec<u32> {
+    if runtime_root.as_os_str().is_empty() {
+        return Vec::new();
+    }
     let Ok(canon) = fs::canonicalize(runtime_root) else {
         return Vec::new();
     };
     let needle = format!("BAKU_RUNTIME_DIR={}", canon.display());
+    let raw_needle = format!("BAKU_RUNTIME_DIR={}", runtime_root.display());
     let needle_bytes = needle.as_bytes();
+    let raw_bytes = raw_needle.as_bytes();
     let me = std::process::id();
     let my_uid = effective_uid();
     let Ok(proc_dir) = fs::read_dir("/proc") else {
@@ -368,11 +443,158 @@ fn pids_with_runtime_env(runtime_root: &Path) -> Vec<u32> {
         let Ok(env_bytes) = fs::read(entry.path().join("environ")) else {
             continue;
         };
-        if env_bytes.split(|&b| b == 0).any(|kv| kv == needle_bytes) {
+        if env_bytes
+            .split(|&b| b == 0)
+            .any(|kv| kv == needle_bytes || kv == raw_bytes)
+            && process_alive(pid)
+        {
             out.push(pid);
         }
     }
     out
+}
+
+/// Check whether `pid`'s NUL-delimited `KERN_PROCARGS2` environment contains an
+/// exact entry matching `needle` or `raw_needle`.
+#[cfg(target_os = "macos")]
+fn macos_pid_has_env(pid: i32, buf: &mut [u8], needle: &[u8], raw_needle: &[u8]) -> bool {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size = buf.len();
+    // SAFETY: valid 3-element MIB and writable byte buffer of `size` bytes.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || size < std::mem::size_of::<libc::c_int>() {
+        return false;
+    }
+    let data = &buf[..size.min(buf.len())];
+    let argc = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+    if argc < 0 {
+        return false;
+    }
+    let mut pos = 4;
+    // Skip exec_path and its trailing NUL padding.
+    while pos < data.len() && data[pos] != 0 {
+        pos += 1;
+    }
+    while pos < data.len() && data[pos] == 0 {
+        pos += 1;
+    }
+    // Skip `argc` NUL-terminated argv strings.
+    let mut skipped = 0i32;
+    while pos < data.len() && skipped < argc {
+        if data[pos] == 0 {
+            skipped += 1;
+        }
+        pos += 1;
+    }
+    if skipped < argc || pos >= data.len() {
+        return false;
+    }
+    // Inspect exact NUL-terminated `KEY=VALUE` envp entries.
+    for entry in data[pos..].split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == needle || entry == raw_needle {
+            return true;
+        }
+    }
+    false
+}
+
+/// Find any live same-UID process whose `BAKU_RUNTIME_DIR` equals `runtime_root`
+/// (macOS `proc_listpids(PROC_UID_ONLY)` + `KERN_PROCARGS2` counterpart to Linux `/proc`).
+#[must_use]
+#[cfg(target_os = "macos")]
+pub fn pids_with_runtime_env(runtime_root: &Path) -> Vec<u32> {
+    if runtime_root.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let Ok(canon) = fs::canonicalize(runtime_root) else {
+        return Vec::new();
+    };
+    let needle = format!("BAKU_RUNTIME_DIR={}", canon.display());
+    let raw_needle = format!("BAKU_RUNTIME_DIR={}", runtime_root.display());
+    let my_uid = effective_uid();
+    let mut argmax_mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    let mut argmax: libc::c_int = 0;
+    let mut argmax_len = std::mem::size_of::<libc::c_int>();
+    // SAFETY: queries integer `KERN_ARGMAX` into a valid `c_int`.
+    let argmax_rc = unsafe {
+        libc::sysctl(
+            argmax_mib.as_mut_ptr(),
+            2,
+            (&raw mut argmax).cast::<libc::c_void>(),
+            &raw mut argmax_len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let argmax = if argmax_rc == 0 && argmax > 0 {
+        (argmax as usize).min(4 * 1024 * 1024)
+    } else {
+        1024 * 1024
+    };
+
+    // `PROC_UID_ONLY` from macOS `<sys/proc_info.h>`.
+    const PROC_UID_ONLY: u32 = 4;
+    // SAFETY: passing null buffer returns required byte size for `PROC_UID_ONLY`.
+    let need_bytes =
+        unsafe { libc::proc_listpids(PROC_UID_ONLY, my_uid, std::ptr::null_mut(), 0) };
+    if need_bytes <= 0 {
+        return Vec::new();
+    }
+    let cap = (need_bytes as usize / std::mem::size_of::<libc::pid_t>()) + 64;
+    let mut pids = vec![0 as libc::pid_t; cap];
+    let buf_bytes = (cap * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+    // SAFETY: writable buffer of `buf_bytes` bytes for `proc_listpids`.
+    let got_bytes = unsafe {
+        libc::proc_listpids(
+            PROC_UID_ONLY,
+            my_uid,
+            pids.as_mut_ptr().cast::<libc::c_void>(),
+            buf_bytes,
+        )
+    };
+    if got_bytes <= 0 {
+        return Vec::new();
+    }
+    let count = (got_bytes as usize / std::mem::size_of::<libc::pid_t>()).min(pids.len());
+    let me = std::process::id();
+    let mut arg_buf = vec![0u8; argmax];
+    let mut out = Vec::new();
+    for &raw_pid in &pids[..count] {
+        if raw_pid <= 1 {
+            continue;
+        }
+        let Ok(pid) = u32::try_from(raw_pid) else {
+            continue;
+        };
+        if pid == me || !process_alive(pid) {
+            continue;
+        }
+        if macos_pid_has_env(raw_pid, &mut arg_buf, needle.as_bytes(), raw_needle.as_bytes()) {
+            out.push(pid);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Fallback when neither Linux `/proc` nor macOS `sysctl` is available.
+#[must_use]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn pids_with_runtime_env(_runtime_root: &Path) -> Vec<u32> {
+    Vec::new()
 }
 
 /// Terminate every daemon/broker/child belonging strictly to `runtime_root`.
@@ -386,6 +608,8 @@ pub fn kill_pids_for_runtime(runtime_root: &Path) {
         let mut signalled = BTreeSet::new();
         for lock in &locks {
             for pid in signal_lock_holders(lock, libc::SIGTERM) {
+                // Wake any SIGSTOP-frozen broker so it can act on SIGTERM.
+                let _ = send_signal(pid, libc::SIGCONT);
                 signalled.insert(pid);
             }
         }
@@ -401,7 +625,7 @@ pub fn kill_pids_for_runtime(runtime_root: &Path) {
                 let _ = wait_lock_gone(lock, Duration::from_secs(2));
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let leftovers = pids_with_runtime_env(runtime_root);
             for &pid in &leftovers {

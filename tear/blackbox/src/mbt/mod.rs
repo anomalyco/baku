@@ -68,6 +68,10 @@ mod t23_farm_scheduling;
 mod t24_farm_cas_sync;
 #[cfg(unix)]
 mod t25_farm_cloud_broker;
+#[cfg(unix)]
+mod t26_cloud_chaos_monkey;
+#[cfg(unix)]
+mod t26_farm_chaos_monkey;
 
 pub fn tests() -> Vec<Box<dyn ErasedTest>> {
     #[allow(unused_mut)]
@@ -105,6 +109,8 @@ pub fn tests() -> Vec<Box<dyn ErasedTest>> {
         out.extend(t23_farm_scheduling::tests());
         out.extend(t24_farm_cas_sync::tests());
         out.extend(t25_farm_cloud_broker::tests());
+        out.extend(t26_farm_chaos_monkey::tests());
+        out.extend(t26_cloud_chaos_monkey::tests());
     }
     out
 }
