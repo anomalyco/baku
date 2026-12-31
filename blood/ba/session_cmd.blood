@@ -907,6 +907,15 @@ priv fn sess_augment_status(g: Globals, root: str, info: std.json.Value) -> Resu
 
 priv fn sess_tasks_status_board(root: str, cfg: ba_protocol.BaConfig) -> Result<std.json.Value, CliError>
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs } {
+    if !cfg.tasks && cfg.farm {
+        let obj = std.json.object()
+        let snap_val: std.json.Value = match ba_supervisor.farm_snapshot_read(root, true) {
+            .Some(s) => s
+            .None => std.json.Value.Null
+        }
+        obj.push("farm", snap_val)
+        return .Ok(obj.finish())
+    }
     let store = ba_supervisor.TaskStore.new(root.clone())
     let board = match ba_supervisor.TaskStore.status(store) {
         .Ok(v) => v
