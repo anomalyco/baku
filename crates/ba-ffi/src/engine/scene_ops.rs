@@ -1097,3 +1097,61 @@ pub(crate) fn world_hdri(
     ctx.mark_edited();
     Ok(())
 }
+
+
+/// Create a collection named `name` (made unique if taken) under `parent`, or under the
+/// scene's own collection when `parent` is `BA_INVALID_ID`.
+pub(crate) fn collection_new(ctx: &mut EngineCtx<'_>, name: &str, parent: u32) -> Result<u32> {
+    let parent = if parent == BA_INVALID_ID {
+        dom(ctx.engine.active_scene())?
+    } else {
+        ctx.resolve_collection(parent)?
+    };
+    let collection = dom(ctx.engine.create(Kind::Collection, name))?;
+    dom(ctx.engine.link_child(parent, collection))?;
+    ctx.mark_edited();
+    Ok(ctx.intern_collection(collection))
+}
+
+/// Link an object into a collection. With `move_`, it then leaves the scene's own collection
+/// (if it was there), so it shows once in the outliner, under the collection.
+pub(crate) fn collection_link_object(ctx: &mut EngineCtx<'_>, collection: u32, object: u32, move_: bool) -> Result {
+    let collection = ctx.resolve_collection(collection)?;
+    let object = ctx.resolve_object(object)?;
+    dom(ctx.engine.link_object(collection, object))?;
+    if move_ {
+        let scene = dom(ctx.engine.active_scene())?;
+        let _ = ctx.engine.unlink_object(scene, object);
+    }
+    ctx.mark_edited();
+    Ok(())
+}
+
+/// Make `child` a child collection of `parent`. With `move_`, it then leaves the scene's own
+/// collection (if it was there).
+pub(crate) fn collection_link_child(ctx: &mut EngineCtx<'_>, parent: u32, child: u32, move_: bool) -> Result {
+    let parent = ctx.resolve_collection(parent)?;
+    let child = ctx.resolve_collection(child)?;
+    dom(ctx.engine.link_child(parent, child))?;
+    if move_ {
+        let scene = dom(ctx.engine.active_scene())?;
+        let _ = ctx.engine.unlink_child(scene, child);
+    }
+    ctx.mark_edited();
+    Ok(())
+}
+
+/// Set a custom (ID) property from JSON text on the scene (kind 0), an object (1) or a
+/// collection (2). Objects become nested property groups; scalar arrays typed arrays.
+pub(crate) fn id_set_property(ctx: &mut EngineCtx<'_>, kind: u32, id: u32, key: &str, json: &str) -> Result {
+    let target = match kind {
+        0 => dom(ctx.engine.active_scene())?,
+        1 => ctx.resolve_object(id)?,
+        2 => ctx.resolve_collection(id)?,
+        _ => return Err(invalid("kind must be 0 (scene), 1 (object) or 2 (collection)")),
+    };
+    let value: serde_json::Value = serde_json::from_str(json).map_err(|e| invalid(&format!("value is not JSON: {e}")))?;
+    dom(ctx.engine.idprop_set(target, key, value))?;
+    ctx.mark_edited();
+    Ok(())
+}

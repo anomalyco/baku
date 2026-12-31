@@ -1081,6 +1081,19 @@ pub unsafe extern "C" fn ba_scene_point_cloud(
     })
 }
 
+/// Key the object's render and viewport visibility at `frame` (hidden != 0 hides it).
+#[unsafe(no_mangle)]
+pub extern "C" fn ba_object_key_hidden(scene: u64, id: u32, frame: u32, hidden: u32) -> BaStatus {
+    boundary(|| {
+        if !crate::engine::is_engine_scene(scene) {
+            return Err(engine("ba_object_key_hidden requires an engine-backed scene"));
+        }
+        crate::engine::with_engine(scene, |ctx| {
+            crate::engine::object_ops::key_hidden(ctx, id, frame, hidden != 0)
+        })
+    })
+}
+
 /// # Safety
 /// ids has count random id values; object is an instance cloud object id.
 #[unsafe(no_mangle)]
@@ -1452,5 +1465,52 @@ pub unsafe extern "C" fn ba_mesh_set_sharp_edges(
         }
         d.film.objects.sharp_edges.insert(id, set);
         Ok(())
+    })
+}
+
+
+fn engine_only(scene: u64, what: &str) -> crate::Result {
+    if crate::engine::is_engine_scene(scene) { Ok(()) } else { Err(engine(&format!("{what} requires an engine-backed scene"))) }
+}
+
+/// # Safety
+/// name is a NUL-terminated UTF-8 string; out_id is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_collection_new(scene: u64, name: *const c_char, parent: u32, out_id: *mut u32) -> BaStatus {
+    boundary(|| {
+        engine_only(scene, "ba_collection_new")?;
+        if out_id.is_null() { return Err(crate::invalid("out_id is null")); }
+        let name = unsafe { crate::text(name)? };
+        let id = crate::engine::with_engine(scene, |ctx| crate::engine::scene_ops::collection_new(ctx, &name, parent))?;
+        unsafe { out_id.write(id) };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ba_collection_link_object(scene: u64, collection: u32, object: u32, move_: u32) -> BaStatus {
+    boundary(|| {
+        engine_only(scene, "ba_collection_link_object")?;
+        crate::engine::with_engine(scene, |ctx| crate::engine::scene_ops::collection_link_object(ctx, collection, object, move_ != 0))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ba_collection_link_child(scene: u64, parent: u32, child: u32, move_: u32) -> BaStatus {
+    boundary(|| {
+        engine_only(scene, "ba_collection_link_child")?;
+        crate::engine::with_engine(scene, |ctx| crate::engine::scene_ops::collection_link_child(ctx, parent, child, move_ != 0))
+    })
+}
+
+/// # Safety
+/// key and json are NUL-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_id_set_property(scene: u64, kind: u32, id: u32, key: *const c_char, json: *const c_char) -> BaStatus {
+    boundary(|| {
+        engine_only(scene, "ba_id_set_property")?;
+        let key = unsafe { crate::text(key)? };
+        let json = unsafe { crate::text(json)? };
+        crate::engine::with_engine(scene, |ctx| crate::engine::scene_ops::id_set_property(ctx, kind, id, &key, &json))
     })
 }

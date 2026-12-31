@@ -372,6 +372,29 @@ pub(crate) fn set_hidden(ctx: &mut EngineCtx<'_>, id: u32, hidden: bool) -> Resu
     Ok(())
 }
 
+/// Key `hide_render` and `hide_viewport` at `frame`, so the object shows or hides from that
+/// frame on. The keys hold (constant interpolation) until the next visibility key. The
+/// object's static flags are left as they were.
+pub(crate) fn key_hidden(ctx: &mut EngineCtx<'_>, id: u32, frame: u32, hidden: bool) -> Result {
+    let object = ctx.resolve_object(id)?;
+    let frame = f64::from(frame);
+    for path in ["hide_render", "hide_viewport"] {
+        let previous = ctx.engine.get_json(object, path).map_err(shim_err)?;
+        ctx.engine
+            .set_json(object, path, serde_json::Value::Bool(hidden))
+            .map_err(shim_err)?;
+        let keyed = ctx.engine.keyframe_insert(object, path, -1, Some(frame));
+        ctx.engine.set_json(object, path, previous).map_err(shim_err)?;
+        keyed.map_err(shim_err)?;
+    }
+    let mut edits = ctx.engine.field_edits();
+    if stage_interpolation(ctx.engine, object, 7, 0, &mut edits)? {
+        ctx.engine.apply_fields(edits).map_err(shim_err)?;
+    }
+    ctx.mark_edited();
+    Ok(())
+}
+
 pub(crate) fn is_hidden(ctx: &mut EngineCtx<'_>, id: u32) -> Result<bool> {
     let object = ctx.resolve_object(id)?;
     let render = ctx
@@ -662,6 +685,8 @@ fn path_matches(channel: u32, path: &str) -> bool {
         2 => path == "rotation_euler",
         3 => path == "scale",
         4 => shape_key,
+        // Internal: visibility keys written by `key_hidden` (not a public channel).
+        7 => matches!(path, "hide_render" | "hide_viewport"),
         5 => matches!(
             path,
             "energy" | "color" | "temperature" | "location" | "rotation_euler"

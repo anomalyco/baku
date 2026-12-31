@@ -125,7 +125,7 @@ pub fn direct_baku_package_manifest() -> str {
     s.push("        symbols: [\n")
     s.push("            \"ba_host_arg_*\",\n")
     s.push("            \"ba_scene_*\", \"ba_edit_*\", \"ba_mesh_*\", \"ba_shader_*\", \"ba_object_*\",\n")
-    s.push("            \"ba_light_*\", \"ba_anim_*\", \"ba_material_*\", \"ba_collection_*\",\n")
+    s.push("            \"ba_light_*\", \"ba_anim_*\", \"ba_material_*\", \"ba_collection_*\", \"ba_id_*\",\n")
     s.push("            \"ba_image_*\", \"ba_texture_*\", \"ba_camera_*\", \"ba_spatial_*\", \"ba_visual_diff*\",\n")
     s.push("            \"ba_ext_*\", \"ba_actor_*\", \"ba_curves_*\", \"ba_armature_*\", \"ba_cloth_*\", \"ba_hair_*\",\n")
     s.push("            \"ba_last_error\", \"ba_set_last_error\", \"ba_bytes_free\",\n")
