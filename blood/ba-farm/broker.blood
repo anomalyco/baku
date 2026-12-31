@@ -2588,10 +2588,13 @@ pub fn broker_commit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         .Some(rc) => rc,
         .None => fail farm_err_at(.Other, "missing receipt for commit", "commit frame", "Restart the Home broker."),
     }
-    try { jnl_append(mut journal, receipt.clone(), bytes)? } catch { FarmError { message, .. } => {
+    // Stage the content-addressed blob outside the broker mutex, then append the
+    // ordinal commit record and advance the scheduler under the same mutex hold
+    // so a concurrent revoke/disconnect cannot leave an orphaned journal ordinal.
+    try { jnl_prepare_blob(journal, digest, bytes)? } catch { FarmError { message, .. } => {
         fail farm_err_at(.Io, message, "append frame to run journal", "Check disk space and permissions on the farm state directory.")
     } }
-    // Commit scheduler state under the lock after the durable append.
+    let jnl_err: Option<FarmError> = .None
     let committed = h.with_mutex { mut st =>
         let Some(ri) = broker_run_idx(st, run_id) else { return 4u8 }
         let Some(ei) = broker_extra_idx(st, run_id) else { return 4u8 }
@@ -2611,8 +2614,16 @@ pub fn broker_commit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
                 return 4u8
             },
         }
+        let jw = st.runs[ri].journal.clone()
+        let wrote = try { jnl_append_staged(mut jw, receipt.clone(), bytes.len())?; true } catch {
+            FarmError { message, .. } => {
+                jnl_err = .Some(farm_err_at(.Io, message, "append frame to run journal", "Check disk space and permissions on the farm state directory."))
+                false
+            },
+        }
+        if !wrote { return 6u8 }
         st.runs[ri].scheduler = rr.scheduler
-        st.runs[ri].journal = journal.clone()
+        st.runs[ri].journal = jw
         if !ok {
             return 1u8
         }
@@ -2647,6 +2658,7 @@ pub fn broker_commit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         broker_bump(mut st)
         0u8
     }
+    if jnl_err is .Some(je) { fail je }
     // committed: 0 accepted, 1 duplicate, 2 stale, 4 conflict
     match committed {
         0u8 => broker_commit_result(true, false, false, digest),
@@ -2775,9 +2787,10 @@ pub fn broker_commit_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         .Some(rc) => rc,
         .None => fail farm_err_at(.Other, "missing receipt for flush commit", "commit flushed frame", "Restart the Home broker."),
     }
-    try { jnl_append(mut journal, receipt.clone(), bytes)? } catch { FarmError { message, .. } => {
+    try { jnl_prepare_blob(journal, digest, bytes)? } catch { FarmError { message, .. } => {
         fail farm_err_at(.Io, message, "append flushed frame to run journal", "Check disk space and permissions on the farm state directory.")
     } }
+    let jnl_err: Option<FarmError> = .None
     let committed = h.with_mutex { mut st =>
         let Some(ri) = broker_run_idx(st, run_id) else { return 4u8 }
         let Some(ei) = broker_extra_idx(st, run_id) else { return 4u8 }
@@ -2797,8 +2810,16 @@ pub fn broker_commit_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
                 return 4u8
             },
         }
+        let jw = st.runs[ri].journal.clone()
+        let wrote = try { jnl_append_staged(mut jw, receipt.clone(), bytes.len())?; true } catch {
+            FarmError { message, .. } => {
+                jnl_err = .Some(farm_err_at(.Io, message, "append flushed frame to run journal", "Check disk space and permissions on the farm state directory."))
+                false
+            },
+        }
+        if !wrote { return 6u8 }
         st.runs[ri].scheduler = rr.scheduler
-        st.runs[ri].journal = journal.clone()
+        st.runs[ri].journal = jw
         if !ok { return 1u8 }
         st.run_extra[ei].receipts.push(BrokerPendingReceipt { receipt: receipt.clone(), elapsed_ms: elapsed_ms, unit: prep.unit })
         st.run_extra[ei].last_committed = .Some(frame)
@@ -2828,6 +2849,7 @@ pub fn broker_commit_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         broker_bump(mut st)
         0u8
     }
+    if jnl_err is .Some(je) { fail je }
     match committed {
         0u8 => broker_commit_result(true, false, false, digest),
         1u8 => broker_commit_result(false, false, true, digest),
@@ -2904,7 +2926,7 @@ pub fn broker_pixels(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     }
     let j = match journal { .Some(j) => j, .None => return false }
     let receipt = JnlReceipt { peer: ZERO_HASH32, epoch: 0u64, attempt: attempt, ordinal: unit.ordinal, frame: unit.frame, sha256: digest }
-    try { jnl_append(mut j, receipt.clone(), bytes)? } catch { _ => return false }
+    try { jnl_prepare_blob(j, digest, bytes)? } catch { _ => return false }
     let accepted = h.with_mutex { mut st =>
         let Some(ri) = broker_run_idx(st, run_id) else { return false }
         let Some(ei) = broker_extra_idx(st, run_id) else { return false }
@@ -2918,8 +2940,11 @@ pub fn broker_pixels(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
                 return false
             },
         }
+        let jw = st.runs[ri].journal.clone()
+        let wrote = try { jnl_append_staged(mut jw, receipt.clone(), bytes.len())?; true } catch { _ => false }
+        if !wrote { return false }
         st.runs[ri].scheduler = rr.scheduler
-        st.runs[ri].journal = j.clone()
+        st.runs[ri].journal = jw
         if !ok { return false }
         st.run_extra[ei].receipts.push(BrokerPendingReceipt { receipt: receipt.clone(), elapsed_ms: elapsed_ms, unit: unit })
         st.run_extra[ei].last_committed = .Some(unit.frame)

@@ -1295,6 +1295,31 @@ test "journal roundtrip, duplicate ordinal idempotent vs conflict, torn tail and
         let recs3 = jnl_read_receipts(j)?
         assert recs3.len() == 2u64 && recs3[1u64].ordinal == 1u32
 
+        // Staging a blob for an aborted/revoked attempt must not claim the ordinal;
+        // jnl_read_receipts reclaims unreferenced staged blobs and a replacement
+        // attempt with a different peer/attempt commits the same ordinal cleanly.
+        let png_abort = ftest_png_rgba(3u32, 3u32)
+        let sha_abort = Hash32 { raw: sha256_bytes(png_abort.view_of()) }
+        jnl_prepare_blob(j, sha_abort, png_abort.view_of())?
+        assert std.sys.Fs.exists(jnl_blob_path(j, sha_abort))?
+        assert j.records == 2u64
+        assert jnl_read_receipts(j)?.len() == 2u64
+        assert !std.sys.Fs.exists(jnl_blob_path(j, sha_abort))?
+        let bad_prep = try { jnl_prepare_blob(j, psha2, png_abort.view_of())?; false } catch { FarmError { .. } => true }
+        assert bad_prep
+        jnl_prepare_blob(j, sha_abort, png_abort.view_of())?
+        let rec_repl = JnlReceipt {
+            peer: ftest_seed32(12u8),
+            epoch: 12u64,
+            attempt: ftest_id16(13u8),
+            ordinal: 2u32,
+            frame: 14i32,
+            sha256: sha_abort,
+        }
+        jnl_append_staged(mut j, rec_repl, png_abort.len())?
+        let recs4 = jnl_read_receipts(j)?
+        assert recs4.len() == 3u64 && recs4[2u64].ordinal == 2u32 && id16_eq(recs4[2u64].attempt, rec_repl.attempt)
+
         let bp2 = jnl_blob_path(j, psha2)
         std.sys.Fs.write(bp2, std.bytes.of_str("corrupt"))?
         let corrupt_blob = try { let _ = jnl_read_blob(j, psha2)?; false } catch { FarmError { .. } => true }
