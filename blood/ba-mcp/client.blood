@@ -793,6 +793,8 @@ pub fn SessionClient.call_streaming(mut c: SessionClient, cmd: str, params: std.
         if !(e.code == "INVALID_STATE" && ba_supervisor.parking_refused(e.details.clone())) {
             return first
         }
+    } else {
+        return first
     }
     c.drop_conn()
     progress({

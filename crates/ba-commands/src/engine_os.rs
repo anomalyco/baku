@@ -500,7 +500,7 @@ mod liveness {
         use std::io::{self, Read, Seek, SeekFrom};
         use std::os::windows::io::AsRawHandle;
         use std::path::{Path, PathBuf};
-        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_LOCK_VIOLATION, HANDLE};
+        use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
         use windows_sys::Win32::Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle, LOCKFILE_EXCLUSIVE_LOCK,
             LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, UnlockFileEx,
