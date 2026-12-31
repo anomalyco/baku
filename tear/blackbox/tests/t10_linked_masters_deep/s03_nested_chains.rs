@@ -6,7 +6,7 @@
 use crate::common::{
     arg_b, arg_f, arg_s, assert_closed_inspect, assert_daemon_alive, dmat4_near, export_glb_info,
     inspect_mesh, inspect_object, json_mat4_row_major, json_num, json_vec3, reset_scene, rpc_ok,
-    run_blood, run_blood_raw, scene_names, vec3_near,
+    run_blood, run_blood_raw, vec3_near,
 };
 use ba_tear_bb::oracles::{BlendInfo, GlbInfo, read_blend};
 use ba_tear_bb::{CmdOut, Sandbox, bb_property};
@@ -333,8 +333,21 @@ fn material_names(scene: &Value) -> BTreeSet<String> {
         .collect()
 }
 
+/// Sorted object names linked into the scene's collections (excluding unlinked
+/// library-reference OB datablocks that `scene.inspect {detail: true}` also lists,
+/// without deduplicating so any duplicate or suffixed scene object still fails).
 fn names_sorted(sb: &Sandbox, session: &str, prop: &str) -> Vec<String> {
-    let mut names = scene_names(sb, session, prop);
+    let ov = overview(sb, session, prop);
+    let mut names: Vec<String> = ov["collections"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|col| col["names"].as_object())
+        .flat_map(|by_type| by_type.values())
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|name| name.as_str().map(str::to_owned))
+        .collect();
     names.sort();
     names
 }
@@ -428,7 +441,6 @@ fn expect_cli_error(out: &CmdOut, prop: &str, code: &str, exit: i32) -> Value {
 /// and material through unchanged mid_b, and propagates a master_a re-author
 /// (geometry extents and material colour) without touching mid_b.
 #[test]
-#[ignore = "known-bug: crates/ba-blend/src/linker.rs:1749-1801 — reload_libraries keys existing_linked by (code, name) without library, mapping both a nested local override and its same-named linked reference to the same old address; session.open rejects at codec.rs:977 with invalid blend: duplicate ID address"]
 fn t10d_s03_tri_level_chain_master_edit_propagates_across_reopen() {
     let prop = "P-BB-10D-S03-1";
     let sb = Sandbox::new("t10d-s03-1").expect("sandbox");
@@ -589,7 +601,6 @@ fn t10d_s03_tri_level_chain_master_edit_propagates_across_reopen() {
 /// Each level stores a // relative library path, and the reopened shot composes
 /// all four offsets deterministically.
 #[test]
-#[ignore = "known-bug: crates/ba-blend/src/linker.rs:427 — nested dependency import stores transitive Library paths absolute instead of relative when relative=true; mid2/shot libraries leak absolute master.blend/mid1.blend paths"]
 fn t10d_s03_depth4_relative_chain_across_nested_subdirs_pbt() {
     let prop = "P-BB-10D-S03-2";
     let sb = Sandbox::new("t10d-s03-2").expect("sandbox");
@@ -782,7 +793,6 @@ fn t10d_s03_depth4_relative_chain_across_nested_subdirs_pbt() {
 /// datablocks or duplicate library entries; master edits propagate to both
 /// branches on reopen while branch files stay byte-identical.
 #[test]
-#[ignore = "known-bug: crates/ba-blend/src/linker.rs:1749-1801 — reload_libraries keys existing_linked by (code, name) without library, mapping both a nested local override and its same-named linked reference to the same old address; session.open rejects at codec.rs:977 with invalid blend: duplicate ID address"]
 fn t10d_s03_diamond_deduplicates_libraries_and_propagates_master() {
     let prop = "P-BB-10D-S03-3";
     let sb = Sandbox::new("t10d-s03-3").expect("sandbox");
@@ -1352,7 +1362,6 @@ fn t10d_s03_relative_vs_absolute_equivalence_across_move() {
 /// graph keep object names, deduplicated material set, library block count,
 /// total datablock count and world transforms stable with zero growth.
 #[test]
-#[ignore = "known-bug: crates/ba-blend/src/linker.rs:1749-1801 — reload_libraries keys existing_linked by (code, name) without library, mapping both a nested local override and its same-named linked reference to the same old address; session.open rejects at codec.rs:977 with invalid blend: duplicate ID address"]
 fn t10d_s03_diamond_open_save_reopen_no_datablock_growth() {
     let prop = "P-BB-10D-S03-6";
     let sb = Sandbox::new("t10d-s03-6").expect("sandbox");

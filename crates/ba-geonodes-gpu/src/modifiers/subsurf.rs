@@ -33,6 +33,47 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+const SHARPNESS_INFINITE: f32 = 10.0;
+
+pub type EdgeCrease = (u32, u32, f32);
+
+fn crease_to_sharpness(crease: f32) -> f32 {
+    if !crease.is_finite() || crease <= 0.0 {
+        0.0
+    } else if crease >= 1.0 {
+        SHARPNESS_INFINITE
+    } else {
+        crease * crease * SHARPNESS_INFINITE
+    }
+}
+
+fn decrement_sharpness(s: f32) -> f32 {
+    if s <= 0.0 {
+        0.0
+    } else if s >= SHARPNESS_INFINITE {
+        SHARPNESS_INFINITE
+    } else if s > 1.0 {
+        s - 1.0
+    } else {
+        0.0
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VertexRule {
+    Smooth,
+    Crease,
+    Corner,
+}
+
+fn vertex_rule(sharp_count: usize) -> VertexRule {
+    match sharp_count {
+        0 | 1 => VertexRule::Smooth,
+        2 => VertexRule::Crease,
+        _ => VertexRule::Corner,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Subsurf {
     pub levels: u32,
@@ -56,6 +97,7 @@ struct Plan {
     topology: Topology,
     face_owner: Vec<u32>,
     vertex_count: usize,
+    sharp_edges: Vec<EdgeCrease>,
 }
 
 fn edge_key(a: u32, b: u32) -> (u32, u32) {
@@ -76,6 +118,52 @@ fn normalize_atom(mut atom: Vec<(u32, f32)>) -> Vec<(u32, f32)> {
         true
     });
     atom
+}
+
+fn blend_atoms(a: &[(u32, f32)], wa: f32, b: &[(u32, f32)], wb: f32) -> Vec<(u32, f32)> {
+    let mut atom = Vec::with_capacity(a.len() + b.len());
+    for &(id, w) in a {
+        add_contrib(&mut atom, id, wa * w);
+    }
+    for &(id, w) in b {
+        add_contrib(&mut atom, id, wb * w);
+    }
+    normalize_atom(atom)
+}
+
+fn smooth_vertex_atom(
+    v: u32,
+    faces: &[&[u32]],
+    edges: &[EdgeRec],
+    inc_edges: &[u32],
+    inc_faces: &[u32],
+) -> Result<Vec<(u32, f32)>> {
+    if inc_faces.is_empty() {
+        return Ok(vec![(v, 1.0)]);
+    }
+    let mut a: Vec<(u32, f32)> = Vec::new();
+    let n = inc_edges.len();
+    let n_f = n as f32;
+    let nf_f = inc_faces.len() as f32;
+    add_contrib(&mut a, v, (n_f - 3.0) / n_f);
+    for &fi in inc_faces {
+        let face = faces
+            .get(fi as usize)
+            .ok_or_else(|| anyhow!("subsurf: invalid face"))?;
+        let w = 1.0 / (n_f * nf_f * face.len() as f32);
+        for &u in face.iter() {
+            add_contrib(&mut a, u, w);
+        }
+    }
+    let w_edge = 1.0 / (n_f * n_f);
+    for &ei in inc_edges {
+        let ed = edges
+            .get(ei as usize)
+            .ok_or_else(|| anyhow!("subsurf: invalid edge"))?;
+        add_contrib(&mut a, ed.a, w_edge);
+        add_contrib(&mut a, ed.b, w_edge);
+    }
+    Ok(normalize_atom(a))
 }
 
 fn append_composed(
@@ -199,7 +287,12 @@ pub fn subdivision_junctions(mesh: &Mesh) -> Result<Vec<bool>> {
     Ok(pins)
 }
 
-fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
+fn build_plan(
+    m: &Mesh,
+    levels: u32,
+    simple: bool,
+    creases: &[EdgeCrease],
+) -> Result<Plan> {
     let orig_v = m.vertex_count();
     let orig_faces = m.topology.face_count();
     validate_topology(&m.topology)?;
@@ -220,6 +313,20 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
     let mut off: Vec<u32> = (0..=orig_v).map(|i| i as u32).collect();
     let mut ids: Vec<u32> = (0..orig_v as u32).collect();
     let mut weights: Vec<f32> = vec![1.0; orig_v];
+    let mut prev_sharp: DetHashMap<(u32, u32), f32> = DetHashMap::default();
+    if !simple {
+        for &(a, b, crease) in creases {
+            if a == b {
+                continue;
+            }
+            let s = crease_to_sharpness(crease);
+            if s > 0.0 {
+                let key = edge_key(a, b);
+                let old = prev_sharp.get(&key).copied().unwrap_or(0.0);
+                prev_sharp.insert(key, old.max(s));
+            }
+        }
+    }
 
     for _ in 0..levels {
         let topo = Topology {
@@ -283,6 +390,19 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
         }
 
         let e_count = edges.len();
+        let mut edge_sharp = vec![0.0f32; e_count];
+        if !simple {
+            for (ei, ed) in edges.iter().enumerate() {
+                edge_sharp[ei] = if ed.face_count != 2 || ed.flipped {
+                    SHARPNESS_INFINITE
+                } else {
+                    prev_sharp
+                        .get(&edge_key(ed.a, ed.b))
+                        .copied()
+                        .unwrap_or(0.0)
+                };
+            }
+        }
         let f_count = faces.len();
         let new_v = cur_v
             .checked_add(e_count)
@@ -350,14 +470,16 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
             let atom = if simple || pins.get(vi) == Some(&true) {
                 vec![(v, 1.0)]
             } else {
-                let mut a: Vec<(u32, f32)> = Vec::new();
                 let inc_edges =
                     &vert_edges[vert_edge_offsets[vi] as usize..vert_edge_offsets[vi + 1] as usize];
+                let inc_faces = &vert_faces
+                    [vert_face_offsets[vi] as usize..vert_face_offsets[vi + 1] as usize];
                 if inc_edges.is_empty() {
-                    add_contrib(&mut a, v, 1.0);
+                    vec![(v, 1.0)]
                 } else {
                     let mut boundary: Vec<u32> = Vec::new();
                     let mut non_manifold = 0;
+                    let mut interior_crease = 0usize;
                     for &ei in inc_edges {
                         let ed = edges
                             .get(ei as usize)
@@ -367,50 +489,119 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
                         non_manifold += usize::from(ed.face_count > 2 || ed.flipped);
                         if ed.face_count != 2 || ed.flipped {
                             boundary.push(if ed.a == v { ed.b } else { ed.a });
+                        } else if edge_sharp[ei as usize] > 0.0 {
+                            interior_crease += 1;
                         }
                     }
                     if !boundary.is_empty() {
-                        if boundary.len() == 2 && non_manifold != 1 {
-                            add_contrib(&mut a, v, 6.0 / 8.0);
-                            add_contrib(&mut a, boundary[0], 1.0 / 8.0);
-                            add_contrib(&mut a, boundary[1], 1.0 / 8.0);
-                        } else if boundary.len() == 1 && non_manifold == 0 {
-                            add_contrib(&mut a, v, 3.0 / 4.0);
-                            add_contrib(&mut a, boundary[0], 1.0 / 4.0);
-                        } else {
-                            add_contrib(&mut a, v, 1.0);
-                        }
-                    } else {
-                        let inc_faces = &vert_faces
-                            [vert_face_offsets[vi] as usize..vert_face_offsets[vi + 1] as usize];
-                        if inc_faces.is_empty() {
-                            add_contrib(&mut a, v, 1.0);
-                        } else {
-                            let n = inc_edges.len();
-                            let n_f = n as f32;
-                            let nf_f = inc_faces.len() as f32;
-                            add_contrib(&mut a, v, (n_f - 3.0) / n_f);
-                            for &fi in inc_faces {
-                                let face = faces
-                                    .get(fi as usize)
-                                    .ok_or_else(|| anyhow!("subsurf: invalid face"))?;
-                                let w = 1.0 / (n_f * nf_f * face.len() as f32);
-                                for &u in face.iter() {
-                                    add_contrib(&mut a, u, w);
-                                }
+                        let mut a: Vec<(u32, f32)> = Vec::new();
+                        if interior_crease == 0 {
+                            if boundary.len() == 2 && non_manifold != 1 {
+                                add_contrib(&mut a, v, 6.0 / 8.0);
+                                add_contrib(&mut a, boundary[0], 1.0 / 8.0);
+                                add_contrib(&mut a, boundary[1], 1.0 / 8.0);
+                            } else if boundary.len() == 1 && non_manifold == 0 {
+                                add_contrib(&mut a, v, 3.0 / 4.0);
+                                add_contrib(&mut a, boundary[0], 1.0 / 4.0);
+                            } else {
+                                add_contrib(&mut a, v, 1.0);
                             }
-                            let w_edge = 1.0 / (n_f * n_f);
+                        } else {
+                            let mut sharp_neighbors: Vec<u32> = Vec::new();
                             for &ei in inc_edges {
                                 let ed = edges
                                     .get(ei as usize)
                                     .ok_or_else(|| anyhow!("subsurf: invalid edge"))?;
-                                add_contrib(&mut a, ed.a, w_edge);
-                                add_contrib(&mut a, ed.b, w_edge);
+                                if ed.face_count != 2
+                                    || ed.flipped
+                                    || edge_sharp[ei as usize] > 0.0
+                                {
+                                    sharp_neighbors.push(if ed.a == v { ed.b } else { ed.a });
+                                }
+                            }
+                            if sharp_neighbors.len() >= 3 {
+                                add_contrib(&mut a, v, 1.0);
+                            } else if sharp_neighbors.len() == 2 {
+                                add_contrib(&mut a, v, 0.75);
+                                add_contrib(&mut a, sharp_neighbors[0], 0.125);
+                                add_contrib(&mut a, sharp_neighbors[1], 0.125);
+                            } else if sharp_neighbors.len() == 1 && non_manifold == 0 {
+                                add_contrib(&mut a, v, 3.0 / 4.0);
+                                add_contrib(&mut a, sharp_neighbors[0], 1.0 / 4.0);
+                            } else {
+                                add_contrib(&mut a, v, 1.0);
+                            }
+                        }
+                        normalize_atom(a)
+                    } else {
+                        let mut sharp: Vec<(u32, f32)> = Vec::new();
+                        for &ei in inc_edges {
+                            let ed = edges
+                                .get(ei as usize)
+                                .ok_or_else(|| anyhow!("subsurf: invalid edge"))?;
+                            let s = edge_sharp[ei as usize];
+                            if s > 0.0 {
+                                sharp.push((if ed.a == v { ed.b } else { ed.a }, s));
+                            }
+                        }
+                        if sharp.len() <= 1 {
+                            smooth_vertex_atom(
+                                v,
+                                faces.as_slice(),
+                                &edges,
+                                inc_edges,
+                                inc_faces,
+                            )?
+                        } else {
+                            let parent_rule = vertex_rule(sharp.len());
+                            let parent_mask = match parent_rule {
+                                VertexRule::Crease => {
+                                    vec![(v, 0.75), (sharp[0].0, 0.125), (sharp[1].0, 0.125)]
+                                }
+                                VertexRule::Corner | VertexRule::Smooth => vec![(v, 1.0)],
+                            };
+                            let child_edges: Vec<(u32, f32)> = sharp
+                                .iter()
+                                .copied()
+                                .filter(|&(_, s)| decrement_sharpness(s) > 0.0)
+                                .collect();
+                            let child_rule = vertex_rule(child_edges.len());
+                            if parent_rule == child_rule {
+                                parent_mask
+                            } else {
+                                let mut sum = 0.0f32;
+                                let mut count = 0usize;
+                                for &(_, s) in &sharp {
+                                    if s <= 1.0 {
+                                        sum += s;
+                                        count += 1;
+                                    }
+                                }
+                                let p_weight = if count == 0 {
+                                    0.0
+                                } else {
+                                    (sum / count as f32).clamp(0.0, 1.0)
+                                };
+                                let child_mask = match child_rule {
+                                    VertexRule::Crease => vec![
+                                        (v, 0.75),
+                                        (child_edges[0].0, 0.125),
+                                        (child_edges[1].0, 0.125),
+                                    ],
+                                    VertexRule::Corner => vec![(v, 1.0)],
+                                    VertexRule::Smooth => smooth_vertex_atom(
+                                        v,
+                                        faces.as_slice(),
+                                        &edges,
+                                        inc_edges,
+                                        inc_faces,
+                                    )?,
+                                };
+                                blend_atoms(&parent_mask, p_weight, &child_mask, 1.0 - p_weight)
                             }
                         }
                     }
                 }
-                normalize_atom(a)
             };
             append_composed(
                 &atom,
@@ -423,26 +614,46 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
             )?;
         }
 
-        for ei in 0..e_count {
+        for (ei, &s) in edge_sharp.iter().enumerate().take(e_count) {
             let ed = edges
                 .get(ei)
                 .ok_or_else(|| anyhow!("subsurf: invalid edge"))?;
             let atom = if simple {
                 vec![(ed.a, 0.5), (ed.b, 0.5)]
             } else if ed.face_count == 2 && !ed.flipped {
-                let mut a = vec![(ed.a, 0.25), (ed.b, 0.25)];
-                let f0 = ed.f0 as usize;
-                let f1 = ed.f1 as usize;
-                for &fi in &[f0, f1] {
-                    let face = faces
-                        .get(fi)
-                        .ok_or_else(|| anyhow!("subsurf: invalid adjacent face"))?;
-                    let w = 0.25 / face.len() as f32;
-                    for &u in face.iter() {
-                        add_contrib(&mut a, u, w);
+                if s <= 0.0 {
+                    let mut a = vec![(ed.a, 0.25), (ed.b, 0.25)];
+                    let f0 = ed.f0 as usize;
+                    let f1 = ed.f1 as usize;
+                    for &fi in &[f0, f1] {
+                        let face = faces
+                            .get(fi)
+                            .ok_or_else(|| anyhow!("subsurf: invalid adjacent face"))?;
+                        let w = 0.25 / face.len() as f32;
+                        for &u in face.iter() {
+                            add_contrib(&mut a, u, w);
+                        }
                     }
+                    normalize_atom(a)
+                } else if s >= 1.0 {
+                    vec![(ed.a, 0.5), (ed.b, 0.5)]
+                } else {
+                    let w_end = 0.25 + 0.25 * s;
+                    let mut a = vec![(ed.a, w_end), (ed.b, w_end)];
+                    let face_w = 0.25 * (1.0 - s);
+                    let f0 = ed.f0 as usize;
+                    let f1 = ed.f1 as usize;
+                    for &fi in &[f0, f1] {
+                        let face = faces
+                            .get(fi)
+                            .ok_or_else(|| anyhow!("subsurf: invalid adjacent face"))?;
+                        let w = face_w / face.len() as f32;
+                        for &u in face.iter() {
+                            add_contrib(&mut a, u, w);
+                        }
+                    }
+                    normalize_atom(a)
                 }
-                normalize_atom(a)
             } else {
                 vec![(ed.a, 0.5), (ed.b, 0.5)]
             };
@@ -455,6 +666,27 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
                 &mut new_ids,
                 &mut new_w,
             )?;
+        }
+
+        let mut next_sharp: DetHashMap<(u32, u32), f32> = DetHashMap::default();
+        if !simple {
+            for (ei, ed) in edges.iter().enumerate() {
+                if ed.face_count != 2 || ed.flipped {
+                    continue;
+                }
+                let s = edge_sharp[ei];
+                if s <= 0.0 {
+                    continue;
+                }
+                let child = decrement_sharpness(s);
+                if child <= 0.0 {
+                    continue;
+                }
+                let ei_u = u32::try_from(ei).map_err(|_| anyhow!("subsurf: too many edges"))?;
+                let ep = cur_v_u + ei_u;
+                next_sharp.insert(edge_key(ed.a, ep), child);
+                next_sharp.insert(edge_key(ep, ed.b), child);
+            }
         }
 
         for face in faces.iter() {
@@ -525,8 +757,15 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
         off = new_off;
         ids = new_ids;
         weights = new_w;
+        prev_sharp = next_sharp;
     }
 
+    let mut sharp_edges: Vec<EdgeCrease> = prev_sharp
+        .into_iter()
+        .filter(|&(_, s)| s > 0.0)
+        .map(|((a, b), s)| (a, b, s))
+        .collect();
+    sharp_edges.sort_unstable_by_key(|&(a, b, _)| (a, b));
     Ok(Plan {
         offsets: off,
         ids,
@@ -537,15 +776,25 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
         },
         face_owner: cur_owner,
         vertex_count: cur_v,
+        sharp_edges,
     })
 }
 
 impl Subsurf {
     pub fn apply(&self, e: &Engine, m: &Mesh) -> Result<Mesh> {
+        Ok(self.apply_with_creases(e, m, &[])?.0)
+    }
+
+    pub fn apply_with_creases(
+        &self,
+        e: &Engine,
+        m: &Mesh,
+        creases: &[EdgeCrease],
+    ) -> Result<(Mesh, Vec<EdgeCrease>)> {
         m.validate()?;
         let orig_v = m.vertex_count();
         if self.levels == 0 || orig_v == 0 || m.topology.face_count() == 0 {
-            return Ok(m.clone());
+            return Ok((m.clone(), Vec::new()));
         }
         ensure!(
             m.uvs.is_empty() || m.uvs.len() == orig_v,
@@ -558,7 +807,8 @@ impl Subsurf {
             out_faces *= 4;
         }
         check_size(out_faces)?;
-        let plan = build_plan(m, self.levels, self.simple)?;
+        let mut plan = build_plan(m, self.levels, self.simple, creases)?;
+        let sharp_edges = std::mem::take(&mut plan.sharp_edges);
 
         let (out_pos, out_uv) = if e.is_gpu() {
             let off_buf = e.upload(&plan.offsets)?;
@@ -646,7 +896,8 @@ impl Subsurf {
 
         let out_materials = gather(e, &m.materials, &plan.face_owner)?;
         let out_smooth = gather(e, &m.smooth, &plan.face_owner)?;
-        Mesh::from_parts(e, out_pos, out_uv, plan.topology, out_materials, out_smooth)
+        let mesh = Mesh::from_parts(e, out_pos, out_uv, plan.topology, out_materials, out_smooth)?;
+        Ok((mesh, sharp_edges))
     }
 
     /// Source face index of every face produced by this subdivision.
@@ -656,7 +907,7 @@ impl Subsurf {
         if self.levels == 0 || m.vertex_count() == 0 || faces == 0 {
             return Ok((0..faces as u32).collect());
         }
-        let plan = build_plan(m, self.levels, self.simple)?;
+        let plan = build_plan(m, self.levels, self.simple, &[])?;
         Ok(plan.face_owner)
     }
 
@@ -674,7 +925,7 @@ impl Subsurf {
         if self.levels == 0 || values.is_empty() || m.topology.face_count() == 0 {
             return Ok(values.to_vec());
         }
-        let plan = build_plan(m, self.levels, self.simple)?;
+        let plan = build_plan(m, self.levels, self.simple, &[])?;
         let mut out = Vec::with_capacity(plan.vertex_count);
         for i in 0..plan.vertex_count {
             let start = plan
@@ -784,6 +1035,104 @@ mod tests {
         let simple_owners = simple.face_owner(&mesh)?;
         assert_eq!(simple_owners.len(), simple_out.topology.face_count());
         assert!(simple_owners.iter().all(|&owner| owner == 0));
+        Ok(())
+    }
+
+    fn cube() -> (Engine, Mesh) {
+        let engine = Engine::cpu();
+        let mut topology = Topology::default();
+        for face in [
+            [0, 3, 2, 1],
+            [4, 5, 6, 7],
+            [0, 1, 5, 4],
+            [3, 7, 6, 2],
+            [0, 4, 7, 3],
+            [1, 2, 6, 5],
+        ] {
+            topology.push(&face);
+        }
+        let positions = [
+            Vec3::new(-0.5, -0.5, -0.5),
+            Vec3::new(0.5, -0.5, -0.5),
+            Vec3::new(0.5, 0.5, -0.5),
+            Vec3::new(-0.5, 0.5, -0.5),
+            Vec3::new(-0.5, -0.5, 0.5),
+            Vec3::new(0.5, -0.5, 0.5),
+            Vec3::new(0.5, 0.5, 0.5),
+            Vec3::new(-0.5, 0.5, 0.5),
+        ];
+        let mesh = Mesh::new(&engine, &positions, topology, &[]).unwrap();
+        (engine, mesh)
+    }
+
+    fn max_extent(mesh: &Mesh) -> f32 {
+        mesh.positions
+            .cpu()
+            .unwrap()
+            .iter()
+            .map(|p| p.x.abs().max(p.y.abs()).max(p.z.abs()))
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn creases_sharpen_and_propagate() -> Result<()> {
+        let (engine, mesh) = cube();
+        let op = Subsurf {
+            levels: 2,
+            simple: false,
+        };
+        let smooth = op.apply(&engine, &mesh)?;
+        let (from_empty, sharp_edges) = op.apply_with_creases(&engine, &mesh, &[])?;
+        assert!(sharp_edges.is_empty());
+        let smooth_pos = smooth.positions.cpu()?;
+        let empty_pos = from_empty.positions.cpu()?;
+        assert_eq!(smooth_pos.len(), empty_pos.len());
+        for (a, b) in smooth_pos.iter().zip(empty_pos.iter()) {
+            assert_eq!((a.x, a.y, a.z), (b.x, b.y, b.z));
+        }
+        let smooth_extent = max_extent(&smooth);
+        // Exact unprojected Catmull-Clark level-2 control-cage extent of [-0.5, 0.5]^3 is 253/576.
+        assert!((smooth_extent - 253.0 / 576.0).abs() < 1e-5, "got {smooth_extent}");
+
+        let all_edges: Vec<EdgeCrease> = [
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (0, 3),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (4, 7),
+            (0, 4),
+            (1, 5),
+            (2, 6),
+            (3, 7),
+        ]
+        .into_iter()
+        .map(|(a, b)| (a, b, 1.0))
+        .collect();
+        let (sharp, sharp_edges) = op.apply_with_creases(&engine, &mesh, &all_edges)?;
+        assert_eq!(sharp_edges.len(), 12 * 4);
+        assert!(
+            sharp_edges
+                .windows(2)
+                .all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1))
+        );
+        assert!(sharp_edges.iter().all(|&(a, b, s)| {
+            a < b
+                && b < sharp.vertex_count() as u32
+                && (s - SHARPNESS_INFINITE).abs() < 1e-6
+        }));
+        let sharp_extent = max_extent(&sharp);
+        assert!((sharp_extent - 0.5).abs() < 1e-6);
+
+        let semi_edges: Vec<EdgeCrease> =
+            all_edges.iter().map(|&(a, b, _)| (a, b, 0.25)).collect();
+        let (semi, semi_sharp) = op.apply_with_creases(&engine, &mesh, &semi_edges)?;
+        assert!(semi_sharp.is_empty());
+        let semi_extent = max_extent(&semi);
+        assert!(semi_extent > smooth_extent + 1e-4);
+        assert!(semi_extent < sharp_extent - 1e-4);
         Ok(())
     }
 }

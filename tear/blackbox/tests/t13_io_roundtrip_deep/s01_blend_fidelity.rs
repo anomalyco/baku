@@ -1785,7 +1785,6 @@ fn t13d_s01_linked_library_ref_roundtrip() {
 /// P-BB-13D-S01-6: isolated suspected live-engine path-remap bug in Blood
 /// `Scene.save_blend_ex(copy: true, relative_remap: true)`. A copy save into a
 /// different folder must not mutate the live scene datablocks or its filepath.
-#[ignore = "known-bug: crates/ba-ffi/src/game_ops.rs:2048 — save_blend_ex(copy: true, relative_remap: true) remaps live scene relative paths instead of only the copied file"]
 #[test]
 fn t13d_s01_save_blend_ex_copy_relative_remap_live_state() {
     const PROP: &str = "P-BB-13D-S01-6";

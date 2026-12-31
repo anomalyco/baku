@@ -2275,7 +2275,8 @@ fn p_bb_13_8_format_roundtrip_property() {
             match fmt_name {
                 "obj" => {
                     let mesh = read_obj(&path).map_err(|e| format!("P-BB-13-8: obj: {e:#}"))?;
-                    check_trimesh(&mesh, center, dims, 1e-3)?;
+                    // OBJ is Y-up: a Z-up centre (x, y, z) is written as (x, z, -y).
+                    check_trimesh(&mesh, [cx, cz, -cy], dims, 1e-3)?;
                 }
                 "stl" => {
                     let mesh = read_stl(&path).map_err(|e| format!("P-BB-13-8: stl: {e:#}"))?;
@@ -2308,14 +2309,9 @@ fn p_bb_13_8_format_roundtrip_property() {
                 .as_str()
                 .ok_or_else(|| "P-BB-13-8: missing mesh name".to_owned())?;
             let mesh = cli_ok(&sb, "t13fmtimp", "mesh.inspect", &json!({"object": name}))?;
-            // The plain SDK OBJ writer stays Z-up while the rich importer reads
-            // OBJ as Y-up, so its imported box is rotated: (x, y, z) -> (x, -z, y).
-            let (want_center, want_dims) = if fmt_name == "obj" {
-                ([cx, -cz, cy], [size, size, size])
-            } else {
-                (center, dims)
-            };
-            assert_mesh_matches(&mesh, want_center, want_dims, 1e-3)?;
+            // OBJ is Y-up on disk and asset.import converts Y-up back to Z-up,
+            // so every format round-trips to the source centre and dimensions.
+            assert_mesh_matches(&mesh, center, dims, 1e-3)?;
             Ok(())
         },
     )

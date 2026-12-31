@@ -22,6 +22,45 @@ pub(super) struct Pose {
     pub bones: HashMap<String, (Mat4, f32)>,
 }
 
+#[derive(Default)]
+pub(super) struct ObjectNames {
+    local: HashMap<String, usize>,
+    linked: HashMap<String, usize>,
+}
+
+impl ObjectNames {
+    pub(super) fn from_file(file: &Blend<'_>) -> Self {
+        let mut names = Self::default();
+        for value in file.ids("OB") {
+            names.add(value.id_name(), value.ptr("id.lib") == 0);
+        }
+        names
+    }
+
+    fn add(&mut self, name: &str, local: bool) {
+        let table = if local {
+            &mut self.local
+        } else {
+            &mut self.linked
+        };
+        *table.entry(name.to_owned()).or_default() += 1;
+    }
+
+    /// A local override (id.lib == 0) shadows its linked reference of the same
+    /// name; a linked-only ID is unique only when no local ID shares its name.
+    pub(super) fn unique(&self, file: &Blend<'_>, name: &str, old: u64) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        let local = file.get(old).is_some_and(|v| v.ptr("id.lib") == 0);
+        if local {
+            self.local.get(name) == Some(&1)
+        } else {
+            !self.local.contains_key(name) && self.linked.get(name) == Some(&1)
+        }
+    }
+}
+
 fn apply_bone_overrides(pose: &mut Pose, overrides: &BoneMatrices) {
     for (name, matrix) in overrides {
         if !matrix.is_finite() {
@@ -142,11 +181,8 @@ pub(super) fn evaluate_pose(
     let needed: Vec<u64> = groups.keys().copied().collect();
     let sampled_bones = frame_data::sample_bones_for(file, &needed, frame);
     let by_old: HashMap<_, _> = objects.iter().map(|o| (o.old, o)).collect();
-    let mut names = HashMap::new();
-    for o in objects {
-        *names.entry(&o.name).or_insert(0) += 1;
-    }
-    let unique = |o: &Object| !o.name.is_empty() && names.get(&o.name) == Some(&1);
+    let names = ObjectNames::from_file(file);
+    let unique = |o: &Object| names.unique(file, &o.name, o.old);
     let linked = file
         .libraries()
         .next()
@@ -299,10 +335,7 @@ impl BoneRigs {
             };
         }
         let by_old: HashMap<_, _> = objects.iter().map(|o| (o.old, o)).collect();
-        let mut names = HashMap::<String, usize>::new();
-        for v in file.ids("OB") {
-            *names.entry(v.id_name().to_owned()).or_insert(0) += 1;
-        }
+        let names = ObjectNames::from_file(file);
         let linked = file
             .libraries()
             .next()
@@ -316,7 +349,7 @@ impl BoneRigs {
             };
             if arm.ty != ObjectType::Armature
                 || arm.name.is_empty()
-                || names.get(&arm.name) != Some(&1)
+                || !names.unique(file, &arm.name, arm.old)
             {
                 continue;
             }
@@ -439,7 +472,6 @@ pub(super) fn skin_generated(
     } else {
         nodes.objects.to_vec()
     };
-    let unique = |name: &str| objects.iter().filter(|o| o.name == name).count() == 1;
     let arm = objects
         .iter()
         .find(|o| o.old == target && o.ty == ObjectType::Armature)
@@ -448,8 +480,9 @@ pub(super) fn skin_generated(
         file.get(arm.old).is_some_and(|v| v.ptr("id.lib") == 0),
         "linked rig"
     );
+    let names = ObjectNames::from_file(file);
     ensure!(
-        unique(&arm.name) && unique(&object.name),
+        names.unique(file, &arm.name, arm.old) && names.unique(file, &object.name, object.old),
         "ambiguous rig names"
     );
     let scene = file

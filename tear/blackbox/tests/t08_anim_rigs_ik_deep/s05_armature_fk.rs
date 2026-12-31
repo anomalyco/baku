@@ -976,7 +976,6 @@ fn t08d_s05_armature_object_trs_bone_parented_mesh_camera_light() {
 }
 
 #[test]
-#[ignore = "known-bug: crates/ba-core/src/blend_bridge/constraints.rs:84 — camera objects are skipped by constraint evaluation, so a bone-parented camera does not follow its bone"]
 fn t08d_s05_camera_bone_parent_follows_bone() {
     const PROP: &str = "P-BB-08D-S05-3";
     let sb = Sandbox::new("t08-s05-3-cam").expect("sandbox");

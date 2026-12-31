@@ -25,6 +25,7 @@ const MAX_DRIVER_PATH_BYTES: usize = 4096;
 const MAX_DRIVER_VARIABLE_NAME_BYTES: usize = 63;
 const DRIVER_TARGETS: usize = 8;
 const DRIVER_TYPE_SCRIPTED: i64 = 1;
+const DRIVER_FLAG_USE_SELF: i64 = 1 << 6;
 const DRIVER_VAR_SINGLE_PROP: i64 = 0;
 const FCURVE_MUTED: i32 = 1 << 4;
 const FCURVE_DISABLED: i32 = 1 << 10;
@@ -57,20 +58,25 @@ fn rna_field_name(field: &str) -> &str {
 /// functions. Python syntax (`len([1, 2])`, calls, imports, lambdas, ...)
 /// is refused.
 pub fn driver_expression_is_simple(expression: &str, variables: &[String]) -> bool {
-    validate_simple_expression(expression, variables).is_ok()
+    validate_simple_expression_inner(expression, variables, false, false).is_ok()
 }
 
-fn validate_simple_expression(
+/// Whether an expression can run without Python, allowing safe `self` RNA-property
+/// paths when the driver has Blender's use_self flag. Dunder attributes/keys and
+/// method calls on self are still refused.
+pub fn driver_expression_is_simple_with_self(
     expression: &str,
     variables: &[String],
-) -> std::result::Result<(), &'static str> {
-    validate_simple_expression_inner(expression, variables, false)
+    use_self: bool,
+) -> bool {
+    validate_simple_expression_inner(expression, variables, false, use_self).is_ok()
 }
 
 fn validate_simple_expression_inner(
     expression: &str,
     variables: &[String],
     allow_any_ident: bool,
+    allow_self: bool,
 ) -> std::result::Result<(), &'static str> {
     if expression.is_empty() {
         return Ok(());
@@ -78,7 +84,7 @@ fn validate_simple_expression_inner(
     if expression.len() > MAX_EXPRESSION_BYTES {
         return Err("expression exceeds length limit");
     }
-    let mut parser = ExpressionValidator::new(expression, variables, allow_any_ident)?;
+    let mut parser = ExpressionValidator::new(expression, variables, allow_any_ident, allow_self)?;
     parser.parse_expr()?;
     if !matches!(&parser.token, Token::Eof) {
         return Err("unexpected trailing tokens");
@@ -111,9 +117,15 @@ enum Token {
     Not,
     If,
     Else,
+    Dot,
+    LBracket,
+    RBracket,
+    Colon,
+    Str(String),
 }
 
 struct Lexer<'a> {
+    src: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -121,6 +133,7 @@ struct Lexer<'a> {
 impl<'a> Lexer<'a> {
     fn new(expression: &'a str) -> Self {
         Self {
+            src: expression,
             bytes: expression.as_bytes(),
             pos: 0,
         }
@@ -230,6 +243,44 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
                 Ok(Token::Gt)
             }
+            b'.' => {
+                self.pos += 1;
+                Ok(Token::Dot)
+            }
+            b'[' => {
+                self.pos += 1;
+                Ok(Token::LBracket)
+            }
+            b']' => {
+                self.pos += 1;
+                Ok(Token::RBracket)
+            }
+            b':' => {
+                self.pos += 1;
+                Ok(Token::Colon)
+            }
+            b'"' | b'\'' => {
+                let quote = byte;
+                let src = self.src;
+                let mut chars = src[self.pos + 1..].char_indices();
+                let mut out = String::new();
+                while let Some((at, ch)) = chars.next() {
+                    match ch {
+                        '\\' => {
+                            let Some((_, escaped)) = chars.next() else {
+                                return Err("unterminated string");
+                            };
+                            out.push(escaped);
+                        }
+                        c if c == char::from(quote) => {
+                            self.pos = self.pos + 1 + at + c.len_utf8();
+                            return Ok(Token::Str(out));
+                        }
+                        _ => out.push(ch),
+                    }
+                }
+                Err("unterminated string")
+            }
             _ if byte.is_ascii_alphabetic() || byte == b'_' => {
                 let start = self.pos;
                 while self
@@ -258,6 +309,7 @@ impl<'a> Lexer<'a> {
 struct ExpressionValidator<'a> {
     variables: &'a [String],
     allow_any_ident: bool,
+    allow_self: bool,
     lexer: Lexer<'a>,
     token: Token,
     nodes: usize,
@@ -265,12 +317,18 @@ struct ExpressionValidator<'a> {
 }
 
 impl<'a> ExpressionValidator<'a> {
-    fn new(expression: &'a str, variables: &'a [String], allow_any_ident: bool) -> PResult<Self> {
+    fn new(
+        expression: &'a str,
+        variables: &'a [String],
+        allow_any_ident: bool,
+        allow_self: bool,
+    ) -> PResult<Self> {
         let mut lexer = Lexer::new(expression);
         let token = lexer.next()?;
         Ok(Self {
             variables,
             allow_any_ident,
+            allow_self,
             lexer,
             token,
             nodes: 0,
@@ -457,6 +515,9 @@ impl<'a> ExpressionValidator<'a> {
             Token::Ident(name) => {
                 let name = name.clone();
                 self.advance()?;
+                if name == "self" && self.allow_self && !self.variables.contains(&name) {
+                    return self.parse_self_access();
+                }
                 if matches!(&self.token, Token::LParen) {
                     self.parse_call_args(&name)
                 } else {
@@ -509,6 +570,77 @@ impl<'a> ExpressionValidator<'a> {
         }
         self.node()
     }
+
+    fn parse_self_access(&mut self) -> PResult<()> {
+        let mut accessed = false;
+        loop {
+            match &self.token {
+                Token::Dot => {
+                    self.advance()?;
+                    let Token::Ident(member) = self.token.clone() else {
+                        return Err("expected attribute after 'self.'");
+                    };
+                    if member.starts_with("__") {
+                        return Err("dunder self attributes are not allowed");
+                    }
+                    self.advance()?;
+                    if matches!(&self.token, Token::LParen) {
+                        return Err("method calls on self require Python");
+                    }
+                    accessed = true;
+                    self.node()?;
+                }
+                Token::LBracket => {
+                    self.advance()?;
+                    self.parse_self_subscript()?;
+                    accessed = true;
+                    self.node()?;
+                }
+                _ => break,
+            }
+        }
+        if accessed {
+            Ok(())
+        } else {
+            Err("bare self reference requires Python")
+        }
+    }
+
+    fn parse_self_subscript(&mut self) -> PResult<()> {
+        if let Token::Str(key) = self.token.clone() {
+            if key.starts_with("__") {
+                return Err("dunder self keys are not allowed");
+            }
+            self.advance()?;
+            if !matches!(&self.token, Token::RBracket) {
+                return Err("expected closing bracket");
+            }
+            self.advance()?;
+            return Ok(());
+        }
+        if matches!(&self.token, Token::RBracket) {
+            return Err("empty subscript");
+        }
+        let mut slices = 0usize;
+        if !matches!(&self.token, Token::Colon | Token::RBracket) {
+            self.parse_expr()?;
+        }
+        while matches!(&self.token, Token::Colon) {
+            slices += 1;
+            if slices > 2 {
+                return Err("too many slice colons");
+            }
+            self.advance()?;
+            if !matches!(&self.token, Token::Colon | Token::RBracket) {
+                self.parse_expr()?;
+            }
+        }
+        if !matches!(&self.token, Token::RBracket) {
+            return Err("expected closing bracket");
+        }
+        self.advance()?;
+        Ok(())
+    }
 }
 
 fn valid_function(name: &str, count: usize) -> bool {
@@ -542,6 +674,8 @@ fn valid_function(name: &str, count: usize) -> bool {
             | ("lerp", 3)
             | ("clamp", 1)
             | ("clamp", 3)
+            | ("sum", 1)
+            | ("sum", 2)
             | ("smoothstep", 3)
     )
 }
@@ -1156,8 +1290,12 @@ impl NativeEngine {
             .collect()
     }
 
-    fn validate_stored_expression(expression: &str, names: &[String]) -> Result<()> {
-        validate_simple_expression(expression, names).map_err(|message| {
+    fn validate_stored_expression(
+        expression: &str,
+        names: &[String],
+        allow_self: bool,
+    ) -> Result<()> {
+        validate_simple_expression_inner(expression, names, false, allow_self).map_err(|message| {
             ShimError::new(
                 BA_ERR_DRIVER_UNSAFE,
                 RNA_VALUE,
@@ -1387,8 +1525,14 @@ impl NativeEngine {
     pub fn driver_set_expression(&mut self, curve: Handle, expression: &str) -> Result<()> {
         self.writable(curve)?;
         let channel_key = self.driver_channel_key(curve)?;
-        let names = Self::variable_names(channel_key.value(self.document())?);
-        Self::validate_stored_expression(expression, &names)?;
+        let (names, allow_self) = {
+            let channel = channel_key.value(self.document())?;
+            (
+                Self::variable_names(channel),
+                channel.int("flag") & DRIVER_FLAG_USE_SELF != 0,
+            )
+        };
+        Self::validate_stored_expression(expression, &names, allow_self)?;
         self.edit(move |e| e.string(channel_key, "expression", expression))
     }
 
@@ -1402,7 +1546,9 @@ impl NativeEngine {
     pub fn driver_set_expression_syntax(&mut self, curve: Handle, expression: &str) -> Result<()> {
         self.writable(curve)?;
         let channel_key = self.driver_channel_key(curve)?;
-        validate_simple_expression_inner(expression, &[], true).map_err(|message| {
+        let allow_self =
+            channel_key.value(self.document())?.int("flag") & DRIVER_FLAG_USE_SELF != 0;
+        validate_simple_expression_inner(expression, &[], true, allow_self).map_err(|message| {
             ShimError::new(
                 BA_ERR_DRIVER_UNSAFE,
                 RNA_VALUE,
@@ -1449,9 +1595,11 @@ impl NativeEngine {
             return Ok(true);
         }
         let names = Self::variable_names(channel);
-        Ok(driver_expression_is_simple(
+        let allow_self = channel.int("flag") & DRIVER_FLAG_USE_SELF != 0;
+        Ok(driver_expression_is_simple_with_self(
             channel.string("expression"),
             &names,
+            allow_self,
         ))
     }
 
@@ -2439,6 +2587,101 @@ mod tests {
         assert!(driver_expression_is_simple("", &names));
         let long = format!("1{}", "+1".repeat(130));
         assert!(!driver_expression_is_simple(&long, &names));
+    }
+
+    #[test]
+    fn use_self_expression_validation_allows_only_safe_self_paths() {
+        let names = vec!["k".to_owned()];
+        for expression in [
+            "self.location[0] * 2.0 + self[\"self_k\"]",
+            "sum(self.location[:2])",
+            "self.location",
+            "self.location[0]",
+            "self[\"self_k\"]",
+            "self.location[1] + k",
+        ] {
+            assert!(
+                driver_expression_is_simple_with_self(expression, &names, true),
+                "{expression:?} should be a native use_self expression"
+            );
+            assert!(
+                !driver_expression_is_simple(expression, &names),
+                "{expression:?} must not be simple without use_self"
+            );
+        }
+        for expression in [
+            "self.__class__",
+            "self.__class__.__bases__",
+            "self[\"__class__\"]",
+            "self.location.__class__",
+            "self.location[0].__class__",
+            "self.location()",
+            "self[\"x\"]()",
+            "self",
+            "self[]",
+            "bpy.context.scene.frame_current",
+            "__import__('os')",
+            "len([1, 2, 3])",
+            "eval('1')",
+        ] {
+            assert!(
+                !driver_expression_is_simple_with_self(expression, &names, true),
+                "{expression:?} must not be accepted as a native use_self expression"
+            );
+        }
+        let self_variable = vec!["self".to_owned()];
+        assert!(driver_expression_is_simple("self * 2", &self_variable));
+        assert!(!driver_expression_is_simple_with_self(
+            "self * 2",
+            &names,
+            true
+        ));
+    }
+
+    #[test]
+    fn use_self_flag_gates_stored_driver_expressions() {
+        let mut engine = factory_engine();
+        let cube = engine.find(Kind::Object, "Cube").unwrap();
+        let curve = engine.driver_add(cube, "location", 0).unwrap()[0];
+        engine.driver_set_expression(curve, "2").unwrap();
+        let error = engine
+            .driver_set_expression(curve, "self.location[0]")
+            .unwrap_err();
+        assert_eq!(error.code, BA_ERR_DRIVER_UNSAFE);
+        assert!(
+            engine
+                .driver_set_expression_syntax(curve, "self.location[0]")
+                .is_err()
+        );
+        let channel = engine.ptr(curve, "driver").unwrap().unwrap();
+        engine
+            .edit(move |e| {
+                e.int(
+                    Key::data(channel.owner(), channel.old()),
+                    "flag",
+                    DRIVER_FLAG_USE_SELF,
+                )
+            })
+            .unwrap();
+        engine
+            .driver_set_expression(curve, "self.location[0] * 2.0")
+            .unwrap();
+        assert!(engine.driver_is_valid(curve).unwrap());
+        engine
+            .driver_set_expression_syntax(curve, "sum(self.location[:2])")
+            .unwrap();
+        assert!(engine.driver_is_valid(curve).unwrap());
+        let error = engine
+            .driver_set_expression(curve, "self.__class__")
+            .unwrap_err();
+        assert_eq!(error.code, BA_ERR_DRIVER_UNSAFE);
+        let channel = engine.ptr(curve, "driver").unwrap().unwrap();
+        engine
+            .edit(move |e| e.int(Key::data(channel.owner(), channel.old()), "flag", 0))
+            .unwrap();
+        assert!(!engine.driver_is_valid(curve).unwrap());
+        engine.driver_set_expression_syntax(curve, "2").unwrap();
+        assert!(engine.driver_is_valid(curve).unwrap());
     }
 
     #[test]

@@ -588,10 +588,21 @@ impl Bevel {
         let ns2 = ns / 2;
         let odd = ns % 2;
         let bmv = self.bvs[bv].v;
-        let vm1 = if vpipe != NONE {
+        let vm1 = if self.pro_super_r == PRO_SQUARE_R
+            && self.bvs[bv].selcount >= 3
+            && odd == 0
+            && self.extra.custom_profile.is_none()
+        {
+            self.square_out_adj_vmesh(bv)
+        } else if vpipe != NONE {
             self.pipe_adj_vmesh(bv, vpipe)
         } else if self.tri_corner_test(bv) == 1 {
-            self.tri_corner_adj_vmesh(bv)
+            let vm1 = self.tri_corner_adj_vmesh(bv);
+            if self.pro_super_r == PRO_SQUARE_IN_R && self.extra.custom_profile.is_none() {
+                self.build_square_in_vmesh(bv, &vm1);
+                return;
+            }
+            vm1
         } else {
             self.adj_vmesh(bv)
         };
@@ -738,6 +749,90 @@ impl Bevel {
                 mat_nr,
             );
         }
+    }
+
+    /// build_square_in_vmesh: the profile-0 three-way welded corner.
+    fn build_square_in_vmesh(&mut self, bv: usize, vm1: &VMesh) {
+        let n = self.bvs[bv].vmesh.count;
+        let ns = self.bvs[bv].vmesh.seg;
+        let ns2 = ns / 2;
+        let odd = ns % 2;
+        for i in 0..n {
+            for k in 1..ns {
+                let co = vm1.mesh[vm1.at(i, 0, k)].co;
+                let at = self.bvs[bv].vmesh.at(i, 0, k);
+                self.bvs[bv].vmesh.mesh[at].co = co;
+                let v = if i > 0 && k <= ns2 {
+                    let from = self.bvs[bv].vmesh.at(i - 1, 0, ns - k);
+                    self.bvs[bv].vmesh.mesh[from].v
+                } else if i == n - 1 && k > ns2 {
+                    let from = self.bvs[bv].vmesh.at(0, 0, ns - k);
+                    self.bvs[bv].vmesh.mesh[from].v
+                } else {
+                    self.create_mesh_bmvert(bv, i, 0, k);
+                    self.bvs[bv].vmesh.mesh[at].v
+                };
+                self.bvs[bv].vmesh.mesh[at].v = v;
+            }
+        }
+        if odd == 1 {
+            for i in 0..n {
+                let from = self.bvs[bv].vmesh.mesh[self.bvs[bv].vmesh.at(i, 0, ns2)].v;
+                let at = self.bvs[bv].vmesh.at(i, ns2, ns2);
+                self.bvs[bv].vmesh.mesh[at].v = from;
+            }
+            self.build_center_ngon(bv);
+        }
+    }
+
+    fn build_center_ngon(&mut self, bv: usize) {
+        let ns2 = self.bvs[bv].vmesh.seg / 2;
+        let (frep, [e1, e2], unsnapped) = if self.bvs[bv].any_seam {
+            let frep = self.frep_for_center_poly(bv);
+            (
+                frep,
+                self.get_incident_edges(frep, self.bvs[bv].v),
+                self.find_face_internal_boundverts(bv, frep),
+            )
+        } else {
+            (NIL, [NIL; 2], [NONE; 3])
+        };
+        let mut bmverts = Vec::new();
+        let mut bmfaces = Vec::new();
+        let mut bmedges = Vec::new();
+        let start = self.bvs[bv].vmesh.boundstart;
+        let mut v = start;
+        loop {
+            let i = self.bnd[v].index;
+            let vmv = self.vm_vert(bv, i, ns2, ns2);
+            bmverts.push(vmv);
+            if frep != NIL {
+                bmfaces.push(frep);
+                bmedges.push(if unsnapped.contains(&v) {
+                    NIL
+                } else {
+                    self.find_closer_edge(self.co(vmv), e1, e2)
+                });
+            } else {
+                bmfaces.push(self.boundvert_rep_face(v));
+                bmedges.push(NIL);
+            }
+            v = self.bnd[v].next;
+            if v == start {
+                break;
+            }
+        }
+        let bmv = self.bvs[bv].v;
+        let mat_nr = self.p.mat_nr;
+        self.bev_create_ngon(
+            &bmverts,
+            Some(&bmfaces),
+            frep,
+            Some(&bmedges),
+            bmv,
+            None,
+            mat_nr,
+        );
     }
 
     /// bevel_build_poly: one polygon through the boundary and its profiles.

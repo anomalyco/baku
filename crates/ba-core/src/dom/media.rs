@@ -464,24 +464,40 @@ fn set_image_packed_bytes_in(e: &mut Edit<'_>, key: Key, bytes: &[u8], path: &st
 }
 
 fn resolve_document_image(doc_path: &Path, name: &str) -> Result<Option<PathBuf>> {
-    if doc_path.as_os_str().is_empty() {
-        return Ok(None);
-    }
+    let blender_relative = name.starts_with("//");
     let relative = Path::new(name.strip_prefix("//").unwrap_or(name));
-    if !relative
-        .components()
-        .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
+    let absolute = !blender_relative && relative.is_absolute();
+    if !absolute
+        && !relative
+            .components()
+            .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
     {
         return Err(ShimError::invalid(
             "expected a document-relative image path",
         ));
+    }
+    if doc_path.as_os_str().is_empty() {
+        // No document folder to confine against: an absolute external file
+        // can still be read; relative/Blender-relative paths cannot.
+        if !absolute {
+            return Ok(None);
+        }
+        let Ok(target) = relative.canonicalize() else {
+            return Ok(None);
+        };
+        return Ok(if target.is_file() { Some(target) } else { None });
     }
     let base = doc_path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let root = base.canonicalize()?;
-    let Ok(target) = root.join(relative).canonicalize() else {
+    let joined = if absolute {
+        relative.to_path_buf()
+    } else {
+        root.join(relative)
+    };
+    let Ok(target) = joined.canonicalize() else {
         return Ok(None);
     };
     if !target.starts_with(&root) || !target.is_file() {

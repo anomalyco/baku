@@ -227,12 +227,14 @@ fn channel_rotation_matrix(channels: &[Channel], values: &[f64]) -> (DVec3, DMat
 }
 
 fn rest_bone_matrix(head: DVec3, tail: DVec3) -> DMat4 {
-    let y = (tail - head).normalize_or_zero();
-    let y = if y.length_squared() < 1e-10 { DVec3::Y } else { y };
-    let ref_axis = if y.z.abs() < 0.9 { DVec3::Z } else { DVec3::X };
-    let x = y.cross(ref_axis).normalize_or_zero();
-    let z = x.cross(y).normalize_or_zero();
-    DMat4::from_cols(x.extend(0.0), y.extend(0.0), z.extend(0.0), head.extend(1.0))
+    let dir = tail.as_vec3() - head.as_vec3();
+    let rot = ba_anim::retarget::vec_roll_to_mat3(dir, 0.0);
+    DMat4::from_cols(
+        rot.x_axis.as_dvec3().extend(0.0),
+        rot.y_axis.as_dvec3().extend(0.0),
+        rot.z_axis.as_dvec3().extend(0.0),
+        head.extend(1.0),
+    )
 }
 
 /// Import BVH text directly into `engine` as a rigged, animated Armature.

@@ -933,7 +933,6 @@ fn t13d_s03_pbb_s03_2_skinned_anim_sampling_roundtrip() {
 /// Regression pin: animated skinned glTF must evaluate its rest pose at
 /// frame 0. Currently the imported pose bone rest frame twists the skin.
 #[test]
-#[ignore = "known-bug: crates/ba-commands/src/native_assets_ops/scene.rs:2275-2292 — rest_mats picks an arbitrary ref_axis (lines 2283-2285) ignoring Joint.axes/bone roll, so animated skinned glTF frame 0 twists the mesh around the bone axis"]
 fn t13d_s03_pbb_s03_2b_animated_skin_rest_oracle() {
     const PROP: &str = "P-BB-13D-S03-2B";
     let sb = Sandbox::new("t13-s03-2b").unwrap();
@@ -1335,7 +1334,6 @@ fn t13d_s03_pbb_s03_4_weights_and_lbs_property() {
 /// Regression pin: animated weighted LBS with unnormalized glTF skin weights
 /// must evaluate frame 0 at rest and frame 12 at the analytic half-angle pose.
 #[test]
-#[ignore = "known-bug: crates/ba-commands/src/native_assets_ops/scene.rs:2275-2292 — rest_mats picks an arbitrary ref_axis (lines 2283-2285) ignoring Joint.axes/bone roll, so animated skinned glTF frame 0 twists the mesh around the bone axis"]
 fn t13d_s03_pbb_s03_4b_animated_weighted_lbs_oracle() {
     const PROP: &str = "P-BB-13D-S03-4B";
     let sb = Sandbox::new("t13-s03-4b").unwrap();

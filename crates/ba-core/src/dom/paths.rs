@@ -1018,17 +1018,31 @@ impl NativeEngine {
         let update_object_data_users =
             matches!(spec.check, TargetCheck::ObjectData) && old_address != address;
         let preserve_plan = value_ty == "Scene" && key == "camera";
-        let reset_parentinv = value_ty == "Object" && key == "parent";
+        let reset_parent = value_ty == "Object" && key == "parent";
         self.edit_with_revs(false, preserve_plan, move |e| {
             e.ptr(key_owner, &field, address)?;
-            if reset_parentinv
-                && e.value(key_owner)
-                    .is_ok_and(|v| v.field("parentinv").is_some())
-            {
-                const IDENT4: [f32; 16] = [
-                    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-                ];
-                e.floats(key_owner, "parentinv", &IDENT4)?;
+            if reset_parent {
+                let (has_parentinv, old_partype, has_parsubstr) = match e.value(key_owner) {
+                    Ok(value) => (
+                        value.field("parentinv").is_some(),
+                        value.field("partype").map(|_| value.int("partype")),
+                        value.field("parsubstr").is_some(),
+                    ),
+                    Err(_) => (false, None, false),
+                };
+                if has_parentinv {
+                    const IDENT4: [f32; 16] = [
+                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                    ];
+                    e.floats(key_owner, "parentinv", &IDENT4)?;
+                }
+                if let Some(old) = old_partype {
+                    // PAROBJECT = 0; preserve any high bits, matching properties.rs parent_type MaskedEnum("partype", 15, ...).
+                    e.int(key_owner, "partype", old & !15)?;
+                }
+                if has_parsubstr {
+                    e.string(key_owner, "parsubstr", "")?;
+                }
             }
             if update_object_data_users {
                 if old_address != 0 {

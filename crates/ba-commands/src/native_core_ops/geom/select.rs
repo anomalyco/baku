@@ -421,6 +421,7 @@ mod tests {
             rotation_euler: [0.0; 3],
             scale: [1.0; 3],
             bounds_local: None,
+            world_bounds: None,
             hide_viewport: false,
             hide_render,
             renders: !hide_render,

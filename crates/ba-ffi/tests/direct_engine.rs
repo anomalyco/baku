@@ -3734,10 +3734,17 @@ fn direct_engine_material_edits_cow_rollback_roundtrip_and_linear_scaling() {
             .unwrap()
     );
     let rel_img = reloaded.items(Kind::Image)[0];
-    assert_eq!(
-        reloaded.image_packed_bytes(rel_img).unwrap().as_deref(),
-        Some(png_bytes.as_slice())
+    assert!(
+        reloaded.image_packed_bytes(rel_img).unwrap().is_none(),
+        "image_load must leave the file external until Image.pack()"
     );
+    let canonical_png_path = std::fs::canonicalize(&png_path).unwrap();
+    assert_eq!(
+        reloaded.image_filepath(rel_img).unwrap(),
+        canonical_png_path.to_str().unwrap()
+    );
+    let expected = ba_core::dom::media::decode_image_pixels(&png_bytes).unwrap();
+    assert_eq!(reloaded.image_pixels(rel_img).unwrap(), expected);
 
     // 5. Rolling all the way back to the initial checkpoint is also SHA-256 identical.
     engine.restore(&base_cp).unwrap();

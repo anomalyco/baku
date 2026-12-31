@@ -1110,7 +1110,6 @@ fn t08d_s08_fullbody_ik_pins_balance_multi_effector() {
 }
 
 #[test]
-#[ignore = "known-bug: crates/ba-anim/src/fullbody_ik.rs:1491 — floor-pinned ankle passes toe=None to flat_foot_rot, so the 3cm toe offset is not levelled and l_toe penetrates floor_z"]
 fn t08d_s08_fullbody_ik_floor_pin_toe_penetration() {
     const PROP: &str = "P-BB-08D-S08-3";
     let sb = Sandbox::new("t08-s08-floor-bug").expect("sandbox");

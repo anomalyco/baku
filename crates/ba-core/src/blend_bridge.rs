@@ -6,6 +6,7 @@ mod closures;
 mod constraints;
 mod coordinates;
 mod corner_uv;
+pub use corner_uv::remap_modifier_uvs;
 mod eval;
 mod eval_plan;
 mod generated;

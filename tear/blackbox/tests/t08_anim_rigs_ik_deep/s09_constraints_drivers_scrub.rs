@@ -1655,7 +1655,6 @@ fn t08d_s09_multi_actor_clips_locks_override_delete_persist() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "known-bug: crates/ba-anim/src/key_author.rs:333-364 — set_clip_length and set_clip_loop ignore the actor and mutate every track with the same clip name"]
 fn t08d_s09_clip_actor_scope_bug() {
     const PROP: &str = "P-BB-08D-S09-8";
     let sb = Sandbox::new("t08-s09-8").expect("sandbox");
@@ -1892,7 +1891,6 @@ fn t08d_s09_driver_fixture_inspect_validate_scrub() {
 }
 
 #[test]
-#[ignore = "known-bug: crates/ba-core/src/dom/inspect.rs:1521-1522 — custom_props are read from the authored object (and eval.rs:937 channel_field has no IDProperty path), so a sin(frame * 0.25) driver keeps its saved frame-12 value when inspected at frame 9"]
 fn t08d_s09_driver_frame_dependent_custom_prop_bug() {
     const PROP: &str = "P-BB-08D-S09-9";
     let sb = Sandbox::new("t08-s09-9-driven-prop").expect("sandbox");
@@ -1945,7 +1943,6 @@ fn t08d_s09_driver_frame_dependent_custom_prop_bug() {
 }
 
 #[test]
-#[ignore = "known-bug: crates/ba-commands/src/native_core_ops/scene/inspect/drivers.rs:630-637 — needs_interpreter uses driver_expression_is_simple which lacks use_self handling, so valid self.location/self[...] drivers are reported invalid/python_blocked instead of only bpy_fallback"]
 fn t08d_s09_driver_fixture_self_use_validity_bug() {
     const PROP: &str = "P-BB-08D-S09-9";
     let sb = Sandbox::new("t08-s09-9-selfuse").expect("sandbox");

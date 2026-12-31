@@ -312,8 +312,7 @@ impl AppTest for ShaderGraphDeep {
         Ok(app)
     }
 
-    fn choices(&self, _app: &Self::App, ctx: &Ctx<Self::State>) -> Vec<Choice<Self::Action>> {
-        let live_over64 = ctx.state.over64.contains(&true);
+    fn choices(&self, _app: &Self::App, _ctx: &Ctx<Self::State>) -> Vec<Choice<Self::Action>> {
         let mut out = vec![
             Choice::generated(
                 "SetConst",
@@ -381,29 +380,27 @@ impl AppTest for ShaderGraphDeep {
             .weight(6),
             Choice::exact(Op::SaveReload).weight(6),
         ];
-        if !live_over64 {
-            out.push(
-                Choice::generated(
-                    "AttachLiveOver64",
-                    g::object([
-                        ("op", g::constant("AttachLiveOver64")),
-                        ("slot", g::int(0, 1)),
-                    ]),
-                )
-                .weight(6),
-            );
-            out.push(
-                Choice::generated(
-                    "ReassignSlot",
-                    g::object([
-                        ("op", g::constant("ReassignSlot")),
-                        ("slot", g::int(0, 1)),
-                        ("mat", g::int(0, 2)),
-                    ]),
-                )
-                .weight(4),
-            );
-        }
+        out.push(
+            Choice::generated(
+                "AttachLiveOver64",
+                g::object([
+                    ("op", g::constant("AttachLiveOver64")),
+                    ("slot", g::int(0, 1)),
+                ]),
+            )
+            .weight(6),
+        );
+        out.push(
+            Choice::generated(
+                "ReassignSlot",
+                g::object([
+                    ("op", g::constant("ReassignSlot")),
+                    ("slot", g::int(0, 1)),
+                    ("mat", g::int(0, 2)),
+                ]),
+            )
+            .weight(4),
+        );
         out
     }
 

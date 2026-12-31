@@ -98,6 +98,7 @@ impl Multires {
             }),
             quality,
             self.settings.uv_smooth.clamp(0, 5) as u8,
+            Vec::new(),
         )];
         subdivision::begin_limit_tangents();
         let evaluated = evaluate(source, &steps, remaining);

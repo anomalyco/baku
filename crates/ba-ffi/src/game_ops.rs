@@ -2038,24 +2038,48 @@ pub unsafe extern "C" fn ba_scene_save_blend_ex(
                 if autopack != 0 {
                     dom(ctx.engine.pack_all_external())?;
                 }
-                if relative_remap != 0 {
-                    let old_path = ctx.engine.file_path();
-                    let from_dir = Path::new(&old_path)
-                        .parent()
-                        .unwrap_or_else(|| Path::new(""));
-                    let to_dir = Path::new(&path).parent().unwrap_or_else(|| Path::new(""));
-                    if from_dir != to_dir {
-                        dom(ctx.engine.remap_relative_paths(from_dir, to_dir))?;
+                let old_path = ctx.engine.file_path();
+                let from_dir = Path::new(&old_path)
+                    .parent()
+                    .unwrap_or_else(|| Path::new(""));
+                let to_dir = Path::new(&path).parent().unwrap_or_else(|| Path::new(""));
+                let needs_remap = relative_remap != 0 && from_dir != to_dir;
+                let save_res = if copy != 0 && needs_remap {
+                    // Save-Copy remaps // paths only in the copy. Stage it in a
+                    // transaction and force rollback so the live document keeps
+                    // its paths and filepath (session.save copy parity).
+                    let mut copied: Option<ba_core::dom::Result<u64>> = None;
+                    let _ = ctx.engine.transaction(|scratch| -> ba_core::dom::Result<()> {
+                        let written = scratch
+                            .remap_relative_paths(from_dir, to_dir)
+                            .and_then(|_| {
+                                scratch.file_save(Path::new(&path), true, compress != 0)
+                            });
+                        copied = Some(written);
+                        Err(ba_core::dom::ShimError::invalid("read-only copy"))
+                    });
+                    copied.unwrap_or_else(|| {
+                        Err(ba_core::dom::ShimError::invalid("copy save did not run"))
+                    })
+                } else if needs_remap {
+                    let backup = ctx.engine.checkpoint();
+                    let written = ctx
+                        .engine
+                        .remap_relative_paths(from_dir, to_dir)
+                        .and_then(|_| ctx.engine.file_save(Path::new(&path), false, compress != 0));
+                    if written.is_err() {
+                        let _ = ctx.engine.restore(&backup);
                     }
-                }
-                let save_res = dom(ctx
-                    .engine
-                    .file_save(Path::new(&path), copy != 0, compress != 0));
+                    written
+                } else {
+                    ctx.engine
+                        .file_save(Path::new(&path), copy != 0, compress != 0)
+                };
                 if persisted_for_copy {
                     let restore = prev_sim_sources.unwrap_or_default();
                     let _ = crate::sim_persist::write_persisted_sim_sources(ctx.engine, &restore);
                 }
-                save_res?;
+                dom(save_res)?;
                 Ok(())
             })
         } else {
@@ -3162,5 +3186,37 @@ mod tests {
                 "mesh edit must invalidate cached polygon mesh"
             );
         });
+    }
+
+    #[test]
+    fn save_blend_ex_copy_remaps_only_written_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig = dir.path().join("orig.blend");
+        let copy = dir.path().join("sub/copy.blend");
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(dir.path().join("tex.png"), b"png-bytes").unwrap();
+
+        let mut engine = ba_core::dom::NativeEngine::init_default(false).unwrap();
+        engine.file_save(&orig, false, false).unwrap();
+        let img = engine.create(Kind::Image, "Albedo").unwrap();
+        engine.set_image_filepath(img, "//tex.png").unwrap();
+        engine.set_json(img, "use_fake_user", json!(true)).unwrap();
+        engine.file_save(&orig, false, false).unwrap();
+        let orig_path = engine.file_path();
+
+        let copy_text = copy.to_string_lossy().into_owned();
+        let copy_c = std::ffi::CString::new(copy_text).unwrap();
+        let ((), _) = crate::engine::with_engine_scene(&mut engine, |scene| {
+            assert_eq!(
+                unsafe { ba_scene_save_blend_ex(scene, copy_c.as_ptr(), 1, 0, 0, 1) },
+                BaStatus::Ok
+            );
+        });
+        assert_eq!(engine.file_path(), orig_path);
+        assert_eq!(engine.image_filepath(img).unwrap(), "//tex.png");
+
+        let reopened = ba_core::dom::NativeEngine::open(&copy).unwrap();
+        let copy_img = reopened.find(Kind::Image, "Albedo").unwrap();
+        assert_eq!(reopened.image_filepath(copy_img).unwrap(), "//../tex.png");
     }
 }

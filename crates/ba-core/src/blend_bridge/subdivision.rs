@@ -225,12 +225,99 @@ struct Ring {
     non_manifold: u32,
 }
 
+const CREASE_INFINITE: f32 = 10.0;
+
+fn child_sharpness(s: f32) -> f32 {
+    if s <= 0.0 {
+        0.0
+    } else if s >= CREASE_INFINITE {
+        CREASE_INFINITE
+    } else if s > 1.0 {
+        s - 1.0
+    } else {
+        0.0
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LimitRule {
+    Smooth,
+    Crease,
+    Corner,
+}
+
+fn limit_rule(sharp_count: usize) -> LimitRule {
+    match sharp_count {
+        0 | 1 => LimitRule::Smooth,
+        2 => LimitRule::Crease,
+        _ => LimitRule::Corner,
+    }
+}
+
+fn closed_limit_point(
+    p: Vec3,
+    r: &Ring,
+    n: f32,
+    sharp: &[(u32, f32)],
+    positions: &[Vec4],
+) -> Vec3 {
+    let smooth = (p * (n * n) + 4. * r.neighbors + r.diagonal) / (n * (n + 5.));
+    let parent = limit_rule(sharp.len());
+    if parent == LimitRule::Smooth {
+        return smooth;
+    }
+    let parent_point = match parent {
+        LimitRule::Corner => p,
+        LimitRule::Crease => {
+            let n1 = positions[sharp[0].0 as usize].truncate();
+            let n2 = positions[sharp[1].0 as usize].truncate();
+            (4. * p + n1 + n2) / 6.
+        }
+        LimitRule::Smooth => smooth,
+    };
+    let child: Vec<(u32, f32)> = sharp
+        .iter()
+        .copied()
+        .filter(|&(_, s)| child_sharpness(s) > 0.0)
+        .collect();
+    let child_rule = limit_rule(child.len());
+    let child_point = match child_rule {
+        LimitRule::Corner => p,
+        LimitRule::Crease => {
+            let n1 = positions[child[0].0 as usize].truncate();
+            let n2 = positions[child[1].0 as usize].truncate();
+            (4. * p + n1 + n2) / 6.
+        }
+        LimitRule::Smooth => smooth,
+    };
+    if parent == child_rule {
+        return parent_point;
+    }
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+    for &(_, s) in sharp {
+        if s > 0.0 && s <= 1.0 {
+            sum += s;
+            count += 1;
+        }
+    }
+    let p_weight = if count == 0 {
+        0.0
+    } else {
+        (sum / count as f32).clamp(0.0, 1.0)
+    };
+    parent_point * p_weight + child_point * (1.0 - p_weight)
+}
+
 pub(super) fn project(
     engine: &Engine,
     mesh: &mut Cage,
     corners: Option<(&Cage, u32, u32)>,
+    creased: bool,
+    sharp_edges: &[(u32, u32, f32)],
 ) -> Result<()> {
-    if !CAPTURE_TANGENTS.with(Cell::get)
+    if !creased
+        && !CAPTURE_TANGENTS.with(Cell::get)
         && let Some((coarse, levels, quality)) = corners
         && super::osd_limit::try_project(engine, coarse, mesh, levels, quality)?
     {
@@ -241,6 +328,12 @@ pub(super) fn project(
         && let Some(tangents) = build_limit_tangents(positions, mesh)
     {
         LIMIT_TANGENTS.with(|cell| *cell.borrow_mut() = Some(tangents));
+    }
+    let mut sharp_map: HashMap<(u32, u32), f32> = HashMap::new();
+    for &(a, b, s) in sharp_edges {
+        if a != b && s.is_finite() && s > 0.0 {
+            sharp_map.insert(base_edge_key(a, b), s);
+        }
     }
     let mut rings = vec![Ring::default(); positions.len()];
     let mut incidence = HashMap::new();
@@ -258,8 +351,26 @@ pub(super) fn project(
             *balance += if a < b { 1 } else { -1 };
         }
     }
-    for ((a, b), (count, balance)) in incidence {
+    let mut interior_sharp: Vec<Vec<(u32, f32)>> = vec![Vec::new(); positions.len()];
+    for (&(a, b), &(count, balance)) in &incidence {
         if count == 2 && balance == 0 {
+            if let Some(&s) = sharp_map.get(&base_edge_key(a, b))
+                && s > 0.0
+                && a != b
+            {
+                let (ua, ub) = (a as usize, b as usize);
+                if ua < interior_sharp.len() && ub < interior_sharp.len() {
+                    if ua < ub {
+                        let (left, right) = interior_sharp.split_at_mut(ub);
+                        left[ua].push((b, s));
+                        right[0].push((a, s));
+                    } else {
+                        let (left, right) = interior_sharp.split_at_mut(ua);
+                        left[ub].push((a, s));
+                        right[0].push((b, s));
+                    }
+                }
+            }
             continue;
         }
         for (v, w) in [(a, b), (b, a)] {
@@ -267,6 +378,9 @@ pub(super) fn project(
             rings[v as usize].non_manifold += u32::from(count >= 2);
             rings[v as usize].boundary += positions[w as usize].truncate();
         }
+    }
+    for list in &mut interior_sharp {
+        list.sort_unstable_by_key(|&(neighbor, _)| neighbor);
     }
     let mut result = Vec::with_capacity(positions.len());
     let mut controls = None;
@@ -280,25 +394,37 @@ pub(super) fn project(
         let n = r.valence as f32;
         let point = match r.ends {
             _ if pins.get(index) == Some(&true) => p,
-            0 if r.valence >= 3 => (p * (n * n) + 4. * r.neighbors + r.diagonal) / (n * (n + 5.)),
+            0 if r.valence >= 3 => {
+                closed_limit_point(p, &r, n, &interior_sharp[index], positions)
+            }
             // A crease ending at an open edge is a pinned junction,
             // not a smooth two-sided boundary.
             2 if r.non_manifold != 1 => {
-                let limit = (4. * p + r.boundary) / 6.;
-                // OpenSubdiv terminates a single-face boundary corner at
-                // the requested isolation depth. Its displacement from the
-                // cubic limit shrinks by 1/4 per step, independent of the
-                // output sampling resolution. Other boundary points are
-                // ordinary limit samples.
-                if r.valence == 1
-                    && let Some((source, weight)) = controls
-                    && let Some(original) = source.get(index)
-                {
-                    limit + (original.truncate() - limit) * weight
+                if !interior_sharp[index].is_empty() {
+                    p
                 } else {
-                    limit
+                    let limit = (4. * p + r.boundary) / 6.;
+                    // OpenSubdiv terminates a single-face boundary corner at
+                    // the requested isolation depth. Its displacement from the
+                    // cubic limit shrinks by 1/4 per step, independent of the
+                    // output sampling resolution. Other boundary points are
+                    // ordinary limit samples.
+                    if r.valence == 1
+                        && let Some((source, weight)) = controls
+                        && let Some(original) = source.get(index)
+                    {
+                        limit + (original.truncate() - limit) * weight
+                    } else {
+                        limit
+                    }
                 }
             }
+            1 if interior_sharp[index].len() == 1 => match interior_sharp[index][0] {
+                (nb, _) if (nb as usize) < positions.len() => {
+                    (4. * p + r.boundary + positions[nb as usize].truncate()) / 6.
+                }
+                _ => p,
+            },
             _ => p,
         };
         ensure!(point.is_finite(), "non-finite subdivision limit");

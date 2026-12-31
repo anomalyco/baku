@@ -959,7 +959,7 @@ fn t09d_s04_texcoord_mapping_checker_property() {
 /// Fresnel must become nearly uniform at F0(IOR 1.45) ~= 0.0337 instead of
 /// grazing-bright. Suspected real bug if the linked normal is ignored.
 #[test]
-#[ignore = "known-bug: native/ba-cycles-worker/shader.cpp:392 — linking Fresnel Normal inlet fails live Cycles worker build with incompatible shader sockets"]
+#[ignore = "known-bug: native/ba-cycles-worker/shader.cpp:392 (tracked in PR #725) — linking Fresnel Normal inlet fails live Cycles worker build with incompatible shader sockets"]
 fn t09d_s04_fresnel_linked_normal_parity_suspected() {
     const PROP: &str = "P-BB-09D-S04-7";
     let Some(_w) = require_cycles(PROP) else {

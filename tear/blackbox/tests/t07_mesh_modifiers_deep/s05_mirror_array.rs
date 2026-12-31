@@ -963,7 +963,6 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 }"#;
 
 #[test]
-#[ignore = "known-bug: crates/ba-ffi/src/engine/mesh_ops.rs:744 — to_gn_mesh collapses per-corner UVs to one per-vertex UV (last corner wins), losing UV seams in array/mirror"]
 fn t07d_s05_array_uv_seam_preservation_suspected_bug() {
     const PROP: &str = "P-BB-07D-S05-9";
     const SESSION: &str = "s";

@@ -1831,6 +1831,15 @@ impl Parsed<'_> {
 mod difference;
 pub use difference::{RenderDifference, first_render_difference, first_render_difference_exact};
 
+/// Identity of one datablock in a [`digest_blend_ids`] map: ID code, name without the
+/// two-character code prefix, and, for a linked ID, the owning Library's name (without its
+/// two-character code prefix). A local or override ID has `None`, the linked placeholder
+/// `Some(library)`.
+pub type IdDigestKey = (String, String, Option<String>);
+
+/// Content digest of every datablock in a saved .blend, keyed by [`IdDigestKey`].
+pub type IdDigest = BTreeMap<IdDigestKey, u64>;
+
 /// What changed between two [`digest_blend_ids`] maps, grouped by datablock kind.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IdDigestDiff {
@@ -1882,23 +1891,22 @@ fn id_category(code: &str) -> &'static str {
     }
 }
 
-/// Content digest of every datablock in a saved .blend, keyed by its ID code and name.
+/// Content digest of every datablock in a saved .blend, keyed by ID code, name and (for a
+/// linked ID) library [`IdDigestKey`].
 ///
 /// Unlike [`digest_blend`], this includes everything scene routing touches (timeline markers,
 /// `Scene.camera`, `Scene.markers`, the frame range and current frame) and never moves
 /// datablocks into the shot cache's isolated-camera digests: a change to a light, camera,
 /// modifier, mesh, material or scene setting is visible here. UI datablocks (window manager,
 /// screens, workspaces) are still left out: they never reach a render.
-pub fn digest_blend_ids(bytes: &[u8]) -> Result<BTreeMap<(String, String), u64>, String> {
+pub fn digest_blend_ids(bytes: &[u8]) -> Result<IdDigest, String> {
     let save = ExactSave::from(bytes);
     Ok(id_digests(&parse_scene(&save)?, &[]))
 }
 
 /// Compute [`digest_blend_ids`] directly from a parsed `Blend` without
 /// populating `materialized_bytes`.
-pub fn digest_blend_ids_doc(
-    blend: &ba_blend::Blend<'_>,
-) -> Result<BTreeMap<(String, String), u64>, String> {
+pub fn digest_blend_ids_doc(blend: &ba_blend::Blend<'_>) -> Result<IdDigest, String> {
     let save = ExactSave::from_blend(blend);
     Ok(id_digests(&parse_scene(&save)?, &[]))
 }
@@ -1942,39 +1950,54 @@ pub fn diff_saved_ids(before: &[u8], after: &ExactSave<'_>) -> Result<IdDigestDi
     ))
 }
 
-fn id_digests(scene: &Parsed<'_>, unchanged: &[bool]) -> BTreeMap<(String, String), u64> {
+/// A datablock name without the two-character ID code prefix ("OBRoot" -> "Root").
+fn id_base_name(name: &str) -> &str {
+    name.get(2..).unwrap_or(name)
+}
+
+fn id_digests(scene: &Parsed<'_>, unchanged: &[bool]) -> IdDigest {
     let groups = &scene.groups;
     let mut canon = scene.canon(true);
-    let mut out = BTreeMap::new();
+    let mut out = IdDigest::new();
     for (gi, group) in groups.iter().enumerate() {
         if is_ui(group) {
             continue;
         }
         let code = String::from_utf8_lossy(&group.code).into_owned();
-        let name = group.name.get(2..).unwrap_or(&group.name).to_owned();
+        let name = id_base_name(&group.name).to_owned();
+        let library = group
+            .library
+            .map(|lib| id_base_name(&groups[lib].name).to_owned());
         // The same sentinel on both sides preserves last-name-wins even for duplicates.
         let hash = if unchanged.get(gi) == Some(&true) {
             0
         } else {
             canon.hash_group::<Fast>(gi, false)
         };
-        out.insert((code, name), hash);
+        out.insert((code, name, library), hash);
     }
     out
 }
 
+/// The name reported for a digest key: the plain name for a local datablock, and
+/// "<name> (<library>)" for a linked one so a linked original and its local override do
+/// not collapse into one row.
+fn id_report_name(key: &IdDigestKey) -> String {
+    match &key.2 {
+        Some(library) => format!("{} ({library})", key.1),
+        None => key.1.clone(),
+    }
+}
+
 /// What changed between two [`digest_blend_ids`] maps, as added, removed and changed names
-/// per datablock kind.
-pub fn diff_id_digests(
-    before: &BTreeMap<(String, String), u64>,
-    after: &BTreeMap<(String, String), u64>,
-) -> IdDigestDiff {
+/// per datablock kind. Linked datablocks are reported as "<name> (<library>)".
+pub fn diff_id_digests(before: &IdDigest, after: &IdDigest) -> IdDigestDiff {
     let mut diff = IdDigestDiff::default();
     for (key, hash) in after {
         let category = diff.categories.entry(id_category(&key.0)).or_default();
         match before.get(key) {
-            None => category.added.push(key.1.clone()),
-            Some(old) if old != hash => category.changed.push(key.1.clone()),
+            None => category.added.push(id_report_name(key)),
+            Some(old) if old != hash => category.changed.push(id_report_name(key)),
             Some(_) => {}
         }
     }
@@ -1984,7 +2007,7 @@ pub fn diff_id_digests(
                 .entry(id_category(&key.0))
                 .or_default()
                 .removed
-                .push(key.1.clone());
+                .push(id_report_name(key));
         }
     }
     diff.categories.retain(|_, category| !category.is_empty());
@@ -2085,7 +2108,7 @@ mod tests {
     fn id_digests_group_changes_by_kind() {
         let map = |rows: &[(&str, &str, u64)]| {
             rows.iter()
-                .map(|(code, name, hash)| ((code.to_string(), name.to_string()), *hash))
+                .map(|(code, name, hash)| ((code.to_string(), name.to_string(), None), *hash))
                 .collect::<BTreeMap<_, _>>()
         };
         let before = map(&[
@@ -2111,6 +2134,83 @@ mod tests {
         assert_eq!(diff.category("cameras").unwrap().added, vec!["Cam"]);
         assert!(diff.category("lights").is_none());
         assert!(!diff.is_empty());
+    }
+
+    #[test]
+    fn id_digests_keep_linked_ids_distinct_from_local_overrides() {
+        fn scene(local_value: u32, linked_value: u32) -> Vec<u8> {
+            let id = |name: &[u8], lib: u64| -> Vec<u8> {
+                let mut v = fixed_str(name, 16);
+                v.extend(0u16.to_le_bytes());
+                v.extend(lib.to_le_bytes());
+                v
+            };
+            let object = |name: &[u8], lib: u64, value: u32| -> Vec<u8> {
+                let mut v = id(name, lib);
+                v.extend(value.to_le_bytes());
+                v
+            };
+            synthetic_blend(
+                &[
+                    ("char", 1),
+                    ("short", 2),
+                    ("int", 4),
+                    ("raw_data", 0),
+                    ("ID", 26),
+                    ("Library", 26),
+                    ("Object", 30),
+                ],
+                &[
+                    (3, &[]),
+                    (4, &[("name[16]", 0), ("flag", 1), ("*lib", 0)]),
+                    (5, &[("id", 4)]),
+                    (6, &[("id", 4), ("value", 2)]),
+                ],
+                &[
+                    (*b"LI\0\0", 2, 0x100, 1, &id(b"LImaster", 0)),
+                    (
+                        *b"OB\0\0",
+                        3,
+                        0x200,
+                        1,
+                        &object(b"OBRoot", 0, local_value),
+                    ),
+                    (
+                        *b"OB\0\0",
+                        3,
+                        0x300,
+                        1,
+                        &object(b"OBRoot", 0x100, linked_value),
+                    ),
+                ],
+            )
+        }
+        let base_bytes = scene(1, 2);
+        let base = digest_blend_ids(&base_bytes).unwrap();
+        let local_key = ("OB".to_string(), "Root".to_string(), None);
+        let linked_key = (
+            "OB".to_string(),
+            "Root".to_string(),
+            Some("master".to_string()),
+        );
+        let local_hash = base.get(&local_key).expect("local OB Root");
+        let linked_hash = base.get(&linked_key).expect("linked OB Root");
+        assert_ne!(local_hash, linked_hash);
+        assert!(base.contains_key(&("LI".to_string(), "master".to_string(), None)));
+
+        let local_edit = scene(3, 2);
+        let diff =
+            diff_saved_ids(&base_bytes, &ExactSave::from(local_edit.as_slice())).unwrap();
+        let objects = diff.category("objects").unwrap();
+        assert_eq!(objects.changed, vec!["Root"]);
+        assert!(objects.added.is_empty() && objects.removed.is_empty());
+
+        let linked_edit = scene(1, 4);
+        let diff =
+            diff_saved_ids(&base_bytes, &ExactSave::from(linked_edit.as_slice())).unwrap();
+        let objects = diff.category("objects").unwrap();
+        assert_eq!(objects.changed, vec!["Root (master)"]);
+        assert!(objects.added.is_empty() && objects.removed.is_empty());
     }
 
     #[test]

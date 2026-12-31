@@ -1516,7 +1516,7 @@ fn t07d_s09_mesh_attribute_sdk_roundtrip_validation_and_bmesh_survival() {
 }
 
 // ---------------------------------------------------------------------------
-// P-BB-07D-S09-7 (known-bug): join should preserve source shape keys
+// P-BB-07D-S09-7: join preserves source shape keys
 // ---------------------------------------------------------------------------
 
 const JOIN_SHAPEKEY_SCRIPT: &str = r#"use baku;
@@ -1541,7 +1541,6 @@ pub fn run(s: baku.Scene) needs { baku.Baku, std.sys.Stdio } fails { baku.BaErro
 "#;
 
 #[test]
-#[ignore = "known-bug: crates/ba-ffi/src/engine/mesh_ops.rs:1377 — object.join drops source shape keys instead of merging them into the target"]
 fn t07d_s09_join_preserves_source_shape_keys() {
     let prop = "P-BB-07D-S09-7";
     let sb = Sandbox::new("t07-s09-7").expect("sandbox");

@@ -12,7 +12,7 @@ const SUBDIVISION: &str = "Subdivision";
 
 /// Says on an object which part it is. It stays when the object is renamed and goes along
 /// with every copy.
-const PART_KEY: &str = "ba_actor_part";
+pub(super) const PART_KEY: &str = "ba_actor_part";
 
 fn mark(part: &Part) -> Vec<u8> {
     let kind = match part.kind {
@@ -79,6 +79,10 @@ pub(super) fn resolve(blend: &ba_blend::Blend<'_>, actor: u64, binding: &Binding
         }
     }
     best.into_iter().map(|held| Some(held?.1)).collect()
+}
+
+pub(super) fn is_marked(object: ba_blend::Value<'_>) -> bool {
+    id_bytes(object, PART_KEY).is_some()
 }
 
 /// Whether an object with another parent than its actor still is that actor's.

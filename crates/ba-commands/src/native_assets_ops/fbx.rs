@@ -169,13 +169,14 @@ fn write_light(fbx: &mut Scene, light: &Light) -> Result<Node, String> {
 
 fn bone_world_mat_zup(joint: &Joint) -> DMat4 {
     let h = DVec3::from_array(joint.head.map(f64::from));
-    let t = DVec3::from_array(joint.tail.map(f64::from));
-    let y = (t - h).normalize_or_zero();
-    let y = if y.length_squared() < 1e-10 { DVec3::Y } else { y };
-    let ref_axis = if y.z.abs() < 0.9 { DVec3::Z } else { DVec3::X };
-    let x = y.cross(ref_axis).normalize_or_zero();
-    let z = x.cross(y).normalize_or_zero();
-    DMat4::from_cols(x.extend(0.0), y.extend(0.0), z.extend(0.0), h.extend(1.0))
+    let dir = glam::Vec3::from_array(joint.tail) - glam::Vec3::from_array(joint.head);
+    let rot = ba_anim::retarget::vec_roll_to_mat3(dir, 0.0);
+    DMat4::from_cols(
+        rot.x_axis.as_dvec3().extend(0.0),
+        rot.y_axis.as_dvec3().extend(0.0),
+        rot.z_axis.as_dvec3().extend(0.0),
+        h.extend(1.0),
+    )
 }
 
 fn dmat_to_fbx_cm(m: DMat4) -> FbxMatrix {

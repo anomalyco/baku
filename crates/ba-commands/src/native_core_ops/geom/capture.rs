@@ -12,6 +12,7 @@ use super::math::{
     normalize, normalized_axes, scale, sub, transform_dir, transform_point, translation, v3,
     with_translation,
 };
+use ba_blend::strands::{PointAttrValues, read_pointcloud_data};
 use ba_blend::{Blend, Value};
 use ba_core::dom::eval::{EvaluatedMesh, evaluated_mesh_named, evaluated_meshes};
 use ba_core::dom::{NativeEngine, ShimError};
@@ -262,8 +263,12 @@ pub struct ObjectInfo {
     /// The authored local scale.
     pub scale: V3,
     /// The object-space bounding box of the evaluated mesh (the base mesh for a mesh object
-    /// outside the scene); `None` for an object without mesh vertices.
+    /// outside the scene), or of an instance cloud's placed prototypes; `None` for an object
+    /// without geometry.
     pub bounds_local: Option<(V3, V3)>,
+    /// The world-space bounding box when it is not the `bounds_local` corners under
+    /// `matrix_world` (an instance cloud's placed prototypes); `None` otherwise.
+    pub world_bounds: Option<(V3, V3)>,
     /// Hidden in viewports.
     pub hide_viewport: bool,
     /// Hidden in renders.
@@ -281,10 +286,13 @@ pub struct ObjectInfo {
 }
 
 impl ObjectInfo {
-    /// The world-space bounding box of the transformed `bounds_local` corners.
+    /// The world-space bounding box of the transformed `bounds_local` corners, or an instance
+    /// cloud's placed prototypes.
     pub fn bounds_world(&self) -> Option<(V3, V3)> {
-        let (min, max) = self.bounds_local?;
-        aabb_of(&box_corners(min, max).map(|p| transform_point(&self.matrix_world, p)))
+        self.world_bounds.or_else(|| {
+            let (min, max) = self.bounds_local?;
+            aabb_of(&box_corners(min, max).map(|p| transform_point(&self.matrix_world, p)))
+        })
     }
 
     /// The evaluated world location.
@@ -523,6 +531,120 @@ impl SceneIndex {
     }
 }
 
+/// The prototype name stored on an instance-cloud `PointCloud` datablock, when it is one.
+fn instance_proto_name(file: &Blend<'_>, data_old: u64) -> Option<String> {
+    let id = file.get(data_old)?;
+    if id.ty() != "PointCloud" {
+        return None;
+    }
+    let root = ["id.properties", "id_properties", "properties", "prop"]
+        .into_iter()
+        .find_map(|path| id.follow(path))?;
+    if root.ty() != "IDProperty" || root.int("type") != 6 {
+        return None;
+    }
+    for child in root.list("data.group") {
+        if child.ty() != "IDProperty" || child.string("name") != NativeEngine::INSTANCE_PROTO_PROP {
+            continue;
+        }
+        if child.int("type") != 0 || !matches!(child.int("subtype"), 0 | 1) {
+            return None;
+        }
+        let len = usize::try_from(child.int("len")).ok()?;
+        if len == 0 {
+            return Some(String::new());
+        }
+        let bytes = child.data("data.pointer")?.get(..len)?;
+        let end = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
+        return std::str::from_utf8(&bytes[..end]).ok().map(str::to_owned);
+    }
+    None
+}
+
+/// Bounds computed for an instance cloud: `Empty` for an instance cloud with no placed
+/// instances (or missing prototype/axis data), `Bounds` otherwise.
+enum CloudBounds {
+    Empty,
+    Bounds { local: (V3, V3), world: (V3, V3) },
+}
+
+/// Local-space and world-space bounds of an instance cloud's placed prototypes. Each of the
+/// prototype's 8 local-bound corners is transformed by every instance TRS and then by the
+/// cloud object's evaluated world matrix. `None` when the object is not an instance cloud.
+fn instance_cloud_bounds(
+    file: &Blend<'_>,
+    data_old: u64,
+    proto_bounds: Option<(V3, V3)>,
+    matrix_world: &M4,
+) -> Option<CloudBounds> {
+    if instance_proto_name(file, data_old)?.is_empty() {
+        return None;
+    }
+    let Some((min, max)) = proto_bounds else {
+        return Some(CloudBounds::Empty);
+    };
+    let Some(cloud) = read_pointcloud_data(file, data_old) else {
+        return Some(CloudBounds::Empty);
+    };
+    let axis = |wanted: &str| {
+        cloud.attrs.iter().find_map(|(name, values)| {
+            if name == wanted
+                && let PointAttrValues::Float3(values) = values
+            {
+                Some(values.as_slice())
+            } else {
+                None
+            }
+        })
+    };
+    let (Some(xs), Some(ys), Some(zs)) = (
+        axis(".baku_inst_x"),
+        axis(".baku_inst_y"),
+        axis(".baku_inst_z"),
+    ) else {
+        return Some(CloudBounds::Empty);
+    };
+    let count = cloud
+        .positions
+        .len()
+        .min(xs.len())
+        .min(ys.len())
+        .min(zs.len());
+    if count == 0 {
+        return Some(CloudBounds::Empty);
+    }
+    let corners = box_corners(min, max);
+    let mut local_min = [f64::INFINITY; 3];
+    let mut local_max = [f64::NEG_INFINITY; 3];
+    let mut world_min = [f64::INFINITY; 3];
+    let mut world_max = [f64::NEG_INFINITY; 3];
+    for (((position, x), y), z) in cloud.positions.iter().zip(xs).zip(ys).zip(zs) {
+        // PointCloud stores the instance's row-major 3x4 affine as position + 3 basis columns.
+        let affine: Affine = [
+            x[0], y[0], z[0], position[0],
+            x[1], y[1], z[1], position[1],
+            x[2], y[2], z[2], position[2],
+        ];
+        let instance = from_affine(&affine);
+        for corner in corners {
+            let local = transform_point(&instance, corner);
+            let world = transform_point(matrix_world, local);
+            for (axis, value) in local.into_iter().enumerate() {
+                local_min[axis] = local_min[axis].min(value);
+                local_max[axis] = local_max[axis].max(value);
+            }
+            for (axis, value) in world.into_iter().enumerate() {
+                world_min[axis] = world_min[axis].min(value);
+                world_max[axis] = world_max[axis].max(value);
+            }
+        }
+    }
+    Some(CloudBounds::Bounds {
+        local: (local_min, local_max),
+        world: (world_min, world_max),
+    })
+}
+
 fn object_info(
     file: &Blend<'_>,
     index: &SceneIndex,
@@ -547,6 +669,30 @@ fn object_info(
         let points: Vec<V3> = mesh.positions.iter().map(|&p| v3(p)).collect();
         aabb_of(&points)
     };
+    let matrix_world = entity.map_or_else(
+        || mat4_of(&object.matrix_world),
+        |entity| {
+            entity_matrix(&entity.transform, entity.visibility, entity.flags, || {
+                Authored::of(file, object.old)
+            })
+        },
+    );
+    // For an instance cloud, `evaluated_bounds` comes from the prototype mesh geometry the
+    // cloud entity references; the placements live in the PointCloud datablock.
+    let cloud_bounds = if object.kind == "POINTCLOUD" {
+        instance_cloud_bounds(file, object.data, evaluated_bounds, &matrix_world)
+    } else {
+        None
+    };
+    let (bounds_local, world_bounds) = match cloud_bounds {
+        Some(CloudBounds::Bounds { local, world }) => (Some(local), Some(world)),
+        Some(CloudBounds::Empty) => (None, None),
+        None => (
+            evaluated_bounds
+                .or_else(|| (object.kind == "MESH" && entity.is_none()).then(base_bounds)?),
+            None,
+        ),
+    };
     ObjectInfo {
         name: object.name.clone(),
         kind: object.kind.clone(),
@@ -555,19 +701,12 @@ fn object_info(
             .parent
             .and_then(|old| file.get(old))
             .map(|parent| parent.id_name().to_string()),
-        matrix_world: entity.map_or_else(
-            || mat4_of(&object.matrix_world),
-            |entity| {
-                entity_matrix(&entity.transform, entity.visibility, entity.flags, || {
-                    Authored::of(file, object.old)
-                })
-            },
-        ),
+        matrix_world,
         location: v3(object.loc),
         rotation_euler: v3(object.rot),
         scale: v3(object.scale),
-        bounds_local: evaluated_bounds
-            .or_else(|| (object.kind == "MESH" && entity.is_none()).then(base_bounds)?),
+        bounds_local,
+        world_bounds,
         hide_viewport: object.hide_viewport,
         hide_render: object.hide_render,
         renders: in_scene
@@ -1310,6 +1449,55 @@ mod tests {
         assert!(distance(info.location_world(), [10.0, 0.0, 2.0]) < 1e-6);
         let (min, max) = surface(&h.engine, &child).unwrap().aabb().unwrap();
         assert!(distance(min, [9.5, -0.5, 1.5]) < 1e-6 && distance(max, [10.5, 0.5, 2.5]) < 1e-6);
+    }
+
+    fn add_instance_cloud(engine: &mut NativeEngine, name: &str, transforms: &[[f32; 12]]) {
+        let cloud = engine.create(ba_core::dom::Kind::PointCloud, name).unwrap();
+        engine
+            .instance_cloud_upload(cloud, "Cube", Some("Cube"), transforms)
+            .unwrap();
+        let _ = engine.create_object(name, Some(cloud)).unwrap();
+    }
+
+    #[test]
+    fn instance_cloud_bounds_follow_instances_and_world_matrix() {
+        let mut h = Harness::factory();
+        // 45-degree instance rotation under a 45-degree cloud rotation: exact placed bounds
+        // are the unit cube [-1,1]^3; a local-AABB round trip would inflate them to ~±2.
+        let angle = std::f32::consts::FRAC_PI_4;
+        let (sin, cos) = angle.sin_cos();
+        let rotated = [
+            cos, -sin, 0.0, 0.0,
+            sin, cos, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+        ];
+        add_instance_cloud(&mut h.engine, "Cloud", &[rotated]);
+        author::set_transform(
+            &mut h.engine,
+            "Cloud",
+            None,
+            Some([0.0, 0.0, f64::from(angle)]),
+            None,
+        )
+        .unwrap();
+        let info = object(&h.engine, "Cloud").unwrap();
+        let (lo, hi) = info.bounds_world().unwrap();
+        for (low, high) in lo.into_iter().zip(hi) {
+            assert!((low + 1.0).abs() < 1e-5, "{lo:?}");
+            assert!((high - 1.0).abs() < 1e-5, "{hi:?}");
+        }
+        // Negative X scale and translation: image of [-1,1]^3 is x in [2,6], y/z in [-1,1].
+        let mirrored = [-2.0, 0.0, 0.0, 4.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        add_instance_cloud(&mut h.engine, "Mirror", &[mirrored]);
+        let mirror = object(&h.engine, "Mirror").unwrap();
+        let (lo, hi) = mirror.bounds_world().unwrap();
+        assert!((lo[0] - 2.0).abs() < 1e-5 && (hi[0] - 6.0).abs() < 1e-5);
+        assert!((lo[1] + 1.0).abs() < 1e-5 && (hi[1] - 1.0).abs() < 1e-5);
+        // Empty instance list has no extent.
+        add_instance_cloud(&mut h.engine, "EmptyCloud", &[]);
+        let empty = object(&h.engine, "EmptyCloud").unwrap();
+        assert_eq!(empty.bounds_local, None);
+        assert_eq!(empty.bounds_world(), None);
     }
 
     #[test]

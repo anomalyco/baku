@@ -621,10 +621,7 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
         .position(|&value| value == 0.)
         .unwrap_or_default();
     let objects: Vec<Object> = file.objects().collect();
-    let mut names = HashMap::<&str, usize>::new();
-    for object in &objects {
-        *names.entry(object.name.as_str()).or_default() += 1;
-    }
+    let names = rigs::ObjectNames::from_file(file);
     let cameras: HashSet<u64> = file.cameras().map(|camera| camera.old).collect();
     let moments: Vec<f32> = relative.iter().map(|value| base_frame + value).collect();
     let computed = frame_data::sample(file, &moments)?;
@@ -634,8 +631,7 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
     let samples = times.len() as u32;
     let mut records = Vec::new();
     for object in &objects {
-        if object.name.is_empty()
-            || names.get(object.name.as_str()) != Some(&1)
+        if !names.unique(file, &object.name, object.old)
             || membership
                 .as_ref()
                 .is_some_and(|set| !set.contains(&object.old))

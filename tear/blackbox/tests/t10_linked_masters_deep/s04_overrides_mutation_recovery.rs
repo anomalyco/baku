@@ -784,7 +784,6 @@ fn t10d_s04_1_override_trs_visibility_snapshot_pbt() {
 }
 
 #[test]
-#[ignore = "known-bug: crates/ba-commands/src/blend_digest.rs:1961 — id_digests keys by (code, name) without library, so a linked ID and its local override collide and an override transform edit is invisible to snapshot.diff"]
 fn t10d_s04_1b_snapshot_diff_reports_override_edit() {
     const PROP: &str = "P-BB-10D-S04-1B";
     let sb = Sandbox::new("t10-s04-1b").expect("sandbox");
@@ -1062,7 +1061,6 @@ fn t10d_s04_3_override_shape_key_and_armature_pose_reopen() {
 }
 
 #[test]
-#[ignore = "known-bug: crates/ba-core/src/dom/inspect.rs:1534 — scene.object_inspect key_blocks reads the raw file key block value instead of the evaluated frame value"]
 fn t10d_s04_3b_object_inspect_key_block_frame_value() {
     const PROP: &str = "P-BB-10D-S04-3B";
     let sb = Sandbox::new("t10-s04-3b").expect("sandbox");
@@ -1229,7 +1227,6 @@ fn t10d_s04_4_independent_sessions_reload_determinism() {
 }
 
 #[test]
-#[ignore = "known-bug: crates/ba-blend/src/linker.rs:1711 — reload_libraries only matches IDs already present in the target, so a newly added master child object (ChildB) never enters the reloaded shot"]
 fn t10d_s04_5_master_mutation_geometry_added_child_digest() {
     const PROP: &str = "P-BB-10D-S04-5";
     let sb = Sandbox::new("t10-s04-5").expect("sandbox");
@@ -1293,6 +1290,7 @@ fn t10d_s04_5_master_mutation_geometry_added_child_digest() {
     );
     let mutated_hash = master_hash(&master);
     open_shot(&sb, "m1", &shot, PROP);
+    let inspect_m1 = rpc_ok(&sb, "m1", "scene.inspect", json!({}), PROP);
     let root = inspect_object(&sb, "m1", "Root", PROP);
     let body = inspect_object(&sb, "m1", "Body", PROP);
     let child = inspect_object(&sb, "m1", "ChildB", PROP);
@@ -1345,7 +1343,6 @@ fn t10d_s04_5_master_mutation_geometry_added_child_digest() {
     near_equiv(PROP, "GLB color b", color[2], 0.05, 0.08);
 
     open_shot(&sb, "m2", &shot, PROP);
-    let inspect_m1 = rpc_ok(&sb, "m1", "scene.inspect", json!({}), PROP);
     let inspect_m2 = rpc_ok(&sb, "m2", "scene.inspect", json!({}), PROP);
     assert_eq!(inspect_m1, inspect_m2, "{PROP}: reload not idempotent");
     assert_eq!(
@@ -1359,7 +1356,6 @@ fn t10d_s04_5_master_mutation_geometry_added_child_digest() {
 }
 
 #[test]
-#[ignore = "known-bug: crates/ba-blend/src/linker.rs:2347 — reload_libraries copies linked/override blocks absent from the fresh master verbatim, leaving a removed master child (ChildB) as a stale override"]
 fn t10d_s04_6_removed_master_child_no_stale_override() {
     const PROP: &str = "P-BB-10D-S04-6";
     let sb = Sandbox::new("t10-s04-6").expect("sandbox");

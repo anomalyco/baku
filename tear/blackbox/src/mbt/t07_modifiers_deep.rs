@@ -163,7 +163,7 @@ impl ModifiersModel {
 #[serde(tag = "op")]
 enum Op {
     AddSub { level: i64 },
-    SetSub { level: i64 },
+    SetSub { levels: i64, render_levels: i64 },
     AddBev { width_pct: i64 },
     SetBev { width_pct: i64 },
     AddDisp { strength_pct: i64 },
@@ -216,13 +216,14 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 
 const SET_SUB_SCRIPT: &str = r#"use baku;
 pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
-    let level = baku.arg_f32("level", 1.0)
+    let levels = baku.arg_f32("levels", 1.0)
+    let render_levels = baku.arg_f32("render_levels", 1.0)
     let m = s.object("Mod")?
     let r = s.object("Ref")?
-    let _ = m.set_modifier_param("Sub", "levels", level)?
-    let _ = m.set_modifier_param("Sub", "render_levels", level)?
-    let _ = r.set_modifier_param("Sub", "levels", level)?
-    let _ = r.set_modifier_param("Sub", "render_levels", level)?
+    let _ = m.set_modifier_param("Sub", "levels", levels)?
+    let _ = m.set_modifier_param("Sub", "render_levels", render_levels)?
+    let _ = r.set_modifier_param("Sub", "levels", levels)?
+    let _ = r.set_modifier_param("Sub", "render_levels", render_levels)?
 }
 "#;
 
@@ -569,7 +570,8 @@ impl AppTest for ModifiersDeepModel {
                     "set_sub",
                     g::object([
                         ("op", g::constant("SetSub")),
-                        ("level", g::int(1, 2)),
+                        ("levels", g::int(1, 2)),
+                        ("render_levels", g::int(1, 2)),
                     ]),
                 )
                 .weight(3),
@@ -697,15 +699,24 @@ impl AppTest for ModifiersDeepModel {
                 }
                 ctx.state.stack.push(ModEntry::sub(level));
             }
-            Op::SetSub { level } => {
-                let level = level.clamp(1, 2) as u32;
+            Op::SetSub {
+                levels,
+                render_levels,
+            } => {
+                let levels = levels.clamp(1, 2) as u32;
+                let render_levels = render_levels.clamp(1, 2) as u32;
                 if !skip {
-                    let text = fmt_f(f64::from(level));
-                    let _ = run_program(app, SET_SUB_SCRIPT, &[("level", &text)])?;
+                    let lv = fmt_f(f64::from(levels));
+                    let rl = fmt_f(f64::from(render_levels));
+                    let _ = run_program(
+                        app,
+                        SET_SUB_SCRIPT,
+                        &[("levels", &lv), ("render_levels", &rl)],
+                    )?;
                 }
                 if let Some(entry) = ctx.state.stack.iter_mut().find(|e| e.name == "Sub") {
-                    entry.levels = level;
-                    entry.render_levels = level;
+                    entry.levels = levels;
+                    entry.render_levels = render_levels;
                 }
             }
             Op::AddBev { width_pct } => {
@@ -767,33 +778,34 @@ impl AppTest for ModifiersDeepModel {
                         format!("unexpected toggle target={target} which={which}"),
                     ));
                 }
-                // Keep show_viewport == show_render (and levels == render_levels)
-                // so mesh.evaluate and mesh.inspect agree: mesh.evaluate leaves a
-                // stale lazy.flushed viewport snapshot on the shared LazyDoc
-                // (crates/ba-core/src/dom/mod.rs:1750-1769, pinned by
-                // t07d_s10_inspect_render_stack_after_viewport_read).
                 let value = if on { "1.0" } else { "0.0" };
+                let param = if which == "viewport" {
+                    "show_viewport"
+                } else {
+                    "show_render"
+                };
                 if !skip {
                     let script = if target == "Disp" {
                         FLAG_MOD_SCRIPT
                     } else {
                         FLAG_BOTH_SCRIPT
                     };
-                    for param in ["show_viewport", "show_render"] {
-                        let _ = run_program(
-                            app,
-                            script,
-                            &[
-                                ("name", target.as_str()),
-                                ("param", param),
-                                ("value", value),
-                            ],
-                        )?;
-                    }
+                    let _ = run_program(
+                        app,
+                        script,
+                        &[
+                            ("name", target.as_str()),
+                            ("param", param),
+                            ("value", value),
+                        ],
+                    )?;
                 }
                 if let Some(entry) = ctx.state.stack.iter_mut().find(|e| e.name == target) {
-                    entry.show_viewport = on;
-                    entry.show_render = on;
+                    if which == "viewport" {
+                        entry.show_viewport = on;
+                    } else {
+                        entry.show_render = on;
+                    }
                 }
             }
             Op::RemoveSub => {

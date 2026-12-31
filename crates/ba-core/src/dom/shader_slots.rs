@@ -436,9 +436,14 @@ fn append_mesh_slot_edit(edit: &mut Edit, mesh_id: u64, material: u64) -> Result
     sync_mesh_users(edit, mesh_id, materials.len(), None)
 }
 
-fn append_object_slot_edit(edit: &mut Edit, object_id: u64, material: u64) -> Result<()> {
+fn append_object_slot_edit(
+    edit: &mut Edit,
+    object_id: u64,
+    material: u64,
+    object_only: bool,
+) -> Result<()> {
     let state = object_slots_edit(edit, object_id)?;
-    if let Some(mesh_id) = state.mesh_id {
+    if !object_only && let Some(mesh_id) = state.mesh_id {
         return append_mesh_slot_edit(edit, mesh_id, material);
     }
     let mut materials = state.object;
@@ -701,16 +706,19 @@ fn set_object_slot_edit(
     object_id: u64,
     index: usize,
     material: u64,
+    force_object: bool,
 ) -> Result<()> {
     let state = object_slots_edit(edit, object_id)?;
     if index >= state.object.len() {
         return Err(index_error("material slot index out of range"));
     }
-    if state.mesh_id.is_some() && state.bits[index] != 0 {
+    if state.mesh_id.is_some() && (force_object || state.bits[index] != 0) {
         let mut materials = state.object;
         materials[index] = material;
+        let mut bits = state.bits;
+        bits[index] = 1;
         let actcol = clamp_actcol(edit, object_id, materials.len())?;
-        return write_object_table(edit, object_id, &materials, &state.bits, actcol);
+        return write_object_table(edit, object_id, &materials, &bits, actcol);
     }
     if let Some(mesh_id) = state.mesh_id {
         return set_mesh_slot_edit(edit, mesh_id, index, material);
@@ -1108,6 +1116,16 @@ impl NativeEngine {
         }
     }
 
+    fn id_block_is_linked(&self, handle: Handle) -> Result<bool> {
+        let value = self.value(handle)?;
+        let id = if value.ty() == "ID" {
+            Some(value)
+        } else {
+            value.field("id")
+        };
+        Ok(id.is_some_and(|id| id.ptr("lib") != 0))
+    }
+
     /// Append a material to a geometry's (or object's) material slot table.
     pub fn append_material(&mut self, handle: Handle, material: Handle) -> Result<()> {
         check_material(self, material)?;
@@ -1121,10 +1139,14 @@ impl NativeEngine {
             ));
         }
         self.writable(handle)?;
+        let mut object_only = false;
         if kind == Kind::Object
             && let Some(mesh) = self.object_mesh_handle(handle)?
         {
-            self.writable(mesh)?;
+            object_only = self.id_block_is_linked(mesh)?;
+            if !object_only {
+                self.writable(mesh)?;
+            }
         }
         self.check_driven(handle, "material_slots")?;
         let object_id = handle.old();
@@ -1133,7 +1155,7 @@ impl NativeEngine {
             Kind::Mesh | Kind::Curves | Kind::Volume | Kind::PointCloud => {
                 append_mesh_slot_edit(edit, object_id, material_id)
             }
-            Kind::Object => append_object_slot_edit(edit, object_id, material_id),
+            Kind::Object => append_object_slot_edit(edit, object_id, material_id, object_only),
             _ => Err(ShimError::value(
                 "expected a mesh, curves, volume, point cloud or object",
             )),
@@ -1153,10 +1175,14 @@ impl NativeEngine {
             ));
         }
         self.writable(handle)?;
+        let mut object_only = false;
         if kind == Kind::Object
             && let Some(mesh) = self.object_mesh_handle(handle)?
         {
-            self.writable(mesh)?;
+            object_only = self.id_block_is_linked(mesh)?;
+            if !object_only {
+                self.writable(mesh)?;
+            }
         }
         self.check_driven(handle, "material_slots")?;
         let object_id = handle.old();
@@ -1164,7 +1190,7 @@ impl NativeEngine {
             Kind::Mesh | Kind::Curves | Kind::Volume | Kind::PointCloud => {
                 append_mesh_slot_edit(edit, object_id, 0)
             }
-            Kind::Object => append_object_slot_edit(edit, object_id, 0),
+            Kind::Object => append_object_slot_edit(edit, object_id, 0, object_only),
             _ => Err(ShimError::value(
                 "expected a mesh, curves, volume, point cloud or object",
             )),
@@ -1234,6 +1260,7 @@ impl NativeEngine {
             ));
         }
         self.writable(handle)?;
+        let mut force_object = false;
         if kind == Kind::Object
             && let Some(mesh) = self.object_mesh_handle(handle)?
         {
@@ -1246,7 +1273,9 @@ impl NativeEngine {
                     .unwrap_or(0)
                     != 0
             };
-            if !linked_slot {
+            if linked_slot || self.id_block_is_linked(mesh)? {
+                force_object = true;
+            } else {
                 self.writable(mesh)?;
             }
         }
@@ -1257,7 +1286,7 @@ impl NativeEngine {
             Kind::Mesh | Kind::Curves | Kind::Volume | Kind::PointCloud => {
                 set_mesh_slot_edit(edit, id, index, material_id)
             }
-            Kind::Object => set_object_slot_edit(edit, id, index, material_id),
+            Kind::Object => set_object_slot_edit(edit, id, index, material_id, force_object),
             _ => Err(ShimError::value(
                 "expected a mesh, curves, volume, point cloud or object",
             )),
@@ -1731,6 +1760,8 @@ mod tests {
         )?;
         let mesh = engine.find(Kind::Mesh, "Prop")?;
         assert_ne!(engine.value(mesh)?.ptr("id.lib"), 0);
+        let linked_object = engine.find(Kind::Object, "Prop")?;
+        assert_ne!(engine.value(linked_object)?.ptr("id.lib"), 0);
         let object = engine.create_object("Local", None)?;
         engine.edit(|e| {
             let key = super::super::edit::Key::id(object.old());
@@ -1739,25 +1770,80 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(engine.value(object)?.ptr("id.lib"), 0);
+        let mesh_slots = engine.material_slots(mesh)?;
+        assert_eq!(mesh_slots.len(), 1);
         let material = engine.create(Kind::Material, "New")?;
+
+        engine.append_material(object, material)?;
+        assert_eq!(
+            engine.material_slots(object)?,
+            vec![mesh_slots[0], Some(material)]
+        );
+        assert_eq!(engine.material_slots(mesh)?, mesh_slots);
+        assert_eq!(engine.value(mesh)?.int("totcol"), 1);
+        {
+            let value = engine.value(object)?;
+            assert_eq!(&value.data("matbits").unwrap()[..2], &[0, 1]);
+            assert_eq!(
+                value.pointers("mat").collect::<Vec<_>>(),
+                vec![0, material.old()]
+            );
+        }
+
+        engine.set_material_slot(object, 0, Some(material))?;
+        assert_eq!(
+            engine.material_slots(object)?,
+            vec![Some(material), Some(material)]
+        );
+        assert_eq!(engine.material_slots(mesh)?, mesh_slots);
+        assert_eq!(engine.value(mesh)?.int("totcol"), 1);
+        {
+            let value = engine.value(object)?;
+            assert_eq!(&value.data("matbits").unwrap()[..2], &[1, 1]);
+            assert_eq!(
+                value.pointers("mat").collect::<Vec<_>>(),
+                vec![material.old(), material.old()]
+            );
+        }
+
         let before = engine.checkpoint();
         assert_eq!(
-            engine.append_material(object, material).unwrap_err().kind,
+            engine.remove_material_slot(object, 0).unwrap_err().kind,
             super::super::RNA_LINKED
         );
         assert_eq!(
             engine
-                .set_material_slot(object, 0, Some(material))
+                .set_material_slot(mesh, 0, Some(material))
                 .unwrap_err()
                 .kind,
             super::super::RNA_LINKED
         );
         assert_eq!(
-            engine.remove_material_slot(object, 0).unwrap_err().kind,
+            engine.append_material(mesh, material).unwrap_err().kind,
+            super::super::RNA_LINKED
+        );
+        assert_eq!(
+            engine
+                .append_empty_material_slot(mesh)
+                .unwrap_err()
+                .kind,
+            super::super::RNA_LINKED
+        );
+        assert_eq!(
+            engine
+                .set_material_slot(linked_object, 0, Some(material))
+                .unwrap_err()
+                .kind,
+            super::super::RNA_LINKED
+        );
+        assert_eq!(
+            engine
+                .append_material(linked_object, material)
+                .unwrap_err()
+                .kind,
             super::super::RNA_LINKED
         );
         assert!(!engine.diff(&before).authored_changed);
-        assert_eq!(engine.value(mesh)?.int("totcol"), 1);
 
         let mut engine = NativeEngine::new()?;
         let local_mesh = engine.create(Kind::Mesh, "LocalMesh")?;
@@ -1778,6 +1864,72 @@ mod tests {
         assert_eq!(err.kind, super::super::RNA_LINKED);
         assert!(!engine.diff(&before).authored_changed);
         assert_eq!(engine.value(linked)?.int("totcol"), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn local_object_over_linked_mesh_edits_object_slots() -> Result<()> {
+        let mut engine = factory()?;
+        let mesh = engine.create(Kind::Mesh, "Shared")?;
+        let base = engine.create(Kind::Material, "Base")?;
+        engine.append_material(mesh, base)?;
+        let object = engine.create_object("Local", Some(mesh))?;
+        let library = engine.create(Kind::Library, "lib")?;
+        engine.edit(|e| {
+            e.ptr(
+                super::super::edit::Key::id(mesh.old()),
+                "id.lib",
+                library.old(),
+            )?;
+            Ok(())
+        })?;
+        assert_ne!(engine.value(mesh)?.ptr("id.lib"), 0);
+        assert_eq!(engine.value(object)?.ptr("id.lib"), 0);
+        let material = engine.create(Kind::Material, "Paint")?;
+        let mesh_slots = engine.material_slots(mesh)?;
+        assert_eq!(mesh_slots, vec![Some(base)]);
+
+        engine.set_material_slot(object, 0, Some(material))?;
+        assert_eq!(engine.material_slots(object)?, vec![Some(material)]);
+        assert_eq!(engine.material_slots(mesh)?, mesh_slots);
+        assert_eq!(engine.value(mesh)?.int("totcol"), 1);
+        {
+            let value = engine.value(object)?;
+            assert_eq!(value.data("matbits").unwrap()[0], 1);
+            assert_eq!(
+                value.pointers("mat").collect::<Vec<_>>(),
+                vec![material.old()]
+            );
+        }
+
+        engine.append_material(object, base)?;
+        engine.append_empty_material_slot(object)?;
+        assert_eq!(
+            engine.material_slots(object)?,
+            vec![Some(material), Some(base), None]
+        );
+        assert_eq!(engine.material_slots(mesh)?, mesh_slots);
+        assert_eq!(engine.value(mesh)?.int("totcol"), 1);
+        {
+            let value = engine.value(object)?;
+            assert_eq!(&value.data("matbits").unwrap()[..3], &[1, 1, 1]);
+            assert_eq!(
+                value.pointers("mat").collect::<Vec<_>>(),
+                vec![material.old(), base.old(), 0]
+            );
+        }
+
+        assert_eq!(
+            engine
+                .set_material_slot(mesh, 0, Some(material))
+                .unwrap_err()
+                .kind,
+            super::super::RNA_LINKED
+        );
+        assert_eq!(
+            engine.append_material(mesh, base).unwrap_err().kind,
+            super::super::RNA_LINKED
+        );
         Ok(())
     }
 

@@ -1362,8 +1362,17 @@ impl EngineCtx<'_> {
             .map(|target| i32::try_from(target).map_err(|_| invalid("frame outside scene range")))
             .transpose()?;
         let need_switch = target.is_some_and(|target| target != self.engine.frame());
-        let checkpoint = need_switch.then(|| self.engine.checkpoint());
-        let prev_mat = need_switch
+        let marker_cam = light_cam::marker_camera_for_frame(self.engine, render_frame as i32);
+        let need_cam_switch = marker_cam.is_some_and(|cam| {
+            self.engine
+                .active_scene()
+                .ok()
+                .and_then(|sc| self.engine.ptr(sc, "camera").ok().flatten())
+                != Some(cam)
+        });
+        let transient = need_switch || need_cam_switch;
+        let checkpoint = transient.then(|| self.engine.checkpoint());
+        let prev_mat = transient
             .then(|| {
                 self.overlay
                     .has_materialized_objects()
@@ -1373,6 +1382,12 @@ impl EngineCtx<'_> {
         let result = (|| -> Result<ba_core::dom::RenderOutput> {
             if let Some(target) = target.filter(|_| need_switch) {
                 self.engine.frame_set(target).map_err(shim_err)?;
+            }
+            if let Some(cam) = marker_cam.filter(|_| need_cam_switch) {
+                let scene = self.engine.active_scene().map_err(shim_err)?;
+                self.engine
+                    .set_ptr(scene, "camera", Some(cam))
+                    .map_err(shim_err)?;
             }
             if self.overlay.has_materialized_objects() {
                 overlay::materialize_overlay_to_engine(self.engine, self.overlay, render_frame)?;

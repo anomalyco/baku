@@ -100,6 +100,10 @@ fn row(
 ) -> Result<Value, CommandError> {
     let (location, rotation, scale) = decompose(&info.matrix_world);
     let [local_location, local_rotation, local_scale] = local_transform(engine, record, info)?;
+    let evaluated = engine
+        .evaluated_document()
+        .get(record.old())
+        .unwrap_or(record);
     let mut out = json!({
         "name": info.name,
         "type": info.kind,
@@ -111,7 +115,7 @@ fn row(
         "local_scale": numbers(local_scale),
         "matrix_world": matrix_rows(&info.matrix_world),
         "world_bbox": world_bbox(info),
-        "custom_props": props::values(record),
+        "custom_props": props::values(evaluated),
     });
     if include_bones
         && info.kind == "ARMATURE"
@@ -270,6 +274,7 @@ pub(super) fn evaluated(engine: &mut NativeEngine, params: &Value) -> Result<Val
                     scratch
                         .frame_set_subframe(whole as i32, (frame - whole) as f32)
                         .map_err(shim)?;
+                    scratch.flush_deferred_eval().map_err(shim)?;
                     frame_rows(scratch, *frame, names.as_ref(), include_bones)
                 })
                 .collect::<Result<Vec<_>, _>>()

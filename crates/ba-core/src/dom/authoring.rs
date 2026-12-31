@@ -622,6 +622,88 @@ impl NativeEngine {
         })
     }
 
+    pub fn key_block_rewrite(
+        &mut self,
+        kb: Handle,
+        points: &[[f32; 3]],
+        relative: Option<usize>,
+        position: Option<f32>,
+    ) -> Result<()> {
+        if !points.iter().flatten().all(|c| c.is_finite()) {
+            return Err(ShimError::value("non-finite shape key coordinate"));
+        }
+        if position.is_some_and(|p| !p.is_finite()) {
+            return Err(ShimError::value("non-finite shape key position"));
+        }
+        let v = self.value(kb)?;
+        if v.ty() != "KeyBlock" {
+            return Err(ShimError::invalid("expected a KeyBlock"));
+        }
+        let count = i64::try_from(points.len())
+            .map_err(|_| ShimError::range("shape key vertex count overflow"))?;
+        let relative = relative
+            .map(|r| {
+                i64::try_from(r).map_err(|_| ShimError::range("shape key relative index overflow"))
+            })
+            .transpose()?;
+        let owner_h = self.handle(Key::id(kb.owner()))?;
+        self.writable(owner_h)?;
+        let data_old = v.ptr("data");
+        let endian = self.document().header().endian;
+        let flat: Vec<f32> = points.iter().flatten().copied().collect();
+        let raw = write_f32_bytes(endian, &flat);
+        let kb_key = kb.key;
+        let key_owner = kb.owner();
+        self.edit(move |e| {
+            e.int(kb_key, "totelem", count)?;
+            if let Some(r) = relative {
+                e.int(kb_key, "relative", r)?;
+            }
+            if let Some(p) = position {
+                e.floats(kb_key, "pos", &[p])?;
+            }
+            if raw.is_empty() {
+                e.ptr(kb_key, "data", 0)?;
+                if data_old != 0 {
+                    let dk = Key::data(key_owner, data_old);
+                    if e.bytes(dk).is_ok() {
+                        e.delete(dk)?;
+                    }
+                }
+                return Ok(());
+            }
+            if data_old != 0 {
+                let dk = Key::data(key_owner, data_old);
+                if e.bytes(dk).is_ok_and(|dst| dst.len() == raw.len()) {
+                    e.bytes_mut(dk)?.copy_from_slice(&raw);
+                    return Ok(());
+                }
+            }
+            let fresh = e.raw(key_owner, &raw)?;
+            e.ptr(kb_key, "data", fresh.old)?;
+            if data_old != 0 {
+                let dk = Key::data(key_owner, data_old);
+                if e.bytes(dk).is_ok() {
+                    e.delete(dk)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn mesh_attach_shape_keys(&mut self, mesh_h: Handle, key_h: Handle) -> Result<()> {
+        if self.value(mesh_h)?.ty() != "Mesh" {
+            return Err(ShimError::invalid("expected a Mesh"));
+        }
+        if self.value(key_h)?.ty() != "Key" {
+            return Err(ShimError::invalid("expected a Key"));
+        }
+        self.writable(mesh_h)?;
+        let mesh_key = mesh_h.key;
+        let key_old = key_h.old();
+        self.edit(move |e| e.ptr(mesh_key, "key", key_old))
+    }
+
     // ---- Hair Curves (`CV` / `Curves`) ----
 
     pub fn curves_add(&mut self, curves: Handle, sizes: &[i32]) -> Result<()> {

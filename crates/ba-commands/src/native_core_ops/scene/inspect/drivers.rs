@@ -9,7 +9,7 @@
 use super::props;
 use ba_blend::{Blend, Value as Record};
 use ba_core::dom::NativeEngine;
-use ba_core::dom::drivers::driver_expression_is_simple;
+use ba_core::dom::drivers::driver_expression_is_simple_with_self;
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -18,6 +18,7 @@ use std::rc::Rc;
 pub(in crate::native_core_ops::scene) const FCURVE_MUTED: i64 = 1 << 4;
 pub(in crate::native_core_ops::scene) const FCURVE_DISABLED: i64 = 1 << 10;
 const DRIVER_SCRIPTED: i64 = 1;
+const DRIVER_FLAG_USE_SELF: i64 = 1 << 6;
 const SINGLE_PROP: i64 = 0;
 const ROTATION_DIFF: i64 = 1;
 const LOC_DIFF: i64 = 2;
@@ -633,7 +634,11 @@ fn needs_interpreter(driver: Record<'_>, vars: &[Record<'_>]) -> bool {
         .map(|var| var.string("name").to_string())
         .collect();
     driver.int("type") == DRIVER_SCRIPTED
-        && !driver_expression_is_simple(driver.string("expression"), &names)
+        && !driver_expression_is_simple_with_self(
+            driver.string("expression"),
+            &names,
+            driver.int("flag") & DRIVER_FLAG_USE_SELF != 0,
+        )
 }
 
 /// Whether a variable's target names something to read: a datablock that is in the file,

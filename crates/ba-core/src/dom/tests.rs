@@ -60,6 +60,45 @@ fn transaction_publishes_only_the_final_state() -> Result<()> {
 }
 
 #[test]
+fn t07_nested_transaction_rollback_keeps_the_store_in_step() -> Result<()> {
+    let mut engine = NativeEngine::new()?;
+    let before = engine.checkpoint();
+    let root = before.snapshot().root();
+    let rollback = engine.transaction(|outer| {
+        outer.transaction(|inner| inner.frame_set(20))?;
+        Err::<(), _>(ShimError::invalid("rollback"))
+    });
+    assert!(rollback.is_err());
+    assert_eq!(engine.snapshot().root(), root);
+    assert_eq!(engine.store.head().root(), root);
+    assert_eq!(engine.frame(), before.snapshot().root_record().frame);
+    assert_eq!(engine.exact_save(), before.exact_save());
+    Ok(())
+}
+
+#[test]
+fn nested_transaction_rollback_with_live_subscriber_keeps_the_store_in_step() -> Result<()> {
+    let mut engine = NativeEngine::new()?;
+    let mut sub = engine.subscribe("test");
+    let before = engine.checkpoint();
+    let root = before.snapshot().root();
+    let rollback = engine.transaction(|outer| {
+        outer.transaction(|inner| inner.frame_set(20))?;
+        Err::<(), _>(ShimError::invalid("rollback"))
+    });
+    assert!(rollback.is_err());
+    assert!(sub.try_recv().is_none());
+    assert_eq!(engine.snapshot().root(), root);
+    assert_eq!(engine.store.head().root(), root);
+    assert_eq!(engine.frame(), before.snapshot().root_record().frame);
+    assert_eq!(engine.exact_save(), before.exact_save());
+    engine.frame_set(25)?;
+    assert_eq!(engine.frame(), 25);
+    assert_eq!(engine.snapshot().root_record().frame, 25);
+    Ok(())
+}
+
+#[test]
 fn rejected_open_and_save_do_not_change_session_identity() -> Result<()> {
     let mut engine = NativeEngine::new()?;
     let dir = tempfile::tempdir()?;

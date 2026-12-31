@@ -1277,11 +1277,9 @@ fn t13d_s04_usda_fixture_axis_unit_normals_and_refusals() {
     }
 }
 
-/// P-BB-13D-S04-3: Suspected mesh transform-order bug (usd.rs:492-499).
-/// A Y-up/cm mesh with local xformOp translation must be placed by
-/// world_fix * xform, not xform * world_fix. Assert the true invariant.
+/// P-BB-13D-S04-3: A Y-up/cm mesh with local xformOp translation must be
+/// placed by world_fix * xform, not xform * world_fix. Assert the true invariant.
 #[test]
-#[ignore = "known-bug: crates/ba-commands/src/native_assets_ops/usd.rs:499 — local xformOp is stored via set_matrix then world_fix applied to vertices, so translation is not scaled (xform * world_fix instead of world_fix * xform)"]
 fn t13d_s04_suspected_usda_mesh_transform_order() {
     const P: &str = "P-BB-13D-S04-3";
     let sb = Sandbox::new("t13-s04-3").unwrap();
@@ -1400,7 +1398,6 @@ def Xform "World"
 /// P-BB-13D-S04-4: Per-face GeomSubset material assignments must survive
 /// import and OBJ re-export.
 #[test]
-#[ignore = "known-bug: crates/ba-commands/src/native_assets_ops/usd.rs:482 — nested GeomSubset material:binding subsets are ignored; only the mesh-level binding is read"]
 fn t13d_s04_suspected_usda_multi_material_geomsubset() {
     const P: &str = "P-BB-13D-S04-4";
     let sb = Sandbox::new("t13-s04-4b").unwrap();
@@ -3172,9 +3169,10 @@ fn t13d_s04_anisotropic_box_formats_property() {
     .check();
 }
 
-/// P-BB-13D-S04-10: Suspected Blood-SDK OBJ Z-up export asymmetry. SDK
-/// s.export_asset writes world Z-up OBJ while rich asset.import expects Y-up,
-/// so a true roundtrip must preserve the box bounds. Assert that invariant.
+/// P-BB-13D-S04-10: Blood-SDK OBJ export must write the Blender/OBJ Y-up
+/// contract, mapping world Z-up (x, y, z) to (x, z, -y). The source box spans
+/// x [-0.75, 1.25], y [-1.0, 0.0], z [0.5, 1.0], so the raw file bounds must
+/// be [-0.75, 0.5, 0.0] and [1.25, 1.0, 1.0].
 #[test]
 fn t13d_s04_sdk_obj_raw_bounds() {
     const P: &str = "P-BB-13D-S04-10";
@@ -3192,14 +3190,13 @@ fn t13d_s04_sdk_obj_raw_bounds() {
     let text = fs::read_to_string(&path).unwrap();
     let parsed = parse_obj(&text);
     let (raw_mn, raw_mx) = bounds3(&parsed.positions);
-    vec3_near(P, "sdk_raw.min", raw_mn, [-0.75, -1.0, 0.5], 1e-4);
-    vec3_near(P, "sdk_raw.max", raw_mx, [1.25, 0.0, 1.0], 1e-4);
+    vec3_near(P, "sdk_raw.min", raw_mn, [-0.75, 0.5, 0.0], 1e-4);
+    vec3_near(P, "sdk_raw.max", raw_mx, [1.25, 1.0, 1.0], 1e-4);
 }
 
 /// P-BB-13D-S04-10: A true SDK OBJ export/import roundtrip must preserve the
 /// source box bounds in world Z-up space.
 #[test]
-#[ignore = "known-bug: crates/ba-ffi/src/asset/formats.rs:213-226 — export_obj writes world Z-up positions without z_up_to_y_up, while asset.import treats OBJ as Y-up and rotates them again"]
 fn t13d_s04_suspected_sdk_obj_zup_asymmetry() {
     const P: &str = "P-BB-13D-S04-10";
     let sb = Sandbox::new("t13-s04-10b").unwrap();

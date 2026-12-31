@@ -2,18 +2,19 @@
 //! (`ba_commands::blend_digest::diff_id_digests`).
 //!
 //! The snapshot commands hash every datablock in a saved .blend and compare the two
-//! digest maps: (ID code, name) -> content hash. This module tests that comparison in
-//! isolation: it reports exactly the datablocks added, removed or changed, grouped by
-//! datablock kind, and nothing else.
+//! digest maps: (ID code, name, library) -> content hash. Linked IDs are reported as
+//! "<name> (<library>)". This module tests that comparison in isolation: it reports
+//! exactly the datablocks added, removed or changed, grouped by datablock kind, and
+//! nothing else.
 //!
 //! Covered ids: P-DIFF-1, P-DIFF-2, P-DIFF-3, P-DIFF-4.
 
-use ba_commands::blend_digest::{IdDigestCategory, diff_id_digests};
-use std::collections::{BTreeMap, BTreeSet};
+use ba_commands::blend_digest::{IdDigest, IdDigestCategory, IdDigestKey, diff_id_digests};
+use std::collections::BTreeSet;
 use tear_pbt::prelude::*;
 
-type Digest = BTreeMap<(String, String), u64>;
-type Key = (String, String);
+type Digest = IdDigest;
+type Key = IdDigestKey;
 
 /// ID codes from the digest's categories, plus a code that falls into "other".
 const CODES: [&str; 12] = [
@@ -53,11 +54,32 @@ fn name_gen() -> Gen<String> {
     ])
 }
 
+fn library_gen() -> Gen<Option<String>> {
+    const NONE: Option<&str> = None;
+    const LIB: Option<&str> = Some("lib.blend");
+    const OTHER: Option<&str> = Some("other.blend");
+    r#gen::frequency([
+        (4, r#gen::constant(NONE)),
+        (2, r#gen::constant(LIB)),
+        (1, r#gen::constant(OTHER)),
+    ])
+    .map(|library| library.map(str::to_string))
+}
+
+/// Reported name reference: plain local name, "<name> (<library>)" for linked IDs.
+fn display_name(key: &Key) -> String {
+    match &key.2 {
+        Some(library) => format!("{} ({library})", key.1),
+        None => key.1.clone(),
+    }
+}
+
+fn key_gen() -> Gen<Key> {
+    r#gen::tuple((code_gen().map(str::to_string), name_gen(), library_gen()))
+}
+
 fn entry_gen() -> Gen<(Key, u64)> {
-    r#gen::tuple((
-        r#gen::tuple((code_gen().map(str::to_string), name_gen())),
-        r#gen::u64_range(0..=u64::MAX),
-    ))
+    r#gen::tuple((key_gen(), r#gen::u64_range(0..=u64::MAX)))
 }
 
 fn digest_gen() -> Gen<Digest> {
@@ -182,18 +204,14 @@ enum EditKind {
 fn single_edit_gen() -> Gen<(Digest, Digest, &'static str, String, EditKind)> {
     digest_gen().flat_map(|before| {
         let added_base = before.clone();
-        let added = r#gen::tuple((code_gen(), name_gen(), r#gen::u64_range(0..=u64::MAX))).map(
-            move |(code, name, hash)| {
-                let key = (code.to_string(), format!("{name}#{}", added_base.len()));
+        let added = r#gen::tuple((key_gen(), r#gen::u64_range(0..=u64::MAX))).map(
+            move |(key, hash)| {
+                let key: Key = (key.0, format!("{}#{}", key.1, added_base.len()), key.2);
+                let category = reference_category(&key.0);
+                let name = display_name(&key);
                 let mut after = added_base.clone();
-                after.insert(key.clone(), hash);
-                (
-                    added_base.clone(),
-                    after,
-                    reference_category(code),
-                    key.1,
-                    EditKind::Added,
-                )
+                after.insert(key, hash);
+                (added_base.clone(), after, category, name, EditKind::Added)
             },
         );
         let keys = keys_of(&before);
@@ -208,7 +226,7 @@ fn single_edit_gen() -> Gen<(Digest, Digest, &'static str, String, EditKind)> {
                 removed_base.clone(),
                 after,
                 reference_category(&key.0),
-                key.1,
+                display_name(&key),
                 EditKind::Removed,
             )
         });
@@ -221,7 +239,7 @@ fn single_edit_gen() -> Gen<(Digest, Digest, &'static str, String, EditKind)> {
                 changed_base.clone(),
                 after,
                 reference_category(&key.0),
-                key.1,
+                display_name(&key),
                 EditKind::Changed,
             )
         });
@@ -308,9 +326,9 @@ fn p_diff_3_codes_map_to_their_kinds() {
     let mut before = Digest::new();
     let mut after = Digest::new();
     for (code, _) in all.clone() {
-        before.insert((code.to_string(), "Kept".into()), 1);
-        after.insert((code.to_string(), "Kept".into()), 1);
-        after.insert((code.to_string(), "New".into()), 2);
+        before.insert((code.to_string(), "Kept".into(), None), 1);
+        after.insert((code.to_string(), "Kept".into(), None), 1);
+        after.insert((code.to_string(), "New".into(), None), 2);
     }
     let diff = diff_id_digests(&before, &after);
     assert_eq!(
@@ -425,5 +443,5 @@ fn p_diff_4_order_independence_and_partition() {
 /// but a generated name occurs once).
 fn key_in<'a>(map: &'a Digest, category: &str, name: &str) -> Option<&'a Key> {
     map.keys()
-        .find(|(code, n)| n == name && reference_category(code) == category)
+        .find(|key| display_name(key) == name && reference_category(&key.0) == category)
 }

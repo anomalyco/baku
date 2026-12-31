@@ -1276,7 +1276,6 @@ fn t09d_s01_set_base_color_rgba_alpha_render() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "known-bug: bindings/blood/shader.blood:238-239 — set_base_color_rgba only writes the Base Color socket and leaves Principled Alpha at 1.0"]
 fn t09d_s01_set_base_color_rgba_alpha_render_ignored() {
     const PROP: &str = "P-BB-09D-S01-10";
     let Some(_w) = require_cycles(PROP) else {

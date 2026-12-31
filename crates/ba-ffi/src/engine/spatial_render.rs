@@ -1999,7 +1999,7 @@ pub(crate) fn link_asset(
         (all_roots, col_objs)
     };
 
-    let roots: Vec<u64> = if !objects.is_empty() {
+    let mut roots: Vec<u64> = if !objects.is_empty() {
         let ob_tree = collect_descendants(&objects);
         if !collections.is_empty() {
             let (col_roots, col_objs) = collect_collection_tree(&collections);
@@ -2024,6 +2024,56 @@ pub(crate) fn link_asset(
         return Err(not_in_library(blend_path, name, &names));
     }
     };
+    // Actor part meshes/curves are mutable per-frame evaluator output. Keep their
+    // data blocks as explicit local override roots so link_asset of an actor with
+    // override can still edit attributes/material slots and update vertices.
+    if make_override {
+        let mut candidates = Vec::new();
+        for &old in &roots {
+            let Some(value) = source.get(old) else { continue };
+            match value.ty() {
+                "Object" => candidates.push(old),
+                "Collection" => {
+                    let (col_roots, col_objs) = collect_collection_tree(&[old]);
+                    candidates.extend(col_objs);
+                    candidates.extend(col_roots.into_iter().filter(|&candidate| {
+                        source
+                            .get(candidate)
+                            .is_some_and(|value| value.ty() == "Object")
+                    }));
+                }
+                _ => {}
+            }
+        }
+        let mut seen: HashSet<u64> = roots.iter().copied().collect();
+        let mut part_data = Vec::new();
+        for old in candidates {
+            let Some(object) = source.get(old) else { continue };
+            if object.ty() != "Object" {
+                continue;
+            }
+            let parent = object.ptr("parent");
+            let parent_actor = parent != 0
+                && source.get(parent).is_some_and(|parent| {
+                    parent.ty() == "Object"
+                        && ba_core::dom::frame_data::binding(parent).is_some()
+                });
+            let is_part = crate::actor::is_actor_part_object(object) || parent_actor;
+            if !is_part {
+                continue;
+            }
+            let data = object.ptr("data");
+            if data != 0
+                && object
+                    .follow("data")
+                    .is_some_and(|value| matches!(value.ty(), "Mesh" | "Curves"))
+                && seen.insert(data)
+            {
+                part_data.push(data);
+            }
+        }
+        roots.extend(part_data);
+    }
     if !ctx.engine.file_path().is_empty() {
         let current = std::path::Path::new(&ctx.engine.file_path()).to_path_buf();
         let candidate = std::path::Path::new(blend_path);

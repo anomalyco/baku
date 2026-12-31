@@ -43,6 +43,11 @@ pub(super) fn solve(
     let mut parent_of = HashMap::new();
     let mut targets = HashMap::new();
     let mut active = HashSet::new();
+    // Camera Track-To for the active render camera is evaluated by
+    // `camera_light::stage_camera` (`BACAM001`) so its
+    // `constraint.cc::vectomat` rounding stays bit-identical. Its authored
+    // scene transform must stay untouched; every other camera solves normally.
+    let tracked_camera = super::camera_light::tracked_camera(blend);
     // An Empty that instances a collection positions renderable copies.
     let instancers: HashSet<_> = blend
         .ids("OB")
@@ -79,11 +84,7 @@ pub(super) fn solve(
         {
             targets.insert(old, list);
         }
-        // Camera Track-To uses `camera_light::stage_camera` (`BACAM001`) so
-        // its `constraint.cc::vectomat` rounding stays bit-identical.
-        if object.int("type") != 11
-            && (scene.entities.contains_key(&id(old)) || instancers.contains(&old))
-        {
+        if scene.entities.contains_key(&id(old)) || instancers.contains(&old) {
             active.insert(old);
         }
     }
@@ -176,6 +177,12 @@ pub(super) fn solve(
         let Some(&original) = initial.get(&old) else {
             continue;
         };
+        // Only the active render camera staged through `BACAM001` keeps its
+        // authored transform; other cameras use the normal parent/bone/constraint path.
+        if object.int("type") == 11 && tracked_camera == Some(old) {
+            valid.insert(old, true);
+            continue;
+        }
         let key = id(old);
         let parent = parent_of.get(&old).copied().unwrap_or(0);
         // A child can inherit only a completely evaluated parent. A

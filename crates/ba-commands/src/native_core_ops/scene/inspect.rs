@@ -419,6 +419,10 @@ pub(super) fn require_numbers(list: Option<&mut Value>, keys: &[&str]) {
 /// One object in depth, at the engine's current frame.
 fn object_detail(engine: &NativeEngine, name: &str) -> Result<Value, CommandError> {
     let record = require_object(engine, name)?;
+    let evaluated = engine
+        .evaluated_document()
+        .get(record.old())
+        .unwrap_or(record);
     let mut out = engine.object_inspect(name).map_err(shim)?;
     let info = capture::object(engine, name)?;
     let Some(obj) = out.as_object_mut() else {
@@ -426,7 +430,7 @@ fn object_detail(engine: &NativeEngine, name: &str) -> Result<Value, CommandErro
     };
     obj.insert(
         "custom_props".into(),
-        Value::Object(props::detailed(record)),
+        Value::Object(props::detailed(evaluated)),
     );
     if let Some(mesh) = obj.get_mut("mesh") {
         canonical_mesh_counts(mesh);
@@ -498,6 +502,7 @@ fn handle_object_inspect(
         // Another frame is evaluated on a copy: the scene stays on its frame.
         Some(frame) => on_scratch(ctx.engine, |scratch| {
             scratch.frame_set(frame as i32).map_err(shim)?;
+            scratch.flush_deferred_eval().map_err(shim)?;
             object_detail(scratch, name)
         }),
         None => object_detail(ctx.engine, name),

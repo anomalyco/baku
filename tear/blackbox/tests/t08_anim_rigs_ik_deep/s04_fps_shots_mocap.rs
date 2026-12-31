@@ -819,7 +819,6 @@ fn t08d_s04_bmot_blood_codec_roundtrip_and_rejection() {
 }
 
 #[test]
-#[ignore = "known-bug: crates/ba-ffi/src/engine/mod.rs:1382 — Scene.render WORKBENCH preview ignores camera-bound timeline markers and renders with the scene active camera"]
 fn t08d_s04_workbench_render_honors_marker_cameras() {
     const PROP: &str = "P-BB-08D-S04-4";
     let sb = Sandbox::new("t08-s04-wb-markers").expect("sandbox");

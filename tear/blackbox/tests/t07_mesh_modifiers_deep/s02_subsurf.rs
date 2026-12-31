@@ -704,7 +704,6 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 "#;
 
 #[test]
-#[ignore = "known-bug: crates/ba-geonodes-gpu/src/modifiers/subsurf.rs:202 — Subsurf ignores edge crease weights"]
 fn t07d_s02_subsurf_creases_sharpen_limit_surface() {
     let prop = "P-BB-07D-S02-6";
     let sb = Sandbox::new("t07-s02-6").expect("sandbox");

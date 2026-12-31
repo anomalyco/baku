@@ -193,13 +193,7 @@ pub(crate) fn move_by(ctx: &mut EngineCtx<'_>, id: u32, dx: f32, dy: f32, dz: f3
     let delta = [dx, dy, dz];
     check_finite3(delta, "translation")?;
     let object = ctx.resolve_object(id)?;
-    let current = read_vec3(ctx.engine, object, "location", "object location")?;
-    let next = [
-        current[0] + delta[0],
-        current[1] + delta[1],
-        current[2] + delta[2],
-    ];
-    write_vec3(ctx, object, "location", next, "object location")?;
+    translate_world(ctx, object, delta)?;
     ctx.mark_edited();
     Ok(())
 }
@@ -618,6 +612,14 @@ pub(crate) fn add_constraint(
             serde_json::json!(f64::from(influence)),
         )
         .map_err(shim_err)?;
+    if kind_name == "TRACK_TO" {
+        let track_axis =
+            i32::try_from(track_axis).map_err(|_| invalid("track axis out of range"))?;
+        let up_axis = i32::try_from(up_axis).map_err(|_| invalid("up axis out of range"))?;
+        ctx.engine
+            .track_to_set_axes(constraint, track_axis, up_axis)
+            .map_err(shim_err)?;
+    }
     if kind_name == "CHILD_OF" {
         // From here on the object goes with its target. Blender notes where that stands when
         // it first evaluates the constraint; there is no later moment for that here.

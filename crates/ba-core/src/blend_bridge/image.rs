@@ -205,17 +205,25 @@ fn normalized<'a>(bytes: Cow<'a, [u8]>) -> Result<Cow<'a, [u8]>> {
 fn relative(base: &Path, name: &str, bound: Option<&Path>) -> Result<Vec<u8>> {
     // Blender normalizes both separators on every platform.
     let path = name.replace('\\', "/");
+    let blender_relative = path.starts_with("//");
     let relative = Path::new(path.strip_prefix("//").unwrap_or(&path));
+    let absolute = !blender_relative && relative.is_absolute();
     ensure!(
-        relative.components().all(|c| matches!(
-            c,
-            Component::Normal(_) | Component::CurDir | Component::ParentDir
-        )),
+        absolute
+            || relative.components().all(|c| matches!(
+                c,
+                Component::Normal(_) | Component::CurDir | Component::ParentDir
+            )),
         "expected a document-relative image path"
     );
     let base = base.canonicalize()?;
     let root = bound.unwrap_or(&base);
-    let path = base.join(relative).canonicalize()?;
+    let joined = if absolute {
+        relative.to_path_buf()
+    } else {
+        base.join(relative)
+    };
+    let path = joined.canonicalize()?;
     ensure!(
         path.starts_with(root) && path.is_file(),
         "image outside document"

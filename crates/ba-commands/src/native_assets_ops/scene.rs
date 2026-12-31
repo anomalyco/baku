@@ -2271,22 +2271,20 @@ pub fn build(
                     continue;
                 };
                 let _ = engine.ensure_object_pose(*arm_obj);
-                // Compute rest bone matrices in armature space (head -> tail along +Y).
+                // Rest bone matrices in armature space must match the Bone
+                // rest matrices create_armature/create_bone built: local +Y
+                // runs head -> tail with Blender's zero-roll orientation.
                 let rest_mats: Vec<Mat4> = skin
                     .joints
                     .iter()
                     .map(|j| {
                         let h = Vec3::from_array(j.head);
                         let t = Vec3::from_array(j.tail);
-                        let y = (t - h).normalize_or_zero();
-                        let y = if y.length_squared() < 1e-8 { Vec3::Y } else { y };
-                        let ref_axis = if y.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
-                        let x = y.cross(ref_axis).normalize_or_zero();
-                        let z = x.cross(y).normalize_or_zero();
+                        let rot = ba_anim::retarget::vec_roll_to_mat3(t - h, 0.0);
                         Mat4::from_cols(
-                            x.extend(0.0),
-                            y.extend(0.0),
-                            z.extend(0.0),
+                            rot.x_axis.extend(0.0),
+                            rot.y_axis.extend(0.0),
+                            rot.z_axis.extend(0.0),
                             h.extend(1.0),
                         )
                     })

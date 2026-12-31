@@ -846,7 +846,6 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 }
 
 #[test]
-#[ignore = "known-bug: crates/ba-ffi/src/engine/mesh_ops.rs:2006 — MASK modifier writes property 'vertex_group' but MaskModifierData SDNA field is 'vgroup' (and properties.rs only aliases defgrp_name), so Obj.add_modifier fails"]
 fn t07d_s08_mask_modifier_vertex_group() {
     let prop = "P-BB-07D-S08-6";
     let sb = Sandbox::new("t07-s08-6").expect("sandbox");

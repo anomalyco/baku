@@ -1220,6 +1220,7 @@ fn init_modifier_defaults(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<()
             e.int(key, "levels", 1)?;
             e.int(key, "renderLevels", 2)?;
             e.int(key, "quality", 3)?;
+            e.int(key, "flags", (1 << 4) | (1 << 2))?;
         }
         5 => {
             e.int(key, "axis", 1)?;
@@ -1748,6 +1749,33 @@ impl NativeEngine {
         self.edit(move |e| {
             e.floats(key, "invmat", &inverse)?;
             e.int(key, "flag", flag)
+        })
+    }
+
+    /// Set the tracking and up axes of a Track To constraint
+    /// (`bTrackToConstraint.reserved1` / `reserved2`).
+    pub fn track_to_set_axes(
+        &mut self,
+        constraint: Handle,
+        track_axis: i32,
+        up_axis: i32,
+    ) -> Result<()> {
+        if !(0..=5).contains(&track_axis) {
+            return Err(ShimError::value("track_axis must be 0..=5"));
+        }
+        if !(0..=2).contains(&up_axis) {
+            return Err(ShimError::value("up_axis must be 0..=2"));
+        }
+        let value = self.value(constraint)?;
+        let data = value
+            .follow("data")
+            .filter(|data| value.ty() == "bConstraint" && data.ty() == "bTrackToConstraint")
+            .ok_or_else(|| ShimError::invalid("expected a Track To constraint"))?;
+        let key = Key::data(constraint.key.owner, data.old());
+        self.writable(constraint)?;
+        self.edit(move |e| {
+            e.int(key, "reserved1", i64::from(track_axis))?;
+            e.int(key, "reserved2", i64::from(up_axis))
         })
     }
 
@@ -3961,6 +3989,8 @@ mod tests {
             assert!((value.float("profile") - 0.5).abs() < 1e-6);
             assert!((value.float("bevel_angle") - std::f32::consts::FRAC_PI_6).abs() < 1e-6);
         }
+        let sub = engine.find_modifier(cube, "Sub").unwrap();
+        assert_eq!(engine.value(sub).unwrap().int("flags"), 20);
         let solidify = engine
             .create_modifier(cube, "SOLIDIFY", "Solidify")
             .unwrap();
@@ -4005,6 +4035,37 @@ mod tests {
             assert_eq!(value.ty(), "bSizeLikeConstraint");
             assert_eq!(value.float("power"), 1.0);
         }
+    }
+
+    #[test]
+    fn track_to_set_axes_writes_sdna_reserved_fields() {
+        let mut engine = NativeEngine::new().unwrap();
+        let object = engine.create(Kind::Object, "Cube").unwrap();
+        let constraint = engine
+            .create_constraint(object, "TRACK_TO", "Track To")
+            .unwrap();
+        let data_old = engine.value(constraint).unwrap().ptr("data");
+        let data = engine
+            .handle(Key::data(object.key.owner, data_old))
+            .unwrap();
+        {
+            let value = engine.value(data).unwrap();
+            assert_eq!(value.ty(), "bTrackToConstraint");
+            assert_eq!(value.int("reserved1"), 5);
+            assert_eq!(value.int("reserved2"), 1);
+        }
+        engine.track_to_set_axes(constraint, 0, 2).unwrap();
+        {
+            let value = engine.value(data).unwrap();
+            assert_eq!(value.int("reserved1"), 0);
+            assert_eq!(value.int("reserved2"), 2);
+        }
+        assert!(engine.track_to_set_axes(constraint, 6, 1).is_err());
+        assert!(engine.track_to_set_axes(constraint, 1, 3).is_err());
+        let other = engine
+            .create_constraint(object, "COPY_TRANSFORMS", "Copy")
+            .unwrap();
+        assert!(engine.track_to_set_axes(other, 0, 2).is_err());
     }
 
     #[test]
