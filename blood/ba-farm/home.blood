@@ -2918,10 +2918,7 @@ priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, c
             let pi: u64 = 0u64
             while pi < st.peers.len() {
                 if hash32_eq(st.peers[pi].id, peer) && hash32_eq(st.peers[pi].owner.peer, owner.peer) && st.peers[pi].owner.epoch == owner.epoch {
-                    st.peers[pi].state = .Rendering
-                    st.peers[pi].reason = ""
                     st.peers[pi].last_seen_ms = home_now_ms()
-                    broker_bump(mut st)
                     ok = true
                     break
                 }
@@ -2968,6 +2965,7 @@ priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, c
                 if !id16_eq(st_p.0, plan.attempt) || !hash32_eq(st_p.1, plan.profile) {
                     fail home_ferr(.Protocol, "expected start")
                 }
+                home_note_peer(h, peer, owner, .Rendering, "", home_now_ms())
                 started = true
                 continue
             }
@@ -3101,7 +3099,7 @@ priv fn home_handle_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, 
             discard = .Some(.Cancelled)
             return
         }
-        if st.runs[ri].cancelled {
+        if st.runs[ri].cancelled && !sched_complete(st.runs[ri].scheduler) {
             discard = .Some(.Cancelled)
             return
         }

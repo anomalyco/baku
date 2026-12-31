@@ -2062,7 +2062,7 @@ priv fn dentry_conn_watch_entry(move ctx: DentryConnWatchCtx) -> () needs { std.
             stop_set(session_stop)
             return
         }
-        if worker_conn_closed(conn) {
+        if worker_conn_revoked(conn) {
             stop_set(session_stop)
             return
         }

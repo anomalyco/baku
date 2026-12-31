@@ -3222,6 +3222,9 @@ pub fn broker_cancel(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   run_id: Id16) -> () needs { FarmOs, std.sys.Fs } fails { FarmError } {
     let cleanup: Option<JnlWriter> = h.with_mutex { mut st =>
         let Some(ri) = broker_run_idx(st, run_id) else { return .None }
+        if sched_complete(st.runs[ri].scheduler) && (st.runs[ri].publication == 0u8 || st.runs[ri].publication == 2u8) {
+            return .None
+        }
         st.runs[ri].cancelled = true
         sched_cancel(mut st.runs[ri].scheduler)
         broker_bump(mut st)

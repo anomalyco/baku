@@ -1096,17 +1096,20 @@ priv fn launch_exchange(child: FosChild, body: Vec<u8>, stop: view std.sync.Shar
         }
         if pump_action != 0u8 {
             if pump_action == 2u8 {
-                let more = launch_read_available(child.out_fd, mut rx, max_reply + 4u64)
-                if more == 1i32 {
-                    let late_opt = try { launch_take_frame(mut rx, max_reply)? } catch {
-                        FarmError { kind, message, where_at, fix } => {
-                            launch_kill_and_reap(child)
-                            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                let drain_until = fos_now_ms() + 3000u64
+                while fos_now_ms() < drain_until {
+                    let more = launch_read_available(child.out_fd, mut rx, max_reply + 4u64)
+                    if more == 1i32 {
+                        let late_opt: Option<Vec<u8>> = try { launch_take_frame(mut rx, max_reply)? } catch {
+                            FarmError { .. } => Option.None
                         }
-                    }
-                    match move late_opt {
-                        .Some(late) => return late,
-                        .None => (),
+                        if late_opt is .Some(late) {
+                            return late
+                        }
+                    } else if more < 0i32 {
+                        break
+                    } else {
+                        fos_sleep_ms(20u64)
                     }
                 }
             }

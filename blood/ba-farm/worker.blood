@@ -3417,11 +3417,14 @@ priv fn worker_accept_conn(conn: u64, cache: view std.sync.Shared<std.sync.Mutex
 }
 
 priv fn worker_render_pump(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, ep: u64, runtime_root: str, run: Id16, stop: view std.sync.Shared<std.sync.Atomic<bool>>, child_stopped: bool) -> u8 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } {
-    if stop_is_set(stop) {
+    if worker_conn_revoked(link.conn) {
         return 1u8
     }
     if worker_conn_closed(link.conn) {
         return 2u8
+    }
+    if stop_is_set(stop) {
+        return 1u8
     }
     let _ = child_stopped
     worker_accept_poll(ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, runtime_root.clone())
@@ -3669,7 +3672,9 @@ pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.s
             if rr is .Err {
                 let .Err(err) = rr else { fail farm_err(.Other, "render result missing") }
                 if std.text.contains(err.message.clone(), "worker_cancelled_by_home") {
-                    out_clear(mut w.outbox)?
+                    if !worker_conn_closed(link.conn) || worker_conn_revoked(link.conn) {
+                        out_clear(mut w.outbox)?
+                    }
                     w.outbox_frames = 0u32
                     let stm = WorkerMsg { tag: 26u8, attempt: m.attempt, reason: Reason.code(.Cancelled), ..WorkerMsg.empty() }
                     if !worker_conn_closed(link.conn) {
