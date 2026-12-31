@@ -29,7 +29,7 @@ Package {
         }
         windows: Link {
             c_sources: ["os_win32.c"]
-            libs: ["ba_iroh", "ba_ffi.dll", "advapi32", "bcrypt", "bcryptprimitives", "crypt32", "iphlpapi", "kernel32", "ntdll", "ole32", "oleaut32", "propsys", "rpcrt4", "user32", "ws2_32", "userenv", "ncrypt", "mswsock", "shell32"]
+            libs: ["ba_iroh", "ba_ffi.dll", "advapi32", "bcrypt", "crypt32", "iphlpapi", "kernel32", "ntdll", "ole32", "oleaut32", "propsys", "rpcrt4", "user32", "ws2_32", "userenv", "ncrypt", "mswsock", "shell32"]
         }
     } }
 }
