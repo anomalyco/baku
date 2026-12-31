@@ -228,6 +228,74 @@ priv fn rt_surfaces_cube(x: f32, material: u32) -> Mesh {
     }
 }
 
+priv fn rt_subdiv_cube(levels: u64) -> Mesh {
+    let base = rt_check_cube()
+    let positions = Vec.new<[f32; 3]>()
+    let pi = 0u64
+    while pi < base.positions.len() {
+        positions.push(base.positions[pi])
+        pi += 1u64
+    }
+    let tris = Vec.new<[u32; 3]>()
+    let ti = 0u64
+    while ti < base.triangles.len() {
+        tris.push(base.triangles[ti])
+        ti += 1u64
+    }
+    let lv = 0u64
+    while lv < levels {
+        let edge_mid = Map.new<u64, u32>()
+        let next_tris = Vec.with_capacity<[u32; 3]>(tris.len() * 4u64)
+        let i = 0u64
+        while i < tris.len() {
+            let t = tris[i]
+            let m0 = rt_edge_mid(t[0u64], t[1u64], mut positions, mut edge_mid)
+            let m1 = rt_edge_mid(t[1u64], t[2u64], mut positions, mut edge_mid)
+            let m2 = rt_edge_mid(t[2u64], t[0u64], mut positions, mut edge_mid)
+            next_tris.push([t[0u64], m0, m2])
+            next_tris.push([m0, t[1u64], m1])
+            next_tris.push([m2, m1, t[2u64]])
+            next_tris.push([m0, m1, m2])
+            i += 1u64
+        }
+        tris.clear()
+        let j = 0u64
+        while j < next_tris.len() {
+            tris.push(next_tris[j])
+            j += 1u64
+        }
+        lv += 1u64
+    }
+    Mesh {
+        positions: positions,
+        triangles: tris,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+}
+
+priv fn rt_edge_mid(a: u32, b: u32, mut positions: Vec<[f32; 3]>, mut edge_mid: Map<u64, u32>) -> u32 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    let key = (lo.to_u64() << 32u64) | hi.to_u64()
+    match edge_mid.lookup(key) {
+        .Some(v) => v,
+        .None => {
+            let pa = positions[lo.to_u64()]
+            let pb = positions[hi.to_u64()]
+            let mid = [
+                (pa[0u64] + pb[0u64]) * 0.5f32,
+                (pa[1u64] + pb[1u64]) * 0.5f32,
+                (pa[2u64] + pb[2u64]) * 0.5f32,
+            ]
+            let id = positions.len().to_u32()
+            positions.push(mid)
+            edge_mid.insert(key, id)
+            id
+        },
+    }
+}
+
 priv fn rt_validate_rejects(m: Mesh) -> bool {
     try {
         let _ = m.validate()?
@@ -1015,3 +1083,92 @@ test "remesh_cpu and boolean_cpu end to end at coarse voxel size" {
     }
     assert budget_input_rejected
 }
+
+test "qem candidate ordering keeps dense cube volume when decimating to 12 tris" {
+    let cube = rt_subdiv_cube(1u64)
+    let _ = check_closed(cube)?
+    assert cube.triangles.len() == 48u64
+    let out = decimate(cube, rt_decimate_cfg(12u64, false, false, false))?
+    assert out.triangles.len() == 12u64
+    check_closed(out)?
+    let volume = rt_mesh_volume(out)?
+    assert std.f64.abs(volume - 1.0f64) < 0.05f64
+}
+
+test "validate_remesh_inputs repairs degenerate inputs like remesh" {
+    let budget = 512u64 << 20u64
+    let settings = rt_make_settings(0.4f32, Mode.DualContour, 0.0f32, true, budget)
+    let coincident = rt_coincident_cube(false)
+    let _ = validate_remesh_inputs(coincident, Option<Mesh>.None, 0u32, settings)?
+    let neg = rt_coincident_cube(true)
+    let _ = validate_remesh_inputs(neg, Option<Mesh>.None, 0u32, settings)?
+    let both = try {
+        let _ = validate_remesh_inputs(coincident, Option<Mesh>.Some(rt_coincident_cube(false)), 1u32, settings)?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    assert both
+}
+
+test "sampled_chamfer handles far apart finite triangles in f64" {
+    let near_pos = Vec.new<[f32; 3]>()
+    near_pos.push([0.0f32, 0.0f32, 0.0f32])
+    near_pos.push([0.0f32, 1.0f32, 0.0f32])
+    near_pos.push([0.0f32, 0.0f32, 1.0f32])
+    let near_tris = Vec.new<[u32; 3]>()
+    near_tris.push([0u32, 1u32, 2u32])
+    let near = Mesh {
+        positions: near_pos,
+        triangles: near_tris,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+    let far_pos = Vec.new<[f32; 3]>()
+    far_pos.push([1.0e20f32, 0.0f32, 0.0f32])
+    far_pos.push([1.0e20f32, 1.0f32, 0.0f32])
+    far_pos.push([1.0e20f32, 0.0f32, 1.0f32])
+    let far_tris = Vec.new<[u32; 3]>()
+    far_tris.push([0u32, 1u32, 2u32])
+    let far = Mesh {
+        positions: far_pos,
+        triangles: far_tris,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+    let d = sampled_chamfer(near, far, 1.0f32)?
+    assert std.f64.is_finite(d)
+    assert std.f64.abs(d - 1.0e20f64) < 1.0e15f64
+}
+
+test "brick cover counts touched bricks rather than AABB candidates" {
+    let positions = Vec.new<[f32; 3]>()
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([24.0f32, 0.0f32, 0.0f32])
+    positions.push([0.0f32, 24.0f32, 0.0f32])
+    positions.push([0.0f32, 0.0f32, 1.0f32])
+    positions.push([24.0f32, 0.0f32, 1.0f32])
+    positions.push([0.0f32, 24.0f32, 1.0f32])
+    let triangles = Vec.new<[u32; 3]>()
+    triangles.push([0u32, 2u32, 1u32])
+    triangles.push([3u32, 4u32, 5u32])
+    triangles.push([0u32, 1u32, 4u32])
+    triangles.push([0u32, 4u32, 3u32])
+    triangles.push([1u32, 2u32, 5u32])
+    triangles.push([1u32, 5u32, 4u32])
+    triangles.push([2u32, 0u32, 3u32])
+    triangles.push([2u32, 3u32, 5u32])
+    let prism = Mesh {
+        positions: positions,
+        triangles: triangles,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+    let _ = prism.validate()?
+    let budget = 12u64 * 16400u64 + 8u64 * 112u64
+    let settings = rt_make_settings(1.0f32, Mode.DualContour, 0.0f32, false, budget)
+    let scene = Scene.new(prism, Option<Mesh>.None, 0u32, settings, [0.413f32, 0.521f32, 0.639f32])?
+    assert scene.brick_count() == 10u64
+    assert scene.triangle_count() == 8u64
+}
+

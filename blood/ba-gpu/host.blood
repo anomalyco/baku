@@ -765,7 +765,7 @@ pub fn dispatch_gpu_op(
             return hg_internal_pair("invalid prepared bake handle payload")
         }
         let h = std.bytes.load_u64_le(input, 0u64)
-        let taken: Option<ba_bake_gpu.PreparedBake> = std.hot.try_box_take<ba_bake_gpu.PreparedBake>(h)
+        let taken: Option<ba_bake_gpu.PreparedBake> = std.hot.try_box_into_inner<ba_bake_gpu.PreparedBake>(h)
         let prep = match taken {
             .Some(p) => p
             .None => return hg_internal_pair("invalid prepared bake handle")

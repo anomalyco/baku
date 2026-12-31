@@ -58,6 +58,22 @@ priv fn hook_le64(v: u64) -> Vec<u8> {
     b
 }
 
+priv fn hook_reply(rc: i32, out: [u8]) -> i32 needs { GpuOs } {
+    if GpuOs.cb_set_out(out) != 0i32 {
+        return RC_INTERNAL
+    }
+    rc
+}
+
+priv fn hook_validate_control(input: [u8]) -> () fails { WireError } {
+    if input.len() == 0u64 {
+        return ()
+    }
+    let r = Reader.new()
+    r.read_header(input)?
+    r.finish(input)?
+}
+
 priv fn hook_is_cpu_op(op: u32) -> bool {
     op == GPU_BAKE_VALIDATE || op == GPU_REMESH_DECIMATE || op == GPU_REMESH_CHECK_CLOSED || op == GPU_REMESH_VALIDATE || op == GPU_REMESH_REPAIR || op == GPU_REMESH_CHAMFER || op == GPU_RIGID_ESTIMATE || op == GPU_RIGID_CONVEX_HULL
 }
@@ -66,58 +82,23 @@ priv fn hook_is_cpu_op(op: u32) -> bool {
 priv const HOOK_PREPARED_BAKE_OP: u32 = 100u32
 
 priv fn hook_dispatch(op: u32) -> i32 needs { GpuOs } {
-    if op == GPU_RELEASE_IDLE {
-        let _ = GpuOs.worker_release_idle()
-        return RC_OK
-    }
     let input = hook_cb_in()
-    if hook_is_cpu_op(op) {
-        let (rc, out) = dispatch_cpu_op(op, input)
-        let _ = GpuOs.cb_set_out(out)
-        return rc
-    }
-    if op == GPU_BAKE_RUN {
-        let prep = match precheck_and_run_bake_prep(input) {
-            .Ok(p) => p,
-            .Err((rc, out)) => {
-                let _ = GpuOs.cb_set_out(out)
-                return rc
+    if op == GPU_NOOP || op == GPU_RELEASE_IDLE || op == GPU_PROBE {
+        let valid: Result<(), WireError> = try hook_validate_control(input.view_of())
+        match valid {
+            .Ok(_) => ()
+            .Err(e) => {
+                let msg = std.bytes.of_str(e.message)
+                return hook_reply(RC_INTERNAL, msg)
             },
         }
-        let h = match std.hot.try_box_new_shared<ba_bake_gpu.PreparedBake>(move prep) {
-            std.Result.Ok { value } => value,
-            std.Result.Err { error: _ } => {
-                let msg = std.bytes.of_str("failed to allocate prepared bake handle")
-                let _ = GpuOs.cb_set_out(msg)
-                return RC_INTERNAL
-            },
+        if op == GPU_NOOP {
+            return RC_OK
         }
-        let payload = hook_le64(h)
-        let rc = GpuOs.worker_call(HOOK_PREPARED_BAKE_OP, payload)
-        let _ = std.hot.try_box_drop<ba_bake_gpu.PreparedBake>(h)
-        return rc
-    }
-    if op == GPU_REMESH_RUN || op == GPU_REMESH_ADAPTIVE || op == GPU_REMESH_BOOLEAN {
-        match precheck_remesh(op, input) {
-            .Some((rc, out)) => {
-                let _ = GpuOs.cb_set_out(out)
-                return rc
-            },
-            .None => (),
+        if op == GPU_RELEASE_IDLE {
+            let _ = GpuOs.worker_release_idle()
+            return RC_OK
         }
-        return GpuOs.worker_call(op, input)
-    }
-    if op == GPU_RIGID_SOLVE {
-        match precheck_rigid(input) {
-            .Some((rc, out)) => {
-                let _ = GpuOs.cb_set_out(out)
-                return rc
-            },
-            .None => (),
-        }
-        return GpuOs.worker_call(op, input)
-    }
-    if op == GPU_PROBE {
         let rc = GpuOs.worker_call(op, input)
         if rc == RC_NO_GPU {
             let info = ProbeInfo {
@@ -131,21 +112,57 @@ priv fn hook_dispatch(op: u32) -> i32 needs { GpuOs } {
                 adapter: "",
             }
             let out = encode_probe_info(info)
-            let _ = GpuOs.cb_set_out(out)
-            return RC_OK
+            return hook_reply(RC_OK, out)
         }
         return rc
     }
+    if hook_is_cpu_op(op) {
+        let (rc, out) = dispatch_cpu_op(op, input)
+        return hook_reply(rc, out)
+    }
+    if op == GPU_BAKE_RUN {
+        let prep = match precheck_and_run_bake_prep(input) {
+            .Ok(p) => p,
+            .Err((rc, out)) => {
+                return hook_reply(rc, out)
+            },
+        }
+        let h = match std.hot.try_box_new_shared<ba_bake_gpu.PreparedBake>(move prep) {
+            std.Result.Ok { value } => value,
+            std.Result.Err { error: _ } => {
+                let msg = std.bytes.of_str("failed to allocate prepared bake handle")
+                return hook_reply(RC_INTERNAL, msg)
+            },
+        }
+        let payload = hook_le64(h)
+        let rc = GpuOs.worker_call(HOOK_PREPARED_BAKE_OP, payload)
+        let _ = std.hot.try_box_drop<ba_bake_gpu.PreparedBake>(h)
+        return rc
+    }
+    if op == GPU_REMESH_RUN || op == GPU_REMESH_ADAPTIVE || op == GPU_REMESH_BOOLEAN {
+        match precheck_remesh(op, input) {
+            .Some((rc, out)) => {
+                return hook_reply(rc, out)
+            },
+            .None => (),
+        }
+        return GpuOs.worker_call(op, input)
+    }
+    if op == GPU_RIGID_SOLVE {
+        match precheck_rigid(input) {
+            .Some((rc, out)) => {
+                return hook_reply(rc, out)
+            },
+            .None => (),
+        }
+        return GpuOs.worker_call(op, input)
+    }
     let msg = std.bytes.of_str("unknown gpu_hook opcode ${op.to_u64()}")
-    let _ = GpuOs.cb_set_out(msg)
-    RC_INTERNAL
+    hook_reply(RC_INTERNAL, msg)
 }
 
 @c_fn("ba_gpu_cb")
 pub fn ba_gpu_cb(ctx: u64, op: u32) -> i32 {
-    if op == GPU_NOOP {
-        return RC_OK
-    }
     provide { GpuOs } {
         hook_dispatch(op)
     }
@@ -166,8 +183,11 @@ priv fn hook_worker_loop() needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Stdio,
         }
         let input = hook_worker_in()
         let (rc, out) = dispatch_gpu_op(mut session, op, input)
-        let _ = GpuOs.worker_set_out(out)
-        GpuOs.worker_finish_job(rc)
+        if GpuOs.worker_set_out(out) != 0i32 {
+            GpuOs.worker_finish_job(RC_INTERNAL)
+        } else {
+            GpuOs.worker_finish_job(rc)
+        }
     }
     session.destroy()
 }

@@ -5,7 +5,8 @@
 //! packed little-endian BGPU v1 payloads and receives the callback's output
 //! buffer.
 
-use std::sync::{PoisonError, RwLock};
+use std::cell::Cell;
+use std::sync::{Condvar, Mutex, PoisonError};
 
 pub use super::cp_hook::WriteOutFn;
 
@@ -42,24 +43,73 @@ pub const RC_NO_GPU: i32 = 2;
 pub const RC_INTERNAL: i32 = -1;
 
 pub mod bake;
-#[cfg(any(test, feature = "test-hooks"))]
 mod loader;
 pub mod remesh;
 pub mod rigid;
 mod wire;
 
-static HOOK: RwLock<Option<(GpuHookFn, u64)>> = RwLock::new(None);
+struct HookState {
+    cb: Option<(GpuHookFn, u64)>,
+    in_flight: usize,
+    draining: usize,
+}
 
-/// Install or clear the GPU solver callback.
+static HOOK: Mutex<HookState> = Mutex::new(HookState {
+    cb: None,
+    in_flight: 0,
+    draining: 0,
+});
+static HOOK_COND: Condvar = Condvar::new();
+
+thread_local! {
+    static LOCAL_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct CallGuard;
+
+impl Drop for CallGuard {
+    fn drop(&mut self) {
+        LOCAL_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        let mut state = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        state.in_flight = state.in_flight.saturating_sub(1);
+        if state.draining > 0 {
+            HOOK_COND.notify_all();
+        }
+    }
+}
+
+/// Install or clear the GPU solver callback. Waits for in-flight calls on
+/// other threads before returning so the old callback can be retired safely.
 pub fn install(cb: Option<(GpuHookFn, u64)>) {
-    *HOOK.write().unwrap_or_else(PoisonError::into_inner) = cb;
+    let mut state = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    state.cb = cb;
+    let local = LOCAL_DEPTH.with(Cell::get);
+    if state.in_flight > local {
+        state.draining = state.draining.saturating_add(1);
+        while state.in_flight > local {
+            state = HOOK_COND.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        state.draining = state.draining.saturating_sub(1);
+        if state.draining == 0 {
+            HOOK_COND.notify_all();
+        }
+    }
+}
+
+/// Install the callback only when no hook is already present.
+pub(crate) fn install_if_absent(cb: (GpuHookFn, u64)) -> bool {
+    let mut state = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    if state.cb.is_none() {
+        state.cb = Some(cb);
+        true
+    } else {
+        false
+    }
 }
 
 /// Whether a GPU solver callback is currently installed.
 pub fn is_installed() -> bool {
-    HOOK.read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .is_some()
+    HOOK.lock().unwrap_or_else(PoisonError::into_inner).cb.is_some()
 }
 
 unsafe extern "C" fn write_out_vec(write_ctx: u64, ptr: *const u8, len: usize) {
@@ -78,8 +128,20 @@ unsafe extern "C" fn write_out_vec(write_ctx: u64, ptr: *const u8, len: usize) {
 
 /// Invoke the installed GPU solver hook. Returns `None` when no callback is installed.
 pub fn call(op: u32, input: &[u8]) -> Option<(i32, Vec<u8>)> {
-    let hook = *HOOK.read().unwrap_or_else(PoisonError::into_inner);
-    let (cb, ctx) = hook?;
+    let (cb, ctx) = {
+        let mut state = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        let local = LOCAL_DEPTH.with(Cell::get);
+        if local == 0 {
+            while state.draining > 0 {
+                state = HOOK_COND.wait(state).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+        let hook = state.cb?;
+        state.in_flight = state.in_flight.saturating_add(1);
+        hook
+    };
+    LOCAL_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+    let _guard = CallGuard;
     let mut out = Vec::new();
     let out_ptr = (&mut out as *mut Vec<u8>) as usize as u64;
     let in_ptr = if input.is_empty() {
@@ -119,16 +181,16 @@ pub struct ProbeInfo {
     pub adapter: String,
 }
 
-/// Ensure a GPU solver hook is installed, loading the test cdylib when the
-/// `test-hooks` feature (or unit tests) is active.
+/// Ensure a GPU solver hook is installed.
+///
+/// An already-installed host hook is always preserved. Otherwise the loader
+/// tries the configured hook library, a sibling `ba_gpu` library beside this
+/// image, and finally (in tests / `test-hooks`) builds the Blood cdylib.
 pub fn ensure() -> anyhow::Result<()> {
     if is_installed() {
         return Ok(());
     }
-    #[cfg(any(test, feature = "test-hooks"))]
-    {
-        loader::ensure_loaded().map_err(|err| anyhow::anyhow!("{err}"))?;
-    }
+    loader::ensure_loaded().map_err(|err| anyhow::anyhow!("{err}"))?;
     if is_installed() {
         return Ok(());
     }
@@ -179,4 +241,161 @@ pub fn probe() -> anyhow::Result<ProbeInfo> {
         max_wg_per_dim,
         adapter,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
+
+    static TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+    fn wait_for_draining(done: &mpsc::Receiver<()>) {
+        loop {
+            match done.try_recv() {
+                Ok(()) => panic!("hook install returned while a call was still in flight"),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("hook install thread exited before completing")
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            let state = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.draining > 0 {
+                return;
+            }
+            drop(state);
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn install_none_waits_for_in_flight_call() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        struct BlockState {
+            entered: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        unsafe extern "C" fn block_cb(
+            ctx: u64,
+            _op: u32,
+            _in_ptr: *const u8,
+            _in_len: usize,
+            _write_out: WriteOutFn,
+            _write_ctx: u64,
+        ) -> i32 {
+            // SAFETY: `ctx` is the address of `BlockState` in the calling test
+            // frame, which outlives this synchronous callback.
+            let state = unsafe { &*(ctx as usize as *const BlockState) };
+            let _ = state.entered.send(());
+            state
+                .release
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv()
+                .unwrap();
+            RC_OK
+        }
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let state = BlockState {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        };
+        let state_addr = (&state as *const BlockState) as usize as u64;
+        install(Some((block_cb, state_addr)));
+        thread::scope(|scope| {
+            let call_thread = scope.spawn(|| call(0, &[]));
+            entered_rx.recv().unwrap();
+            let (done_tx, done_rx) = mpsc::channel();
+            let install_thread = scope.spawn(move || {
+                install(None);
+                let _ = done_tx.send(());
+            });
+            wait_for_draining(&done_rx);
+            let _ = release_tx.send(());
+            install_thread.join().unwrap();
+            let joined = call_thread.join().unwrap();
+            assert_eq!(joined.map(|(rc, _)| rc), Some(RC_OK));
+        });
+        assert!(!is_installed());
+        let state = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(state.in_flight, 0);
+    }
+
+    #[test]
+    fn reentrant_call_bypasses_draining_and_does_not_deadlock() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        struct OuterState {
+            entered: mpsc::Sender<()>,
+            proceed: Mutex<mpsc::Receiver<()>>,
+            inner_ok: AtomicBool,
+        }
+        unsafe extern "C" fn inner_cb(
+            ctx: u64,
+            _op: u32,
+            _in_ptr: *const u8,
+            _in_len: usize,
+            _write_out: WriteOutFn,
+            _write_ctx: u64,
+        ) -> i32 {
+            // SAFETY: `ctx` is the address of an `AtomicUsize` in the calling
+            // test frame, which outlives this synchronous callback.
+            let counter = unsafe { &*(ctx as usize as *const AtomicUsize) };
+            counter.fetch_add(1, Ordering::SeqCst);
+            RC_OK
+        }
+        unsafe extern "C" fn outer_cb(
+            ctx: u64,
+            _op: u32,
+            _in_ptr: *const u8,
+            _in_len: usize,
+            _write_out: WriteOutFn,
+            _write_ctx: u64,
+        ) -> i32 {
+            // SAFETY: `ctx` is the address of `OuterState` in the calling test
+            // frame, which outlives this synchronous callback.
+            let state = unsafe { &*(ctx as usize as *const OuterState) };
+            let _ = state.entered.send(());
+            state
+                .proceed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv()
+                .unwrap();
+            let ok = call(0, &[]).is_some_and(|(rc, _)| rc == RC_OK);
+            state.inner_ok.store(ok, Ordering::SeqCst);
+            RC_OK
+        }
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (proceed_tx, proceed_rx) = mpsc::channel();
+        let outer = OuterState {
+            entered: entered_tx,
+            proceed: Mutex::new(proceed_rx),
+            inner_ok: AtomicBool::new(false),
+        };
+        let inner_calls = AtomicUsize::new(0);
+        let outer_addr = (&outer as *const OuterState) as usize as u64;
+        install(Some((outer_cb, outer_addr)));
+        thread::scope(|scope| {
+            let call_thread = scope.spawn(|| call(0, &[]));
+            entered_rx.recv().unwrap();
+            let inner_addr = (&inner_calls as *const AtomicUsize) as usize as u64;
+            let (done_tx, done_rx) = mpsc::channel();
+            let install_thread = scope.spawn(move || {
+                install(Some((inner_cb, inner_addr)));
+                let _ = done_tx.send(());
+            });
+            wait_for_draining(&done_rx);
+            let _ = proceed_tx.send(());
+            install_thread.join().unwrap();
+            let joined = call_thread.join().unwrap();
+            assert_eq!(joined.map(|(rc, _)| rc), Some(RC_OK));
+        });
+        assert!(outer.inner_ok.load(Ordering::SeqCst));
+        assert_eq!(inner_calls.load(Ordering::SeqCst), 1);
+        assert!(is_installed());
+        install(None);
+    }
 }

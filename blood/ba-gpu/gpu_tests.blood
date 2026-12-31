@@ -1774,9 +1774,13 @@ priv fn gt_png_check(bytes: [u8], want_depth: u8) -> bool {
     }
     let pos: u64 = 8u64
     let saw_ihdr: bool = false
+    let saw_idat: bool = false
     let saw_iend: bool = false
+    let width_px: u32 = 0u32
+    let height_px: u32 = 0u32
     let bit_depth: u8 = 0u8
     let color_type: u8 = 0u8
+    let idat = Vec.new<u8>()
     while pos + 12u64 <= bytes.len() && !saw_iend {
         let len = std.bytes.load_u32_be(bytes, pos).to_u64()
         if pos + 12u64 + len > bytes.len() { return false }
@@ -1784,20 +1788,44 @@ priv fn gt_png_check(bytes: [u8], want_depth: u8) -> bool {
         let crc = gt_crc32_range(bytes, pos + 4u64, len + 4u64)
         if crc != stored_crc { return false }
         let is_ihdr = gt_bytes_eq_str(bytes, pos + 4u64, pos + 8u64, "IHDR")
+        let is_idat = gt_bytes_eq_str(bytes, pos + 4u64, pos + 8u64, "IDAT")
         let is_iend = gt_bytes_eq_str(bytes, pos + 4u64, pos + 8u64, "IEND")
         if is_ihdr {
             if len != 13u64 { return false }
             let w = std.bytes.load_u32_be(bytes, pos + 8u64)
             let h = std.bytes.load_u32_be(bytes, pos + 12u64)
             if w != 32u32 || h != 32u32 { return false }
+            width_px = w
+            height_px = h
             bit_depth = bytes[pos + 16u64]
             color_type = bytes[pos + 17u64]
             saw_ihdr = true
         }
+        if is_idat {
+            let start = pos + 8u64
+            let end = start + len
+            let j = start
+            while j < end {
+                idat.push(bytes[j])
+                j += 1u64
+            }
+            saw_idat = true
+        }
         if is_iend { saw_iend = true }
         pos += 12u64 + len
     }
-    saw_ihdr && saw_iend && pos == bytes.len() && bit_depth == want_depth && color_type == 2u8
+    if !(saw_ihdr && saw_idat && saw_iend && pos == bytes.len() && bit_depth == want_depth && color_type == 2u8) {
+        return false
+    }
+    let opts = std.compress.deflate.Options.default()
+    let expected = height_px.to_u64() * (1u64 + width_px.to_u64() * 3u64 * (bit_depth.to_u64() / 8u64))
+    opts.max_out = expected
+    opts.size_hint = expected
+    let inflated: Result<Vec<u8>, std.compress.deflate.Error> = try std.compress.deflate.inflate_zlib(idat.view_of(), opts)
+    match inflated {
+        .Ok(decoded) => decoded.len() == expected,
+        .Err(_) => false,
+    }
 }
 
 priv fn gt_exr_check_f32(bytes: [u8]) -> bool {
@@ -2003,6 +2031,21 @@ priv fn gt_remesh_cube(x: f32, material: u32) -> ba_remesh_gpu.Mesh {
         materials: materials,
         uvs: uvs,
     }
+}
+
+priv fn gt_remesh_cube_continuous_uv(x: f32, material: u32) -> ba_remesh_gpu.Mesh {
+    let m = gt_remesh_cube(x, material)
+    for i in 0u64..m.triangles.len() {
+        let tri = m.triangles[i]
+        for k in 0u64..3u64 {
+            let vi = tri[k].to_u64()
+            let p = m.positions[vi]
+            let uv = m.uvs[i]
+            uv[k] = [p[0u64] + 0.3f32 * p[2u64], p[1u64] + 0.7f32 * p[2u64]]
+            m.uvs[i] = uv
+        }
+    }
+    m
 }
 
 priv fn gt_check_closed(m: ba_remesh_gpu.Mesh) {
@@ -2746,6 +2789,48 @@ priv fn gt_hook_cpu_test() needs { GpuOs, std.test.Asserts } {
     let (rc_idle, out_idle) = gt_self_call(GPU_RELEASE_IDLE, empty.view_of())
     assert rc_idle == RC_OK && out_idle.len() == 0u64
 
+    // Control opcodes accept an exact 8-byte BGPU v1 header and reject bad framing.
+    let hdr_w = Writer.with_header()
+    let hdr = Writer.into_vec(move hdr_w)
+    assert hdr.len() == 8u64
+    let (rc_noop_hdr, out_noop_hdr) = gt_self_call(GPU_NOOP, hdr.view_of())
+    assert rc_noop_hdr == RC_OK && out_noop_hdr.len() == 0u64
+    let (rc_idle_hdr, out_idle_hdr) = gt_self_call(GPU_RELEASE_IDLE, hdr.view_of())
+    assert rc_idle_hdr == RC_OK && out_idle_hdr.len() == 0u64
+    let bad_ctl = Vec.new<u8>()
+    bad_ctl.push(0u8)
+    let (rc_noop_bad, out_noop_bad) = gt_self_call(GPU_NOOP, bad_ctl.view_of())
+    assert rc_noop_bad == RC_INTERNAL
+    let msg_noop_bad = std.Vec.into_str_lossy(move out_noop_bad)
+    assert msg_noop_bad.contains("BGPU")
+    let (rc_idle_bad, out_idle_bad) = gt_self_call(GPU_RELEASE_IDLE, bad_ctl.view_of())
+    assert rc_idle_bad == RC_INTERNAL
+    let msg_idle_bad = std.Vec.into_str_lossy(move out_idle_bad)
+    assert msg_idle_bad.contains("BGPU")
+    let (rc_probe_bad, out_probe_bad) = gt_self_call(GPU_PROBE, bad_ctl.view_of())
+    assert rc_probe_bad == RC_INTERNAL
+    let msg_probe_bad = std.Vec.into_str_lossy(move out_probe_bad)
+    assert msg_probe_bad.contains("BGPU")
+
+    // try_box_into_inner releases the hot-box slot so later take/drop fails cleanly.
+    let boxed: Result<u64, u64> = std.hot.try_box_new_shared<u64>(4242u64)
+    match boxed {
+        .Ok(h) => {
+            let inner: Option<u64> = std.hot.try_box_into_inner<u64>(h)
+            match inner {
+                .Some(v) => assert v == 4242u64,
+                .None => assert false,
+            }
+            assert !std.hot.try_box_drop<u64>(h)
+            let again: Option<u64> = std.hot.try_box_take<u64>(h)
+            match again {
+                .Some(_) => assert false,
+                .None => (),
+            }
+        }
+        .Err(_) => assert false,
+    }
+
     // BAKE_VALIDATE valid.
     let valid_settings = gt_valid_bake_settings_wire()
     let valid_bytes = encode_bake_settings(valid_settings)
@@ -3207,9 +3292,52 @@ priv fn gt_remesh_result_ok(move r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Err
     }
 }
 
+priv fn gt_mesh_uvs_finite(m: ba_remesh_gpu.Mesh) {
+    for i in 0u64..m.uvs.len() {
+        let uv = m.uvs[i]
+        for k in 0u64..3u64 {
+            assert std.f32.is_finite(uv[k][0u64])
+            assert std.f32.is_finite(uv[k][1u64])
+        }
+    }
+}
+
+priv fn gt_mesh_same(a: ba_remesh_gpu.Mesh, b: ba_remesh_gpu.Mesh) {
+    assert a.positions.len() == b.positions.len()
+    assert a.positions == b.positions
+    assert a.triangles == b.triangles
+    assert a.materials == b.materials
+    assert a.uvs == b.uvs
+}
+
+priv fn gt_mesh_orig_close(
+    cpu: ba_remesh_gpu.Mesh,
+    gpu1: ba_remesh_gpu.Mesh,
+    gpu2: ba_remesh_gpu.Mesh,
+    tol: f32,
+) {
+    assert cpu.positions.len() == gpu1.positions.len()
+    for i in 0u64..cpu.positions.len() {
+        let pa = cpu.positions[i]
+        let pb = gpu1.positions[i]
+        assert std.f32.abs(pa[0u64] - pb[0u64]) <= tol
+        assert std.f32.abs(pa[1u64] - pb[1u64]) <= tol
+        assert std.f32.abs(pa[2u64] - pb[2u64]) <= tol
+    }
+    assert cpu.triangles == gpu1.triangles
+    assert cpu.materials == gpu1.materials
+    assert cpu.uvs.len() == cpu.triangles.len()
+    assert gpu1.uvs.len() == gpu1.triangles.len()
+    gt_mesh_uvs_finite(cpu)
+    gt_mesh_uvs_finite(gpu1)
+    gt_mesh_same(gpu1, gpu2)
+}
+
 priv fn gt_remesh_differential() needs { graphics.gpu.Gpu, std.test.Asserts } {
-    let a = gt_remesh_cube(0.0f32, 2u32)
-    let b = gt_remesh_cube(0.5f32, 3u32)
+    let a_disc = gt_remesh_cube(0.0f32, 2u32)
+    let b_disc = gt_remesh_cube(0.5f32, 3u32)
+    let a_cont = gt_remesh_cube_continuous_uv(0.0f32, 2u32)
+    let b_cont = gt_remesh_cube_continuous_uv(0.5f32, 3u32)
     let runner = graphics.dispatch.gpu.Runner.new()
     defer runner.destroy()
     let cache = ba_remesh_gpu.KernelCache.new()
@@ -3221,16 +3349,34 @@ priv fn gt_remesh_differential() needs { graphics.gpu.Gpu, std.test.Asserts } {
         s.smooth_radius = 0.125f32
         s.transfer_attributes = true
         s.budget_bytes = 512u64 << 20u64
-        let cpu_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh_cpu(a, s)
-        let cpu = gt_remesh_result_ok(move cpu_r)
-        let gpu_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh_with_runner(
+        let cpu_c_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh_cpu(a_cont, s)
+        let cpu_c = gt_remesh_result_ok(move cpu_c_r)
+        let gpu_c_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh_with_runner(
             mut runner,
             mut cache,
-            a,
+            a_cont,
             s,
         )
-        let gpu = gt_remesh_result_ok(move gpu_r)
-        gt_mesh_close(cpu, gpu, 1.0e-4f32)
+        let gpu_c = gt_remesh_result_ok(move gpu_c_r)
+        gt_mesh_close(cpu_c, gpu_c, 1.0e-4f32)
+
+        let cpu_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh_cpu(a_disc, s)
+        let cpu = gt_remesh_result_ok(move cpu_r)
+        let gpu1_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh_with_runner(
+            mut runner,
+            mut cache,
+            a_disc,
+            s,
+        )
+        let gpu1 = gt_remesh_result_ok(move gpu1_r)
+        let gpu2_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh_with_runner(
+            mut runner,
+            mut cache,
+            a_disc,
+            s,
+        )
+        let gpu2 = gt_remesh_result_ok(move gpu2_r)
+        gt_mesh_orig_close(cpu, gpu1, gpu2, 1.0e-4f32)
     }
     let sb = ba_remesh_gpu.Settings.default()
     sb.voxel_size = 0.4f32
@@ -3240,18 +3386,40 @@ priv fn gt_remesh_differential() needs { graphics.gpu.Gpu, std.test.Asserts } {
     sb.budget_bytes = 512u64 << 20u64
     let ops = [ba_remesh_gpu.Op.Union, ba_remesh_gpu.Op.Difference, ba_remesh_gpu.Op.Intersect]
     for op in ops {
-        let cpu_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.boolean_cpu(a, b, op, sb)
-        let cpu = gt_remesh_result_ok(move cpu_r)
-        let gpu_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.boolean_with_runner(
+        let cpu_c_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.boolean_cpu(a_cont, b_cont, op, sb)
+        let cpu_c = gt_remesh_result_ok(move cpu_c_r)
+        let gpu_c_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.boolean_with_runner(
             mut runner,
             mut cache,
-            a,
-            b,
+            a_cont,
+            b_cont,
             op,
             sb,
         )
-        let gpu = gt_remesh_result_ok(move gpu_r)
-        gt_mesh_close(cpu, gpu, 1.0e-4f32)
+        let gpu_c = gt_remesh_result_ok(move gpu_c_r)
+        gt_mesh_close(cpu_c, gpu_c, 1.0e-4f32)
+
+        let cpu_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.boolean_cpu(a_disc, b_disc, op, sb)
+        let cpu = gt_remesh_result_ok(move cpu_r)
+        let gpu1_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.boolean_with_runner(
+            mut runner,
+            mut cache,
+            a_disc,
+            b_disc,
+            op,
+            sb,
+        )
+        let gpu1 = gt_remesh_result_ok(move gpu1_r)
+        let gpu2_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.boolean_with_runner(
+            mut runner,
+            mut cache,
+            a_disc,
+            b_disc,
+            op,
+            sb,
+        )
+        let gpu2 = gt_remesh_result_ok(move gpu2_r)
+        gt_mesh_orig_close(cpu, gpu1, gpu2, 1.0e-4f32)
     }
 }
 
@@ -3401,6 +3569,23 @@ priv fn gt_hook_worker_test() needs { GpuOs, GpuSyms, std.test.Asserts } {
     assert seeds_b.len() == 64u64
     assert lookup_b.len() >= 1u64
     assert data_b.len() > 0u64
+
+    // Repeated bakes release and reuse prepared-bake box slots cleanly.
+    let repeat: u64 = 0u64
+    while repeat < 4u64 {
+        let (rc_br, out_br) = gt_self_call(GPU_BAKE_RUN, bake_req.view_of())
+        if rc_br != RC_OK {
+            let msg_br = std.text.from_utf8_lossy(out_br.view_of())
+            assert msg_br == "<ok>"
+        }
+        assert rc_br == RC_OK
+        let (adapter_br, covered_br, seeds_br, _lookup_br, data_br) = gt_decode_bake_resp(out_br.view_of())
+        assert adapter_br == p0.adapter
+        assert covered_br > 0u32
+        assert seeds_br.len() == 64u64
+        assert data_br.len() > 0u64
+        repeat += 1u64
+    }
 
     // GPU_REMESH_RUN.
     let rs = ba_remesh_gpu.Settings.default()
@@ -3662,7 +3847,7 @@ test "gpu metal: hook worker e2e" {
 test "gpu vulkan: bake analytic visibility" {
     let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
     let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
-        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_available() }
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
     }
     if !ok {
         if require_gpu { assert false }
@@ -3679,7 +3864,7 @@ test "gpu vulkan: bake analytic visibility" {
 test "gpu vulkan: bake analytic mirrored" {
     let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
     let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
-        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_available() }
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
     }
     if !ok {
         if require_gpu { assert false }
@@ -3696,7 +3881,7 @@ test "gpu vulkan: bake analytic mirrored" {
 test "gpu vulkan: remesh surfaces" {
     let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
     let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
-        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_available() }
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
     }
     if !ok {
         if require_gpu { assert false }
@@ -3713,7 +3898,7 @@ test "gpu vulkan: remesh surfaces" {
 test "gpu vulkan: rigid trajectories" {
     let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
     let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
-        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_available() }
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
     }
     if !ok {
         if require_gpu { assert false }
@@ -3730,7 +3915,7 @@ test "gpu vulkan: rigid trajectories" {
 test "gpu vulkan: rigid mesh_and_hull" {
     let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
     let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
-        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_available() }
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
     }
     if !ok {
         if require_gpu { assert false }
@@ -3747,7 +3932,7 @@ test "gpu vulkan: rigid mesh_and_hull" {
 test "gpu vulkan: rigid ten_box_stack_and_incline" {
     let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
     let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
-        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_available() }
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
     }
     if !ok {
         if require_gpu { assert false }
@@ -3764,7 +3949,7 @@ test "gpu vulkan: rigid ten_box_stack_and_incline" {
 test "gpu vulkan: rigid corner_and_kinematic_contacts" {
     let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
     let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
-        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_available() }
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
     }
     if !ok {
         if require_gpu { assert false }
@@ -3781,7 +3966,7 @@ test "gpu vulkan: rigid corner_and_kinematic_contacts" {
 test "gpu vulkan: rigid momentum_and_wake" {
     let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
     let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
-        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_available() }
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
     }
     if !ok {
         if require_gpu { assert false }
@@ -3798,7 +3983,7 @@ test "gpu vulkan: rigid momentum_and_wake" {
 test "gpu vulkan: rigid hulls_tilted" {
     let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
     let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
-        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_available() }
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
     }
     if !ok {
         if require_gpu { assert false }
@@ -3815,7 +4000,7 @@ test "gpu vulkan: rigid hulls_tilted" {
 test "gpu vulkan: bake differential (cpu vs gpu)" {
     let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
     let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
-        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_available() }
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
     }
     if !ok {
         if require_gpu { assert false }
@@ -3832,7 +4017,7 @@ test "gpu vulkan: bake differential (cpu vs gpu)" {
 test "gpu vulkan: remesh differential (cpu vs gpu)" {
     let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
     let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
-        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_available() }
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
     }
     if !ok {
         if require_gpu { assert false }
@@ -3849,7 +4034,7 @@ test "gpu vulkan: remesh differential (cpu vs gpu)" {
 test "gpu vulkan: rigid differential (cpu vs gpu)" {
     let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
     let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
-        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_available() }
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
     }
     if !ok {
         if require_gpu { assert false }
@@ -3866,7 +4051,226 @@ test "gpu vulkan: rigid differential (cpu vs gpu)" {
 test "gpu vulkan: hook worker e2e" {
     let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
     let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
-        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_available() }
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { GpuOs, GpuSyms } {
+        gt_hook_worker_test()
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: bake analytic visibility" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_analytic_visibility()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: bake analytic mirrored" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_analytic_mirrored()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: remesh surfaces" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_surfaces()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: rigid trajectories" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_rigid_trajectories()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: rigid mesh_and_hull" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_rigid_mesh_and_hull()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: rigid ten_box_stack_and_incline" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_rigid_ten_box_stack_and_incline()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: rigid corner_and_kinematic_contacts" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_rigid_corner_and_kinematic_contacts()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: rigid momentum_and_wake" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_rigid_momentum_and_wake()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: rigid hulls_tilted" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_hulls_tilted()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: bake differential (cpu vs gpu)" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_bake_differential()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: remesh differential (cpu vs gpu)" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_remesh_differential()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: rigid differential (cpu vs gpu)" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_rigid_differential()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: hook worker e2e" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
     }
     if !ok {
         if require_gpu { assert false }

@@ -79,8 +79,24 @@ case "$pkg_filter" in
   *) die "invalid --pkg: $pkg_filter (expected bake, remesh, rigid, or all)" ;;
 esac
 
+abs_file() {
+  local d
+  d="$(cd "$(dirname "$1")" && pwd)"
+  printf "%s/%s\n" "$d" "$(basename "$1")"
+}
+
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 os="$(uname -s)"
+
+if [[ -n "${BLOOD_DB:-}" && "$BLOOD_DB" != /* ]]; then
+  db_dir="$(dirname "$BLOOD_DB")"
+  if [[ -d "$db_dir" ]]; then
+    BLOOD_DB="$(cd "$db_dir" && pwd)/$(basename "$BLOOD_DB")"
+  else
+    BLOOD_DB="$PWD/$BLOOD_DB"
+  fi
+  export BLOOD_DB
+fi
 
 # Blood compiler lookup matching tools/build-blood-host.sh.
 if [[ -z "$blood_bin" ]]; then
@@ -102,6 +118,7 @@ if [[ -z "$blood_bin" ]]; then
   fi
 fi
 [[ -x "$blood_bin" ]] || die "blood compiler is not executable: $blood_bin"
+blood_bin="$(abs_file "$blood_bin")"
 
 # Slang compiler lookup (SLANGC / PATH); expected version 2026.24.2.
 expected_slang_ver="2026.24.2"
@@ -121,6 +138,7 @@ case "$slangc" in
   *) slangc="$(command -v "$slangc" 2>/dev/null || true)" ;;
 esac
 [[ -n "$slangc" && -x "$slangc" ]] || die "slangc is not executable: ${SLANGC:-slangc}"
+slangc="$(abs_file "$slangc")"
 
 ver_raw="$("$slangc" -v 2>&1 || true)"
 slang_ver="$(printf '%s\n' "$ver_raw" | sed -n '1{s/\r$//;s/^[[:space:]]*//;s/[[:space:]]*$//;p;}')"
@@ -135,6 +153,11 @@ if command -v spirv-val >/dev/null 2>&1; then
 fi
 if [[ "$require_val" -eq 1 && -z "$spirv_val" ]]; then
   die "spirv-val not found (required by --require-val)"
+fi
+if [[ -n "$spirv_val" ]]; then
+  case "$spirv_val" in
+    */*) spirv_val="$(abs_file "$spirv_val")" ;;
+  esac
 fi
 
 metal_ok=0

@@ -100,11 +100,13 @@ case "$(uname -s)" in
     os="linux"
     src_lib_name="libba_host_ffi.so"
     dst_lib_name="libba_ffi.so"
+    gpu_lib_name="libba_gpu.so"
     ;;
   Darwin)
     os="macos"
     src_lib_name="libba_host_ffi.dylib"
     dst_lib_name="libba_ffi.dylib"
+    gpu_lib_name="libba_gpu.dylib"
     export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
     ;;
   *)
@@ -244,6 +246,12 @@ EOF
     "$blood_bin" "${blood_args[@]}" ba_daemon.main "$blood_mode" -o "$out_dir/bin/ba-daemon"
   )
 
+  echo "[build-blood-host] building blood/ba-gpu -> $out_dir/lib/$gpu_lib_name"
+  (
+    cd "$repo_root"
+    "$blood_bin" "${blood_args[@]}" blood/ba-gpu "$blood_mode" --emit cdylib -o "$out_dir/lib/$gpu_lib_name"
+  )
+
   if [[ "$os" == "linux" ]]; then
     # Keep bin/lib -> ../lib for local layouts; DT_RUNPATH ($ORIGIN/../lib:$ORIGIN/lib:$ORIGIN)
     # is injected at link time above (or via patchelf below after optional stripping).
@@ -253,6 +261,10 @@ EOF
     ln -sfn ../lib "$out_dir/bin/lib"
     [[ -f "$out_dir/bin/lib/$dst_lib_name" ]] || die "broken symlink: $out_dir/bin/lib -> ../lib"
   elif [[ "$os" == "macos" ]]; then
+    if command -v install_name_tool >/dev/null 2>&1; then
+      install_name_tool -id "@rpath/$gpu_lib_name" "$out_dir/lib/$gpu_lib_name"
+    fi
+    codesign --force --sign - "$out_dir/lib/$gpu_lib_name"
     for bin in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
       if command -v install_name_tool >/dev/null 2>&1; then
         install_name_tool -add_rpath "@executable_path/../lib" "$bin" 2>/dev/null || true
@@ -269,6 +281,7 @@ if [[ "$do_strip" -eq 1 ]]; then
     # Only strip freshly built Blood binaries so --skip-blood --strip never runs
     # GNU strip on a binary already rewritten by patchelf.
     if [[ "$skip_blood" -eq 0 ]]; then
+      strip --strip-unneeded "$out_dir/lib/$gpu_lib_name"
       for bin in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
         if [[ -f "$bin" ]]; then
           strip "$bin"
@@ -278,6 +291,10 @@ if [[ "$do_strip" -eq 1 ]]; then
   else
     strip -x "$dst_lib"
     codesign --force --sign - "$dst_lib"
+    if [[ "$skip_blood" -eq 0 ]]; then
+      strip -x "$out_dir/lib/$gpu_lib_name"
+      codesign --force --sign - "$out_dir/lib/$gpu_lib_name"
+    fi
     for bin in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
       if [[ -f "$bin" ]]; then
         strip -x "$bin"
@@ -307,6 +324,9 @@ fi
 
 echo "[build-blood-host] staged in $out_dir"
 ls -lh "$out_dir/lib/$dst_lib_name"
+if [[ -f "$out_dir/lib/$gpu_lib_name" ]]; then
+  ls -lh "$out_dir/lib/$gpu_lib_name"
+fi
 for bin in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
   if [[ -f "$bin" ]]; then
     ls -lh "$bin"

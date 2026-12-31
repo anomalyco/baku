@@ -213,6 +213,7 @@ dependencies = [
  "libc",
  "manifold-rust",
  "memmap2",
+ "png",
  "pollster",
  "rayon",
  "rustix",

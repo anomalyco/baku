@@ -195,6 +195,13 @@ if (-not $SkipBlood) {
             if ($LASTEXITCODE -ne 0) {
                 Stop-HostBuild "blood build ba_daemon.main failed (exit $LASTEXITCODE)"
             }
+
+            $gpuOut = [IO.Path]::Combine($binDir, 'ba_gpu.dll')
+            Write-Output "[build-blood-host] building blood/ba-gpu -> $gpuOut"
+            & $bloodBin --no-color build blood/ba-gpu $bloodMode --emit cdylib -o $gpuOut
+            if ($LASTEXITCODE -ne 0) {
+                Stop-HostBuild "blood build blood/ba-gpu failed (exit $LASTEXITCODE)"
+            }
         } finally {
             Pop-Location
         }
@@ -205,7 +212,7 @@ if (-not $SkipBlood) {
 }
 
 Write-Output "[build-blood-host] staged in $outDir"
-foreach ($p in @($dstDll, $dstLib, ([IO.Path]::Combine($binDir, 'ba.exe')), ([IO.Path]::Combine($binDir, 'ba-daemon.exe')))) {
+foreach ($p in @($dstDll, $dstLib, ([IO.Path]::Combine($binDir, 'ba_gpu.dll')), ([IO.Path]::Combine($binDir, 'ba.exe')), ([IO.Path]::Combine($binDir, 'ba-daemon.exe')))) {
     if (Test-Path -LiteralPath $p -PathType Leaf) {
         $item = Get-Item -LiteralPath $p
         Write-Output ("  {0} ({1:N0} bytes)" -f $item.FullName, $item.Length)

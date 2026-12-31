@@ -87,6 +87,28 @@ priv fn extract_word_bytes(words: u64) -> u64 {
     }
 }
 
+priv fn extract_storage_limit(caps: graphics.gpu.DeviceCapabilities) -> u64 {
+    if caps.max_storage_buffer_binding_size > 0u64 {
+        std.num.min(caps.max_buffer_size, caps.max_storage_buffer_binding_size)
+    } else {
+        caps.max_buffer_size
+    }
+}
+
+priv fn extract_check_bricks(bricks: u64) -> () fails { Error } {
+    if bricks > std.u32.MAX.to_u64() / 4u64 {
+        fail err("bricks exceed u32 addressing")
+    }
+    ()
+}
+
+priv fn extract_check_cell_cap(cell_cap: u64) -> () fails { Error } {
+    if cell_cap > std.u32.MAX.to_u64() / 4u64 {
+        fail err("cell capacity exceeds u32 addressing")
+    }
+    ()
+}
+
 priv fn extract_batch_size(limit: u64, max_dim: u32) -> u64 {
     if limit < 16u64 {
         return 0u64
@@ -380,8 +402,9 @@ priv fn extract_gpu(
     let caps = graphics.gpu.Gpu.capabilities()
     extract_check_caps(caps)?
     let max_dim = extract_max_dim(caps)
-    let limit = caps.max_buffer_size
+    let limit = extract_storage_limit(caps)
     let total = scene.brick_count()
+    extract_check_bricks(total)?
     let cells: Vec<ActiveCell> = Vec.new<ActiveCell>()
     if total == 0u64 {
         return move cells
@@ -433,6 +456,7 @@ priv fn extract_gpu(
             if !extract_output_fits(input_bytes, size, settings.budget_bytes, limit) {
                 fail err("GPU output exceeds memory budget or binding limit")
             }
+            extract_check_cell_cap(capacity)?
             let list = extract_build_list(
                 sig,
                 scene,
@@ -479,6 +503,7 @@ priv fn extract_cpu(
     settings: Settings,
 ) -> Vec<ActiveCell> fails { Error } {
     let total = scene.brick_count()
+    extract_check_bricks(total)?
     let cells: Vec<ActiveCell> = Vec.new<ActiveCell>()
     if total == 0u64 {
         return move cells
@@ -530,6 +555,7 @@ priv fn extract_cpu(
             if !extract_output_fits(input_bytes, size, settings.budget_bytes, limit) {
                 fail err("GPU output exceeds memory budget or binding limit")
             }
+            extract_check_cell_cap(capacity)?
             let list = extract_build_list(
                 sig,
                 scene,

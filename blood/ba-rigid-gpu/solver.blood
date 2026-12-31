@@ -47,6 +47,7 @@ priv struct RigidPlan {
     priv large_count: u32
     priv cell: f32
     priv invcell: f32
+    priv max_submit_dispatches: u64
 }
 
 @derive(Copy)
@@ -72,7 +73,37 @@ priv fn rigid_contact_cap_initial(n: u64) -> u64 {
     if cap < 1u64 { 1u64 } else { cap }
 }
 
-priv fn rigid_plan_capped(bodies: [Body], s: Settings, cap_arg: u64) -> RigidPlan fails { Error } {
+priv fn rigid_max_submission_dispatches(
+    frames: u64,
+    batch: u64,
+    substeps: u64,
+    iterations: u64,
+) -> u64 fails { Error } {
+    if frames == 1u64 {
+        return 1u64
+    }
+    let per_substep = checked_add_u64(iterations, 3u64)?
+    if substeps > RIGID_MAX_SUBSTEPS_PER_SUBMIT {
+        let block = checked_mul_u64(RIGID_MAX_SUBSTEPS_PER_SUBMIT, per_substep)?
+        let remainder = substeps % RIGID_MAX_SUBSTEPS_PER_SUBMIT
+        let tail = if remainder == 0u64 {
+            checked_add_u64(block, 1u64)?
+        } else {
+            checked_add_u64(checked_mul_u64(remainder, per_substep)?, 1u64)?
+        }
+        let candidate = if block > tail { block } else { tail }
+        return if candidate > RIGID_MAX_DISPATCHES { RIGID_MAX_DISPATCHES } else { candidate }
+    }
+    let per_frame = checked_add_u64(checked_mul_u64(substeps, per_substep)?, 1u64)?
+    let group = if frames >= 2u64 * batch {
+        checked_mul_u64(batch, per_frame)?
+    } else {
+        checked_add_u64(1u64, checked_mul_u64(batch - 1u64, per_frame)?)?
+    }
+    if group > RIGID_MAX_DISPATCHES { RIGID_MAX_DISPATCHES } else { group }
+}
+
+priv fn rigid_plan_capped(bodies: [Body], s: Settings, cap_arg: u64, align: u64) -> RigidPlan fails { Error } {
     let body_count = bodies.len()
     if body_count == 0u64 {
         fail err("expected at least 1 rigid body")
@@ -128,7 +159,7 @@ priv fn rigid_plan_capped(bodies: [Body], s: Settings, cap_arg: u64) -> RigidPla
     let per_frame = checked_add_u64(checked_mul_u64(substeps64, iters_plus3)?, 1u64)?
     let hist_div = RIGID_MAX_HISTORY / frame_bytes
     let hist_frames = if hist_div < 1u64 { 1u64 } else { hist_div }
-    let substep_div = 256u64 / substeps64
+    let substep_div = RIGID_MAX_SUBSTEPS_PER_SUBMIT / substeps64
     let substep_frames = if substep_div < 1u64 { 1u64 } else { substep_div }
     let dispatch_div = 8192u64 / per_frame
     let dispatch_frames = if dispatch_div < 1u64 { 1u64 } else { dispatch_div }
@@ -140,7 +171,9 @@ priv fn rigid_plan_capped(bodies: [Body], s: Settings, cap_arg: u64) -> RigidPla
     if cap > std.u32.MAX.to_u64() {
         fail err("rigid contact cap exceeds u32 range")
     }
-    let s0 = checked_mul_u64(checked_mul_u64(RIGID_STRIDE, frames64)?, substeps64)?
+    let max_dispatches = rigid_max_submission_dispatches(frames64, batch64, substeps64, iterations64)?
+    let ubo_span = checked_mul_u64(max_dispatches - 1u64, align)?
+    let s0 = checked_add_u64(ubo_span, 64u64)?
     let s1 = checked_mul_u64(n, 64u64)?
     let s2 = s1
     let s3 = checked_mul_u64(n, 96u64)?
@@ -169,7 +202,7 @@ priv fn rigid_plan_capped(bodies: [Body], s: Settings, cap_arg: u64) -> RigidPla
     total = checked_add_u64(total, s7)?
     total = checked_add_u64(total, s8)?
     total = checked_add_u64(total, s8)?
-    total = checked_add_u64(total, 104u64)?
+    total = checked_add_u64(total, 4u64)?
     total = checked_add_u64(total, checked_mul_u64(frame_bytes, frames64)?)?
     if total > s.budget_bytes {
         fail err("rigid bake needs ${total} bytes; budget is ${s.budget_bytes}")
@@ -194,11 +227,12 @@ priv fn rigid_plan_capped(bodies: [Body], s: Settings, cap_arg: u64) -> RigidPla
         large_count: 0u32
         cell: 0.0f32
         invcell: 0.0f32
+        max_submit_dispatches: max_dispatches
     }
 }
 
 priv fn rigid_plan(bodies: [Body], s: Settings) -> RigidPlan fails { Error } {
-    rigid_plan_capped(bodies, s, 0u64)?
+    rigid_plan_capped(bodies, s, 0u64, 256u64)?
 }
 
 /// Conservative working set, including staging and retained transforms.
@@ -218,12 +252,12 @@ pub fn extent_2d(items: u64, max_wg: u32) -> (u32, u32, u32) {
     if items == 0u64 {
         return (1u32, 1u32, 1u32)
     }
-    let groups = (items + 63u64) / 64u64
+    let groups = div_ceil_u64(items, 64u64)
     let gx64 = if groups < dim.to_u64() { groups } else { dim.to_u64() }
     if gx64 == 0u64 {
         return (1u32, 1u32, 1u32)
     }
-    let gy64 = (groups + gx64 - 1u64) / gx64
+    let gy64 = div_ceil_u64(groups, gx64)
     if gy64 > std.u32.MAX.to_u64() {
         return (dim, std.u32.MAX, dim)
     }
@@ -354,13 +388,38 @@ priv fn rigid_read_cpu_range(
     }
 }
 
-priv fn rigid_check_caps(caps: graphics.gpu.DeviceCapabilities) fails { Error } {
+priv fn rigid_storage_limit(caps: graphics.gpu.DeviceCapabilities) -> u64 {
+    let max_buf = caps.max_buffer_size
+    if caps.max_storage_buffer_binding_size > 0u64 {
+        if caps.max_storage_buffer_binding_size < max_buf {
+            caps.max_storage_buffer_binding_size
+        } else {
+            max_buf
+        }
+    } else {
+        max_buf
+    }
+}
+
+priv fn rigid_has_poly(bodies: [Body]) -> bool {
+    let i = 0u64
+    while i < bodies.len() {
+        match bodies[i].shape {
+            .Hull { .. } | .Mesh { .. } => return true
+            _ => ()
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn rigid_check_caps(caps: graphics.gpu.DeviceCapabilities, has_poly: bool) fails { Error } {
     if caps.max_buffer_size == 0u64 {
         fail err_no_gpu("no GPU adapter available")
     }
-    if caps.max_storage_buffers_per_stage < 8u32
-        || caps.max_compute_workgroup_invocations < 64u32
-        || caps.min_uniform_offset_align > 256u32 {
+    let required_storage = if has_poly { 6u32 } else { 5u32 }
+    if caps.max_storage_buffers_per_stage < required_storage
+        || caps.max_compute_workgroup_invocations < 64u32 {
         fail err("insufficient compute binding limits")
     }
 }
@@ -376,20 +435,21 @@ priv fn rigid_max_dim(caps: graphics.gpu.DeviceCapabilities) -> u32 {
 
 priv fn rigid_check_plan_limits(p: RigidPlan, caps: graphics.gpu.DeviceCapabilities) fails { Error } {
     let max_buf = caps.max_buffer_size
-    let i = 0u64
+    let storage_limit = rigid_storage_limit(caps)
+    if p.sizes[0u64] > max_buf {
+        fail err("rigid buffer exceeds device binding limit")
+    }
+    let i = 1u64
     while i < 9u64 {
-        if p.sizes[i] > max_buf {
+        if p.sizes[i] > storage_limit {
             fail err("rigid buffer exceeds device binding limit")
         }
         i = i + 1u64
     }
-    if p.sizes[8u64] > max_buf || max_buf - p.sizes[8u64] < 56u64 {
-        fail err("rigid buffer exceeds device binding limit")
-    }
     let dim = rigid_max_dim(caps).to_u64()
     let capacity = dim * dim
-    let groups_cells = (p.cells.to_u64() + 63u64) / 64u64
-    let groups_n = (p.n.to_u64() + 63u64) / 64u64
+    let groups_cells = div_ceil_u64(p.cells.to_u64(), 64u64)
+    let groups_n = div_ceil_u64(p.n.to_u64(), 64u64)
     if groups_cells > capacity || groups_n > capacity {
         fail err("rigid dispatch exceeds device max_compute_workgroups_per_dim ${dim}")
     }
@@ -611,11 +671,11 @@ priv fn rigid_sim_dispatch(
     }
 }
 
-priv fn rigid_cursor_need_flush(c: RigidCursor) -> bool {
+priv fn rigid_cursor_need_flush(c: RigidCursor, max_dispatches: u64) -> bool {
     if c.steps_in_list == 0u64 {
         return false
     }
-    if c.steps_in_list >= RIGID_MAX_DISPATCHES {
+    if c.steps_in_list >= max_dispatches {
         return true
     }
     if c.stage == 1u32 && c.substeps_in_list >= RIGID_MAX_SUBSTEPS_PER_SUBMIT {
@@ -780,27 +840,62 @@ priv fn rigid_write_initial_cpu(
     runner.write("rigid.grid", grid)
 }
 
-priv fn rigid_try_grow_contact_cap(mut p: RigidPlan, settings: Settings, max_buffer_size: u64) -> bool {
+/// Next contact capacity per body: doubles the old capacity but never exceeds
+/// what the remaining budget, storage binding limit, and u32 word indexing allow.
+pub fn rigid_contact_growth_cap(
+    n: u64,
+    old_cap: u64,
+    base_total: u64,
+    budget_bytes: u64,
+    storage_limit: u64,
+) -> u64 {
+    if n == 0u64 || n > std.u64.MAX / 64u64 {
+        return old_cap
+    }
+    let per_cap = n * 64u64
+    let affordable = std.u32.MAX.to_u64()
+    let budget_cap = if budget_bytes > base_total { (budget_bytes - base_total) / per_cap } else { 0u64 }
+    affordable = if budget_cap < affordable { budget_cap } else { affordable }
+    if storage_limit > 0u64 {
+        let storage_cap = storage_limit / per_cap
+        affordable = if storage_cap < affordable { storage_cap } else { affordable }
+    }
+    let words_cap = std.u32.MAX.to_u64() / (n * 16u64)
+    affordable = if words_cap < affordable { words_cap } else { affordable }
+    if affordable <= old_cap {
+        return old_cap
+    }
+    let doubled = if old_cap >= std.u32.MAX.to_u64() {
+        std.u32.MAX.to_u64()
+    } else {
+        let raw = old_cap * 2u64
+        if raw > std.u32.MAX.to_u64() { std.u32.MAX.to_u64() } else { raw }
+    }
+    let target = if doubled < affordable { doubled } else { affordable }
+    if target <= old_cap { old_cap } else { target }
+}
+
+priv fn rigid_try_grow_contact_cap(mut p: RigidPlan, settings: Settings, storage_limit: u64) -> bool {
     let old_cap = p.contact_cap.to_u64()
-    let new_cap64 = old_cap * 2u64
-    if new_cap64 > std.u32.MAX.to_u64() {
-        return false
-    }
-    let n64 = p.n.to_u64()
-    if n64 == 0u64 || new_cap64 > std.u64.MAX / 64u64 / n64 {
-        return false
-    }
-    let new_s6 = n64 * 64u64 * new_cap64
-    if new_s6 / 4u64 > std.u32.MAX.to_u64() {
-        return false
-    }
-    if max_buffer_size > 0u64 && new_s6 > max_buffer_size {
-        return false
-    }
     if p.total < p.sizes[6u64] {
         return false
     }
     let base_total = p.total - p.sizes[6u64]
+    let target = rigid_contact_growth_cap(p.n.to_u64(), old_cap, base_total, settings.budget_bytes, storage_limit)
+    if target <= old_cap {
+        return false
+    }
+    let n64 = p.n.to_u64()
+    if n64 == 0u64 || target > std.u64.MAX / 64u64 / n64 {
+        return false
+    }
+    let new_s6 = n64 * 64u64 * target
+    if new_s6 / 4u64 > std.u32.MAX.to_u64() {
+        return false
+    }
+    if storage_limit > 0u64 && new_s6 > storage_limit {
+        return false
+    }
     if new_s6 > std.u64.MAX - base_total {
         return false
     }
@@ -808,7 +903,7 @@ priv fn rigid_try_grow_contact_cap(mut p: RigidPlan, settings: Settings, max_buf
     if new_total > settings.budget_bytes {
         return false
     }
-    p.contact_cap = new_cap64.to_u32()
+    p.contact_cap = target.to_u32()
     p.sizes[6u64] = new_s6
     p.total = new_total
     true
@@ -866,9 +961,13 @@ pub fn solve_with_runner(
 ) -> SolveResult needs { graphics.gpu.Gpu } fails { Error } {
     defer runner.reset()
     let profile_start = std.perf.now_ns()
-    let p = rigid_plan(bodies, settings)?
+    let base_p = rigid_plan(bodies, settings)?
     let caps = graphics.gpu.Gpu.capabilities()
-    rigid_check_caps(caps)?
+    let has_poly = rigid_has_poly(bodies)
+    rigid_check_caps(caps, has_poly)?
+    let min_uniform_align = caps.min_uniform_offset_align.to_u64()
+    let align = if min_uniform_align > 256u64 { min_uniform_align } else { 256u64 }
+    let p = if align == 256u64 { base_p } else { rigid_plan_capped(bodies, settings, 0u64, align)? }
     rigid_check_plan_limits(p, caps)?
     let packed = pack_bodies(bodies, settings)?
     let radii = packed.radii.clone()
@@ -924,6 +1023,13 @@ pub fn solve_with_runner(
     rigid_ensure_kernels(mut runner, mut cache, caps, packed.has_poly)?
     let k = rigid_cache_kernels(cache, packed.has_poly)?
     let max_dim = rigid_max_dim(caps)
+    let storage_limit = rigid_storage_limit(caps)
+    let prep_now = std.perf.now_ns()
+    let prep_ns = if profile {
+        if prep_now >= profile_start { prep_now - profile_start } else { 0u64 }
+    } else {
+        0u64
+    }
     let submit_count = 0u64
     loop {
         runner.reset()
@@ -938,6 +1044,12 @@ pub fn solve_with_runner(
             steps_in_list: 0u64
             substeps_in_list: 0u64
         }
+        let batch_reports = ""
+        let batch_count = 0u64
+        let total_run_ns = 0u64
+        let total_gpu_ns = 0u64
+        let total_readback_ns = 0u64
+        let total_decode_ns = 0u64
         let retry = false
         let start_frame = 0u32
         while start_frame < settings.frames {
@@ -951,9 +1063,29 @@ pub fn solve_with_runner(
             let ids = ids_init
             cursor.steps_in_list = 0u64
             cursor.substeps_in_list = 0u64
+            let batch_run_ns = 0u64
+            let batch_gpu_ns = 0u64
+            let batch_readback_ns = 0u64
+            let batch_decode_ns = 0u64
             while cursor.frame < end_frame {
-                if rigid_cursor_need_flush(cursor) {
+                if rigid_cursor_need_flush(cursor, p.max_submit_dispatches) {
+                    let run_start = if profile { std.perf.now_ns() } else { 0u64 }
                     rigid_run_gpu_list(mut runner, list)?
+                    if profile {
+                        let run_end = std.perf.now_ns()
+                        if run_end >= run_start {
+                            let dt = run_end - run_start
+                            batch_run_ns = batch_run_ns + dt
+                            total_run_ns = total_run_ns + dt
+                        }
+                        match runner.last_gpu_time_ns() {
+                            .Some(ns) => {
+                                batch_gpu_ns = batch_gpu_ns + ns
+                                total_gpu_ns = total_gpu_ns + ns
+                            }
+                            .None => ()
+                        }
+                    }
                     submit_count = submit_count + 1u64
                     let (nl, ni) = rigid_new_list(k, p, grid_words)
                     list = nl
@@ -964,21 +1096,46 @@ pub fn solve_with_runner(
                 rigid_emit_next(mut cursor, mut list, ids, k, p, max_dim)
             }
             if cursor.steps_in_list > 0u64 {
+                let run_start = if profile { std.perf.now_ns() } else { 0u64 }
                 rigid_run_gpu_list(mut runner, list)?
+                if profile {
+                    let run_end = std.perf.now_ns()
+                    if run_end >= run_start {
+                        let dt = run_end - run_start
+                        batch_run_ns = batch_run_ns + dt
+                        total_run_ns = total_run_ns + dt
+                    }
+                    match runner.last_gpu_time_ns() {
+                        .Some(ns) => {
+                            batch_gpu_ns = batch_gpu_ns + ns
+                            total_gpu_ns = total_gpu_ns + ns
+                        }
+                        .None => ()
+                    }
+                }
                 submit_count = submit_count + 1u64
                 cursor.steps_in_list = 0u64
                 cursor.substeps_in_list = 0u64
             }
+            let readback_start = if profile { std.perf.now_ns() } else { 0u64 }
             let history_words = rigid_read_gpu_range(runner, "rigid.history", 0u64, bytes)?
             let status_index = p.cells.to_u64() + 2u64 * p.n.to_u64() + p.large_count.to_u64()
             let status_words = rigid_read_gpu_range(runner, "rigid.grid", status_index * 4u64, 4u64)?
+            if profile {
+                let readback_end = std.perf.now_ns()
+                if readback_end >= readback_start {
+                    let dt = readback_end - readback_start
+                    batch_readback_ns = batch_readback_ns + dt
+                    total_readback_ns = total_readback_ns + dt
+                }
+            }
             if status_words.len() == 0u64 {
                 fail err("invalid rigid state during solve")
             }
             let status = status_words[0u64]
             if (status & 1u32) != 0u32 {
                 let old_cap = p.contact_cap
-                if !rigid_try_grow_contact_cap(mut p, settings, caps.max_buffer_size) {
+                if !rigid_try_grow_contact_cap(mut p, settings, storage_limit) {
                     fail err("rigid contact limit exceeded (${old_cap} per body)")
                 }
                 retry = true
@@ -987,7 +1144,18 @@ pub fn solve_with_runner(
             if (status & 2u32) != 0u32 {
                 fail err("invalid rigid state during solve")
             }
+            let decode_start = if profile { std.perf.now_ns() } else { 0u64 }
             rigid_decode_poses(history_words, rows, p.n, mut poses)?
+            if profile {
+                let decode_end = std.perf.now_ns()
+                if decode_end >= decode_start {
+                    let dt = decode_end - decode_start
+                    batch_decode_ns = batch_decode_ns + dt
+                    total_decode_ns = total_decode_ns + dt
+                }
+                batch_reports = "${batch_reports} | batch[${batch_count}] run_ms=${batch_run_ns / 1000000u64} gpu_ms=${batch_gpu_ns / 1000000u64} readback_ms=${batch_readback_ns / 1000000u64} decode_ms=${batch_decode_ns / 1000000u64}"
+                batch_count = batch_count + 1u64
+            }
             start_frame = end_frame
         }
         if retry {
@@ -995,9 +1163,9 @@ pub fn solve_with_runner(
         }
         let now_ns = std.perf.now_ns()
         let elapsed_ns = if now_ns >= profile_start { now_ns - profile_start } else { 0u64 }
-        let elapsed_ms = elapsed_ns / 1000000u64
+        let total_ms = elapsed_ns / 1000000u64
         let timing_report: Option<str> = if profile {
-            .Some("rigid solve: ${settings.frames} frames x ${p.n} bodies, ${submit_count} submissions, ${elapsed_ms} ms")
+            .Some("rigid solve: ${settings.frames} frames x ${p.n} bodies, ${submit_count} submissions, prep_ms=${prep_ns / 1000000u64}, run_ms=${total_run_ns / 1000000u64}, gpu_ms=${total_gpu_ns / 1000000u64}, readback_ms=${total_readback_ns / 1000000u64}, decode_ms=${total_decode_ns / 1000000u64}, total_ms=${total_ms}${batch_reports}")
         } else {
             .None
         }
@@ -1141,7 +1309,7 @@ pub fn solve_cpu(bodies: [Body], settings: Settings) -> SolveResult fails { Erro
             cursor.steps_in_list = 0u64
             cursor.substeps_in_list = 0u64
             while cursor.frame < end_frame {
-                if rigid_cursor_need_flush(cursor) {
+                if rigid_cursor_need_flush(cursor, p.max_submit_dispatches) {
                     rigid_run_cpu_list(mut runner, list)?
                     let (nl, ni) = rigid_new_list(k, p, grid_words)
                     list = nl

@@ -38,6 +38,43 @@ elif [ "${BAKU_BUNDLE_CYCLES:-}" = 1 ]; then
   die "BAKU_BUNDLE_CYCLES=1 needs lib/cycles/ or cycles/ in BAKU_NATIVE_DIR"
 fi
 
+gpu_lib=
+blood_bin=
+if [ "${BAKU_BUNDLE_GPU_LIB:-}" = 1 ]; then
+  case "$PLATFORM" in
+    linux-x64) gpu_lib=libba_gpu.so ;;
+    darwin-arm64) gpu_lib=libba_gpu.dylib ;;
+  esac
+  for candidate in "${BLOOD:-}" "${BA_BLOOD_BIN:-}"; do
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+      blood_bin=$candidate
+      break
+    fi
+  done
+  if [ -z "$blood_bin" ]; then
+    pinned_blood_ver=$(sed -n 's/^version = "\(.*\)"/\1/p' tools/blood-toolchain.toml 2>/dev/null | sed -n '1p')
+    pinned_blood_ver=${pinned_blood_ver:-0.0.28}
+    if [ -n "${HOME:-}" ]; then
+      for candidate in "$HOME/.local/share/blood-$pinned_blood_ver/blood" "$HOME/.blood/toolchains/v$pinned_blood_ver/blood"; do
+        if [ -x "$candidate" ]; then
+          blood_bin=$candidate
+          break
+        fi
+      done
+    fi
+    if [ -z "$blood_bin" ] && [ -x /opt/blood/blood ]; then
+      blood_bin=/opt/blood/blood
+    fi
+    if [ -z "$blood_bin" ] && [ -n "${RUNNER_TEMP:-}" ] && [ -x "$RUNNER_TEMP/blood/blood" ]; then
+      blood_bin="$RUNNER_TEMP/blood/blood"
+    fi
+  fi
+  if [ -z "$blood_bin" ] && command -v blood >/dev/null 2>&1; then
+    blood_bin=$(command -v blood)
+  fi
+  [ -n "$blood_bin" ] || die "BAKU_BUNDLE_GPU_LIB=1 needs the Blood compiler (set BLOOD / BA_BLOOD_BIN or install the pinned toolchain)"
+fi
+
 CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_LTO=thin \
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_STRIP=symbols \
   cargo build --locked --release -p ba-ffi
@@ -56,6 +93,18 @@ if [ -n "$cycles" ]; then
   fi
 elif [ -n "${BAKU_BLOOD_CYCLES_WORKER:-}" ]; then
   die "BAKU_BLOOD_CYCLES_WORKER requires lib/cycles/ or cycles/ in BAKU_NATIVE_DIR"
+fi
+if [ -n "$gpu_lib" ]; then
+  LIBRARY_PATH="$pkg/lib${LIBRARY_PATH:+:$LIBRARY_PATH}" \
+    "$blood_bin" --no-color build blood/ba-gpu --release --emit cdylib -o "$pkg/lib/$gpu_lib" ||
+    die "blood build blood/ba-gpu --emit cdylib failed"
+  if [ "$PLATFORM" = linux-x64 ]; then
+    strip --strip-unneeded "$pkg/lib/$gpu_lib"
+  else
+    strip -x "$pkg/lib/$gpu_lib"
+    install_name_tool -id "@rpath/$gpu_lib" "$pkg/lib/$gpu_lib"
+    codesign --force --sign - "$pkg/lib/$gpu_lib"
+  fi
 fi
 cat > "$pkg/lib/pkgconfig/baku.pc" <<EOF
 prefix=\${pcfiledir}/../..
@@ -210,6 +259,15 @@ fi
 for symbol in ba_last_error ba_bytes_free ba_scene_new ba_fluid_step_ns ba_render_bsg1_with_options; do
   grep -Eq " T _?$symbol$" <<< "$syms" || die "Missing export $symbol"
 done
+if [ -n "$gpu_lib" ]; then
+  gpu_file=$sdk/lib/$gpu_lib
+  [ -f "$gpu_file" ] || die "Missing lib/$gpu_lib"
+  check_binary "$gpu_file"
+  grep -Eq ' T _?ba_gpu_hook_init$' <<< "$syms" || die "Missing export ba_gpu_hook_init"
+  if [ "$PLATFORM" = darwin-arm64 ]; then
+    [ "$(otool -D "$gpu_file" | tail -1)" = "@rpath/$gpu_lib" ] || die "Wrong GPU library install name"
+  fi
+fi
 if [ -n "$cycles" ]; then check_cycles; fi
 
 if command -v pkg-config >/dev/null; then

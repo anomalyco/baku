@@ -38,12 +38,12 @@ impl Shape {
         }
         let out = super::invoke(super::GPU_RIGID_CONVEX_HULL, &writer.into_vec())?;
         let mut reader = Reader::new_with_header(&out)?;
-        let n_vertices = read_count(&mut reader, 12)?;
+        let n_vertices = reader.read_count(12)?;
         let mut vertices = Vec::with_capacity(n_vertices);
         for _ in 0..n_vertices {
             vertices.push(Vec3::from_array(reader.read_f32x3()?));
         }
-        let n_faces = read_count(&mut reader, 12)?;
+        let n_faces = reader.read_count(12)?;
         let mut faces = Vec::with_capacity(n_faces);
         for _ in 0..n_faces {
             faces.push(reader.read_u32x3()?);
@@ -199,50 +199,56 @@ fn push_solve_request(writer: &mut Writer, bodies: &[Body], settings: &Settings)
     push_settings(writer, settings);
 }
 
-fn read_count(reader: &mut Reader<'_>, elem_bytes: usize) -> Result<usize> {
-    let raw = reader.read_u64()?;
-    let bytes = super::wire::check_count(raw, elem_bytes)?;
-    Ok(bytes / elem_bytes)
-}
-
-fn decode_poses(out: &[u8]) -> Result<Vec<Vec<Pose>>> {
+fn decode_poses(
+    out: &[u8],
+    expected_frames: usize,
+    expected_bodies: usize,
+) -> Result<Vec<Vec<Pose>>> {
     let mut reader = Reader::new_with_header(out)?;
     let frames = reader.read_u64()?;
     let bodies = reader.read_u64()?;
+    let frames = usize::try_from(frames)
+        .map_err(|_| anyhow!("rigid solve frame count exceeds usize"))?;
+    let bodies = usize::try_from(bodies)
+        .map_err(|_| anyhow!("rigid solve body count exceeds usize"))?;
+    ensure!(
+        frames == expected_frames,
+        "rigid solve frame count mismatch: expected {expected_frames}, got {frames}"
+    );
+    ensure!(
+        bodies == expected_bodies,
+        "rigid solve body count mismatch: expected {expected_bodies}, got {bodies}"
+    );
     let count = frames
         .checked_mul(bodies)
         .ok_or_else(|| anyhow!("rigid solve frame * body count overflow"))?;
-    let pose_bytes = super::wire::check_count(count, 28)?;
-    let expected_len = 24usize
-        .checked_add(pose_bytes)
-        .ok_or_else(|| anyhow!("rigid solve payload length overflow"))?;
-    let got = out.len();
+    let pose_bytes = count
+        .checked_mul(28)
+        .ok_or_else(|| anyhow!("rigid solve pose payload length overflow"))?;
     ensure!(
-        got == expected_len,
-        "rigid solve payload length mismatch: expected {expected_len} bytes, got {got}"
+        pose_bytes <= reader.remaining(),
+        "truncated rigid solve poses: need {pose_bytes} bytes, {} remaining",
+        reader.remaining()
     );
-    let mut poses = Vec::with_capacity(pose_bytes / 28);
+    let mut poses = Vec::with_capacity(count);
     for _ in 0..count {
         let position = Vec3::from_array(reader.read_f32x3()?);
         let rotation = Quat::from_array(reader.read_f32x4()?);
         poses.push(Pose { position, rotation });
     }
     reader.finish()?;
-    let frames =
-        usize::try_from(frames).map_err(|_| anyhow!("rigid solve frame count exceeds usize"))?;
-    let bodies =
-        usize::try_from(bodies).map_err(|_| anyhow!("rigid solve body count exceeds usize"))?;
-    if bodies == 0 {
-        ensure!(
-            frames == 0,
-            "rigid solve returned {frames} frames with zero bodies"
-        );
-        return Ok(Vec::new());
-    }
     let mut rows = Vec::with_capacity(frames);
     for frame in 0..frames {
-        let start = frame * bodies;
-        rows.push(poses[start..start + bodies].to_vec());
+        let start = frame
+            .checked_mul(bodies)
+            .ok_or_else(|| anyhow!("rigid solve row offset overflow"))?;
+        let end = start
+            .checked_add(bodies)
+            .ok_or_else(|| anyhow!("rigid solve row end overflow"))?;
+        let row = poses
+            .get(start..end)
+            .ok_or_else(|| anyhow!("rigid solve row out of range"))?;
+        rows.push(row.to_vec());
     }
     Ok(rows)
 }
@@ -262,5 +268,37 @@ pub fn solve(bodies: &[Body], settings: Settings) -> Result<Vec<Vec<Pose>>> {
     let mut writer = Writer::new_with_header();
     push_solve_request(&mut writer, bodies, &settings);
     let out = super::invoke(super::GPU_RIGID_SOLVE, &writer.into_vec())?;
-    decode_poses(&out)
+    let expected_frames = usize::try_from(settings.frames)
+        .map_err(|_| anyhow!("rigid solve frame count exceeds usize"))?;
+    decode_poses(&out, expected_frames, bodies.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pose_response(frames: u64, bodies: u64, poses: usize) -> Vec<u8> {
+        let mut writer = Writer::new_with_header();
+        writer.push_u64(frames);
+        writer.push_u64(bodies);
+        for _ in 0..poses {
+            writer.push_f32x3([0.; 3]);
+            writer.push_f32x4([0., 0., 0., 1.]);
+        }
+        writer.into_vec()
+    }
+
+    #[test]
+    fn decode_poses_rejects_frame_and_body_mismatch() {
+        let out = pose_response(1, 2, 2);
+        assert!(decode_poses(&out, 1, 1).is_err());
+        assert!(decode_poses(&out, 2, 2).is_err());
+        assert!(decode_poses(&out, 1, 2).is_ok());
+    }
+
+    #[test]
+    fn decode_poses_rejects_truncated_payload() {
+        let out = pose_response(2, 2, 1);
+        assert!(decode_poses(&out, 2, 2).is_err());
+    }
 }

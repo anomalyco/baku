@@ -1261,6 +1261,10 @@ test "bake_cpu flat self-bake maps and coverage" {
     assert(b.metrics.covered == 64u32)
     assert(b.metrics.adapter == "cpu")
     assert(std.f64.is_finite(b.metrics.build_ms))
+    match b.metrics.gpu_ms {
+        .None => {}
+        .Some(_) => assert(false)
+    }
     match b.metrics.padding_ms {
         .Some(v) => assert(v == 0.0f64),
         .None => assert(false),
@@ -1331,8 +1335,8 @@ test "bake_cpu margin padding Euclidean tie-break and out-of-margin" {
     let b = bt_bake_ok(low.view_of(), Option<[Triangle]>.None, Option<[Triangle]>.None, with_margin)
     assert(b.metrics.covered == 8u32)
     match b.metrics.padding_ms {
-        .Some(_) => {}
-        .None => assert(false),
+        .None => {}
+        .Some(_) => assert(false),
     }
 
     let y: u32 = 0u32
@@ -1733,6 +1737,40 @@ test "encode_map PNG8 PNG16 and EXR32 byte exact" {
             vx += 1u64
         }
         vy += 1u64
+    }
+}
+
+test "bake_write rejects empty and root output paths" {
+    provide { std.sys.MemFs } {
+        let color = [0.25f32, 0.75f32, 1.0f32]
+        let mat = 0x432123u32
+        let low = bt_flat_low(color, mat)
+        let s = bt_make(8u32, [MapKind.Normal], Format.Png8, false, 1u32, 1u32, 1.0f32, 0.1f32, 0.1f32, 0u32)
+        let b = bt_bake_ok(low.view_of(), Option<[Triangle]>.None, Option<[Triangle]>.None, s)
+        let empty_paths: [str] = [""]
+        let empty_res: Result<(), Error> = try b.write(empty_paths)
+        match empty_res {
+            .Ok(_) => assert(false),
+            .Err(e) => assert(e.message == "invalid output path "),
+        }
+        let root_paths: [str] = ["/"]
+        let root_res: Result<(), Error> = try b.write(root_paths)
+        match root_res {
+            .Ok(_) => assert(false),
+            .Err(e) => assert(e.message == "invalid output path /"),
+        }
+        let rel_paths: [str] = ["map.png"]
+        let rel_res: Result<(), Error> = try b.write(rel_paths)
+        match rel_res {
+            .Ok(_) => {}
+            .Err(_) => assert(false),
+        }
+        let expected = bt_encode_ok(b, 0u64)
+        let got: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read("map.png")
+        match got {
+            .Ok(v) => assert(std.bytes.eq(v.view_of(), expected.view_of())),
+            .Err(_) => assert(false),
+        }
     }
 }
 

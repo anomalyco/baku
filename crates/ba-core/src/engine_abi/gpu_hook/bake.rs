@@ -1,12 +1,10 @@
 //! Pure-Blood GPU texture-bake façade over the engine GPU hook.
 
-use anyhow::{Result, ensure};
-use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{ExtendedColorType, ImageEncoder};
+use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::{BufWriter, Write},
+    io::BufWriter,
     path::{Path, PathBuf},
     thread,
 };
@@ -177,24 +175,28 @@ impl Bake {
             fs::create_dir_all(parent)?;
         }
         let n = self.settings.resolution;
+        let n_usize =
+            usize::try_from(n).map_err(|_| anyhow!("bake resolution {n} exceeds usize"))?;
         let rgb = |x: u32, y: u32| self.index(x, y).map_or([0.; 3], |p| self.read(map, p));
         if self.settings.format == Format::Exr32 {
-            exr::prelude::write_rgb_file(path, n as usize, n as usize, |x, y| {
+            exr::prelude::write_rgb_file(path, n_usize, n_usize, |x, y| {
                 let [r, g, b] = rgb(x as u32, y as u32);
                 (r, g, b)
             })?;
             return Ok(());
         }
         let wide = self.settings.format == Format::Png16;
-        let mut bytes = Vec::with_capacity((n as usize) * (n as usize) * if wide { 6 } else { 3 });
+        let bytes_per_pixel = if wide { 6 } else { 3 };
+        let capacity = n_usize
+            .checked_mul(n_usize)
+            .and_then(|pixels| pixels.checked_mul(bytes_per_pixel))
+            .ok_or_else(|| anyhow!("bake output byte size overflows usize"))?;
+        let mut bytes = Vec::with_capacity(capacity);
         for y in 0..n {
             for x in 0..n {
                 if wide {
                     for v in rgb(x, y) {
-                        // image's Rgb16 encoder expects native-endian samples and
-                        // converts them to PNG big-endian order itself.
-                        let sample = ((v * 65535.0).round() as u16).to_ne_bytes();
-                        bytes.extend_from_slice(&sample);
+                        bytes.extend_from_slice(&((v * 65535.).round() as u16).to_be_bytes());
                     }
                 } else {
                     let packed = self
@@ -204,16 +206,17 @@ impl Bake {
                 }
             }
         }
-        let mut writer = BufWriter::new(File::create(path)?);
-        let encoder =
-            PngEncoder::new_with_quality(&mut writer, CompressionType::Fast, FilterType::Adaptive);
-        let color = if wide {
-            ExtendedColorType::Rgb16
+        let mut enc = png::Encoder::new(BufWriter::new(File::create(path)?), n, n);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(if wide {
+            png::BitDepth::Sixteen
         } else {
-            ExtendedColorType::Rgb8
-        };
-        encoder.write_image(&bytes, n, n, color)?;
-        writer.flush()?;
+            png::BitDepth::Eight
+        });
+        enc.set_compression(png::Compression::Fast);
+        let mut writer = enc.write_header()?;
+        writer.write_image_data(&bytes)?;
+        writer.finish()?;
         Ok(())
     }
 
@@ -280,6 +283,71 @@ fn push_settings(writer: &mut Writer, settings: &Settings) {
     writer.push_u32(settings.margin_px);
 }
 
+fn validate_bake(
+    settings: &Settings,
+    seeds: &[u32],
+    lookup: &[u32],
+    data: &[u32],
+) -> Result<()> {
+    let n = usize::try_from(settings.resolution)
+        .map_err(|_| anyhow!("bake resolution exceeds usize"))?;
+    let cells = n
+        .checked_mul(n)
+        .ok_or_else(|| anyhow!("bake resolution {n} squared overflows usize"))?;
+    ensure!(
+        seeds.len() == cells,
+        "bake seed count mismatch: expected {cells}, got {}",
+        seeds.len()
+    );
+    let tiles = usize::try_from(settings.resolution.div_ceil(8))
+        .map_err(|_| anyhow!("bake tile count exceeds usize"))?;
+    let tile_cells = tiles
+        .checked_mul(tiles)
+        .ok_or_else(|| anyhow!("bake tile count {tiles} squared overflows usize"))?;
+    ensure!(
+        lookup.len() == tile_cells,
+        "bake lookup count mismatch: expected {tile_cells}, got {}",
+        lookup.len()
+    );
+    let maps_len = settings.maps.len();
+    ensure!(maps_len > 0, "bake settings contain no maps");
+    let words_per_map = if settings.format == Format::Png8 { 1 } else { 3 };
+    let data_len = data.len();
+    for &s in seeds {
+        let Some(p) = s.checked_sub(1) else {
+            continue;
+        };
+        let p = usize::try_from(p).map_err(|_| anyhow!("bake seed index {p} exceeds usize"))?;
+        ensure!(p < cells, "bake seed index {p} out of range {cells}");
+        let px = p % n;
+        let py = p / n;
+        let tile_index = (px / 8)
+            .checked_add(
+                (py / 8)
+                    .checked_mul(tiles)
+                    .ok_or_else(|| anyhow!("bake tile index overflow"))?,
+            )
+            .ok_or_else(|| anyhow!("bake tile index overflow"))?;
+        let tile = usize::try_from(lookup[tile_index])
+            .map_err(|_| anyhow!("bake tile value exceeds usize"))?;
+        let pixel = tile
+            .checked_mul(64)
+            .and_then(|value| value.checked_add((py % 8) * 8))
+            .and_then(|value| value.checked_add(px % 8))
+            .ok_or_else(|| anyhow!("bake pixel index overflow"))?;
+        let extent = pixel
+            .checked_mul(maps_len)
+            .and_then(|value| value.checked_add(maps_len))
+            .and_then(|value| value.checked_mul(words_per_map))
+            .ok_or_else(|| anyhow!("bake data extent overflow"))?;
+        ensure!(
+            extent <= data_len,
+            "bake data too short: need {extent} words, got {data_len}"
+        );
+    }
+    Ok(())
+}
+
 fn decode_bake(out: &[u8], settings: &Settings) -> Result<Bake> {
     let mut reader = Reader::new_with_header(out)?;
     let adapter = reader.read_str()?;
@@ -292,6 +360,7 @@ fn decode_bake(out: &[u8], settings: &Settings) -> Result<Bake> {
     let lookup = reader.read_u32_vec()?;
     let data = reader.read_u32_vec()?;
     reader.finish()?;
+    validate_bake(settings, &seeds, &lookup, &data)?;
     Ok(Bake {
         metrics: Metrics {
             adapter,
@@ -326,4 +395,52 @@ pub fn bake(
 
 pub fn release_idle() {
     super::release_idle();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn response(seeds: &[u32], lookup: &[u32], data: &[u32]) -> Vec<u8> {
+        let mut writer = Writer::new_with_header();
+        writer.push_str("test");
+        writer.push_u32(0);
+        writer.push_f64(0.);
+        writer.push_u8(0);
+        writer.push_u8(0);
+        writer.push_f64(0.);
+        writer.push_u32_slice(seeds);
+        writer.push_u32_slice(lookup);
+        writer.push_u32_slice(data);
+        writer.into_vec()
+    }
+
+    fn small_settings() -> Settings {
+        Settings {
+            resolution: 2,
+            maps: vec![Map::Normal],
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn decode_rejects_empty_and_malformed_vectors() {
+        let settings = small_settings();
+        let out = response(&[], &[], &[]);
+        assert!(decode_bake(&out, &settings).is_err());
+        let out = response(&[0, 0, 0, 0], &[], &[]);
+        assert!(decode_bake(&out, &settings).is_err());
+        let out = response(&[0, 0, 0, 0], &[0], &[]);
+        assert!(decode_bake(&out, &settings).is_ok());
+        let out = response(&[1, 0, 0, 0], &[0], &[]);
+        assert!(decode_bake(&out, &settings).is_err());
+        let out = response(&[1, 0, 0, 0], &[0], &[0]);
+        assert!(decode_bake(&out, &settings).is_ok());
+        let out = response(&[u32::MAX, 0, 0, 0], &[0], &[0]);
+        assert!(decode_bake(&out, &settings).is_err());
+        let mut no_maps = small_settings();
+        no_maps.maps.clear();
+        let out = response(&[0, 0, 0, 0], &[0], &[]);
+        assert!(decode_bake(&out, &no_maps).is_err());
+    }
 }

@@ -144,29 +144,23 @@ fn push_mesh(writer: &mut Writer, mesh: &Mesh) {
     }
 }
 
-fn read_count(reader: &mut Reader<'_>, elem_bytes: usize) -> Result<usize> {
-    let raw = reader.read_u64()?;
-    let bytes = super::wire::check_count(raw, elem_bytes)?;
-    Ok(bytes / elem_bytes)
-}
-
 fn read_mesh(reader: &mut Reader<'_>) -> Result<Mesh> {
-    let n_pos = read_count(reader, 12)?;
+    let n_pos = reader.read_count(12)?;
     let mut positions = Vec::with_capacity(n_pos);
     for _ in 0..n_pos {
         positions.push(reader.read_f32x3()?);
     }
-    let n_tri = read_count(reader, 12)?;
+    let n_tri = reader.read_count(12)?;
     let mut triangles = Vec::with_capacity(n_tri);
     for _ in 0..n_tri {
         triangles.push(reader.read_u32x3()?);
     }
-    let n_mat = read_count(reader, 4)?;
+    let n_mat = reader.read_count(4)?;
     let mut materials = Vec::with_capacity(n_mat);
     for _ in 0..n_mat {
         materials.push(reader.read_u32()?);
     }
-    let n_uv = read_count(reader, 24)?;
+    let n_uv = reader.read_count(24)?;
     let mut uvs = Vec::with_capacity(n_uv);
     for _ in 0..n_uv {
         uvs.push([

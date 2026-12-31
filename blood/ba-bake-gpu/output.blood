@@ -318,9 +318,9 @@ pub fn Bake.write(b: Bake, paths: [str]) needs { std.sys.Fs } fails { Error } {
         let path: str = paths[i].clone()
         let encoded: Vec<u8> = b.encode_map(i)?
         let parent_opt: Option<view str> = std.path.parent_view_in(std.path.host_flavor(), path)
-        let .Some(parent_view) = parent_opt else {
-            i += 1u64
-            continue
+        let parent_view: view str = match parent_opt {
+            .Some(pv) => pv
+            .None => fail err("invalid output path ${path}")
         }
         let parent: str = parent_view.to_owned()
         if parent.len() != 0 {

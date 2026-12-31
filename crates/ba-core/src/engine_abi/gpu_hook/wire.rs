@@ -138,6 +138,35 @@ impl<'a> Reader<'a> {
         Ok(&self.data[start..end])
     }
 
+    /// Bytes not yet consumed by this reader.
+    pub(super) fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    /// Read a length-prefixed element count and validate that the full element
+    /// payload is present in the remaining bytes before any allocation.
+    pub(super) fn read_count(&mut self, elem_bytes: usize) -> Result<usize> {
+        if elem_bytes == 0 {
+            return Err(anyhow!("BGPU element size must be non-zero"));
+        }
+        let count = self.read_u64()?;
+        let bytes = check_count(count, elem_bytes)?;
+        if bytes > isize::MAX as usize {
+            return Err(anyhow!("BGPU payload length {bytes} exceeds isize::MAX"));
+        }
+        let remaining = self
+            .data
+            .len()
+            .checked_sub(self.pos)
+            .ok_or_else(|| anyhow!("BGPU reader position exceeds payload"))?;
+        if bytes > remaining {
+            return Err(anyhow!(
+                "truncated BGPU payload: need {bytes} bytes, {remaining} remaining"
+            ));
+        }
+        Ok(bytes / elem_bytes)
+    }
+
     pub(super) fn read_u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }
@@ -169,8 +198,7 @@ impl<'a> Reader<'a> {
     }
 
     pub(super) fn read_str(&mut self) -> Result<String> {
-        let len = self.read_u64()?;
-        let len = check_count(len, 1)?;
+        let len = self.read_count(1)?;
         let bytes = self.take(len)?;
         String::from_utf8(bytes.to_vec()).map_err(|err| anyhow!("invalid BGPU UTF-8 string: {err}"))
     }
@@ -205,9 +233,10 @@ impl<'a> Reader<'a> {
     }
 
     pub(super) fn read_u32_vec(&mut self) -> Result<Vec<u32>> {
-        let count = self.read_u64()?;
-        let bytes = check_count(count, 4)?;
-        let count = bytes / 4;
+        let count = self.read_count(4)?;
+        let bytes = count
+            .checked_mul(4)
+            .ok_or_else(|| anyhow!("BGPU u32 vector length overflow"))?;
         let raw = self.take(bytes)?;
         let mut out = Vec::with_capacity(count);
         let (chunks, _) = raw.as_chunks::<4>();
@@ -225,5 +254,28 @@ impl<'a> Reader<'a> {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header_with_count(count: u64) -> Vec<u8> {
+        let mut bytes = MAGIC.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&VERSION.to_le_bytes());
+        bytes.extend_from_slice(&count.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn read_count_rejects_huge_count_without_panicking() {
+        let bytes = header_with_count(1u64 << 60);
+        let mut reader = Reader::new_with_header(&bytes).unwrap();
+        assert!(reader.read_count(4).is_err());
+        let mut reader = Reader::new_with_header(&bytes).unwrap();
+        assert!(reader.read_u32_vec().is_err());
+        let mut reader = Reader::new_with_header(&bytes).unwrap();
+        assert!(reader.read_str().is_err());
     }
 }

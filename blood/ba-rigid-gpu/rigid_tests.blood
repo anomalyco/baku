@@ -668,3 +668,85 @@ test "solve_cpu hull on floor and sphere on mesh exercise full narrowphase" {
     assert std.f32.abs(mesh_end.position[0u64]) < 0.05f32
     assert std.f32.abs(mesh_end.position[1u64]) < 0.05f32
 }
+test "estimate_bytes accounts for max submission uniform buffer" {
+    let objects = rt_one(rt_sphere(0.25f32, [0.0f32, 0.0f32, 0.0f32], 1.0f32))
+    let s = rt_settings(2u32, 24.0f32, 1u32, 1000u32, [0.0f32, 0.0f32, 0.0f32])
+    s.budget_bytes = 1u64 << 30u64
+    let bytes = estimate_bytes(objects.view_of(), s)?
+    assert bytes >= 1004u64 * 256u64 + 64u64
+
+    let long_sub = rt_settings(1u32, 24.0f32, 5000000u32, 4u32, [0.0f32, 0.0f32, 0.0f32])
+    long_sub.budget_bytes = 1u64 << 20u64
+    let small = estimate_bytes(objects.view_of(), long_sub)?
+    assert small < 1000000u64
+    assert small <= long_sub.budget_bytes
+}
+
+test "estimate_accepts_long_high_rate_bakes" {
+    let bodies = rt_one(rt_sphere(0.25f32, [0.0f32, 0.0f32, 0.0f32], 1.0f32))
+    let settings = rt_settings(30000u32, 24.0f32, 128u32, 256u32, [0.0f32, 0.0f32, -9.81f32])
+    settings.budget_bytes = 4u64 << 30u64
+    let bytes = estimate_bytes(bodies.view_of(), settings)?
+    assert bytes > 0u64
+    let over = settings
+    over.budget_bytes = bytes - 1u64
+    assert rt_estimate_rejects(bodies, over)
+}
+
+test "substeps_beyond_old_batch_divisor_still_batch" {
+    let bodies = rt_one(rt_sphere(0.25f32, [0.0f32, 0.0f32, 0.0f32], 1.0f32))
+    let settings = rt_settings(30u32, 24.0f32, 512u32, 256u32, [0.0f32, 0.0f32, -9.81f32])
+    settings.budget_bytes = 4u64 << 30u64
+    let bytes = estimate_bytes(bodies.view_of(), settings)?
+    assert bytes > 0u64
+}
+
+test "large_hull_and_body_count_are_not_capped" {
+    let count: u32 = 129u32
+    let points = Vec.new<[f32; 3]>()
+    let i: u32 = 0u32
+    while i < count {
+        let fi = std.u32.to_f32(i)
+        let fn_ = std.u32.to_f32(count)
+        let y = 1.0f32 - 2.0f32 * (fi + 0.5f32) / fn_
+        let r = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - y * y))
+        let a = 2.3999632f32 * fi
+        points.push([r * std.f32.cos(a), y, r * std.f32.sin(a)])
+        i = i + 1u32
+    }
+    let shape = Shape.convex_hull(points.view_of())?
+    match shape {
+        .Hull { vertices, faces } => {
+            assert faces.len() > 64u64
+            let settings = rt_settings(1u32, 24.0f32, 1u32, 1u32, [0.0f32, 0.0f32, -9.81f32])
+            settings.budget_bytes = 2u64 << 30u64
+            let bodies = Vec.with_capacity<Body>(70000u64)
+            bodies.push(rt_hull_body(vertices, faces, [0.0f32, 0.0f32, 0.0f32], 1.0f32))
+            let bi: u32 = 1u32
+            while bi < 70000u32 {
+                bodies.push(rt_sphere(0.25f32, [0.0f32, 0.0f32, 0.0f32], 1.0f32))
+                bi = bi + 1u32
+            }
+            let bytes = estimate_bytes(bodies.view_of(), settings)?
+            assert bytes > 0u64
+        },
+        _ => assert false,
+    }
+}
+
+test "contact cap growth picks affordable cap instead of failing at doubled cap" {
+    let n = 1000u64
+    let per_cap = n * 64u64
+    let base_total = 4096u64
+    let old_cap = 96u64
+    let budget = base_total + 99u64 * per_cap
+    let grown = rigid_contact_growth_cap(n, old_cap, base_total, budget, 0u64)
+    assert grown >= 97u64
+    assert grown <= 100u64
+    assert grown != 192u64
+    let tight = rigid_contact_growth_cap(n, old_cap, base_total, base_total + 96u64 * per_cap, 0u64)
+    assert tight == old_cap
+    let storage_capped = rigid_contact_growth_cap(n, old_cap, base_total, budget, 98u64 * per_cap)
+    assert storage_capped == 98u64
+}
+

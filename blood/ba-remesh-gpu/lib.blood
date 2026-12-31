@@ -656,7 +656,12 @@ pub fn validate_remesh_inputs(a: Mesh, b: Option<Mesh>, op: u32, settings: Setti
             fail err("invalid boolean operation")
         }
     }
-    let _scene = Scene.new(a, b, op, settings, rm_offset(0u64))?
+    let ra = a.repair_degenerates()?
+    let rb = match b {
+        .Some(mb) => Option<Mesh>.Some(mb.repair_degenerates()?),
+        .None => Option<Mesh>.None,
+    }
+    let _scene = Scene.new(ra, rb, op, settings, rm_offset(0u64))?
     ()
 }
 

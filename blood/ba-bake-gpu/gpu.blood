@@ -49,6 +49,14 @@ priv fn gpu_check_caps(caps: graphics.gpu.DeviceCapabilities) fails { Error } {
     }
 }
 
+priv fn gpu_storage_limit(caps: graphics.gpu.DeviceCapabilities) -> u64 {
+    if caps.max_storage_buffer_binding_size > 0u64 {
+        std.num.min(caps.max_buffer_size, caps.max_storage_buffer_binding_size)
+    } else {
+        caps.max_buffer_size
+    }
+}
+
 priv fn gpu_max_dispatch_dim(caps: graphics.gpu.DeviceCapabilities) -> u32 {
     let raw = caps.max_compute_workgroups_per_dim
     if raw == 0u32 || raw > graphics.dispatch.MAX_GROUPS {
@@ -107,7 +115,7 @@ priv fn gpu_compute_batch(total_tiles: u64, stride: u32, max_buffer_size: u64, m
     }
     let batch = limit / per_tile
     if batch == 0u64 {
-        fail err("one pixel batch of ${per_tile} bytes exceeds device max_buffer_size of ${max_buffer_size} bytes")
+        fail err("one pixel batch of ${per_tile} bytes exceeds device storage buffer limit of ${max_buffer_size} bytes")
     }
     let dim = max_dim.to_u64()
     let cap_by_groups = dim * dim
@@ -118,7 +126,7 @@ priv fn gpu_compute_batch(total_tiles: u64, stride: u32, max_buffer_size: u64, m
 
 priv fn gpu_check_buffer_limit(name: str, bytes: u64, max_bytes: u64) fails { Error } {
     if max_bytes > 0u64 && bytes > max_bytes {
-        fail err("${name} buffer (${bytes} bytes) exceeds device max_buffer_size (${max_bytes} bytes)")
+        fail err("${name} buffer (${bytes} bytes) exceeds device storage buffer limit (${max_bytes} bytes)")
     }
 }
 
@@ -499,22 +507,26 @@ pub fn run_prepared(
     let bins_bytes = gpu_sized_bytes(scene.bins.len())
     let tiles_bytes = gpu_sized_bytes(scene.tiles.len())
     let seed_bytes = gpu_seed_bytes_for(settings.resolution)
-    gpu_check_buffer_limit("bake.low", low_bytes, caps.max_buffer_size)?
-    gpu_check_buffer_limit("bake.high", high_bytes, caps.max_buffer_size)?
-    gpu_check_buffer_limit("bake.nodes", nodes_bytes, caps.max_buffer_size)?
-    gpu_check_buffer_limit("bake.bins", bins_bytes, caps.max_buffer_size)?
-    gpu_check_buffer_limit("bake.tiles", tiles_bytes, caps.max_buffer_size)?
-    gpu_check_buffer_limit("bake.seeds", seed_bytes, caps.max_buffer_size)?
+    let storage_limit = gpu_storage_limit(caps)
+    gpu_check_buffer_limit("bake.low", low_bytes, storage_limit)?
+    gpu_check_buffer_limit("bake.high", high_bytes, storage_limit)?
+    gpu_check_buffer_limit("bake.nodes", nodes_bytes, storage_limit)?
+    gpu_check_buffer_limit("bake.bins", bins_bytes, storage_limit)?
+    gpu_check_buffer_limit("bake.tiles", tiles_bytes, storage_limit)?
+    gpu_check_buffer_limit("bake.seeds", seed_bytes, storage_limit)?
+    gpu_check_buffer_limit("bake.pad_scratch", seed_bytes, storage_limit)?
     let stride = gpu_format_stride(settings)
     let total_tiles = scene.tiles.len()
-    let batch = gpu_compute_batch(total_tiles, stride, caps.max_buffer_size, max_dim)?
+    let batch = gpu_compute_batch(total_tiles, stride, storage_limit, max_dim)?
+    let pixels_bytes = batch.to_u64() * 64u64 * stride.to_u64() * 4u64
+    gpu_check_buffer_limit("bake.pixels", pixels_bytes, storage_limit)?
     if scene.low.len() == 0u64 { runner.write("bake.low", [0u32]) } else { runner.write("bake.low", scene.low) }
     if scene.high.len() == 0u64 { runner.write("bake.high", [0u32]) } else { runner.write("bake.high", scene.high) }
     if scene.nodes.len() == 0u64 { runner.write("bake.nodes", [0u32]) } else { runner.write("bake.nodes", scene.nodes) }
     if scene.bins.len() == 0u64 { runner.write("bake.bins", [0u32]) } else { runner.write("bake.bins", scene.bins) }
     if scene.tiles.len() == 0u64 { runner.write("bake.tiles", [0u32]) } else { runner.write("bake.tiles", scene.tiles) }
     let data: Vec<u32> = Vec.with_capacity(total_tiles * 64u64 * stride.to_u64())
-    let gpu_ms_total = 0.0f64
+    let gpu_ms: Option<f64> = .None
     let readback_ms = 0.0f64
     let start = 0u64
     let first = true
@@ -533,10 +545,17 @@ pub fn run_prepared(
             width,
             first,
         )
-        let t0 = std.perf.now_ns()
         gpu_run_gpu_list(mut runner, list)?
-        let t1 = std.perf.now_ns()
-        gpu_ms_total += gpu_ns_to_ms(t0, t1)
+        match runner.last_gpu_time_ns() {
+            .Some(ns) => {
+                let batch_ms = ns.to_f64() / 1000000.0f64
+                match gpu_ms {
+                    .Some(total) => gpu_ms = .Some(total + batch_ms)
+                    .None => gpu_ms = .Some(batch_ms)
+                }
+            }
+            .None => ()
+        }
         let r0 = std.perf.now_ns()
         let batch_words = gpu_read_gpu_words(runner, "bake.pixels")?
         let r1 = std.perf.now_ns()
@@ -556,10 +575,11 @@ pub fn run_prepared(
             fail err("bake.pad grid ${cols} exceeds device max_compute_workgroups_per_dim ${max_dim}")
         }
         let (list, final_in_seeds) = gpu_build_pad_list(pad_sig, settings.resolution, settings.margin_px)
-        let p0 = std.perf.now_ns()
         gpu_run_gpu_list(mut runner, list)?
-        let p1 = std.perf.now_ns()
-        padding_ms = .Some(gpu_ns_to_ms(p0, p1))
+        match runner.last_gpu_time_ns() {
+            .Some(ns) => padding_ms = .Some(ns.to_f64() / 1000000.0f64)
+            .None => padding_ms = .None
+        }
         let r0 = std.perf.now_ns()
         if final_in_seeds {
             seeds_words = gpu_read_gpu_words(runner, "bake.seeds")?
@@ -587,7 +607,7 @@ pub fn run_prepared(
         move seeds_words,
         move data,
         covered,
-        .Some(gpu_ms_total),
+        gpu_ms,
         padding_ms,
         readback_ms,
     )?
@@ -654,7 +674,7 @@ pub fn bake_cpu(
     let total_tiles = scene.tiles.len()
     let batch = gpu_compute_batch(total_tiles, stride, GPU_PIXEL_STREAM_CHUNK_BYTES, max_dim)?
     let data: Vec<u32> = Vec.with_capacity(total_tiles * 64u64 * stride.to_u64())
-    let gpu_ms_total = 0.0f64
+    let gpu_ms: Option<f64> = .None
     let readback_ms = 0.0f64
     let start = 0u64
     let first = true
@@ -673,10 +693,7 @@ pub fn bake_cpu(
             width,
             first,
         )
-        let t0 = std.perf.now_ns()
         gpu_run_cpu_list(mut runner, list)?
-        let t1 = std.perf.now_ns()
-        gpu_ms_total += gpu_ns_to_ms(t0, t1)
         let r0 = std.perf.now_ns()
         let batch_words = gpu_read_cpu_words(runner, "bake.pixels")?
         let r1 = std.perf.now_ns()
@@ -691,10 +708,8 @@ pub fn bake_cpu(
     let seeds_words: Vec<u32> = []
     if prep_settings.margin_px > 0u32 {
         let (list, final_in_seeds) = gpu_build_pad_list(pad_sig, prep_settings.resolution, prep_settings.margin_px)
-        let p0 = std.perf.now_ns()
         gpu_run_cpu_list(mut runner, list)?
-        let p1 = std.perf.now_ns()
-        padding_ms = .Some(gpu_ns_to_ms(p0, p1))
+        padding_ms = .None
         let r0 = std.perf.now_ns()
         if final_in_seeds {
             seeds_words = gpu_read_cpu_words(runner, "bake.seeds")?
@@ -722,7 +737,7 @@ pub fn bake_cpu(
         move seeds_words,
         move data,
         covered,
-        .Some(gpu_ms_total),
+        gpu_ms,
         padding_ms,
         readback_ms,
     )?

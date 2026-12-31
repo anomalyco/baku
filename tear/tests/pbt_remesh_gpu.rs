@@ -34,11 +34,13 @@ use tear_pbt::prelude::*;
 fn gpu() -> Option<()> {
     static GPU: OnceLock<bool> = OnceLock::new();
     let available = *GPU.get_or_init(|| {
-        let available = matches!(
-            ba_core::engine_abi::gpu_hook::probe(),
-            Ok(probe) if probe.available
-        );
-        available || std::env::var("BA_TEAR_GPU").as_deref() == Ok("1")
+        let available = ba_core::engine_abi::gpu_hook::probe()
+            .expect("gpu_hook::probe failed")
+            .available;
+        if !available && std::env::var("BA_TEAR_GPU").as_deref() == Ok("1") {
+            panic!("BA_TEAR_GPU=1 but gpu_hook::probe reported no GPU adapter");
+        }
+        available
     });
     available.then_some(())
 }

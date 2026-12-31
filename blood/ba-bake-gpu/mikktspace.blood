@@ -1,14 +1,35 @@
 namespace ba_bake_gpu
 
-// MikkTSpace tangent-space generation ported from the reference algorithm.
-// Copyright (C) 2011 by Morten S. Mikkelsen. Released under the zlib license
-// (and also available under MIT through the safe reimplementation mirrored
-// here). The original notice: this software is provided as-is, without any
-// express or implied warranty; the origin of this software must not be
-// misrepresented; altered versions must be plainly marked as such and must not
-// be misrepresented as the original software; this notice may not be removed
-// or altered. This pure-Blood port keeps the reference legacy edge sort and
-// vertex weld behavior so triangle tangent spaces match byte for byte.
+// MikkTSpace tangent-space generation for the texture baker.
+//
+// Copyright (C) 2011 by Morten S. Mikkelsen
+//
+// This software is provided 'as-is', without any express or implied
+// warranty.  In no event will the authors be held liable for any damages
+// arising from the use of this software.
+//
+// Permission is granted to anyone to use this software for any purpose,
+// including commercial applications, and to alter it and redistribute it
+// freely, subject to the following restrictions:
+//
+// 1. The origin of this software must not be misrepresented; you must not
+//    claim that you wrote the original software. If you use this software
+//    in a product, an acknowledgment in the product documentation would be
+//    appreciated but is not required.
+// 2. Altered source versions must be plainly marked as such, and must not be
+//    misrepresented as being the original software.
+// 3. This notice may not be removed or altered from any source distribution.
+//
+// This file is a Blood port and is an altered version of the original source,
+// as required by zlib clause 2.
+//
+// The port is based on bevy_mikktspace 1.0.0
+// (https://github.com/bevyengine/bevy_mikktspace), Copyright (c) 2017 The
+// mikktspace Library Developers, licensed under Zlib AND (MIT OR Apache-2.0);
+// see bevy_mikktspace LICENSE-MIT and LICENSE-APACHE for the full texts.
+//
+// This pure-Blood port keeps the reference legacy edge sort and vertex weld
+// behavior so triangle tangent spaces match byte for byte.
 
 priv const MIKK_NONE: u64 = 18446744073709551615u64
 priv const MIKK_QS_SEED: u32 = 39871946u32

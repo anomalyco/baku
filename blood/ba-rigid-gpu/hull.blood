@@ -54,7 +54,7 @@ pub fn hull_validate(vertices: [[f32; 3]], faces: [[u32; 3]]) fails { Error } {
 /// Build a solid convex hull from points, independently of the source
 /// mesh topology.
 pub fn Shape.convex_hull(points: [[f32; 3]]) -> Shape fails { Error } {
-    let valid = points.len() >= 4u64
+    let valid = points.len() >= 4u64 && points.len() <= std.u32.MAX.to_u64()
     if valid {
         let k = 0u64
         while k < points.len() {
@@ -66,7 +66,7 @@ pub fn Shape.convex_hull(points: [[f32; 3]]) -> Shape fails { Error } {
         }
     }
     if !valid {
-        fail err("expected 4..4096 finite hull points")
+        fail err("expected at least 4 finite hull points within u32 indexing")
     }
     let p = Vec.new<V3d>()
     let pi = 0u64

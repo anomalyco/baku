@@ -74,6 +74,19 @@ priv fn sol_s4_abs_all_lt(q: S4, lim: graphics.shaders.Scalar) -> graphics.shade
     q.x.abs().lt(lim).and(q.y.abs().lt(lim)).and(q.z.abs().lt(lim)).and(q.w.abs().lt(lim))
 }
 
+priv fn sol_f32_is_finite(x: graphics.shaders.Scalar) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    let exponent = x.as_uint().bit_and(su(0x7f800000u32))
+    exponent.eq(su(0x7f800000u32)).not()
+}
+
+priv fn sol_s3_all_finite(v: S3) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    sol_f32_is_finite(v.x).and(sol_f32_is_finite(v.y)).and(sol_f32_is_finite(v.z))
+}
+
+priv fn sol_s4_all_finite(q: S4) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    sol_f32_is_finite(q.x).and(sol_f32_is_finite(q.y)).and(sol_f32_is_finite(q.z)).and(sol_f32_is_finite(q.w))
+}
+
 priv fn sol_thread_index() -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
     let gid = graphics.shaders.group_id()
     let lid = graphics.shaders.local_id()
@@ -212,8 +225,14 @@ priv fn sol_barrier(a: SState, ia: SInfo, b: SState, ib: SInfo, n: S3) -> SState
     let rr = s3_mul(s3_abs(rel), side)
     let over = rr.x.gt(ib.dim.x).or(rr.y.gt(ib.dim.y)).or(rr.z.gt(ib.dim.z))
     let radius = sol_extent(a, ia, n)
-    let gap = s3_dot(rel, axis).sub(s3_dot(s4_xyz(ib.dim), an)).sub(radius)
-    let active = proceed1.and(over.not()).and(gap.ge(sf(0.0f32)).not())
+    let d_rel = s3_dot(rel, axis)
+    let d_dim = s3_dot(s4_xyz(ib.dim), an)
+    let gap = d_rel.sub(d_dim).sub(radius)
+    let pos_active = proceed1.and(over.not()).and(gap.lt(sf(0.0f32)))
+    // A grazing corner contact can round gap to a 1-ULP negative value; do not
+    // discontinuously zero COM velocity on that cancellation noise.
+    let vel_tol = d_rel.abs().add(d_dim).add(radius).mul(sf(2.0e-6f32))
+    let vel_active = proceed1.and(over.not()).and(gap.lt(vel_tol.neg()))
     let newp = s3_sub(s4_xyz(a.p), s3_scale(n, gap))
     let out_p = sol_s4_from3_w(newp, a.p.w)
     let diff_pb = s3_sub(s3_sub(newp, s4_xyz(b.p)), s3_scale(n, radius))
@@ -222,9 +241,9 @@ priv fn sol_barrier(a: SState, ia: SInfo, b: SState, ib: SInfo, n: S3) -> SState
     let newv = s3_sub(s4_xyz(a.v), s3_scale(n, closing))
     let out_v = sol_s4_from3_w(newv, a.v.w)
     SState {
-        p: s4_select(active, out_p, a.p),
+        p: s4_select(pos_active, out_p, a.p),
         q: a.q,
-        v: s4_select(active, out_v, a.v),
+        v: s4_select(vel_active, out_v, a.v),
         w: a.w,
     }
 }
@@ -267,9 +286,17 @@ priv fn sol_hash_cell(
     kx.bit_xor(ky).bit_xor(kz).bit_and(cells.sub(su(1u32)))
 }
 
+priv fn sol_cell_comp(x: graphics.shaders.Scalar) -> graphics.shaders.Int needs { graphics.shaders.ComputeBuild } {
+    let c = x.floor()
+    let is_nan = c.as_uint().bit_and(su(0x7fffffffu32)).gt(su(0x7f800000u32))
+    let clamped = c.clamp(sf(-2147483520.0f32), sf(2147483520.0f32))
+    let safe = s_sel_f(is_nan, sf(0.0f32), clamped)
+    safe.to_int()
+}
+
 priv fn sol_cell(p: S3, invcell: graphics.shaders.Scalar) -> (graphics.shaders.Int, graphics.shaders.Int, graphics.shaders.Int) needs { graphics.shaders.ComputeBuild } {
     let v = s3_scale(p, invcell)
-    (v.x.floor().to_int(), v.y.floor().to_int(), v.z.floor().to_int())
+    (sol_cell_comp(v.x), sol_cell_comp(v.y), sol_cell_comp(v.z))
 }
 
 priv fn sol_rw2_f(idx: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
@@ -1086,9 +1113,10 @@ pub fn prog_project() -> graphics.shaders.ComputeProgram {
         let oq = l4_get(lq)
         let ov = l4_get(lv)
         let ow = l4_get(lw)
-        let finite_ok = sol_s3_all_lt(s3_abs(s4_xyz(op)), sf(1e12f32))
-            .and(sol_s3_all_lt(s3_abs(s4_xyz(ov)), sf(1e12f32)))
-            .and(sol_s3_all_lt(s3_abs(s4_xyz(ow)), sf(1e12f32)))
+        let finite_ok = sol_s3_all_finite(s4_xyz(op))
+            .and(sol_s3_all_finite(s4_xyz(ov)))
+            .and(sol_s3_all_finite(s4_xyz(ow)))
+            .and(sol_s4_all_finite(oq))
             .and(sol_s4_abs_all_lt(oq, sf(2.0f32)))
         graphics.shaders.begin_if(finite_ok.not())
             sol_flag_status(cells, n_bodies, large_count, 2u32)

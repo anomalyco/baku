@@ -20,6 +20,7 @@ getrandom.workspace = true
 glam = "0.30"
 memmap2 = "0.9"
 manifold-rust = { version = "=0.19.9", features = ["parallel"] }
+png = "0.18"
 pollster = "0.4"
 rayon = "1"
 serde.workspace = true

@@ -137,7 +137,7 @@ priv struct QemEdgeInfo {
 
 priv struct QemEdgeTable {
     priv keys: Vec<u64>
-    priv vals: Vec<u32>
+    priv vals: Vec<u64>
     priv mask: u64
 }
 
@@ -181,7 +181,7 @@ priv fn qem_edge_table_new(half_edges: u64) -> QemEdgeTable {
         cap = cap << 1u64
     }
     let keys = Vec.filled<u64>(cap, 0u64)
-    let vals = Vec.filled<u32>(cap, 0u32)
+    let vals = Vec.filled<u64>(cap, 0u64)
     QemEdgeTable { keys: keys, vals: vals, mask: cap - 1u64 }
 }
 
@@ -204,8 +204,8 @@ priv fn qem_edge_table_insert_face(
     let idx = qem_edge_table_hash(key) & t.mask
     loop {
         let slot = t.vals[idx]
-        if slot == 0u32 {
-            let ei = edges.len().to_u32()
+        if slot == 0u64 {
+            let ei = edges.len()
             let e = QemEdgeInfo {
                 u: u,
                 v: v,
@@ -216,11 +216,11 @@ priv fn qem_edge_table_insert_face(
             qem_edge_info_add_face(mut e, face, opp)
             edges.push(e)
             t.keys[idx] = key
-            t.vals[idx] = ei + 1u32
+            t.vals[idx] = ei + 1u64
             return
         }
         if t.keys[idx] == key {
-            let ei = (slot - 1u32).to_u64()
+            let ei = slot - 1u64
             let e = edges[ei]
             qem_edge_info_add_face(mut e, face, opp)
             edges[ei] = e
@@ -437,7 +437,7 @@ priv fn qem_has_edge(topo: QemTopology, a: u32, b: u32) -> bool {
     let idx = qem_edge_table_hash(key) & topo.table.mask
     loop {
         let slot = topo.table.vals[idx]
-        if slot == 0u32 {
+        if slot == 0u64 {
             return false
         }
         if topo.table.keys[idx] == key {
@@ -773,7 +773,7 @@ priv fn qem_eval_edge(
         let j: u64 = i
         while j > 0u64 {
             let prev = idx[j - 1u64]
-            if !qem_candidate_before(errs[prev], order[prev], errs[key], order[key]) {
+            if !qem_candidate_before(errs[key], order[key], errs[prev], order[prev]) {
                 break
             }
             idx[j] = prev
